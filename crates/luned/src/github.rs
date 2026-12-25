@@ -38,7 +38,10 @@ pub mod client;
 pub mod quota;
 mod streams;
 
-pub use client::{BatchOutcome, GitHubClient, GitHubError, RateLimitHit, Resource};
+pub use client::{
+    BatchOutcome, GitHubClient, GitHubError, PruneBatchOutcome, PruneBranchMatch, RateLimitHit,
+    Resource,
+};
 pub use streams::Listeners;
 
 use streams::{Streams, Wanted};
@@ -406,14 +409,52 @@ impl Fork {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ViewedRepository {
+pub(crate) struct ViewedRepository {
     own: RepositoryName,
     fork: Option<Fork>,
+    default_branch: String,
+}
+
+impl ViewedRepository {
+    #[must_use]
+    pub(crate) fn own(&self) -> &RepositoryName {
+        &self.own
+    }
+
+    #[must_use]
+    pub(crate) fn is_fork(&self) -> bool {
+        self.fork.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn default_branch(&self) -> Option<&str> {
+        let name = self.default_branch.as_str();
+        (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_test(
+        own: RepositoryName,
+        parent: Option<RepositoryName>,
+        default_branch: &str,
+    ) -> ViewedRepository {
+        let fork = parent.map(|parent| Fork {
+            parent,
+            default_branch: default_branch.to_owned(),
+        });
+        ViewedRepository {
+            own,
+            fork,
+            default_branch: default_branch.to_owned(),
+        }
+    }
 }
 
 fn repository_of(said: &[u8]) -> Result<ViewedRepository, String> {
     let repository: Repository = serde_json::from_slice(said).map_err(|error| error.to_string())?;
     let own = repository_of_url(&repository.url)?;
+    let default_branch = repository.default_branch_ref.name;
     let fork = match repository.parent {
         Some(Parent {
             name,
@@ -422,12 +463,16 @@ fn repository_of(said: &[u8]) -> Result<ViewedRepository, String> {
             let parent = RepositoryName::parse(own.host(), &login, &name)?;
             Some(Fork {
                 parent,
-                default_branch: repository.default_branch_ref.name,
+                default_branch: default_branch.clone(),
             })
         }
         None => None,
     };
-    Ok(ViewedRepository { own, fork })
+    Ok(ViewedRepository {
+        own,
+        fork,
+        default_branch,
+    })
 }
 
 #[cfg(test)]
@@ -1452,12 +1497,20 @@ pub(crate) enum PullLookup {
     UnreadableSelector,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Asker {
-    forks: Forks,
+    forks: Arc<Forks>,
 }
 
 impl Asker {
+    pub(crate) fn viewed_repository(
+        &self,
+        dir: &Dir,
+        repository: &OsDir,
+    ) -> Result<Option<ViewedRepository>, GitHubError> {
+        viewed_repository(dir, repository, &self.forks)
+    }
+
     pub fn pull_of(
         &mut self,
         dir: &Dir,
@@ -3530,6 +3583,7 @@ mod tests {
                 viewed: ViewedRepository {
                     own: RepositoryName::parse("github.com", "o", "r").unwrap(),
                     fork: None,
+                    default_branch: "main".to_owned(),
                 },
             });
             panic!("gh's answer about the fork does not read");

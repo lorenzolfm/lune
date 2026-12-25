@@ -17,6 +17,7 @@ use lune_domain::projects::{Dir, PATH_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
+use lune_protocol::said;
 use lune_protocol::status::RefusalScope;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use tonic::Code;
@@ -24,7 +25,10 @@ use tonic::Code;
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
 use crate::git::{self, Git, OsDir};
-use crate::github::{self, Asker, Based, Pulled};
+use crate::github::{
+    self, Asker, Based, GitHubClient, GitHubError, PruneBatchOutcome, PruneBranchMatch, Pulled,
+    RepositoryName, ViewedRepository,
+};
 use crate::panics::{self, Panicked};
 use crate::process::{self, Unread};
 use crate::program::{self, Ran};
@@ -40,9 +44,10 @@ pub const DELETING: Duration = Duration::from_mins(30);
 
 pub const UNTOLD: &str = "cannot tell where the views are";
 
-const ASKS_AT_ONCE: usize = 8;
+const ASKS_AT_ONCE: usize = crate::github::client::CONCURRENT_MAX;
 
 const _: () = assert!(ASKS_AT_ONCE > 0);
+const _: () = assert!(ASKS_AT_ONCE <= crate::github::client::CONCURRENT_MAX);
 
 const GIT_SAYS: Duration = Duration::from_mins(1);
 
@@ -1215,9 +1220,103 @@ fn untold(why: &str) -> String {
     format!("luned {UNTOLD}, so it deletes nothing: {why}")
 }
 
+trait PruneSource: Sync {
+    fn client(&self) -> &GitHubClient;
+
+    fn viewed_repository(
+        &self,
+        asker: &Asker,
+        dir: &Dir,
+        common: &OsDir,
+    ) -> Result<Option<ViewedRepository>, GitHubError>;
+
+    fn pull_of(
+        &self,
+        asker: &mut Asker,
+        dir: &Dir,
+        common: &OsDir,
+        branch: &said::Said,
+    ) -> Result<Option<Pulled>, String>;
+
+    fn open_on_parent(
+        &self,
+        asker: &mut Asker,
+        dir: &Dir,
+        common: &OsDir,
+        branch: &said::Said,
+    ) -> Result<Option<PullNumber>, String>;
+
+    fn based_on(
+        &self,
+        dir: &Dir,
+        repository: &RepositoryName,
+        branch: &str,
+    ) -> Result<Based, String>;
+
+    fn default_branch(&self, dir: &Dir) -> Result<String, String>;
+}
+
+struct LivePruneSource;
+
+impl PruneSource for LivePruneSource {
+    fn client(&self) -> &GitHubClient {
+        github::client()
+    }
+
+    fn viewed_repository(
+        &self,
+        asker: &Asker,
+        dir: &Dir,
+        common: &OsDir,
+    ) -> Result<Option<ViewedRepository>, GitHubError> {
+        asker.viewed_repository(dir, common)
+    }
+
+    fn pull_of(
+        &self,
+        asker: &mut Asker,
+        dir: &Dir,
+        common: &OsDir,
+        branch: &said::Said,
+    ) -> Result<Option<Pulled>, String> {
+        asker.pull_of(dir, common, branch)
+    }
+
+    fn open_on_parent(
+        &self,
+        asker: &mut Asker,
+        dir: &Dir,
+        common: &OsDir,
+        branch: &said::Said,
+    ) -> Result<Option<PullNumber>, String> {
+        asker.open_on_parent(dir, common, branch)
+    }
+
+    fn based_on(
+        &self,
+        dir: &Dir,
+        repository: &RepositoryName,
+        branch: &str,
+    ) -> Result<Based, String> {
+        github::based_on(dir, repository, branch)
+    }
+
+    fn default_branch(&self, dir: &Dir) -> Result<String, String> {
+        github::default_branch(dir)
+    }
+}
+
 pub(crate) fn plan(
     dir: &Dir,
     occupied: impl FnOnce() -> Result<Occupied, String>,
+) -> Result<Planned, String> {
+    plan_with(dir, occupied, &LivePruneSource)
+}
+
+fn plan_with(
+    dir: &Dir,
+    occupied: impl FnOnce() -> Result<Occupied, String>,
+    source: &impl PruneSource,
 ) -> Result<Planned, String> {
     let occupied = occupied().map_err(|why| untold(&why))?;
     let common = git::common_dir(dir)?;
@@ -1229,44 +1328,133 @@ pub(crate) fn plan(
         .filter(|it| !it.prunable)
         .filter_map(OnBranch::of)
         .collect();
-    let answers = at_once(&askable, Asker::default, |asker, on: &OnBranch<'_>| {
-        asker.pull_of(on.folder, &common, on.branch.as_said())
-    });
-    let answers = answers
-        .into_iter()
-        .map(|answer| answer.and_then(|pulled| pulled));
     let mut plan = Plan {
         repository,
         goes: Vec::new(),
         kept: Vec::new(),
         unasked: Vec::new(),
     };
-    let mut merged: Vec<(OnBranch<'_>, Pulled)> = Vec::new();
-    for (on, answer) in askable.into_iter().zip(answers) {
-        match answer {
-            Ok(Some(pulled)) if pulled.pull_request.is_merged() => {
-                merged.push((on, pulled));
+    let Some(first) = askable.first() else {
+        return Ok(Planned(PlannedInner::Nothing(plan)));
+    };
+    let asker = Asker::default();
+    let viewed = match source.viewed_repository(&asker, first.folder, &common) {
+        Ok(viewed) => viewed,
+        Err(GitHubError::RateLimited(hit)) => {
+            let why = hit.to_string();
+            for on in askable {
+                plan.unasked.push(Unasked {
+                    folder: on.listed.path.as_str().to_owned(),
+                    why: why.clone(),
+                });
             }
-            Ok(_) => {}
-            Err(why) => plan.unasked.push(Unasked {
-                folder: on.listed.path.as_str().to_owned(),
-                why,
-            }),
+            return Ok(Planned(PlannedInner::Nothing(plan)));
+        }
+        Err(GitHubError::Failed(_)) => None,
+    };
+    let client = source.client();
+    let snapshot = match &viewed {
+        Some(viewed) => match client.batch_prune_pulls(
+            viewed.own(),
+            "prunes::batch",
+            github::LIMIT,
+            client.pr_cache_ttl(),
+        ) {
+            Ok(PruneBatchOutcome::Fetched(snapshot)) => Some(snapshot),
+            Ok(PruneBatchOutcome::Unsupported) | Err(GitHubError::Failed(_)) => None,
+            Err(GitHubError::RateLimited(hit)) => {
+                let why = hit.to_string();
+                for on in askable {
+                    plan.unasked.push(Unasked {
+                        folder: on.listed.path.as_str().to_owned(),
+                        why: why.clone(),
+                    });
+                }
+                return Ok(Planned(PlannedInner::Nothing(plan)));
+            }
+        },
+        None => None,
+    };
+    let is_fork = viewed.as_ref().is_none_or(ViewedRepository::is_fork);
+    let mut merged: Vec<(OnBranch<'_>, Pulled)> = Vec::new();
+    let mut fallback_pull: Vec<OnBranch<'_>> = Vec::new();
+    for on in askable {
+        if let Some(snapshot) = &snapshot {
+            match snapshot.pull_for_branch(on.branch.as_str(), is_fork) {
+                PruneBranchMatch::Merged(pulled) => merged.push((on, *pulled)),
+                PruneBranchMatch::Open | PruneBranchMatch::None => {}
+                PruneBranchMatch::Unresolved => fallback_pull.push(on),
+            }
+        } else {
+            fallback_pull.push(on);
         }
     }
-    let Sorted::Going { going, protected } =
-        sorted_out(&mut plan, merged, &listed, &occupied, &common)?
+    if !fallback_pull.is_empty() {
+        let answers = at_once(
+            &fallback_pull,
+            || asker.clone(),
+            |asker, on: &OnBranch<'_>| {
+                source.pull_of(asker, on.folder, &common, on.branch.as_said())
+            },
+        );
+        let answers = answers
+            .into_iter()
+            .map(|answer| answer.and_then(|pulled| pulled));
+        for (on, answer) in fallback_pull.into_iter().zip(answers) {
+            match answer {
+                Ok(Some(pulled)) if pulled.pull_request.is_merged() => {
+                    merged.push((on, pulled));
+                }
+                Ok(_) => {}
+                Err(why) => plan.unasked.push(Unasked {
+                    folder: on.listed.path.as_str().to_owned(),
+                    why,
+                }),
+            }
+        }
+    }
+    let known_default = viewed.as_ref().and_then(ViewedRepository::default_branch);
+    let Sorted::Going { going, protected } = sorted_out(
+        &mut plan,
+        merged,
+        &listed,
+        &occupied,
+        &common,
+        known_default,
+        source,
+    )?
     else {
         return Ok(Planned(PlannedInner::Nothing(plan)));
     };
-    let others = at_once(
-        &going,
-        Asker::default,
-        |asker, (on, pulled, _): &Going<'_>| others_of(asker, &common, on, pulled),
-    );
-    let others = others
-        .into_iter()
-        .map(|others| others.and_then(|others| others));
+    let mut resolved_others: Vec<Option<Result<Others, String>>> =
+        (0..going.len()).map(|_| None).collect();
+    let mut fallback_others: Vec<(usize, Option<Based>)> = Vec::new();
+    for (index, (_, pulled, _)) in going.iter().enumerate() {
+        let pre_based = match &pulled.head_repository {
+            None => Some(Based::Neither),
+            Some(repository) => snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.based_on(repository, &pulled.head_name)),
+        };
+        if !is_fork && let Some(based) = pre_based {
+            resolved_others[index] = Some(Ok(others_from_based(based)));
+        } else {
+            fallback_others.push((index, pre_based));
+        }
+    }
+    if !fallback_others.is_empty() {
+        let others = at_once(
+            &fallback_others,
+            || asker.clone(),
+            |asker, &(index, pre_based)| {
+                let (on, pulled, _) = &going[index];
+                others_of(source, asker, &common, on, pulled, is_fork, pre_based)
+            },
+        );
+        for ((index, _), answer) in fallback_others.into_iter().zip(others) {
+            resolved_others[index] = Some(answer.and_then(|others| others));
+        }
+    }
     let mut remotes = Remotes {
         common: &common,
         heads: HashMap::new(),
@@ -1274,7 +1462,8 @@ pub(crate) fn plan(
         logins: HashMap::new(),
     };
     let mut goes = Vec::new();
-    for ((on, pulled, target), others) in going.into_iter().zip(others) {
+    for ((on, pulled, target), others) in going.into_iter().zip(resolved_others) {
+        let others = others.expect("every going worktree resolves others");
         let (folder, number) = (on.folder.clone(), pulled.pull_request.number());
         let merged_into = match others {
             Ok(Others::Leave) => None,
@@ -1351,26 +1540,38 @@ enum Others {
     Leave,
 }
 
+fn others_from_based(based: Based) -> Others {
+    match based {
+        Based::Open(open) => Others::Need(format!("{open} is based on it")),
+        Based::Merged(merged) => Others::MergedInto(merged),
+        Based::Neither => Others::Leave,
+    }
+}
+
 fn others_of(
+    source: &impl PruneSource,
     asker: &mut Asker,
     common: &OsDir,
     on: &OnBranch<'_>,
     pulled: &Pulled,
+    is_fork: bool,
+    pre_based: Option<Based>,
 ) -> Result<Others, String> {
     let dir = on.folder;
-    if let Some(open) = asker.open_on_parent(dir, common, on.branch.as_said())? {
+    if is_fork && let Some(open) = source.open_on_parent(asker, dir, common, on.branch.as_said())? {
         return Ok(Others::Need(format!("{open} is open on its parent")));
+    }
+    if let Some(based) = pre_based {
+        return Ok(others_from_based(based));
     }
     let Some(repository) = &pulled.head_repository else {
         return Ok(Others::Leave);
     };
-    Ok(
-        match github::based_on(dir, repository, &pulled.head_name)? {
-            Based::Open(open) => Others::Need(format!("{open} is based on it")),
-            Based::Merged(merged) => Others::MergedInto(merged),
-            Based::Neither => Others::Leave,
-        },
-    )
+    Ok(others_from_based(source.based_on(
+        dir,
+        repository,
+        &pulled.head_name,
+    )?))
 }
 
 fn sorted_out<'a>(
@@ -1379,6 +1580,8 @@ fn sorted_out<'a>(
     all: &[Listed],
     occupied: &Occupied,
     common: &OsDir,
+    known_default: Option<&str>,
+    source: &impl PruneSource,
 ) -> Result<Sorted<'a>, String> {
     let merged_count = merged.len();
     let mut protected: Option<ProtectedBranches> = None;
@@ -1411,7 +1614,10 @@ fn sorted_out<'a>(
         let protected = if let Some(protected) = &mut protected {
             protected
         } else {
-            let raw_default = github::default_branch(on.folder)?;
+            let raw_default = match known_default {
+                Some(default) => default.to_owned(),
+                None => source.default_branch(on.folder)?,
+            };
             let default = ShortBranch::parse(&raw_default)
                 .map_err(|why| format!("repository default branch is invalid: {why}"))?;
             protected.insert(ProtectedBranches::new(default))
@@ -1653,7 +1859,16 @@ pub(crate) fn deleted_as_agreed(
     agreed: &BTreeSet<Deleting>,
     occupied: impl Fn() -> Result<Occupied, String>,
 ) -> Result<Pruned, String> {
-    let planned = plan(dir, &occupied)?;
+    deleted_as_agreed_with(dir, agreed, occupied, &LivePruneSource)
+}
+
+fn deleted_as_agreed_with(
+    dir: &Dir,
+    agreed: &BTreeSet<Deleting>,
+    occupied: impl Fn() -> Result<Occupied, String>,
+    source: &impl PruneSource,
+) -> Result<Pruned, String> {
+    let planned = plan_with(dir, &occupied, source)?;
     match AgreedPlan::agree(planned, agreed) {
         Agreement::Changed(plan) => Ok(Pruned::Changed(plan)),
         Agreement::Agreed(plan) => Ok(Pruned::Went(deleted(plan, occupied))),
@@ -4044,5 +4259,436 @@ mod tests {
             external_parent.is_dir(),
             "unmanaged parent is never removed"
         );
+    }
+
+    struct MockPruneSource {
+        client: GitHubClient,
+        viewed: Option<ViewedRepository>,
+        viewed_calls: AtomicUsize,
+        default_calls: AtomicUsize,
+        pull_calls: AtomicUsize,
+        parent_open_calls: AtomicUsize,
+        based_calls: AtomicUsize,
+        fallback_pulls: HashMap<String, Pulled>,
+        parent_open: HashMap<String, PullNumber>,
+    }
+
+    impl PruneSource for MockPruneSource {
+        fn client(&self) -> &GitHubClient {
+            &self.client
+        }
+
+        fn viewed_repository(
+            &self,
+            _asker: &Asker,
+            _dir: &Dir,
+            _common: &OsDir,
+        ) -> Result<Option<ViewedRepository>, GitHubError> {
+            self.viewed_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.viewed.clone())
+        }
+
+        fn pull_of(
+            &self,
+            _asker: &mut Asker,
+            _dir: &Dir,
+            _common: &OsDir,
+            branch: &said::Said,
+        ) -> Result<Option<Pulled>, String> {
+            self.pull_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.fallback_pulls.get(branch.as_str()).cloned())
+        }
+
+        fn open_on_parent(
+            &self,
+            _asker: &mut Asker,
+            _dir: &Dir,
+            _common: &OsDir,
+            branch: &said::Said,
+        ) -> Result<Option<PullNumber>, String> {
+            self.parent_open_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.parent_open.get(branch.as_str()).copied())
+        }
+
+        fn based_on(
+            &self,
+            _dir: &Dir,
+            _repository: &RepositoryName,
+            _branch: &str,
+        ) -> Result<Based, String> {
+            self.based_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Based::Neither)
+        }
+
+        fn default_branch(&self, _dir: &Dir) -> Result<String, String> {
+            self.default_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("main".to_owned())
+        }
+    }
+
+    struct PruneGraphQlTransport {
+        calls: AtomicUsize,
+        open_pages: Vec<String>,
+        merged_pages: Vec<String>,
+    }
+
+    impl crate::github::client::Transport for PruneGraphQlTransport {
+        fn execute(
+            &self,
+            request: &crate::github::client::RestRequest<'_>,
+            _limit: Duration,
+        ) -> Result<crate::github::client::RawResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let crate::github::client::RestRequest::GraphQl { query, fields, .. } = request else {
+                return Err("unexpected non-GraphQL request".to_owned());
+            };
+            let after = fields.iter().find_map(|(k, v)| match (k, v) {
+                (&"after", crate::github::client::GraphQlField::String(cursor)) => {
+                    Some(cursor.as_str())
+                }
+                _ => None,
+            });
+            let page_index: usize = after
+                .and_then(|cursor| cursor.strip_prefix("page-"))
+                .and_then(|num| num.parse().ok())
+                .unwrap_or(0);
+            let body = if query.contains("states: [OPEN]") {
+                self.open_pages
+                    .get(page_index)
+                    .cloned()
+                    .ok_or_else(|| format!("missing open page {page_index}"))?
+            } else {
+                self.merged_pages
+                    .get(page_index)
+                    .cloned()
+                    .ok_or_else(|| format!("missing merged page {page_index}"))?
+            };
+            Ok(crate::github::client::RawResponse {
+                status: Some(200),
+                headers: crate::github::client::ResponseHeaders::default(),
+                body: body.into_bytes(),
+                stderr: Vec::new(),
+                success: true,
+            })
+        }
+    }
+
+    fn graphql_pr_node(
+        number: u32,
+        state: &str,
+        head: &str,
+        base: &str,
+        head_oid: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/o/n/pull/{number}"),
+            "baseRefName": base,
+            "headRefName": head,
+            "headRefOid": head_oid,
+            "author": { "login": "me" },
+            "headRepository": { "name": "n" },
+            "headRepositoryOwner": { "login": "o" },
+        })
+    }
+
+    fn graphql_pr_page(
+        nodes: &[serde_json::Value],
+        has_next: bool,
+        next_cursor: Option<&str>,
+    ) -> String {
+        serde_json::json!({
+            "data": {
+                "rateLimit": {
+                    "limit": 5000,
+                    "remaining": 4990,
+                    "resetAt": "2026-12-25T10:00:00Z",
+                    "cost": 1
+                },
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {
+                            "hasNextPage": has_next,
+                            "endCursor": next_cursor
+                        },
+                        "nodes": nodes
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn batch_prune_deletes_127_of_150_worktrees_within_burst_budget() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repo_dir = scratch.join("main");
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repo_dir.to_str().unwrap()],
+        );
+        ran(&repo_dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let head = String::from_utf8(git::scratch(&repo_dir, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned();
+        let other_head = "0000000000000000000000000000000000000000";
+
+        let mut merged_nodes = Vec::new();
+        let mut open_nodes = Vec::new();
+        let mut clean_paths = Vec::new();
+        let mut protected_paths = vec![repo_dir.clone()];
+        let mut occupied_views = Vec::new();
+        let mut next_pr = 1_u32;
+
+        let add_wt = |name: &str| -> PathBuf {
+            let wt = scratch.join(name);
+            ran(
+                &repo_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    name,
+                    wt.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            wt
+        };
+
+        for i in 0..127 {
+            let name = format!("merged-{i:03}");
+            let wt = add_wt(&name);
+            clean_paths.push(wt);
+            merged_nodes.push(graphql_pr_node(next_pr, "MERGED", &name, "main", &head));
+            next_pr += 1;
+        }
+        for i in 0..5 {
+            let name = format!("open-{i}");
+            let wt = add_wt(&name);
+            protected_paths.push(wt);
+            open_nodes.push(graphql_pr_node(next_pr, "OPEN", &name, "main", &head));
+            next_pr += 1;
+        }
+        for i in 0..5 {
+            let name = format!("moved-{i}");
+            let wt = add_wt(&name);
+            protected_paths.push(wt);
+            merged_nodes.push(graphql_pr_node(
+                next_pr, "MERGED", &name, "main", other_head,
+            ));
+            next_pr += 1;
+        }
+        for i in 0..5 {
+            let name = format!("dirty-{i}");
+            let wt = add_wt(&name);
+            fs::write(wt.join("untracked"), "wip").unwrap();
+            protected_paths.push(wt);
+            merged_nodes.push(graphql_pr_node(next_pr, "MERGED", &name, "main", &head));
+            next_pr += 1;
+        }
+        for i in 0..4 {
+            let name = format!("occupied-{i}");
+            let wt = add_wt(&name);
+            occupied_views.push(wt.clone());
+            protected_paths.push(wt);
+            merged_nodes.push(graphql_pr_node(next_pr, "MERGED", &name, "main", &head));
+            next_pr += 1;
+        }
+        for i in 0..3 {
+            let name = format!("base-{i}");
+            let wt = add_wt(&name);
+            protected_paths.push(wt);
+            merged_nodes.push(graphql_pr_node(next_pr, "MERGED", &name, "main", &head));
+            next_pr += 1;
+            open_nodes.push(graphql_pr_node(
+                next_pr,
+                "OPEN",
+                &format!("child-{i}"),
+                &name,
+                &head,
+            ));
+            next_pr += 1;
+        }
+        assert_eq!(clean_paths.len() + protected_paths.len(), 150);
+
+        let transport = Arc::new(PruneGraphQlTransport {
+            calls: AtomicUsize::new(0),
+            open_pages: vec![graphql_pr_page(&open_nodes, false, None)],
+            merged_pages: vec![
+                graphql_pr_page(&merged_nodes[..100], true, Some("page-1")),
+                graphql_pr_page(&merged_nodes[100..], false, None),
+            ],
+        });
+        let repo = RepositoryName::parse("github.com", "o", "n").unwrap();
+        let source = MockPruneSource {
+            client: GitHubClient::new(
+                crate::github::client::BudgetConfig::default(),
+                transport.clone(),
+            ),
+            viewed: Some(ViewedRepository::for_test(repo, None, "main")),
+            viewed_calls: AtomicUsize::new(0),
+            default_calls: AtomicUsize::new(0),
+            pull_calls: AtomicUsize::new(0),
+            parent_open_calls: AtomicUsize::new(0),
+            based_calls: AtomicUsize::new(0),
+            fallback_pulls: HashMap::new(),
+            parent_open: HashMap::new(),
+        };
+        let make_occupied = || {
+            Ok(Occupied {
+                views: occupied_views.clone(),
+                agents: Vec::new(),
+                lunes: Vec::new(),
+            })
+        };
+        let main_dir = dir(repo_dir.to_str().unwrap());
+
+        let planned = plan_with(&main_dir, make_occupied, &source).unwrap();
+        let plan = planned.plan();
+        assert!(plan.unasked.is_empty(), "unasked: {:?}", plan.unasked);
+        assert_eq!(plan.goes.len(), 127);
+        assert_eq!(plan.kept.len(), 17);
+        assert_eq!(source.viewed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.default_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.pull_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.parent_open_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.based_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(source.client.snapshot().rate_limit_hits, 0);
+
+        let agreed = plan.deletes();
+        let pruned = deleted_as_agreed_with(&main_dir, &agreed, make_occupied, &source).unwrap();
+        let Pruned::Went(outcomes) = pruned else {
+            panic!("expected Pruned::Went, got {pruned:?}");
+        };
+        assert_eq!(outcomes.len(), 127);
+        assert!(
+            outcomes.iter().all(|o| o.came == Came::Gone),
+            "every agreed worktree must be deleted: {outcomes:?}"
+        );
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            3,
+            "second plan inside deleted_as_agreed must reuse cached PR snapshot"
+        );
+        assert!(source.client.snapshot().cache_hits >= 1);
+        assert_eq!(source.client.snapshot().rate_limit_hits, 0);
+        for gone in &clean_paths {
+            assert!(!gone.exists(), "{} must be deleted", gone.display());
+        }
+        for kept in &protected_paths {
+            assert!(kept.exists(), "{} must stay", kept.display());
+        }
+    }
+
+    #[test]
+    fn batch_prune_falls_back_for_fork_parent_and_old_merged_prs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repo_dir = scratch.join("main");
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repo_dir.to_str().unwrap()],
+        );
+        ran(&repo_dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let head = String::from_utf8(git::scratch(&repo_dir, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let add_wt = |name: &str| -> PathBuf {
+            let wt = scratch.join(name);
+            ran(
+                &repo_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    name,
+                    wt.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            wt
+        };
+        let open_parent_wt = add_wt("open-parent");
+        let merged_parent_wt = add_wt("merged-parent");
+        let old_merged_wt = add_wt("old-merged");
+
+        let mut merged_parent_pulled = pulled(Some("me"), &head);
+        merged_parent_pulled.head_name = "merged-parent".to_owned();
+        merged_parent_pulled.pull_request.page =
+            PullPage::parse("https://github.com/upstream/n/pull/40").unwrap();
+
+        let mut old_merged_pulled = pulled(Some("me"), &head);
+        old_merged_pulled.head_name = "old-merged".to_owned();
+        old_merged_pulled.pull_request.page =
+            PullPage::parse("https://github.com/o/n/pull/41").unwrap();
+
+        let transport = Arc::new(PruneGraphQlTransport {
+            calls: AtomicUsize::new(0),
+            open_pages: vec![graphql_pr_page(&[], false, None)],
+            merged_pages: vec![graphql_pr_page(
+                &[graphql_pr_node(1, "MERGED", "open-parent", "main", &head)],
+                true,
+                None,
+            )],
+        });
+        let own = RepositoryName::parse("github.com", "o", "n").unwrap();
+        let parent = RepositoryName::parse("github.com", "upstream", "n").unwrap();
+        let source = MockPruneSource {
+            client: GitHubClient::new(
+                crate::github::client::BudgetConfig::default(),
+                transport.clone(),
+            ),
+            viewed: Some(ViewedRepository::for_test(own, Some(parent), "main")),
+            viewed_calls: AtomicUsize::new(0),
+            default_calls: AtomicUsize::new(0),
+            pull_calls: AtomicUsize::new(0),
+            parent_open_calls: AtomicUsize::new(0),
+            based_calls: AtomicUsize::new(0),
+            fallback_pulls: HashMap::from([
+                ("merged-parent".to_owned(), merged_parent_pulled),
+                ("old-merged".to_owned(), old_merged_pulled),
+            ]),
+            parent_open: HashMap::from([("open-parent".to_owned(), PullNumber::of(10).unwrap())]),
+        };
+        let empty_occupied = || {
+            Ok(Occupied {
+                views: Vec::new(),
+                agents: Vec::new(),
+                lunes: Vec::new(),
+            })
+        };
+        let main_dir = dir(repo_dir.to_str().unwrap());
+
+        let planned = plan_with(&main_dir, empty_occupied, &source).unwrap();
+        let plan = planned.plan();
+        assert!(plan.unasked.is_empty(), "unasked: {:?}", plan.unasked);
+        assert_eq!(plan.kept.len(), 1);
+        assert_eq!(plan.kept[0].folder, open_parent_wt.to_str().unwrap());
+        assert_eq!(plan.kept[0].why, "!10 is open on its parent");
+
+        let goes_branches: BTreeSet<&str> = plan.goes.iter().map(|g| g.branch.as_str()).collect();
+        assert_eq!(
+            goes_branches,
+            BTreeSet::from(["merged-parent", "old-merged"])
+        );
+        assert_eq!(source.based_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.parent_open_calls.load(Ordering::SeqCst), 3);
+
+        let agreed = plan.deletes();
+        let pruned = deleted_as_agreed_with(&main_dir, &agreed, empty_occupied, &source).unwrap();
+        assert!(matches!(pruned, Pruned::Went(_)));
+        assert!(open_parent_wt.exists());
+        assert!(!merged_parent_wt.exists());
+        assert!(!old_merged_wt.exists());
     }
 }
