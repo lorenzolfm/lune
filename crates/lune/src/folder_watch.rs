@@ -198,9 +198,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use lune_waits::{eventually, goes_quiet, heard, never};
+    use lune_waits::{Span, eventually, goes_quiet, heard, through};
 
     use super::*;
+
+    const POLLS: Span = Span::of(POLL.saturating_mul(2));
 
     fn all(_: &Path) -> bool {
         true
@@ -227,7 +229,9 @@ mod tests {
             let _ = told.send(());
         };
         let watch = Watch::armed_by(arm, &[dir], all, changed).unwrap();
-        never("a quiet folder is told of", || polled.try_recv().ok());
+        through(POLLS, "a quiet folder is told of", || {
+            polled.try_recv().ok()
+        });
 
         let file = dir.join("file");
         fs::write(&file, "1").unwrap();
@@ -247,7 +251,9 @@ mod tests {
             polled.try_recv().ok()
         });
         fs::write(&file, "4").unwrap();
-        never("a watched folder is polled", || polled.try_recv().ok());
+        through(POLLS, "a watched folder is polled", || {
+            polled.try_recv().ok()
+        });
 
         drop(watch);
         eventually("a dropped watch lets its thread go", || {
