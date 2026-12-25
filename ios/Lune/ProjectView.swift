@@ -124,9 +124,12 @@ struct ProjectView: View {
             feedback: flowFeedback(failureTitle: FlowControlFeedback.updateFailureTitle)
         )
         .modifier(
-            StartHeldFlowAlert(worktree: $heldStartWorktree) { target, interactive, reason in
+            StartHeldFlowAlert(
+                machine: seat.machine,
+                worktree: $heldStartWorktree
+            ) { target, interactive, landHold in
                 performFlow(
-                    .start(interactive: interactive, landHold: .manual(reason: reason)),
+                    .start(interactive: interactive, landHold: landHold),
                     in: target
                 )
             }

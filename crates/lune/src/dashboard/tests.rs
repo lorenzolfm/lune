@@ -255,6 +255,8 @@ fn mock_fixture() -> Board {
                 awaiting_idle: None,
                 limit_resets_at: None,
                 up_next: None,
+                pending_land_hold: None,
+                land_after: None,
                 since: Some(now - Duration::from_mins(18)),
                 jump: view_jump(Machine::Local, 12, 13),
             },
@@ -271,6 +273,8 @@ fn mock_fixture() -> Board {
                 awaiting_idle: None,
                 limit_resets_at: None,
                 up_next: None,
+                pending_land_hold: None,
+                land_after: None,
                 since: Some(now - Duration::from_mins(2)),
                 jump: view_jump(Machine::Local, 14, 15),
             },
@@ -384,6 +388,8 @@ fn mock_fixture() -> Board {
                 awaiting_idle: None,
                 limit_resets_at: None,
                 up_next: None,
+                pending_land_hold: None,
+                land_after: None,
                 since: Some(now - Duration::from_mins(40)),
                 jump: wt_jump(mac.clone(), 44),
             },
@@ -400,6 +406,8 @@ fn mock_fixture() -> Board {
                 awaiting_idle: None,
                 limit_resets_at: None,
                 up_next: None,
+                pending_land_hold: None,
+                land_after: None,
                 since: Some(now - Duration::from_mins(6)),
                 jump: view_jump(mac.clone(), 40, 41),
             },
@@ -1167,6 +1175,8 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(600)),
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -1203,6 +1213,8 @@ fn a_paused_flow_that_needs_you_says_what_it_waits_for() {
         awaiting_idle: Some("current step is still ending".to_owned()),
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: None,
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -2042,6 +2054,8 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2085,6 +2099,8 @@ fn running_flow(name: &str, worktree: &str) -> FlowLine {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_mins(41)),
         jump: wt_jump(Machine::Local, 1),
     }
@@ -2208,6 +2224,8 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2233,6 +2251,8 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2257,6 +2277,67 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
 }
 
 #[test]
+fn dashboard_shows_pending_land_hold_and_land_after_on_active_flows_and_clips_narrowly() {
+    let manual_running = FlowLine {
+        name: "manual-hold".to_owned(),
+        place: place("lune", "manual-hold"),
+        pending_land_hold: Some("wait for QA signoff".to_owned()),
+        land_after: None,
+        ..running_flow("manual-hold", "manual-hold")
+    };
+    let after_running = FlowLine {
+        name: "stacked-pr".to_owned(),
+        place: place("lune", "stacked-pr"),
+        pending_land_hold: Some("lands after #1606".to_owned()),
+        land_after: Some("#1606".to_owned()),
+        ..running_flow("stacked-pr", "stacked-pr")
+    };
+    let paused_held = FlowLine {
+        name: "paused-hold".to_owned(),
+        place: place("lune", "paused-hold"),
+        status: FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: true,
+        },
+        pending_land_hold: Some("freeze window".to_owned()),
+        land_after: None,
+        ..running_flow("paused-hold", "paused-hold")
+    };
+    let done_held = FlowLine {
+        name: "done-hold".to_owned(),
+        place: place("lune", "done-hold"),
+        status: FlowStatus::PrOpen,
+        pending_land_hold: Some("lands after #99".to_owned()),
+        land_after: Some("#99".to_owned()),
+        ..running_flow("done-hold", "done-hold")
+    };
+
+    let board = board_single(
+        Vec::new(),
+        vec![manual_running, after_running, paused_held, done_held],
+        Vec::new(),
+    );
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+
+    let wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(wide.contains("hold: wait for QA signoff"), "{wide}");
+    assert!(wide.contains("lands after #1606"), "{wide}");
+    assert!(!wide.contains("hold: lands after #1606"), "{wide}");
+    assert!(wide.contains("hold: freeze window"), "{wide}");
+    assert!(wide.contains("lands after #99"), "{wide}");
+
+    let narrow = screen(&mut pane, 44, 32);
+    for line in &narrow {
+        assert!(line.chars().count() <= 44, "line overflowed: {line}");
+    }
+    let joined = narrow.join("\n");
+    assert!(joined.contains("manual-hold"), "{joined}");
+    assert!(joined.contains("stacked-pr"), "{joined}");
+}
+
+#[test]
 fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
     let quota_flow = FlowLine {
         harness: Some(Harness::ClaudeCode),
@@ -2275,6 +2356,8 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
         awaiting_idle: None,
         limit_resets_at: Some(wall() + Duration::from_secs(3600)),
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 10),
     };
@@ -2295,6 +2378,8 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(120)),
         jump: wt_jump(Machine::Local, 11),
     };
@@ -2906,6 +2991,8 @@ fn step_tracker_renders_distinct_stage_glyphs_under_colourless() {
         awaiting_idle: None,
         limit_resets_at: None,
         up_next: None,
+        pending_land_hold: None,
+        land_after: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 1),
     };

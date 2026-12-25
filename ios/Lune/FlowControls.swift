@@ -140,7 +140,7 @@ final class FlowControlCoordinator {
 
     func submitHoldEdit(
         of target: FlowControlTarget,
-        reason: String,
+        landHold: LandHold,
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
@@ -155,7 +155,7 @@ final class FlowControlCoordinator {
                 _ = try await luned.setFlowHold(
                     on: target.seat.machine,
                     worktree: target.seat.worktree,
-                    landHold: .manual(reason: reason)
+                    landHold: landHold
                 )
                 return Spoken("Updated land hold on \(target.worktreeName)")
             }

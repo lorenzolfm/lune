@@ -1505,6 +1505,27 @@ fn switch_cell(next: Option<FlowHarness>) -> String {
     next.map_or_else(String::new, |next| format!("  → {}", next.program()))
 }
 
+fn pending_hold_label(flow: &super::model::FlowLine) -> Option<String> {
+    if let Some(hold) = flow
+        .pending_land_hold
+        .as_deref()
+        .map(str::trim)
+        .filter(|hold| !hold.is_empty())
+    {
+        if flow.land_after.is_some() {
+            Some(hold.to_owned())
+        } else {
+            Some(format!("hold: {hold}"))
+        }
+    } else {
+        flow.land_after
+            .as_deref()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+            .map(|target| format!("lands after {target}"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FlowShed {
     Nothing,
@@ -1705,6 +1726,20 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                         if !clipped.is_empty() {
                             segs.push(Seg::new(format!(" · {clipped}"), mute()));
                         }
+                    }
+                }
+            } else if matches!(
+                item.status,
+                QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done
+            ) && let Some(pending) = pending_hold_label(item.flow)
+            {
+                let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+                let avail = inner.saturating_sub(used).saturating_sub(2);
+                if avail > 0 {
+                    let clipped = clip_width(&pending, avail);
+                    let clipped = clipped.trim_end();
+                    if !clipped.is_empty() {
+                        segs.push(Seg::new(format!("  {clipped}"), mute()));
                     }
                 }
             }

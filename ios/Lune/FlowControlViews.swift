@@ -163,36 +163,32 @@ private struct FlowHoldEditModifier: ViewModifier {
     let coordinator: FlowControlCoordinator
     let feedback: FlowControlFeedback
     @Environment(Luned.self) private var luned
-    @State private var holdReason = ""
 
     func body(content: Content) -> some View {
         content
-            .alert(
-                "Hold before land",
+            .sheet(
                 isPresented: Binding(
                     get: { coordinator.pendingHoldEdit != nil },
-                    set: {
-                        if !$0 {
+                    set: { if !$0 { coordinator.dismissHoldEdit() } }
+                )
+            ) {
+                if let target = coordinator.pendingHoldEdit {
+                    LandHoldSheet(
+                        title: "Hold before land",
+                        message: target.flow.holdEditMessage(worktree: target.worktreeName),
+                        submitLabel: "Save hold",
+                        machine: target.seat.machine,
+                        currentWorktree: target.seat.worktree,
+                        showsModePicker: false,
+                        onSubmit: { _, landHold in
+                            coordinator.submitHoldEdit(
+                                of: target, landHold: landHold, in: luned, feedback: feedback)
+                        },
+                        onCancel: {
                             coordinator.dismissHoldEdit()
-                            holdReason = ""
                         }
-                    }
-                ),
-                presenting: coordinator.pendingHoldEdit
-            ) { target in
-                TextField("Optional hold reason", text: $holdReason)
-                Button("Save hold") {
-                    let entered = holdReason
-                    holdReason = ""
-                    coordinator.submitHoldEdit(
-                        of: target, reason: entered, in: luned, feedback: feedback)
+                    )
                 }
-                Button("Cancel", role: .cancel) {
-                    holdReason = ""
-                    coordinator.dismissHoldEdit()
-                }
-            } message: { target in
-                Text(target.flow.holdEditMessage(worktree: target.worktreeName))
             }
     }
 }

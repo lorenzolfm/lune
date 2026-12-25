@@ -152,11 +152,27 @@ impl FlowPick {
     }
 
     #[must_use]
+    pub fn has_matches(&self, typed: &str) -> bool {
+        !self.matched(typed).is_empty()
+    }
+
+    #[must_use]
     pub fn lines(
         &self,
         typed: &str,
         width: usize,
         rows_max: usize,
+    ) -> (Vec<Line<'static>>, Spots<WorktreeId>) {
+        self.lines_with_focus(typed, width, rows_max, true)
+    }
+
+    #[must_use]
+    pub fn lines_with_focus(
+        &self,
+        typed: &str,
+        width: usize,
+        rows_max: usize,
+        focused: bool,
     ) -> (Vec<Line<'static>>, Spots<WorktreeId>) {
         let matched = self.matched(typed);
         let mut spots = Spots::default();
@@ -167,7 +183,7 @@ impl FlowPick {
         let drawn: Vec<Vec<Line<'static>>> = matched
             .iter()
             .enumerate()
-            .map(|(at, flow)| picked_lines(flow, at == lit, width))
+            .map(|(at, flow)| picked_lines(flow, focused && at == lit, width))
             .collect();
         let mut first = lit;
         let mut taken = drawn[lit].len();

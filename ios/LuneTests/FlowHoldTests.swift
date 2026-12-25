@@ -136,6 +136,18 @@ struct FlowHoldTests {
                 == "Pause feat before landing until released.")
     }
 
+    @Test func landAfterInputParsesPullRequestNumbersAndUrls() {
+        #expect(LandAfterInput.parse("#42") == .prNumber(number: 42))
+        #expect(LandAfterInput.parse(" #1606 ") == .prNumber(number: 1606))
+        #expect(LandAfterInput.parse("#0") == nil)
+        #expect(LandAfterInput.parse("#abc") == nil)
+        #expect(
+            LandAfterInput.parse("https://github.com/lorenzolfm/lune/pull/1606")
+                == .prUrl(url: "https://github.com/lorenzolfm/lune/pull/1606"))
+        #expect(LandAfterInput.parse("https://github.com/lorenzolfm/lune/issues/1606") == nil)
+        #expect(LandAfterInput.parse("not a target") == nil)
+    }
+
     @Test func onlyNumberedFlowsOfferQueueActionsAndBlockedOnesSayWhatTheyStartAfter() {
         let blocked = flow(state: .queued, upNext: 2, startAfter: "#42")
         #expect(blocked.startAfterLine == "Starts after #42")

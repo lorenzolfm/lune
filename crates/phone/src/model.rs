@@ -432,9 +432,17 @@ pub struct Flow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum LandAfterTarget {
+    Worktree { id: u64 },
+    PrNumber { number: u32 },
+    PrUrl { url: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum LandHold {
     Unheld,
     Manual { reason: Option<String> },
+    LandAfter { target: LandAfterTarget },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
