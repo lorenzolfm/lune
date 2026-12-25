@@ -1352,6 +1352,7 @@ mod tests {
 
     #[test]
     fn a_project_past_the_stored_limit_is_refused_and_runs_carry_their_zone() {
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
         let (mut actor, _core_rx) = test_actor();
         let dir = tempfile::tempdir().unwrap();
         let now = utc_time(2026, 3, 10, 8, 0, 0);
@@ -1366,7 +1367,7 @@ mod tests {
                         preset: Preset::Daily,
                         at_time: Some(TimeOfDay::new(9, 0).unwrap()),
                     },
-                    timezone: "America/New_York".to_owned(),
+                    timezone: ny.to_owned(),
                     precheck: Some("exit 1".to_owned()),
                     precheck_timeout_secs: Some(5),
                     session_mode: SessionMode::Fresh,
@@ -1390,20 +1391,14 @@ mod tests {
         ));
 
         let ran = actor.run_now("valid-job", now, false).unwrap();
-        assert_eq!(
-            ran.run.unwrap().timezone.as_deref(),
-            Some("America/New_York")
-        );
+        assert_eq!(ran.run.unwrap().timezone.as_deref(), Some(ny));
 
         let shown = actor.show("valid-job").unwrap();
         assert_eq!(shown.total_runs, Some(1));
-        assert_eq!(
-            shown.recent_runs[0].timezone.as_deref(),
-            Some("America/New_York")
-        );
+        assert_eq!(shown.recent_runs[0].timezone.as_deref(), Some(ny));
 
         let listed = actor.list_runs(Some("valid-job"), 10).unwrap();
-        assert_eq!(listed.runs[0].timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(listed.runs[0].timezone.as_deref(), Some(ny));
         assert_eq!(actor.list_runs(None, 10).unwrap(), listed);
     }
 

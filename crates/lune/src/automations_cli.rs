@@ -1010,6 +1010,7 @@ mod tests {
 
     #[test]
     fn formats_job_and_run_timestamps_in_job_timezone_with_explicit_offset() {
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
         let at = tz::unix_secs_to_system_time(1_768_485_600);
         let ts = prost_types::Timestamp::from(at);
         let job = AutomationJob {
@@ -1018,7 +1019,7 @@ mod tests {
             project: "/repos/lune".to_owned(),
             prompt: "check".to_owned(),
             schedule: build_schedule(Some(CliPreset::Daily), None, None, Some("09:00")).unwrap(),
-            timezone: "America/New_York".to_owned(),
+            timezone: ny.to_owned(),
             precheck: None,
             precheck_timeout_secs: 30,
             session_mode: AutomationSessionMode::Fresh.into(),
@@ -1051,10 +1052,10 @@ mod tests {
             summary: Some("all green".to_owned()),
             error: None,
             precheck_exit_code: None,
-            timezone: Some("America/New_York".to_owned()),
+            timezone: Some(ny.to_owned()),
         };
 
-        let expected_local = tz::format_in_zone(at, "America/New_York");
+        let expected_local = tz::format_in_zone(at, ny);
         assert_eq!(expected_local, "2026-01-15T09:00:00-05:00");
 
         let job_line = format_job_line(&job);
