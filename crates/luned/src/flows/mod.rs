@@ -448,9 +448,16 @@ struct PendingGitHubRetry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionOut {
+    Awaited { resumed: Option<SessionId> },
+    Settled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StepRunFiles {
     stamp: StepStamp,
     files: ops::StepFiles,
+    session: SessionOut,
     prior_text_outs: Vec<PathBuf>,
     output_view: Option<ViewId>,
 }
@@ -790,9 +797,7 @@ impl Actor {
             last_push_generation: BTreeMap::new(),
             next_generation: NonZeroU64::MIN,
             steps_opened_count: 0,
-            session_files: BTreeMap::new(),
             failure_files: BTreeMap::new(),
-            delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
             stop_files: BTreeMap::new(),
             step_openings: Tracked::default(),
@@ -986,9 +991,7 @@ struct Actor {
     last_push_generation: BTreeMap<WorktreeId, NonZeroU64>,
     next_generation: NonZeroU64,
     steps_opened_count: u64,
-    session_files: BTreeMap<WorktreeId, PathBuf>,
     failure_files: BTreeMap<WorktreeId, PathBuf>,
-    delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, StepRunFiles>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
     step_openings: Tracked<BTreeMap<WorktreeId, StepOpening>>,
@@ -1867,9 +1870,7 @@ impl Actor {
 
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
         self.let_go_of_ship_step(worktree);
-        self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
-        self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
             store::remove_run_files(&files.prior_text_outs);
             store::remove_run_files(&files.files.transient());
@@ -1878,9 +1879,7 @@ impl Actor {
 
     fn cleanup_step_files_keeping_text(&mut self, worktree: WorktreeId) -> Vec<PathBuf> {
         self.let_go_of_ship_step(worktree);
-        self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
-        self.delivered_sessions.remove(&worktree);
         let Some(files) = self.step_files.remove(&worktree) else {
             return Vec::new();
         };
@@ -3123,7 +3122,6 @@ impl Actor {
                 }
                 let worktrees = &self.worktrees;
                 self.stop_files.retain(|id, _| worktrees.holds(*id));
-                self.delivered_sessions.retain(|id, _| worktrees.holds(*id));
                 let retain_effects = self
                     .registry
                     .change()
@@ -3139,7 +3137,6 @@ impl Actor {
                 self.generation_cells.retain(|id, _| worktrees.holds(*id));
                 self.last_push_generation
                     .retain(|id, _| worktrees.holds(*id));
-                self.session_files.retain(|id, _| worktrees.holds(*id));
                 self.failure_files.retain(|id, _| worktrees.holds(*id));
                 self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
                 self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
@@ -3924,36 +3921,40 @@ impl Actor {
     }
 
     fn read_session_file_for(&mut self, worktree: WorktreeId) {
-        if !self.session_files.contains_key(&worktree) {
-            return;
-        }
-        let Some(run) = self.registry.get(worktree) else {
+        let Some(view) = self.registry.get(worktree).and_then(FlowRun::active_view) else {
             return;
         };
-        if self.delivered_sessions.contains_key(&worktree) || run.resume_session().is_some() {
-            self.session_files.remove(&worktree);
-            return;
-        }
-        let Some(view) = run.active_view() else {
+        let Some(step) = self.step_files.get_mut(&worktree) else {
             return;
         };
-        let Some(path) = self.session_files.get(&worktree).cloned() else {
+        let SessionOut::Awaited { resumed } = &step.session else {
             return;
         };
         #[cfg(test)]
         self.session_file_reads
             .set(self.session_file_reads.get() + 1);
-        let session_id = match store::read_session_out(&path) {
-            Ok(Some(id)) => id,
+        let read = match store::read_session_out(&step.files.session_out) {
             Ok(None) => return,
+            Ok(Some(id)) if resumed.as_ref() == Some(&id) => return,
+            Ok(Some(id)) => Ok(id),
+            Err(why) => Err(why),
+        };
+        step.session = SessionOut::Settled;
+        let session_id = match read {
+            Ok(id) => id,
             Err(why) => {
                 self.say(worktree, &format!("unreadable session file: {why}"));
-                self.session_files.remove(&worktree);
                 return;
             }
         };
-        self.session_files.remove(&worktree);
-        self.delivered_sessions.insert(worktree, session_id.clone());
+        if self
+            .registry
+            .get(worktree)
+            .and_then(FlowRun::resume_session)
+            == Some(&session_id)
+        {
+            return;
+        }
         let effects = self.registry.change().handle(
             worktree,
             FlowEvent::SessionCaptured {
@@ -4820,8 +4821,7 @@ impl Actor {
             let generation = self.current_generation(worktree);
             let previous = self.selector_check_in_flight.insert(worktree, generation);
             assert!(previous.is_none());
-            let previous_check = self.last_selector_check.insert(worktree, now);
-            dispatched.push((worktree, previous_check));
+            dispatched.push(worktree);
             tasks.push((worktree, generation, dir));
         }
         let tx = worker_tx.clone();
@@ -4845,23 +4845,21 @@ impl Actor {
                     }
                 }
             });
-        if let Err(error) = spawned {
-            log::say(&format!("could not spawn selector check worker: {error}"));
-            for (worktree, previous_check) in dispatched {
-                self.selector_check_in_flight.remove(&worktree);
-                match previous_check {
-                    Some(previous) => {
-                        self.last_selector_check.insert(worktree, previous);
-                    }
-                    None => {
-                        self.last_selector_check.remove(&worktree);
-                    }
+        match spawned {
+            Ok(_) => {
+                #[cfg(test)]
+                self.selector_check_dispatches
+                    .set(self.selector_check_dispatches.get() + 1);
+                for worktree in dispatched {
+                    self.last_selector_check.insert(worktree, now);
                 }
             }
-        } else {
-            #[cfg(test)]
-            self.selector_check_dispatches
-                .set(self.selector_check_dispatches.get() + 1);
+            Err(error) => {
+                log::say(&format!("could not spawn selector check worker: {error}"));
+                for worktree in dispatched {
+                    self.selector_check_in_flight.remove(&worktree);
+                }
+            }
         }
     }
 
@@ -5726,6 +5724,9 @@ impl Actor {
         let run_files = StepRunFiles {
             stamp: stamp.clone(),
             files: files.clone(),
+            session: SessionOut::Awaited {
+                resumed: runner.resumed_session().cloned(),
+            },
             prior_text_outs,
             output_view: None,
         };
@@ -5745,8 +5746,6 @@ impl Actor {
             "the step's report file goes when its step files go"
         );
         assert!(self.step_files.insert(worktree, run_files).is_none());
-        self.session_files
-            .insert(worktree, files.session_out.clone());
         self.failure_files
             .insert(worktree, files.failure_out.clone());
         self.stop_files.insert(worktree, files.stop.clone());
@@ -6859,6 +6858,20 @@ mod tests {
             let file = self.actor.ship_exit_file(wt(1), view).unwrap();
             fs::write(file, serde_json::to_string(&exit).unwrap()).unwrap();
             assert!(self.actor.heard_ship_steps(Instant::now(), &self.worker_tx));
+        }
+
+        fn session_out(&self) -> PathBuf {
+            let step = self.actor.step_files.get(&wt(1)).unwrap();
+            step.files.session_out.clone()
+        }
+
+        fn session_settled(&self) -> bool {
+            self.actor.step_files.get(&wt(1)).unwrap().session == SessionOut::Settled
+        }
+
+        fn held_session(&self) -> Option<&str> {
+            let run = self.actor.registry.get(wt(1)).unwrap();
+            run.resume_session().map(SessionId::as_str)
         }
 
         fn capture_a_session(&mut self, step_view: ViewId) {
@@ -12714,9 +12727,17 @@ mod tests {
                     .registry
                     .change()
                     .handle(wt(id), FlowEvent::ViewOpened { view }, t0 + id);
-            let session_path = session_dir.path().join(format!("session-{id}.id"));
-            fs::write(&session_path, format!("sess-{id}\n")).unwrap();
-            h.actor.session_files.insert(wt(id), session_path);
+            let stamp = store::step_stamp(std::process::id(), wt(id), id);
+            let files = ops::StepFiles::in_run_dir(session_dir.path(), &stamp, false);
+            fs::write(&files.session_out, format!("sess-{id}\n")).unwrap();
+            let step = StepRunFiles {
+                stamp,
+                files,
+                session: SessionOut::Awaited { resumed: None },
+                prior_text_outs: Vec::new(),
+                output_view: None,
+            };
+            assert!(h.actor.step_files.insert(wt(id), step).is_none());
             h.actor.read_session_file_for(wt(id));
             assert_eq!(
                 h.actor
@@ -12800,22 +12821,15 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
-        let session_path = h.actor.session_files.get(&wt(1)).unwrap().clone();
-        assert!(h.actor.step_files.contains_key(&wt(1)));
+        let session_path = h.session_out();
 
         h.actor.session_file_reads.set(0);
         let now = Instant::now();
         let t0 = unix_now_secs();
         h.actor.sweep_at(now, t0, &h.worker_tx);
         assert_eq!(h.actor.session_file_reads.get(), 1);
-        assert!(h.actor.session_files.contains_key(&wt(1)));
-        assert_eq!(
-            h.actor
-                .registry
-                .get(wt(1))
-                .and_then(FlowRun::resume_session),
-            None
-        );
+        assert!(!h.session_settled());
+        assert_eq!(h.held_session(), None);
         if h.actor.trust_check_in_flight.contains_key(&wt(1)) {
             let done = h.next_worker_done();
             assert!(matches!(done.report, WorkerReport::TrustCheck(_)));
@@ -12825,16 +12839,8 @@ mod tests {
         fs::write(&session_path, "sess-step-1\n").unwrap();
         h.actor.sweep_at(now + FLOW_SWEEP, t0 + 2, &h.worker_tx);
         assert_eq!(h.actor.session_file_reads.get(), 2);
-        assert!(!h.actor.session_files.contains_key(&wt(1)));
-        assert!(h.actor.step_files.contains_key(&wt(1)));
-        assert_eq!(
-            h.actor
-                .registry
-                .get(wt(1))
-                .and_then(FlowRun::resume_session)
-                .map(SessionId::as_str),
-            Some("sess-step-1")
-        );
+        assert!(h.session_settled());
+        assert_eq!(h.held_session(), Some("sess-step-1"));
 
         for tick in 2..=6u32 {
             h.actor.sweep_at(
@@ -12846,8 +12852,7 @@ mod tests {
         assert_eq!(h.actor.session_file_reads.get(), 2);
 
         h.step_ended(step_view, TerminalExit::Code(1));
-        assert!(h.actor.step_files.contains_key(&wt(1)));
-        assert!(!h.actor.session_files.contains_key(&wt(1)));
+        assert!(h.session_settled());
         while let Ok(done) = h.worker_rx.try_recv() {
             h.actor.handle_worker_done(done, &h.worker_tx);
         }
@@ -12857,20 +12862,13 @@ mod tests {
             .unwrap();
         let retry_view = h.open_the_step();
         assert!(!session_path.exists());
-        let retry_session_path = h.actor.session_files.get(&wt(1)).unwrap().clone();
+        let retry_session_path = h.session_out();
         assert_ne!(retry_session_path, session_path);
         fs::write(&retry_session_path, "sess-step-2\n").unwrap();
         h.step_ended(retry_view, TerminalExit::Code(1));
         assert_eq!(h.actor.session_file_reads.get(), 3);
-        assert!(!h.actor.session_files.contains_key(&wt(1)));
-        assert_eq!(
-            h.actor
-                .registry
-                .get(wt(1))
-                .and_then(FlowRun::resume_session)
-                .map(SessionId::as_str),
-            Some("sess-step-2")
-        );
+        assert!(h.session_settled());
+        assert_eq!(h.held_session(), Some("sess-step-2"));
         while let Ok(done) = h.worker_rx.try_recv() {
             h.actor.handle_worker_done(done, &h.worker_tx);
         }
@@ -12880,33 +12878,47 @@ mod tests {
             .unwrap();
         let _third_view = h.open_the_step();
         assert!(!retry_session_path.exists());
-        let third_session_path = h.actor.session_files.get(&wt(1)).unwrap().clone();
+        let third_session_path = h.session_out();
         fs::write(&third_session_path, "sess-step-3\n").unwrap();
         h.actor
             .sweep_at(now + FLOW_SWEEP * 7, t0 + 14, &h.worker_tx);
         assert_eq!(h.actor.session_file_reads.get(), 4);
-        assert!(!h.actor.session_files.contains_key(&wt(1)));
-        assert_eq!(
-            h.actor
-                .registry
-                .get(wt(1))
-                .and_then(FlowRun::resume_session)
-                .map(SessionId::as_str),
-            Some("sess-step-3")
-        );
+        assert!(h.session_settled());
+        assert_eq!(h.held_session(), Some("sess-step-3"));
+    }
 
-        let extra_path = h
-            .actor
-            .step_files
-            .get(&wt(1))
-            .unwrap()
-            .files
-            .session_out
-            .clone();
-        h.actor.session_files.insert(wt(1), extra_path);
-        h.actor.read_session_file_for(wt(1));
-        assert_eq!(h.actor.session_file_reads.get(), 4);
-        assert!(!h.actor.session_files.contains_key(&wt(1)));
+    #[test]
+    fn a_resumed_step_keeps_the_session_its_stream_moves_to() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let first_view = h.open_the_step();
+        fs::write(h.session_out(), "sess-first\n").unwrap();
+        h.step_ended(first_view, TerminalExit::Code(1));
+        assert_eq!(h.held_session(), Some("sess-first"));
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        let view = h.open_the_step();
+        assert_eq!(h.held_session(), Some("sess-first"));
+        let now = Instant::now();
+        let t0 = unix_now_secs();
+        h.actor.sweep_at(now, t0, &h.worker_tx);
+        fs::write(h.session_out(), "sess-first\n").unwrap();
+        h.actor.sweep_at(now + FLOW_SWEEP, t0 + 2, &h.worker_tx);
+        assert_eq!(h.held_session(), Some("sess-first"));
+
+        let said = Command::AgentSessions(BTreeMap::from([(view, "sess-said".to_owned())]));
+        h.actor.handle_command(said, &h.worker_tx);
+        h.actor.sweep_at(now + FLOW_SWEEP * 2, t0 + 4, &h.worker_tx);
+        assert_eq!(h.held_session(), Some("sess-said"));
+        assert!(!h.session_settled());
+
+        fs::write(h.session_out(), "sess-moved\n").unwrap();
+        h.actor.sweep_at(now + FLOW_SWEEP * 3, t0 + 6, &h.worker_tx);
+        assert_eq!(h.held_session(), Some("sess-moved"));
+        assert!(h.session_settled());
     }
 
     #[test]
