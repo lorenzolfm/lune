@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -259,21 +260,163 @@ fn policy() -> &'static ReviewGuardPolicy {
     })
 }
 
+#[derive(Debug)]
+pub enum ReviewGuardError {
+    InvalidGuardDir(PathBuf),
+    EmptyWorktreePath,
+    CurrentDir(io::Error),
+    NonUtf8Path(PathBuf),
+    Canonicalize { path: PathBuf, source: io::Error },
+    NonUtf8CanonicalPath(PathBuf),
+    FilesystemRootWorktree,
+    WorktreeSnapshot(String),
+    CurrentExe(io::Error),
+    AllocateGuardDir(PathBuf),
+    CreateGuardDir { path: PathBuf, source: io::Error },
+    Io { path: PathBuf, source: io::Error },
+    PathTooLong { max: usize, program: Option<String> },
+    JoinPaths(std::env::JoinPathsError),
+    UnsafeRulePath { harness: &'static str, path: String },
+    CanonicalizeShimDir { path: PathBuf, source: io::Error },
+    PathUnset { program: String },
+    ProgramNotFound { program: String },
+    NonUtf8Argument { context: &'static str },
+    TooManyArguments { tool: GuardedTool, max: usize },
+    GitRefused(String),
+    GhRefused(String),
+}
+
+impl fmt::Display for ReviewGuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGuardDir(path) => write!(
+                f,
+                "review-only guard: shim directory {} must be a non-empty absolute path",
+                path.display()
+            ),
+            Self::EmptyWorktreePath => {
+                f.write_str("review-only guard requires a non-empty worktree path")
+            }
+            Self::CurrentDir(source) => {
+                write!(f, "review-only guard could not read cwd: {source}")
+            }
+            Self::NonUtf8Path(path) => {
+                write!(f, "review-only guard: {} is not UTF-8", path.display())
+            }
+            Self::Canonicalize { path, source } => write!(
+                f,
+                "review-only guard could not canonicalize {}: {source}",
+                path.display()
+            ),
+            Self::NonUtf8CanonicalPath(path) => write!(
+                f,
+                "review-only guard: canonical path {} is not UTF-8",
+                path.display()
+            ),
+            Self::FilesystemRootWorktree => {
+                f.write_str("review-only step refused: worktree path cannot be filesystem root")
+            }
+            Self::WorktreeSnapshot(message) => f.write_str(message),
+            Self::CurrentExe(source) => {
+                write!(f, "review-only guard could not locate lune: {source}")
+            }
+            Self::AllocateGuardDir(base) => write!(
+                f,
+                "review-only guard could not allocate a temporary folder under {}",
+                base.display()
+            ),
+            Self::CreateGuardDir { path, source } => write!(
+                f,
+                "review-only guard could not create {}: {source}",
+                path.display()
+            ),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::PathTooLong {
+                max,
+                program: Some(program),
+            } => write!(
+                f,
+                "review-only guard: PATH exceeds {max} entries while locating `{program}`"
+            ),
+            Self::PathTooLong { max, program: None } => {
+                write!(f, "review-only guard: PATH exceeds {max} entries")
+            }
+            Self::JoinPaths(source) => {
+                write!(f, "review-only guard could not construct PATH: {source}")
+            }
+            Self::UnsafeRulePath { harness, path } => write!(
+                f,
+                "review-only step refused on {harness}: worktree path {path:?} cannot be safely encoded in deny rules"
+            ),
+            Self::CanonicalizeShimDir { path, source } => write!(
+                f,
+                "review-only guard could not canonicalize shim directory {}: {source}",
+                path.display()
+            ),
+            Self::PathUnset { program } => write!(
+                f,
+                "review-only guard: PATH is unset; could not find real `{program}`"
+            ),
+            Self::ProgramNotFound { program } => write!(
+                f,
+                "review-only guard: could not find real `{program}` on PATH"
+            ),
+            Self::NonUtf8Argument { context } => {
+                write!(f, "review-only step: non-UTF-8 {context} is not allowed")
+            }
+            Self::TooManyArguments { tool, max } => write!(
+                f,
+                "review-only step: {} invocation exceeds {max} arguments",
+                tool.program()
+            ),
+            Self::GitRefused(reason) | Self::GhRefused(reason) => {
+                write!(f, "review-only step: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReviewGuardError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CurrentDir(source)
+            | Self::Canonicalize { source, .. }
+            | Self::CurrentExe(source)
+            | Self::CreateGuardDir { source, .. }
+            | Self::Io { source, .. }
+            | Self::CanonicalizeShimDir { source, .. } => Some(source),
+            Self::JoinPaths(source) => Some(source),
+            Self::InvalidGuardDir(_)
+            | Self::EmptyWorktreePath
+            | Self::NonUtf8Path(_)
+            | Self::NonUtf8CanonicalPath(_)
+            | Self::FilesystemRootWorktree
+            | Self::WorktreeSnapshot(_)
+            | Self::AllocateGuardDir(_)
+            | Self::PathTooLong { .. }
+            | Self::UnsafeRulePath { .. }
+            | Self::PathUnset { .. }
+            | Self::ProgramNotFound { .. }
+            | Self::NonUtf8Argument { .. }
+            | Self::TooManyArguments { .. }
+            | Self::GitRefused(_)
+            | Self::GhRefused(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardDir(PathBuf);
 
 impl GuardDir {
-    pub fn parse(path: PathBuf) -> Result<Self, String> {
+    pub fn parse(path: PathBuf) -> Result<Self, ReviewGuardError> {
         if path.as_os_str().is_empty() || !path.is_absolute() {
-            return Err(format!(
-                "review-only guard: shim directory {} must be a non-empty absolute path",
-                path.display()
-            ));
+            return Err(ReviewGuardError::InvalidGuardDir(path));
         }
         Ok(Self(path))
     }
 
-    pub fn parse_str(raw: &str) -> Result<Self, String> {
+    pub fn parse_str(raw: &str) -> Result<Self, ReviewGuardError> {
         Self::parse(PathBuf::from(raw))
     }
 
@@ -290,38 +433,32 @@ struct WorktreeRoots {
 }
 
 impl WorktreeRoots {
-    fn resolve(worktree: &Path) -> Result<Self, String> {
+    fn resolve(worktree: &Path) -> Result<Self, ReviewGuardError> {
         if worktree.as_os_str().is_empty() {
-            return Err("review-only guard requires a non-empty worktree path".to_owned());
+            return Err(ReviewGuardError::EmptyWorktreePath);
         }
         let absolute = if worktree.is_absolute() {
             worktree.to_path_buf()
         } else {
             std::env::current_dir()
-                .map_err(|error| format!("review-only guard could not read cwd: {error}"))?
+                .map_err(ReviewGuardError::CurrentDir)?
                 .join(worktree)
         };
         let primary = absolute
             .to_str()
-            .ok_or_else(|| format!("review-only guard: {} is not UTF-8", absolute.display()))?
+            .ok_or_else(|| ReviewGuardError::NonUtf8Path(absolute.clone()))?
             .to_owned();
-        let canonical_buf = fs::canonicalize(&absolute).map_err(|error| {
-            format!(
-                "review-only guard could not canonicalize {}: {error}",
-                absolute.display()
-            )
-        })?;
-        let canonical_str = canonical_buf.to_str().ok_or_else(|| {
-            format!(
-                "review-only guard: canonical path {} is not UTF-8",
-                canonical_buf.display()
-            )
-        })?;
+        let canonical_buf =
+            fs::canonicalize(&absolute).map_err(|source| ReviewGuardError::Canonicalize {
+                path: absolute,
+                source,
+            })?;
+        let canonical_str = canonical_buf
+            .to_str()
+            .ok_or_else(|| ReviewGuardError::NonUtf8CanonicalPath(canonical_buf.clone()))?;
         for root in [primary.as_str(), canonical_str] {
             if root.trim_end_matches('/').is_empty() {
-                return Err(
-                    "review-only step refused: worktree path cannot be filesystem root".to_owned(),
-                );
+                return Err(ReviewGuardError::FilesystemRootWorktree);
             }
         }
         let canonical = (canonical_str != primary).then(|| canonical_str.to_owned());
@@ -394,17 +531,18 @@ impl Drop for ReviewGuard {
 }
 
 impl ReviewGuard {
-    pub fn prepare(harness: StepHarness, worktree: &Path) -> Result<Self, String> {
+    pub fn prepare(harness: StepHarness, worktree: &Path) -> Result<Self, ReviewGuardError> {
         let roots = WorktreeRoots::resolve(worktree)?;
-        let snapshot = ReviewWorktreeSnapshot::capture(worktree)?.map(Box::new);
-        let executable = std::env::current_exe()
-            .map_err(|error| format!("review-only guard could not locate lune: {error}"))?;
+        let snapshot = ReviewWorktreeSnapshot::capture(worktree)
+            .map_err(ReviewGuardError::WorktreeSnapshot)?
+            .map(Box::new);
+        let executable = std::env::current_exe().map_err(ReviewGuardError::CurrentExe)?;
         let executable_path = executable
             .to_str()
-            .ok_or_else(|| format!("review-only guard: {} is not UTF-8", executable.display()))?;
+            .ok_or_else(|| ReviewGuardError::NonUtf8Path(executable.clone()))?;
         let guard_dir = make_guard_dir()?;
 
-        let setup = (|| -> Result<(OsString, HarnessGuard), String> {
+        let setup = (|| -> Result<(OsString, HarnessGuard), ReviewGuardError> {
             let shim_path = build_shim_path(&guard_dir)?;
             write_tool_shim(&guard_dir, GuardedTool::Git, executable_path)?;
             write_tool_shim(&guard_dir, GuardedTool::Gh, executable_path)?;
@@ -418,8 +556,10 @@ impl ReviewGuard {
                 StepHarness::Pi => {
                     let source = pi_review_extension_source_for_roots(&roots);
                     let extension_path = guard_dir.as_path().join("review-guard.ts");
-                    fs::write(&extension_path, source)
-                        .map_err(|error| format!("{}: {error}", extension_path.display()))?;
+                    fs::write(&extension_path, source).map_err(|source| ReviewGuardError::Io {
+                        path: extension_path.clone(),
+                        source,
+                    })?;
                     HarnessGuard::Pi { extension_path }
                 }
                 StepHarness::Codex => HarnessGuard::Codex,
@@ -499,43 +639,45 @@ impl ReviewGuard {
         scrub_dangerous_env(command, policy());
     }
 
-    pub fn verify_worktree_unchanged(&self) -> Result<(), String> {
+    pub fn verify_worktree_unchanged(&self) -> Result<(), ReviewGuardError> {
         match &self.snapshot {
-            Some(snapshot) => snapshot.verify_unchanged(),
+            Some(snapshot) => snapshot
+                .verify_unchanged()
+                .map_err(ReviewGuardError::WorktreeSnapshot),
             None => Ok(()),
         }
     }
 }
 
-pub fn claude_disallowed_tools(worktree: &Path) -> Result<String, String> {
+pub fn claude_disallowed_tools(worktree: &Path) -> Result<String, ReviewGuardError> {
     let roots = WorktreeRoots::resolve(worktree)?;
     claude_disallowed_tools_for_roots(&roots)
 }
 
-pub fn agy_review_settings(worktree: &Path) -> Result<String, String> {
+pub fn agy_review_settings(worktree: &Path) -> Result<String, ReviewGuardError> {
     let roots = WorktreeRoots::resolve(worktree)?;
     agy_review_settings_for_roots(&roots)
 }
 
-pub fn pi_review_extension_source(worktree: &Path) -> Result<String, String> {
+pub fn pi_review_extension_source(worktree: &Path) -> Result<String, ReviewGuardError> {
     let roots = WorktreeRoots::resolve(worktree)?;
     Ok(pi_review_extension_source_for_roots(&roots))
 }
 
-fn build_shim_path(guard_dir: &GuardDir) -> Result<OsString, String> {
+fn build_shim_path(guard_dir: &GuardDir) -> Result<OsString, ReviewGuardError> {
     let mut entries = vec![guard_dir.as_path().to_path_buf()];
     if let Some(existing) = std::env::var_os("PATH") {
         for entry in std::env::split_paths(&existing) {
             if entries.len() >= PATH_ENTRIES_MAX {
-                return Err(format!(
-                    "review-only guard: PATH exceeds {PATH_ENTRIES_MAX} entries"
-                ));
+                return Err(ReviewGuardError::PathTooLong {
+                    max: PATH_ENTRIES_MAX,
+                    program: None,
+                });
             }
             entries.push(entry);
         }
     }
-    let joined = std::env::join_paths(&entries)
-        .map_err(|error| format!("review-only guard could not construct PATH: {error}"))?;
+    let joined = std::env::join_paths(&entries).map_err(ReviewGuardError::JoinPaths)?;
     assert!(!joined.is_empty());
     Ok(joined)
 }
@@ -546,7 +688,7 @@ enum RulePathHarness {
     Agy,
 }
 
-fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), String> {
+fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), ReviewGuardError> {
     let (label, invalid_extra) = match harness {
         RulePathHarness::Claude => (
             "claude",
@@ -565,14 +707,15 @@ fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), String
         || path.contains(')')
         || invalid_extra;
     if invalid {
-        return Err(format!(
-            "review-only step refused on {label}: worktree path {path:?} cannot be safely encoded in deny rules"
-        ));
+        return Err(ReviewGuardError::UnsafeRulePath {
+            harness: label,
+            path: path.to_owned(),
+        });
     }
     Ok(())
 }
 
-fn claude_disallowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
+fn claude_disallowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, ReviewGuardError> {
     let root_list = roots.as_vec();
     let expected_count =
         CLAUDE_BASE_DISALLOWED_TOOLS.len() + CLAUDE_EXTRA_GH_API_DISALLOWED.len() + root_list.len();
@@ -598,7 +741,7 @@ fn claude_disallowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, St
     Ok(rules.join(","))
 }
 
-fn agy_review_settings_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
+fn agy_review_settings_for_roots(roots: &WorktreeRoots) -> Result<String, ReviewGuardError> {
     let root_list = roots.as_vec();
     let expected_count = root_list.len() + AGY_DENIED_COMMANDS.len();
     let mut deny = Vec::with_capacity(expected_count);
@@ -646,7 +789,7 @@ fn pi_review_extension_source_for_roots(roots: &WorktreeRoots) -> String {
     rendered
 }
 
-fn make_guard_dir() -> Result<GuardDir, String> {
+fn make_guard_dir() -> Result<GuardDir, ReviewGuardError> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
     for _ in 0..GUARD_DIR_ATTEMPTS_MAX {
@@ -660,18 +803,15 @@ fn make_guard_dir() -> Result<GuardDir, String> {
                 return GuardDir::parse(candidate);
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(format!(
-                    "review-only guard could not create {}: {error}",
-                    candidate.display()
-                ));
+            Err(source) => {
+                return Err(ReviewGuardError::CreateGuardDir {
+                    path: candidate,
+                    source,
+                });
             }
         }
     }
-    Err(format!(
-        "review-only guard could not allocate a temporary folder under {}",
-        base.display()
-    ))
+    Err(ReviewGuardError::AllocateGuardDir(base))
 }
 
 fn shell_single_quote(raw: &str) -> String {
@@ -695,15 +835,13 @@ fn write_tool_shim(
     guard_dir: &GuardDir,
     tool: GuardedTool,
     executable_path: &str,
-) -> Result<(), String> {
+) -> Result<(), ReviewGuardError> {
     assert_ne!(executable_path, "");
     assert!(!executable_path.contains('\0'));
-    let guard_dir_str = guard_dir.as_path().to_str().ok_or_else(|| {
-        format!(
-            "review-only guard: {} is not UTF-8",
-            guard_dir.as_path().display()
-        )
-    })?;
+    let guard_dir_str = guard_dir
+        .as_path()
+        .to_str()
+        .ok_or_else(|| ReviewGuardError::NonUtf8Path(guard_dir.as_path().to_path_buf()))?;
     let path = guard_dir.as_path().join(tool.program());
     let script = format!(
         "#!/bin/sh\nexec {} _review-guard --shim-dir {} {} -- \"$@\"\n",
@@ -711,9 +849,16 @@ fn write_tool_shim(
         shell_single_quote(guard_dir_str),
         tool.program()
     );
-    fs::write(&path, script).map_err(|error| format!("{}: {error}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    fs::write(&path, script).map_err(|source| ReviewGuardError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+        ReviewGuardError::Io {
+            path: path.clone(),
+            source,
+        }
+    })?;
     assert!(is_executable_file(&path));
     Ok(())
 }
@@ -767,27 +912,27 @@ fn scrub_dangerous_env(command: &mut Command, rules: &ReviewGuardPolicy) {
     }
 }
 
-fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, String> {
+fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, ReviewGuardError> {
     assert_ne!(program, "");
     assert!(!program.contains('/'));
     assert!(!program.contains('\0'));
 
     let guard_dir = shim_dir.as_path();
-    let guard_canonical = fs::canonicalize(guard_dir).map_err(|error| {
-        format!(
-            "review-only guard could not canonicalize shim directory {}: {error}",
-            guard_dir.display()
-        )
-    })?;
+    let guard_canonical =
+        fs::canonicalize(guard_dir).map_err(|source| ReviewGuardError::CanonicalizeShimDir {
+            path: guard_dir.to_path_buf(),
+            source,
+        })?;
 
-    let path_var = std::env::var_os("PATH").ok_or_else(|| {
-        format!("review-only guard: PATH is unset; could not find real `{program}`")
+    let path_var = std::env::var_os("PATH").ok_or_else(|| ReviewGuardError::PathUnset {
+        program: program.to_owned(),
     })?;
     for (entries_scanned, path_entry) in std::env::split_paths(&path_var).enumerate() {
         if entries_scanned >= PATH_ENTRIES_MAX {
-            return Err(format!(
-                "review-only guard: PATH exceeds {PATH_ENTRIES_MAX} entries while locating `{program}`"
-            ));
+            return Err(ReviewGuardError::PathTooLong {
+                max: PATH_ENTRIES_MAX,
+                program: Some(program.to_owned()),
+            });
         }
         if is_guard_dir(&path_entry, guard_dir, &guard_canonical) {
             continue;
@@ -804,9 +949,9 @@ fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, Stri
         }
         return Ok(candidate);
     }
-    Err(format!(
-        "review-only guard: could not find real `{program}` on PATH"
-    ))
+    Err(ReviewGuardError::ProgramNotFound {
+        program: program.to_owned(),
+    })
 }
 
 fn is_guard_dir(candidate: &Path, guard_dir: &Path, guard_canonical: &Path) -> bool {
@@ -829,9 +974,9 @@ fn is_executable_file(path: &Path) -> bool {
     metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
 }
 
-fn require_utf8<'a>(arg: &'a OsStr, context: &str) -> Result<&'a str, String> {
+fn require_utf8<'a>(arg: &'a OsStr, context: &'static str) -> Result<&'a str, ReviewGuardError> {
     arg.to_str()
-        .ok_or_else(|| format!("review-only step: non-UTF-8 {context} is not allowed"))
+        .ok_or(ReviewGuardError::NonUtf8Argument { context })
 }
 
 fn is_safe_git_config(spec: &str, rules: &ReviewGuardPolicy) -> bool {
@@ -870,11 +1015,12 @@ fn is_graphql_endpoint(token: &str) -> bool {
     normalized == "graphql" || normalized.ends_with("/graphql")
 }
 
-pub fn check_git(args: &[OsString]) -> Result<(), String> {
+pub fn check_git(args: &[OsString]) -> Result<(), ReviewGuardError> {
     if args.len() > SHIM_ARGS_MAX {
-        return Err(format!(
-            "review-only step: git invocation exceeds {SHIM_ARGS_MAX} arguments"
-        ));
+        return Err(ReviewGuardError::TooManyArguments {
+            tool: GuardedTool::Git,
+            max: SHIM_ARGS_MAX,
+        });
     }
     let rules = policy();
     let mut arg_index = 0;
@@ -890,13 +1036,15 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
         }
         if matches!(arg, "-c" | "--config-env") {
             let Some(next) = args.get(arg_index + 1) else {
-                return Err(format!("review-only step: malformed git {arg} option"));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "malformed git {arg} option"
+                )));
             };
             let value = require_utf8(next, "git config option")?;
             if !is_safe_git_config(value, rules) {
-                return Err(format!(
-                    "review-only step: git {arg} {value} is not allowed"
-                ));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "git {arg} {value} is not allowed"
+                )));
             }
             arg_index += 2;
             assert!(arg_index > prev_index);
@@ -904,7 +1052,9 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
         }
         if let Some(config_spec) = arg.strip_prefix("--config-env=") {
             if !is_safe_git_config(config_spec, rules) {
-                return Err(format!("review-only step: git {arg} is not allowed"));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "git {arg} is not allowed"
+                )));
             }
             arg_index += 1;
             assert!(arg_index > prev_index);
@@ -914,7 +1064,9 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
             && !config_spec.is_empty()
         {
             if !is_safe_git_config(config_spec, rules) {
-                return Err(format!("review-only step: git {arg} is not allowed"));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "git {arg} is not allowed"
+                )));
             }
             arg_index += 1;
             assert!(arg_index > prev_index);
@@ -922,7 +1074,9 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
         }
         if rules.git_safe_global_value_flags.contains(arg) {
             let Some(next) = args.get(arg_index + 1) else {
-                return Err(format!("review-only step: malformed git {arg} option"));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "malformed git {arg} option"
+                )));
             };
             let _ = require_utf8(next, "git global option value")?;
             arg_index += 2;
@@ -947,9 +1101,9 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
             continue;
         }
         if arg.starts_with('-') {
-            return Err(format!(
-                "review-only step: git global flag {arg} is not allowed"
-            ));
+            return Err(ReviewGuardError::GitRefused(format!(
+                "git global flag {arg} is not allowed"
+            )));
         }
         break;
     }
@@ -983,11 +1137,13 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
             check_git_fixed_subcommand(rest, &["status", "summary"], true, "git submodules")
         }
         "hash-object" => check_git_hash_object(rest, rules),
-        _ => Err(format!("review-only step: git {subcommand} is not allowed")),
+        _ => Err(ReviewGuardError::GitRefused(format!(
+            "git {subcommand} is not allowed"
+        ))),
     }
 }
 
-fn check_git_readonly_args(subcommand: &str, rest: &[OsString]) -> Result<(), String> {
+fn check_git_readonly_args(subcommand: &str, rest: &[OsString]) -> Result<(), ReviewGuardError> {
     assert_ne!(subcommand, "");
     assert!(rest.len() <= SHIM_ARGS_MAX);
     let mut after_double_dash = false;
@@ -1003,19 +1159,21 @@ fn check_git_readonly_args(subcommand: &str, rest: &[OsString]) -> Result<(), St
         }
         if !after_double_dash {
             if text == "--output" || text.starts_with("--output=") {
-                return Err(format!(
-                    "review-only step: git {subcommand} --output is not allowed"
-                ));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "git {subcommand} --output is not allowed"
+                )));
             }
             if text == "--ext-diff" {
-                return Err(format!(
-                    "review-only step: git {subcommand} --ext-diff is not allowed"
-                ));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "git {subcommand} --ext-diff is not allowed"
+                )));
             }
             if subcommand == "grep" {
                 if text == "-e" {
                     let Some(next) = rest.get(arg_index + 1) else {
-                        return Err("review-only step: malformed git grep -e option".to_owned());
+                        return Err(ReviewGuardError::GitRefused(
+                            "malformed git grep -e option".to_owned(),
+                        ));
                     };
                     let _ = require_utf8(next, "git grep pattern")?;
                     arg_index += 2;
@@ -1025,7 +1183,9 @@ fn check_git_readonly_args(subcommand: &str, rest: &[OsString]) -> Result<(), St
                 if text.starts_with("--open-")
                     || (text.starts_with('-') && !text.starts_with("--") && text[1..].contains('O'))
                 {
-                    return Err(format!("review-only step: git grep {text} is not allowed"));
+                    return Err(ReviewGuardError::GitRefused(format!(
+                        "git grep {text} is not allowed"
+                    )));
                 }
             }
             if subcommand == "ls-remote"
@@ -1036,9 +1196,9 @@ fn check_git_readonly_args(subcommand: &str, rest: &[OsString]) -> Result<(), St
                         && !text.starts_with("--")
                         && text[1..].contains('u')))
             {
-                return Err(format!(
-                    "review-only step: git ls-remote {text} is not allowed"
-                ));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "git ls-remote {text} is not allowed"
+                )));
             }
         }
         arg_index += 1;
@@ -1051,21 +1211,21 @@ fn check_git_fixed_subcommand(
     rest: &[OsString],
     allowed: &[&str],
     allow_empty: bool,
-    label: &str,
-) -> Result<(), String> {
+    label: &'static str,
+) -> Result<(), ReviewGuardError> {
     for token in rest {
         let _ = require_utf8(token, label)?;
     }
     match rest.first().and_then(|item| item.to_str()) {
         None if allow_empty => Ok(()),
         Some(sub) if allowed.contains(&sub) => Ok(()),
-        _ => Err(format!(
-            "review-only step: modifying {label} is not allowed"
-        )),
+        _ => Err(ReviewGuardError::GitRefused(format!(
+            "modifying {label} is not allowed"
+        ))),
     }
 }
 
-fn check_git_branch(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
+fn check_git_branch(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), ReviewGuardError> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     let mut explicit_list = false;
     let mut positional_count: usize = 0;
@@ -1111,18 +1271,20 @@ fn check_git_branch(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), 
             assert!(arg_index > prev_index);
             continue;
         }
-        return Err(format!(
-            "review-only step: git branch {token} is not allowed"
-        ));
+        return Err(ReviewGuardError::GitRefused(format!(
+            "git branch {token} is not allowed"
+        )));
     }
     assert!(positional_count <= rest.len());
     if positional_count > 0 && !explicit_list {
-        return Err("review-only step: creating a git branch is not allowed".to_owned());
+        return Err(ReviewGuardError::GitRefused(
+            "creating a git branch is not allowed".to_owned(),
+        ));
     }
     Ok(())
 }
 
-fn check_git_tag(rest: &[OsString]) -> Result<(), String> {
+fn check_git_tag(rest: &[OsString]) -> Result<(), ReviewGuardError> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     if rest.is_empty() {
         return Ok(());
@@ -1139,17 +1301,21 @@ fn check_git_tag(rest: &[OsString]) -> Result<(), String> {
             && !token.starts_with("--sort=")
             && !token.starts_with("--format=")
         {
-            return Err(format!("review-only step: git tag {token} is not allowed"));
+            return Err(ReviewGuardError::GitRefused(format!(
+                "git tag {token} is not allowed"
+            )));
         }
     }
     if has_read_flag {
         Ok(())
     } else {
-        Err("review-only step: creating a git tag is not allowed".to_owned())
+        Err(ReviewGuardError::GitRefused(
+            "creating a git tag is not allowed".to_owned(),
+        ))
     }
 }
 
-fn check_git_remote(rest: &[OsString]) -> Result<(), String> {
+fn check_git_remote(rest: &[OsString]) -> Result<(), ReviewGuardError> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     for token in rest {
         let _ = require_utf8(token, "git remote argument")?;
@@ -1163,13 +1329,13 @@ fn check_git_remote(rest: &[OsString]) -> Result<(), String> {
     }
     match rest.get(index).and_then(|item| item.to_str()) {
         None | Some("show" | "get-url") => Ok(()),
-        Some(subcommand) => Err(format!(
-            "review-only step: git remote {subcommand} is not allowed"
-        )),
+        Some(subcommand) => Err(ReviewGuardError::GitRefused(format!(
+            "git remote {subcommand} is not allowed"
+        ))),
     }
 }
 
-fn check_git_config(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
+fn check_git_config(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), ReviewGuardError> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     let mut has_read = false;
     let mut list_mode = false;
@@ -1197,7 +1363,9 @@ fn check_git_config(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), 
         }
         if after_double_dash || !token.starts_with('-') {
             if !has_read {
-                return Err("review-only step: modifying git config is not allowed".to_owned());
+                return Err(ReviewGuardError::GitRefused(
+                    "modifying git config is not allowed".to_owned(),
+                ));
             }
             positional_count += 1;
             arg_index += 1;
@@ -1215,9 +1383,9 @@ fn check_git_config(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), 
         }
         if rules.git_config_readonly_value_flags.contains(token) {
             let Some(next) = rest.get(arg_index + 1) else {
-                return Err(format!(
-                    "review-only step: malformed git config {token} option"
-                ));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "malformed git config {token} option"
+                )));
             };
             let _ = require_utf8(next, "git config argument")?;
             arg_index += 2;
@@ -1231,23 +1399,28 @@ fn check_git_config(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), 
             assert!(arg_index > prev_index);
             continue;
         }
-        return Err(format!(
-            "review-only step: git config {token} is not allowed"
-        ));
+        return Err(ReviewGuardError::GitRefused(format!(
+            "git config {token} is not allowed"
+        )));
     }
     assert!(positional_count <= rest.len());
     if !has_read {
-        return Err("review-only step: modifying git config is not allowed".to_owned());
+        return Err(ReviewGuardError::GitRefused(
+            "modifying git config is not allowed".to_owned(),
+        ));
     }
     if list_mode && positional_count > 0 {
-        return Err(
-            "review-only step: git config list does not accept positional arguments".to_owned(),
-        );
+        return Err(ReviewGuardError::GitRefused(
+            "git config list does not accept positional arguments".to_owned(),
+        ));
     }
     Ok(())
 }
 
-fn check_git_hash_object(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
+fn check_git_hash_object(
+    rest: &[OsString],
+    rules: &ReviewGuardPolicy,
+) -> Result<(), ReviewGuardError> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     let mut after_double_dash = false;
     let mut arg_index = 0;
@@ -1267,9 +1440,9 @@ fn check_git_hash_object(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result
         }
         if rules.git_hash_object_readonly_value_flags.contains(token) {
             let Some(next) = rest.get(arg_index + 1) else {
-                return Err(format!(
-                    "review-only step: malformed git hash-object {token} option"
-                ));
+                return Err(ReviewGuardError::GitRefused(format!(
+                    "malformed git hash-object {token} option"
+                )));
             };
             let _ = require_utf8(next, "git hash-object argument")?;
             arg_index += 2;
@@ -1283,18 +1456,19 @@ fn check_git_hash_object(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result
             assert!(arg_index > prev_index);
             continue;
         }
-        return Err(format!(
-            "review-only step: git hash-object {token} is not allowed"
-        ));
+        return Err(ReviewGuardError::GitRefused(format!(
+            "git hash-object {token} is not allowed"
+        )));
     }
     Ok(())
 }
 
-pub fn check_gh(args: &[OsString]) -> Result<(), String> {
+pub fn check_gh(args: &[OsString]) -> Result<(), ReviewGuardError> {
     if args.len() > SHIM_ARGS_MAX {
-        return Err(format!(
-            "review-only step: gh invocation exceeds {SHIM_ARGS_MAX} arguments"
-        ));
+        return Err(ReviewGuardError::TooManyArguments {
+            tool: GuardedTool::Gh,
+            max: SHIM_ARGS_MAX,
+        });
     }
     let rules = policy();
     let Some(first_os) = args.first() else {
@@ -1305,9 +1479,9 @@ pub fn check_gh(args: &[OsString]) -> Result<(), String> {
         if args.len() == 1 {
             return Ok(());
         }
-        return Err(format!(
-            "review-only step: gh {first} with extra arguments is not allowed"
-        ));
+        return Err(ReviewGuardError::GhRefused(format!(
+            "gh {first} with extra arguments is not allowed"
+        )));
     }
     if matches!(first, "help" | "version" | "status") {
         for token in &args[1..] {
@@ -1335,15 +1509,17 @@ pub fn check_gh(args: &[OsString]) -> Result<(), String> {
         Ok(())
     } else {
         match subcommand {
-            Some(subcommand) => Err(format!(
-                "review-only step: gh {first} {subcommand} is not allowed"
-            )),
-            None => Err(format!("review-only step: gh {first} is not allowed")),
+            Some(subcommand) => Err(ReviewGuardError::GhRefused(format!(
+                "gh {first} {subcommand} is not allowed"
+            ))),
+            None => Err(ReviewGuardError::GhRefused(format!(
+                "gh {first} is not allowed"
+            ))),
         }
     }
 }
 
-fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
+fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), ReviewGuardError> {
     assert!(args.len() <= SHIM_ARGS_MAX);
     let mut after_double_dash = false;
     let mut arg_index = 0;
@@ -1358,7 +1534,9 @@ fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), Stri
         }
         if after_double_dash || !token.starts_with('-') {
             if is_graphql_endpoint(token) {
-                return Err("review-only step: gh api graphql is not allowed".to_owned());
+                return Err(ReviewGuardError::GhRefused(
+                    "gh api graphql is not allowed".to_owned(),
+                ));
             }
             arg_index += 1;
             assert!(arg_index > prev_index);
@@ -1375,9 +1553,9 @@ fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), Stri
                 assert!(arg_index > prev_index);
                 continue;
             }
-            return Err(format!(
-                "review-only step: gh api --method {method} is not allowed"
-            ));
+            return Err(ReviewGuardError::GhRefused(format!(
+                "gh api --method {method} is not allowed"
+            )));
         }
         if let Some(method) = token.strip_prefix("--method=") {
             if ReadOnlyHttpMethod::parse(method).is_some() {
@@ -1385,7 +1563,9 @@ fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), Stri
                 assert!(arg_index > prev_index);
                 continue;
             }
-            return Err(format!("review-only step: gh api {token} is not allowed"));
+            return Err(ReviewGuardError::GhRefused(format!(
+                "gh api {token} is not allowed"
+            )));
         }
         if let Some(rest) = token.strip_prefix("-X")
             && !rest.is_empty()
@@ -1396,11 +1576,15 @@ fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), Stri
                 assert!(arg_index > prev_index);
                 continue;
             }
-            return Err(format!("review-only step: gh api {token} is not allowed"));
+            return Err(ReviewGuardError::GhRefused(format!(
+                "gh api {token} is not allowed"
+            )));
         }
         if rules.gh_api_readonly_value_flags.contains(token) {
             let Some(next) = args.get(arg_index + 1) else {
-                return Err(format!("review-only step: malformed gh api {token} option"));
+                return Err(ReviewGuardError::GhRefused(format!(
+                    "malformed gh api {token} option"
+                )));
             };
             let _ = require_utf8(next, "gh api option value")?;
             arg_index += 2;
@@ -1415,7 +1599,9 @@ fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), Stri
             assert!(arg_index > prev_index);
             continue;
         }
-        return Err(format!("review-only step: gh api {token} is not allowed"));
+        return Err(ReviewGuardError::GhRefused(format!(
+            "gh api {token} is not allowed"
+        )));
     }
     Ok(())
 }
@@ -1468,7 +1654,11 @@ mod tests {
             &["--no-pager", "diff"],
             &["version"],
         ] {
-            assert_eq!(check_git(&os(allowed)), Ok(()), "should allow {allowed:?}");
+            assert_eq!(
+                check_git(&os(allowed)).map_err(|err| err.to_string()),
+                Ok(()),
+                "should allow {allowed:?}"
+            );
         }
 
         for denied in [
@@ -1581,7 +1771,11 @@ mod tests {
                 "repos/acme/widget/pulls/42",
             ],
         ] {
-            assert_eq!(check_gh(&os(allowed)), Ok(()), "should allow {allowed:?}");
+            assert_eq!(
+                check_gh(&os(allowed)).map_err(|err| err.to_string()),
+                Ok(()),
+                "should allow {allowed:?}"
+            );
         }
 
         for denied in [
@@ -1768,5 +1962,157 @@ mod tests {
                 "{dangerous} must be removed by ReviewGuard::apply_env"
             );
         }
+    }
+
+    #[test]
+    fn review_guard_error_implements_error_send_sync_and_preserves_variants_and_display() {
+        fn assert_error_traits<T: std::error::Error + Send + Sync + 'static>() {}
+        assert_error_traits::<ReviewGuardError>();
+
+        let invalid_guard = GuardDir::parse_str("relative/dir").unwrap_err();
+        assert!(matches!(
+            invalid_guard,
+            ReviewGuardError::InvalidGuardDir(ref path) if path == Path::new("relative/dir")
+        ));
+        assert_eq!(
+            invalid_guard.to_string(),
+            "review-only guard: shim directory relative/dir must be a non-empty absolute path"
+        );
+        assert!(std::error::Error::source(&invalid_guard).is_none());
+
+        let empty_worktree = claude_disallowed_tools(Path::new("")).unwrap_err();
+        assert!(matches!(
+            empty_worktree,
+            ReviewGuardError::EmptyWorktreePath
+        ));
+        assert_eq!(
+            empty_worktree.to_string(),
+            "review-only guard requires a non-empty worktree path"
+        );
+
+        let root_worktree = claude_disallowed_tools(Path::new("/")).unwrap_err();
+        assert!(matches!(
+            root_worktree,
+            ReviewGuardError::FilesystemRootWorktree
+        ));
+        assert_eq!(
+            root_worktree.to_string(),
+            "review-only step refused: worktree path cannot be filesystem root"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let missing_err = ReviewGuard::prepare(StepHarness::Claude, &missing).unwrap_err();
+        assert!(matches!(
+            missing_err,
+            ReviewGuardError::Canonicalize { ref path, .. } if path == &missing
+        ));
+        assert!(std::error::Error::source(&missing_err).is_some());
+        assert!(
+            missing_err.to_string().starts_with(&format!(
+                "review-only guard could not canonicalize {}:",
+                missing.display()
+            )),
+            "{missing_err}"
+        );
+
+        let claude_bad = dir.path().join("bad,path");
+        fs::create_dir_all(&claude_bad).unwrap();
+        let claude_bad_err = claude_disallowed_tools(&claude_bad).unwrap_err();
+        assert!(matches!(
+            claude_bad_err,
+            ReviewGuardError::UnsafeRulePath {
+                harness: "claude",
+                ref path,
+            } if path.ends_with("bad,path")
+        ));
+        assert_eq!(
+            claude_bad_err.to_string(),
+            format!(
+                "review-only step refused on claude: worktree path {:?} cannot be safely encoded in deny rules",
+                claude_bad.to_str().unwrap()
+            )
+        );
+
+        let agy_bad = dir.path().join("agy)bad");
+        fs::create_dir_all(&agy_bad).unwrap();
+        let agy_bad_err = agy_review_settings(&agy_bad).unwrap_err();
+        assert!(matches!(
+            agy_bad_err,
+            ReviewGuardError::UnsafeRulePath {
+                harness: "agy",
+                ref path,
+            } if path.ends_with("agy)bad")
+        ));
+        assert_eq!(
+            agy_bad_err.to_string(),
+            format!(
+                "review-only step refused on agy: worktree path {:?} cannot be safely encoded in deny rules",
+                agy_bad.to_str().unwrap()
+            )
+        );
+
+        let git_refused = check_git(&os(&["commit", "-m", "nope"])).unwrap_err();
+        assert!(matches!(
+            git_refused,
+            ReviewGuardError::GitRefused(ref reason) if reason == "git commit is not allowed"
+        ));
+        assert_eq!(
+            git_refused.to_string(),
+            "review-only step: git commit is not allowed"
+        );
+
+        let non_utf8_git = check_git(&[
+            OsString::from("hash-object"),
+            OsString::from_vec(vec![0xff]),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            non_utf8_git,
+            ReviewGuardError::NonUtf8Argument {
+                context: "git hash-object argument"
+            }
+        ));
+        assert_eq!(
+            non_utf8_git.to_string(),
+            "review-only step: non-UTF-8 git hash-object argument is not allowed"
+        );
+
+        let gh_refused = check_gh(&os(&["pr", "merge", "42"])).unwrap_err();
+        assert!(matches!(
+            gh_refused,
+            ReviewGuardError::GhRefused(ref reason) if reason == "gh pr merge is not allowed"
+        ));
+        assert_eq!(
+            gh_refused.to_string(),
+            "review-only step: gh pr merge is not allowed"
+        );
+
+        let oversized = vec![OsString::from("status"); SHIM_ARGS_MAX + 1];
+        let git_oversized = check_git(&oversized).unwrap_err();
+        assert!(matches!(
+            git_oversized,
+            ReviewGuardError::TooManyArguments {
+                tool: GuardedTool::Git,
+                max: SHIM_ARGS_MAX,
+            }
+        ));
+        assert_eq!(
+            git_oversized.to_string(),
+            format!("review-only step: git invocation exceeds {SHIM_ARGS_MAX} arguments")
+        );
+
+        let gh_oversized = check_gh(&oversized).unwrap_err();
+        assert!(matches!(
+            gh_oversized,
+            ReviewGuardError::TooManyArguments {
+                tool: GuardedTool::Gh,
+                max: SHIM_ARGS_MAX,
+            }
+        ));
+        assert_eq!(
+            gh_oversized.to_string(),
+            format!("review-only step: gh invocation exceeds {SHIM_ARGS_MAX} arguments")
+        );
     }
 }
