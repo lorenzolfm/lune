@@ -136,7 +136,7 @@ pkgs.writeShellApplication {
     cd -- "$site_dir"
     root="$(mktemp -d)"
     trap 'rm -rf "$root"' EXIT
-    files=(index.html styles.css app.js assets)
+    files=(index.html styles.css app.js share.png assets)
     node --check app.js
     node ${checker} "''${files[@]}"
     cp --recursive --no-preserve=mode -- "''${files[@]}" "$root/"
