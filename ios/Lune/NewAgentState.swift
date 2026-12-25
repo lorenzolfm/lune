@@ -81,7 +81,7 @@ struct NewAgentLaunchState: Equatable {
     }
 
     var canDictate: Bool {
-        !isLanded && !isLocked && reach == .reached
+        !isLanded && !isLocked
     }
 
     var bottomBarHint: String? {

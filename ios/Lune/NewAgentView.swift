@@ -66,11 +66,6 @@ struct NewAgentView: View {
                 dictation.stop()
             }
         }
-        .onChange(of: reach) { _, now in
-            if now != .reached {
-                dictation.stop()
-            }
-        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
