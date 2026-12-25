@@ -1370,18 +1370,22 @@ mod tests {
             set_file_mtime(&dir.join(FINDINGS_FILE), mtime);
         }
 
-        let cold_start = std::time::Instant::now();
+        let cold_start = lune_waits::Began::now();
         let cold = list_reviews(state.path()).unwrap();
-        let cold_list_elapsed = cold_start.elapsed();
+        let cold_list_lasted = cold_start.lasted();
         assert_eq!(cold.len(), SAVED_REVIEWS_MAX);
 
-        let warm_start = std::time::Instant::now();
+        reset_test_counters();
+        let warm_start = lune_waits::Began::now();
         let warm = list_reviews(state.path()).unwrap();
-        let warm_list_elapsed = warm_start.elapsed();
+        let warm_list_lasted = warm_start.lasted();
+        let (warm_locks, warm_parses) = test_counters();
         assert_eq!(warm, cold);
+        assert_eq!(warm_locks, 0);
+        assert_eq!(warm_parses, 0);
 
         let pr_dir = pr_reviews_dir(state.path(), &pr).unwrap();
-        let baseline_latest_start = std::time::Instant::now();
+        let baseline_latest_start = lune_waits::Began::now();
         let mut dirs_scanned = 0usize;
         let mut baseline_best: Option<LoadedSavedReview> = None;
         for (sha_name, sha_dir) in read_real_subdirs(&pr_dir, &mut dirs_scanned).unwrap() {
@@ -1398,32 +1402,25 @@ mod tests {
                 baseline_best = Some(loaded);
             }
         }
-        let baseline_latest_elapsed = baseline_latest_start.elapsed();
+        let baseline_latest_lasted = baseline_latest_start.lasted();
 
-        let stat_first_latest_start = std::time::Instant::now();
+        reset_test_counters();
+        let stat_first_latest_start = lune_waits::Began::now();
         let stat_first_best = latest_loaded_review_for_pull(state.path(), &pr).unwrap();
-        let stat_first_latest_elapsed = stat_first_latest_start.elapsed();
+        let stat_first_latest_lasted = stat_first_latest_start.lasted();
+        let (stat_first_locks, stat_first_parses) = test_counters();
         assert_eq!(
             stat_first_best.as_ref().map(|(saved, _, _)| saved),
             baseline_best.as_ref().map(|(saved, _, _)| saved)
         );
+        assert_eq!(stat_first_locks, 1);
+        assert_eq!(stat_first_parses, 1);
 
-        let list_speedup = cold_list_elapsed.as_secs_f64() / warm_list_elapsed.as_secs_f64();
-        let latest_speedup =
-            baseline_latest_elapsed.as_secs_f64() / stat_first_latest_elapsed.as_secs_f64();
-        println!(
-            "list_reviews (512): cold={cold_list_elapsed:?} warm={warm_list_elapsed:?} speedup={list_speedup:.1}x"
+        eprintln!(
+            "list_reviews (512): cold={cold_list_lasted:?} warm={warm_list_lasted:?} warm_locks={warm_locks} warm_parses={warm_parses}"
         );
-        println!(
-            "latest_loaded_review_for_pull (512): baseline={baseline_latest_elapsed:?} stat_first={stat_first_latest_elapsed:?} speedup={latest_speedup:.1}x"
-        );
-        assert!(
-            list_speedup >= 10.0,
-            "expected >= 10x list_reviews speedup, got {list_speedup:.1}x"
-        );
-        assert!(
-            latest_speedup >= 10.0,
-            "expected >= 10x latest_loaded_review_for_pull speedup, got {latest_speedup:.1}x"
+        eprintln!(
+            "latest_loaded_review_for_pull (512): baseline={baseline_latest_lasted:?} stat_first={stat_first_latest_lasted:?} stat_first_locks={stat_first_locks} stat_first_parses={stat_first_parses}"
         );
     }
 }
