@@ -55,18 +55,31 @@ function parseAttributes(rawAttributes) {
   return attrs;
 }
 
+function normalizeStyleProperty(name) {
+  const key = String(name);
+  return key.startsWith("--") ? key : key.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+}
+
 function createStyle() {
   const values = new Map();
   const write = (name, value) => {
+    const key = normalizeStyleProperty(name);
     const text = String(value);
-    assert(!/NaN|undefined|null|Infinity/.test(text), "invalid inline style " + name + ": " + text);
-    values.set(name, text);
+    assert(!/NaN|undefined|null|Infinity/.test(text), "invalid inline style " + key + ": " + text);
+    values.set(key, text);
+  };
+  const remove = (name) => {
+    const key = normalizeStyleProperty(name);
+    const previous = values.get(key) ?? "";
+    values.delete(key);
+    return previous;
   };
   return new Proxy({}, {
     get(_, name) {
       if (name === "setProperty") return write;
+      if (name === "removeProperty") return remove;
       if (name === "written") return values;
-      return values.get(name) ?? "";
+      return values.get(normalizeStyleProperty(name)) ?? "";
     },
     set(_, name, value) {
       write(name, value);
@@ -91,8 +104,8 @@ function createElement(tagName, attrs, parent, startOffset, page) {
       .map(([name, value]) => [name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value])),
     classList: {
       contains: (name) => classes.has(name),
-      add: (name) => classes.add(name),
-      remove: (name) => classes.delete(name),
+      add: (...names) => names.forEach((name) => classes.add(name)),
+      remove: (...names) => names.forEach((name) => classes.delete(name)),
       toggle(name, force) {
         const on = force ?? !classes.has(name);
         if (on) classes.add(name); else classes.delete(name);
@@ -108,6 +121,12 @@ function createElement(tagName, attrs, parent, startOffset, page) {
     },
     addEventListener(eventType, listener) {
       (listeners[eventType] ??= []).push(listener);
+    },
+    removeEventListener(eventType, listener) {
+      const list = listeners[eventType];
+      if (!list) return;
+      const index = list.indexOf(listener);
+      if (index >= 0) list.splice(index, 1);
     },
     dispatchEvent(eventType, eventObject = {}) {
       for (const handler of [...listeners[eventType] ?? []]) handler(eventObject);
@@ -710,6 +729,8 @@ function validateReferences(root, document, elements, appFile) {
     }
   }
   assert(appScript, "expected an active script loading app.js in index.html");
+  assert(appScript.getAttribute("defer") !== null, "app.js must be loaded with defer");
+  assert(appScript.getAttribute("async") === null, "app.js must not be loaded with async");
   return appScript;
 }
 
@@ -730,24 +751,65 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     : parseHtmlDocument(html.slice(0, appScript.startOffset), true);
   const listeners = Object.create(null);
   const motionListeners = [];
-  const frames = [];
+  const mediaQueries = [];
+  const frames = new Map();
+  let nextFrameId = 1;
   const timers = new Map();
-  const { width, height } = viewport;
+  let currentViewport = { ...viewport };
+  let currentReducedMotion = reducedMotion;
   let reloads = 0;
+  let layoutReads = 0;
   const sections = elements.filter((element) => element.getAttribute("data-from") !== null);
   const window = {
     document,
     navigator: {},
-    innerWidth: width,
-    innerHeight: height,
+    get innerWidth() {
+      return currentViewport.width;
+    },
+    get innerHeight() {
+      return currentViewport.height;
+    },
     scrollY: 0,
     matchMedia(query) {
-      return { matches: screenMatches(query, viewport, reducedMotion), addEventListener: (_, listener) => motionListeners.push(listener) };
+      const queryListeners = [];
+      const list = {
+        media: query,
+        get matches() {
+          return screenMatches(query, currentViewport, currentReducedMotion);
+        },
+        addEventListener(eventType, listener) {
+          if (eventType !== "change") return;
+          queryListeners.push(listener);
+          motionListeners.push(listener);
+        },
+        removeEventListener(eventType, listener) {
+          if (eventType !== "change") return;
+          const index = queryListeners.indexOf(listener);
+          if (index >= 0) queryListeners.splice(index, 1);
+          const motionIndex = motionListeners.indexOf(listener);
+          if (motionIndex >= 0) motionListeners.splice(motionIndex, 1);
+        }
+      };
+      mediaQueries.push({ list, listeners: queryListeners });
+      return list;
     },
     getComputedStyle: () => ({ paddingTop: "90px" }),
     location: { reload: () => { reloads += 1; } },
     addEventListener: (eventType, listener) => (listeners[eventType] ??= []).push(listener),
-    requestAnimationFrame: (callback) => frames.push(callback),
+    removeEventListener(eventType, listener) {
+      const list = listeners[eventType];
+      if (!list) return;
+      const index = list.indexOf(listener);
+      if (index >= 0) list.splice(index, 1);
+    },
+    requestAnimationFrame(callback) {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      frames.delete(id);
+    },
     setTimeout(callback, delay) {
       assert(delay > 0, "expected a positive delay");
       timers.set(callback, callback);
@@ -756,16 +818,35 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     clearTimeout: (timer) => timers.delete(timer)
   };
   page.rect = (element) => {
+    layoutReads += 1;
     const index = sections.findIndex((section) => section === element || hasAncestor(element, section));
     const isSection = sections.includes(element);
     const top = Math.max(0, index) * SECTION_HEIGHT - window.scrollY;
+    const width = currentViewport.width;
     return { left: 0, top, width: isSection ? width : index < 0 ? width / 10 : width / 2, height: isSection ? SECTION_HEIGHT : 200 };
   };
   const context = vm.createContext(window);
   vm.runInContext(appSource, context, { filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS });
+  const flushFrames = () => {
+    const pending = [...frames.entries()];
+    frames.clear();
+    for (const [, frame] of pending) frame(0);
+  };
   const dispatch = (eventType) => {
-    for (const listener of listeners[eventType] ?? []) listener({});
-    for (const frame of frames.splice(0)) frame(0);
+    for (const listener of [...listeners[eventType] ?? []]) listener({});
+    flushFrames();
+  };
+  const updateMedia = ({ viewport: nextViewport = currentViewport, reducedMotion: nextReducedMotion = currentReducedMotion }) => {
+    const previous = mediaQueries.map(({ list }) => list.matches);
+    const resized = nextViewport.width !== currentViewport.width || nextViewport.height !== currentViewport.height;
+    currentViewport = { ...nextViewport };
+    currentReducedMotion = nextReducedMotion;
+    mediaQueries.forEach(({ list, listeners: queryListeners }, index) => {
+      if (list.matches !== previous[index]) {
+        for (const listener of [...queryListeners]) listener({ matches: list.matches, media: list.media });
+      }
+    });
+    if (resized) dispatch("resize");
   };
   return {
     context,
@@ -774,8 +855,17 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     timers,
     motionListeners,
     dispatch,
+    flushFrames,
+    updateMedia,
     pageHeight: sections.length * SECTION_HEIGHT,
     reloads: () => reloads,
+    layoutReads: () => layoutReads,
+    pendingFrames: () => frames.size,
+    listenerCount: (eventType) => (listeners[eventType] ?? []).length,
+    queueScroll(position) {
+      window.scrollY = position;
+      for (const listener of [...listeners.scroll ?? []]) listener({});
+    },
     scrollTo(position) {
       window.scrollY = position;
       dispatch("scroll");
@@ -783,10 +873,60 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
   };
 }
 
-function validateRebuild(app) {
+function validateRebuild(source) {
+  const portrait = { width: 390, height: 844 };
+  const landscape = { width: 844, height: 390 };
+  const staticApp = startApp(source, { viewport: landscape });
+  const staticSnapshot = snapshot(staticApp.elements);
+  const staticPhase = staticApp.document.querySelector("#phase").getAttribute("d");
+
+  const app = startApp(source, { viewport: portrait });
+  const root = app.document.documentElement;
   assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting and window shape");
-  app.motionListeners[0]({});
-  assert.equal(app.reloads(), 1, "a changed motion setting or window shape must rebuild the page");
+  assert(root.classList.contains("live"), "portrait mobile viewport must start in live mode");
+
+  app.scrollTo(2500);
+  app.queueScroll(2600);
+  assert.equal(app.pendingFrames(), 1, "expected a queued animation frame before mode change");
+
+  app.updateMedia({ viewport: landscape });
+  assert.equal(app.reloads(), 0, "rotating to short landscape must not reload the page");
+  assert.equal(app.pendingFrames(), 0, "entering still mode must cancel pending animation frames");
+  for (const name of ["live", "lightsky", "under", "dark"]) {
+    assert(!root.classList.contains(name), "entering still mode must remove root class " + name);
+  }
+  for (const eventType of ["scroll", "resize", "load"]) {
+    assert.equal(app.listenerCount(eventType), 0, "entering still mode must unbind " + eventType + " listeners");
+  }
+  assert.deepEqual(snapshot(app.elements), staticSnapshot, "entering still mode must restore the static page state");
+  assert.equal(app.document.querySelector("#phase").getAttribute("d"), staticPhase, "entering still mode must reset the moon phase");
+
+  const readsInStill = app.layoutReads();
+  app.scrollTo(4000);
+  assert.equal(app.layoutReads(), readsInStill, "scrolling in still mode must not read layout");
+  assert.deepEqual(snapshot(app.elements), staticSnapshot, "scrolling in still mode must keep the static page state");
+
+  app.updateMedia({ viewport: portrait });
+  assert.equal(app.reloads(), 0, "rotating back to portrait must not reload the page");
+  assert(root.classList.contains("live"), "rotating back to portrait must restore live mode");
+  assert.equal(app.listenerCount("scroll"), 1, "live recovery must bind one scroll listener");
+  assert.equal(app.listenerCount("resize"), 1, "live recovery must bind one resize listener");
+
+  const readsBeforeRecoveredScroll = app.layoutReads();
+  app.scrollTo(2500);
+  assert.equal(app.layoutReads(), readsBeforeRecoveredScroll, "recovered live mode must not read layout during scroll");
+  assert.notDeepEqual(snapshot(app.elements), staticSnapshot, "recovered live mode must animate on scroll");
+
+  app.updateMedia({ reducedMotion: true });
+  assert.equal(app.reloads(), 0, "enabling reduced motion must not reload the page");
+  assert(!root.classList.contains("live"), "enabling reduced motion must enter still mode");
+  assert.deepEqual(snapshot(app.elements), staticSnapshot, "enabling reduced motion must restore the static page state");
+
+  app.updateMedia({ reducedMotion: false });
+  assert.equal(app.reloads(), 0, "disabling reduced motion must not reload the page");
+  assert(root.classList.contains("live"), "disabling reduced motion must restore live mode");
+  assert.equal(app.listenerCount("scroll"), 1, "repeated mode toggles must not duplicate scroll listeners");
+  assert.equal(app.listenerCount("resize"), 1, "repeated mode toggles must not duplicate resize listeners");
 }
 
 function validateStillPage(source, options) {
@@ -797,7 +937,8 @@ function validateStillPage(source, options) {
   app.scrollTo(app.pageHeight / 2);
   assert.deepEqual(snapshot(app.elements.filter((element) => !isHiddenFromReaders(element))), before,
     "the static page must not move on scroll");
-  validateRebuild(app);
+  assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting and window shape");
+  assert.equal(app.reloads(), 0, "static mode must not reload the page");
 }
 
 function validateScroll(source, viewport) {
@@ -818,7 +959,9 @@ function validateScroll(source, viewport) {
   const times = [];
   let isTyped = false;
   for (const position of positions) {
+    const readsBefore = app.layoutReads();
     app.scrollTo(position);
+    assert.equal(app.layoutReads(), readsBefore, "scroll frame at " + position + "px read DOM layout");
     down.push(JSON.stringify(snapshot(app.elements)));
     assert.match(clock.textContent, /^([01]\d|2[0-3]):[0-5]\d$/, "invalid clock");
     const [hours, minutes] = clock.textContent.split(":").map(Number);
@@ -837,12 +980,12 @@ function validateScroll(source, viewport) {
   assert(lists.flat().every((element) => seen.has(element)), "a step never shows while scrolling");
 
   for (let index = positions.length - 1; index >= 0; index -= 1) {
+    const readsBefore = app.layoutReads();
     app.scrollTo(positions[index]);
+    assert.equal(app.layoutReads(), readsBefore, "scroll-up frame at " + positions[index] + "px read DOM layout");
     assert(JSON.stringify(snapshot(app.elements)) === down[index],
       "scrolling up shows another page than scrolling down at " + positions[index] + "px");
   }
-
-  validateRebuild(app);
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -922,6 +1065,7 @@ async function validateSite(directory) {
   validateStillPage(source, { reducedMotion: true });
   for (const viewport of STILL_VIEWPORTS) validateStillPage(source, { viewport });
   for (const viewport of VIEWPORTS) validateScroll(source, viewport);
+  validateRebuild(source);
   await validateCopy(source);
 }
 
