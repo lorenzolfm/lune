@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvError, RecvTimeoutError, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::thread;
 use std::time::Instant;
 
@@ -3961,47 +3961,53 @@ fn run_watch(
 ) {
     let mut seen = HashSet::new();
     watch_unwatched(&mut stream, root, &mut seen, stopped);
-    let mut polled: Option<Poll> = None;
+    let mut polled = polled_while_refused(&stream, &seen, None);
+    let tell = || {
+        !stopped.load(Ordering::Acquire)
+            && events.send(Event::DiffPanelChanged { worktree }).is_ok()
+    };
     while !stopped.load(Ordering::Acquire) {
         assert!(
             seen.len() <= WATCH_DIRECTORIES_MAX,
             "watcher event loop keeps watched directories bounded"
         );
-        polled = stream.refused.then(|| {
-            polled
-                .take()
-                .unwrap_or_else(|| Poll::begun(seen.iter().map(PathBuf::as_path), &is_heard))
-        });
-        let heard = match &polled {
-            None => receiver
-                .recv()
-                .map_err(|RecvError| RecvTimeoutError::Disconnected),
-            Some(poll) => receiver.recv_timeout(poll.rest()),
-        };
-        match (heard, &mut polled) {
-            (Ok(WatchMessage::Changed(first)), _) => {
-                match follow_events(first, &mut stream, root, &mut seen, stopped, receiver) {
-                    Drained::Changed => {}
-                    Drained::Stopped => break,
-                }
-            }
-            (Err(RecvTimeoutError::Timeout), Some(poll)) => {
-                if !look_again(&mut stream, root, &mut seen, stopped, poll) {
+        let heard = match &mut polled {
+            None => receiver.recv().ok(),
+            Some(poll) => match receiver.recv_timeout(poll.rest()) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Disconnected) => None,
+                Err(RecvTimeoutError::Timeout) => {
+                    let changed = look_again(&mut stream, root, &mut seen, stopped, poll);
+                    polled = polled_while_refused(&stream, &seen, polled);
+                    if changed && !tell() {
+                        break;
+                    }
                     continue;
                 }
-            }
-            (Err(RecvTimeoutError::Timeout), None) => {
-                unreachable!("a worktree that is watched is waited on without end")
-            }
-            (Ok(WatchMessage::Stop) | Err(RecvTimeoutError::Disconnected), _) => break,
-        }
-        if stopped.load(Ordering::Acquire) {
+            },
+        };
+        let Some(WatchMessage::Changed(first)) = heard else {
             break;
+        };
+        match follow_events(first, &mut stream, root, &mut seen, stopped, receiver) {
+            Drained::Changed => {}
+            Drained::Stopped => break,
         }
-        if events.send(Event::DiffPanelChanged { worktree }).is_err() {
+        polled = polled_while_refused(&stream, &seen, polled);
+        if !tell() {
             break;
         }
     }
+}
+
+fn polled_while_refused(
+    stream: &TreeStream,
+    seen: &HashSet<PathBuf>,
+    polled: Option<Poll>,
+) -> Option<Poll> {
+    stream.refused.then(|| {
+        polled.unwrap_or_else(|| Poll::begun(seen.iter().map(PathBuf::as_path), &is_heard))
+    })
 }
 
 #[cfg(test)]
@@ -4637,6 +4643,45 @@ index 3333333..5555555 100644
             system.started.load(Ordering::SeqCst).then_some(())
         });
         told_of_writes_to(&module.join("lib.rs"), "a write is heard");
+        drop(watch);
+    }
+
+    #[test]
+    fn a_write_right_after_the_watch_is_refused_is_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in 0..32 {
+            let folder = dir.path().join(format!("folder-{folder}"));
+            fs::create_dir(&folder).unwrap();
+            for file in 0..256 {
+                fs::write(folder.join(format!("{file}.rs")), "").unwrap();
+            }
+        }
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(12).unwrap();
+        let system = Arc::new(System::default());
+        let watch = WorktreeWatch::on(&watch_dir, worktree, events.to_loop(), |told| {
+            RefusedWhileFull::on(told, &system)
+        })
+        .unwrap();
+        let changed =
+            || matches!(heard.try_recv(), Ok(Event::DiffPanelChanged { .. })).then_some(());
+        let told_of = |what: &str| {
+            assert!(matches!(heard.wait(what), Event::DiffPanelChanged { .. }));
+        };
+        lune_waits::eventually("the worktree is watched", || {
+            system.started.load(Ordering::SeqCst).then_some(())
+        });
+        fs::write(dir.path().join("agent.rs"), "").unwrap();
+        told_of("a write is heard");
+        lune_waits::goes_quiet("one write is told of", changed);
+
+        system.full.store(true, Ordering::SeqCst);
+        fs::create_dir(dir.path().join("module")).unwrap();
+        told_of("the new folder is heard");
+        fs::write(dir.path().join("folder-0/0.rs"), "written").unwrap();
+        assert!(!system.started.load(Ordering::SeqCst));
+        lune_waits::eventually("a write right after the refusal is polled", changed);
         drop(watch);
     }
 
