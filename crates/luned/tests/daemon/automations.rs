@@ -1,34 +1,66 @@
 use std::fs;
+use std::path::Path;
 use std::process::Output;
+use std::thread;
 
-use crate::host::{Host, LUNE, answered, start};
+use lune_waits::eventually;
+use serde_json::{Value, json};
+
+use crate::host::{Host, LUNE, Vars, answered, start};
 use crate::projects::project;
 
 const PLANNED: i32 = 3;
 
-fn automations(host: &Host, args: &[&str]) -> Output {
-    let mut command = host.vars().command(&LUNE);
-    command.arg("automations").args(args);
-    answered(&mut command)
+const HELD_PRECHECK: &str =
+    "while [ -e hold ]; do sleep 0.05; done; echo nothing to do >&2; exit 3";
+
+fn automations(vars: Vars, args: &[&str]) -> Output {
+    let mut lune = vars.command(&LUNE);
+    answered(lune.current_dir("/").arg("automations").args(args))
 }
 
-fn done(host: &Host, args: &[&str]) -> String {
-    let output = automations(host, args);
+fn done(vars: Vars, args: &[&str]) -> String {
+    let output = automations(vars, args);
     let why = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{args:?}: {why}");
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn refused(host: &Host, args: &[&str]) -> String {
-    let output = automations(host, args);
+fn refused(vars: Vars, args: &[&str]) -> String {
+    let output = automations(vars, args);
     assert_eq!(output.status.code(), Some(1), "{args:?}");
     String::from_utf8(output.stderr).unwrap()
+}
+
+fn told(vars: Vars, args: &[&str]) -> Value {
+    let printed = done(vars, args);
+    serde_json::from_str(&printed).unwrap_or_else(|error| panic!("{printed}: {error}"))
+}
+
+fn created(vars: Vars, project: &Path) {
+    let project = project.to_str().unwrap();
+    let args = [
+        "create",
+        "--name",
+        "triage",
+        "--project",
+        project,
+        "--prompt",
+        "triage",
+        "--preset",
+        "daily",
+        "--paused",
+        "--precheck",
+        HELD_PRECHECK,
+    ];
+    done(vars, &args);
 }
 
 #[test]
 fn an_automation_finds_its_project_by_name_and_goes_only_once_agreed() {
     let host = Host::new();
-    let _luned = start(host.vars()).unwrap();
+    let vars = host.vars();
+    let _luned = start(vars).unwrap();
     let home = fs::canonicalize(host.home.path()).unwrap();
     let (work, play) = (home.join("work"), home.join("play"));
     fs::create_dir(&work).unwrap();
@@ -42,15 +74,15 @@ fn an_automation_finds_its_project_by_name_and_goes_only_once_agreed() {
         args.extend(["--permission-mode", "full-access"]);
         args
     };
-    done(&host, &create("triage", "day-job"));
-    let shown = done(&host, &["show", "triage"]);
+    done(vars, &create("triage", "day-job"));
+    let shown = done(vars, &["show", "triage"]);
     assert!(
         shown.contains(&format!("project: {}\n", work.display())),
         "{shown}"
     );
     assert!(shown.contains("permission mode: full-access\n"), "{shown}");
 
-    let unknown = refused(&host, &create("lost", "night-job"));
+    let unknown = refused(vars, &create("lost", "night-job"));
     assert!(
         unknown.contains("`night-job` is neither a registered Lune project"),
         "{unknown}"
@@ -58,17 +90,70 @@ fn an_automation_finds_its_project_by_name_and_goes_only_once_agreed() {
 
     let play = play.display().to_string();
     let edit = ["edit", "triage", "--clear-permission-mode", "--project"];
-    done(&host, &[&edit[..], &[play.as_str()]].concat());
-    let shown = done(&host, &["show", "triage"]);
+    done(vars, &[&edit[..], &[play.as_str()]].concat());
+    let shown = done(vars, &["show", "triage"]);
     assert!(shown.contains(&format!("project: {play}\n")), "{shown}");
     assert!(!shown.contains("permission mode:"), "{shown}");
 
-    let asked = automations(&host, &["remove", "triage"]);
+    let asked = automations(vars, &["remove", "triage"]);
     assert_eq!(asked.status.code(), Some(PLANNED));
     let preview = String::from_utf8(asked.stdout).unwrap();
     assert!(preview.contains("stored runs: 0\n"), "{preview}");
-    assert!(done(&host, &["list"]).contains("triage"));
+    assert!(done(vars, &["list"]).contains("triage"));
 
-    done(&host, &["remove", "triage", "--yes"]);
-    assert_eq!(done(&host, &["list"]), "no automations\n");
+    done(vars, &["remove", "triage", "--yes"]);
+    assert_eq!(done(vars, &["list"]), "no automations\n");
+}
+
+#[test]
+fn a_run_shows_by_its_id_while_it_runs_and_a_wait_prints_how_it_ended() {
+    let host = Host::new();
+    let vars = host.vars();
+    let _daemon = start(vars).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let hold = project.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    created(vars, project.path());
+
+    let started = told(vars, &["run", "triage", "--json"]);
+    assert_eq!(started["status"], "running", "{started}");
+    let id = started["id"].as_str().unwrap();
+    assert_eq!(told(vars, &["run-show", id, "--json"]), started);
+    assert_eq!(told(vars, &["runs", "triage", "--json"]), json!([started]));
+
+    fs::remove_file(&hold).unwrap();
+    let ended = eventually("the run ends", || {
+        let shown = told(vars, &["run-show", id, "--json"]);
+        (shown["status"] != "running").then_some(shown)
+    });
+    assert_eq!(ended["status"], "skipped_precheck", "{ended}");
+    assert_eq!(ended["precheck_exit_code"], 3, "{ended}");
+
+    let waited = told(vars, &["run", "triage", "--wait", "--json"]);
+    assert_eq!(waited["status"], "skipped_precheck", "{waited}");
+    assert_eq!(waited["error"], "nothing to do", "{waited}");
+    assert_ne!(waited["id"], started["id"]);
+}
+
+#[test]
+fn a_wait_ends_and_names_its_run_where_luned_stops_before_the_run_does() {
+    let host = Host::new();
+    let vars = host.vars();
+    let daemon = start(vars).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("hold"), "").unwrap();
+    created(vars, project.path());
+
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| automations(vars, &["run", "triage", "--wait"]));
+        let id = eventually("the run starts", || {
+            let runs = told(vars, &["runs", "triage", "--json"]);
+            runs[0]["id"].as_str().map(str::to_owned)
+        });
+        drop(daemon);
+        let waited = waiting.join().unwrap();
+        let stderr = String::from_utf8_lossy(&waited.stderr);
+        assert_eq!(waited.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&id), "{stderr}");
+    });
 }

@@ -4909,11 +4909,10 @@ impl Runner {
                 let events = self.events.to_loop();
                 let next_paused = !target.paused;
                 self.keep_change(slot.run(move || {
-                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let result = caught(ActionKind::UpdateAutomation, || {
                         Luned::at(&luned, &target.on, reach::ANSWER)?
                             .set_automation_paused(&target.id, next_paused)
-                    }))
-                    .unwrap_or_else(|_| Err("could not update automation".to_owned()));
+                    });
                     match result {
                         Ok(job) => {
                             let verb = if job.paused { "paused" } else { "resumed" };
@@ -4946,10 +4945,9 @@ impl Runner {
                 };
                 let events = self.events.to_loop();
                 self.keep_change(slot.run(move || {
-                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let result = caught(ActionKind::RunAutomation, || {
                         Luned::at(&luned, &target.on, reach::ANSWER)?.run_automation_now(&target.id)
-                    }))
-                    .unwrap_or_else(|_| Err("could not run automation".to_owned()));
+                    });
                     match result {
                         Ok(run) => {
                             let note = Said::new(format!(
@@ -4995,8 +4993,8 @@ impl Runner {
                     }
                 };
                 let events = self.events.to_loop();
-                self.keep_change(slot.run(move || {
-                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                slot.run(move || {
+                    let result = caught(ActionKind::LoadAutomation, || {
                         let response = Luned::at(&luned, &target.on, reach::ANSWER)?
                             .show_automation(&target.id)?;
                         let job = response
@@ -5006,10 +5004,9 @@ impl Runner {
                             &job,
                             &response.recent_runs,
                         ))
-                    }))
-                    .unwrap_or_else(|_| Err("could not inspect automation".to_owned()));
+                    });
                     events.deliver(Event::AutomationDetailLoaded { target, result });
-                }));
+                });
             }
             Effect::ReadFile { on, worktree, path } => {
                 let luned = match self.luned() {
@@ -30144,6 +30141,92 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
+    fn dashboard_automation_keys_ask_the_owning_machine_and_show_its_answer() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        let now = Moment::now();
+        let mut host = busy_host(2, "work");
+        host.remotes.push(api::Remote {
+            destination: "devbox".to_owned(),
+            reached: Some(api::remote::Reached::Host(api::remote::Host {
+                automations: vec![api::AutomationSummary {
+                    id: "auto-1".to_owned(),
+                    name: "nightly-audit".to_owned(),
+                    ..api::AutomationSummary::default()
+                }],
+                ..api::remote::Host::default()
+            })),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.with_shown(Viewed::dashboard);
+        let number = app.viewed().unwrap().number();
+        let laid = Event::Shown(
+            number,
+            luned::Heard::Laid {
+                laid: dashboard_laid(),
+                heard: luned::Echoed::Unnumbered,
+            },
+        );
+        app.handle_at(laid, now);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        let press = |app: &mut App, code, modifiers| {
+            let key = Input::Key(KeyEvent::new(code, modifiers));
+            app.handle_at(Event::Input(key), now);
+            let effects = app.take_effects();
+            let drawn = painted_text(&painted_buffer(app, 140, 30, now)).join("\n");
+            (drawn, effects)
+        };
+        let _ = press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let selected = (0..20).any(|_| {
+            let (drawn, _) = press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            drawn.contains("Alt o pause")
+        });
+        assert!(selected, "Down reaches the automation, whose keys show");
+        let asked = dashboard::AutomationTarget {
+            on: Machine::Remote("devbox".parse().unwrap()),
+            id: "auto-1".to_owned(),
+            name: "nightly-audit".to_owned(),
+            paused: false,
+        };
+        let (_, paused) = press(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+        assert!(
+            matches!(&paused[..], [Effect::ToggleAutomationPause(target)] if *target == asked),
+            "{paused:?}"
+        );
+        let (_, ran) = press(&mut app, KeyCode::Char('x'), KeyModifiers::ALT);
+        assert!(
+            matches!(&ran[..], [Effect::RunAutomationNow(target)] if *target == asked),
+            "{ran:?}"
+        );
+        let (_, inspected) = press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&inspected[..], [Effect::InspectAutomation(target)] if *target == asked),
+            "{inspected:?}"
+        );
+        app.handle_at(
+            Event::AutomationDetailLoaded {
+                target: asked,
+                result: Err("devbox is away".to_owned()),
+            },
+            now,
+        );
+        let (drawn, _) = press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert!(drawn.contains("devbox is away"), "{drawn}");
+        let (drawn, _) = press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!drawn.contains("devbox is away"), "{drawn}");
+        assert!(app.viewed().is_some_and(Viewed::showing_dashboard));
+    }
+
+    #[test]
     fn show_board_caches_arc_board_and_populates_new_dashboard_panes() {
         use luned::api::{show_request, show_response};
 
@@ -38379,7 +38462,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     'f', 'm', ']', '[', '}', '{', 's', 'v', '/', 'n', 'N', 'e', '?',
                 ],
             ),
-            ("dashboard", &['j', 'k', 'g', 'G', 'r']),
+            ("dashboard", &['j', 'k', 'g', 'G', 'r', 'p', 'x', 'q']),
             (
                 "findings",
                 &['j', 'k', 'g', 'G', 'x', 't', 'e', 'i', 'a', 'f'],

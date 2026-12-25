@@ -356,7 +356,7 @@ pub(crate) const FILE_KEYS: [(Label, &str); 8] = [
     (Label::char('e'), "Edit at this line in $EDITOR"),
 ];
 
-pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
+pub(crate) const DASHBOARD_KEYS: [(Label, &str); 10] = [
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
     (Label::two('j', 'k'), "Next row, row before"),
@@ -365,6 +365,8 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::PageDown), "Scroll section down"),
     (Label::code(KeyCode::Enter), "Open item or unfold"),
     (Label::char('r'), "Resolve open need"),
+    (Label::char('p'), "Pause or resume automation"),
+    (Label::char('x'), "Run automation now"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -848,7 +850,7 @@ pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifier
 
 const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
 
-const PANE_ALT_REMAPS: [(char, char); 2] = [('r', 'R'), ('u', 'z')];
+const PANE_ALT_REMAPS: [(char, char); 3] = [('p', 'o'), ('r', 'R'), ('u', 'z')];
 
 fn alt_char(remaps: &[(char, char)], plain: char) -> char {
     remaps
@@ -14295,6 +14297,12 @@ mod tests {
                 .any(|row| row.keys == "Alt R" && row.does == "Resolve open need"),
             "Dashboard Resolve open need remaps to Alt R in Alt mode"
         );
+        assert!(
+            dashboard_rows
+                .iter()
+                .any(|row| row.keys == "Alt o" && row.does == "Pause or resume automation"),
+            "Alt p reads aloud, so the Dashboard pauses with Alt o in Alt mode"
+        );
     }
 
     #[test]
@@ -14320,6 +14328,8 @@ mod tests {
             ('R', ALT, Alt, PaneKey::Shortcut('r')),
             ('u', ALT, Alt, PaneKey::Other),
             ('z', ALT, Alt, PaneKey::Shortcut('u')),
+            ('p', ALT, Alt, PaneKey::Other),
+            ('o', ALT, Alt, PaneKey::Shortcut('p')),
         ];
         for (character, modifiers, mode, expected) in characters {
             let key = KeyEvent::new(KeyCode::Char(character), modifiers);

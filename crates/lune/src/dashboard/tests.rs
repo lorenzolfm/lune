@@ -3119,6 +3119,12 @@ fn automation_row_controls_shortcuts_footer_hints_and_remote_target() {
     assert!(footer.contains("details"), "missing details hint: {footer}");
     assert!(footer.contains("pause"), "missing pause hint: {footer}");
     assert!(footer.contains("run"), "missing run hint: {footer}");
+    for width in [66, 89, 90, 105, 106] {
+        let frame = screen(&mut pane, width, 40).join("\n");
+        let footer = frame.lines().last().unwrap_or_default().trim_end();
+        assert!(footer.ends_with("? keys"), "cut at {width}: {footer}");
+    }
+    let _ = screen(&mut pane, 120, 40);
 
     let expected_first = AutomationTarget {
         on: remote_host.clone(),
@@ -3158,10 +3164,10 @@ fn automation_row_controls_shortcuts_footer_hints_and_remote_target() {
     );
     assert_eq!(
         pane.key(
-            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+            &KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
             SingleKeyShortcuts::Alt
         ),
-        DashboardAction::ToggleAutomationPause(expected_first.clone())
+        DashboardAction::ToggleAutomationPause(expected_first)
     );
 
     assert_eq!(
@@ -3185,18 +3191,78 @@ fn automation_row_controls_shortcuts_footer_hints_and_remote_target() {
         &hardware::Poll::default(),
         wall(),
     )));
-    assert_eq!(
+    for paused in [true, false] {
+        assert_eq!(
+            pane.key(
+                &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            DashboardAction::ToggleAutomationPause(AutomationTarget {
+                on: remote_host.clone(),
+                id: "auto-2".to_owned(),
+                name: "nightly-audit".to_owned(),
+                paused,
+            }),
+            "p does what the footer on screen says"
+        );
+        let _ = screen(&mut pane, 120, 40);
+    }
+}
+
+#[test]
+fn automation_keys_only_act_on_the_automation_drawn_as_selected() {
+    let board = |ids: std::ops::Range<usize>| {
+        let line =
+            |at: usize| sample_automation(&format!("auto-{at}"), &format!("job-{at}"), false);
+        let machine = MachineWork {
+            on: Machine::Local,
+            name: "here".to_owned(),
+            reach: Reach::Here,
+            agents: Vec::new(),
+            flows: Vec::new(),
+            pulls: Vec::new(),
+            reviews: Vec::new(),
+            asks: Vec::new(),
+            automations: ids.map(line).collect(),
+        };
+        let work = Work {
+            machines: vec![machine],
+            github_budget: None,
+        };
+        Arc::new(Board::new(work, &hardware::Poll::default(), wall()))
+    };
+    let press = |pane: &mut DashboardPane, code| {
         pane.key(
-            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-            SingleKeyShortcuts::Enabled
-        ),
-        DashboardAction::ToggleAutomationPause(AutomationTarget {
-            on: remote_host,
-            id: "auto-2".to_owned(),
-            name: "nightly-audit".to_owned(),
-            paused: false,
-        })
-    );
+            &KeyEvent::new(code, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        )
+    };
+    let keys = [KeyCode::Char('p'), KeyCode::Char('x')];
+    let mut pane = DashboardPane::default();
+    pane.show(board(0..3));
+    let _ = screen(&mut pane, 100, 24);
+    let _ = press(&mut pane, KeyCode::Tab);
+    let _ = press(&mut pane, KeyCode::Down);
+    for key in keys {
+        assert_eq!(press(&mut pane, key), DashboardAction::None, "{key:?}");
+    }
+    let _ = screen(&mut pane, 100, 24);
+    for key in keys {
+        assert_ne!(press(&mut pane, key), DashboardAction::None, "{key:?}");
+    }
+
+    pane.show(board(1..3));
+    for key in keys {
+        assert_eq!(
+            press(&mut pane, key),
+            DashboardAction::None,
+            "{key:?} ran on the automation that took the place of the one drawn"
+        );
+    }
+    let _ = screen(&mut pane, 100, 24);
+    for key in keys {
+        assert_ne!(press(&mut pane, key), DashboardAction::None, "{key:?}");
+    }
 }
 
 #[test]
@@ -3249,6 +3315,11 @@ fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() 
 
     let loading = screen(&mut pane, 100, 24).join("\n");
     assert!(loading.contains("Loading automation details"), "{loading}");
+    assert_eq!(
+        loading.lines().last().map(str::trim),
+        Some("j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc close"),
+        "the overlay's keys replace the dashboard's"
+    );
 
     let stale_target = AutomationTarget {
         on: Machine::Local,
@@ -3258,7 +3329,7 @@ fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() 
     };
     assert!(!pane.automation_detail_loaded(&stale_target, &Err("stale".to_owned())));
 
-    let mut summary = String::from("SUMMARY_TOP_LINE\n");
+    let mut summary = String::from("SUMMARY_TOP_LINE\n\tindented\tline\n");
     while summary.len() < 3800 {
         summary.push_str("report line with detailed findings from scheduled run\n");
     }
@@ -3336,6 +3407,15 @@ fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() 
     );
     let scrolled = screen(&mut pane, 100, 24).join("\n");
     assert!(scrolled.contains("ERROR_TOP_LINE"), "{scrolled}");
+    let mut shown = scrolled;
+    while !shown.contains("    indented    line") {
+        assert!(!shown.contains("SUMMARY_BOTTOM_MARKER"), "{shown}");
+        let _ = pane.key(
+            &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        );
+        shown = screen(&mut pane, 100, 24).join("\n");
+    }
 
     assert_eq!(
         pane.key(

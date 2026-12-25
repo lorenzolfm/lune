@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
@@ -19,9 +20,10 @@ use serde::Serialize;
 use crate::agreed;
 use crate::daemon;
 use crate::start::{StartHarness, StartPermissionMode};
+use crate::step::printable;
 
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const RUN_SEARCH_LIMIT: u32 = 200;
+const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const EVERY_KEPT_RUN: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CliPreset {
@@ -669,7 +671,8 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             };
             let Some(run) = started else {
-                return ExitCode::SUCCESS;
+                eprintln!("lune: automations run: the answer names no run");
+                return ExitCode::FAILURE;
             };
             if !wait {
                 if json {
@@ -679,10 +682,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            let finished = match wait_for_run(&tasks, &daemon, run, on.as_ref()) {
+            let run_id = run.id.clone();
+            let finished = match tasks.block_on(wait_for_run(&daemon, run, on.as_ref())) {
                 Ok(run) => run,
                 Err(why) => {
-                    eprintln!("lune: automations run --wait: {why}");
+                    eprintln!("lune: automations run --wait: run {run_id}: {why}");
                     return ExitCode::FAILURE;
                 }
             };
@@ -979,7 +983,7 @@ fn format_run_line_in_zone(run: &AutomationRun, zone: &str) -> String {
         .or(run.summary.as_deref())
         .map(|s| s.lines().next().unwrap_or_default().trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("-");
+        .map_or(Cow::Borrowed("-"), printable);
     format!(
         "{}  {}  {}  {}  {}",
         started, run.job_name, run.trigger, status, detail
@@ -1002,8 +1006,7 @@ fn format_remove_preview(job: &AutomationJob, stored_runs: &str) -> String {
     )
 }
 
-fn wait_for_run(
-    tasks: &tokio::runtime::Handle,
+async fn wait_for_run(
     daemon: &luned::Shared,
     initial: AutomationRun,
     on: Option<&Destination>,
@@ -1011,23 +1014,43 @@ fn wait_for_run(
     if initial.status != AutomationRunStatus::Running as i32 {
         return Ok(initial);
     }
-    let run_id = initial.id.clone();
-    let job_id = initial.job_id.clone();
     loop {
-        tasks.block_on(tokio::time::sleep(WAIT_POLL_INTERVAL));
-        let request = ListAutomationRunsRequest {
+        tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        let request = ShowAutomationRequest {
             on: on_of(on.cloned()),
-            target: Some(job_id.clone()),
-            limit: 20,
+            target: initial.job_id.clone(),
         };
-        let response = tasks
-            .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+        let shown = daemon
+            .show_automation(daemon::ASKING, request)
+            .await
             .map_err(|unasked| unasked.said(None))?;
-        if let Some(found) = response.runs.into_iter().find(|run| run.id == run_id)
-            && found.status != AutomationRunStatus::Running as i32
-        {
-            return Ok(found);
+        match progress_of(&initial.id, shown) {
+            RunProgress::Running => {}
+            RunProgress::Ended(run) => return Ok(*run),
+            RunProgress::Lost => {
+                return Err(
+                    "it ended without a result, as the background service may have restarted"
+                        .to_owned(),
+                );
+            }
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RunProgress {
+    Running,
+    Ended(Box<AutomationRun>),
+    Lost,
+}
+
+fn progress_of(run_id: &str, shown: ShowAutomationResponse) -> RunProgress {
+    let running = AutomationRunStatus::Running as i32;
+    match shown.recent_runs.into_iter().find(|run| run.id == run_id) {
+        Some(run) if run.status == running => RunProgress::Running,
+        Some(run) => RunProgress::Ended(Box::new(run)),
+        None if shown.job.is_some_and(|job| job.last_run_status == running) => RunProgress::Running,
+        None => RunProgress::Lost,
     }
 }
 
@@ -1040,7 +1063,7 @@ fn find_run_by_id(
     let request = ListAutomationRunsRequest {
         on: on_of(on.cloned()),
         target: None,
-        limit: RUN_SEARCH_LIMIT,
+        limit: EVERY_KEPT_RUN,
     };
     let response = tasks
         .block_on(daemon.list_automation_runs(daemon::ASKING, request))
@@ -1061,7 +1084,7 @@ fn find_run_by_id(
         let request = ListAutomationRunsRequest {
             on: on_of(on.cloned()),
             target: Some(job.id),
-            limit: RUN_SEARCH_LIMIT,
+            limit: EVERY_KEPT_RUN,
         };
         let runs = tasks
             .block_on(daemon.list_automation_runs(daemon::ASKING, request))
@@ -1110,13 +1133,14 @@ fn format_run_full_in_zone(run: &AutomationRun, zone: &str) -> String {
     if let Some(code) = run.precheck_exit_code {
         let _ = writeln!(out, "precheck exit: {code}");
     }
-    if let Some(err) = run.error.as_deref().filter(|value| !value.is_empty()) {
-        let _ = writeln!(out, "error:");
-        let _ = writeln!(out, "{err}");
-    }
-    if let Some(summary) = run.summary.as_deref().filter(|value| !value.is_empty()) {
-        let _ = writeln!(out, "summary:");
-        let _ = writeln!(out, "{summary}");
+    for (label, text) in [("error", &run.error), ("summary", &run.summary)] {
+        let Some(text) = text.as_deref().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let _ = writeln!(out, "{label}:");
+        for line in text.lines() {
+            let _ = writeln!(out, "{}", printable(line));
+        }
     }
     out.trim_end_matches('\n').to_owned()
 }
@@ -1699,6 +1723,67 @@ mod tests {
 
         let json_run: serde_json::Value = serde_json::from_str(&format_run_json(&run)).unwrap();
         assert_eq!(json_run["error"], error);
+    }
+
+    #[test]
+    fn a_waited_run_ends_with_its_result_or_as_lost_and_never_waits_for_nothing() {
+        let run = |id: &str, status: AutomationRunStatus| AutomationRun {
+            id: id.to_owned(),
+            status: status.into(),
+            ..AutomationRun::default()
+        };
+        let shown = |job: AutomationRunStatus, recent_runs: Vec<AutomationRun>| {
+            let job = AutomationJob {
+                last_run_status: job.into(),
+                ..AutomationJob::default()
+            };
+            let response = ShowAutomationResponse {
+                job: Some(job),
+                recent_runs,
+                total_runs: None,
+            };
+            progress_of("run-1", response)
+        };
+        let failed = run("run-1", AutomationRunStatus::Failed);
+        let other = run("run-0", AutomationRunStatus::Succeeded);
+
+        assert_eq!(
+            shown(
+                AutomationRunStatus::Running,
+                vec![run("run-1", AutomationRunStatus::Running), other.clone()]
+            ),
+            RunProgress::Running
+        );
+        assert_eq!(
+            shown(AutomationRunStatus::Running, vec![other.clone()]),
+            RunProgress::Running,
+            "an older service lists a run only once it ends"
+        );
+        assert_eq!(
+            shown(
+                AutomationRunStatus::Failed,
+                vec![failed.clone(), other.clone()]
+            ),
+            RunProgress::Ended(Box::new(failed))
+        );
+        assert_eq!(
+            shown(AutomationRunStatus::Succeeded, vec![other]),
+            RunProgress::Lost
+        );
+    }
+
+    #[test]
+    fn printed_runs_carry_no_terminal_control_codes() {
+        let run = AutomationRun {
+            summary: Some("first \u{1b}]52;c;cHduZWQ=\u{7} line\r\n\tsecond line\r\n".to_owned()),
+            ..AutomationRun::default()
+        };
+        let full = format_run_full(&run);
+        assert!(full.ends_with("line\n\tsecond line"), "{full:?}");
+        for printed in [full, format_run_line(&run)] {
+            let code = |ch: char| ch.is_control() && ch != '\n' && ch != '\t';
+            assert!(!printed.contains(code), "{printed:?}");
+        }
     }
 
     #[test]

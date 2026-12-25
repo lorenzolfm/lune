@@ -54,7 +54,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   pace markers and spend by project) and Machines (CPU/memory meters and 3m
   sparkline) — with each item shown once, `Tab` / `Shift Tab` between sections,
   `j`/`k` and `PgUp`/`PgDn` to move and scroll, and `Enter` to open an item or
-  unfold `+ N` rows.
+  unfold `+ N` rows. On an automation, `Enter` shows its details and recent
+  runs, `p` pauses or resumes it and `x` runs it now.
 - **Status bar**: the bottom line tells you about the view you are on (its
   project, worktree, branch, pull request and agent), the machine's hardware,
   and how much of each AI subscription you have used: the focused agent's
@@ -356,7 +357,8 @@ single_key_shortcuts = "alt"
 - `"alt"` requires Alt for these shortcuts. Press `Alt d` then `d` for a close
   chord. Use `Alt f` to filter projects and `Alt m` to toggle unread so that
   `Alt p` and `Alt u` remain available for reading aloud. On views, use `Alt R`
-  for what `r` does and `Alt z` for what `u` does, so that `Alt r` still dictates.
+  for what `r` does, `Alt z` for what `u` does and `Alt o` for what `p` does, so
+  that `Alt r` still dictates.
 
 Text entry, menu choices, dialogs, the notice log and `Ctrl` keys keep their
 usual bindings. An invalid setting shows a warning and leaves single-key

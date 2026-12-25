@@ -53,6 +53,13 @@ pub struct AutomationTarget {
     pub paused: bool,
 }
 
+impl AutomationTarget {
+    #[must_use]
+    pub(super) fn is_same_automation(&self, other: &AutomationTarget) -> bool {
+        self.on == other.on && self.id == other.id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationRunDetail {
     pub id: String,
