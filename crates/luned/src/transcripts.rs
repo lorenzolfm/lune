@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
@@ -236,33 +236,50 @@ pub const AGY_HISTORY_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const _: () = assert!(AGY_HISTORY_BYTES_MAX > 0);
 
 #[derive(Debug, Default)]
-pub struct AgyWorkspaces {
+struct AgyWorkspacesState {
     read_at: Option<(u64, SystemTime)>,
     by_session: HashMap<SessionId, Dir>,
 }
 
-impl AgyWorkspaces {
+#[derive(Debug)]
+pub struct AgyWorkspacesSnapshot(Arc<AgyWorkspacesState>);
+
+impl AgyWorkspacesSnapshot {
     #[must_use]
     pub fn of(&self, session: &SessionId) -> Option<&Dir> {
-        self.by_session.get(session)
+        self.0.by_session.get(session)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AgyWorkspaces {
+    state: RwLock<Arc<AgyWorkspacesState>>,
+}
+
+impl AgyWorkspaces {
+    fn snapshot(&self) -> AgyWorkspacesSnapshot {
+        AgyWorkspacesSnapshot(Arc::clone(
+            &self.state.read().unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 
-    pub fn refresh(&mut self, folders: &Folders) {
+    pub fn refresh(&self, folders: &Folders) -> AgyWorkspacesSnapshot {
         let Some(agy) = folders.folder(TranscriptHarness::Antigravity) else {
-            return;
+            return self.snapshot();
         };
         let path = agy.join("history.jsonl");
         let Ok(meta) = fs::metadata(&path) else {
-            return;
+            return self.snapshot();
         };
         let read_at = Some((meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)));
-        if self.read_at == read_at {
-            return;
+        let current = self.snapshot();
+        if current.0.read_at == read_at {
+            return current;
         }
         let Ok(history) = agy_history(&path) else {
-            return;
+            return current;
         };
-        self.by_session = history
+        let by_session = history
             .lines()
             .filter_map(|line| {
                 let record: Value = serde_json::from_str(line).ok()?;
@@ -270,7 +287,12 @@ impl AgyWorkspaces {
                 Some((session, said_cwd(&record["workspace"])?))
             })
             .collect();
-        self.read_at = read_at;
+        let next = Arc::new(AgyWorkspacesState {
+            read_at,
+            by_session,
+        });
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        AgyWorkspacesSnapshot(next)
     }
 }
 

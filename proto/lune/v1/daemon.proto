@@ -59,6 +59,7 @@ service Daemon {
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
   rpc SetFlowHold(SetFlowHoldRequest) returns (SetFlowHoldResponse);
+  rpc MoveFlow(MoveFlowRequest) returns (MoveFlowResponse);
   rpc ReportFlowStep(ReportFlowStepRequest) returns (ReportFlowStepResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
@@ -74,6 +75,7 @@ service Daemon {
   rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
   rpc WatchReview(WatchReviewRequest) returns (google.protobuf.Empty);
   rpc UnwatchReview(UnwatchReviewRequest) returns (UnwatchReviewResponse);
+  rpc SetReviewHidden(SetReviewHiddenRequest) returns (SetReviewHiddenResponse);
   rpc StartOrchestrator(StartOrchestratorRequest) returns (StartOrchestratorResponse);
   rpc StopOrchestrator(StopOrchestratorRequest) returns (StopOrchestratorResponse);
   rpc ListOrchestrators(ListOrchestratorsRequest) returns (ListOrchestratorsResponse);
@@ -90,6 +92,7 @@ service Daemon {
   rpc PruneOvernightQueue(PruneOvernightQueueRequest) returns (PruneOvernightQueueResponse);
   rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
   rpc OpenTerminal(OpenTerminalRequest) returns (OpenTerminalResponse);
+  rpc UpdateAskView(UpdateAskViewRequest) returns (UpdateAskViewResponse);
   rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
   rpc SendInput(SendInputRequest) returns (google.protobuf.Empty);
   rpc DumpTerminal(DumpTerminalRequest) returns (DumpTerminalResponse);
@@ -269,7 +272,7 @@ message AskRequest {
   optional fixed64 before = 7;
   repeated uint32 marked_issues = 8;
   repeated uint32 marked_pulls = 9;
-  bool review_only = 10;
+  bool review_only = 10 [deprecated = true];
   optional Harness harness = 11;
   bool talk = 12;
   optional string chat_words = 13;
@@ -1115,15 +1118,15 @@ message LaidTab {
 message Terminal {
   fixed64 id = 1;
   oneof found {
-    TerminalKey key = 2;
-    google.protobuf.Empty lost = 3;
-    google.protobuf.Empty looking = 4;
+    TerminalKey key = 2 [deprecated = true];
+    google.protobuf.Empty lost = 3 [deprecated = true];
+    google.protobuf.Empty looking = 4 [deprecated = true];
   }
   string folder = 5;
-  optional string command = 6;
-  Titled titled = 7;
-  Shell shell = 8;
-  bool held = 9;
+  optional string command = 6 [deprecated = true];
+  Titled titled = 7 [deprecated = true];
+  Shell shell = 8 [deprecated = true];
+  bool held = 9 [deprecated = true];
   optional string name = 10;
   oneof state {
     Running running = 11;
@@ -1136,6 +1139,7 @@ message Terminal {
   optional TerminalRole role = 17;
   optional OrchestratorStatus orchestrator = 18;
   optional bool ship_log = 19;
+  optional AskViewInfo ask = 20;
 
   message Running {
     TerminalKey key = 1;
@@ -1860,6 +1864,7 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_DAEMON_RESTART_ATTEMPTS_EXHAUSTED = 26;
   FLOW_PAUSE_REASON_AGENT_QUOTA_LIMITED = 27;
   FLOW_PAUSE_REASON_LAND_AFTER_FAILED = 28;
+  FLOW_PAUSE_REASON_START_AFTER_FAILED = 29;
 }
 
 message FlowPausedStatus {
@@ -1877,6 +1882,19 @@ message FlowHeldStatus {
 message FlowStepLimits {
   uint64 timeout_secs = 1;
   uint64 idle_secs = 2;
+}
+
+message FlowTarget {
+  oneof target {
+    string pr_url = 1;
+    uint32 pr_number = 2;
+    fixed64 worktree = 3;
+  }
+}
+
+message FlowDependency {
+  string target = 1;
+  optional fixed64 worktree = 2;
 }
 
 message FlowSummary {
@@ -1914,6 +1932,10 @@ message FlowSummary {
   bool overnight = 36;
   optional string pending_land_hold = 37;
   bool land_hold_editable = 38;
+  optional string title = 39;
+  optional uint32 up_next = 40;
+  optional FlowDependency start_after = 41;
+  optional FlowDependency land_after = 42;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1945,6 +1967,7 @@ message StartFlowRequest {
     ImplementWithEffort implement_with_effort = 9;
     string pull_request_with_effort = 10;
     HeldStart held_start = 11;
+    OrderedStart ordered_start = 12;
   }
   optional ReviewSkillSelection review_skills = 8;
   message ImplementWithEffort {
@@ -1962,6 +1985,16 @@ message StartFlowRequest {
       string after_pr_url = 4;
       fixed64 after_worktree = 5;
       uint32 after_pr_number = 6;
+    }
+  }
+  message OrderedStart {
+    optional string implement_prompt = 1;
+    optional string effort = 2;
+    optional FlowTarget start_after = 3;
+    bool first = 4;
+    oneof land_hold {
+      ManualHold manual = 5;
+      FlowTarget land_after = 6;
     }
   }
 }
@@ -2012,6 +2045,8 @@ message SetFlowHoldRequest {
     string after_pr_url = 5;
     fixed64 after_worktree = 6;
     uint32 after_pr_number = 7;
+    FlowTarget start_after = 8;
+    google.protobuf.Empty clear_start_after = 9;
   }
   message ManualHold {
     optional string reason = 1;
@@ -2019,6 +2054,21 @@ message SetFlowHoldRequest {
 }
 
 message SetFlowHoldResponse {
+  FlowSummary flow = 1;
+}
+
+message MoveFlowRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  oneof to {
+    google.protobuf.Empty first = 3;
+    google.protobuf.Empty last = 4;
+    fixed64 before_worktree = 5;
+    fixed64 after_worktree = 6;
+  }
+}
+
+message MoveFlowResponse {
   FlowSummary flow = 1;
 }
 
@@ -2433,6 +2483,7 @@ message WatchedReview {
   optional string worktree_dir = 3;
   WatchedReviewState state = 4;
   optional WatchedReviewStep ready_step = 5;
+  bool hidden = 6;
 }
 
 message WatchReviewRequest {
@@ -2449,6 +2500,23 @@ message UnwatchReviewRequest {
 
 message UnwatchReviewResponse {
   bool removed = 1;
+}
+
+message SetReviewHiddenRequest {
+  On on = 1;
+  string url = 2;
+  bool hidden = 3;
+}
+
+enum SetReviewHiddenOutcome {
+  SET_REVIEW_HIDDEN_OUTCOME_UNSPECIFIED = 0;
+  SET_REVIEW_HIDDEN_OUTCOME_CHANGED = 1;
+  SET_REVIEW_HIDDEN_OUTCOME_UNCHANGED = 2;
+  SET_REVIEW_HIDDEN_OUTCOME_NOT_WATCHED = 3;
+}
+
+message SetReviewHiddenResponse {
+  SetReviewHiddenOutcome outcome = 1;
 }
 
 enum TerminalRole {
@@ -2595,6 +2663,7 @@ message OpenTerminalRequest {
   TerminalKey beside_terminal = 4;
   Opens opens = 5;
   optional string name = 6;
+  optional AskOpen ask = 7;
 
   enum Placement {
     PLACEMENT_UNSPECIFIED = 0;
@@ -2602,6 +2671,64 @@ message OpenTerminalRequest {
     PLACEMENT_SPLIT_RIGHT = 2;
     PLACEMENT_SPLIT_DOWN = 3;
   }
+
+  message AskOpen {
+    TerminalKey caller = 1;
+    string why = 2;
+    bool keep = 3;
+  }
+}
+
+enum AskViewState {
+  ASK_VIEW_STATE_UNSPECIFIED = 0;
+  ASK_VIEW_STATE_RUNNING = 1;
+  ASK_VIEW_STATE_CLOSING = 2;
+  ASK_VIEW_STATE_KEPT = 3;
+  ASK_VIEW_STATE_WAITING_ON_USER = 4;
+  ASK_VIEW_STATE_FAILED = 5;
+  ASK_VIEW_STATE_UNANSWERED = 6;
+  ASK_VIEW_STATE_TAKEN_OVER = 7;
+}
+
+message AskViewInfo {
+  string opened_by = 1;
+  string why = 2;
+  AskViewState state = 3;
+  bool keep = 4;
+}
+
+message UpdateAskViewRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  oneof action {
+    StartTurn start_turn = 3;
+    google.protobuf.Empty prompt_sent = 4;
+    FinishTurn finish_turn = 5;
+    google.protobuf.Empty close = 6;
+  }
+
+  message StartTurn {
+    bool keep = 1;
+    optional string why = 2;
+  }
+
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_ANSWERED = 1;
+    OUTCOME_WAITING_ON_USER = 2;
+    OUTCOME_FAILED = 3;
+    OUTCOME_UNANSWERED = 4;
+  }
+
+  message FinishTurn {
+    Outcome outcome = 1;
+  }
+}
+
+message UpdateAskViewResponse {
+  optional AskViewInfo ask = 1;
+  bool closed = 2;
+  optional uint32 close_in_secs = 3;
 }
 
 message OpenTerminalResponse {

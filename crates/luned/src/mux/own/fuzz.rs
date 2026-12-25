@@ -461,10 +461,6 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
     assert!(api::SizeTerminalResponse::decode(size_bytes.as_slice()).is_ok());
     push_checked(size_bytes);
 
-    let tag_bytes = api::TagTerminalResponse {}.encode_to_vec();
-    assert!(api::TagTerminalResponse::decode(tag_bytes.as_slice()).is_ok());
-    push_checked(tag_bytes);
-
     assert_ne!(seeds.len(), 0);
     seeds
 }
@@ -704,7 +700,6 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
         let _ = api::PressResponse::decode(bytes);
         let _ = api::CloseTerminalResponse::decode(bytes);
         let _ = api::SizeTerminalResponse::decode(bytes);
-        let _ = api::TagTerminalResponse::decode(bytes);
     }
 }
 

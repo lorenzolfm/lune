@@ -86,6 +86,7 @@ nonisolated func sampleFlowEntry(
     machine: String = "mac",
     projectID: UInt64 = 1,
     worktree: UInt64 = 10,
+    title: String? = nil,
     state: FlowState = .waitingInteractive,
     detail: String? = "step 1",
     since: Date? = Date(timeIntervalSince1970: 100),
@@ -101,6 +102,7 @@ nonisolated func sampleFlowEntry(
             harness: .claudeCode,
             harnessNext: nil,
             flowName: "pr",
+            title: title,
             progress: "1/3",
             activeView: nil,
             since: since,
@@ -113,7 +115,9 @@ nonisolated func sampleFlowEntry(
             interactive: false,
             overnight: false,
             pendingLandHold: nil,
-            landHoldEditable: false),
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil),
         terminal: terminal.map { FlowTerminal(key: $0, title: terminalTitle) })
 }
 
@@ -136,6 +140,7 @@ nonisolated func sampleAgent(
     sessionCostMicroUsd: UInt64? = nil,
     terminal: TerminalKey? = nil,
     name: String = "claude",
+    flowTitle: String? = nil,
     placed: Placed? = samplePlaced(),
     status: Status = .waiting(why: .permission, message: "Approve?"),
     mark: Mark = .waiting,
@@ -150,6 +155,7 @@ nonisolated func sampleAgent(
         sessionCostMicroUsd: sessionCostMicroUsd,
         terminal: terminal,
         name: name,
+        flowTitle: flowTitle,
         placed: placed,
         status: status,
         mark: mark,

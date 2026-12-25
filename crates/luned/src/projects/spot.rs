@@ -11,6 +11,10 @@ use crate::program::Ran;
 
 pub const LOOK: Duration = Duration::from_secs(2);
 
+pub const ASKED: Duration = Duration::from_secs(20);
+
+const _: () = assert!(LOOK.as_millis() < ASKED.as_millis());
+
 pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
     let until = Instant::now() + look;
     let common = match git::common_within(folder, left(until, look)?) {
@@ -255,7 +259,7 @@ mod tests {
         let listed = Listed::of(BTreeSet::from([subfolder("main")])).unwrap();
         let clone_at =
             |at: Option<&str>| Spot::in_clone(real(&clone), listed.clone(), at.map(subfolder));
-        let of = |folder: &Dir| of(folder, LOOK);
+        let of = |folder: &Dir| of(folder, ASKED);
         assert_eq!(of(&real(&clone)), Ok(clone_at(None)));
         assert_eq!(of(&real(&clone.join("notes"))), Ok(clone_at(None)));
         assert_eq!(of(&real(&clone.join("main"))), Ok(clone_at(Some("main"))));
@@ -294,7 +298,7 @@ mod tests {
         );
         let worked = real(&worked);
         assert_eq!(
-            of(&worked, LOOK),
+            of(&worked, ASKED),
             Ok(Spot::in_folder(worked.clone(), Some(worked.clone())))
         );
 
@@ -310,7 +314,7 @@ mod tests {
         );
         let apart = real(&apart);
         assert_eq!(
-            of(&apart, LOOK),
+            of(&apart, ASKED),
             Ok(Spot::in_folder(apart.clone(), Some(apart.clone()))),
             "git lists no worktree there"
         );
@@ -335,7 +339,7 @@ mod tests {
                 out.to_str().unwrap(),
             ],
         );
-        let refused = of(&real(&out), LOOK).unwrap_err();
+        let refused = of(&real(&out), ASKED).unwrap_err();
         assert!(
             refused.contains("in a clone wt made in a folder lune cannot keep"),
             "{refused}"
@@ -374,15 +378,15 @@ mod tests {
             Listed::of_dirs(BTreeSet::from([main_dir.clone(), linked_dir.clone()])).unwrap();
 
         assert_eq!(
-            of(&main_dir, LOOK),
+            of(&main_dir, ASKED),
             Ok(Spot::in_git(main_dir.clone(), listed.clone(), main_dir.clone()).unwrap())
         );
         assert_eq!(
-            of(&linked_dir, LOOK),
+            of(&linked_dir, ASKED),
             Ok(Spot::in_git(main_dir.clone(), listed.clone(), linked_dir.clone()).unwrap())
         );
-        assert_eq!(subfolders(&main_dir, LOOK), Ok(listed));
+        assert_eq!(subfolders(&main_dir, ASKED), Ok(listed));
         let dot_git = real(&repo.join(".git"));
-        assert_eq!(of(&dot_git, LOOK), Ok(Spot::in_folder(dot_git, None)));
+        assert_eq!(of(&dot_git, ASKED), Ok(Spot::in_folder(dot_git, None)));
     }
 }

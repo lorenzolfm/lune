@@ -42,7 +42,7 @@ pub fn run(action: Action, folder: &Path) -> ExitCode {
         Action::Reload => {
             let response = tasks.block_on(async {
                 daemon
-                    .reload_resume(luned::ANSWER, ReloadResumeRequest { on: None })
+                    .reload_resume(daemon::ASKING, ReloadResumeRequest { on: None })
                     .await
             });
             match response {
@@ -62,7 +62,7 @@ pub fn run(action: Action, folder: &Path) -> ExitCode {
             let response = tasks.block_on(async {
                 daemon
                     .list_resume(
-                        luned::ANSWER,
+                        daemon::ASKING,
                         ListResumeRequest {
                             on: None,
                             terminal_id,

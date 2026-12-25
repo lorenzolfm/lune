@@ -2,13 +2,17 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::agent::{
     Effort, FlowHarness, LaunchOptions, MODEL_BYTES_MAX, ModelName, PermissionMode,
 };
-use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
+use lune_domain::flows::{
+    AskedTerms, FlowControl, FlowMode, MoveTo, ReviewSkills, ShipReviewSkills, StartLandHold,
+    TACKLE,
+};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
@@ -37,6 +41,8 @@ use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_moves::FlowMove;
+use crate::flow_pick::{ActiveFlow, FlowPick, HoldChange, Waits};
 use crate::fuzzy::SingleLine;
 use crate::icons;
 use crate::issue::Repository;
@@ -48,7 +54,10 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
-use crate::sections::{CLEAR_LEFT_ORDERS, OvernightOrderEntry, Section, Showing};
+use crate::sections::{
+    CLEAR_LEFT_ORDERS, HIDE_REVIEW, OvernightOrderEntry, Relation, Section, Showing,
+    TOGGLE_HIDDEN_REVIEWS,
+};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -253,12 +262,28 @@ pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::BackTab), "Section before"),
 ];
 
+pub(crate) const FLOWS_SECTION_KEYS: [(Label, &str); 2] = [
+    (
+        Label::char(Command::Reorder.key()),
+        "Hold a flow of Up next",
+    ),
+    (Label::two('J', 'K'), "Start it later, sooner"),
+];
+
 pub(crate) const OVERNIGHT_KEYS: [(Label, &str); 3] = [
     (Label::code(KeyCode::Delete), "Remove order (Flows)"),
     (Label::code(KeyCode::Backspace), "Remove order (Flows)"),
     (
         Label::char(CLEAR_LEFT_ORDERS),
         "Clear orders that need you (Flows)",
+    ),
+];
+
+pub(crate) const REVIEWS_SECTION_KEYS: [(Label, &str); 2] = [
+    (Label::char(HIDE_REVIEW), "Hide or unhide review (Reviews)"),
+    (
+        Label::char(TOGGLE_HIDDEN_REVIEWS),
+        "Show or hide hidden reviews (Reviews)",
     ),
 ];
 
@@ -351,8 +376,6 @@ const _: () = assert!(SEARCH_ROWS > 0);
 const _: () = assert!(TYPED_BYTES_MAX > projects::NAME_CHARS_MAX);
 
 const FLOATING: (usize, usize) = (24, 62);
-
-const TACKLE: &str = "Tackle";
 
 pub const NO_LINK: &str = "no pull request or issue on this row";
 
@@ -992,7 +1015,11 @@ impl BareKey {
         }
         if mode == SingleKeyShortcuts::Alt {
             character = plain_char(&ALT_REMAPS, character)?;
-            if Top::of(character).is_none() && character != CLEAR_LEFT_ORDERS {
+            if Top::of(character).is_none()
+                && character != CLEAR_LEFT_ORDERS
+                && character != HIDE_REVIEW
+                && character != TOGGLE_HIDDEN_REVIEWS
+            {
                 return None;
             }
         }
@@ -1229,6 +1256,7 @@ enum Typing {
         worktree: WorktreeId,
         replaces: bool,
     },
+    FlowAfter(FlowPick),
     Link {
         kind: LinkKind,
         project: Option<ProjectId>,
@@ -1275,6 +1303,7 @@ impl Typing {
             Typing::FlowPrompt { .. } => SHIP_PROMPT_TITLE,
             Typing::FlowStartPrHeld { .. } => "Ship PR (held)",
             Typing::FlowHold { .. } => "Hold before land",
+            Typing::FlowAfter(pick) => pick.title(),
             Typing::Link { kind, .. } => kind.title(),
         }
     }
@@ -1293,6 +1322,7 @@ impl Typing {
             | Typing::FlowHold {
                 replaces: false, ..
             } => "optional reason for a manual hold",
+            Typing::FlowAfter(pick) => pick.hint(),
             Typing::Link { kind, .. } => kind.hint(),
         }
     }
@@ -1304,6 +1334,7 @@ impl Typing {
             Typing::Rename(_) => "Rename",
             Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld { .. } => "Ship",
             Typing::FlowHold { .. } => "Hold",
+            Typing::FlowAfter(_) => "Pick",
             Typing::Link { kind, .. } => kind.enter(),
         }
     }
@@ -1312,9 +1343,11 @@ impl Typing {
         match self {
             Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld { .. } => true,
             Typing::Link { kind, .. } => kind.launches_agent(),
-            Typing::Machine | Typing::Branch(_) | Typing::Rename(_) | Typing::FlowHold { .. } => {
-                false
-            }
+            Typing::Machine
+            | Typing::Branch(_)
+            | Typing::Rename(_)
+            | Typing::FlowHold { .. }
+            | Typing::FlowAfter(_) => false,
         }
     }
 
@@ -1324,9 +1357,11 @@ impl Typing {
                 FlowHarness::of(harness).err()
             }
             Typing::Link { kind, .. } => Pulls::of(kind.pull(), harness).err(),
-            Typing::Machine | Typing::Branch(_) | Typing::Rename(_) | Typing::FlowHold { .. } => {
-                None
-            }
+            Typing::Machine
+            | Typing::Branch(_)
+            | Typing::Rename(_)
+            | Typing::FlowHold { .. }
+            | Typing::FlowAfter(_) => None,
         }
     }
 
@@ -1380,7 +1415,7 @@ impl Typing {
                                 mode,
                                 prompt: Some(prompt.to_owned()),
                                 skills: ShipReviewSkills::Default,
-                                land_hold: None,
+                                terms: Box::default(),
                             },
                             go: None,
                         }),
@@ -1399,9 +1434,10 @@ impl Typing {
                                 mode: FlowMode::Unattended,
                                 prompt: None,
                                 skills: ShipReviewSkills::Default,
-                                land_hold: Some(Box::new(
-                                    lune_domain::flows::StartLandHold::Manual(reason),
-                                )),
+                                terms: Box::new(AskedTerms {
+                                    land_hold: Some(StartLandHold::Manual(reason)),
+                                    ..AskedTerms::default()
+                                }),
                             },
                             go: None,
                         }),
@@ -1415,11 +1451,19 @@ impl Typing {
                     Ok(reason) => Entered::Done(Done::SetFlowHold {
                         on: on.clone(),
                         worktree,
-                        hold: Some(Box::new(lune_domain::flows::StartLandHold::Manual(reason))),
+                        change: Box::new(HoldChange::Land(Some(StartLandHold::Manual(reason)))),
                     }),
                     Err(why) => Entered::Wrong(why),
                 }
             }
+            Typing::FlowAfter(pick) => match pick.chosen(typed) {
+                Ok(change) => Entered::Done(Done::SetFlowHold {
+                    on: on.clone(),
+                    worktree: pick.worktree(),
+                    change: Box::new(change),
+                }),
+                Err(why) => Entered::Wrong(why),
+            },
             Typing::Link {
                 kind,
                 project,
@@ -1912,11 +1956,18 @@ impl Prompt {
             self.wrong = None;
             return Prompted::Switched(self, agent.harness());
         }
+        if let Some(by) = moves(key)
+            && let Typing::FlowAfter(_) = self.typing
+        {
+            self.step(by);
+            return Prompted::Typing(self);
+        }
         match type_key(key, &mut self.typed) {
             Typed::Close => Prompted::Close,
             Typed::Back => Prompted::Back,
             Typed::Typing => {
                 self.wrong = None;
+                self.retyped();
                 Prompted::Typing(self)
             }
             Typed::Enter => {
@@ -1938,6 +1989,40 @@ impl Prompt {
     pub fn paste(&mut self, text: &str) {
         let _ = self.typed.push_str(text);
         self.wrong = None;
+        self.retyped();
+    }
+
+    fn retyped(&mut self) {
+        if let Typing::FlowAfter(pick) = &mut self.typing {
+            pick.typed();
+        }
+    }
+
+    pub fn step(&mut self, by: isize) {
+        if let Typing::FlowAfter(pick) = &mut self.typing {
+            pick.step(by, self.typed.as_str());
+            self.wrong = None;
+        }
+    }
+
+    #[must_use]
+    pub fn light_flow(&mut self, worktree: WorktreeId) -> bool {
+        match &mut self.typing {
+            Typing::FlowAfter(pick) => pick.light(worktree, self.typed.as_str()),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn flow_lines(
+        &self,
+        width: usize,
+        rows_max: usize,
+    ) -> (Vec<Line<'static>>, Spots<WorktreeId>) {
+        match &self.typing {
+            Typing::FlowAfter(pick) => pick.lines(self.typed.as_str(), width, rows_max),
+            _ => (Vec::new(), Spots::default()),
+        }
     }
 
     #[must_use]
@@ -2201,6 +2286,8 @@ impl Chain {
             },
             Offer::FlowControl(..)
             | Offer::FlowClearHold(_)
+            | Offer::FlowClearStartAfter(_)
+            | Offer::FlowMove(_)
             | Offer::FlowControlHarness(..)
             | Offer::Skill(..)
             | Offer::OpenTerminal(..)
@@ -2230,7 +2317,9 @@ impl Chain {
             | Offer::YankIssue(_)
             | Offer::AckPull(..)
             | Offer::PostReviewComments(..)
+            | Offer::HideReview(..)
             | Offer::UnwatchReview(..)
+            | Offer::ToggleHiddenReviews
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
@@ -2311,6 +2400,14 @@ enum Typed {
     Enter,
     Back,
     Close,
+}
+
+fn moves(key: &KeyEvent) -> Option<isize> {
+    match key.code {
+        KeyCode::Down if bare(key) => Some(1),
+        KeyCode::Up if bare(key) => Some(-1),
+        _ => None,
+    }
 }
 
 fn type_key(key: &KeyEvent, typed: &mut SingleLine<TYPED_BYTES_MAX>) -> Typed {
@@ -2417,16 +2514,32 @@ pub enum PaneLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedPrContext {
+    pub page: GitHubPullPage,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenReviewsToggle {
+    #[default]
+    Unavailable,
+    Hidden,
+    Shown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
-    review_findings: ReviewFindingsContext,
-    watched_pr: Option<GitHubPullPage>,
+    review_findings: Option<ReviewFindingsContext>,
+    watched_pr: Option<WatchedPrContext>,
+    hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: bool,
     can_dictate: bool,
     pane_layout: PaneLayout,
     aloud_active: bool,
+    active_flows: Arc<[ActiveFlow]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2585,6 +2698,7 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceControlIntent {
+    Inspect,
     Commit,
     Push,
     CreatePull,
@@ -2632,13 +2746,17 @@ enum Offer<'t> {
     YankIssue(Option<&'t Issue>),
     AckPull(&'t PullPage, &'t Dir),
     PostReviewComments(GitHubPullPage, &'t Dir),
+    HideReview(&'t GitHubPullPage, bool),
     UnwatchReview(&'t GitHubPullPage),
+    ToggleHiddenReviews,
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
     },
     FlowControl(WorktreeId, FlowControl),
     FlowClearHold(WorktreeId),
+    FlowClearStartAfter(WorktreeId),
+    FlowMove(FlowMove),
     FlowControlHarness(WorktreeId, FlowHarnessAction, FlowHarnessState),
     Brief(Briefed),
     Shortcut(Shortcut),
@@ -2716,12 +2834,14 @@ impl Context {
             machine,
             focus: Focus::Machine,
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             aloud_active: false,
+            active_flows: Arc::default(),
         }
     }
 
@@ -2731,12 +2851,14 @@ impl Context {
             machine,
             focus: Focus::Project(project),
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             aloud_active: false,
+            active_flows: Arc::default(),
         }
     }
 
@@ -2754,12 +2876,14 @@ impl Context {
                 worktree,
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             aloud_active: false,
+            active_flows: Arc::default(),
         }
     }
 
@@ -2779,12 +2903,14 @@ impl Context {
                 view: Box::new(view),
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             aloud_active: false,
+            active_flows: Arc::default(),
         }
     }
 
@@ -2806,12 +2932,14 @@ impl Context {
                 rest,
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             aloud_active: false,
+            active_flows: Arc::default(),
         }
     }
 
@@ -2833,12 +2961,14 @@ impl Context {
                 kind,
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             aloud_active: false,
+            active_flows: Arc::default(),
         }
     }
 
@@ -2864,6 +2994,12 @@ impl Context {
     #[must_use]
     pub fn hands_free(&self) -> bool {
         self.hands_free
+    }
+
+    #[must_use]
+    pub fn with_active_flows(mut self, active_flows: Vec<ActiveFlow>) -> Context {
+        self.active_flows = active_flows.into();
+        self
     }
 
     #[must_use]
@@ -2907,23 +3043,35 @@ impl Context {
             {
                 "Edit land hold…"
             }
+            Action::HideReview if self.watched_pr.as_ref().is_some_and(|w| w.hidden) => "Unhide",
+            Action::ToggleHiddenReviews
+                if self.hidden_reviews_toggle == HiddenReviewsToggle::Shown =>
+            {
+                "Hide hidden reviews"
+            }
             _ => action.name(),
         }
     }
 
     #[must_use]
     pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
-        if self.worktree_row().is_some() {
-            self.review_findings = findings;
-        }
+        self.review_findings = Some(if self.worktree_row().is_some() {
+            findings
+        } else {
+            ReviewFindingsContext::None
+        });
         self
     }
 
     #[must_use]
-    pub fn with_watched_pr(mut self, watched_pr: Option<GitHubPullPage>) -> Context {
-        if self.worktree_row().is_some() {
-            self.watched_pr = watched_pr;
-        }
+    pub fn with_watched_pr(mut self, watched_pr: Option<WatchedPrContext>) -> Context {
+        self.watched_pr = watched_pr;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hidden_reviews_toggle(mut self, toggle: HiddenReviewsToggle) -> Context {
+        self.hidden_reviews_toggle = toggle;
         self
     }
 
@@ -3225,6 +3373,31 @@ impl Context {
                 flow.filter(|flow| flow.land_hold_editable && flow.pending_land_hold.is_some())
                     .map(|_| Offer::FlowClearHold(worktree))?
             }
+            Action::FlowStartNext => {
+                let (worktree, flow) = self.worktree_flow()?;
+                flow?.up_next.filter(|number| number.get() > 1)?;
+                Offer::FlowMove(FlowMove {
+                    worktree,
+                    to: MoveTo::First,
+                })
+            }
+            Action::FlowStartAfter => {
+                let (worktree, flow) = self.worktree_flow()?;
+                flow?.up_next?;
+                let pick = FlowPick::new(worktree, Waits::ToStart, &self.active_flows);
+                Offer::Typed(Typing::FlowAfter(pick))
+            }
+            Action::FlowClearStartAfter => {
+                let (worktree, flow) = self.worktree_flow()?;
+                flow?.start_after.as_ref()?;
+                Offer::FlowClearStartAfter(worktree)
+            }
+            Action::FlowLandAfter => {
+                let (worktree, flow) = self.worktree_flow()?;
+                flow.filter(|flow| flow.land_hold_editable)?;
+                let pick = FlowPick::new(worktree, Waits::ToLand, &self.active_flows);
+                Offer::Typed(Typing::FlowAfter(pick))
+            }
             Action::FlowResumeWithHarness | Action::FlowRetryStepWithHarness => {
                 let (worktree, flow) = self.worktree_flow()?;
                 let harness_action = match action {
@@ -3292,37 +3465,37 @@ impl Context {
                     return None;
                 }
             }
-            Action::ReviewNextFinding => match self.review_findings {
+            Action::ReviewNextFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::NextFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewPrevFinding => match self.review_findings {
+            Action::ReviewPrevFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::PrevFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewEditFinding => match self.review_findings {
+            Action::ReviewEditFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::EditDraft),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewPickFinding => match self.review_findings {
+            Action::ReviewPickFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::TogglePick),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewActOnFindings => match self.review_findings {
+            Action::ReviewActOnFindings => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::ActOnPicked)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewFileFollowUp => match self.review_findings {
+            Action::ReviewFileFollowUp => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::FileFollowUp)
                 }
@@ -3330,15 +3503,32 @@ impl Context {
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
+            Action::ReviewReloadFindings => {
+                if self.review_findings.is_some() {
+                    Offer::ReviewCommand(ReviewCommand::ReloadFindings)
+                } else {
+                    return None;
+                }
+            }
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
                 let page = GitHubPullPage::of(page.clone()).ok()?;
                 Offer::PostReviewComments(page, dir)
             }
-            Action::UnwatchReview => {
-                let page = self.watched_pr.as_ref()?;
-                Offer::UnwatchReview(page)
+            Action::HideReview => {
+                let watched = self.watched_pr.as_ref()?;
+                Offer::HideReview(&watched.page, !watched.hidden)
             }
+            Action::UnwatchReview => {
+                let watched = self.watched_pr.as_ref()?;
+                Offer::UnwatchReview(&watched.page)
+            }
+            Action::ToggleHiddenReviews => match self.hidden_reviews_toggle {
+                HiddenReviewsToggle::Hidden | HiddenReviewsToggle::Shown => {
+                    Offer::ToggleHiddenReviews
+                }
+                HiddenReviewsToggle::Unavailable => return None,
+            },
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
@@ -3404,6 +3594,10 @@ impl Context {
             Action::Forward => Offer::Forward,
             Action::Update => Offer::Update,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
+            Action::SourceControl => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Inspect,
+            ),
             Action::Commit => Offer::SourceControl(
                 self.worktree_row()?.place.worktree,
                 SourceControlIntent::Commit,
@@ -3947,6 +4141,7 @@ pub enum InteractiveDid {
     Pulls(Pulling),
     Unread(Machine, ProjectId, ViewId),
     Section(Showing),
+    ToggleHiddenReviews,
     Closed(Done),
 }
 
@@ -4091,6 +4286,11 @@ pub enum Done {
         page: GitHubPullPage,
         dir: Dir,
     },
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
+    },
     UnwatchReview {
         on: Machine,
         page: GitHubPullPage,
@@ -4179,7 +4379,11 @@ pub enum Done {
     SetFlowHold {
         on: Machine,
         worktree: WorktreeId,
-        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+        change: Box<HoldChange>,
+    },
+    MoveFlow {
+        on: Machine,
+        asked: FlowMove,
     },
     RemoveOvernightOrder {
         on: Machine,
@@ -4215,6 +4419,7 @@ pub enum Briefed {
 pub enum Choice {
     Key(KeyEvent),
     Skill(Name),
+    Flow(WorktreeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -5123,6 +5328,14 @@ impl InteractiveMenu {
         }
     }
 
+    #[must_use]
+    pub fn light_flow(&mut self, worktree: WorktreeId) -> bool {
+        match &mut self.stage {
+            InteractiveStage::Typing { prompt, .. } => prompt.light_flow(worktree),
+            _ => false,
+        }
+    }
+
     pub fn paste(&mut self, text: &str) -> bool {
         match &mut self.stage {
             InteractiveStage::Typing { prompt, .. } => {
@@ -5358,10 +5571,16 @@ impl InteractiveMenu {
                     dir: dir.clone(),
                 })
             }
+            Offer::HideReview(page, hidden) => InteractiveDid::Closed(Done::SetReviewHidden {
+                on: context.machine().clone(),
+                page: page.clone(),
+                hidden,
+            }),
             Offer::UnwatchReview(page) => InteractiveDid::Closed(Done::UnwatchReview {
                 on: context.machine().clone(),
                 page: page.clone(),
             }),
+            Offer::ToggleHiddenReviews => InteractiveDid::ToggleHiddenReviews,
             Offer::Shortcut(shortcut) => InteractiveDid::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
@@ -5372,7 +5591,7 @@ impl InteractiveMenu {
                         mode,
                         prompt: None,
                         skills: ShipReviewSkills::Default,
-                        land_hold: None,
+                        terms: Box::default(),
                     },
                     go: None,
                 }),
@@ -5387,7 +5606,16 @@ impl InteractiveMenu {
             Offer::FlowClearHold(worktree) => InteractiveDid::Closed(Done::SetFlowHold {
                 on: context.machine().clone(),
                 worktree,
-                hold: None,
+                change: Box::new(HoldChange::Land(None)),
+            }),
+            Offer::FlowClearStartAfter(worktree) => InteractiveDid::Closed(Done::SetFlowHold {
+                on: context.machine().clone(),
+                worktree,
+                change: Box::new(HoldChange::Start(None)),
+            }),
+            Offer::FlowMove(asked) => InteractiveDid::Closed(Done::MoveFlow {
+                on: context.machine().clone(),
+                asked,
             }),
             Offer::FlowControlHarness(worktree, action, state) => stays(
                 InteractiveStage::FlowHarness {
@@ -5995,6 +6223,10 @@ impl InteractiveMenu {
                     (Says::Hint(hint), None) => Says::Hint(hint),
                 };
                 body.extend(says_lines(says, width));
+                let flows_max = body_room.saturating_sub(body.len()).min(SEARCH_ROWS);
+                let (flows, picks) = prompt.flow_lines(width, flows_max);
+                spots.extend(picks.map(Choice::Flow).down(body.len()));
+                body.extend(flows);
                 if prompt.launches_agent() {
                     spots.add(
                         body.len(),
@@ -6826,7 +7058,7 @@ impl PullingMenu {
                         mode: FlowMode::Unattended,
                         prompt,
                         skills: skills.clone(),
-                        land_hold: None,
+                        terms: Box::default(),
                     },
                 ))
             }
@@ -7695,7 +7927,7 @@ fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 11] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 13] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -7773,6 +8005,15 @@ impl AllKeys {
             keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
         });
+        let mut flows = named_normal(&FLOWS_SECTION_KEYS);
+        let related = [
+            (Relation::AWAITED_BY, "The selected flow waits for it"),
+            (Relation::WAITS_ON, "It waits on the selected flow"),
+        ];
+        flows.extend(related.map(|(mark, does)| KeysRow {
+            keys: mark.to_owned(),
+            does: does.to_owned(),
+        }));
         let mut commands = Vec::new();
         for domain in Domain::ALL {
             for action in domain.actions() {
@@ -7803,7 +8044,9 @@ impl AllKeys {
             ("Modes", modes),
             ("Move", named_normal(&MOVES)),
             ("Sections", named_normal(&SECTION_KEYS)),
+            ("Flows", flows),
             ("Overnight queue", named_normal(&OVERNIGHT_KEYS)),
+            ("Reviews", named_normal(&REVIEWS_SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -8491,6 +8734,9 @@ mod tests {
             InteractiveDid::Section(showing) => {
                 panic!("the menu switched to section {showing:?}")
             }
+            InteractiveDid::ToggleHiddenReviews => {
+                panic!("the menu toggled hidden reviews")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -8539,6 +8785,7 @@ mod tests {
             InteractiveDid::Pulls(_) => "Pulls",
             InteractiveDid::Unread(..) => "Unread",
             InteractiveDid::Section(_) => "Section",
+            InteractiveDid::ToggleHiddenReviews => "ToggleHiddenReviews",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -8934,6 +9181,7 @@ mod tests {
         let mut flowing = worktree_row_data();
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -8971,6 +9219,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -8980,6 +9231,7 @@ mod tests {
         );
         let mut active_flowing = worktree_row_data();
         active_flowing.flow = Some(Box::new(FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -9001,7 +9253,25 @@ mod tests {
             since: None,
             pending_land_hold: Some("waiting for manual release".to_owned()),
             land_hold_editable: true,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         }));
+        let mut waiting = active_flowing.clone();
+        let mut dependent = active_flowing.flow.as_deref().unwrap().clone();
+        dependent.status = lune_domain::flows::FlowStatus::Queued;
+        dependent.up_next = NonZeroU32::new(2);
+        dependent.start_after = Some(lune_domain::flows::DependencySummary {
+            target: "#7".to_owned(),
+            worktree: None,
+        });
+        waiting.flow = Some(Box::new(dependent));
+        let waiting_ctx = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            waiting,
+            Origin::Sidebar,
+        );
         let active_flowing_ctx = Context::of_worktree(
             Machine::Local,
             directory("/w/lune"),
@@ -9041,9 +9311,11 @@ mod tests {
             with_open_pr,
             Origin::Sidebar,
         )
-        .with_watched_pr(Some(
-            GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
-        ));
+        .with_watched_pr(Some(WatchedPrContext {
+            page: GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+            hidden: false,
+        }))
+        .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden);
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
@@ -9055,6 +9327,7 @@ mod tests {
             worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding),
             flowing_ctx,
             active_flowing_ctx,
+            waiting_ctx,
             open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
@@ -11454,7 +11727,7 @@ mod tests {
                     mode: FlowMode::Unattended,
                     prompt: None,
                     skills: ShipReviewSkills::Default,
-                    land_hold: None,
+                    terms: Box::default(),
                 },
             }
         );
@@ -11751,7 +12024,7 @@ mod tests {
                     mode: FlowMode::Unattended,
                     prompt: None,
                     skills: ShipReviewSkills::Default,
-                    land_hold: None,
+                    terms: Box::default(),
                 },
                 go: None,
             }
@@ -11768,7 +12041,7 @@ mod tests {
                     mode: FlowMode::Unattended,
                     prompt: None,
                     skills: ShipReviewSkills::Default,
-                    land_hold: None,
+                    terms: Box::default(),
                 },
                 go: None,
             },
@@ -11777,6 +12050,7 @@ mod tests {
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -11810,6 +12084,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: true,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));
@@ -11826,6 +12103,7 @@ mod tests {
                 "─ Ship ───────────────────── lune/main ─",
                 " l  From link…",
                 " m  Hold before land…",
+                " L  Land after…",
                 " o  Take over",
                 " r  Resume",
                 " R  Resume with harness…",
@@ -11857,6 +12135,7 @@ mod tests {
 
         let mut settling_wt = worktree_row_data();
         settling_wt.flow = Some(Box::new(FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -11882,6 +12161,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         }));
         let settling_target = Context::of_worktree(
             Machine::Local,
@@ -11926,6 +12208,7 @@ mod tests {
         let context_for = |status| {
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
                 flow_name: label("default"),
@@ -11947,6 +12230,9 @@ mod tests {
                 since: None,
                 pending_land_hold: None,
                 land_hold_editable: false,
+                up_next: None,
+                start_after: None,
+                land_after: None,
             }));
             Context::of_worktree(
                 Machine::Local,
@@ -11982,6 +12268,7 @@ mod tests {
             );
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
                 flow_name: label("default"),
@@ -12003,6 +12290,9 @@ mod tests {
                 since: None,
                 pending_land_hold: pending_land_hold.map(str::to_owned),
                 land_hold_editable: editable,
+                up_next: None,
+                start_after: None,
+                land_after: None,
             }));
             Context::of_worktree(
                 Machine::Local,
@@ -12051,15 +12341,137 @@ mod tests {
             Done::SetFlowHold {
                 on: Machine::Local,
                 worktree: worktree(),
-                hold: None,
+                change: Box::new(HoldChange::Land(None)),
             }
         );
+    }
+
+    #[test]
+    fn a_waiting_flow_moves_up_and_picks_what_it_starts_after() {
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let other = WorktreeId::of(77).unwrap();
+        let context_for = |up_next: Option<u32>, start_after: Option<&str>| {
+            let queued = up_next.is_some();
+            let mut wt_row = worktree_row_data();
+            wt_row.flow = Some(Box::new(FlowRow {
+                title: None,
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                harness_next: None,
+                flow_name: label("ship"),
+                mode: FlowMode::Unattended,
+                step: StepAt::of(1, 4).unwrap(),
+                stage_label: label("implement"),
+                stage_skills: None,
+                badge: "1/4 implement".to_owned(),
+                status: if queued {
+                    lune_domain::flows::FlowStatus::Queued
+                } else {
+                    lune_domain::flows::FlowStatus::Running
+                },
+                detail: None,
+                awaiting_idle: None,
+                limit_resets_at: None,
+                active_view: None,
+                resume_session: None,
+                controls: vec![FlowControl::Pause, FlowControl::Abort],
+                step_limits: None,
+                landing: false,
+                overnight: false,
+                since: None,
+                pending_land_hold: None,
+                land_hold_editable: true,
+                up_next: up_next.and_then(NonZeroU32::new),
+                start_after: start_after.map(|target| lune_domain::flows::DependencySummary {
+                    target: target.to_owned(),
+                    worktree: Some(other),
+                }),
+                land_after: None,
+            }));
+            let flow = |worktree, title: &str| ActiveFlow {
+                worktree,
+                title: title.to_owned(),
+                place: "lune · there".to_owned(),
+            };
+            Context::of_worktree(
+                Machine::Local,
+                directory("/w/lune"),
+                wt_row,
+                Origin::Sidebar,
+            )
+            .with_active_flows(vec![
+                flow(worktree(), "This one"),
+                flow(other, "Split the tests check"),
+            ])
+        };
+        let set = |change| Done::SetFlowHold {
+            on: Machine::Local,
+            worktree: worktree(),
+            change: Box::new(change),
+        };
+        let after_other = || lune_domain::flows::AskedDependency::Worktree(other);
+
+        let first = context_for(Some(1), None);
+        assert!(!first.fits(Action::FlowStartNext), "it is first already");
+        assert!(first.fits(Action::FlowStartAfter));
+        assert!(!first.fits(Action::FlowClearStartAfter));
+        let running = context_for(None, None);
+        assert!(!running.fits(Action::FlowStartNext));
+        assert!(!running.fits(Action::FlowStartAfter));
+        assert!(running.fits(Action::FlowLandAfter));
+
+        let second = || stays(opened(context_for(Some(2), Some("#7")), Some('s'))).0;
+        assert_eq!(
+            closed(second().key(&char('f'))),
+            Done::MoveFlow {
+                on: Machine::Local,
+                asked: FlowMove {
+                    worktree: worktree(),
+                    to: MoveTo::First,
+                },
+            }
+        );
+        assert_eq!(
+            closed(second().key(&char('C'))),
+            set(HoldChange::Start(None))
+        );
+
+        let (picker, _) = stays(second().key(&char('A')));
+        let (lines, spots, _, _) = picker.lines(56, 12, SpinnerFrame::REST);
+        let shown = text(&lines);
+        let at = shown
+            .iter()
+            .position(|line| line.contains("Split the tests check"))
+            .unwrap_or_else(|| panic!("{shown:?}"));
+        assert!(!shown.iter().any(|line| line.contains("This one")));
+        let at = Position::new(3, u16::try_from(at).unwrap());
+        assert_eq!(spots.at(at), Some(&Choice::Flow(other)));
+        assert_eq!(
+            closed(picker.key(&KeyEvent::from(KeyCode::Enter))),
+            set(HoldChange::Start(Some(after_other())))
+        );
+
+        let (mut lands, _) = stays(opened(running, Some('s')));
+        (lands, _) = stays(lands.key(&char('L')));
+        assert!(lands.paste("#1602"));
+        assert_eq!(
+            closed(lands.key(&KeyEvent::from(KeyCode::Enter))),
+            set(HoldChange::Land(Some(StartLandHold::After(
+                lune_domain::flows::AskedDependency::PrNumber(NonZeroU32::new(1602).unwrap())
+            ))))
+        );
+
+        let (mut nothing, _) = stays(second().key(&char('A')));
+        assert!(nothing.paste("no such flow"));
+        let (nothing, _) = stays(nothing.key(&KeyEvent::from(KeyCode::Enter)));
+        let shown = text(&nothing.lines(56, 12, SpinnerFrame::REST).0).join(" ");
+        assert!(shown.contains("no active flow matches"), "{shown}");
     }
 
     #[test]
     fn flow_control_harness_picker_selects_any_flow_harness_for_resume_and_retry() {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -12089,6 +12501,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));
@@ -12140,6 +12555,7 @@ mod tests {
                            harness_next: Option<FlowHarness>,
                            overnight: bool| {
             let flow = FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next,
                 flow_name: label("default"),
@@ -12161,6 +12577,9 @@ mod tests {
                 since: None,
                 pending_land_hold: None,
                 land_hold_editable: false,
+                up_next: None,
+                start_after: None,
+                land_after: None,
             };
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(flow));
@@ -12241,6 +12660,7 @@ mod tests {
         let make_with_controls = |status: lune_domain::flows::FlowStatus,
                                   controls: Vec<FlowControl>| {
             let flow = FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
                 flow_name: label("default"),
@@ -12262,6 +12682,9 @@ mod tests {
                 since: None,
                 pending_land_hold: None,
                 land_hold_editable: false,
+                up_next: None,
+                start_after: None,
+                land_after: None,
             };
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(flow));
@@ -12894,6 +13317,12 @@ mod tests {
                 Rest::Asleep,
                 Origin::Sidebar,
             ),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_watched_pr(Some(WatchedPrContext {
+                    page: GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+                    hidden: false,
+                }))
+                .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden),
         ];
 
         for context in &contexts {
@@ -12924,6 +13353,7 @@ mod tests {
                         InteractiveDid::Closed(_)
                             | InteractiveDid::Unread(..)
                             | InteractiveDid::Section(_)
+                            | InteractiveDid::ToggleHiddenReviews
                     ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
@@ -13021,11 +13451,17 @@ mod tests {
 
         let watched_page = GitHubPullPage::of(open_pr.page).unwrap();
         assert!(!make_ctx(None).fits(Action::UnwatchReview));
-        let watched_ctx = make_ctx(None).with_watched_pr(Some(watched_page.clone()));
+        assert!(!make_ctx(None).fits(Action::HideReview));
+        let watched_ctx = make_ctx(None).with_watched_pr(Some(WatchedPrContext {
+            page: watched_page.clone(),
+            hidden: false,
+        }));
         assert!(watched_ctx.fits(Action::UnwatchReview));
+        assert!(watched_ctx.fits(Action::HideReview));
+        assert_eq!(watched_ctx.action_label(Action::HideReview), "Hide");
         let menu = InteractiveMenu::new(
             MenuId::first(),
-            watched_ctx,
+            watched_ctx.clone(),
             Picked::ByYou(Harness::ClaudeCode),
         );
         let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
@@ -13036,8 +13472,88 @@ mod tests {
             closed(did),
             Done::UnwatchReview {
                 on: Machine::Local,
-                page: watched_page,
+                page: watched_page.clone(),
             }
+        );
+
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            watched_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        assert_eq!(
+            closed(menu.key(&char('H'))),
+            Done::SetReviewHidden {
+                on: Machine::Local,
+                page: watched_page.clone(),
+                hidden: true,
+            }
+        );
+
+        let hidden_review_ctx = Context::of_machine(Machine::Local, Origin::Sidebar)
+            .with_watched_pr(Some(WatchedPrContext {
+                page: watched_page.clone(),
+                hidden: true,
+            }))
+            .with_hidden_reviews_toggle(HiddenReviewsToggle::Shown);
+        assert!(hidden_review_ctx.fits(Action::HideReview));
+        assert!(hidden_review_ctx.fits(Action::UnwatchReview));
+        assert!(hidden_review_ctx.fits(Action::ToggleHiddenReviews));
+        assert_eq!(hidden_review_ctx.action_label(Action::HideReview), "Unhide");
+        assert_eq!(
+            hidden_review_ctx.action_label(Action::ToggleHiddenReviews),
+            "Hide hidden reviews"
+        );
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            hidden_review_ctx.clone(),
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        assert_eq!(
+            closed(menu.key(&char('H'))),
+            Done::SetReviewHidden {
+                on: Machine::Local,
+                page: watched_page,
+                hidden: false,
+            }
+        );
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            hidden_review_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        assert!(matches!(
+            menu.key(&char('v')),
+            InteractiveDid::ToggleHiddenReviews
+        ));
+
+        let alt_hide = BareKey::shortcut(
+            &KeyEvent::new(KeyCode::Char(HIDE_REVIEW), KeyModifiers::ALT),
+            SingleKeyShortcuts::Alt,
+        );
+        assert_eq!(
+            alt_hide.map(BareKey::code),
+            Some(KeyCode::Char(HIDE_REVIEW))
+        );
+        let alt_toggle = BareKey::shortcut(
+            &KeyEvent::new(
+                KeyCode::Char(TOGGLE_HIDDEN_REVIEWS),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ),
+            SingleKeyShortcuts::Alt,
+        );
+        assert_eq!(
+            alt_toggle.map(BareKey::code),
+            Some(KeyCode::Char(TOGGLE_HIDDEN_REVIEWS))
         );
     }
 
@@ -13082,15 +13598,31 @@ mod tests {
             text.contains("r e") && text.contains("Review: Edit note / draft"),
             "AllKeys lists Space r e:\n{text}"
         );
+        assert!(
+            text.contains("r r") && text.contains("Review: Reload findings"),
+            "AllKeys lists Space r r:\n{text}"
+        );
 
         let no_findings = worktree_on(Machine::Local);
         assert!(no_findings.fits(Action::ReviewFindings));
         assert!(no_findings.fits(Action::PastReviews));
         assert!(!no_findings.fits(Action::ReviewEditFinding));
+        assert!(!no_findings.fits(Action::ReviewReloadFindings));
+
+        let unavailable_findings =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::None);
+        assert!(unavailable_findings.fits(Action::ReviewReloadFindings));
+        assert!(!unavailable_findings.fits(Action::ReviewEditFinding));
+        assert!(
+            Context::of_machine(Machine::Remote("far".parse().unwrap()), Origin::Views)
+                .with_review_findings(ReviewFindingsContext::None)
+                .fits(Action::ReviewReloadFindings)
+        );
 
         let summary_only =
             worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::SummaryOnly);
         assert!(summary_only.fits(Action::ReviewFindings));
+        assert!(summary_only.fits(Action::ReviewReloadFindings));
         assert!(!summary_only.fits(Action::ReviewNextFinding));
         assert!(!summary_only.fits(Action::ReviewPrevFinding));
         assert!(!summary_only.fits(Action::ReviewEditFinding));
@@ -13973,5 +14505,42 @@ mod tests {
             closed(menu.key(&char('d'))),
             Done::Shortcut(Shortcut::Dictate)
         );
+    }
+
+    #[test]
+    fn git_menu_offers_source_control_inspect_without_changing_other_intents() {
+        let context = view_row();
+        assert!(context.offer(Action::SourceControl).is_some());
+        let (menu, wants) = stays(opened(context, Some('g')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let lines = text(&menu.lines(40, 14, SpinnerFrame::REST).0);
+        assert!(
+            lines.iter().any(|line| line.contains(" s  Source control")),
+            "{lines:?}"
+        );
+        assert!(matches!(
+            closed(menu.key(&char('s'))),
+            Done::SourceControl {
+                on: Machine::Local,
+                intent: SourceControlIntent::Inspect,
+                ..
+            }
+        ));
+
+        for (key_ch, expected) in [
+            ('m', SourceControlIntent::Commit),
+            ('u', SourceControlIntent::Push),
+            ('n', SourceControlIntent::CreatePull),
+        ] {
+            let (git_menu, _) = stays(opened(view_row(), Some('g')));
+            assert!(matches!(
+                closed(git_menu.key(&char(key_ch))),
+                Done::SourceControl {
+                    on: Machine::Local,
+                    intent,
+                    ..
+                } if intent == expected
+            ));
+        }
     }
 }

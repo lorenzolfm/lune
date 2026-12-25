@@ -2,6 +2,10 @@ import LunePhone
 import Observation
 import SwiftUI
 
+protocol OvernightQueueFetching: Sendable {
+    func overnightQueue(on machine: String) async throws -> OvernightQueue?
+}
+
 @Observable
 final class OvernightQueueCoordinator {
     private static let reloadPassesMax = 4
@@ -36,7 +40,7 @@ final class OvernightQueueCoordinator {
     }
 
     func loadAll(
-        on reached: [String], keeping known: [String], in luned: Luned,
+        on reached: [String], keeping known: [String], in luned: some OvernightQueueFetching,
         announcements: AnnouncementBus
     ) async {
         pruneRemoved(keeping: known)
@@ -50,17 +54,18 @@ final class OvernightQueueCoordinator {
     }
 
     func load(
-        on machine: String, in luned: Luned, announcements: AnnouncementBus, force: Bool = false
+        on machine: String, in luned: some OvernightQueueFetching, announcements: AnnouncementBus
     ) async {
         guard loading.insert(machine).inserted else {
-            if force {
-                reloading.insert(machine)
-            }
+            reloading.insert(machine)
             return
         }
         defer {
             loading.remove(machine)
-            reloading.remove(machine)
+            let reloadAsked = reloading.remove(machine) != nil
+            if reloadAsked, Task.isCancelled {
+                Task { await load(on: machine, in: luned, announcements: announcements) }
+            }
         }
         for _ in 0..<Self.reloadPassesMax {
             reloading.remove(machine)
@@ -141,7 +146,7 @@ final class OvernightQueueCoordinator {
         on machine: String, in luned: Luned, announcements: AnnouncementBus
     ) async {
         guard luned.isMachineReached(machine) else { return }
-        await load(on: machine, in: luned, announcements: announcements, force: true)
+        await load(on: machine, in: luned, announcements: announcements)
     }
 
     private func apply(

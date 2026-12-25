@@ -4,6 +4,7 @@ use std::process::{Output, Stdio};
 use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use luned::api::say::Does;
 use luned::api::{self, Saying};
+use luned::program;
 
 use crate::host::{Host, LUNE, answered, folder_in, start};
 
@@ -80,7 +81,7 @@ fn lune_say_takes_what_comes_on_stdin() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    let mut child = program::spawn(&mut command).unwrap();
     child
         .stdin
         .take()

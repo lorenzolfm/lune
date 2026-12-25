@@ -18,6 +18,7 @@ struct FlowControlsTests {
             harness: harness,
             harnessNext: harnessNext,
             flowName: "pr",
+            title: nil,
             progress: "1/3",
             activeView: nil,
             since: nil,
@@ -30,7 +31,9 @@ struct FlowControlsTests {
             interactive: false,
             overnight: overnight,
             pendingLandHold: nil,
-            landHoldEditable: false)
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil)
     }
 
     private func pausedFlow(
@@ -43,6 +46,7 @@ struct FlowControlsTests {
             harness: .claudeCode,
             harnessNext: nil,
             flowName: "pr",
+            title: nil,
             progress: "1/3",
             activeView: nil,
             since: nil,
@@ -55,7 +59,9 @@ struct FlowControlsTests {
             interactive: false,
             overnight: false,
             pendingLandHold: nil,
-            landHoldEditable: false)
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil)
     }
 
     @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {

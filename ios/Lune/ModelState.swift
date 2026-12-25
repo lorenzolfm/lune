@@ -236,6 +236,7 @@ nonisolated private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
         && lhs.sessionCostMicroUsd == rhs.sessionCostMicroUsd
         && sameTerminal(lhs.terminal, rhs.terminal)
         && lhs.name == rhs.name
+        && lhs.flowTitle == rhs.flowTitle
         && lhs.placed == rhs.placed
         && lhs.status == rhs.status
         && lhs.mark == rhs.mark

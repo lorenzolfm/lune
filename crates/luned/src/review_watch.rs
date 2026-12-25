@@ -12,7 +12,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{GitOid, ReviewContext};
 use lune_domain::projects::Dir;
 use lune_domain::review_watch::{
-    OTHER_EVENTS_MAX, PrActivitySnapshot, PullActivityState, QUIET_WINDOW_SECS,
+    OTHER_EVENTS_MAX, PrActivitySnapshot, PullActivityState, QUIET_WINDOW_SECS, SetHiddenOutcome,
     THREAD_ACTIVITIES_MAX, THREAD_ID_BYTES_MAX, ThreadActivity, WATCH_JSON_BYTES_MAX,
     WATCH_POLL_INTERVAL_SECS, WATCHED_PRS_MAX, WATCHED_REVIEWS_FILE, WatchEffect, WatchRegistry,
     WatchedPr,
@@ -141,6 +141,11 @@ pub enum Command {
     Unwatch {
         pr: GitHubPullPage,
         answer: oneshot::Sender<bool>,
+    },
+    SetHidden {
+        pr: GitHubPullPage,
+        hidden: bool,
+        answer: oneshot::Sender<SetHiddenOutcome>,
     },
     FlowFinished {
         pr: GitHubPullPage,
@@ -846,6 +851,9 @@ pub fn start(
                             Command::Unwatch { answer, .. } => {
                                 let _ = answer.send(false);
                             }
+                            Command::SetHidden { answer, .. } => {
+                                let _ = answer.send(SetHiddenOutcome::NotWatched);
+                            }
                             Command::FlowFinished { .. }
                             | Command::FlowStopped { .. }
                             | Command::EventOn(_) => {}
@@ -987,6 +995,15 @@ impl Actor {
                     log::say(&format!("review watch: unwatched {}", pr.url()));
                 }
                 let _ = answer.send(removed);
+            }
+            Command::SetHidden { pr, hidden, answer } => {
+                let outcome = self.registry.set_hidden(&pr, hidden);
+                if outcome == SetHiddenOutcome::Changed {
+                    self.dirty = true;
+                    let verb = if hidden { "hid" } else { "showed" };
+                    log::say(&format!("review watch: {verb} {}", pr.url()));
+                }
+                let _ = answer.send(outcome);
             }
             Command::FlowFinished { pr, reviewed_head } => {
                 let step = read_cycle_step(&self.state_dir, &pr, &reviewed_head);
@@ -1914,5 +1931,180 @@ mod tests {
             flow_handle.join().unwrap(),
             [FlowHarness::Pi, FlowHarness::ClaudeCode]
         );
+    }
+
+    #[test]
+    fn set_hidden_persists_across_actor_restart_and_auto_unhides_on_cycle_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("agent"), "pi\n").unwrap();
+
+        let (work_dir, sha1, sha2) = make_two_commit_pr_repo(temp.path());
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let pull_page = pr.clone().into_pull_page();
+
+        let response_file = temp.path().join("gh-response.json");
+        std::fs::write(
+            &response_file,
+            graphql_payload("OPEN", &sha1, &[], &[], false),
+        )
+        .unwrap();
+        let fake_gh = temp.path().join("fake-gh");
+        write_executable(
+            &fake_gh,
+            &format!("#!/bin/sh\ncat \"{}\"\n", response_file.display()),
+        );
+
+        let spawn_harness = |updates: Arc<Mutex<Vec<Vec<api::WatchedReview>>>>, work_dir: Dir| {
+            let (core_tx, core_rx) = mpsc::sync_channel::<core::Command>(64);
+            let (flows_tx, flows_rx) = mpsc::sync_channel::<flows::Command>(64);
+            let (wake_gh_tx, _wake_gh_rx) = mpsc::sync_channel::<()>(16);
+            let started = Arc::new(Mutex::new(0usize));
+            let started_bg = Arc::clone(&started);
+            let core_handle = thread::spawn(move || {
+                while let Ok(cmd) = core_rx.recv() {
+                    match cmd {
+                        core::Command::WatchedReviews(rows) => {
+                            updates.lock().unwrap().push(rows);
+                        }
+                        core::Command::WorktreeForPull { answer, .. } => {
+                            let _ = answer.send(Some((
+                                lune_domain::projects::WorktreeId::of(7).unwrap(),
+                                crate::layouts::Rooted {
+                                    dir: work_dir.clone(),
+                                    project: lune_domain::projects::ProjectId::of(1).unwrap(),
+                                    revision: crate::projects::Revision::default(),
+                                },
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let flow_handle = thread::spawn(move || {
+                while let Ok(cmd) = flows_rx.recv() {
+                    if let flows::Command::StartReview { answer, .. } = cmd {
+                        *started_bg.lock().unwrap() += 1;
+                        let _ = answer.send(Ok(api::FlowSummary::default()));
+                    }
+                }
+            });
+            let (watch_tx, wake) = start_at(
+                state_dir.clone(),
+                WatchConfig::for_test(fake_gh.clone()),
+                core_tx,
+                flows_tx,
+                wake_gh_tx,
+            )
+            .unwrap();
+            (watch_tx, wake, started, core_handle, flow_handle)
+        };
+
+        let watched_updates: Arc<Mutex<Vec<Vec<api::WatchedReview>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let (watch_tx, wake, _started, core_handle, flow_handle) =
+            spawn_harness(Arc::clone(&watched_updates), work_dir.clone());
+        let (posted_tx, posted_rx) = oneshot::channel();
+        watch_tx
+            .send(Command::UserPosted {
+                pr: pr.clone(),
+                reviewed_head: sha1.clone(),
+                dir: Some(work_dir.clone()),
+                answer: posted_tx,
+            })
+            .unwrap();
+        assert_eq!(posted_rx.blocking_recv().unwrap(), Ok(()));
+
+        lune_waits::eventually("watch baseline recorded before hide", || {
+            WatchStore::new(state_dir.clone())
+                .load()
+                .ok()
+                .and_then(|reg| reg.get(&pr).and_then(WatchedPr::baseline).map(|_| ()))
+        });
+
+        let (hide_tx, hide_rx) = oneshot::channel();
+        watch_tx
+            .send(Command::SetHidden {
+                pr: pr.clone(),
+                hidden: true,
+                answer: hide_tx,
+            })
+            .unwrap();
+        assert_eq!(hide_rx.blocking_recv().unwrap(), SetHiddenOutcome::Changed);
+
+        lune_waits::eventually("core observes hidden watched review", || {
+            let updates = watched_updates.lock().unwrap();
+            updates
+                .last()
+                .and_then(|rows| rows.first())
+                .filter(|row| row.hidden)
+                .map(|_| ())
+        });
+
+        drop(watch_tx);
+        drop(wake);
+        let _ = core_handle.join();
+        let _ = flow_handle.join();
+
+        let reloaded_updates: Arc<Mutex<Vec<Vec<api::WatchedReview>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let (watch_tx, wake, started, core_handle, flow_handle) =
+            spawn_harness(Arc::clone(&reloaded_updates), work_dir.clone());
+
+        lune_waits::eventually("restarted actor keeps hidden flag", || {
+            let updates = reloaded_updates.lock().unwrap();
+            updates
+                .last()
+                .and_then(|rows| rows.first())
+                .filter(|row| row.hidden)
+                .map(|_| ())
+        });
+
+        std::fs::write(
+            &response_file,
+            graphql_payload("OPEN", &sha2, &[], &[101], false),
+        )
+        .unwrap();
+        wake.event_on(&pull_page);
+
+        lune_waits::eventually("hidden PR still runs follow-up review cycle", || {
+            (*started.lock().unwrap() >= 1).then_some(())
+        });
+
+        let review_folder = review_dir(&state_dir, &pr, &sha2).unwrap();
+        std::fs::create_dir_all(&review_folder).unwrap();
+        std::fs::write(
+            review_folder.join(lune_domain::reviews::REVIEW_JSON_FILE),
+            format!(
+                r#"{{
+                    "head_sha": "{sha2}",
+                    "previous_head_sha": "{sha1}",
+                    "next_step": "ack",
+                    "findings": [],
+                    "thread_replies": [],
+                    "draft_ack": {{ "kind": "utack", "note": "lgtm" }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        assert!(notify_flow_finished(&watch_tx, &pr, sha2.clone()));
+
+        lune_waits::eventually("cycle-ready un-hides PR automatically", || {
+            let updates = reloaded_updates.lock().unwrap();
+            updates
+                .last()
+                .and_then(|rows| rows.first())
+                .filter(|row| !row.hidden && row.state == i32::from(api::WatchedReviewState::Ready))
+                .map(|_| ())
+        });
+
+        let on_disk = WatchStore::new(state_dir).load().unwrap();
+        assert!(!on_disk.get(&pr).unwrap().is_hidden());
+
+        drop(watch_tx);
+        drop(wake);
+        let _ = core_handle.join();
+        let _ = flow_handle.join();
     }
 }

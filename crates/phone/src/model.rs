@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::flows::DependencySummary;
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
@@ -411,6 +412,7 @@ pub struct Flow {
     pub harness: Option<Harness>,
     pub harness_next: Option<Harness>,
     pub flow_name: String,
+    pub title: Option<String>,
     pub progress: String,
     pub active_view: Option<u64>,
     pub since: Option<SystemTime>,
@@ -424,6 +426,8 @@ pub struct Flow {
     pub overnight: bool,
     pub pending_land_hold: Option<String>,
     pub land_hold_editable: bool,
+    pub up_next: Option<u32>,
+    pub land_after: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -648,6 +652,7 @@ pub struct Agent {
     pub session_cost_micro_usd: Option<u64>,
     pub terminal: Option<Arc<TerminalKey>>,
     pub name: String,
+    pub flow_title: Option<String>,
     pub placed: Option<Placed>,
     pub status: Status,
     pub mark: Mark,
@@ -945,7 +950,11 @@ impl Model {
         inbox.sort_by_key(|agent| Reverse(agent.since));
         needs.sort_by_key(|need| Reverse(need.since));
         let mut flows: Vec<FlowEntry> = machines.iter().flat_map(flows_of).collect();
-        flows.sort_by_key(|entry| (entry.flow.since.is_none(), entry.flow.since));
+        flows.sort_by_cached_key(|entry| {
+            let flow = &entry.flow;
+            let up_next = flow.up_next.map(|number| (entry.machine.clone(), number));
+            (up_next, flow.since.is_none(), flow.since)
+        });
         Model {
             machines,
             inbox,
@@ -1063,7 +1072,11 @@ fn flow_terminal(worktree: &Worktree, flow: &Flow) -> Option<FlowTerminal> {
     let (view, key) = active.or(fallback)?;
     Some(FlowTerminal {
         key: key.clone(),
-        title: view.title_or(&worktree.name).to_owned(),
+        title: flow
+            .title
+            .as_deref()
+            .unwrap_or_else(|| view.title_or(&worktree.name))
+            .to_owned(),
     })
 }
 
@@ -1386,6 +1399,18 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
     let state = flow_state_of(said)?;
+    if said.up_next == Some(0) {
+        return Err("a waiting flow is numbered 0".to_owned());
+    }
+    if said.up_next.is_some() && state != FlowState::Queued {
+        return Err("only a waiting flow has a number".to_owned());
+    }
+    let land_after = said
+        .land_after
+        .as_ref()
+        .map(DependencySummary::of_api)
+        .transpose()?
+        .map(|after| after.target);
     let active_view = said
         .active_view
         .map(|id| ViewId::of(id).ok_or("flow active view has id 0"))
@@ -1498,6 +1523,11 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
             .harness_next
             .and_then(|next| lune_domain::agent::Harness::said(Some(next)).ok())
             .map(Into::into),
+        title: said
+            .title
+            .as_deref()
+            .and_then(lune_domain::flows::FlowTitle::folded)
+            .map(|title| title.to_string()),
         flow_name: flow_name.as_str().to_owned(),
         progress: if said.badge.starts_with(&step.to_string()) {
             said.badge.clone()
@@ -1516,6 +1546,8 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         overnight: said.overnight,
         pending_land_hold,
         land_hold_editable: said.land_hold_editable,
+        up_next: said.up_next,
+        land_after,
     })
 }
 
@@ -1529,8 +1561,9 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             why: "no terminal key".to_owned(),
         },
     };
-    let (found, topic, command, shell) = match &view.state {
-        Some(terminal::State::Running(running)) => (
+    let said = view.said_state();
+    let (found, topic, command, shell) = match said.as_ref().map(Option::as_deref) {
+        Ok(Some(terminal::State::Running(running))) => (
             key_of(running.key.as_ref()),
             running
                 .titled
@@ -1539,7 +1572,7 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             running.command.clone(),
             running.shell.as_ref(),
         ),
-        Some(terminal::State::Ended(ended)) => (
+        Ok(Some(terminal::State::Ended(ended))) => (
             key_of(ended.key.as_ref()),
             ended
                 .titled
@@ -1548,10 +1581,10 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             None,
             None,
         ),
-        Some(terminal::State::Unlisted(key)) => (key_of(Some(key)), None, None, None),
-        Some(terminal::State::StateLost(())) => (Found::Lost, None, None, None),
-        Some(terminal::State::StateLooking(())) => (Found::Looking, None, None, None),
-        Some(terminal::State::Sleeping(sleeping)) => {
+        Ok(Some(terminal::State::Unlisted(key))) => (key_of(Some(key)), None, None, None),
+        Ok(Some(terminal::State::StateLost(()))) => (Found::Lost, None, None, None),
+        Ok(Some(terminal::State::StateLooking(()))) => (Found::Looking, None, None, None),
+        Ok(Some(terminal::State::Sleeping(sleeping))) => {
             match lune_domain::agent::Harness::said(Some(sleeping.harness)) {
                 Ok(harness) => match &sleeping.topic {
                     Some(topic) if topic.trim().is_empty() => (
@@ -1574,16 +1607,15 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
                 Err(why) => (Found::Unread { why }, None, None, None),
             }
         }
-        None => {
-            let found = match &view.found {
-                Some(terminal::Found::Key(key)) => key_of(Some(key)),
-                Some(terminal::Found::Lost(())) => Found::Lost,
-                Some(terminal::Found::Looking(())) => Found::Looking,
-                None => Found::Untold,
-            };
-            let topic = view.titled.as_ref().and_then(|titled| titled.topic.clone());
-            (found, topic, view.command.clone(), view.shell.as_ref())
-        }
+        Ok(None) => (Found::Untold, None, None, None),
+        Err(why) => (
+            Found::Unread {
+                why: (*why).to_owned(),
+            },
+            None,
+            None,
+            None,
+        ),
     };
     let stamp = match &found {
         Found::Key { key } => noting.stamp(key, shell),
@@ -1633,6 +1665,15 @@ struct Placement<'a> {
     project: &'a ProjectTag,
     worktree: u64,
     worktree_name: &'a str,
+    flow_title: Option<&'a str>,
+}
+
+fn flow_title_of<'a>(worktree: &'a Worktree, view: &View) -> Option<&'a str> {
+    let WorktreeFlow::Active { flow } = &worktree.flow else {
+        return None;
+    };
+    let runs_the_flow = flow.active_view == Some(view.id) || view.ship_log == Some(true);
+    flow.title.as_deref().filter(|_| runs_the_flow)
 }
 
 impl Placement<'_> {
@@ -1695,6 +1736,7 @@ impl<'a> Placements<'a> {
                     project: &main.project,
                     worktree: main.worktree,
                     worktree_name: main.worktree_name.as_str(),
+                    flow_title: None,
                 },
             );
         }
@@ -1707,6 +1749,7 @@ impl<'a> Placements<'a> {
                             project: &project.tag,
                             worktree: orchestrator.worktree,
                             worktree_name: orchestrator.worktree_name.as_str(),
+                            flow_title: None,
                         },
                     );
                 }
@@ -1718,6 +1761,7 @@ impl<'a> Placements<'a> {
                                 project: &project.tag,
                                 worktree: worktree.id,
                                 worktree_name: worktree.name.as_str(),
+                                flow_title: flow_title_of(worktree, view),
                             },
                         );
                     }
@@ -1728,12 +1772,9 @@ impl<'a> Placements<'a> {
         Placements { machine, by_spot }
     }
 
-    fn get(&self, terminal: &TerminalKey) -> Option<Placed> {
+    fn get(&self, terminal: &TerminalKey) -> Option<Placement<'_>> {
         assert_eq!(terminal.machine_name(), self.machine);
-        self.by_spot
-            .get(&terminal.spot())
-            .copied()
-            .map(Placement::to_placed)
+        self.by_spot.get(&terminal.spot()).copied()
     }
 }
 
@@ -1768,7 +1809,10 @@ fn agent_of(
         session_cost_micro_usd: usage.as_ref().and_then(AgentUsage::session_cost_micro_usd),
         terminal,
         name: name_of(agent),
-        placed,
+        flow_title: placed
+            .and_then(|placed| placed.flow_title)
+            .map(str::to_owned),
+        placed: placed.map(Placement::to_placed),
         status: status_of(agent),
         mark: noted.stamp.mark,
         since: noted.stamp.since,
@@ -1930,7 +1974,10 @@ mod tests {
     fn worktree_with(id: u64, name: &str, terminal: u32) -> api::Worktree {
         let view = api::Terminal {
             id: u64::from(terminal) + 100,
-            found: Some(terminal::Found::Key(key(terminal))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(terminal)),
+                ..terminal::Running::default()
+            })),
             folder: format!("/w/lune/{name}"),
             ..api::Terminal::default()
         };
@@ -1952,6 +1999,7 @@ mod tests {
     fn paused(worktree: u64) -> api::FlowSummary {
         api::FlowSummary {
             worktree,
+            title: None,
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             harness: api::Harness::ClaudeCode.into(),
@@ -1983,6 +2031,9 @@ mod tests {
             overnight: false,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
             since_secs: None,
         }
     }
@@ -2351,6 +2402,58 @@ mod tests {
             let target = entry.terminal.as_ref().unwrap();
             assert_eq!(target.key, TerminalKey::of("nixos", &key(11)).unwrap());
             assert_eq!(target.title, "Ship log");
+        }
+    }
+
+    #[test]
+    fn a_flow_s_title_leads_its_row_its_terminal_and_its_agent_in_the_inbox() {
+        let mut log = on(11, None);
+        log.ship_log = Some(true);
+        let mut tree = worktree_with(5, "issue-662", 7);
+        tree.terminals.push(log);
+        let titled = |title: Option<&str>| {
+            let mut tree = tree.clone();
+            tree.flow = Some(api::FlowSummary {
+                title: title.map(str::to_owned),
+                active_view: None,
+                status: Some(api::flow_summary::Status::Running(())),
+                controls: Vec::new(),
+                ..paused(5)
+            });
+            let host = api::Host {
+                projects: Some(kept(vec![clone_of(vec![tree])])),
+                agents: vec![
+                    agent(1, api::Status::Waiting, 100, Some(11)),
+                    agent(2, api::Status::Waiting, 90, Some(7)),
+                ],
+                ..api::Host::default()
+            };
+            told("nixos", &host)
+        };
+
+        let model = titled(Some("Cache proofs\u{1b}[2J\nbetween   runs"));
+        let shown = "Cache proofs[2J between runs";
+        let entry = &model.flows[0];
+        assert_eq!(entry.flow.title.as_deref(), Some(shown));
+        assert_eq!(entry.worktree_name, "issue-662");
+        assert_eq!(entry.terminal.as_ref().unwrap().title, shown);
+        let flow_title_of = |model: &Model, pid: u32| {
+            let mut inbox = model.inbox.iter();
+            let row = inbox.find(|row| row.pid == pid).expect("the agent's row");
+            assert_eq!(row.placed.as_ref().unwrap().worktree_name, "issue-662");
+            row.flow_title.clone()
+        };
+        assert_eq!(flow_title_of(&model, 1).as_deref(), Some(shown));
+        assert_eq!(
+            flow_title_of(&model, 2),
+            None,
+            "an agent of yours beside the flow keeps its own name"
+        );
+
+        for untitled in [None, Some(" \n\t ")] {
+            let model = titled(untitled);
+            assert_eq!(model.flows[0].flow.title, None);
+            assert_eq!(flow_title_of(&model, 1), None);
         }
     }
 
@@ -2985,26 +3088,32 @@ mod tests {
             .found
         };
         let three = TerminalKey::of("far", &key(3)).unwrap();
-        assert_eq!(
-            found(Some(terminal::Found::Key(key(3)))),
-            Found::Key { key: three.clone() }
-        );
-        assert_eq!(found(Some(terminal::Found::Lost(()))), Found::Lost);
-        assert_eq!(found(Some(terminal::Found::Looking(()))), Found::Looking);
-        assert_eq!(found(None), Found::Untold);
-        let unmade = [
-            api::TerminalKey {
-                made_at: None,
-                ..key(3)
-            },
-            key(0),
-        ];
-        for unmade in unmade {
-            let unread = found(Some(terminal::Found::Key(unmade)));
-            assert!(
-                matches!(unread, Found::Unread { .. }),
-                "{unmade:?}: {unread:?}"
+        #[expect(
+            deprecated,
+            reason = "a luned from before Terminal.state says a terminal in these fields alone"
+        )]
+        {
+            assert_eq!(
+                found(Some(terminal::Found::Key(key(3)))),
+                Found::Key { key: three.clone() }
             );
+            assert_eq!(found(Some(terminal::Found::Lost(()))), Found::Lost);
+            assert_eq!(found(Some(terminal::Found::Looking(()))), Found::Looking);
+            assert_eq!(found(None), Found::Untold);
+            let unmade = [
+                api::TerminalKey {
+                    made_at: None,
+                    ..key(3)
+                },
+                key(0),
+            ];
+            for unmade in unmade {
+                let unread = found(Some(terminal::Found::Key(unmade)));
+                assert!(
+                    matches!(unread, Found::Unread { .. }),
+                    "{unmade:?}: {unread:?}"
+                );
+            }
         }
 
         let running = view(
@@ -3025,6 +3134,26 @@ mod tests {
         assert_eq!(running.command.as_deref(), Some("claude"));
         assert_eq!(running.topic.as_deref(), Some("Fixing"));
 
+        #[expect(
+            deprecated,
+            reason = "an ended terminal that still runs a command is no state"
+        )]
+        let contradictory = view(
+            "far",
+            &api::Terminal {
+                found: Some(terminal::Found::Key(key(3))),
+                command: Some("claude".to_owned()),
+                held: true,
+                ..api::Terminal::default()
+            },
+        );
+        assert!(matches!(contradictory.found, Found::Unread { .. }));
+        assert_eq!(contradictory.command, None);
+
+        #[expect(
+            deprecated,
+            reason = "verify oneof state takes precedence over stale legacy terminal fields"
+        )]
         let ended = view(
             "far",
             &api::Terminal {
@@ -3259,6 +3388,7 @@ mod tests {
     #[test]
     fn a_flow_without_a_valid_status_is_rejected_and_marked_unread() {
         let summary = |status: Option<api::flow_summary::Status>| api::FlowSummary {
+            title: None,
             worktree: 5,
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Interactive.into(),
@@ -3281,6 +3411,9 @@ mod tests {
             overnight: false,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
             since_secs: None,
         };
         let confirming = flow_of(
@@ -3858,7 +3991,10 @@ mod tests {
         let last_pass_lune = 1_700_000_240;
         let main_term = api::Terminal {
             id: 31,
-            found: Some(terminal::Found::Key(key(31))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(31)),
+                ..terminal::Running::default()
+            })),
             folder: "/state/Orchestrator".to_owned(),
             role: Some(api::TerminalRole::MainOrchestrator.into()),
             orchestrator: Some(api::OrchestratorStatus {
@@ -3873,7 +4009,10 @@ mod tests {
         };
         let lune_orch_term = api::Terminal {
             id: 13,
-            found: Some(terminal::Found::Key(key(13))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(13)),
+                ..terminal::Running::default()
+            })),
             folder: "/w/lune/main".to_owned(),
             role: Some(api::TerminalRole::ProjectOrchestrator.into()),
             orchestrator: Some(api::OrchestratorStatus {
@@ -3888,9 +4027,12 @@ mod tests {
         };
         let regular_term = api::Terminal {
             id: 12,
-            found: Some(terminal::Found::Key(key(12))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(12)),
+                command: Some("fish".to_owned()),
+                ..terminal::Running::default()
+            })),
             folder: "/w/lune/main".to_owned(),
-            command: Some("fish".to_owned()),
             ..api::Terminal::default()
         };
         let talk = api::Project {
@@ -4039,7 +4181,10 @@ mod tests {
     fn duplicate_orchestrators_on_phone_keep_first_pinned_without_dropping_extra_views() {
         let orch = |id: u32, role: api::TerminalRole| api::Terminal {
             id: u64::from(id),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             folder: "/w/lune/main".to_owned(),
             role: Some(role.into()),
             ..api::Terminal::default()
@@ -4111,7 +4256,10 @@ mod tests {
             id: u64::from(id),
             folder: "/w".to_owned(),
             role: Some(role.into()),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             ..api::Terminal::default()
         };
         let main_project = api::Project {
@@ -4253,6 +4401,56 @@ mod tests {
     }
 
     #[test]
+    fn waiting_flows_keep_their_machine_s_order_and_say_what_they_wait_for() {
+        let queued = |id: u64, up_next: Option<u32>| api::FlowSummary {
+            status: Some(api::flow_summary::Status::Queued(())),
+            badge: "queued".to_owned(),
+            detail: Some("starts after #7 lands".to_owned()),
+            since_secs: Some(100 - id),
+            up_next,
+            land_after: (id == 1).then(|| api::FlowDependency {
+                target: "#8".to_owned(),
+                worktree: None,
+            }),
+            ..paused(id)
+        };
+        let worktrees = [
+            (1, "first", Some(1)),
+            (2, "second", Some(2)),
+            (3, "old", None),
+        ]
+        .map(|(id, name, up_next)| {
+            let mut worktree = worktree_with(id, name, 10 + u32::try_from(id).unwrap());
+            worktree.flow = Some(queued(id, up_next));
+            worktree
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(worktrees.to_vec())])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let flows: Vec<_> = model
+            .flows
+            .iter()
+            .map(|entry| (entry.worktree_name.as_str(), entry.flow.up_next))
+            .collect();
+        assert_eq!(
+            flows,
+            [("old", None), ("first", Some(1)), ("second", Some(2))]
+        );
+        let first = &model.flows[1].flow;
+        assert_eq!(first.detail.as_deref(), Some("starts after #7 lands"));
+        assert_eq!(first.land_after.as_deref(), Some("#8"));
+
+        assert!(flow_of(1, &queued(1, Some(0))).is_err());
+        let running = api::FlowSummary {
+            status: Some(api::flow_summary::Status::Running(())),
+            ..queued(1, Some(1))
+        };
+        assert!(flow_of(1, &running).is_err());
+    }
+
+    #[test]
     fn flow_of_normalizes_whitespace_only_detail_to_none() {
         let summary = api::FlowSummary {
             worktree: 5,
@@ -4330,7 +4528,10 @@ mod tests {
     fn agent_placement_prefers_main_orchestrator_then_project_orchestrator_then_first_view() {
         let terminal_with = |id: u64, key_id: u32, role: Option<api::TerminalRole>| api::Terminal {
             id,
-            found: Some(terminal::Found::Key(key(key_id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(key_id)),
+                ..terminal::Running::default()
+            })),
             folder: "/w".to_owned(),
             role: role.map(Into::into),
             ..api::Terminal::default()
@@ -4462,7 +4663,10 @@ mod tests {
             id: u64::from(id),
             folder: "/w".to_owned(),
             role: Some(role.into()),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             ..api::Terminal::default()
         };
         let project_with = |id: u64, name: &str, terminals: Vec<api::Terminal>| api::Project {
@@ -4603,7 +4807,10 @@ mod tests {
             id: u64::from(id),
             folder: "/w".to_owned(),
             role: Some(api::TerminalRole::ProjectOrchestrator.into()),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             ..api::Terminal::default()
         };
         let local_project = api::Project {
@@ -4732,7 +4939,10 @@ mod tests {
                     id: 41,
                     folder: "/state/main".to_owned(),
                     role: Some(api::TerminalRole::MainOrchestrator.into()),
-                    found: Some(terminal::Found::Key(key(41))),
+                    state: Some(terminal::State::Running(terminal::Running {
+                        key: Some(key(41)),
+                        ..terminal::Running::default()
+                    })),
                     ..api::Terminal::default()
                 }],
                 ..api::Worktree::default()

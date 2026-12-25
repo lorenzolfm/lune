@@ -94,8 +94,19 @@ and on the others you watch, and what the agent in each terminal is doing.
   or a terminal running a command.
   Flows run on `claude`, `pi`, `agy` and `codex`. `[running_flows]`
   in `config.toml` caps how many run at once on the machine (`machine_max`)
-  and in one project (`project_max`); flows past a cap wait, `queued`, and
-  start oldest first as running ones end.
+  and in one project (`project_max`); flows past a cap wait, `queued`.
+  Each machine keeps its flows in one order, and the place is the priority: it
+  decides which queued flow starts next and which pull request of a repository
+  lands next. New flows go last. In the Flows section, `Up next` numbers the
+  queued flows and says what each waits for; `v`, then `J`/`K`, moves one, and
+  `Space s f` moves it to the top. `lune flow move --first`, `--last` or
+  `--before <worktree dir>` does the same, and `--first` on a start puts the new
+  flow on top. A move never stops a running step.
+  Pass `--start-after <PR URL | #N | worktree dir>` on a start, or `lune flow
+  hold --start-after` on a queued flow (`Space s A`), to keep it queued until
+  that pull request merges or that flow lands. It takes no slot while it waits,
+  starts on the new base branch, and pauses if the target closes unmerged or
+  aborts.
 - **Journal**: luned keeps one event per thing that matters, as flows starting,
   pausing and landing, pull requests opening, failing checks and merging,
   agents waiting on you and ending, and reviews and ACKs posted.
@@ -119,6 +130,11 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
+- **Flow titles**: A flow goes by its pull request's title, else by the title
+  of the issue it started from, else by the first line of its prompt, else by
+  its worktree's name. luned reads a GitHub issue's title through `gh`. For a
+  Linear issue, it needs a Linear API key in `LINEAR_API_KEY`. Without one, the
+  flow goes by its worktree's name until it has a pull request.
 - **iPhone app**: The SwiftUI app (`ios/`) talks to luned over Tailscale.
   `Inbox` puts waiting agents first. `Work` lists projects and worktrees.
   `Flows` groups flows by state. Tap a flow to open its agent, or swipe left
@@ -527,11 +543,14 @@ Garimpo runs lune's checks, as [`ci.toml`](ci.toml) sets them up. Every
 ready-for-review pull request runs the `x86_64-linux` ones, and merging to
 `main` requires `garimpo / all`. Pushes to `main` repeat the
 checks and build the `luned` package for Garimpo's cache on `x86_64-linux` and
-`aarch64-darwin`. On a Mac that takes one job at a time, `macos` runs the
-tests, and `package-macos` builds the package once they pass, so Garimpo only
-caches a package whose tests passed. The `ios` step builds the simulator app on
-the same Mac, for pull requests and pushes to `main` that change its inputs. No
-CI runs the `aarch64-linux` tests.
+`aarch64-darwin`. On Linux, `package-linux-deps` builds and caches the release
+dependencies, and `package-linux` then builds the package. Garimpo caches only
+what a step's command names and what that refers to at run time, so the commands
+also name the dependencies and the build that `luned` is stamped from. On a Mac
+that takes one job at a time, `macos` runs the tests, and `package-macos` builds
+the package once they pass, so Garimpo only caches a package whose tests passed.
+The `ios` step builds the simulator app on the same Mac, for pull requests and
+pushes to `main` that change its inputs. No CI runs the `aarch64-linux` tests.
 
 GitHub Actions (`.github/workflows/ci.yml`) builds, checksums and attests the
 release packages for all three systems on every push to `main` that changes more

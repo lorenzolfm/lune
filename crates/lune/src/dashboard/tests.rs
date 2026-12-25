@@ -251,6 +251,7 @@ fn mock_fixture() -> Board {
                 detail: None,
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(18)),
                 jump: view_jump(Machine::Local, 12, 13),
             },
@@ -266,6 +267,7 @@ fn mock_fixture() -> Board {
                 detail: None,
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(2)),
                 jump: view_jump(Machine::Local, 14, 15),
             },
@@ -378,6 +380,7 @@ fn mock_fixture() -> Board {
                 detail: Some("the step failed".to_owned()),
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(40)),
                 jump: wt_jump(mac.clone(), 44),
             },
@@ -393,6 +396,7 @@ fn mock_fixture() -> Board {
                 detail: None,
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(6)),
                 jump: view_jump(mac.clone(), 40, 41),
             },
@@ -1159,6 +1163,7 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(600)),
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -1194,6 +1199,7 @@ fn a_paused_flow_that_needs_you_says_what_it_waits_for() {
         detail: Some("you paused it".to_owned()),
         awaiting_idle: Some("current step is still ending".to_owned()),
         limit_resets_at: None,
+        up_next: None,
         since: None,
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -1992,6 +1998,33 @@ fn step_tracker_distinguishes_queued_from_paused() {
 }
 
 #[test]
+fn waiting_flows_stand_in_the_order_they_start_and_not_by_age() {
+    let waiting = |name: &str, number: Option<u32>, age_secs: u64| FlowLine {
+        badge: "queued".to_owned(),
+        status: FlowStatus::Queued,
+        up_next: number.and_then(NonZeroU32::new),
+        since: Some(wall() - Duration::from_secs(age_secs)),
+        ..running_flow(name, name)
+    };
+    let flows = vec![
+        waiting("unnumbered", None, 900),
+        waiting("second", Some(2), 600),
+        waiting("first", Some(1), 60),
+    ];
+    let board = board_single(Vec::new(), flows, Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let shown = screen(&mut pane, 160, 32).join("\n");
+    let at = |name: &str| {
+        shown
+            .find(name)
+            .unwrap_or_else(|| panic!("{name}: {shown}"))
+    };
+    assert!(at("first") < at("second"), "{shown}");
+    assert!(at("second") < at("unnumbered"), "{shown}");
+}
+
+#[test]
 fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     let flow = FlowLine {
         harness: None,
@@ -2002,9 +2035,10 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
         stage: "implement".to_owned(),
         badge: "queued".to_owned(),
         status: FlowStatus::Queued,
-        detail: Some("#1 in the queue: this machine runs 2 flows, at its limit of 2".to_owned()),
+        detail: Some("waits for a machine slot, 2 of 2 running".to_owned()),
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2014,7 +2048,7 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     let wide = screen(&mut pane, 160, 32).join("\n");
     assert!(wide.contains("◦"), "{wide}");
     assert!(wide.contains("queued"), "{wide}");
-    assert!(wide.contains("#1 in the queue"), "{wide}");
+    assert!(wide.contains("waits for a machine slot"), "{wide}");
     assert!(!wide.contains('…'), "{wide}");
 
     let narrow = screen(&mut pane, 80, 26).join("\n");
@@ -2034,6 +2068,128 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     assert!(!flow_line.ends_with("  queue"), "{flow_line}");
 }
 
+fn running_flow(name: &str, worktree: &str) -> FlowLine {
+    FlowLine {
+        harness: Some(Harness::ClaudeCode),
+        harness_next: None,
+        name: name.to_owned(),
+        place: place("lune", worktree),
+        step: StepAt::of(2, 3).unwrap(),
+        stage: "review".to_owned(),
+        badge: "2/3 review".to_owned(),
+        status: FlowStatus::Running,
+        detail: None,
+        awaiting_idle: None,
+        limit_resets_at: None,
+        up_next: None,
+        since: Some(wall() - Duration::from_mins(41)),
+        jump: wt_jump(Machine::Local, 1),
+    }
+}
+
+#[test]
+fn a_flow_row_leads_with_its_title_and_keeps_its_worktree_and_step_however_long_it_is() {
+    let title = "Show what each ship flow is doing";
+    let long = "Lead ship flow rows with what they are doing ".repeat(5);
+    let wide = "修复会话标题在窄终端里的显示问题".repeat(4);
+    let flows = vec![
+        running_flow(title, "issue-1602"),
+        running_flow("issue-9", "issue-9"),
+        running_flow(&long, "issue-10"),
+        running_flow(&wide, "issue-11"),
+    ];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(Vec::new(), flows, Vec::new())));
+    for width in [70u16, 80, 120, 200] {
+        let lines = screen(&mut pane, width, 40);
+        let text = lines.join("\n");
+        let row = |part: &str| {
+            let found = lines.iter().find(|line| line.contains(part));
+            found.unwrap_or_else(|| panic!("no row with {part:?} at {width}:\n{text}"))
+        };
+        for worktree in ["lune/issue-1602", "lune/issue-10", "lune/issue-11"] {
+            let line = row(worktree);
+            assert!(line.contains("2/3 review"), "{width}: {line}");
+            assert!(line.contains("41m"), "{width}: {line}");
+        }
+        let first = row("lune/issue-1602");
+        let leads = first.find("Show what each").expect("the title leads");
+        assert!(leads < first.find("lune/issue-1602").unwrap(), "{first}");
+        assert!(row("lune/issue-10").contains("Lead ship flow"), "{text}");
+        assert!(row("lune/issue-11").contains("修"), "{text}");
+        let once = row("issue-9");
+        assert_eq!(once.matches("issue-9").count(), 1, "{once}");
+        assert!(once.contains("lune"), "{once}");
+    }
+    let text = screen(&mut pane, 200, 40).join("\n");
+    assert!(text.contains(title), "{text}");
+}
+
+#[test]
+fn a_flow_row_sheds_its_tracker_then_its_age_before_its_title_loses_too_much() {
+    let title = "Lead ship flow rows with what they are doing, not the worktree name";
+    let flows = vec![running_flow(title, "cache-proofs")];
+    let board = Arc::new(board_single(Vec::new(), flows, Vec::new()));
+    let row_at = |width: u16| {
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::clone(&board));
+        let lines = screen(&mut pane, width, 40);
+        let mut found = lines.into_iter().filter(|line| line.contains("lune/cache"));
+        found.next().expect("the flow's row")
+    };
+    let stage = "2/3 review";
+    for (width, tracker, age) in [(80, true, true), (64, false, true), (58, false, false)] {
+        let row = row_at(width);
+        assert!(row.contains("Lead ship flow rows wit"), "{width}: {row}");
+        assert!(row.contains("lune/cache-proofs"), "{width}: {row}");
+        assert!(row.contains(stage), "{width}: {row}");
+        assert_eq!(row.contains('▸'), tracker, "{width}: {row}");
+        assert_eq!(row.contains("41m"), age, "{width}: {row}");
+    }
+}
+
+#[test]
+fn a_folded_flows_heading_says_the_step_of_more_than_one_long_titled_flow() {
+    let agents = [("one", 4), ("two", 5)];
+    let agents =
+        agents.map(|(name, view)| simple_agent(name, State::Working, view, Cost::Unreported));
+    let flows = vec![
+        running_flow("Fix lost file events and held pipes on macOS", "issue-1601"),
+        running_flow("Lead ship flow rows with what they are doing", "issue-1602"),
+    ];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(agents.into(), flows, Vec::new())));
+    let lines = screen(&mut pane, 80, 9);
+    let heading = lines.iter().find(|line| line.contains("Flows 2"));
+    let heading = heading.expect("the Flows heading");
+    for shown in ["Fix lost file events", "Lead ship flow rows"] {
+        assert!(heading.contains(shown), "{heading}");
+    }
+    assert_eq!(heading.matches("… 2/3").count(), 2, "{heading}");
+}
+
+#[test]
+fn a_flow_that_needs_you_leads_with_its_title_and_says_why_however_long_it_is() {
+    let mut flow = running_flow(&"Lead with the title ".repeat(8), "issue-1602");
+    flow.status = FlowStatus::Paused {
+        reason: PauseReason::StepFailed,
+        taken_over: false,
+        notice_dismissed: false,
+    };
+    flow.detail = Some("the step failed".to_owned());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(Vec::new(), vec![flow], Vec::new())));
+    for width in [80u16, 120, 200] {
+        let lines = screen(&mut pane, width, 30);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("lune/issue-1602"))
+            .unwrap_or_else(|| panic!("no row at {width}:\n{}", lines.join("\n")));
+        assert!(line.contains("Lead with the title"), "{width}: {line}");
+        assert!(line.contains("review"), "{width}: {line}");
+    }
+}
+
 #[test]
 fn dashboard_flow_row_shows_pending_harness_switch() {
     let flow = FlowLine {
@@ -2048,6 +2204,7 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2072,6 +2229,7 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
         detail: Some("waiting for deploy".to_owned()),
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2113,6 +2271,7 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
         detail: Some("waiting for agent quota until 18:20 UTC: 5-hour limit reached".to_owned()),
         awaiting_idle: None,
         limit_resets_at: Some(wall() + Duration::from_secs(3600)),
+        up_next: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 10),
     };
@@ -2132,6 +2291,7 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
         detail: Some("waiting for GitHub's rate limit until 19:00 UTC: API rate limit".to_owned()),
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(120)),
         jump: wt_jump(Machine::Local, 11),
     };
@@ -2409,26 +2569,36 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
         id: 11,
         folder: "/state/main".to_owned(),
         role: Some(luned::api::TerminalRole::MainOrchestrator.into()),
-        found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
-            id: 11,
-            made_at: Some(prost_types::Timestamp {
-                seconds: 1,
-                nanos: 0,
-            }),
-        })),
+        state: Some(luned::api::terminal::State::Running(
+            luned::api::terminal::Running {
+                key: Some(luned::api::TerminalKey {
+                    id: 11,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..luned::api::terminal::Running::default()
+            },
+        )),
         ..luned::api::Terminal::default()
     };
     let project_orch = luned::api::Terminal {
         id: 22,
         folder: "/w/lune/main".to_owned(),
         role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
-        found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
-            id: 22,
-            made_at: Some(prost_types::Timestamp {
-                seconds: 1,
-                nanos: 0,
-            }),
-        })),
+        state: Some(luned::api::terminal::State::Running(
+            luned::api::terminal::Running {
+                key: Some(luned::api::TerminalKey {
+                    id: 22,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..luned::api::terminal::Running::default()
+            },
+        )),
         ..luned::api::Terminal::default()
     };
     let main_project = luned::api::Project {
@@ -2523,7 +2693,18 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
     let Some(luned::api::project::Holds::Folder(folder)) = &mut kept.projects[1].holds else {
         unreachable!()
     };
-    folder.terminals[0].held = true;
+    folder.terminals[0].state = Some(luned::api::terminal::State::Ended(
+        luned::api::terminal::Ended {
+            key: Some(luned::api::TerminalKey {
+                id: 22,
+                made_at: Some(prost_types::Timestamp {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+            }),
+            titled: None,
+        },
+    ));
     let projected = crate::projected::Projected::adapted(&host).unwrap();
     let work = Work::of(&host, &projected, "here");
     assert_eq!(work.machines[0].asks[1].jump, Jump::Machine(Machine::Local));
@@ -2721,6 +2902,7 @@ fn step_tracker_renders_distinct_stage_glyphs_under_colourless() {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 1),
     };

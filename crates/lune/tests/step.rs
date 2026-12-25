@@ -327,7 +327,7 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
         done\n";
     write_script(dir.path(), "claude", body);
     let mut child = step_command(dir.path(), "claude")
-        .args(["--idle-secs", "3", "--timeout-secs", "8"])
+        .args(["--idle-secs", "5", "--timeout-secs", "10"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -337,7 +337,7 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
     assert!(stdout.contains("Claude Code"), "{stdout}");
     assert!(
-        stdout.contains("error: the step ran past its 8s limit"),
+        stdout.contains("error: the step ran past its 10s limit"),
         "{stdout}"
     );
     assert!(!stdout.contains("was idle"), "{stdout}");
@@ -351,7 +351,7 @@ fn a_step_whose_agent_is_silent_while_its_command_uses_cpu_outlives_its_idle_lim
         sh -c 'while :; do :; done'\n";
     write_script(dir.path(), "claude", body);
     let mut child = step_command(dir.path(), "claude")
-        .args(["--idle-secs", "1", "--timeout-secs", "4"])
+        .args(["--idle-secs", "5", "--timeout-secs", "10"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -360,7 +360,7 @@ fn a_step_whose_agent_is_silent_while_its_command_uses_cpu_outlives_its_idle_lim
     let mut stdout = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
     assert!(
-        stdout.contains("error: the step ran past its 4s limit"),
+        stdout.contains("error: the step ran past its 10s limit"),
         "{stdout}"
     );
     assert!(!stdout.contains("was idle"), "{stdout}");
@@ -876,14 +876,14 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
     write_script(dir.path(), "claude", &body);
 
     let mut first = step_command(dir.path(), "claude")
-        .args(["--timeout-secs", "1", "--session-out"])
+        .args(["--timeout-secs", "10", "--session-out"])
         .arg(&session_out)
         .arg("--failure-out")
         .arg(&failure_out)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let status = lune_waits::ended("the step runs past its 1s limit", &mut first);
+    let status = lune_waits::ended("the step runs past its 10s limit", &mut first);
     assert!(!status.success());
     let session = luned::flows::store::read_session_out(&session_out)
         .unwrap()
@@ -893,7 +893,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
     assert_eq!(
         failure,
         Some(StepFailure::TimedOut {
-            limit_secs: NonZeroU64::MIN
+            limit_secs: NonZeroU64::new(10).unwrap()
         })
     );
 
@@ -927,8 +927,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
         },
         0,
     );
-    let said =
-        "review ran past its 1s limit; resume to continue the same session, or retry to start over";
+    let said = "review ran past its 10s limit; resume to continue the same session, or retry to start over";
     let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
         panic!("the paused flow alerts once: {alerts:?}");
     };

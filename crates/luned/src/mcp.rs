@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use toml::Value;
 
-use crate::config_file::{CONFIG_BYTES_MAX, OwnerPolicy, config_path, read_config_file};
+use crate::config_file::{
+    CONFIG_BYTES_MAX, ConfigStamp, OwnerPolicy, config_path, read_config_file,
+    read_config_file_with_stamp,
+};
 use crate::log;
 use crate::state::{self, PrivateFileSpec, WriteDurability};
 
@@ -440,6 +443,12 @@ pub struct LoadedMcp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StampedMcp {
+    pub loaded: LoadedMcp,
+    pub stamp: Option<ConfigStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolutionSource {
     Global,
     Project(ProjectName),
@@ -470,10 +479,33 @@ pub struct ResolvedServer {
     pub transport: McpTransport,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct EphemeralFile(PathBuf);
+
+impl EphemeralFile {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralFile {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(&self.0)
+            && error.kind() != ErrorKind::NotFound
+        {
+            log::say(&format!(
+                "mcp: could not remove {}: {error}",
+                self.0.display()
+            ));
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct PreparedMcp {
     pub args: Vec<String>,
-    pub artifact: Option<PathBuf>,
+    pub artifact: Option<EphemeralFile>,
     pub skipped: Vec<SkippedServer>,
     pub unsupported: Option<String>,
 }
@@ -567,19 +599,27 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 #[must_use]
-pub fn load() -> LoadedMcp {
-    config_path().map_or_else(LoadedMcp::default, |path| load_from(&path))
+pub fn load_from(path: &Path) -> LoadedMcp {
+    match load_from_with_stamp(path) {
+        Ok(stamped) => stamped.loaded,
+        Err(why) => LoadedMcp {
+            registry: McpRegistry::default(),
+            warnings: vec![why],
+        },
+    }
 }
 
-#[must_use]
-pub fn load_from(path: &Path) -> LoadedMcp {
-    match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
-        Ok(Some(content)) => parse(&content),
-        Ok(None) => LoadedMcp::default(),
-        Err(error) => LoadedMcp {
-            registry: McpRegistry::default(),
-            warnings: vec![error.format_with_path(path)],
-        },
+pub fn load_from_with_stamp(path: &Path) -> Result<StampedMcp, String> {
+    match read_config_file_with_stamp(path, OwnerPolicy::CurrentUserOrRoot) {
+        Ok(Some(read)) => Ok(StampedMcp {
+            loaded: parse(&read.content),
+            stamp: Some(read.stamp),
+        }),
+        Ok(None) => Ok(StampedMcp {
+            loaded: LoadedMcp::default(),
+            stamp: None,
+        }),
+        Err(failed) => Err(failed.error.format_with_path(path)),
     }
 }
 
@@ -1416,24 +1456,27 @@ pub fn should_skip_injection(harness: Harness, args: &[String]) -> bool {
     false
 }
 
+#[must_use]
+pub fn canonical_mcp_dir(runtime_dir: &Path) -> Option<PathBuf> {
+    fs::canonicalize(runtime_dir)
+        .ok()
+        .map(|root| root.join(MCP_DIR))
+}
+
 pub fn strip_ephemeral_mcp_args(
     harness: Harness,
     args: &mut Vec<String>,
     runtime_dir: &Path,
+    canonical_mcp_dir: Option<&Path>,
 ) -> bool {
     if harness != Harness::ClaudeCode {
         return false;
     }
     let mcp_dir = runtime_dir.join(MCP_DIR);
-    let canonical_mcp_dir = fs::canonicalize(runtime_dir)
-        .ok()
-        .map(|root| root.join(MCP_DIR));
     let is_ephemeral = |candidate: &str| {
         let path = Path::new(candidate);
         let in_mcp_dir = path.starts_with(&mcp_dir)
-            || canonical_mcp_dir
-                .as_ref()
-                .is_some_and(|dir| path.starts_with(dir));
+            || canonical_mcp_dir.is_some_and(|dir| path.starts_with(dir));
         in_mcp_dir
             && path
                 .file_name()
@@ -1486,28 +1529,6 @@ pub fn harness_from_program(program: &str) -> Option<Harness> {
     Harness::from_program(base)
 }
 
-pub fn prepare_for_launch(
-    harness: Harness,
-    project: Option<&str>,
-    runtime_dir: &Path,
-    launch_id: u64,
-) -> Result<PreparedMcp, String> {
-    let loaded = load();
-    for warning in &loaded.warnings {
-        log::say(&format!("config.toml: {warning}"));
-    }
-    let project_name = project.and_then(|raw| ProjectName::parse(raw).ok());
-    let lookup = |name: &str| std::env::var(name).ok();
-    prepare_from_registry(
-        &loaded.registry,
-        harness,
-        project_name.as_ref(),
-        runtime_dir,
-        launch_id,
-        &lookup,
-    )
-}
-
 pub fn prepare_from_registry(
     registry: &McpRegistry,
     harness: Harness,
@@ -1547,12 +1568,12 @@ pub fn prepare_from_registry(
                 });
             }
             let json = render_mcp_servers_json(&expanded);
-            let path = write_ephemeral_file(runtime_dir, "claude", launch_id, &json)?;
-            let path_str = path_to_utf8(&path)?;
-            assert!(path.is_absolute());
+            let file = write_ephemeral_file(runtime_dir, "claude", launch_id, &json)?;
+            let path_str = path_to_utf8(file.path())?;
+            assert!(file.path().is_absolute());
             Ok(PreparedMcp {
                 args: vec!["--mcp-config".to_owned(), path_str],
-                artifact: Some(path),
+                artifact: Some(file),
                 skipped,
                 unsupported: None,
             })
@@ -1790,7 +1811,7 @@ fn write_ephemeral_file(
     harness_prefix: &str,
     launch_id: u64,
     content: &str,
-) -> Result<PathBuf, String> {
+) -> Result<EphemeralFile, String> {
     assert_ne!(harness_prefix, "");
     assert_ne!(content, "");
     let checked_root = crate::folder::make(runtime_dir)
@@ -1814,18 +1835,7 @@ fn write_ephemeral_file(
             final_path.display()
         )
     })?;
-    Ok(final_path)
-}
-
-pub fn remove_ephemeral_file(path: &Path) {
-    if let Err(error) = fs::remove_file(path)
-        && error.kind() != ErrorKind::NotFound
-    {
-        log::say(&format!(
-            "mcp: could not remove {}: {error}",
-            path.display()
-        ));
-    }
+    Ok(EphemeralFile(final_path))
 }
 
 struct ConfigLock(File);
@@ -2592,13 +2602,13 @@ headers = { Authorization = "Bearer ${LIN_TOKEN}", X-Key = "${API_KEY}", X-Stati
         .unwrap();
         assert_eq!(claude.args.len(), 2);
         assert_eq!(claude.args[0], "--mcp-config");
-        let claude_file = claude.artifact.as_ref().unwrap();
+        let claude_file = claude.artifact.as_ref().unwrap().path().to_path_buf();
         assert_eq!(
-            fs::metadata(claude_file).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&claude_file).unwrap().permissions().mode() & 0o777,
             0o600
         );
         let claude_json: JsonValue =
-            serde_json::from_str(&fs::read_to_string(claude_file).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&claude_file).unwrap()).unwrap();
         assert_eq!(claude_json["mcpServers"]["github"]["command"], "gh-mcp");
         assert_eq!(
             claude_json["mcpServers"]["github"]["env"]["GH_TOKEN"],
@@ -2609,7 +2619,7 @@ headers = { Authorization = "Bearer ${LIN_TOKEN}", X-Key = "${API_KEY}", X-Stati
             claude_json["mcpServers"]["linear"]["headers"]["Authorization"],
             "Bearer lin_456"
         );
-        remove_ephemeral_file(claude_file);
+        drop(claude);
         assert!(!claude_file.exists());
 
         let agy = prepare_from_registry(
@@ -2731,7 +2741,7 @@ url = "https://${SET}/mcp"
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
         let claude = prepared(GOOD_AND_BROKEN, Harness::ClaudeCode, dir.path());
-        let file = claude.artifact.as_ref().unwrap();
+        let file = claude.artifact.as_ref().unwrap().path();
         let json: JsonValue = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
         let servers: Vec<&String> = json["mcpServers"].as_object().unwrap().keys().collect();
         assert_eq!(servers, ["first", "last"]);
@@ -2789,7 +2799,8 @@ url = "https://${SET}/mcp"
         assert!(strip_ephemeral_mcp_args(
             Harness::ClaudeCode,
             &mut args,
-            runtime
+            runtime,
+            None
         ));
         assert_eq!(args, vec!["--resume", "abc", "--model", "sonnet"]);
 
@@ -2802,7 +2813,8 @@ url = "https://${SET}/mcp"
         assert!(!strip_ephemeral_mcp_args(
             Harness::ClaudeCode,
             &mut custom,
-            runtime
+            runtime,
+            None
         ));
         assert_eq!(custom.len(), 4);
     }

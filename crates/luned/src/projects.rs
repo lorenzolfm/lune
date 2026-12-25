@@ -16,6 +16,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use crate::api;
 use crate::core::{self, Command};
 use crate::layouts;
+use crate::mux::own::server::MADE;
 use crate::watch::{self, Troubles};
 
 mod file;
@@ -26,9 +27,13 @@ pub(crate) use file::HELD_WAIT_MAX;
 pub(crate) use file::tests::store_at;
 pub use file::{Changed, Elsewhere, Failed, Forgotten, Lock, Revision, forget, holder, kept, take};
 pub use file::{Opened, Outcome, Store, Unheld};
-pub use spot::{LOOK as SPOT_LOOK, Unlisted, clone_of, subfolders, subfolders_checked};
+pub use spot::{
+    ASKED as SPOT_ASKED, LOOK as SPOT_LOOK, Unlisted, clone_of, subfolders, subfolders_checked,
+};
 
 const RANDOM_TRIES: u32 = 8;
+
+pub const CHANGE_MAX: Duration = SPOT_ASKED.saturating_add(MADE);
 
 pub fn random_id() -> io::Result<Id> {
     random(Id::of)
@@ -78,7 +83,11 @@ fn found_in(path: &str, home: Option<&str>) -> Result<Dir, String> {
 }
 
 pub(crate) fn spot(path: &str) -> Result<Spot, String> {
-    found(path).and_then(|it| spot::of(&it, SPOT_LOOK))
+    spot_within(path, SPOT_ASKED)
+}
+
+pub(crate) fn spot_within(path: &str, look: Duration) -> Result<Spot, String> {
+    found(path).and_then(|it| spot::of(&it, look))
 }
 
 pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String> {

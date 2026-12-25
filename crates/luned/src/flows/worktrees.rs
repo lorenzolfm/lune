@@ -53,6 +53,13 @@ impl Worktrees {
         Some(known.chain(seen).collect())
     }
 
+    pub(super) fn project_names(&self) -> BTreeMap<ProjectId, String> {
+        let homes = self.known.iter().flat_map(|known| known.homes.values());
+        homes
+            .map(|home| (home.project, home.project_name.clone()))
+            .collect()
+    }
+
     pub(super) fn is_known(&self) -> bool {
         self.known.is_some()
     }

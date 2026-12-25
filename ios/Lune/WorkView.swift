@@ -7,16 +7,15 @@ struct WorkView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
-    @State private var request = Request.idle
+    @State private var request = WorkRequest.due
     @State private var tackling: Marked?
 
-    private enum Request {
-        case idle
-        case loading
-        case failed(String)
+    private var hostReachability: WorkReachability {
+        WorkReachability(machine: machine, in: luned.machineReaches)
+    }
 
-        var isLoading: Bool { if case .loading = self { true } else { false } }
-        var failure: String? { if case .failed(let why) = self { why } else { nil } }
+    private var visibleError: String? {
+        hostReachability.visibleError(request.failure)
     }
 
     private var hasSelectableItems: Bool {
@@ -51,10 +50,21 @@ struct WorkView: View {
                     }
                 }
             }
+            .offlineHostBannerInset(
+                away: hostReachability.away,
+                switchAction: nil,
+                retry: { luned.refresh(via: $0) }
+            )
             .safeAreaInset(edge: .bottom) {
                 if hasSelectableItems {
-                    TackleBar(selectedCount: listing?.selectedCount ?? 0) {
-                        guard let marked = listing?.marked else { return }
+                    let selectedCount = listing?.selectedCount ?? 0
+                    TackleBar(
+                        selectedCount: selectedCount,
+                        isEnabled: hostReachability.canTackle(selectedCount: selectedCount)
+                    ) {
+                        guard hostReachability.canTackle(selectedCount: selectedCount),
+                            let marked = listing?.marked
+                        else { return }
                         tackling = marked
                     }
                 }
@@ -67,23 +77,37 @@ struct WorkView: View {
                     onDismissSheet: { dismiss() }
                 )
             }
-            .announce(request.failure.map(Spoken.error))
+            .announce(visibleError.map(Spoken.error))
+            .announceReachability(of: hostReachability.reach)
             .announce(
                 listing == nil && request.isLoading
                     ? Spoken("Loading issues and pull requests", .low) : nil,
                 settles: AnnouncementBus.busySettle
             )
             .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle)
-            .refreshable { await load() }
-            .task { await load() }
+            .refreshable {
+                if hostReachability.isReached {
+                    await reload()
+                } else {
+                    request = .due
+                    await luned.refresh()
+                }
+            }
+            .task(id: hostReachability.isReached) { [isReached = hostReachability.isReached] in
+                guard isReached else {
+                    request = request.disconnected
+                    return
+                }
+                if request.needsLoad { await load() }
+            }
     }
 
     @ViewBuilder
     private var content: some View {
         MoonList {
-            if case .failed(let failed) = request {
+            if let failed = visibleError {
                 Section {
-                    ErrorNotice(failed, retry: { Task { await load() } })
+                    ErrorNotice(failed, retry: { Task { await reload() } })
                 }
             }
             if let current = listing {
@@ -110,7 +134,7 @@ struct WorkView: View {
                         )
                     }
                 }
-            } else if case .loading = request {
+            } else if request.isLoading {
                 LabeledProgressView("Loading issues and pull requests")
             }
         }
@@ -211,23 +235,23 @@ struct WorkView: View {
         }
     }
 
+    private func reload() async {
+        guard !request.isLoading else { return }
+        await load()
+    }
+
     private func load() async {
-        if case .loading = request { return }
-        request = .loading
+        let attempt = UUID()
+        request = .loading(attempt)
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
-            guard !Task.isCancelled else {
-                request = .idle
-                return
-            }
+            guard request.awaits(attempt) else { return }
             listing = Listing(listed, keeping: listing)
-            request = .idle
+            request = .settled
         } catch {
-            guard !Task.isCancelled, !(error is CancellationError) else {
-                request = .idle
-                return
-            }
-            request = .failed(reason(error))
+            guard request.awaits(attempt) else { return }
+            let cancelled = Task.isCancelled || error is CancellationError
+            request = cancelled ? .due : .failed(reason(error))
         }
     }
 }
@@ -249,11 +273,13 @@ extension View {
 
 private struct TackleBar: View {
     let selectedCount: Int
+    let isEnabled: Bool
     let action: () -> Void
 
-    init(selectedCount: Int, action: @escaping () -> Void) {
+    init(selectedCount: Int, isEnabled: Bool, action: @escaping () -> Void) {
         precondition(selectedCount >= 0, "selected count must be non-negative")
         self.selectedCount = selectedCount
+        self.isEnabled = isEnabled
         self.action = action
     }
 
@@ -266,7 +292,7 @@ private struct TackleBar: View {
                     .touchTarget()
             }
             .prominentAction()
-            .disabled(selectedCount == 0)
+            .disabled(!isEnabled)
             .padding()
         }
         .background(Palette.surface)

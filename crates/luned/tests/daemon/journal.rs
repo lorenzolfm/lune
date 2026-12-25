@@ -5,6 +5,7 @@ use std::process::Output;
 use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_waits::eventually;
 use luned::api::{AckKind, JournalRequest, On, PostPullAckRequest};
+use luned::program;
 use serde_json::{Value, json};
 
 use crate::host::{Host, LUNE, PATIENT, Vars, folder_in, script, start};
@@ -16,7 +17,7 @@ fn lune(vars: Vars, from: &Path, args: &[&str]) -> Output {
     let mut lune = vars.command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 fn said(output: &Output) -> String {
@@ -277,11 +278,7 @@ pub fn origin_on_github(up: &Path, clone: &Path) {
 fn head_of(dir: &Path) -> String {
     let mut git = std::process::Command::new("git");
     luned::local_git(&mut git);
-    let said = git
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
+    let said = program::output(git.current_dir(dir).args(["rev-parse", "HEAD"])).unwrap();
     assert!(said.status.success());
     String::from_utf8(said.stdout).unwrap().trim().to_owned()
 }
@@ -387,7 +384,7 @@ fn repository(dir: &Path, branch: &str) {
             .args(["-c", "commit.gpgsign=false"])
             .current_dir(dir)
             .args(args);
-        assert!(git.status().unwrap().success(), "git {args:?}");
+        assert!(program::status(&mut git).unwrap().success(), "git {args:?}");
     };
     git(&["init", "-q", "-b", branch]);
     fs::write(dir.join("README"), "start\n").unwrap();

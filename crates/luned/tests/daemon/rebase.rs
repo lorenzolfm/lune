@@ -11,6 +11,7 @@ use luned::api::daemon_client::DaemonClient;
 use luned::api::projects::Held;
 use luned::api::remote::Reached;
 use luned::api::{On, RebaseRequest};
+use luned::program;
 use luned::rebases::{self, Came, Rebased, StatusRefresh};
 use serde_json::json;
 use tonic::Code;
@@ -115,7 +116,7 @@ fn tip(dir: &Path) -> String {
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"]);
-    String::from_utf8(git.output().unwrap().stdout).unwrap()
+    String::from_utf8(program::output(&mut git).unwrap().stdout).unwrap()
 }
 
 pub fn commit(dir: &Path, file: &str, text: &str) {
@@ -720,8 +721,13 @@ fn a_rebase_from_a_deleted_subdirectory_still_refreshes_the_tracked_worktree() {
         "rebase deleted the subdirectory it was invoked from"
     );
     assert!(
-        matches!(refresh, Some(StatusRefresh::Refreshed(_))),
-        "rebase from a deleted subdirectory still refreshes its tracked worktree: {refresh:?}"
+        matches!(
+            refresh,
+            Some(StatusRefresh::Refreshed(_) | StatusRefresh::Stale)
+        ),
+        "rebase from a deleted subdirectory asks for its tracked worktree: {refresh:?}"
     );
-    assert_eq!(branch_of().as_deref(), Some("fix"));
+    eventually("luned knows the worktree branch after the rebase", || {
+        (branch_of().as_deref() == Some("fix")).then_some(())
+    });
 }

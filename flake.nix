@@ -476,6 +476,7 @@
           releaseDeps = craneLib.buildDepsOnly (
             releaseArgs
             // {
+              buildPhaseCargoCommand = "cargoWithProfile build ${releaseArgs.cargoExtraArgs}";
               disallowedRequisites = [
                 toolchain
               ];
@@ -1254,6 +1255,7 @@
             dev
             libghosttyVt
             luned
+            releaseDeps
             tests
             checks
             cachedPaths
@@ -1297,6 +1299,7 @@
           tests
           ;
         libghostty-vt = built.libghosttyVt.dev;
+        luned-deps = built.releaseDeps;
         default = built.luned;
       }) bySystem;
 

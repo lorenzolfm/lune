@@ -151,7 +151,8 @@ pub enum Command {
             long,
             help = "Start a worktree flow on the opened worktree without taking focus (unattended \
                     by default). Pass `--hold` or `--land-after` to hold before the land stage \
-                    instead of starting a separate flow without land"
+                    instead of starting a separate flow without land, and `--start-after` to \
+                    wait for another flow before the first step"
         )]
         ship: bool,
         #[arg(
@@ -220,6 +221,21 @@ pub enum Command {
                     merges or lands; pauses if it closes unmerged or aborts"
         )]
         land_after: Option<String>,
+        #[arg(
+            long,
+            value_name = "TARGET",
+            requires = "ship",
+            help = "Wait to start, taking no slot, until `<PR URL>`, `#N`, or `<worktree dir>` \
+                    merges or lands, then bring a branch with no commits of its own up to its \
+                    base; pauses if the target closes unmerged or aborts"
+        )]
+        start_after: Option<String>,
+        #[arg(
+            long,
+            requires = "ship",
+            help = "Put the flow before every other flow in the order instead of last"
+        )]
+        first: bool,
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
@@ -274,26 +290,27 @@ pub enum Command {
     },
     #[command(
         about = "Hand a task to an agent of another harness, in a view of its own, and say its \
-                 answer. Run in a terminal of lune's, it opens the agent in a new view of that \
-                 terminal's worktree, beside the view focused last, types the brief there, waits for the agent's turn to end, and \
-                 writes the last thing the agent said on stdout. The view stays open, for the \
-                 user to watch or take over, and for `--to` to ask it more. It exits 6 when the \
-                 agent waits on the user, or the brief may sit unsent in its input box, 7 when \
-                 its turn failed or was stopped, or its transcript is not found, and 8 when no answer came yet, at the time \
-                 limit or out of lune's sight, with the agent maybe still at work. Exits 5 \
-                 where no luned runs"
+                 answer. Run in a terminal of lune's, it opens the agent in a new background view \
+                 of that terminal's worktree, types the brief there, waits for the agent's turn \
+                 to end, and writes the last thing the agent said on stdout. Once it answers, the \
+                 view closes by itself after a short grace unless `--keep` was passed, the user \
+                 focused or typed in it, or the turn waits on the user (exit 6), failed or was \
+                 stopped (exit 7), or went unanswered (exit 8). Use `--keep` when you plan to \
+                 continue with `--to`, and `--close <terminal>` once you are done with it. Exits \
+                 5 where no luned runs"
     )]
     Ask {
         #[arg(
             value_name = "WORDS",
             num_args = 0..=2,
-            help = "Without `--to`: the harness to ask, `claude`, and then the brief. With \
-                    `--to`: the brief alone. Without a brief, it is read from stdin"
+            help = "Without `--to`: the harness to ask, `claude` or `codex`, and then the brief. \
+                    With `--to`: the brief alone. Without a brief, it is read from stdin"
         )]
         words: Vec<String>,
         #[arg(
             long,
             value_name = "TERMINAL",
+            conflicts_with = "close",
             help = "Ask the agent in this terminal again, instead of opening a view: the key an \
                     earlier ask named it by, as `12@1765000000`, which refuses a terminal made \
                     again since, or its number alone, as `lune agents` names it"
@@ -301,17 +318,33 @@ pub enum Command {
         to: Option<handoff::Named>,
         #[arg(
             long,
-            conflicts_with = "to",
+            conflicts_with_all = ["to", "close"],
             help = "Start Claude Code with its browser tools (`claude --chrome`)"
         )]
         chrome: bool,
         #[arg(
             long,
             requires = "to",
+            conflicts_with = "close",
             help = "Type nothing: wait for the turn of the agent in `--to`'s terminal to end, \
                     and say its answer"
         )]
         wait: bool,
+        #[arg(
+            long,
+            conflicts_with = "close",
+            help = "Keep the ask view open after it answers so you can follow up with `--to` and \
+                    close it later with `--close`"
+        )]
+        keep: bool,
+        #[arg(
+            long,
+            value_name = "TERMINAL",
+            conflicts_with_all = ["to", "chrome", "wait", "keep"],
+            help = "Close an ask view opened by `lune ask` once you are done with it (leaves the \
+                    view open if the user took it over)"
+        )]
+        close: Option<handoff::Named>,
         #[arg(
             long,
             value_name = "SECS",
@@ -331,7 +364,7 @@ pub enum Command {
         #[arg(
             value_enum,
             help = "Action: status, list, start, advance, auto, pause, resume, retry, skip, \
-                    takeover, dismiss, limit, report, or abort"
+                    takeover, dismiss, hold, move, limit, report, or abort"
         )]
         action: Option<flow::Action>,
         #[arg(
@@ -406,10 +439,37 @@ pub enum Command {
         land_after: Option<String>,
         #[arg(
             long,
-            conflicts_with_all = ["hold", "land_after"],
-            help = "Clear the pending or active land hold for `lune flow hold`"
+            value_name = "TARGET",
+            help = "With `lune flow start`, or `lune flow hold` on a flow that has not started, \
+                    wait to start, taking no slot, until `<PR URL>`, `#N`, or `<worktree dir>` \
+                    merges or lands; pauses if it closes unmerged or aborts"
+        )]
+        start_after: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["hold", "land_after", "start_after"],
+            help = "With `lune flow hold`, clear the land hold and what the flow starts after"
         )]
         clear: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["last", "before"],
+            help = "With `lune flow start` or `lune flow move`, put the flow before every other \
+                    flow in the order"
+        )]
+        first: bool,
+        #[arg(
+            long,
+            conflicts_with = "before",
+            help = "With `lune flow move`, put the flow after every other flow in the order"
+        )]
+        last: bool,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "With `lune flow move`, put the flow just before the flow of this worktree"
+        )]
+        before: Option<String>,
         #[arg(
             long,
             value_name = "SECS",
@@ -1030,7 +1090,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             skills,
             hold,
             land_after,
+            start_after,
+            first,
         } => {
+            let terms = flow::TermFlags {
+                hold: hold.as_deref(),
+                land_after: land_after.as_deref(),
+                start_after: start_after.as_deref(),
+                first: *first,
+            };
             let mode = if *ship {
                 if model.is_some() || permission_mode.is_some() {
                     Err("--model and --permission-mode cannot be used with --ship".to_owned())
@@ -1046,18 +1114,13 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                         *harness,
                         skills.as_deref(),
                         *effort,
-                        hold.as_deref(),
-                        land_after.as_deref(),
+                        terms,
                     )
                 }
-            } else if flow.is_some()
-                || *interactive
-                || skills.is_some()
-                || hold.is_some()
-                || land_after.is_some()
-            {
+            } else if flow.is_some() || *interactive || skills.is_some() || terms.is_said() {
                 Err(
-                    "--flow, --interactive, --skills, --hold and --land-after require --ship"
+                    "--flow, --interactive, --skills, --hold, --land-after, --start-after and \
+                     --first require --ship"
                         .to_owned(),
                 )
             } else {
@@ -1096,6 +1159,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             to,
             chrome,
             wait,
+            keep,
+            close,
             timeout_secs,
         } => handoff::run(
             &handoff::Args {
@@ -1103,6 +1168,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 to: *to,
                 chrome: *chrome,
                 wait: *wait,
+                keep: *keep,
+                close: *close,
                 timeout_secs: *timeout_secs,
             },
             folder,
@@ -1119,7 +1186,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             skills,
             hold,
             land_after,
+            start_after,
             clear,
+            first,
+            last,
+            before,
             timeout_secs,
             idle_secs,
             project,
@@ -1137,6 +1208,12 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 skills: skills.clone(),
                 hold: hold.clone(),
                 land_after: land_after.clone(),
+                start_after: start_after.clone(),
+                order: flow::OrderArgs {
+                    first: *first,
+                    last: *last,
+                    before: before.clone(),
+                },
                 clear: *clear,
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,
@@ -1270,7 +1347,7 @@ pub fn say(text: Option<&str>, now: bool, stop: bool, folder: &Path) -> ExitCode
     };
     let say = Some(Say { does: Some(does) });
     ask(folder, daemon::running(folder), |daemon| async move {
-        daemon.say(luned::ANSWER, SayRequest { say }).await?;
+        daemon.say(daemon::ASKING, SayRequest { say }).await?;
         Ok(())
     })
 }
@@ -1348,7 +1425,7 @@ async fn first_reach(
     let deadline = tokio::time::Instant::now() + luned::REACH + Duration::from_secs(5);
     let spelled = destination.to_string();
     assert!(!spelled.is_empty(), "a destination is not blank");
-    let mut watching = daemon.watching(luned::ANSWER, LocalWatch::Client)?;
+    let mut watching = daemon.watching(daemon::ASKING, LocalWatch::Client)?;
     for _ in 0..FIRST_REACH_WATCHES_MAX {
         let Ok(watched) = tokio::time::timeout_at(deadline, watching.next()).await else {
             return Ok(None);
@@ -1370,7 +1447,7 @@ pub fn listed_agents(folder: &Path) -> Result<ListAgentsResponse, String> {
     luned::tasks::shared().block_on(async {
         let daemon = daemon::running(folder).await?;
         daemon
-            .list_agents(luned::ANSWER)
+            .list_agents(daemon::ASKING)
             .await
             .map_err(|error| causes(&error))
     })
@@ -1408,7 +1485,7 @@ async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
         let request = luned::api::UpdateMuxRequest::default();
         let updated = current
             .daemon
-            .update_mux(luned::ANSWER, request)
+            .update_mux(daemon::ASKING, request)
             .await
             .map_err(|error| causes(&error))?;
         said.push(crate::update::mux_said(&updated)?);
@@ -1540,7 +1617,7 @@ fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {
 }
 
 async fn agents(daemon: Shared) -> Result<(), Box<dyn Error>> {
-    let listed = daemon.list_agents(luned::ANSWER).await?;
+    let listed = daemon.list_agents(daemon::ASKING).await?;
     let seated = |agent: &Agent| {
         seat_of(agent).unwrap_or_else(|(seat, why)| {
             eprintln!("lune: luned lists an agent in {why}");
@@ -1614,15 +1691,15 @@ async fn watch(
     let encoded = match output {
         WatchOutput::Host => {
             let host = match after {
-                None => daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?,
+                None => daemon.snapshot(daemon::ASKING, LocalWatch::Client).await?,
                 Some(seen) => match daemon
-                    .watching(luned::ANSWER, LocalWatch::Client)?
+                    .watching(daemon::ASKING, LocalWatch::Client)?
                     .once_changes(seen)
                     .await?
                 {
                     WatchedAfter::Host(host) => host,
                     WatchedAfter::Unchanged => {
-                        daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?
+                        daemon.snapshot(daemon::ASKING, LocalWatch::Client).await?
                     }
                 },
             };
@@ -1631,11 +1708,11 @@ async fn watch(
         WatchOutput::Changes => {
             let response = match after {
                 None => daemon
-                    .snapshot(luned::ANSWER, LocalWatch::Client)
+                    .snapshot(daemon::ASKING, LocalWatch::Client)
                     .await?
                     .into_response(),
                 Some(seen) => daemon
-                    .watching(luned::ANSWER, LocalWatch::Client)?
+                    .watching(daemon::ASKING, LocalWatch::Client)?
                     .once_changes(seen)
                     .await?
                     .into_response(seen),

@@ -15,6 +15,8 @@ use std::thread;
 use lune_waits::{PATIENCE, Patience, Span, built, eventually, eventually_async, goes_quiet};
 use luned::api;
 use luned::folder::{self, Folder};
+use luned::program;
+use luned::terminate::Program;
 use luned::{Answer, RoundTrip};
 use tempfile::TempDir;
 
@@ -160,12 +162,7 @@ fn shells_keep_path(home: &Path, bin: &Path) {
 
 pub fn install(from: &Path, to: &Path) {
     let mut install = Command::new("install");
-    let installed = install
-        .args(["-m", "755"])
-        .arg(from)
-        .arg(to)
-        .status()
-        .unwrap();
+    let installed = program::status(install.args(["-m", "755"]).arg(from).arg(to)).unwrap();
     assert!(
         installed.success(),
         "{} was not installed at {}",
@@ -240,7 +237,7 @@ fn shared_copy(text: &str) -> PathBuf {
     let draft = tempfile::tempdir_in(&tools).unwrap();
     let program = draft.path().join("tool");
     script(&program, text);
-    Command::new(&program).arg("--version").output().unwrap();
+    program::output(Command::new(&program).arg("--version")).unwrap();
     fs::rename(&program, &copy).unwrap();
     copy
 }
@@ -347,6 +344,13 @@ if [ "$1 $2 $4 $5" = "issue view --json url,state" ]; then
     echo "GraphQL: Could not resolve to an issue or pull request with the number of ${3##*/}." >&2
     exit 1
 fi
+if [ "$1 $2 $4 $5" = "issue view --json title" ]; then
+    echo "$3" >> "$pulls/issue-titles"
+    while [ -f "$pulls/title-${3##*/}.hung" ]; do sleep 0.05; done
+    [ -f "$pulls/title-${3##*/}" ] && exec cat "$pulls/title-${3##*/}"
+    echo "GraphQL: Could not resolve to an issue or pull request with the number of ${3##*/}." >&2
+    exit 1
+fi
 if [ "$1 $2" = "issue view" ]; then
     echo "$*" >> "$pulls/issues"
     while [ -f "$pulls/issue-$3.hung" ]; do sleep 0.05; done
@@ -430,7 +434,7 @@ if [ "$1 $2 $3" = "pr list --base" ]; then
     echo '[]'
     exit 0
 fi
-viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences"
+viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences,title"
 if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1
@@ -781,6 +785,24 @@ finish_pr_view "$?"
         fs::rename(writing, path).unwrap();
     }
 
+    pub fn hang_issue_title(&self, number: u32) {
+        fs::write(self.pulls.join(format!("title-{number}.hung")), "").unwrap();
+    }
+
+    pub fn answer_issue_title(&self, number: u32, title: &str) {
+        let said = serde_json::json!({ "title": title });
+        fs::write(self.pulls.join(format!("title-{number}")), said.to_string()).unwrap();
+        fs::remove_file(self.pulls.join(format!("title-{number}.hung"))).unwrap();
+    }
+
+    pub fn issue_titles_asked(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("issue-titles")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("the issue titles gh was asked for do not read: {error}"),
+        }
+    }
+
     pub fn issue_states_asked(&self) -> Vec<String> {
         match fs::read_to_string(self.pulls.join("issue-states")) {
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
@@ -858,11 +880,8 @@ exec "{git}" "$@"
         );
         let path = bin.join("git");
         shared_script(&path, &text);
-        let ran = Command::new(&path)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
+        let ran =
+            program::status(Command::new(&path).arg("--version").stdout(Stdio::null())).unwrap();
         assert!(ran.success(), "the git of the test's own does not run");
         noted
     }
@@ -917,6 +936,22 @@ impl Host {
 
     pub fn bin(&self) -> &Path {
         self.bin.path()
+    }
+
+    pub fn notices_stay(&self) {
+        let config = self.home.path().join(".config/lune");
+        fs::create_dir_all(&config).unwrap();
+        let kept = "[accessibility]\ntoast_auto_fade = false\n";
+        fs::write(config.join("config.toml"), kept).unwrap();
+        self.hides_other_installed_builds();
+    }
+
+    fn hides_other_installed_builds(&self) {
+        for name in Program::ALL.map(Program::name) {
+            let built = Path::new(&*LUNED).with_file_name(name);
+            assert!(built.is_file(), "{} is built", built.display());
+            symlink(built, self.bin().join(name)).unwrap();
+        }
     }
 
     pub fn note_git(&self) -> NotedGit {
@@ -991,7 +1026,7 @@ pub struct Running {
 impl Running {
     pub fn spawn(command: &mut Command) -> Self {
         Running {
-            child: command.spawn().unwrap(),
+            child: program::spawn(command).unwrap(),
         }
     }
 
@@ -1126,11 +1161,7 @@ pub fn start_as(mut luned: Command) -> Result<Daemon, (ExitStatus, String)> {
 }
 
 pub fn answered(command: &mut Command) -> Output {
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = program::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     let (tell, heard) = mpsc::channel();
     thread::spawn(move || tell.send(child.wait_with_output()));
     lune_waits::heard(
@@ -1141,7 +1172,7 @@ pub fn answered(command: &mut Command) -> Output {
 }
 
 pub fn info(vars: Vars) -> String {
-    let output = vars.command(&LUNE).arg("info").output().unwrap();
+    let output = program::output(vars.command(&LUNE).arg("info")).unwrap();
     let said = String::from_utf8(output.stdout).unwrap();
     let why = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "lune info failed: {why}");
@@ -1450,11 +1481,12 @@ fn effective_priority(test_name: &str, layers: &[&[NextestOverride]]) -> Nextest
 
 fn listed_daemon_tests(extra_args: &[&str]) -> BTreeSet<String> {
     let exe = std::env::current_exe().expect("test binary knows its own path");
-    let output = Command::new(&exe)
-        .args(["--list", "--format=terse"])
-        .args(extra_args)
-        .output()
-        .expect("test binary lists its tests");
+    let output = program::output(
+        Command::new(&exe)
+            .args(["--list", "--format=terse"])
+            .args(extra_args),
+    )
+    .expect("test binary lists its tests");
     assert!(
         output.status.success(),
         "test binary --list failed: {}",

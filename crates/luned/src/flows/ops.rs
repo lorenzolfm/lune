@@ -2449,6 +2449,22 @@ fn take_in_remote_head(
     )
 }
 
+pub fn catch_up(dir: &Dir) -> Result<(), String> {
+    if git::rebase_in_progress(dir)? {
+        return Err(format!(
+            "{dir} is in the middle of a rebase: finish it, or abort it, first"
+        ));
+    }
+    let branch = refuse_default_branch(dir)?;
+    let said = match git::catch_up_to_base(dir, branch.as_branch())? {
+        git::CaughtUp::Already => "is up to date with its base".to_owned(),
+        git::CaughtUp::OwnCommits => "has commits of its own and stays as it is".to_owned(),
+        git::CaughtUp::Forward { base } => format!("moves up to its base, at {base}"),
+    };
+    log::say(&format!("{branch} in {dir} {said} before its first step"));
+    Ok(())
+}
+
 pub fn run_rebase_checked(
     dir: &Dir,
     replacing_head: Option<&GitOid>,

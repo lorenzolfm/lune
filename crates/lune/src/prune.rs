@@ -7,11 +7,12 @@ use luned::asks::Turn;
 use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, Unpruned, name_of};
 
 use crate::agreed::{self, Agreed, PLANNED};
+use crate::daemon;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::MenuId;
-use crate::reach::{self, Luned};
+use crate::reach::Luned;
 
 pub use luned::prunes::UNTOLD;
 
@@ -24,7 +25,7 @@ pub fn run(repo: Option<&Path>, yes: Option<Agreed>, folder: &Path) -> ExitCode 
         Ok(dir) => dir,
         Err(why) => return failed(&why),
     };
-    let mut luned = match Luned::at(folder, &Machine::Local, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &Machine::Local, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&untold(&why)),
     };
@@ -202,7 +203,7 @@ pub fn plan(
 }
 
 fn planned(luned: &Path, on: &Machine, dir: &Dir) -> Result<Plan, String> {
-    Luned::at(luned, on, reach::ANSWER)?.prunes(dir)
+    Luned::at(luned, on, daemon::ASKING)?.prunes(dir)
 }
 
 pub fn delete(
@@ -231,7 +232,7 @@ fn deleted(
     dir: &Dir,
     agreed: &BTreeSet<Deleting>,
 ) -> Result<Pruned, Unpruned> {
-    Luned::at(luned, on, reach::ANSWER)
+    Luned::at(luned, on, daemon::ASKING)
         .map_err(Unpruned::Refused)?
         .prune(dir, agreed)
 }

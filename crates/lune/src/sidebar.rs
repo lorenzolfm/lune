@@ -1,9 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-#[cfg(test)]
-use std::num::NonZeroU32;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -14,12 +12,16 @@ use crossterm::event::{
 use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
-use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus};
+use lune_domain::flows::{
+    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FlowBadgeKind, FlowControl, FlowStatus, FlowTitle, MoveTo,
+};
 #[cfg(test)]
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
+use lune_domain::projects::{
+    self, Argv, AskState, AskView, Dir, Opens, ProjectId, Role, Used, ViewId,
+};
 use lune_domain::projects::{Arranged, CloseTarget, Grouped, ProjectName, WorktreeId};
 use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
@@ -76,6 +78,8 @@ use crate::close::{self, Act, Plan, Scope, Untold};
 use crate::copied::{Copied, Excerpt};
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_moves::{self, FlowMove, FlowMoves};
+use crate::flow_pick::{ActiveFlow, HoldChange};
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
@@ -88,11 +92,11 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint,
-    InteractiveDid, InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu,
-    MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid,
-    Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow,
-    WaitingMenu, WaitingWants, Watched, WorktreeRow,
+    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
+    HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
+    MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
+    PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
+    SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
@@ -107,7 +111,7 @@ use crate::pull::{
 use crate::review::ReviewCommand;
 use crate::sections::{
     self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
-    ReviewEntry, Section, Sheet, Showing,
+    ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
 };
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
@@ -160,6 +164,14 @@ const SELECTED_TERMINAL_KEYS: [(Label, &str); 4] = [
     (Label::code(KeyCode::Esc), "Done"),
 ];
 
+const MOVE_FLOW: &str = "Move flow";
+const HELD_FLOW_KEYS: [(Label, &str); 3] = [
+    (Label::two('J', 'K'), "Later, sooner"),
+    (Label::two('j', 'k'), "Another flow"),
+    (Label::code(KeyCode::Esc), "Done"),
+];
+const ONLY_UP_NEXT_MOVES: &str = "only the flows in Up next move";
+
 pub const NARROWEST: u16 = 16;
 
 const COLLAPSED_ROWS: u16 = 4;
@@ -172,6 +184,12 @@ const HERE_MARK: &str = "▌";
 pub const STATUS_DOT: &str = "●";
 
 pub const ENDED: &str = "ended";
+pub const ASK_KEPT: &str = "kept";
+pub const ASK_WAITING: &str = "waiting";
+pub const ASK_CLOSING: &str = "closing";
+pub const ASK_FAILED: &str = "failed";
+pub const ASK_UNANSWERED: &str = "unanswered";
+pub const ASK_RUNNING: &str = "ask";
 const NEW: &str = "•";
 const UNFOLDED: &str = "▾";
 const FOLDED: &str = "▸";
@@ -189,6 +207,7 @@ const NO_PROJECTS: &str = "no projects";
 const NO_ORCHESTRATORS: &str = "Run lune orchestrate --main";
 const NO_FLOWS: &str = "no flow runs";
 const NO_REVIEWS: &str = "no reviews yet";
+const ALL_REVIEWS_HIDDEN: &str = "all reviews hidden";
 const NO_FILTERED_ORCHESTRATORS: &str = "no orchestrators in filtered project";
 const NO_FILTERED_FLOWS: &str = "no flow runs in filtered project";
 const NO_FILTERED_REVIEWS: &str = "no reviews in filtered project";
@@ -1485,6 +1504,7 @@ enum Row {
         label: String,
         hits: Vec<usize>,
         orchestrator: Option<OrchestratorTerminal>,
+        ask: Option<AskView>,
     },
     Sleeping {
         machine: Machine,
@@ -1891,11 +1911,56 @@ impl Row {
         }
     }
 
+    fn ask_aside(&self) -> Option<(&'static str, Style)> {
+        let Row::View {
+            marked,
+            ask: Some(ask),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if ask.state().is_taken_over() {
+            return None;
+        }
+        if marked
+            .as_ref()
+            .is_some_and(|marked| marked.mark == Mark::Waiting)
+        {
+            return Some((
+                ASK_WAITING,
+                Style::new().fg(WAITING).add_modifier(Modifier::BOLD),
+            ));
+        }
+        match ask.state() {
+            AskState::Kept | AskState::Running { keep: true } => {
+                Some((ASK_KEPT, Style::new().fg(ACCENT)))
+            }
+            AskState::Closing => Some((ASK_CLOSING, Look::Done.age())),
+            AskState::WaitingOnUser { .. } => Some((
+                ASK_WAITING,
+                Style::new().fg(WAITING).add_modifier(Modifier::BOLD),
+            )),
+            AskState::Failed { .. } => Some((ASK_FAILED, Style::new().fg(ERROR))),
+            AskState::Unanswered { .. } => Some((ASK_UNANSWERED, Style::new().fg(TAG))),
+            AskState::Running { keep: false } => Some((ASK_RUNNING, Style::new().fg(SECONDARY))),
+            AskState::TakenOver => unreachable!("taken-over ask views return early"),
+        }
+    }
+
     fn aside(&self, now: SystemTime) -> Option<String> {
         if self.ended_orchestrator().is_some() {
             return Some(ENDED.to_owned());
         }
+        if let Some((tag, _)) = self.ask_aside() {
+            return Some(tag.to_owned());
+        }
         self.since().map(|since| age(since, now))
+    }
+
+    fn aside_style(&self, look: Look) -> Style {
+        self.ask_aside()
+            .map_or_else(|| look.age(), |(_, style)| style)
     }
 
     fn since(&self) -> Option<SystemTime> {
@@ -2067,11 +2132,12 @@ enum KnownView {
 impl KnownView {
     fn of<'a>(
         view: &rows::View,
+        flow: Option<&FlowRow>,
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
         match view {
             rows::View::Terminal(terminal) => {
-                KnownView::Terminal(KnownTerminal::of(terminal, was_asleep))
+                KnownView::Terminal(KnownTerminal::of(terminal, flow, was_asleep))
             }
             rows::View::NonTerminal { id, kind } => KnownView::NonTerminal {
                 id: *id,
@@ -2166,9 +2232,14 @@ enum KnownTerminal {
 impl KnownTerminal {
     fn of<'a>(
         terminal: &rows::Terminal,
+        flow: Option<&FlowRow>,
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
         let orchestrator = terminal.orchestrator;
+        let ask = terminal.ask.clone();
+        let ship_title = flow
+            .filter(|_| terminal.shows_ship_title())
+            .and_then(|flow| flow.title.clone());
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -2188,6 +2259,8 @@ impl KnownTerminal {
                 told: told.clone(),
                 ended: false,
                 orchestrator,
+                ask,
+                ship_title,
             })),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2202,6 +2275,8 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: true,
                 orchestrator,
+                ask,
+                ship_title,
             })),
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2213,6 +2288,8 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: false,
                 orchestrator,
+                ask,
+                ship_title,
             })),
             rows::Found::Sleeping {
                 harness,
@@ -2328,6 +2405,8 @@ struct FoundTerminal {
     told: Told,
     ended: bool,
     orchestrator: Option<OrchestratorTerminal>,
+    ask: Option<AskView>,
+    ship_title: Option<FlowTitle>,
 }
 
 impl Known {
@@ -2355,7 +2434,7 @@ impl Known {
             views: worktree
                 .views
                 .iter()
-                .map(|view| KnownView::of(view, was_asleep))
+                .map(|view| KnownView::of(view, worktree.flow.as_deref(), was_asleep))
                 .collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
@@ -3120,7 +3199,7 @@ pub enum Asked {
     SetFlowHold {
         on: Machine,
         worktree: WorktreeId,
-        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+        change: Box<HoldChange>,
     },
     RemoveOvernightOrder {
         on: Machine,
@@ -3184,6 +3263,11 @@ pub enum Asked {
         page: lune_protocol::github::GitHubPullPage,
         dir: Dir,
     },
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
+    },
     UnwatchReview {
         on: Machine,
         page: GitHubPullPage,
@@ -3204,6 +3288,10 @@ pub enum Asked {
         on: Machine,
         order: Reorder,
         ticket: u64,
+    },
+    MoveFlow {
+        on: Machine,
+        asked: FlowMove,
     },
     Making {
         menu: MenuId,
@@ -3306,8 +3394,8 @@ mod menu_mode {
     use std::time::Instant;
 
     use super::{
-        AllKeys, ChordWait, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending, Placed, Search,
-        Taken, WaitingMenu,
+        AllKeys, ChordWait, InteractiveMenu, Lead, Machine, Menu, MenuId, Movable, Pending, Placed,
+        Search, Taken, WaitingMenu, WorktreeId,
     };
 
     #[must_use]
@@ -3363,6 +3451,7 @@ mod menu_mode {
         Search(Search),
         Flash(Box<ActiveFlash>),
         Reorder(Movable),
+        MoveFlow(HeldFlow),
     }
 
     pub(super) enum Mode {
@@ -3371,7 +3460,14 @@ mod menu_mode {
         Search(Search),
         Flash(Box<ActiveFlash>),
         Reorder(Movable),
+        MoveFlow(HeldFlow),
         Menu(Placed, Box<Menu>),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct HeldFlow {
+        pub(super) on: Machine,
+        pub(super) worktree: WorktreeId,
     }
 
     pub(super) struct OpenSlot(Placed);
@@ -3434,7 +3530,8 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Search(_)
                 | Mode::Flash(_)
-                | Mode::Reorder(_) => None,
+                | Mode::Reorder(_)
+                | Mode::MoveFlow(_) => None,
             }
         }
 
@@ -3445,7 +3542,8 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Search(_)
                 | Mode::Flash(_)
-                | Mode::Reorder(_) => None,
+                | Mode::Reorder(_)
+                | Mode::MoveFlow(_) => None,
             }
         }
 
@@ -3462,6 +3560,7 @@ mod menu_mode {
                 NonMenu::Search(search) => Mode::Search(search),
                 NonMenu::Flash(flash) => Mode::Flash(flash),
                 NonMenu::Reorder(movable) => Mode::Reorder(movable),
+                NonMenu::MoveFlow(held) => Mode::MoveFlow(held),
             };
             if let Mode::Menu(_, menu) = std::mem::replace(&mut self.mode, mode)
                 && let Menu::Waiting(waiting) = *menu
@@ -3555,7 +3654,8 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Search(_)
                 | Mode::Flash(_)
-                | Mode::Reorder(_) => false,
+                | Mode::Reorder(_)
+                | Mode::MoveFlow(_) => false,
             }
         }
 
@@ -3580,7 +3680,7 @@ mod menu_mode {
         }
 
         pub(super) fn unselect(&mut self) -> Option<IdleSlot> {
-            if let Mode::Reorder(_) = self.mode {
+            if let Mode::Reorder(_) | Mode::MoveFlow(_) = self.mode {
                 self.mode = Mode::Idle;
                 Some(IdleSlot(()))
             } else {
@@ -3647,6 +3747,7 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Search(_)
                 | Mode::Reorder(_)
+                | Mode::MoveFlow(_)
                 | Mode::Menu(..) => None,
             }
         }
@@ -3658,6 +3759,7 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Search(_)
                 | Mode::Reorder(_)
+                | Mode::MoveFlow(_)
                 | Mode::Menu(..) => None,
             }
         }
@@ -3678,6 +3780,7 @@ mod menu_mode {
                 | Mode::Search(_)
                 | Mode::Flash(_)
                 | Mode::Reorder(_)
+                | Mode::MoveFlow(_)
                 | Mode::Menu(..) => false,
             }
         }
@@ -3689,6 +3792,7 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Flash(_)
                 | Mode::Reorder(_)
+                | Mode::MoveFlow(_)
                 | Mode::Menu(..) => false,
             }
         }
@@ -3700,6 +3804,7 @@ mod menu_mode {
                 | Mode::Pending(_)
                 | Mode::Flash(_)
                 | Mode::Reorder(_)
+                | Mode::MoveFlow(_)
                 | Mode::Menu(..) => None,
             }
         }
@@ -3712,6 +3817,7 @@ mod menu_mode {
                 | Mode::Search(_)
                 | Mode::Flash(_)
                 | Mode::Reorder(_)
+                | Mode::MoveFlow(_)
                 | Mode::Menu(..) => None,
             }
         }
@@ -3865,7 +3971,7 @@ mod menu_mode {
     }
 }
 
-use menu_mode::{ActiveFlash, IdleSlot, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
+use menu_mode::{ActiveFlash, HeldFlow, IdleSlot, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
 pub use menu_mode::{WaitFull, WaitSlot};
 
 enum MakingHere {
@@ -4264,6 +4370,7 @@ pub struct SidebarState {
     agent: Kept,
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
+    flow_moves: FlowMoves,
     tickets: u64,
     here_key: Option<(Machine, Key)>,
     finished: HashMap<(Machine, Key), SystemTime>,
@@ -4291,6 +4398,8 @@ pub struct SidebarState {
     showing: Showing,
     project_filter: Option<(Machine, ProjectId)>,
     all_reviews: Vec<Arc<SavedReview>>,
+    show_hidden_reviews: bool,
+    hidden_reviews_count: usize,
     overnight_queues: BTreeMap<Machine, OvernightQueueView>,
     flows: Sheet<FlowItem>,
     orchestrators: Sheet<OrchestratorEntry>,
@@ -5029,6 +5138,11 @@ impl Sidebar {
             state
                 .flows
                 .set_header(sections::overnight_headers(&overnight, mode));
+            state.reviews.set_header(sections::review_headers(
+                state.hidden_reviews_count,
+                state.show_hidden_reviews,
+                mode,
+            ));
         });
     }
 
@@ -5072,6 +5186,19 @@ impl Sidebar {
         wall: SystemTime,
     ) {
         self.edit(|state| state.unmoved(on, ticket, order, note, wall));
+    }
+
+    #[must_use]
+    pub fn move_flow(&mut self, on: &Machine, asked: FlowMove, wall: SystemTime) -> Option<u64> {
+        self.edit(|state| state.move_flow(on, asked, wall))
+    }
+
+    pub fn flow_moved(&mut self, ticket: u64, now: Moment) {
+        self.edit(|state| state.flow_moved(ticket, now));
+    }
+
+    pub fn flow_unmoved(&mut self, ticket: u64, note: String, wall: SystemTime) {
+        self.edit(|state| state.flow_unmoved(ticket, note, wall));
     }
 
     #[must_use]
@@ -5426,6 +5553,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn active_flows(&self, on: &Machine) -> Vec<ActiveFlow> {
+        self.state().active_flows(on)
+    }
+
+    #[must_use]
     pub fn view_context(&self) -> Context {
         self.state().view_context()
     }
@@ -5688,6 +5820,7 @@ impl SidebarState {
             agent,
             shelves: Vec::new(),
             unheard: Vec::new(),
+            flow_moves: FlowMoves::default(),
             tickets: 0,
             here_key: None,
             finished: HashMap::new(),
@@ -5718,6 +5851,8 @@ impl SidebarState {
             showing: Showing::Work,
             project_filter: None,
             all_reviews: Vec::new(),
+            show_hidden_reviews: false,
+            hidden_reviews_count: 0,
             overnight_queues: BTreeMap::new(),
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
@@ -5807,8 +5942,8 @@ impl SidebarState {
             }) {
                 self.project_filter = None;
             }
-            self.refresh_reviews();
         }
+        self.refresh_reviews();
         self.away = None;
         self.reran();
         self.rebuild(wall);
@@ -5912,11 +6047,126 @@ impl SidebarState {
         }
     }
 
+    fn flow_moved(&mut self, ticket: u64, now: Moment) {
+        self.flow_moves.answered(ticket, now.steady);
+        self.reflow(now.system);
+    }
+
+    fn flow_unmoved(&mut self, ticket: u64, note: String, wall: SystemTime) {
+        self.notify(Level::Error, note);
+        if self.flow_moves.refused(ticket) {
+            self.reflow(wall);
+        }
+    }
+
+    fn move_flow(&mut self, on: &Machine, asked: FlowMove, wall: SystemTime) -> Option<u64> {
+        if self.flow_moves.is_full() {
+            let most = flow_moves::MOVES_MAX;
+            self.notify(
+                Level::Error,
+                format!("not moved: luned has not answered the last {most} moves"),
+            );
+            return None;
+        }
+        let ticket = match self.flow_moves.ticket_of(on, asked.worktree) {
+            Some(ticket) => ticket,
+            None => self.ticket(),
+        };
+        self.flow_moves.ask(on.clone(), ticket, asked);
+        self.reflow(wall);
+        Some(ticket)
+    }
+
+    fn hold_flow(&mut self) {
+        let Some(at) = self.flows.lit_index() else {
+            return;
+        };
+        let lit = self.flows.entries()[at].flow();
+        let Some(held) = lit.filter(|flow| flow.up_next.is_some()).map(HeldFlow::of) else {
+            self.notify(Level::Info, ONLY_UP_NEXT_MOVES.to_owned());
+            return;
+        };
+        self.flows.light(at);
+        self.modes.enter(NonMenu::MoveFlow(held));
+    }
+
+    fn flows_up_next(&self, on: &Machine) -> Vec<(usize, WorktreeId)> {
+        let entries = self.flows.entries().iter().enumerate();
+        entries
+            .filter_map(|(at, item)| Some((at, item.flow()?)))
+            .filter(|(_, flow)| flow.on == *on && flow.up_next.is_some())
+            .map(|(at, flow)| (at, flow.at.worktree))
+            .collect()
+    }
+
+    fn beside_held_flow(&self, by: isize) -> Option<(HeldFlow, usize, WorktreeId)> {
+        let Mode::MoveFlow(held) = self.modes.mode() else {
+            return None;
+        };
+        let listed = self.flows_up_next(&held.on);
+        let from = listed.iter().position(|(_, it)| *it == held.worktree)?;
+        let (at, beside) = *listed.get(from.checked_add_signed(by.signum())?)?;
+        Some((held.clone(), at, beside))
+    }
+
+    fn step_held_flow(&mut self, by: isize) {
+        if let Some((held, at, worktree)) = self.beside_held_flow(by) {
+            self.flows.light(at);
+            self.modes.enter(NonMenu::MoveFlow(HeldFlow {
+                on: held.on,
+                worktree,
+            }));
+        }
+    }
+
+    fn shift_held_flow(&self, by: isize) -> Asked {
+        assert_ne!(by, 0, "a move goes up or down");
+        let Some((held, _, beside)) = self.beside_held_flow(by) else {
+            return Asked::Nothing;
+        };
+        let to = if by < 0 {
+            MoveTo::Before(beside)
+        } else {
+            MoveTo::After(beside)
+        };
+        let asked = FlowMove {
+            worktree: held.worktree,
+            to,
+        };
+        Asked::MoveFlow { on: held.on, asked }
+    }
+
+    fn held_flow_key(&mut self, key: BareKey) -> SelectedKey {
+        match key.code() {
+            KeyCode::Down => self.step_held_flow(1),
+            KeyCode::Up => self.step_held_flow(-1),
+            KeyCode::Esc => {
+                let _ = self.unselect();
+            }
+            KeyCode::Char(c) => match Top::of(c) {
+                Some(Top::Move(by)) => self.step_held_flow(by),
+                Some(Top::Shift(by)) => {
+                    return SelectedKey::Handled(self.shift_held_flow(by));
+                }
+                Some(Top::Command(Command::Reorder | Command::Quit)) => {
+                    let _ = self.unselect();
+                }
+                _ => return SelectedKey::Forward,
+            },
+            _ => return SelectedKey::Forward,
+        }
+        SelectedKey::Handled(Asked::Nothing)
+    }
+
     fn ticked(&mut self, now: Moment, watched: bool) -> bool {
         self.notices.clock(now);
         let mut changed = self.hold(now.steady);
         changed |= self.advance_timers(now.steady);
         changed |= self.notices.fade();
+        if self.flow_moves.expire(now.steady) {
+            self.reflow(now.system);
+            changed = true;
+        }
         if self.due.is_some_and(|due| due <= now.system) {
             self.rebuild(now.system);
             changed = true;
@@ -6001,7 +6251,7 @@ impl SidebarState {
             (Mode::Pending(Pending::Chord(..)), false) => Holding::Chord,
             (Mode::Search(_), false) => Holding::Search,
             (Mode::Flash(_), false) => Holding::Flash,
-            (Mode::Reorder(_), false) => Holding::Reorder,
+            (Mode::Reorder(_) | Mode::MoveFlow(_), false) => Holding::Reorder,
             (Mode::Menu(Placed::Sidebar, _), false) => Holding::Menu,
         }
     }
@@ -6017,6 +6267,7 @@ impl SidebarState {
             | Mode::Search(_)
             | Mode::Flash(_)
             | Mode::Reorder(_)
+            | Mode::MoveFlow(_)
             | Mode::Menu(Placed::Sidebar, _) => None,
         }
     }
@@ -6322,10 +6573,7 @@ impl SidebarState {
                         mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                         new: dotted(*unread, marked.as_ref()),
                         label: label.clone(),
-                        age: marked
-                            .as_ref()
-                            .and_then(|marked| marked.since)
-                            .map(|since| age(since, wall)),
+                        age: row.aside(wall),
                     });
                 }
                 Row::Sleeping {
@@ -6824,6 +7072,7 @@ impl SidebarState {
                 named: Named::of(worktree.name.clone(), branch),
                 folder: worktree.folder.clone(),
                 used: worktree.used,
+                flow_title: worktree.flow.as_ref().and_then(|flow| flow.title.clone()),
                 terminals: terminals.collect(),
             }
         };
@@ -7009,7 +7258,7 @@ impl SidebarState {
         }
     }
 
-    fn standing(&self) -> (Vec<(Topic, Level, Said)>, Vec<Destination>) {
+    fn standing(&self) -> (Vec<(Topic, Level, told::Words)>, Vec<Destination>) {
         let mut standing = Vec::new();
         let mut reaching = Vec::new();
         if let Some(away) = &self.away {
@@ -7101,9 +7350,10 @@ impl SidebarState {
                     | FlowStatus::Reviewed => continue,
                 };
                 let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-                let said = format!("{} {}: {detail}", worktree.name.as_str(), flow.badge);
+                let named = flow.title_or(worktree.name.as_str());
+                let what = format!("{}: {detail}", flow.badge);
                 let topic = Topic::Flow(shelf.machine.clone(), worktree.place.worktree);
-                says(&mut standing, topic, level, said);
+                standing.extend(told::Words::named(named, what).map(|words| (topic, level, words)));
             }
         }
         if let Some(lost) = self.folds.lost() {
@@ -7306,6 +7556,12 @@ impl SidebarState {
             self.orchestrators.set(Vec::new());
             return;
         };
+        let FlowOrders {
+            heard,
+            numbers,
+            waited_on,
+        } = FlowOrders::of(machines(host, &self.shelves), &self.flow_moves);
+        let many_machines = self.shelves.len() > 1;
         let mut flows = Vec::new();
         let mut orchestrators = Vec::new();
         for (machine, seen) in machines(host, &self.shelves).each() {
@@ -7331,7 +7587,14 @@ impl SidebarState {
                         .active_view
                         .and_then(|view| worktree.place_of_view(view))
                         .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
+                    let key = (machine.clone(), worktree.place.worktree);
                     flows.push(FlowEntry {
+                        up_next: numbers.get(&key).copied(),
+                        order_of: many_machines
+                            .then(|| named.clone().unwrap_or_else(|| self.this.clone())),
+                        start_after: flow.start_after.clone(),
+                        land_after: flow.land_after.clone(),
+                        waited_on_by: waited_on.get(&key).copied().unwrap_or(0),
                         harness: flow.harness,
                         harness_next: flow.harness_next,
                         on: machine.clone(),
@@ -7340,6 +7603,7 @@ impl SidebarState {
                         go,
                         project: known.project.listed().name().to_string(),
                         name: worktree.name.as_str().to_owned(),
+                        title: flow.title.clone(),
                         step: flow.step.to_string(),
                         stage: flow.stage_label.to_string(),
                         badge: flow_line_text(flow),
@@ -7354,6 +7618,17 @@ impl SidebarState {
         }
         self.flows
             .set(sections::sorted_flow_items(flows, overnight, wall));
+        for (machine, order) in &heard {
+            self.flow_moves.heard(machine, order);
+        }
+        if let Mode::MoveFlow(held) = self.modes.mode()
+            && !self
+                .flows_up_next(&held.on)
+                .iter()
+                .any(|(_, worktree)| *worktree == held.worktree)
+        {
+            let _ = self.unselect();
+        }
         orchestrators.sort_by_key(|entry| entry.orchestrator.role != Role::MainOrchestrator);
         self.orchestrators.set(orchestrators);
     }
@@ -7538,32 +7813,111 @@ impl SidebarState {
         Asked::Nothing
     }
 
+    fn reviews_machine(&self) -> Machine {
+        self.project_filter
+            .as_ref()
+            .map_or(Machine::Local, |(on, _)| on.clone())
+    }
+
     fn refresh_reviews(&mut self) {
-        let entries = match &self.project_filter {
-            Some(_) if self.all_reviews.is_empty() => Vec::new(),
-            Some((on, project)) => {
-                let worktrees = self.review_worktrees(on, *project);
-                self.all_reviews
-                    .iter()
-                    .filter_map(|saved| {
-                        let worktree = *worktrees.get(&saved.pr)?;
-                        Some(ReviewEntry {
-                            saved: Arc::clone(saved),
-                            worktree: Some((on.clone(), worktree)),
-                        })
-                    })
-                    .collect()
+        assert!(self.all_reviews.len() <= sections::ENTRIES_MAX);
+        let reviews_machine = self.reviews_machine();
+        let watched_by_pr = self.watched_reviews_on(&reviews_machine);
+        let worktrees = self
+            .project_filter
+            .as_ref()
+            .map(|(on, project)| (on.clone(), self.review_worktrees(on, *project)));
+        let mut hidden_count = 0usize;
+        let mut entries = Vec::new();
+        for saved in &self.all_reviews {
+            let worktree = match &worktrees {
+                Some((on, map)) => {
+                    let Some(&id) = map.get(&saved.pr) else {
+                        continue;
+                    };
+                    Some((on.clone(), id))
+                }
+                None => None,
+            };
+            let watch = watched_by_pr.get(&saved.pr).map(|row| ReviewWatchInfo {
+                state: row.state.clone(),
+                hidden: row.hidden,
+            });
+            if watch.as_ref().is_some_and(|w| w.hidden) {
+                hidden_count += 1;
+                if !self.show_hidden_reviews {
+                    continue;
+                }
             }
-            None => self
-                .all_reviews
-                .iter()
-                .map(|saved| ReviewEntry {
-                    saved: Arc::clone(saved),
-                    worktree: None,
-                })
-                .collect(),
-        };
+            entries.push(ReviewEntry {
+                saved: Arc::clone(saved),
+                worktree,
+                watch,
+            });
+        }
+        assert!(hidden_count <= self.all_reviews.len());
+        if !self.show_hidden_reviews {
+            assert!(entries.iter().all(|entry| !entry.is_hidden()));
+        }
+        entries.sort_by(|a, b| {
+            a.group()
+                .cmp(&b.group())
+                .then_with(|| b.saved.modified.cmp(&a.saved.modified))
+                .then_with(|| a.saved.pr.url().cmp(b.saved.pr.url()))
+        });
+        self.hidden_reviews_count = hidden_count;
         self.reviews.set(entries);
+        self.reviews.set_header(sections::review_headers(
+            self.hidden_reviews_count,
+            self.show_hidden_reviews,
+            self.single_key_shortcuts,
+        ));
+    }
+
+    fn watched_reviews_on(&self, on: &Machine) -> HashMap<GitHubPullPage, WatchedReviewRow> {
+        let Some(seen) = self.seen(on) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for raw in seen.watched_reviews.iter().take(WATCHED_PRS_MAX) {
+            if let Ok(review) = WatchedReviewRow::of_api(raw) {
+                out.entry(review.pr.clone()).or_insert(review);
+            }
+        }
+        assert!(out.len() <= WATCHED_PRS_MAX);
+        out
+    }
+
+    fn toggle_hidden_reviews(&mut self) {
+        if !self.show_hidden_reviews && self.hidden_reviews_count == 0 {
+            self.notify(Level::Info, "no hidden reviews".to_owned());
+            return;
+        }
+        assert!(self.show_hidden_reviews || self.hidden_reviews_count > 0);
+        self.show_hidden_reviews = !self.show_hidden_reviews;
+        self.refresh_reviews();
+    }
+
+    fn toggle_lit_review_hidden(&mut self) -> Asked {
+        let Some(review) = self.reviews.lit() else {
+            return Asked::Nothing;
+        };
+        let on = self.reviews_machine();
+        if let Some(watch) = &review.watch {
+            Asked::SetReviewHidden {
+                on,
+                page: review.saved.pr.clone(),
+                hidden: !watch.hidden,
+            }
+        } else {
+            let target = format!(
+                "{}#{}",
+                review.saved.pr.repository(),
+                review.saved.pr.number().get()
+            );
+            self.notify(Level::Info, format!("{target} is not being watched"));
+            Asked::Nothing
+        }
     }
 
     fn review_worktrees(
@@ -7648,10 +8002,16 @@ impl SidebarState {
             assert!(
                 !matches!(
                     self.modes.mode(),
-                    Mode::Flash(_) | Mode::Reorder(_) | Mode::Search(_) | Mode::Pending(_)
+                    Mode::Flash(_)
+                        | Mode::Reorder(_)
+                        | Mode::MoveFlow(_)
+                        | Mode::Search(_)
+                        | Mode::Pending(_)
                 ),
                 "leaving Work clears Work-only modes"
             );
+        } else if self.showing != Showing::Work {
+            let _ = self.unselect();
         }
         self.showing = showing;
     }
@@ -7796,7 +8156,9 @@ impl SidebarState {
                 width,
                 room,
                 wall,
-                if filtered {
+                if self.hidden_reviews_count > 0 && !self.show_hidden_reviews {
+                    ALL_REVIEWS_HIDDEN
+                } else if filtered {
                     NO_FILTERED_REVIEWS
                 } else {
                     NO_REVIEWS
@@ -7827,6 +8189,7 @@ impl SidebarState {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let _ = self.close_menu();
+                let _ = self.unselect();
                 let Some(shown) = usize::from(mouse.row.saturating_sub(area.y))
                     .checked_sub(HEADER)
                     .filter(|line| *line < room)
@@ -7886,9 +8249,12 @@ impl SidebarState {
         let listed = machines(host, &self.shelves);
         let finder = match self.modes.mode() {
             Mode::Search(search) => search.term().map(|term| Finder::of_term(term, typos)),
-            Mode::Idle | Mode::Pending(_) | Mode::Flash(_) | Mode::Reorder(_) | Mode::Menu(..) => {
-                None
-            }
+            Mode::Idle
+            | Mode::Pending(_)
+            | Mode::Flash(_)
+            | Mode::Reorder(_)
+            | Mode::MoveFlow(_)
+            | Mode::Menu(..) => None,
         };
         let mut finished: HashMap<(Machine, Key), SystemTime> = HashMap::new();
         let mut view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>> =
@@ -8060,7 +8426,7 @@ impl SidebarState {
                                 since: None,
                             })
                         } else {
-                            marked
+                            apply_ask_mark(marked, terminal.ask.as_ref())
                         };
                         let label = match terminal.orchestrator {
                             Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
@@ -8160,6 +8526,7 @@ impl SidebarState {
                         pull_requests.get(worktree.folder.as_str()),
                         &worktree.folder,
                     )
+                    .filter(|row| !row.hidden)
                     .and_then(|row| row.ready_step().map(|(_, step)| step.sidebar_badge()));
                     let tally =
                         Tally::of(&by_view, worktree.flow.as_deref(), watch_badge.is_some());
@@ -8234,6 +8601,7 @@ impl SidebarState {
                                 label,
                                 hits: hits.unwrap_or_default(),
                                 orchestrator: Some(orchestrator),
+                                ask: terminal.ask.clone(),
                             };
                             Some(BuiltPinned { row, found, here })
                         }
@@ -8327,7 +8695,14 @@ impl SidebarState {
                         let branch = checkout.as_ref().map(|checkout| checkout.branch.as_str());
                         let (worktree_found, worktree_hits) = finder
                             .as_ref()
-                            .and_then(|finder| finder.worktree(&worktree.name, branch, dir))
+                            .and_then(|finder| {
+                                finder.worktree(
+                                    &worktree.name,
+                                    branch,
+                                    worktree.flow.as_deref(),
+                                    dir,
+                                )
+                            })
                             .unzip();
                         let mut shown = Vec::with_capacity(worktree.views.len());
                         let mut by_view = by_view.into_iter();
@@ -8393,6 +8768,7 @@ impl SidebarState {
                                         label,
                                         hits: hits.unwrap_or_default(),
                                         orchestrator: None,
+                                        ask: terminal.ask.clone(),
                                     };
                                     shown.push((row, found));
                                 }
@@ -8817,30 +9193,33 @@ impl SidebarState {
                 }
                 _ => false,
             },
-            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Flash(_) | Mode::Menu(..) => {
-                match row {
-                    Row::Machine {
-                        heads: Heads::Projects { folded, .. },
-                        ..
-                    } => folded.is_some(),
-                    Row::Worktree {
-                        under: Under::Rows, ..
-                    } => false,
-                    Row::Machine {
-                        heads: Heads::Nothing,
-                        ..
-                    }
-                    | Row::Project { .. }
-                    | Row::Worktree {
-                        under: Under::Folded(_) | Under::Empty(_),
-                        ..
-                    }
-                    | Row::View { .. }
-                    | Row::Sleeping { .. }
-                    | Row::NonTerminal { .. }
-                    | Row::Making { .. } => true,
+            Mode::Idle
+            | Mode::Pending(_)
+            | Mode::Search(_)
+            | Mode::Flash(_)
+            | Mode::MoveFlow(_)
+            | Mode::Menu(..) => match row {
+                Row::Machine {
+                    heads: Heads::Projects { folded, .. },
+                    ..
+                } => folded.is_some(),
+                Row::Worktree {
+                    under: Under::Rows, ..
+                } => false,
+                Row::Machine {
+                    heads: Heads::Nothing,
+                    ..
                 }
-            }
+                | Row::Project { .. }
+                | Row::Worktree {
+                    under: Under::Folded(_) | Under::Empty(_),
+                    ..
+                }
+                | Row::View { .. }
+                | Row::Sleeping { .. }
+                | Row::NonTerminal { .. }
+                | Row::Making { .. } => true,
+            },
         }
     }
 
@@ -9303,11 +9682,17 @@ impl SidebarState {
                 };
                 self.chord_key(lead, idle, key, now.system, wait, shortcuts)
             }
-            Mode::Reorder(_) => {
+            mode @ (Mode::Reorder(_) | Mode::MoveFlow(_)) => {
+                let holds_flow = matches!(mode, Mode::MoveFlow(_));
                 let Some(bare) = BareKey::shortcut(key, shortcuts) else {
                     return Asked::Nothing;
                 };
-                match self.selected_key(bare, now.system) {
+                let selected = if holds_flow {
+                    self.held_flow_key(bare)
+                } else {
+                    self.selected_key(bare, now.system)
+                };
+                match selected {
                     SelectedKey::Handled(asked) => asked,
                     SelectedKey::Forward => {
                         let Some(idle) = self.unselect() else {
@@ -9534,6 +9919,17 @@ impl SidebarState {
             {
                 self.clear_left_orders()
             }
+            KeyCode::Char(sections::HIDE_REVIEW)
+                if self.showing == Showing::Reviews && !key.is_repeat() =>
+            {
+                self.toggle_lit_review_hidden()
+            }
+            KeyCode::Char(sections::TOGGLE_HIDDEN_REVIEWS)
+                if self.showing == Showing::Reviews && !key.is_repeat() =>
+            {
+                self.toggle_hidden_reviews();
+                Asked::Nothing
+            }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::FilterProject) => return None,
                 Some(
@@ -9574,6 +9970,12 @@ impl SidebarState {
                     self.dismiss_notice();
                     Asked::Nothing
                 }
+                Some(Top::Command(Command::Reorder))
+                    if self.showing == Showing::Flows && !key.is_repeat() =>
+                {
+                    self.hold_flow();
+                    Asked::Nothing
+                }
                 Some(Top::Command(Command::Quit)) => Asked::Quit,
                 Some(
                     Top::Chord(SidebarChord::Fold | SidebarChord::Close)
@@ -9607,6 +10009,7 @@ impl SidebarState {
             | Mode::Search(_)
             | Mode::Flash(_)
             | Mode::Reorder(_)
+            | Mode::MoveFlow(_)
             | Mode::Menu(..) => None,
         };
         if shows.is_some() {
@@ -9620,7 +10023,8 @@ impl SidebarState {
                 .checked_add(at.duration_since(now.system).unwrap_or(Duration::ZERO))
         });
         let fades = self.notices.due();
-        [shows, shell, fades].into_iter().flatten().min()
+        let moves = self.flow_moves.due();
+        [shows, shell, fades, moves].into_iter().flatten().min()
     }
 
     fn all_keys_key(&mut self, bare: BareKey, wall: SystemTime, wait: ChordWait) -> Asked {
@@ -10093,6 +10497,8 @@ impl SidebarState {
     }
 
     fn open_menu_for(&mut self, context: Context) {
+        let flows = self.active_flows(context.machine());
+        let context = context.with_active_flows(flows);
         let agent = self.agent_for(&context);
         let launch = self.launch_choices();
         let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
@@ -10148,6 +10554,29 @@ impl SidebarState {
             .and_then(|agent| agents::of(agent))
     }
 
+    fn active_flows(&self, on: &Machine) -> Vec<ActiveFlow> {
+        let projects = shelf(&self.shelves, on).iter();
+        projects
+            .flat_map(|known| known.worktrees().iter().map(move |it| (known, it)))
+            .filter_map(|(project, worktree)| {
+                let flow = worktree.flow.as_deref()?;
+                let lands = ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow.flow_name.as_str());
+                (lands && !flow.is_finished()).then(|| ActiveFlow {
+                    worktree: worktree.place.worktree,
+                    title: match &flow.title {
+                        Some(title) => title.as_str().to_owned(),
+                        None => worktree.name.as_str().to_owned(),
+                    },
+                    place: format!(
+                        "{} · {}",
+                        project.project.listed().name(),
+                        worktree.name.as_str()
+                    ),
+                })
+            })
+            .collect()
+    }
+
     fn row_context(&self) -> Context {
         let context = match self.showing {
             Showing::Work => self.lit_spot().cloned().and_then(|spot| {
@@ -10175,7 +10604,28 @@ impl SidebarState {
                 }
                 None => None,
             },
-            Showing::Reviews => None,
+            Showing::Reviews => {
+                let machine = self.reviews_machine();
+                assert_eq!(machine, self.lit_machine().unwrap_or_default());
+                let mut context = Context::of_machine(machine, Origin::Sidebar);
+                if let Some(review) = self.reviews.lit()
+                    && let Some(watch) = &review.watch
+                {
+                    context = context.with_watched_pr(Some(WatchedPrContext {
+                        page: review.saved.pr.clone(),
+                        hidden: watch.hidden,
+                    }));
+                }
+                let toggle = if self.show_hidden_reviews {
+                    HiddenReviewsToggle::Shown
+                } else if self.hidden_reviews_count > 0 {
+                    HiddenReviewsToggle::Hidden
+                } else {
+                    HiddenReviewsToggle::Unavailable
+                };
+                context = context.with_hidden_reviews_toggle(toggle);
+                Some(context)
+            }
         };
         let context = context.unwrap_or_else(|| {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
@@ -10989,6 +11439,16 @@ impl SidebarState {
         match choice {
             Choice::Key(key) => self.key_from(&key, now, Came::Typed),
             Choice::Skill(name) => self.pick(&name, now.system),
+            Choice::Flow(worktree) => {
+                let lit = self.modes.open_mut().is_some_and(|open| match open {
+                    Menu::Interactive(menu) => menu.light_flow(worktree),
+                    Menu::Waiting(_) => false,
+                });
+                if !lit {
+                    return Asked::Nothing;
+                }
+                self.key_from(&KeyEvent::from(KeyCode::Enter), now, Came::Typed)
+            }
         }
     }
 
@@ -11048,15 +11508,20 @@ impl SidebarState {
         }
     }
 
-    fn watched_pr_of(&self, machine: &Machine, worktree: &WorktreeRow) -> Option<GitHubPullPage> {
+    fn watched_pr_of(&self, machine: &Machine, worktree: &WorktreeRow) -> Option<WatchedPrContext> {
         let seen = self.seen(machine)?;
         let watched: Vec<WatchedReviewRow> = seen
             .watched_reviews
             .iter()
+            .take(WATCHED_PRS_MAX)
             .filter_map(|raw| WatchedReviewRow::of_api(raw).ok())
             .collect();
-        find_watched_review(&watched, worktree.pull_request.as_ref(), &worktree.folder)
-            .map(|row| row.pr.clone())
+        find_watched_review(&watched, worktree.pull_request.as_ref(), &worktree.folder).map(|row| {
+            WatchedPrContext {
+                page: row.pr.clone(),
+                hidden: row.hidden,
+            }
+        })
     }
 
     fn watched_reviews_ready(&self) -> Vec<(Machine, Option<WorktreeId>, WatchedReviewRow)> {
@@ -11069,7 +11534,7 @@ impl SidebarState {
                 continue;
             };
             let pulls = ParsedPullRequests::of_api(heard.pull_requests).by_dir;
-            for raw in heard.watched_reviews {
+            for raw in heard.watched_reviews.iter().take(WATCHED_PRS_MAX) {
                 let Ok(row) = WatchedReviewRow::of_api(raw) else {
                     continue;
                 };
@@ -11162,6 +11627,10 @@ impl SidebarState {
             InteractiveDid::Section(showing) => {
                 self.show_section(showing, wall);
                 Asked::Section(showing)
+            }
+            InteractiveDid::ToggleHiddenReviews => {
+                self.toggle_hidden_reviews();
+                Asked::Nothing
             }
             InteractiveDid::Closed(done) => self.menu_closed(slot.taken(), done),
         }
@@ -11285,7 +11754,16 @@ impl SidebarState {
                 control,
                 harness,
             },
-            Done::SetFlowHold { on, worktree, hold } => Asked::SetFlowHold { on, worktree, hold },
+            Done::SetFlowHold {
+                on,
+                worktree,
+                change,
+            } => Asked::SetFlowHold {
+                on,
+                worktree,
+                change,
+            },
+            Done::MoveFlow { on, asked } => Asked::MoveFlow { on, asked },
             Done::RemoveOvernightOrder { on, issue } => Asked::RemoveOvernightOrder { on, issue },
             Done::RemoveOvernightOrders { on, issues } => {
                 Asked::RemoveOvernightOrders { on, issues }
@@ -11317,6 +11795,9 @@ impl SidebarState {
             Done::AckPull { on, page, dir } => Asked::AckPull { on, page, dir },
             Done::PostReviewComments { on, page, dir } => {
                 Asked::PostReviewComments { on, page, dir }
+            }
+            Done::SetReviewHidden { on, page, hidden } => {
+                Asked::SetReviewHidden { on, page, hidden }
             }
             Done::UnwatchReview { on, page } => Asked::UnwatchReview { on, page },
             Done::Ssh(destination) => Asked::Ssh(destination),
@@ -12002,9 +12483,12 @@ impl SidebarState {
     fn search(&self) -> Option<&str> {
         match self.modes.mode() {
             Mode::Search(search) => Some(search.term().map_or("", SearchTerm::as_str)),
-            Mode::Idle | Mode::Pending(_) | Mode::Flash(_) | Mode::Reorder(_) | Mode::Menu(..) => {
-                None
-            }
+            Mode::Idle
+            | Mode::Pending(_)
+            | Mode::Flash(_)
+            | Mode::Reorder(_)
+            | Mode::MoveFlow(_)
+            | Mode::Menu(..) => None,
         }
     }
 
@@ -13603,16 +14087,15 @@ impl SidebarState {
             Mode::Reorder(Movable::Project(..) | Movable::Worktree(..)) => {
                 Bottom::Keys(Action::Reorder.name(), &SELECTED_KEYS)
             }
+            Mode::MoveFlow(_) => Bottom::Keys(MOVE_FLOW, &HELD_FLOW_KEYS),
             Mode::Idle | Mode::Pending(Pending::Chord(_, ChordWait::Until(_))) => Bottom::Hint,
             Mode::Menu(Placed::Afloat, _) => Bottom::Nothing,
         }
     }
 }
 
-fn says(standing: &mut Vec<(Topic, Level, Said)>, topic: Topic, level: Level, text: String) {
-    if let Some(text) = Said::new(text) {
-        standing.push((topic, level, text));
-    }
+fn says(standing: &mut Vec<(Topic, Level, told::Words)>, topic: Topic, level: Level, text: String) {
+    standing.extend(told::Words::plain(text).map(|words| (topic, level, words)));
 }
 
 fn reveal(rows: &Rows, top: &mut usize, at: usize, room: usize) {
@@ -14040,6 +14523,9 @@ const fn orchestrator_label(role: Role) -> &'static str {
 }
 
 fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
+    if let Some(title) = &view.ship_title {
+        return title.to_string();
+    }
     let view_topic = view
         .topic
         .as_deref()
@@ -14092,7 +14578,47 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
 fn standing_label(view: &FoundTerminal) -> String {
     match &view.name {
         Some(name) => name.as_str().to_owned(),
-        None => cwd_label(&view.cwd),
+        None => view
+            .ask
+            .as_ref()
+            .map_or_else(|| cwd_label(&view.cwd), |ask| ask.why().to_owned()),
+    }
+}
+
+fn apply_ask_mark(marked: Option<Marked>, ask: Option<&AskView>) -> Option<Marked> {
+    let Some(ask) = ask else {
+        return marked;
+    };
+    let since = marked.as_ref().and_then(|marked| marked.since);
+    let current = marked.as_ref().map(|marked| &marked.mark);
+    match ask.state() {
+        AskState::WaitingOnUser { .. } if !matches!(current, Some(Mark::Busy)) => Some(Marked {
+            mark: Mark::Waiting,
+            since,
+        }),
+        AskState::Closing
+            if matches!(
+                current,
+                None | Some(Mark::Idle | Mark::Ended | Mark::Unreported | Mark::Finished)
+            ) =>
+        {
+            Some(Marked {
+                mark: Mark::Finished,
+                since,
+            })
+        }
+        AskState::Failed { .. }
+            if matches!(
+                current,
+                None | Some(Mark::Idle | Mark::Ended | Mark::Unreported)
+            ) =>
+        {
+            Some(Marked {
+                mark: Mark::Error,
+                since,
+            })
+        }
+        _ => marked,
     }
 }
 
@@ -14202,10 +14728,15 @@ impl Finder {
         &self,
         name: &str,
         branch: Option<&str>,
+        flow: Option<&FlowRow>,
         folder: &str,
     ) -> Option<(Fit, Vec<usize>)> {
         let folder = short_cwd(folder);
-        self.find(name, &[branch, Some(folder.as_str())])
+        let title = flow.and_then(|flow| flow.title.as_ref());
+        self.find(
+            name,
+            &[branch, title.map(FlowTitle::as_str), Some(folder.as_str())],
+        )
     }
 
     fn view(
@@ -14945,7 +15476,7 @@ fn row_lines(
             let gap = width.saturating_sub(LABEL + wide + age.width() + 1);
             spans.extend(shown);
             spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(age, look.age()));
+            spans.push(Span::styled(age, row.aside_style(look)));
             RowLines {
                 lines: vec![Line::from(spans)],
                 numbers: Vec::new(),
@@ -15362,6 +15893,56 @@ fn under_worktree(
     spans
 }
 
+impl HeldFlow {
+    fn of(flow: &FlowEntry) -> HeldFlow {
+        HeldFlow {
+            on: flow.on.clone(),
+            worktree: flow.at.worktree,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlowOrders {
+    heard: Vec<(Machine, Vec<WorktreeId>)>,
+    numbers: HashMap<(Machine, WorktreeId), NonZeroU32>,
+    waited_on: HashMap<(Machine, WorktreeId), usize>,
+}
+
+impl FlowOrders {
+    fn of(machines: Machines<'_>, moves: &FlowMoves) -> FlowOrders {
+        let mut orders = FlowOrders::default();
+        for (machine, seen) in machines.each() {
+            let Ok(seen) = seen else {
+                continue;
+            };
+            let mut numbered: Vec<(NonZeroU32, WorktreeId)> = Vec::new();
+            for worktree in seen.projects.iter().flat_map(Known::worktrees) {
+                let Some(flow) = worktree.flow.as_deref() else {
+                    continue;
+                };
+                let own = worktree.place.worktree;
+                numbered.extend(flow.up_next.map(|number| (number, own)));
+                let awaited: BTreeSet<WorktreeId> = flow.waits_for().collect();
+                for awaited in awaited {
+                    *orders
+                        .waited_on
+                        .entry((machine.clone(), awaited))
+                        .or_default() += 1;
+                }
+            }
+            numbered.sort_unstable();
+            let heard: Vec<WorktreeId> = numbered.iter().map(|(_, own)| *own).collect();
+            let shown = moves.order(&machine, &heard);
+            for ((number, _), worktree) in numbered.iter().zip(shown) {
+                orders.numbers.insert((machine.clone(), worktree), *number);
+            }
+            orders.heard.push((machine, heard));
+        }
+        orders
+    }
+}
+
 fn flow_line_text(flow: &FlowRow) -> String {
     let base = if flow.status.is_taken_over() {
         match flow.stage_skills.as_ref() {
@@ -15381,12 +15962,16 @@ fn flow_line_text(flow: &FlowRow) -> String {
             ),
             None => format!("{} {}", flow.step, flow.stage_label),
         }
-    } else if matches!(flow.status, FlowStatus::Held { .. })
-        && let Some(detail) = flow
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .filter(|detail| !detail.is_empty())
+    } else if matches!(
+        flow.status,
+        FlowStatus::Held {
+            notice_dismissed: false
+        }
+    ) && let Some(detail) = flow
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
     {
         format!("{} · {detail}", flow.badge)
     } else if let Some(why) = flow.awaiting_idle.as_deref() {
@@ -15395,6 +15980,9 @@ fn flow_line_text(flow: &FlowRow) -> String {
         flow.badge.clone()
     };
     match flow.pending_land_hold.as_deref() {
+        Some(lands) if !flow.is_held() && flow.land_after.is_some() => {
+            format!("{base} · {lands}")
+        }
         Some(hold) if !flow.is_held() => format!("{base} · hold: {hold}"),
         Some(_) | None => base,
     }
@@ -15819,6 +16407,7 @@ mod tests {
 
     fn known(view: &View) -> FoundTerminal {
         FoundTerminal {
+            ship_title: None,
             id: ViewId::of(u64::from(view.id)).unwrap(),
             key: TerminalKey::of(&key_in(1, view.id)).unwrap(),
             name: None,
@@ -15828,6 +16417,7 @@ mod tests {
             told: Told::of(view.shell.as_ref()),
             ended: view.held,
             orchestrator: None,
+            ask: None,
         }
     }
 
@@ -16135,19 +16725,30 @@ mod tests {
             let mut views: Vec<&View> = session.views.iter().collect();
             views.sort_by_key(|view| (view.tab, view.id));
             for view in views {
+                let key = key_in(session.id, view.id);
+                let state = if view.held {
+                    api::terminal::State::Ended(api::terminal::Ended {
+                        key: Some(key),
+                        titled: view.titled.clone(),
+                    })
+                } else {
+                    api::terminal::State::Running(api::terminal::Running {
+                        key: Some(key),
+                        command: view.command.clone(),
+                        titled: view.titled.clone(),
+                        shell: view.shell.clone(),
+                    })
+                };
                 let terminal = api::Terminal {
                     id: view_id_in(session.id, view.id).get(),
-                    found: Some(api::terminal::Found::Key(key_in(session.id, view.id))),
                     folder: view.cwd.clone(),
-                    command: view.command.clone(),
-                    titled: view.titled.clone(),
-                    shell: view.shell.clone(),
-                    held: view.held,
                     name: None,
-                    state: None,
+                    state: Some(state),
                     role: None,
                     orchestrator: None,
                     ship_log: Some(false),
+                    ask: None,
+                    ..api::Terminal::default()
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -16236,7 +16837,11 @@ mod tests {
         );
         sidebar.draw_rows(&mut buffer, area, now.system);
         let lit: &[Color] = if focused {
-            &[moonlight::SELECTION_FOCUSED, moonlight::SURFACE]
+            &[
+                moonlight::SELECTION_FOCUSED,
+                moonlight::SELECTION_BOX,
+                moonlight::SURFACE,
+            ]
         } else {
             &[moonlight::SURFACE]
         };
@@ -16427,12 +17032,12 @@ mod tests {
         let made_at = Some(Timestamp::default());
         let terminal = |id: &u32| api::Terminal {
             id: u64::from(*id),
-            found: Some(api::terminal::Found::Key(api::TerminalKey {
-                id: *id,
-                made_at,
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey { id: *id, made_at }),
+                command: Some("fish".to_owned()),
+                ..api::terminal::Running::default()
             })),
             folder: folder.to_owned(),
-            command: Some("fish".to_owned()),
             ..api::Terminal::default()
         };
         api::Worktree {
@@ -18293,12 +18898,20 @@ mod tests {
     #[test]
     fn a_ship_s_log_goes_by_its_name_whether_or_not_a_step_s_agent_runs_in_it() {
         let log = FoundTerminal {
+            ship_title: None,
             name: Said::new("Ship log".to_owned()),
             ..known(&view(3, 0, "/w/lune/issue-1", "fish"))
         };
         assert_eq!(label(None, &log), "Ship log");
         let step = agent("s", 1, Status::Idle, None);
         assert_eq!(label(Some(&step), &log), "Ship log");
+        let titled = FoundTerminal {
+            ship_title: FlowTitle::folded("Cache proofs between runs"),
+            ..log
+        };
+        for agent in [None, Some(&step)] {
+            assert_eq!(label(agent, &titled), "Cache proofs between runs");
+        }
     }
 
     #[test]
@@ -19349,9 +19962,13 @@ mod tests {
                 .iter_mut()
                 .flat_map(|worktree| &mut worktree.terminals)
             {
-                let Some(api::terminal::Found::Key(key)) = &mut held.found else {
-                    panic!("a found terminal");
-                };
+                let key = match &mut held.state {
+                    Some(api::terminal::State::Running(running)) => running.key.as_mut(),
+                    Some(api::terminal::State::Ended(ended)) => ended.key.as_mut(),
+                    Some(api::terminal::State::Unlisted(key)) => Some(key),
+                    _ => None,
+                }
+                .expect("a found terminal");
                 key.id = terminal(key.id);
                 key.made_at = Some(made);
             }
@@ -19673,15 +20290,7 @@ mod tests {
                 .iter_mut()
                 .flat_map(|worktree| &mut worktree.terminals);
             for held in held.filter(|held| held.id == id) {
-                held.found = Some(match found {
-                    api::terminal::State::StateLooking(()) => api::terminal::Found::Looking(()),
-                    _ => api::terminal::Found::Lost(()),
-                });
                 held.state = Some(found.clone());
-                held.command = None;
-                held.titled = None;
-                held.shell = None;
-                held.held = false;
                 changed += 1;
             }
         }
@@ -22352,7 +22961,9 @@ mod tests {
                 " Modes",
                 " Move",
                 " Sections",
+                " Flows",
                 " Overnight queue",
+                " Reviews",
                 " Sidebar",
                 " Visual",
                 " Review",
@@ -23375,6 +23986,7 @@ mod tests {
     fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -23400,6 +24012,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -23542,6 +24157,38 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_flow_that_is_titled_later_toasts_nothing_again() {
+        let mut sidebar = own_two_sessions();
+        let mut toasts_as = |title: Option<&str>, detail: &str| {
+            sidebar.edit(|state| {
+                let shelf = state.shelves.first_mut().unwrap();
+                let known = shelf.projects_mut().first_mut().unwrap();
+                let worktree = known.worktrees_mut().first_mut().unwrap();
+                worktree.flow = Some(Box::new(FlowRow {
+                    title: title.and_then(FlowTitle::folded),
+                    detail: Some(detail.to_owned()),
+                    ..shown_flow(FlowStatus::ConfirmMerge)
+                }));
+            });
+            let toasts = toasted(&sidebar);
+            toasts.into_iter().map(|(_, said)| said).collect::<Vec<_>>()
+        };
+        let untitled = toasts_as(None, "checks passed");
+        assert_eq!(untitled.len(), 1, "{untitled:?}");
+        for title in ["Cache proofs between runs", "Cache each proof"] {
+            assert_eq!(toasts_as(Some(title), "checks passed"), untitled);
+        }
+        let news = toasts_as(Some("Cache each proof"), "one check failed");
+        assert_eq!(news.len(), 2, "{news:?}");
+        assert!(
+            news.iter()
+                .any(|said| said.starts_with("Cache each proof ")
+                    && said.ends_with("one check failed")),
+            "{news:?}"
+        );
+    }
+
+    #[test]
     fn taken_over_flow_shows_step_and_skill_in_sidebar_and_status_bar() {
         use lune_domain::flows::{ReviewSkills, SkillName};
 
@@ -23549,6 +24196,7 @@ mod tests {
         let single_skill =
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -23578,11 +24226,21 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         assert_eq!(
             flow_line_text(&taken),
             "3/5 illegal-states · skill make-illegal-states-unrepresentable"
         );
+        let mut dismissed = taken.clone();
+        dismissed.status = FlowStatus::Held {
+            notice_dismissed: true,
+        };
+        dismissed.badge = "held".to_owned();
+        dismissed.detail = Some("wait for QA".to_owned());
+        assert_eq!(flow_line_text(&dismissed), "held");
         let mut held_pending = taken.clone();
         held_pending.pending_land_hold = Some("wait for QA".to_owned());
         assert_eq!(
@@ -24869,7 +25527,13 @@ mod tests {
                 _ => panic!("a clone"),
             });
         for terminal in terminals.flat_map(|worktree| &mut worktree.terminals) {
-            let Some(api::terminal::Found::Key(key)) = &mut terminal.found else {
+            let key = match &mut terminal.state {
+                Some(api::terminal::State::Running(running)) => running.key.as_mut(),
+                Some(api::terminal::State::Ended(ended)) => ended.key.as_mut(),
+                Some(api::terminal::State::Unlisted(key)) => Some(key),
+                _ => None,
+            };
+            let Some(key) = key else {
                 continue;
             };
             *key = restarted(*key);
@@ -25321,9 +25985,9 @@ mod tests {
         sidebar.hear(without_nvim());
         assert_eq!(lit_place(&sidebar), where_nvim_going_by_itself_leaves_it());
         let (mut sidebar, later) = nvim_closed_twice_with_the_others_refused();
-        let late = Unchanged::InDoubt("luned did not answer in 15s".to_owned());
+        let late = Unchanged::InDoubt("luned did not answer in 30s".to_owned());
         sidebar.unclosed(&Machine::Local, &closes_nvim(), later, late);
-        let maybe = "menu: luned did not answer in 15s, so the view may be closed";
+        let maybe = "menu: luned did not answer in 30s, so the view may be closed";
         assert_eq!(sidebar.notices.newest(), Some(maybe));
         sidebar.hear(without_nvim());
         assert_eq!(
@@ -30819,6 +31483,7 @@ mod tests {
                     },
                 )),
             }),
+            hidden: false,
         }];
         sidebar.hear(h);
         let (lines, _) = seen(&mut sidebar, true, 40, 12);
@@ -30891,6 +31556,298 @@ mod tests {
         sidebar.hear(host);
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar
+    }
+
+    fn flow_told_in(host: &mut Host, on: usize, tab: u32) -> &mut api::FlowSummary {
+        let projects = match on {
+            0 => host.projects.as_mut(),
+            far => match &mut host.remotes[far - 1].reached {
+                Some(Reached::Host(far)) => far.projects.as_mut(),
+                reached => panic!("a reached machine: {reached:?}"),
+            },
+        };
+        let Some(api::projects::Held::Kept(kept)) = projects.and_then(|it| it.held.as_mut()) else {
+            panic!("kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone");
+        };
+        let flowing = tab_of(1, tab).get();
+        let worktree = clone.worktrees.iter_mut().find(|it| it.id == flowing);
+        worktree.unwrap().flow.get_or_insert_default()
+    }
+
+    fn waits_in(host: &mut Host, on: usize, tab: u32, up_next: Option<u32>) {
+        *flow_told_in(host, on, tab) = api::FlowSummary {
+            worktree: tab_of(1, tab).get(),
+            title: Some(format!("Flow {tab}")),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "queued".to_owned(),
+            detail: Some("starts next in s".to_owned()),
+            status: Some(api::flow_summary::Status::Queued(())),
+            since_secs: Some(100),
+            up_next,
+            ..api::FlowSummary::default()
+        };
+    }
+
+    fn flow_views() -> Vec<View> {
+        vec![
+            view(1, 0, "/w/a", "fish"),
+            view(2, 1, "/w/b", "fish"),
+            view(3, 2, "/w/c", "fish"),
+        ]
+    }
+
+    fn waiting_in_order(tabs: [u32; 3], seq: u64) -> Host {
+        let mut host = host(vec![own_session("s", 1, flow_views())], Vec::new());
+        host.version = Some(version(seq));
+        for (number, tab) in (1..).zip(tabs) {
+            waits_in(&mut host, 0, tab, Some(number));
+        }
+        host
+    }
+
+    fn flows_open(host: Host) -> Sidebar {
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('2')),
+            Asked::Section(Showing::Flows)
+        );
+        sidebar
+    }
+
+    fn flows_numbered(sidebar: &mut Sidebar) -> Vec<String> {
+        let shown = screen(sidebar, true, 46, 30);
+        let titled = shown.iter().filter(|line| line.contains("Flow "));
+        titled
+            .map(|line| {
+                line.trim_start_matches(['▸', '▹', ' ', '↑', '↓'])
+                    .trim_end()
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn shift_flow(sidebar: &mut Sidebar, key: char) -> (FlowMove, u64) {
+        let asked = pressed(sidebar, KeyCode::Char(key));
+        let Asked::MoveFlow { on, asked } = asked else {
+            panic!("a move: {asked:?}");
+        };
+        let ticket = sidebar.move_flow(&on, asked, test_wall()).unwrap();
+        (asked, ticket)
+    }
+
+    #[test]
+    fn a_held_flow_moves_at_once_and_stays_where_luned_puts_it() {
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        assert_eq!(
+            flows_numbered(&mut sidebar),
+            ["1 Flow 0", "2 Flow 1", "3 Flow 2"]
+        );
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('v')), Asked::Nothing);
+        let held = drawn_whole(&mut sidebar, 46, 30);
+        assert!(held.contains("Move flow"), "{held}");
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('K')),
+            Asked::Nothing,
+            "the first flow goes no higher"
+        );
+
+        let (asked, ticket) = shift_flow(&mut sidebar, 'J');
+        assert_eq!(
+            asked,
+            FlowMove {
+                worktree: tab_of(1, 0),
+                to: MoveTo::After(tab_of(1, 1)),
+            }
+        );
+        let moved = ["1 Flow 1", "2 Flow 0", "3 Flow 2"];
+        assert_eq!(flows_numbered(&mut sidebar), moved);
+        sidebar.hear(waiting_in_order([0, 1, 2], 2));
+        assert_eq!(flows_numbered(&mut sidebar), moved, "sent before the move");
+        sidebar.flow_moved(ticket, moment(160_000));
+        assert_eq!(flows_numbered(&mut sidebar), moved, "not shown yet");
+        sidebar.hear(waiting_in_order([1, 0, 2], 3));
+        assert_eq!(flows_numbered(&mut sidebar), moved);
+        sidebar.hear(waiting_in_order([2, 0, 1], 4));
+        assert_eq!(
+            flows_numbered(&mut sidebar),
+            ["1 Flow 2", "2 Flow 0", "3 Flow 1"],
+            "the move is done, luned says"
+        );
+
+        let (asked, _) = shift_flow(&mut sidebar, 'K');
+        assert_eq!(asked.worktree, tab_of(1, 0), "the flow held keeps the hold");
+        assert_eq!(asked.to, MoveTo::Before(tab_of(1, 2)));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Esc), Asked::Nothing);
+        assert!(!drawn_whole(&mut sidebar, 46, 30).contains("Move flow"));
+    }
+
+    #[test]
+    fn a_move_luned_refuses_puts_the_flow_back_and_says_why_in_a_toast() {
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        pressed(&mut sidebar, KeyCode::Char('v'));
+        let (_, first) = shift_flow(&mut sidebar, 'J');
+        let (_, second) = shift_flow(&mut sidebar, 'J');
+        assert_eq!(first, second, "one refusal takes back both");
+        assert_eq!(
+            flows_numbered(&mut sidebar),
+            ["1 Flow 1", "2 Flow 2", "3 Flow 0"]
+        );
+        let why = "flow not moved: it started";
+        sidebar.flow_unmoved(first, why.to_owned(), test_wall());
+        assert_eq!(
+            flows_numbered(&mut sidebar),
+            ["1 Flow 0", "2 Flow 1", "3 Flow 2"]
+        );
+        assert_eq!(sidebar.notices.newest(), Some(why));
+    }
+
+    #[test]
+    fn an_answered_move_luned_never_shows_goes_back_after_a_while() {
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        pressed(&mut sidebar, KeyCode::Char('v'));
+        let (_, ticket) = shift_flow(&mut sidebar, 'J');
+        sidebar.flow_moved(ticket, moment(160_000));
+        assert_eq!(flows_numbered(&mut sidebar)[0], "1 Flow 1");
+        let within = u64::try_from(flow_moves::HEARD_WITHIN.as_millis()).unwrap();
+        assert!(sidebar.ticked(moment(160_000 + within), true));
+        assert_eq!(flows_numbered(&mut sidebar)[0], "1 Flow 0");
+    }
+
+    #[test]
+    fn only_a_flow_in_up_next_is_held_and_it_lets_go_once_it_starts() {
+        let mut started = waiting_in_order([1, 2, 0], 1);
+        let running = flow_told_in(&mut started, 0, 0);
+        running.status = Some(api::flow_summary::Status::Running(()));
+        running.up_next = None;
+        let mut sidebar = flows_open(started.clone());
+        pressed(&mut sidebar, KeyCode::Char('g'));
+        pressed(&mut sidebar, KeyCode::Char('v'));
+        assert_eq!(sidebar.notices.newest(), Some(ONLY_UP_NEXT_MOVES));
+        assert!(!drawn_whole(&mut sidebar, 46, 30).contains("Move flow"));
+
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        pressed(&mut sidebar, KeyCode::Char('v'));
+        assert!(drawn_whole(&mut sidebar, 46, 30).contains("Move flow"));
+        started.version = Some(version(2));
+        sidebar.hear(started);
+        assert!(!drawn_whole(&mut sidebar, 46, 30).contains("Move flow"));
+    }
+
+    #[test]
+    fn each_machine_s_flows_move_among_themselves_alone() {
+        let mut told = waiting_in_order([0, 1, 2], 1);
+        let views = flow_views();
+        told.remotes = vec![remote(
+            "nixos",
+            up(vec![own_session("s", 1, views)], Vec::new()),
+        )];
+        waits_in(&mut told, 1, 2, Some(1));
+        waits_in(&mut told, 1, 0, Some(2));
+        let mut sidebar = flows_open(told);
+        let shown = drawn_whole(&mut sidebar, 46, 30);
+        assert!(shown.contains("Up next on mac 3"), "{shown}");
+        assert!(shown.contains("Up next on nixos 2"), "{shown}");
+        assert_eq!(
+            flows_numbered(&mut sidebar),
+            ["1 Flow 0", "2 Flow 1", "3 Flow 2", "1 Flow 2", "2 Flow 0"]
+        );
+        pressed(&mut sidebar, KeyCode::Char('G'));
+        pressed(&mut sidebar, KeyCode::Char('v'));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('J')), Asked::Nothing);
+        let Asked::MoveFlow { on, asked } = pressed(&mut sidebar, KeyCode::Char('K')) else {
+            panic!("a move");
+        };
+        assert_eq!(on, Machine::Remote(nixos()));
+        sidebar.move_flow(&on, asked, test_wall()).unwrap();
+        assert_eq!(
+            flows_numbered(&mut sidebar),
+            ["1 Flow 0", "2 Flow 1", "3 Flow 2", "1 Flow 0", "2 Flow 2"]
+        );
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('K')), Asked::Nothing);
+    }
+
+    #[test]
+    fn a_luned_that_numbers_no_flow_still_lists_the_ones_queued() {
+        let mut told = host(vec![own_session("s", 1, flow_views())], Vec::new());
+        for tab in 0..3 {
+            waits_in(&mut told, 0, tab, None);
+        }
+        let mut sidebar = flows_open(told);
+        let shown = drawn_whole(&mut sidebar, 46, 30);
+        assert!(shown.contains("Up next 3"), "{shown}");
+        for tab in 0..3 {
+            assert!(shown.contains(&format!("Flow {tab}")), "{shown}");
+        }
+        pressed(&mut sidebar, KeyCode::Char('v'));
+        assert_eq!(sidebar.notices.newest(), Some(ONLY_UP_NEXT_MOVES));
+    }
+
+    #[test]
+    fn a_flow_that_waits_and_the_one_awaited_mark_each_other_and_offer_the_picker() {
+        let mut told = waiting_in_order([1, 2, 0], 1);
+        let running = flow_told_in(&mut told, 0, 0);
+        running.status = Some(api::flow_summary::Status::Running(()));
+        running.up_next = None;
+        running.badge = "2/3 review".to_owned();
+        let waiting = flow_told_in(&mut told, 0, 2);
+        waiting.detail = Some("starts after #7 lands".to_owned());
+        waiting.start_after = Some(api::FlowDependency {
+            target: "#7".to_owned(),
+            worktree: Some(tab_of(1, 0).get()),
+        });
+        let mut sidebar = flows_open(told);
+        pressed(&mut sidebar, KeyCode::Char('g'));
+        let marked = |sidebar: &mut Sidebar, mark: char| {
+            let shown = screen(sidebar, true, 46, 30);
+            let marked = shown.iter().find(|line| line.contains(mark));
+            let (_, said) = marked?.split_once(mark)?;
+            Some(said.trim().to_owned())
+        };
+        let shown = drawn_whole(&mut sidebar, 46, 30);
+        assert!(shown.contains("1 flow waits on this"), "{shown}");
+        assert_eq!(marked(&mut sidebar, '↓').as_deref(), Some("2 Flow 2"));
+        assert_eq!(marked(&mut sidebar, '↑'), None);
+        pressed(&mut sidebar, KeyCode::Char('G'));
+        let awaited = marked(&mut sidebar, '↑').unwrap();
+        assert!(awaited.contains("Flow 0"), "{awaited}");
+        assert_eq!(marked(&mut sidebar, '↓'), None);
+
+        let titles: Vec<String> = sidebar
+            .active_flows(&Machine::Local)
+            .into_iter()
+            .map(|flow| flow.title)
+            .collect();
+        assert_eq!(titles, ["Flow 0", "Flow 1", "Flow 2"]);
+        pressed(&mut sidebar, KeyCode::Char(' '));
+        pressed(&mut sidebar, KeyCode::Char('s'));
+        pressed(&mut sidebar, KeyCode::Char('A'));
+        let picker = drawn_whole(&mut sidebar, 46, 30);
+        assert!(picker.contains("Flow 0"), "{picker}");
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Down),
+            Asked::Nothing,
+            "the next flow is lit"
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Enter),
+            Asked::SetFlowHold {
+                on: Machine::Local,
+                worktree: tab_of(1, 2),
+                change: Box::new(HoldChange::Start(Some(
+                    lune_domain::flows::AskedDependency::Worktree(tab_of(1, 1))
+                ))),
+            }
+        );
     }
 
     #[test]
@@ -30982,6 +31939,86 @@ mod tests {
                 .unwrap();
             assert!(entry.contains(icon) && entry.contains(badge), "{entry}");
         }
+    }
+
+    #[test]
+    fn a_flow_s_title_names_its_ship_log_leads_its_flows_row_and_answers_a_search() {
+        let title = "Cache proofs between runs";
+        let mut views = vec![
+            view(1, 0, "/w/issue-662", "fish"),
+            view(2, 1, "/w/other", "fish"),
+        ];
+        views[0].tab_name = "issue-662".to_owned();
+        views[1].tab_name = "other".to_owned();
+        let mut host = host(vec![own_session("garimpo", 1, views)], Vec::new());
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("kept projects")
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone")
+        };
+        let worktree = &mut clone.worktrees[0];
+        worktree.terminals[0].ship_log = Some(true);
+        worktree.terminals[0].name = Some("Ship log".to_owned());
+        worktree.flow = Some(api::FlowSummary {
+            worktree: worktree.id,
+            title: Some(title.to_owned()),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            since_secs: Some(100),
+            ..api::FlowSummary::default()
+        });
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        let work = drawn_whole(&mut sidebar, 60, 24);
+        let worktree_line = work.find("issue-662").expect("the worktree keeps its name");
+        let log_line = work.find(title).expect("the ship log goes by the title");
+        assert!(worktree_line < log_line, "{work}");
+        assert!(!work.contains("Ship log"), "{work}");
+
+        type_in(&mut sidebar, "/proofs");
+        let found = drawn_whole(&mut sidebar, 60, 24);
+        assert!(found.contains("issue-662"), "{found}");
+        assert!(!found.contains("other"), "{found}");
+
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('2')),
+            Asked::Section(Showing::Flows)
+        );
+        let flows = drawn_whole(&mut sidebar, 60, 24);
+        let mut entry = flows.lines().skip_while(|line| !line.contains(title));
+        assert!(entry.next().is_some(), "{flows}");
+        let details = entry.next().unwrap();
+        assert!(
+            details.contains("1/3 implement") && details.contains("· garimpo · issue-662"),
+            "{details}"
+        );
+
+        let renamed = {
+            let mut host = host;
+            let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+            else {
+                panic!("kept projects")
+            };
+            let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+                panic!("a clone")
+            };
+            clone.worktrees[0].terminals[0].name = Some("my log".to_owned());
+            host
+        };
+        let mut sidebar = fresh();
+        sidebar.hear(renamed);
+        let work = drawn_whole(&mut sidebar, 60, 24);
+        assert!(work.contains("my log"), "a name you gave stays: {work}");
     }
 
     fn saved_review(
@@ -31133,6 +32170,7 @@ mod tests {
                 worktree_dir: Some(folder.to_owned()),
                 state: api::WatchedReviewState::Quiet.into(),
                 ready_step: None,
+                hidden: false,
             })
             .collect();
         sidebar.reviews_listed(saved);
@@ -31156,6 +32194,138 @@ mod tests {
         );
         sidebar.hear(host);
         assert_eq!(numbers(&sidebar), [7]);
+    }
+
+    #[test]
+    fn hidden_watched_reviews_leave_list_toggle_back_and_stand_out_on_cycle_ready() {
+        let mut h = host(
+            vec![session("o", 1, vec![view(1, 0, "/w/o/r", "zsh")])],
+            Vec::new(),
+        );
+        let sha = "a".repeat(40);
+        let r7 = saved_review(7, lune_domain::reviews::ReviewStage::Posted);
+        let r8 = saved_review(8, lune_domain::reviews::ReviewStage::Posted);
+        let r9 = saved_review(9, lune_domain::reviews::ReviewStage::Posted);
+        h.watched_reviews = vec![
+            api::WatchedReview {
+                pr_url: r7.pr.url().to_owned(),
+                last_reviewed_head: sha.clone(),
+                worktree_dir: Some("/w/o/r".to_owned()),
+                state: api::WatchedReviewState::Quiet.into(),
+                ready_step: None,
+                hidden: false,
+            },
+            api::WatchedReview {
+                pr_url: r8.pr.url().to_owned(),
+                last_reviewed_head: sha.clone(),
+                worktree_dir: None,
+                state: api::WatchedReviewState::Quiet.into(),
+                ready_step: None,
+                hidden: true,
+            },
+        ];
+
+        let mut sidebar = fresh();
+        sidebar.reviews_listed(vec![r7.clone(), r8.clone(), r9.clone()]);
+        sidebar.hear(h.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.show_section(Showing::Reviews, test_wall());
+
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains("o/r #7"), "{shown}");
+        assert!(shown.contains("o/r #9"), "{shown}");
+        assert!(!shown.contains("o/r #8"), "hidden review omitted: {shown}");
+        assert!(shown.contains("1 hidden · H show hidden"), "{shown}");
+
+        assert_eq!(
+            sidebar.reviews.lit().map(|entry| entry.saved.pr.clone()),
+            Some(r9.pr.clone())
+        );
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('h')), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), Some("o/r#9 is not being watched"));
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(
+            sidebar.reviews.lit().map(|entry| entry.saved.pr.clone()),
+            Some(r7.pr.clone())
+        );
+        let row_ctx = sidebar.row_context();
+        assert_eq!(row_ctx.focus(), &Focus::Machine);
+        assert!(row_ctx.fits(Action::HideReview));
+        assert!(row_ctx.fits(Action::UnwatchReview));
+        assert!(row_ctx.fits(Action::ToggleHiddenReviews));
+        assert!(!row_ctx.fits(Action::CloseWorktree));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('h')),
+            Asked::SetReviewHidden {
+                on: Machine::Local,
+                page: r7.pr.clone(),
+                hidden: true,
+            }
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('H')), Asked::Nothing);
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(
+            shown.contains("showing 1 hidden · H hide hidden"),
+            "{shown}"
+        );
+        assert!(shown.contains("Hidden 1"), "{shown}");
+        assert!(shown.contains("o/r #8"), "{shown}");
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('G'));
+        assert_eq!(
+            sidebar.reviews.lit().map(|entry| entry.saved.pr.clone()),
+            Some(r8.pr.clone())
+        );
+        assert_eq!(
+            sidebar.row_context().action_label(Action::HideReview),
+            "Unhide"
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('h')),
+            Asked::SetReviewHidden {
+                on: Machine::Local,
+                page: r8.pr.clone(),
+                hidden: false,
+            }
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('H')), Asked::Nothing);
+        assert!(!drawn_whole(&mut sidebar, 48, 24).contains("o/r #8"));
+
+        h.watched_reviews[1].hidden = false;
+        h.watched_reviews[1].state = api::WatchedReviewState::Ready.into();
+        h.watched_reviews[1].ready_step = Some(api::WatchedReviewStep {
+            head_sha: sha.clone(),
+            kind: Some(api::watched_review_step::Kind::Reply(
+                api::watched_review_step::ReplyStep {
+                    reply_count: 2,
+                    comment_count: 1,
+                },
+            )),
+        });
+        sidebar.hear(h.clone());
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains("Needs another pass 1"), "{shown}");
+        assert!(shown.contains("o/r #8"), "{shown}");
+        assert!(shown.contains("2 replies, 1 comment"), "{shown}");
+        assert_eq!(sidebar.section_counts().reviews, 1);
+
+        h.watched_reviews[0].hidden = true;
+        h.watched_reviews[1].hidden = true;
+        sidebar.reviews_listed(vec![r7, r8]);
+        sidebar.hear(h);
+        assert!(
+            sidebar
+                .watched_reviews_ready()
+                .iter()
+                .all(|(_, _, row)| row.hidden)
+        );
+        assert_eq!(sidebar.section_counts().reviews, 0);
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains(ALL_REVIEWS_HIDDEN), "{shown}");
+        assert!(shown.contains("2 hidden · H show hidden"), "{shown}");
     }
 
     #[test]
@@ -31736,7 +32906,8 @@ mod tests {
             pressed(&mut sidebar, KeyCode::Enter),
             Asked::OpenReview(ReviewEntry {
                 saved: Arc::new(review),
-                worktree: None
+                worktree: None,
+                watch: None,
             })
         );
     }
@@ -32176,6 +33347,7 @@ mod tests {
     fn shown_flow(status: FlowStatus) -> FlowRow {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -32197,6 +33369,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         }
     }
 
@@ -32510,6 +33685,7 @@ mod tests {
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
                 orchestrator: None,
+                ask: None,
             };
             let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
             for lines in [&narrow, &wide] {
@@ -32725,9 +33901,12 @@ mod tests {
     ) -> api::Terminal {
         api::Terminal {
             id: u64::from(view_id),
-            found: Some(api::terminal::Found::Key(key_in(project, view_id))),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(key_in(project, view_id)),
+                command: Some("claude".to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: cwd.to_owned(),
-            command: Some("claude".to_owned()),
             role: Some(role.to_api().into()),
             orchestrator: Some(api::OrchestratorStatus {
                 pacing: true,
@@ -32741,9 +33920,12 @@ mod tests {
     fn regular_terminal(project: u64, view_id: u32, cwd: &str, command: &str) -> api::Terminal {
         api::Terminal {
             id: u64::from(view_id),
-            found: Some(api::terminal::Found::Key(key_in(project, view_id))),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(key_in(project, view_id)),
+                command: Some(command.to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: cwd.to_owned(),
-            command: Some(command.to_owned()),
             ..api::Terminal::default()
         }
     }
@@ -34033,6 +35215,7 @@ mod tests {
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
                 orchestrator: None,
+                ask: None,
             };
             let lines = drawn_row(&row, 32);
             assert_eq!(render_colourless(&lines[0], 32), expected, "{mark:?}");
@@ -34064,5 +35247,105 @@ mod tests {
             flow_glyphs.insert(got);
         }
         assert_eq!(flow_glyphs.len(), 6);
+    }
+
+    #[test]
+    fn sidebar_marks_ask_views_by_state_and_distinguishes_kept_from_waiting() {
+        let wall = test_wall();
+        let make_row = |state: AskState, mark: Option<Mark>| {
+            let ask = AskView::parse("lune orchestrator", "check pricing", state).unwrap();
+            let marked = apply_ask_mark(
+                mark.map(|mark| Marked {
+                    mark,
+                    since: Some(wall - Duration::from_secs(120)),
+                }),
+                Some(&ask),
+            );
+            Row::View {
+                machine: Machine::Local,
+                place: view_place("lune", 7, 0, 1),
+                view_id: ViewId::of(1).unwrap(),
+                here: false,
+                unread: false,
+                marked,
+                icon: Some(icons::harness(lune_domain::agent::Harness::ClaudeCode)),
+                label: ask.why().to_owned(),
+                hits: Vec::new(),
+                orchestrator: None,
+                ask: Some(ask),
+            }
+        };
+
+        let render = |row: &Row| {
+            let built = row_lines(row, 40, SpinnerFrame::F3, wall, None);
+            texts(&built.lines).remove(0)
+        };
+
+        let kept = make_row(AskState::Kept, Some(Mark::Idle));
+        assert!(!kept.needs_you());
+        assert_eq!(kept.aside(wall).as_deref(), Some(ASK_KEPT));
+        let kept_drawn = render(&kept);
+        assert!(kept_drawn.contains(ASK_KEPT), "{kept_drawn}");
+
+        let waiting = make_row(AskState::WaitingOnUser { keep: false }, Some(Mark::Idle));
+        assert!(waiting.needs_you());
+        assert_eq!(waiting.aside(wall).as_deref(), Some(ASK_WAITING));
+        let waiting_drawn = render(&waiting);
+        assert!(waiting_drawn.contains(ASK_WAITING), "{waiting_drawn}");
+        assert!(
+            waiting_drawn.contains(indicators::WAITING_GLYPH),
+            "{waiting_drawn}"
+        );
+
+        let kept_but_blocked = make_row(AskState::Kept, Some(Mark::Waiting));
+        assert!(kept_but_blocked.needs_you());
+        assert_eq!(kept_but_blocked.aside(wall).as_deref(), Some(ASK_WAITING));
+
+        let closing = make_row(AskState::Closing, Some(Mark::Idle));
+        assert!(!closing.needs_you());
+        assert_eq!(closing.aside(wall).as_deref(), Some(ASK_CLOSING));
+        let closing_drawn = render(&closing);
+        assert!(
+            closing_drawn.contains(indicators::DONE_GLYPH),
+            "{closing_drawn}"
+        );
+
+        let failed = make_row(AskState::Failed { keep: false }, Some(Mark::Idle));
+        assert!(!failed.needs_you());
+        assert_eq!(failed.aside(wall).as_deref(), Some(ASK_FAILED));
+        let failed_drawn = render(&failed);
+        assert!(
+            failed_drawn.contains(indicators::FAILED_GLYPH),
+            "{failed_drawn}"
+        );
+
+        let unanswered = make_row(AskState::Unanswered { keep: false }, Some(Mark::Busy));
+        assert!(!unanswered.needs_you());
+        assert_eq!(unanswered.aside(wall).as_deref(), Some(ASK_UNANSWERED));
+
+        let taken_over = make_row(AskState::TakenOver, Some(Mark::Idle));
+        assert!(!taken_over.needs_you());
+        assert_eq!(taken_over.aside(wall).as_deref(), Some("2m"));
+
+        let taken_over_waiting = make_row(AskState::TakenOver, Some(Mark::Waiting));
+        assert!(taken_over_waiting.needs_you());
+        assert_eq!(taken_over_waiting.aside(wall).as_deref(), Some("2m"));
+
+        let fallback = FoundTerminal {
+            ship_title: None,
+            id: ViewId::of(1).unwrap(),
+            key: TerminalKey::of(&key_in(1, 1)).unwrap(),
+            name: None,
+            cwd: Dir::parse("/w/lune").unwrap(),
+            command: None,
+            topic: None,
+            told: Told::Unhooked,
+            ended: false,
+            orchestrator: None,
+            ask: Some(
+                AskView::parse("lune orchestrator", "check pricing", AskState::Kept).unwrap(),
+            ),
+        };
+        assert_eq!(standing_label(&fallback), "check pricing");
     }
 }

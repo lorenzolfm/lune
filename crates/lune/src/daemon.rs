@@ -22,14 +22,19 @@ use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Side};
 use luned::terminate::LUNED;
 use luned::{
-    FolderMark, FolderNames, FolderWatch, LISTENING, PeerPid, ProcessExit, ReadyLine, Shared, log,
-    program,
+    Answer, FolderMark, FolderNames, FolderWatch, LISTENING, PeerPid, ProcessExit, ReadyLine,
+    Shared, log, program,
 };
 use rustix::process::{Pid, Signal};
 
 use crate::commands::causes;
 
-pub const START: Duration = Duration::from_secs(5);
+pub const ASKING: Answer = Answer::of(Duration::from_secs(30));
+
+const _: () = assert!(luned::ANSWER.waits().as_millis() < ASKING.waits().as_millis());
+const _: () = assert!(luned::projects::CHANGE_MAX.as_millis() < ASKING.waits().as_millis());
+
+pub const START: Duration = Duration::from_secs(15);
 
 const HOLD_FALLBACK: Duration = Duration::from_millis(100);
 
@@ -66,7 +71,7 @@ const LOG_MAX: u64 = 1024 * 1024;
 
 const SAID_MAX: u64 = 4096;
 
-pub const VERSION_LIMIT: Duration = Duration::from_secs(2);
+pub const VERSION_LIMIT: Duration = Duration::from_secs(5);
 
 pub const NONE_RUNS: u8 = 5;
 
@@ -215,7 +220,7 @@ pub async fn info(path: &Path) -> Result<InfoResponse, Unreached> {
     let refused = |refusal: folder::Refusal| Unreached::Failed(refusal.to_string());
     let folder = folder::open(path).map_err(refused)?;
     let folder = folder.ok_or_else(|| Unreached::NoneRuns(path.to_owned()))?;
-    match luned::info_of_any_build(&folder, luned::ANSWER).await {
+    match luned::info_of_any_build(&folder, ASKING).await {
         Ok(info) => Ok(info),
         Err(luned::Unreached::Connect(error)) => {
             if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
@@ -238,13 +243,11 @@ pub async fn info(path: &Path) -> Result<InfoResponse, Unreached> {
 pub async fn builds(path: &Path) -> Result<Option<BuildsResponse>, String> {
     let folder = folder::open(path).map_err(|refusal| refusal.to_string())?;
     let folder = folder.ok_or_else(|| Unreached::NoneRuns(path.to_owned()).to_string())?;
-    let mut daemon = luned::connect(&folder, luned::ANSWER)
-        .await
-        .map_err(|error| {
-            let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
-            format_daemon_error(ServiceState::Unreachable, &diagnostic)
-        })?;
-    let wait = luned::ANSWER.waits();
+    let mut daemon = luned::connect(&folder, ASKING).await.map_err(|error| {
+        let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
+        format_daemon_error(ServiceState::Unreachable, &diagnostic)
+    })?;
+    let wait = ASKING.waits();
     let asked = tokio::time::timeout(wait, daemon.builds(BuildsRequest::default())).await;
     let answered = asked.map_err(|_| {
         format_daemon_error(
@@ -718,13 +721,14 @@ fn start(folder: &Folder) -> Result<Started, String> {
     };
     let (log, from) = opened().map_err(|error| format!("{}: {error}", path.display()))?;
     let program = luned();
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .arg("--detached")
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(log)
-        .spawn()
+        .stderr(log);
+    let mut child = luned::program::spawn(&mut command)
         .map_err(|error| format!("{} could not be started: {error}", program.display()))?;
     let stdout = child.stdout.take().expect("its stdout is piped");
     let ready: Option<ReadyWake> = Some(Box::pin(luned::read_ready_line(stdout, LISTENING)));

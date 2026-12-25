@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use clap::{Subcommand, ValueEnum};
 use lune_domain::agent::{Effort, LaunchOptions, ModelName};
@@ -13,12 +13,10 @@ use luned::api::{
 use luned::automations::schedule::{
     CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
 };
-use luned::{Answer, Destination, log, tz};
+use luned::{Destination, log, tz};
 
 use crate::daemon;
 use crate::start::{StartHarness, StartPermissionMode};
-
-pub const ASKING: Answer = Answer::of(Duration::from_secs(30));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CliPreset {
@@ -392,7 +390,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match tasks.block_on(daemon.create_automation(ASKING, request)) {
+            match tasks.block_on(daemon.create_automation(daemon::ASKING, request)) {
                 Ok(response) => {
                     if let Some(job) = response.job {
                         println!("{}", format_job_line(&job));
@@ -415,7 +413,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             };
             let request = ListAutomationsRequest { on: on_of(on) };
-            match tasks.block_on(daemon.list_automations(ASKING, request)) {
+            match tasks.block_on(daemon.list_automations(daemon::ASKING, request)) {
                 Ok(response) => {
                     if response.jobs.is_empty() {
                         println!("no automations");
@@ -445,7 +443,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 on: on_of(on),
                 target,
             };
-            match tasks.block_on(daemon.show_automation(ASKING, request)) {
+            match tasks.block_on(daemon.show_automation(daemon::ASKING, request)) {
                 Ok(response) => {
                     if let Some(job) = response.job {
                         print_job_details(&job, &response.recent_runs);
@@ -572,7 +570,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 on: on_of(on),
                 target,
             };
-            match tasks.block_on(daemon.run_automation_now(ASKING, request)) {
+            match tasks.block_on(daemon.run_automation_now(daemon::ASKING, request)) {
                 Ok(response) => {
                     if let Some(run) = response.run {
                         println!("{}", format_run_line(&run));
@@ -599,7 +597,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 target,
                 limit,
             };
-            match tasks.block_on(daemon.list_automation_runs(ASKING, request)) {
+            match tasks.block_on(daemon.list_automation_runs(daemon::ASKING, request)) {
                 Ok(response) => {
                     if response.runs.is_empty() {
                         println!("no automation runs");
@@ -629,7 +627,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 on: on_of(on),
                 target,
             };
-            match tasks.block_on(daemon.remove_automation(ASKING, request)) {
+            match tasks.block_on(daemon.remove_automation(daemon::ASKING, request)) {
                 Ok(response) => {
                     if let Some(job) = response.job {
                         println!("removed automation {} ({})", job.name, job.id);
@@ -654,7 +652,7 @@ fn run_update(verb: &str, request: UpdateAutomationRequest, folder: &Path) -> Ex
             return unreached.exit_code();
         }
     };
-    match tasks.block_on(daemon.update_automation(ASKING, request)) {
+    match tasks.block_on(daemon.update_automation(daemon::ASKING, request)) {
         Ok(response) => {
             if let Some(job) = response.job {
                 println!("{}", format_job_line(&job));

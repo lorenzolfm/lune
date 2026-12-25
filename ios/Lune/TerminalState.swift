@@ -1,6 +1,25 @@
 import Accessibility
 import LunePhone
 
+enum TerminalRun: Equatable {
+    case idle
+    case running(opens: UInt64)
+}
+
+struct TerminalLifecycle {
+    let isActive: Bool
+    let isSceneActive: Bool
+    let opens: UInt64
+
+    var viewing: TerminalRun {
+        isActive && isSceneActive ? .running(opens: opens) : .idle
+    }
+
+    func sizeHolding(sizeMode: SizeMode, isShown: Bool, hasViewport: Bool) -> TerminalRun {
+        sizeMode.wantsPhone && isShown && hasViewport ? viewing : .idle
+    }
+}
+
 enum Seeing {
     case opening
     case shown(TerminalGrid, through: TerminalView)

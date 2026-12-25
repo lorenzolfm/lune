@@ -74,7 +74,7 @@ it" (`luned/src/client.rs`, `Older`).
   lune-mux terminal, no watcher and no open stream (`luned/src/daemon.rs`). It
   then waits at most 2s for its clients and exits, letting go of both its locks
   at once, so that a `lune` that comes meanwhile still starts the next one
-  within its 5s. Work still running then, such as a rebase's fetch, is left
+  within its 15s. Work still running then, such as a rebase's fetch, is left
   behind, as luned's own threads are. A call that is not streamed does not keep
   luned from being alone, so luned may cut one as it ends.
   lune-mux ends when its last terminal closes (`mux/src/mux.rs`), when its
@@ -281,7 +281,8 @@ until the `Host` changes. The handler waits on core for 4s at most, and then
 answers that the version is unchanged. `lune watch --changes --after
 <pid>:<seq>` is the same call from the shell. Without `--changes`, it writes out
 the `Host` even when nothing changed. `Watch`, the call before `WatchChanges`,
-is retired: luned answers it as unimplemented.
+is retired: luned answers it as unimplemented. lune-mux answers its own retired
+`TagTerminal` the same way: a terminal's tag is set once, in `NewTerminal`.
 
 The frames of a terminal come another way. For one on this machine, lune asks
 luned which terminals the worktree's views are (`Show`) and then reads their
@@ -370,11 +371,11 @@ as not served:
   but no mouse or focus.
 - `HoldSize`: take over one terminal's size while the phone shows it.
 - `Ask`, in a registered project or with no folder. Its agent runs fewer
-  commands than at the ask box: no `lune start`, `luned worktree` or
-  `git worktree add`, and Talk gets no `lune start` or `lune ask`. A session
-  started at the ask box can't be resumed from the phone, nor the other way
-  round; Talk is one session for both. Only Chat, which runs no tools, reaches a
-  bridged machine.
+  commands than at the ask box: no `lune start`, `lune prune`, `luned worktree`
+  or `git worktree add`, and Talk gets no `lune start`, `lune ask` or
+  `lune prune`. A session started at the ask box can't be resumed from the
+  phone, nor the other way round; Talk is one session for both. Only Chat, which
+  runs no tools, reaches a bridged machine.
 - `ListWork`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a

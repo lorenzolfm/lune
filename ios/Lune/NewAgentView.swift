@@ -38,6 +38,7 @@ struct NewAgentView: View {
         }
         .refreshable { await luned.refresh() }
         .announce(landed.map { Spoken($0.words) })
+        .announceReachability(of: targetMachine.map(MachineReach.init))
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)

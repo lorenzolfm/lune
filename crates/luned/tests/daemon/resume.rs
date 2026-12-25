@@ -16,6 +16,7 @@ use luned::api::{
     ResumePersistence, ResumePlacement, ResumeRecordSource, ShowRequest, ShowResponse, TerminalKey,
 };
 use luned::mux::own::api as mux_api;
+use luned::program;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
@@ -972,13 +973,8 @@ command = ["htop"]
     );
     assert!(after_cfg.disabled_rules.iter().any(|r| r.name == "codex"));
 
-    let cli_rules = owned
-        .host
-        .vars()
-        .command(&LUNE)
-        .args(["resume", "--rules"])
-        .output()
-        .unwrap();
+    let cli_rules =
+        program::output(owned.host.vars().command(&LUNE).args(["resume", "--rules"])).unwrap();
     assert!(
         cli_rules.status.success(),
         "{}",
@@ -994,13 +990,7 @@ command = ["htop"]
         "{rules_stdout}"
     );
 
-    let cli_live = owned
-        .host
-        .vars()
-        .command(&LUNE)
-        .arg("resume")
-        .output()
-        .unwrap();
+    let cli_live = program::output(owned.host.vars().command(&LUNE).arg("resume")).unwrap();
     assert!(
         cli_live.status.success(),
         "{}",
@@ -1018,13 +1008,8 @@ command = ["htop"]
     let still = list_resume(&owned, None);
     assert!(loaded_config(&still).rules.iter().any(|r| r.name == "htop"));
 
-    let cli_bad = owned
-        .host
-        .vars()
-        .command(&LUNE)
-        .args(["resume", "--rules"])
-        .output()
-        .unwrap();
+    let cli_bad =
+        program::output(owned.host.vars().command(&LUNE).args(["resume", "--rules"])).unwrap();
     assert!(
         !cli_bad.status.success(),
         "broken config should fail --rules validation"

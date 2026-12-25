@@ -87,12 +87,15 @@ use crate::clock::Moment;
 use crate::close::Act;
 use crate::comments::{self, WORKTREE_COMMENTS_MAX};
 use crate::copied::{self, Clip, Copies, Excerpt};
+use crate::daemon;
 use crate::dashboard;
 use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_moves::FlowMove;
+use crate::flow_pick::HoldChange;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
 use crate::hands_free::{self, Mic, Talking};
@@ -111,7 +114,6 @@ use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
-use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
@@ -319,6 +321,13 @@ pub enum Event {
         ticket: u64,
         order: Reorder,
         unmoved: Unchanged,
+    },
+    FlowMoved {
+        ticket: u64,
+    },
+    FlowUnmoved {
+        ticket: u64,
+        why: String,
     },
     Copy(Clip),
     Image(Went),
@@ -2056,6 +2065,15 @@ pub enum ReviewSyncOutcome {
     Unavailable(FindingsUnavailableReason),
 }
 
+impl ReviewSyncOutcome {
+    fn is_failed(&self) -> bool {
+        match self {
+            ReviewSyncOutcome::Load { outcome, .. } => outcome.is_failed(),
+            ReviewSyncOutcome::Unavailable(reason) => reason.is_retryable(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FindingsSyncOutcome {
     Pinned {
@@ -2071,28 +2089,75 @@ pub enum FindingsSyncOutcome {
     },
 }
 
+impl FindingsSyncOutcome {
+    fn is_failed(&self) -> bool {
+        match self {
+            FindingsSyncOutcome::Pinned {
+                outcome: Ok(outcome),
+                ..
+            } => outcome.is_failed(),
+            FindingsSyncOutcome::Pinned {
+                outcome: Err(reason),
+                ..
+            }
+            | FindingsSyncOutcome::Synced {
+                target: FindingsSyncTarget::Unavailable(reason),
+                ..
+            } => reason.is_retryable(),
+            FindingsSyncOutcome::Synced {
+                target: FindingsSyncTarget::Available { .. },
+                outcome,
+            } => outcome.as_ref().is_some_and(LoadOutcome::is_failed),
+        }
+    }
+}
+
 enum ReviewSyncFlight {
     Idle,
     InFlight {
         generation: NonZeroU64,
         target: Box<ReviewSyncTarget>,
-        resync: Option<bool>,
+        resync: Option<SyncUrgency>,
         saved_since: bool,
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SyncUrgency {
+    Background,
+    RetryFailed,
+    Force,
+}
+
+impl SyncUrgency {
+    fn settles_for(self, answer: RemoteAnswer) -> bool {
+        match (self, answer) {
+            (SyncUrgency::Background, RemoteAnswer::Read | RemoteAnswer::Failed)
+            | (SyncUrgency::RetryFailed, RemoteAnswer::Read) => true,
+            (SyncUrgency::RetryFailed, RemoteAnswer::Failed) | (SyncUrgency::Force, _) => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteAnswer {
+    Read,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CompletedRemoteSync {
+struct AnsweredRemoteSync {
     viewed: u64,
     review_views: Vec<ViewId>,
     findings_views: Vec<ViewId>,
     target: ReviewSyncTarget,
+    answer: RemoteAnswer,
 }
 
 struct ReviewSyncState {
     last_generation: Option<NonZeroU64>,
     flight: ReviewSyncFlight,
-    last_remote_completed: Option<Box<CompletedRemoteSync>>,
+    last_remote: Option<Box<AnsweredRemoteSync>>,
 }
 
 impl ReviewSyncState {
@@ -2100,7 +2165,7 @@ impl ReviewSyncState {
         ReviewSyncState {
             last_generation: None,
             flight: ReviewSyncFlight::Idle,
-            last_remote_completed: None,
+            last_remote: None,
         }
     }
 
@@ -3062,6 +3127,11 @@ enum Effect {
     InspectReviewPost(review_post::Inspecting),
     CancelInspectReviewPost(ReviewPostId),
     PostReviewComments(review_post::Submitting),
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
+    },
     UnwatchReview {
         on: Machine,
         page: GitHubPullPage,
@@ -3160,7 +3230,7 @@ enum Effect {
     SetFlowHold {
         on: Machine,
         worktree: WorktreeId,
-        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+        change: Box<HoldChange>,
     },
     ListOvernightQueue {
         on: Machine,
@@ -3180,6 +3250,11 @@ enum Effect {
         on: Machine,
         ticket: u64,
         order: Reorder,
+    },
+    MoveFlow {
+        on: Machine,
+        ticket: u64,
+        asked: FlowMove,
     },
     Rename {
         on: Machine,
@@ -4657,6 +4732,67 @@ impl Runner {
                     }
                 }
             }
+            Effect::SetReviewHidden { on, page, hidden } => {
+                let verb = if hidden { "hide" } else { "show" };
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("{verb}: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("{verb}: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                let kind = if hidden {
+                    ActionKind::HideReview
+                } else {
+                    ActionKind::UnhideReview
+                };
+                self.keep_change(slot.run(move || {
+                    let result = caught(kind, || {
+                        Luned::at(&luned, &on, reach::ANSWER)?.set_review_hidden(&page, hidden)
+                    });
+                    let target = format!("{}#{}", page.repository(), page.number().get());
+                    match result {
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::Changed) => {
+                            let message = if hidden {
+                                format!("hid {target} (still watching)")
+                            } else {
+                                format!("showing {target}")
+                            };
+                            let note =
+                                Said::new(message).expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::Unchanged) => {
+                            let message = if hidden {
+                                format!("{target} is already hidden")
+                            } else {
+                                format!("{target} is already visible")
+                            };
+                            let note =
+                                Said::new(message).expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::NotWatched) => {
+                            let note = Said::new(format!("{target} is not being watched"))
+                                .expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note = Said::new(format!("{verb} {target}: {why}"))
+                                .expect("set review hidden error notice is non-empty");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }));
+            }
             Effect::UnwatchReview { on, page } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned.to_owned(),
@@ -4838,8 +4974,12 @@ impl Runner {
                 control,
                 harness,
             } => self.perform_control_flow(app, on, worktree, control, harness, now),
-            Effect::SetFlowHold { on, worktree, hold } => {
-                self.perform_set_flow_hold(app, on, worktree, hold.as_deref(), now);
+            Effect::SetFlowHold {
+                on,
+                worktree,
+                change,
+            } => {
+                self.perform_set_flow_hold(app, on, worktree, &change, now);
             }
             Effect::Move { on, ticket, order } => {
                 let luned = match self.luned() {
@@ -4850,11 +4990,28 @@ impl Runner {
                         return Ok(());
                     }
                 };
-                if let Err((Move { ticket, order }, refused)) =
-                    self.movers
-                        .send(&luned, &on, &self.events, Move { ticket, order })
-                {
-                    app.move_refused(ticket, &order, refused, now.system);
+                let moves = Move {
+                    ticket,
+                    moves: Moves::Rows(order),
+                };
+                if let Err((unsent, refused)) = self.movers.send(&luned, &on, &self.events, moves) {
+                    app.move_refused(&unsent, refused, now.system);
+                }
+            }
+            Effect::MoveFlow { on, ticket, asked } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.flow_unmoved(ticket, &why, now.system);
+                        return Ok(());
+                    }
+                };
+                let moves = Move {
+                    ticket,
+                    moves: Moves::Flow(asked),
+                };
+                if let Err((unsent, refused)) = self.movers.send(&luned, &on, &self.events, moves) {
+                    app.move_refused(&unsent, refused, now.system);
                 }
             }
             Effect::Rename { on, rename } => {
@@ -5662,7 +5819,7 @@ impl Runner {
                             | worktrees::Pulled::Opened { worktree, .. }
                             | worktrees::Pulled::Unopened { worktree, .. } => *worktree,
                         };
-                        let started = Luned::at(&luned, &on, reach::ANSWER)
+                        let started = Luned::at(&luned, &on, daemon::ASKING)
                             .and_then(|mut client| start.send(&mut client, worktree, harness));
                         match started {
                             Ok(Some(flow)) => {
@@ -5718,7 +5875,7 @@ impl Runner {
         let start = start.clone();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                let mut client = Luned::at(&luned, &on, daemon::ASKING)?;
                 start.send(&mut client, worktree, harness)
             });
             match result {
@@ -5763,7 +5920,7 @@ impl Runner {
         let count = fix.finding_ids().len();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                let mut client = Luned::at(&luned, &on, daemon::ASKING)?;
                 let request = lune_domain::flows::start_review_fix_request(worktree, harness, &fix);
                 client.start_review_fix_flow(request)
             });
@@ -5785,7 +5942,7 @@ impl Runner {
         app: &mut App,
         on: Machine,
         worktree: WorktreeId,
-        hold: Option<&lune_domain::flows::StartLandHold>,
+        change: &HoldChange,
         now: Moment,
     ) {
         let luned = match self.luned() {
@@ -5803,20 +5960,15 @@ impl Runner {
             }
         };
         let events = self.events.to_loop();
-        let cleared = hold.is_none();
-        let request = lune_domain::flows::set_hold_request(worktree, hold);
+        let done = change.done();
+        let request = change.request(worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.set_flow_hold(request)
+                Luned::at(&luned, &on, daemon::ASKING)?.set_flow_hold(request)
             });
             match result {
                 Ok(_) => {
-                    let message = if cleared {
-                        "flow: land hold cleared"
-                    } else {
-                        "flow: land hold updated"
-                    };
-                    let note = Said::new(message.to_owned()).expect("a hold notice says what");
+                    let note = Said::new(done.to_owned()).expect("a hold notice says what");
                     events.deliver(Event::Notice(Level::Info, note));
                 }
                 Err(why) => {
@@ -5855,7 +6007,7 @@ impl Runner {
         let before_harness = app.sidebar.flow_harness(&on, worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
+                Luned::at(&luned, &on, daemon::ASKING)?.control_flow(worktree, api_control, harness)
             });
             match result {
                 Ok(Some(summary)) if control == FlowControl::TakeOver => {
@@ -5957,7 +6109,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let started = caught(ORCHESTRATOR_PANICKED, || {
                 let started =
-                    Luned::at(&luned, &on, orchestrate::ASKING)?.start_orchestrator(&target)?;
+                    Luned::at(&luned, &on, daemon::ASKING)?.start_orchestrator(&target)?;
                 let worktree = WorktreeId::of(started.worktree).ok_or("luned said no worktree")?;
                 let view = ViewId::of(started.view).ok_or("luned said no view")?;
                 Ok((worktree, view))
@@ -6599,6 +6751,10 @@ impl App {
             Effect::PostReviewComments(submitting) => {
                 self.apply_at(submitting.into_refused(why), now);
             }
+            Effect::SetReviewHidden { hidden, .. } => {
+                let verb = if hidden { "hide" } else { "show" };
+                self.notice_at(Level::Error, format!("{verb}: {why}"), now);
+            }
             Effect::UnwatchReview { .. } => {
                 self.notice_at(Level::Error, format!("unwatch: {why}"), now);
             }
@@ -6688,6 +6844,7 @@ impl App {
                 self.sidebar.unsent(ticket, &order, &why, now.system);
                 self.pacing.mark_dirty();
             }
+            Effect::MoveFlow { ticket, .. } => self.flow_unmoved(ticket, &why, now.system),
             Effect::Rename { rename, .. } => {
                 let notice = unrenamed(&rename, Unchanged::Refused(why));
                 self.sidebar.notify(Level::Error, notice);
@@ -7087,7 +7244,39 @@ type Renamers = WorkerPool<Renamer, RENAMERS_MAX>;
 
 struct Move {
     ticket: u64,
-    order: Reorder,
+    moves: Moves,
+}
+
+enum Moves {
+    Rows(Reorder),
+    Flow(FlowMove),
+}
+
+impl Moves {
+    fn asked(self, luned: &Path, on: &Machine, ticket: u64) -> Event {
+        match self {
+            Moves::Rows(order) => {
+                let asked = || worktrees::reordered(luned, on, &order);
+                match doubted(MOVE_PANICKED, asked) {
+                    Ok(kept) => Event::Moved { ticket, kept },
+                    Err(unmoved) => Event::Unmoved {
+                        on: on.clone(),
+                        ticket,
+                        order,
+                        unmoved,
+                    },
+                }
+            }
+            Moves::Flow(FlowMove { worktree, to }) => {
+                let request = flows::move_request(worktree, to);
+                let asked = || Luned::at(luned, on, daemon::ASKING)?.move_flow(request);
+                match caught(FLOW_PANICKED, asked) {
+                    Ok(_) => Event::FlowMoved { ticket },
+                    Err(why) => Event::FlowUnmoved { ticket, why },
+                }
+            }
+        }
+    }
 }
 
 const MOVE_PANICKED: ActionKind = ActionKind::Move;
@@ -7106,23 +7295,14 @@ impl MachineWorker for Mover {
         let (luned, on, events) = (luned.to_owned(), on.clone(), events.to_loop());
         let moving = thread::spawn(move || {
             let mut stopped = Stopped::default();
-            for Move { ticket, order } in asked {
+            for Move { ticket, moves } in asked {
                 if stopped.holds(ticket) {
                     continue;
                 }
-                let asked = || worktrees::reordered(&luned, &on, &order);
-                let event = match doubted(MOVE_PANICKED, asked) {
-                    Ok(kept) => Event::Moved { ticket, kept },
-                    Err(unmoved) => {
-                        stopped.stop(ticket);
-                        Event::Unmoved {
-                            on: on.clone(),
-                            ticket,
-                            order,
-                            unmoved,
-                        }
-                    }
-                };
+                let event = moves.asked(&luned, &on, ticket);
+                if matches!(event, Event::Unmoved { .. } | Event::FlowUnmoved { .. }) {
+                    stopped.stop(ticket);
+                }
                 if events.send(event).is_err() {
                     return;
                 }
@@ -7325,7 +7505,7 @@ impl App {
                 };
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
-                dirty |= self.sync_review_findings(false);
+                dirty |= self.sync_review_findings(SyncUrgency::Background);
                 if laid {
                     self.clear_window_moves();
                 }
@@ -7396,7 +7576,7 @@ impl App {
                         }
                     })
                     .unwrap_or(false);
-                dirty |= self.sync_review_findings(false);
+                dirty |= self.sync_review_findings(SyncUrgency::Background);
                 dirty |= self.maybe_fetch_diff(refetch);
                 dirty
             }
@@ -7493,7 +7673,7 @@ impl App {
                         *saved_since = true;
                     }
                     if completed.source.is_remote() {
-                        self.review_sync.last_remote_completed = None;
+                        self.review_sync.last_remote = None;
                     }
                     let mut dirty = false;
                     let mut notice = None;
@@ -7606,7 +7786,11 @@ impl App {
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_launch_warnings(launch_warnings);
                 changed |= self.hear_orchestrator_ends(now.system);
-                reviewed_worktrees.extend(self.check_watched_review_transitions());
+                let (ready_worktrees, any_ready_review) = self.check_watched_review_transitions();
+                reviewed_worktrees.extend(ready_worktrees);
+                if any_ready_review && self.sidebar.showing() == Showing::Reviews {
+                    self.ask_reviews(now.steady, true);
+                }
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
                     let mut refetch_ports = None;
@@ -7652,7 +7836,11 @@ impl App {
                             .iter()
                             .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
                     });
-                changed |= self.sync_review_findings(force_findings);
+                changed |= self.sync_review_findings(if force_findings {
+                    SyncUrgency::Force
+                } else {
+                    SyncUrgency::Background
+                });
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
                     let acts = self.alerts.heard(machines, now.steady);
@@ -7703,6 +7891,14 @@ impl App {
             } => {
                 let note = unmoved.said("not moved", "the rows may have moved");
                 self.sidebar.unmoved(&on, ticket, &order, note, now.system);
+                self.sidebar_changed()
+            }
+            Event::FlowMoved { ticket } => {
+                self.sidebar.flow_moved(ticket, now);
+                self.sidebar_changed()
+            }
+            Event::FlowUnmoved { ticket, why } => {
+                self.flow_unmoved(ticket, &why, now.system);
                 self.sidebar_changed()
             }
             Event::Copy(clip) => self.clip(clip),
@@ -8080,7 +8276,7 @@ impl App {
                         if let Ok(issue::FiledFollowUp { filed, recorded }) = filed {
                             match recorded {
                                 Ok(()) => {
-                                    let _ = self.sync_review_findings(true);
+                                    let _ = self.sync_review_findings(SyncUrgency::Force);
                                 }
                                 Err(why) => {
                                     let url = filed.link().url();
@@ -8140,7 +8336,7 @@ impl App {
                         log::say(&format!("ack: posted {kind} on {target}: {url}"));
                         self.sidebar
                             .notify(Level::Info, format!("posted {kind} on {target}: {url}"));
-                        let _ = self.sync_review_findings(true);
+                        let _ = self.sync_review_findings(SyncUrgency::Force);
                     }
                     Err(Unposted::Refused(_)) => {}
                     Err(Unposted::InDoubt(why)) => {
@@ -8253,7 +8449,7 @@ impl App {
                     post.posted(outcome);
                 }
                 if marked_posted {
-                    let _ = self.sync_review_findings(true);
+                    let _ = self.sync_review_findings(SyncUrgency::Force);
                 }
                 true
             }
@@ -10197,12 +10393,9 @@ impl App {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
                     if viewed.reviews() || viewed.showing_findings() {
-                        let ctx = self.sidebar.worktree_context();
-                        if ctx.worktree_row().is_some() {
-                            ctx.with_review_findings(viewed.review_findings_context())
-                        } else {
-                            ctx
-                        }
+                        self.sidebar
+                            .worktree_context()
+                            .with_review_findings(viewed.review_findings_context())
                     } else if viewed.welcomes() || viewed.showing_dashboard() {
                         self.sidebar.worktree_context()
                     } else if let Some(view) = viewed.focused_sleeping() {
@@ -10229,6 +10422,8 @@ impl App {
 
     fn palette(&self) -> Palette {
         let context = self.context();
+        let flows = self.sidebar.active_flows(context.machine());
+        let context = context.with_active_flows(flows);
         let agent = self.sidebar.agent_for(&context);
         Palette { context, agent }
     }
@@ -10327,8 +10522,8 @@ impl App {
         match action {
             ReviewAction::None => false,
             ReviewAction::Reload => {
-                let mut dirty = self.sync_review_findings(true);
-                dirty |= self.fetch_diff();
+                let mut dirty = self.sync_review_findings(SyncUrgency::Force);
+                dirty |= self.maybe_fetch_diff(true);
                 dirty
             }
             ReviewAction::Explain(excerpt) => {
@@ -10385,7 +10580,7 @@ impl App {
                         .map(|right| (right.machine().clone(), right.worktree(), id))
                 });
                 self.with_shown(Viewed::findings);
-                let _ = self.sync_review_findings(false);
+                let _ = self.sync_review_findings(SyncUrgency::RetryFailed);
                 true
             }
             ReviewAction::JumpToDiff {
@@ -10419,7 +10614,7 @@ impl App {
                 }
                 self.with_shown(Viewed::open_or_focus_review);
                 let _ = self.maybe_fetch_diff(false);
-                let _ = self.sync_review_findings(false);
+                let _ = self.sync_review_findings(SyncUrgency::RetryFailed);
                 true
             }
             ReviewAction::StartFix {
@@ -11892,8 +12087,16 @@ impl App {
             } => {
                 self.control_flow(on, worktree, control, harness);
             }
-            Asked::SetFlowHold { on, worktree, hold } => {
-                self.set_flow_hold(on, worktree, hold);
+            Asked::SetFlowHold {
+                on,
+                worktree,
+                change,
+            } => {
+                self.queue_effect(Effect::SetFlowHold {
+                    on,
+                    worktree,
+                    change,
+                });
             }
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
@@ -12056,6 +12259,9 @@ impl App {
             Asked::PostReviewComments { on, page, dir } => {
                 self.open_review_post(on, page, dir, wall);
             }
+            Asked::SetReviewHidden { on, page, hidden } => {
+                self.queue_effect(Effect::SetReviewHidden { on, page, hidden });
+            }
             Asked::UnwatchReview { on, page } => {
                 self.queue_effect(Effect::UnwatchReview { on, page });
             }
@@ -12093,6 +12299,19 @@ impl App {
                     self.retire_unconfigured_remote(&target);
                 }
             }
+            Asked::MoveFlow { on, asked } => {
+                let moved = self.sidebar.move_flow(&on, asked, wall);
+                self.pacing.mark_dirty();
+                let Some(ticket) = moved else {
+                    return;
+                };
+                let queued = self.effects.has_room();
+                let target = on.clone();
+                self.queue_effect(Effect::MoveFlow { on, ticket, asked });
+                if queued {
+                    self.retire_unconfigured_remote(&target);
+                }
+            }
             Asked::Quit => {
                 assert!(!self.quit_asked, "lune follows nothing once asked to quit");
                 self.ask_to_quit(None, wall);
@@ -12100,31 +12319,31 @@ impl App {
         }
     }
 
-    fn move_refused(
-        &mut self,
-        ticket: u64,
-        order: &Reorder,
-        refused: WorkerRefused,
-        wall: SystemTime,
-    ) {
-        match refused {
+    fn move_refused(&mut self, unsent: &Move, refused: WorkerRefused, wall: SystemTime) {
+        let why = match refused {
             WorkerRefused::Full => {
-                let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
-                self.sidebar.unsent(ticket, order, &why, wall);
+                format!("{} moves are on their way already", sidebar::MOVES_MAX)
             }
-            WorkerRefused::Disconnected => {
-                let why = "the moves have stopped: move it again";
-                self.sidebar.unsent(ticket, order, why, wall);
-            }
+            WorkerRefused::Disconnected => "the moves have stopped: move it again".to_owned(),
             WorkerRefused::Draining => {
-                let why = "previous moves for this machine are still finishing";
-                self.sidebar.unsent(ticket, order, why, wall);
+                "previous moves for this machine are still finishing".to_owned()
             }
             WorkerRefused::AtCapacity => {
-                let why = format!("lune moves on at most {MOVERS_MAX} machines at once");
-                self.sidebar.unsent(ticket, order, &why, wall);
+                format!("lune moves on at most {MOVERS_MAX} machines at once")
             }
+        };
+        match &unsent.moves {
+            Moves::Rows(order) => {
+                self.sidebar.unsent(unsent.ticket, order, &why, wall);
+                self.pacing.mark_dirty();
+            }
+            Moves::Flow(_) => self.flow_unmoved(unsent.ticket, &why, wall),
         }
+    }
+
+    fn flow_unmoved(&mut self, ticket: u64, why: &str, wall: SystemTime) {
+        let note = format!("flow not moved: {why}");
+        self.sidebar.flow_unmoved(ticket, note, wall);
         self.pacing.mark_dirty();
     }
 
@@ -12183,15 +12402,6 @@ impl App {
             control,
             harness,
         });
-    }
-
-    fn set_flow_hold(
-        &mut self,
-        on: Machine,
-        worktree: WorktreeId,
-        hold: Option<Box<lune_domain::flows::StartLandHold>>,
-    ) {
-        self.queue_effect(Effect::SetFlowHold { on, worktree, hold });
     }
 
     fn hear_restart_notices(&mut self, notices: Vec<(Machine, luned::api::RestartNotice)>) -> bool {
@@ -12314,18 +12524,21 @@ impl App {
         reviewed
     }
 
-    fn check_watched_review_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
+    fn check_watched_review_transitions(&mut self) -> (Vec<(Machine, WorktreeId)>, bool) {
         let mut current = WatchedReviewStates::new();
         let mut newly_ready = Vec::new();
+        let mut any_newly_ready = false;
         for (machine, worktree_id, row) in self.sidebar.watched_reviews_ready() {
             let Some((head, step)) = row.ready_step() else {
                 continue;
             };
             let key = (machine.clone(), row.pr.url().to_owned());
             let next = (head.clone(), step);
-            if let Some(previous) = self.watched_review_ready.as_ref()
+            if !row.hidden
+                && let Some(previous) = self.watched_review_ready.as_ref()
                 && previous.get(&key) != Some(&next)
             {
+                any_newly_ready = true;
                 let notice = next.1.notice_text(&row.pr);
                 self.sidebar.notify(Level::Info, notice.clone());
                 self.desktop.tell(Told::flow(
@@ -12340,7 +12553,7 @@ impl App {
             current.insert(key, next);
         }
         self.watched_review_ready = Some(current);
-        newly_ready
+        (newly_ready, any_newly_ready)
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
@@ -12962,11 +13175,17 @@ impl App {
                 return false;
             }
         };
+        let failed = review.as_ref().is_some_and(ReviewSyncOutcome::is_failed)
+            || findings
+                .as_ref()
+                .is_some_and(FindingsSyncOutcome::is_failed);
         let mut dirty = false;
         let mut stale_for_a_save = false;
         let mut skipped_for_pending = false;
+        let mut skipped_for_draft = false;
         let mut applied_viewed: Option<(u64, Vec<ViewId>, Vec<ViewId>)> = None;
         let mut pinned = None;
+        let mut unrefreshed = None;
         let pending_select = self.pending_findings_select.take();
         let pending_jump = self.pending_diff_jump.take();
         let mut keep_select = None;
@@ -12993,6 +13212,7 @@ impl App {
             }
             let (review_views, findings_views) = right.review_findings_view_ids();
             applied_viewed = Some((right.number(), review_views, findings_views));
+            skipped_for_draft = !failed && right.is_drafting_in_findings();
             if let Some(review_outcome) = review {
                 match review_outcome {
                     ReviewSyncOutcome::Load {
@@ -13031,6 +13251,11 @@ impl App {
                                         );
                                         pinned = Some((source, head_sha));
                                     } else {
+                                        if let LoadOutcome::Failed { error } = &load_outcome {
+                                            unrefreshed =
+                                                FindingsUnavailableReason::Failed(error.clone())
+                                                    .diff_banner();
+                                        }
                                         dirty |= right.apply_pinned_findings_refresh(
                                             &source,
                                             &head_sha,
@@ -13043,6 +13268,8 @@ impl App {
                                     if pin {
                                         dirty |= right.apply_pinned_findings_unavailable(&reason);
                                         pinned = Some((source, head_sha));
+                                    } else {
+                                        unrefreshed = reason.diff_banner();
                                     }
                                 }
                             }
@@ -13088,6 +13315,10 @@ impl App {
         });
         self.pending_findings_select = keep_select;
         self.pending_diff_jump = keep_jump;
+        if let Some(why) = unrefreshed {
+            self.sidebar.notify(Level::Warn, why);
+            dirty = true;
+        }
         if let Some((source, head_sha)) = pinned
             && self
                 .pending_pinned_review
@@ -13099,30 +13330,41 @@ impl App {
             self.pending_pinned_review = None;
         }
         let resync = if stale_for_a_save {
-            Some(resync.unwrap_or(false) || force)
+            resync.max(Some(if force {
+                SyncUrgency::Force
+            } else {
+                SyncUrgency::RetryFailed
+            }))
         } else {
             resync
         };
         if matches!(target.on, Machine::Remote(_))
             && resync.is_none()
             && !skipped_for_pending
+            && !skipped_for_draft
             && let Some((viewed, review_views, findings_views)) = applied_viewed
         {
-            self.review_sync.last_remote_completed = Some(Box::new(CompletedRemoteSync {
+            self.review_sync.last_remote = Some(Box::new(AnsweredRemoteSync {
                 viewed,
                 review_views,
                 findings_views,
                 target: target.clone(),
+                answer: if failed {
+                    RemoteAnswer::Failed
+                } else {
+                    RemoteAnswer::Read
+                },
             }));
         }
-        if let Some(queued_force) = resync {
-            dirty |= self.sync_review_findings(queued_force);
+        if let Some(queued) = resync {
+            dirty |= self.sync_review_findings(queued);
         }
         dirty
     }
 
     #[must_use]
-    fn sync_review_findings(&mut self, force: bool) -> bool {
+    fn sync_review_findings(&mut self, urgency: SyncUrgency) -> bool {
+        let force = urgency == SyncUrgency::Force;
         let Some((
             viewed_number,
             review_views,
@@ -13385,23 +13627,19 @@ impl App {
             pinned_findings,
         };
         if is_remote
-            && !force
             && !is_new_pin
-            && self
-                .review_sync
-                .last_remote_completed
-                .as_deref()
-                .is_some_and(|completed| {
-                    completed.viewed == viewed_number
-                        && completed.review_views == review_views
-                        && completed.findings_views == findings_views
-                        && completed.target == target
-                })
+            && self.review_sync.last_remote.as_deref().is_some_and(|last| {
+                urgency.settles_for(last.answer)
+                    && last.viewed == viewed_number
+                    && last.review_views == review_views
+                    && last.findings_views == findings_views
+                    && last.target == target
+            })
         {
             return dirty;
         }
         if is_remote && (force || is_new_pin) {
-            self.review_sync.last_remote_completed = None;
+            self.review_sync.last_remote = None;
         }
         let _ = self.pane.with_viewed_mut(|right| {
             if is_new_pin {
@@ -13419,7 +13657,9 @@ impl App {
                 resync,
                 ..
             } if **inflight_target == target => {
-                *resync = Some(resync.unwrap_or(false) || force);
+                if !is_remote || force {
+                    *resync = (*resync).max(Some(urgency));
+                }
             }
             ReviewSyncFlight::Idle | ReviewSyncFlight::InFlight { .. } => {
                 let generation = self.review_sync.next_generation();
@@ -13451,7 +13691,7 @@ impl App {
         self.go_worktree(on, worktree, None, wall);
         self.with_shown(Viewed::findings);
         self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-        let _ = self.sync_review_findings(true);
+        let _ = self.sync_review_findings(SyncUrgency::Force);
     }
 
     fn open_dashboard(&mut self, on: &Machine, worktree: Option<WorktreeId>, wall: SystemTime) {
@@ -13639,7 +13879,7 @@ impl App {
         ));
         self.with_shown(Viewed::findings);
         self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-        let _ = self.sync_review_findings(true);
+        let _ = self.sync_review_findings(SyncUrgency::Force);
     }
 
     fn start_fix_for_findings(
@@ -13799,7 +14039,7 @@ impl App {
                         self.sidebar
                             .notify(level, blocked.message(&target.finding_id));
                         if needs_sync {
-                            let _ = self.sync_review_findings(true);
+                            let _ = self.sync_review_findings(SyncUrgency::Force);
                         }
                         None
                     }
@@ -13810,7 +14050,7 @@ impl App {
                     Level::Error,
                     "review.json no longer exists for this review".to_owned(),
                 );
-                let _ = self.sync_review_findings(true);
+                let _ = self.sync_review_findings(SyncUrgency::Force);
                 None
             }
             luned::flows::review_store::LoadReviewOutcome::Failed(why) => {
@@ -16834,6 +17074,7 @@ fn flow_transition(
     flow: &rows::FlowRow,
     next: &FlowState,
 ) -> Option<FlowTransition> {
+    let name = flow.title_or(name);
     match flow.status {
         flows::FlowStatus::Paused {
             taken_over,
@@ -17456,9 +17697,12 @@ mod tests {
         let terminals: Vec<api::Terminal> = (1..=views)
             .map(|id| api::Terminal {
                 id: u64::from(id),
-                found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id, made_at }),
+                    command: Some("claude".to_owned()),
+                    ..api::terminal::Running::default()
+                })),
                 folder: "/w/lune".to_owned(),
-                command: Some("claude".to_owned()),
                 ..api::Terminal::default()
             })
             .collect();
@@ -17522,9 +17766,12 @@ mod tests {
                     let key = api::TerminalKey { id, made_at };
                     terminals.push(api::Terminal {
                         id: u64::from(id),
-                        found: Some(api::terminal::Found::Key(key)),
+                        state: Some(api::terminal::State::Running(api::terminal::Running {
+                            key: Some(key),
+                            command: Some("claude".to_owned()),
+                            ..api::terminal::Running::default()
+                        })),
                         folder: folder.clone(),
-                        command: Some("claude".to_owned()),
                         ..api::Terminal::default()
                     });
                     agents.push(api::Agent {
@@ -19271,7 +19518,7 @@ mod tests {
             &events,
             Move {
                 ticket: 1,
-                order: order.clone(),
+                moves: Moves::Rows(order.clone()),
             },
         );
         assert!(matches!(blocked, Err((_, WorkerRefused::Draining))));
@@ -19297,7 +19544,7 @@ mod tests {
             &events,
             Move {
                 ticket: 2,
-                order: order.clone(),
+                moves: Moves::Rows(order.clone()),
             },
         );
         assert!(matches!(at_cap, Err((_, WorkerRefused::AtCapacity))));
@@ -20479,12 +20726,12 @@ mod tests {
             let made_at = Some(prost_types::Timestamp::default());
             let term = api::Terminal {
                 id: 1,
-                found: Some(api::terminal::Found::Key(api::TerminalKey {
-                    id: 1,
-                    made_at,
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id: 1, made_at }),
+                    command: Some("agy".to_owned()),
+                    ..api::terminal::Running::default()
                 })),
                 folder: "/w/lune".to_owned(),
-                command: Some("agy".to_owned()),
                 ..api::Terminal::default()
             };
             let worktree = api::Worktree {
@@ -21611,6 +21858,7 @@ mod tests {
     fn take_over_notice_names_the_step_and_skill() {
         let summary =
             |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
+                title: None,
                 worktree: 1,
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
@@ -21644,6 +21892,9 @@ mod tests {
                 since_secs: None,
                 pending_land_hold: None,
                 land_hold_editable: false,
+                up_next: None,
+                start_after: None,
+                land_after: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -21706,6 +21957,39 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_move_goes_to_luned_and_a_refusal_comes_back_as_a_toast() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let wanted = FlowMove {
+            worktree: WorktreeId::of(7).unwrap(),
+            to: lune_domain::flows::MoveTo::First,
+        };
+        let _ = app.take_effects();
+        let ask = |app: &mut App| {
+            let on = Machine::Local;
+            app.follow(Asked::MoveFlow { on, asked: wanted }, now);
+            let asked = app.take_effects().into_iter().find_map(|it| match it {
+                Effect::MoveFlow { on, ticket, asked } => Some((on, ticket, asked)),
+                _ => None,
+            });
+            asked.expect("a move for luned")
+        };
+        let (on, first, asked) = ask(&mut app);
+        assert_eq!((&on, asked), (&Machine::Local, wanted));
+        let (_, again, _) = ask(&mut app);
+        assert_eq!(first, again, "moves not answered share a ticket");
+
+        let nowhere = Path::new("/nonexistent/luned.sock");
+        let refused = Moves::Flow(asked).asked(nowhere, &on, first);
+        assert!(matches!(&refused, Event::FlowUnmoved { ticket, .. } if *ticket == first));
+        app.handle_at(refused, now);
+        let toast = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(toast.starts_with("flow not moved: "), "{toast}");
+        let (_, next, _) = ask(&mut app);
+        assert_ne!(next, first, "a refusal ends its ticket");
+    }
+
+    #[test]
     fn a_flow_started_past_the_limit_says_it_is_queued_and_why() {
         let started = |status| luned::api::FlowSummary {
             worktree: 1,
@@ -21716,15 +22000,13 @@ mod tests {
             step_total: 2,
             stage_label: "review".to_owned(),
             badge: "queued".to_owned(),
-            detail: Some(
-                "#2 in the queue: this machine runs 4 flows, at its limit of 4".to_owned(),
-            ),
+            detail: Some("waits for a machine slot, 4 of 4 running".to_owned()),
             status: Some(status),
             ..luned::api::FlowSummary::default()
         };
         assert_eq!(
             queued_note(&started(luned::api::flow_summary::Status::Queued(()))).as_deref(),
-            Some("flow queued, #2 in the queue: this machine runs 4 flows, at its limit of 4")
+            Some("flow queued, waits for a machine slot, 4 of 4 running")
         );
         assert_eq!(
             queued_note(&started(luned::api::flow_summary::Status::Running(()))),
@@ -21798,6 +22080,7 @@ mod tests {
     #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
@@ -21819,6 +22102,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,
@@ -21887,6 +22173,19 @@ mod tests {
         assert_eq!(
             flow_transition(Some(&pr_open_state), "feat", &pr_open_row, &pr_open_state),
             None
+        );
+
+        let titled_row = rows::FlowRow {
+            title: flows::FlowTitle::folded("Cache proofs between runs"),
+            ..row(flows::FlowStatus::Merged, None)
+        };
+        let titled_state = FlowState::of(titled_row.status, titled_row.detail.as_deref());
+        assert_eq!(
+            flow_transition(Some(&running_state), "feat", &titled_row, &titled_state),
+            Some(FlowTransition::Merged {
+                name: "Cache proofs between runs".to_owned(),
+            }),
+            "a toast and a desktop notification name the flow by its title"
         );
     }
 
@@ -22134,6 +22433,7 @@ mod tests {
                     last_reviewed_head: head.clone(),
                     state: WatchedReviewState::Quiet.into(),
                     ready_step: None,
+                    hidden: false,
                 }],
                 ..remote::Host::default()
             })),
@@ -23605,7 +23905,7 @@ mod tests {
                     mode: lune_domain::flows::FlowMode::Unattended,
                     prompt: None,
                     skills: lune_domain::flows::ShipReviewSkills::Default,
-                    land_hold: None,
+                    terms: Box::default(),
                 },
             );
             app.control_flow(Machine::Local, worktree, FlowControl::Pause, None);
@@ -27717,12 +28017,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 seen: Some(api::worktree::Seen::Unread(())),
                 terminals: vec![api::Terminal {
                     id: 30,
-                    found: Some(api::terminal::Found::Key(api::TerminalKey {
-                        id: 30,
-                        made_at,
+                    state: Some(api::terminal::State::Running(api::terminal::Running {
+                        key: Some(api::TerminalKey { id: 30, made_at }),
+                        command: Some("claude".to_owned()),
+                        ..api::terminal::Running::default()
                     })),
                     folder: talk.to_owned(),
-                    command: Some("claude".to_owned()),
                     ..api::Terminal::default()
                 }],
                 ..api::Worktree::default()
@@ -29090,12 +29390,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
             seen: Some(api::worktree::Seen::Unread(())),
             terminals: vec![api::Terminal {
                 id: 3,
-                found: Some(api::terminal::Found::Key(api::TerminalKey {
-                    id: 3,
-                    made_at,
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id: 3, made_at }),
+                    command: Some("claude".to_owned()),
+                    ..api::terminal::Running::default()
                 })),
                 folder: "/w/lune-issue-7".to_owned(),
-                command: Some("claude".to_owned()),
                 ..api::Terminal::default()
             }],
             ..api::Worktree::default()
@@ -30652,9 +30952,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let made_at = Some(prost_types::Timestamp::default());
         let terminal = |id: u32, folder: &str| api::Terminal {
             id: u64::from(id),
-            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey { id, made_at }),
+                command: Some("fish".to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: folder.to_owned(),
-            command: Some("fish".to_owned()),
             ..api::Terminal::default()
         };
         let worktree =
@@ -31382,9 +31685,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let made_at = Some(prost_types::Timestamp::default());
         let terminal_row = |id: u32, folder: &str, command: &str| api::Terminal {
             id: u64::from(id),
-            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey { id, made_at }),
+                command: Some(command.to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: folder.to_owned(),
-            command: Some(command.to_owned()),
             ..api::Terminal::default()
         };
         let worktree_row =
@@ -32347,6 +32653,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                             },
                         )),
                     }),
+                    hidden: false,
                 }],
             ))),
             now,
@@ -32368,6 +32675,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                         head_sha: sha_b.clone(),
                         kind: Some(luned::api::watched_review_step::Kind::Ack(())),
                     }),
+                    hidden: false,
                 }],
             ))),
             now,
@@ -32465,6 +32773,92 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             other => panic!("expected PostAck, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manual_unhide_of_ready_review_does_not_re_notify_while_new_cycle_does() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let pr_url = "https://github.com/cashubtc/cdk/pull/2736";
+
+        app.sidebar.show_section(Showing::Reviews, now.system);
+
+        let make_host = |seq: u64, watched: Vec<luned::api::WatchedReview>| luned::api::Host {
+            version: Some(luned::api::Version { pid: 1, seq }),
+            watched_reviews: watched,
+            ..luned::api::Host::default()
+        };
+        let ready_row = |head: &str, hidden: bool| luned::api::WatchedReview {
+            pr_url: pr_url.to_owned(),
+            last_reviewed_head: head.to_owned(),
+            worktree_dir: None,
+            state: luned::api::WatchedReviewState::Ready.into(),
+            ready_step: Some(luned::api::WatchedReviewStep {
+                head_sha: head.to_owned(),
+                kind: Some(luned::api::watched_review_step::Kind::Ack(())),
+            }),
+            hidden,
+        };
+
+        app.handle_at(Event::Daemon(Ok(make_host(1, Vec::new()))), now);
+        app.take_effects();
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(2, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
+        app.reviews_listing.in_flight = false;
+
+        app.sidebar.notify(
+            Level::Info,
+            "hid cashubtc/cdk#2736 (still watching)".to_owned(),
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(3, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.sidebar
+            .notify(Level::Info, "showing cashubtc/cdk#2736".to_owned());
+        app.handle_at(
+            Event::Daemon(Ok(make_host(4, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("showing cashubtc/cdk#2736")
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(5, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(6, vec![ready_row(&sha_b, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
     }
 
     const ON_A_REVIEW_PR: &str = "https://github.com/lorenzolfm/lune/pull/42";
@@ -32592,7 +32986,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         let _ = app.take_effects();
 
-        let _ = app.sync_review_findings(true);
+        let _ = app.sync_review_findings(SyncUrgency::Force);
         let (generation, target, state_dir, force) = app
             .take_effects()
             .into_iter()
@@ -32688,8 +33082,8 @@ diff --git a/src/lib.rs b/src/lib.rs
             lune_domain::flows::GitOid::parse(older_sha).unwrap(),
         ));
 
-        let _ = app.sync_review_findings(true);
-        let _ = app.sync_review_findings(true);
+        let _ = app.sync_review_findings(SyncUrgency::Force);
+        let _ = app.sync_review_findings(SyncUrgency::Force);
         drain_review_effects(&mut app, now);
 
         let shown = app
@@ -33248,7 +33642,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             now,
         );
         app.handle_at(Event::Daemon(Ok(host.clone())), now);
-        let _ = app.sync_review_findings(true);
+        let _ = app.sync_review_findings(SyncUrgency::Force);
         app.handle_at(Event::Daemon(Ok(host)), now);
 
         let syncs: Vec<_> = app
@@ -33418,7 +33812,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             now,
         );
         app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
-        let _ = app.sync_review_findings(true);
+        let _ = app.sync_review_findings(SyncUrgency::Force);
         drain_review_effects(&mut app, now);
 
         app.handle_at(
@@ -33953,6 +34347,393 @@ diff --git a/src/lib.rs b/src/lib.rs
                     if target.pinned_findings.as_ref().is_some_and(|p| p.source == remote_source)
             )),
             "opening a remote past review must sync it by remote source"
+        );
+    }
+
+    fn far_host() -> Host {
+        let mut host = busy_host(2, "local");
+        let pull_request = lune_protocol::github::PullRequest {
+            page: PullPage::parse(ON_A_REVIEW_PR).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        }
+        .to_api("/w/lune");
+        host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: host.projects.clone(),
+                    pull_requests: vec![pull_request],
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        host
+    }
+
+    fn lay_views(app: &mut App, founds: &[luned::api::show_response::view::Found], now: Moment) {
+        use luned::api::{show_request, show_response};
+        let viewed = app.viewed().unwrap();
+        let (number, worktree) = (viewed.number(), viewed.worktree());
+        let columns = 100 / u32::try_from(founds.len()).unwrap();
+        let laid = luned::Laid::heard(show_response::Laid {
+            worktree: worktree.get(),
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: (0..)
+                .zip(founds)
+                .map(|(at, found)| show_response::View {
+                    id: 10 + u64::from(at),
+                    rect: Some(show_response::Rect {
+                        column: at * columns,
+                        row: 0,
+                        columns,
+                        rows: 28,
+                    }),
+                    found: Some(*found),
+                    phone_size: None,
+                })
+                .collect(),
+            shown: Some(show_response::laid::Shown::Tiled(10)),
+            version: None,
+            owns_size: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+    }
+
+    fn lay_findings(app: &mut App, now: Moment) {
+        lay_views(
+            app,
+            &[luned::api::show_response::view::Found::Findings(())],
+            now,
+        );
+    }
+
+    fn app_on_far_findings() -> (App, Moment, Inbox, tempfile::TempDir) {
+        let (mut app, inbox, state) = test_app(140, 28);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(far_host())), now);
+        app.open_findings_for(
+            &Machine::Remote("far".parse().unwrap()),
+            WorktreeId::of(100).unwrap(),
+            now.system,
+        );
+        lay_findings(&mut app, now);
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+        (app, now, inbox, state)
+    }
+
+    type AskedFindingsSync = (NonZeroU64, ReviewSyncTarget, bool);
+
+    fn take_findings_sync(app: &mut App) -> Option<AskedFindingsSync> {
+        let mut syncs = app.take_effects().into_iter().filter_map(|effect| {
+            if let Effect::SyncReviewFindings {
+                generation,
+                target,
+                force,
+                ..
+            } = effect
+            {
+                Some((generation, target, force))
+            } else {
+                None
+            }
+        });
+        let sync = syncs.next();
+        assert!(syncs.next().is_none(), "one sync is in flight at most");
+        sync
+    }
+
+    fn fail_findings_sync(
+        app: &mut App,
+        sync: AskedFindingsSync,
+        reason: FindingsUnavailableReason,
+        now: Moment,
+    ) {
+        let failed = FindingsSyncOutcome::Synced {
+            target: FindingsSyncTarget::Unavailable(reason),
+            outcome: None,
+        };
+        answer_findings_sync(app, sync, failed, now);
+    }
+
+    fn far_unreachable() -> FindingsUnavailableReason {
+        FindingsUnavailableReason::Unreachable {
+            machine: "far".to_owned(),
+        }
+    }
+
+    fn press_r(app: &mut App, now: Moment) {
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('r')))),
+            now,
+        );
+    }
+
+    #[test]
+    fn a_failed_remote_findings_sync_waits_for_a_retry() {
+        let (mut app, now, _inbox, _state) = app_on_far_findings();
+        let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+        fail_findings_sync(&mut app, opened, far_unreachable(), now);
+
+        let unavailable = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            unavailable.contains("Remote machine unreachable"),
+            "{unavailable}"
+        );
+        assert!(unavailable.contains("Press r to retry"), "{unavailable}");
+        assert!(
+            app.context()
+                .fits(crate::actions::Action::ReviewReloadFindings),
+            "the Space menu offers a reload while findings are unavailable"
+        );
+
+        press_r(&mut app, now);
+        let retried = take_findings_sync(&mut app).expect("r syncs the findings again");
+        assert!(retried.2, "r reads past what lune holds");
+        let loading = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(loading.contains("Loading review findings"), "{loading}");
+
+        fail_findings_sync(
+            &mut app,
+            retried,
+            FindingsUnavailableReason::Failed("remote read failed".to_owned()),
+            now,
+        );
+        assert!(take_findings_sync(&mut app).is_none());
+        let _ = app.handle_review_action(ReviewAction::OpenFindings { selected: None }, now.system);
+        assert!(
+            take_findings_sync(&mut app).is_some(),
+            "opening the findings again retries a failed sync"
+        );
+    }
+
+    #[test]
+    fn background_events_leave_a_failed_remote_findings_sync_alone() {
+        let (mut app, now, _inbox, _state) = app_on_far_findings();
+        let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+        fail_findings_sync(&mut app, opened, far_unreachable(), now);
+
+        app.handle_at(Event::Daemon(Ok(far_host())), now);
+        assert!(take_findings_sync(&mut app).is_none(), "a daemon tick");
+
+        lay_findings(&mut app, now);
+        assert!(
+            take_findings_sync(&mut app).is_none(),
+            "an unchanged layout"
+        );
+
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Remote("far".parse().unwrap()),
+                worktree: WorktreeId::of(100).unwrap(),
+                revision: NonZeroU64::MIN,
+                loaded: Err("could not reach far".to_owned()),
+            },
+            now,
+        );
+        assert!(take_findings_sync(&mut app).is_none(), "a failed diff");
+    }
+
+    #[test]
+    fn a_daemon_tick_during_a_remote_findings_sync_does_not_repeat_it() {
+        let (mut app, now, _inbox, _state) = app_on_far_findings();
+        let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+        app.handle_at(Event::Daemon(Ok(far_host())), now);
+        assert!(take_findings_sync(&mut app).is_none());
+
+        fail_findings_sync(&mut app, opened, far_unreachable(), now);
+        assert!(take_findings_sync(&mut app).is_none());
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("Remote machine unreachable"), "{screen}");
+    }
+
+    #[test]
+    fn a_reload_during_a_remote_findings_sync_reads_them_once_more() {
+        let (mut app, now, _inbox, _state) = app_on_far_findings();
+        let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+        press_r(&mut app, now);
+        app.handle_at(Event::Daemon(Ok(far_host())), now);
+        assert!(take_findings_sync(&mut app).is_none());
+
+        fail_findings_sync(&mut app, opened, far_unreachable(), now);
+        let again = take_findings_sync(&mut app).expect("the reload runs after the sync it met");
+        assert!(again.2);
+        fail_findings_sync(&mut app, again, far_unreachable(), now);
+        assert!(take_findings_sync(&mut app).is_none());
+    }
+
+    fn far_findings_at(head_sha: &str) -> FindingsSyncOutcome {
+        let pr = GitHubPullPage::of(PullPage::parse(ON_A_REVIEW_PR).unwrap()).unwrap();
+        let source = ReviewSource::remote("far".parse().unwrap(), pr.clone());
+        let report = lune_domain::reviews::ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{head_sha}","mode":"own-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"Use checked_shl"}}
+            ]}}"#
+        ))
+        .unwrap();
+        FindingsSyncOutcome::Synced {
+            target: FindingsSyncTarget::Available {
+                pr,
+                source: source.clone(),
+                head_sha: lune_domain::flows::GitOid::parse(head_sha).unwrap(),
+                worktree_head: None,
+            },
+            outcome: Some(LoadOutcome::Loaded(Box::new(LoadedFindings {
+                source,
+                report,
+                pr_summary: None,
+            }))),
+        }
+    }
+
+    fn answer_findings_sync(
+        app: &mut App,
+        (generation, target, force): AskedFindingsSync,
+        findings: FindingsSyncOutcome,
+        now: Moment,
+    ) {
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: None,
+                findings: Some(Box::new(findings)),
+            },
+            now,
+        );
+    }
+
+    #[test]
+    fn remote_findings_held_back_by_a_draft_are_read_again_once_it_closes() {
+        use luned::api::show_response::view::Found;
+        let older = "89abcdef0123456789abcdef0123456789abcdef";
+        let newer = "0123456789abcdef0123456789abcdef01234567";
+        let (mut app, now, _inbox, _state) = app_on_far_findings();
+        let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+        answer_findings_sync(&mut app, opened, far_findings_at(older), now);
+
+        lay_views(&mut app, &[Found::Findings(()), Found::Review(())], now);
+        let _ = app.take_effects();
+        let diff = lune_protocol::diff::ReadDiff::new(
+            Said::new("main".to_owned()).unwrap(),
+            Said::new("pr-42".to_owned()).unwrap(),
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_head_oid(Some(lune_domain::flows::GitOid::parse(newer).unwrap()));
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Remote("far".parse().unwrap()),
+                worktree: WorktreeId::of(100).unwrap(),
+                revision: NonZeroU64::MIN,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&diff))),
+            },
+            now,
+        );
+        let moved = take_findings_sync(&mut app).expect("a moved head syncs the findings");
+
+        let key = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        key(&mut app, KeyCode::Char('e'));
+        assert!(app.viewed().unwrap().is_drafting_in_findings());
+        answer_findings_sync(&mut app, moved, far_findings_at(newer), now);
+        assert!(app.viewed().unwrap().is_drafting_in_findings());
+
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.viewed().unwrap().is_drafting_in_findings());
+        app.handle_at(Event::Daemon(Ok(far_host())), now);
+        assert!(take_findings_sync(&mut app).is_some());
+    }
+
+    #[test]
+    fn reloading_a_past_review_that_cannot_be_read_says_why_and_keeps_it() {
+        let head_sha = "89abcdef0123456789abcdef0123456789abcdef";
+        let pinned = |outcome| {
+            let pr = GitHubPullPage::of(PullPage::parse(ON_A_REVIEW_PR).unwrap()).unwrap();
+            FindingsSyncOutcome::Pinned {
+                source: ReviewSource::remote("far".parse().unwrap(), pr.clone()),
+                pr,
+                head_sha: lune_domain::flows::GitOid::parse(head_sha).unwrap(),
+                pin: false,
+                outcome,
+            }
+        };
+        for (outcome, notice) in [
+            (Err(far_unreachable()), "Could not reach far"),
+            (
+                Ok(LoadOutcome::Failed {
+                    error: "boom".to_owned(),
+                }),
+                "Could not load review findings: boom",
+            ),
+        ] {
+            let (mut app, now, _inbox, _state) = app_on_far_findings();
+            let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+            let FindingsSyncOutcome::Synced {
+                target: FindingsSyncTarget::Available { pr, source, .. },
+                outcome: Some(loaded),
+            } = far_findings_at(head_sha)
+            else {
+                panic!("a loaded review");
+            };
+            answer_findings_sync(
+                &mut app,
+                opened,
+                FindingsSyncOutcome::Pinned {
+                    pr,
+                    source,
+                    head_sha: lune_domain::flows::GitOid::parse(head_sha).unwrap(),
+                    pin: true,
+                    outcome: Ok(loaded),
+                },
+                now,
+            );
+            assert!(app.viewed().unwrap().all_findings_pinned());
+
+            press_r(&mut app, now);
+            let reload = take_findings_sync(&mut app).expect("r reads the past review again");
+            answer_findings_sync(&mut app, reload, pinned(outcome), now);
+            let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+            let newest = app.sidebar.notices().newest();
+            assert!(newest.is_some_and(|it| it.contains(notice)), "{newest:?}");
+            assert!(screen.contains("Check shift"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn reloading_findings_without_a_diff_view_fetches_no_diff() {
+        let (mut app, now, _inbox, _state) = app_on_far_findings();
+        let opened = take_findings_sync(&mut app).expect("opening remote findings syncs them");
+        fail_findings_sync(&mut app, opened, far_unreachable(), now);
+        let _ = app.take_effects();
+
+        press_r(&mut app, now);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Diff { .. }))
         );
     }
 
@@ -35028,9 +35809,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
                 id: u64::from(id),
-                found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id, made_at }),
+                    command: Some(format!("agent-{id}")),
+                    ..api::terminal::Running::default()
+                })),
                 folder: "/w/lune".to_owned(),
-                command: Some(format!("agent-{id}")),
                 ..api::Terminal::default()
             })
             .collect();
@@ -36054,13 +36838,13 @@ diff --git a/src/lib.rs b/src/lib.rs
     fn review_fix_notice_reports_queued_state_when_flow_is_queued() {
         let queued = luned::api::FlowSummary {
             status: Some(luned::api::flow_summary::Status::Queued(())),
-            detail: Some("#1 in the queue: this machine runs 1 flow, at its limit of 1".to_owned()),
+            detail: Some("waits for a machine slot, 1 of 1 running".to_owned()),
             ..Default::default()
         };
         let queued_msg = review_fix_notice(Some(&queued), 2, FlowHarness::ClaudeCode);
         assert_eq!(
             queued_msg.as_str(),
-            "flow queued, #1 in the queue: this machine runs 1 flow, at its limit of 1"
+            "flow queued, waits for a machine slot, 1 of 1 running"
         );
 
         let running = luned::api::FlowSummary {

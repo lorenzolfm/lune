@@ -7,6 +7,7 @@ use luned::api::AskRequest;
 use luned::api::change_projects_request::{Change, CloseWorktree};
 use luned::asks::ReviewAsk;
 use luned::headless::Harness;
+use luned::program;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt as _;
 
@@ -37,7 +38,7 @@ fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 fn said(output: &Output) -> String {
@@ -606,11 +607,11 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
                     before: None,
                     marked_issues: Vec::new(),
                     marked_pulls: Vec::new(),
-                    review_only: false,
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
                     talk: false,
                     chat_words: None,
                     launch_options: None,
+                    ..AskRequest::default()
                 })
                 .await
                 .unwrap()

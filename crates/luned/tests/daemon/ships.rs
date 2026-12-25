@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use lune_waits::eventually_showing;
+use luned::program;
 use serde_json::{Value, json};
 
 use crate::flows::{flow_stood, head_oid, lune, said};
@@ -26,7 +27,7 @@ impl Gates {
         fs::create_dir(&dir).unwrap();
         for step in ["implement", "review"] {
             let mut made = Command::new("mkfifo");
-            assert!(made.arg(dir.join(step)).status().unwrap().success());
+            assert!(program::status(made.arg(dir.join(step))).unwrap().success());
         }
         let gates = Gates { dir };
         gates.next_is("implement");

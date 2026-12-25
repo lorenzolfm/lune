@@ -7,6 +7,7 @@ use lune_domain::projects::{Size, WorktreeId};
 use lune_waits::eventually;
 use luned::api::Project;
 use luned::api::projects::Held;
+use luned::program;
 use luned::{Beside, FocusAsked, Heard, Where};
 
 use crate::host::{Host, LUNE, folder_in, script};
@@ -19,7 +20,7 @@ fn started(host: &Host, from: &Path, what: &str, env: &[(&str, String)]) -> Outp
     luned::local_git(&mut lune);
     lune.current_dir(from).args(["start", what]);
     lune.envs(env.iter().map(|(name, value)| (*name, value)));
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 fn said(output: &Output) -> String {
@@ -236,7 +237,7 @@ fn a_branch_shipped_on_codex_passes_harness_validation_and_starts_without_flow()
     let mut shipped = owned.host.vars().command(&LUNE);
     luned::local_git(&mut shipped);
     shipped.current_dir(&main).args(["start", "feat", "--ship"]);
-    let why = refused(&shipped.output().unwrap());
+    let why = refused(&program::output(&mut shipped).unwrap());
     assert!(why.contains("feat has no open pull request"), "{why}");
     assert!(!why.contains("no flow runs on codex"), "{why}");
 
@@ -391,7 +392,7 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         let said = asked.arg("-C").arg(&bare).args(["config", "--get", &key]);
-        let said = said.output().unwrap();
+        let said = program::output(said).unwrap();
         String::from_utf8(said.stdout)
             .unwrap()
             .trim_end()
@@ -462,7 +463,7 @@ fn started_args(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 #[test]
@@ -631,7 +632,10 @@ fn a_default_ship_opens_only_its_step_and_keeps_the_worktree_between_runs() {
             return None;
         };
         assert_eq!(terminal.ship_log, Some(true));
-        let runs = terminal.command.as_deref();
+        let runs = match &terminal.state {
+            Some(luned::api::terminal::State::Running(running)) => running.command.as_deref(),
+            _ => None,
+        };
         (row.id == id && row.flow.is_none() && views == [log] && runs == Some("Ship log"))
             .then_some(())
     });
@@ -816,12 +820,7 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
     let mut kept = std::process::Command::new("git");
     kept.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    let kept = kept
-        .arg("-C")
-        .arg(&bare)
-        .args(["config", "--get", key])
-        .output()
-        .unwrap();
+    let kept = program::output(kept.arg("-C").arg(&bare).args(["config", "--get", key])).unwrap();
     assert_eq!(
         String::from_utf8(kept.stdout).unwrap().trim_end(),
         canonical
@@ -861,12 +860,13 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
     still_kept
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    let still_kept = still_kept
-        .arg("-C")
-        .arg(&bare)
-        .args(["config", "--local", "--get", key])
-        .output()
-        .unwrap();
+    let still_kept = program::output(
+        still_kept
+            .arg("-C")
+            .arg(&bare)
+            .args(["config", "--local", "--get", key]),
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8(still_kept.stdout).unwrap().trim_end(),
         canonical,
@@ -935,7 +935,7 @@ fn starting_a_ship_from_an_agent_session_leaves_focus_on_that_session() {
     ship.current_dir(&main)
         .args(["start", "#1350", "--ship", "--harness", "agy"])
         .envs(inside.iter().map(|(name, value)| (*name, value)));
-    let shipped = ship.output().unwrap();
+    let shipped = program::output(&mut ship).unwrap();
     assert_eq!(said(&shipped), shown(&issue));
     let stderr = String::from_utf8_lossy(&shipped.stderr);
     assert!(

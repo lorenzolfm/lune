@@ -138,6 +138,7 @@ pub enum ReviewCommand {
     TogglePick,
     ActOnPicked,
     FileFollowUp,
+    ReloadFindings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -873,6 +874,7 @@ impl ReviewPane {
             ReviewCommand::TogglePick => self.toggle_pick_for_current(),
             ReviewCommand::ActOnPicked => self.act_on_picked(shortcuts),
             ReviewCommand::FileFollowUp => self.file_followup_for_current(),
+            ReviewCommand::ReloadFindings => ReviewAction::Reload,
         }
     }
 

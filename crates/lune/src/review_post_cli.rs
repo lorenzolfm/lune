@@ -84,7 +84,7 @@ fn notify_daemon_watch(page: &GitHubPullPage, head: &GitOid, dir: Option<&Dir>) 
             crate::reach::Luned::at(
                 folder.path(),
                 &crate::machines::Machine::Local,
-                crate::reach::ANSWER,
+                crate::daemon::ASKING,
             )
             .ok()
         })

@@ -8,8 +8,9 @@ use luned::source_control::{
 };
 
 use crate::agreed;
+use crate::daemon;
 use crate::machines::Machine;
-use crate::reach::{self, Luned};
+use crate::reach::Luned;
 use crate::review_findings::short_sha;
 use crate::start::UNFINISHED;
 
@@ -66,7 +67,7 @@ pub fn commit(
         Err(why) => return failed(&why),
     };
     let machine = machine_of(on);
-    let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &machine, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
@@ -95,7 +96,7 @@ pub fn push(
         Err(why) => return failed(&why),
     };
     let machine = machine_of(on);
-    let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &machine, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
@@ -149,7 +150,7 @@ pub fn create_pr(
         Err(why) => return failed(&why),
     };
     let machine = machine_of(on);
-    let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &machine, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };

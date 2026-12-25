@@ -6,6 +6,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowStatus, StepAt};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{ViewId, WorktreeId};
+use lune_domain::review_watch::WATCHED_PRS_MAX;
 use lune_domain::rows::{self, FlowRow};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::github::{PullRequest, State as PullState};
@@ -122,8 +123,20 @@ pub struct FlowLine {
     pub detail: Option<String>,
     pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
+    pub up_next: Option<NonZeroU32>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
+}
+
+impl FlowLine {
+    #[must_use]
+    pub fn placed(&self) -> String {
+        if self.name == self.place.worktree {
+            self.place.project.clone()
+        } else {
+            self.place.named()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -515,7 +528,8 @@ fn machine_work(
     let reviews = held
         .watched
         .iter()
-        .filter(|watched| watched.state == ready)
+        .take(WATCHED_PRS_MAX)
+        .filter(|watched| watched.state == ready && !watched.hidden)
         .map(|watched| ReviewLine {
             number: pull_number(&watched.pr_url),
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),
@@ -669,7 +683,7 @@ fn flow_line(
     FlowLine {
         harness: flow.harness,
         harness_next: flow.harness_next,
-        name: sanitize_inline(flow.flow_name.as_ref()),
+        name: sanitize_inline(flow.title_or(worktree.name.as_str())),
         place: place(project, worktree),
         step: flow.step,
         stage: sanitize_inline(flow.stage_label.as_ref()),
@@ -678,6 +692,7 @@ fn flow_line(
         detail: flow.detail.as_deref().map(sanitize_inline),
         awaiting_idle: flow.awaiting_idle.as_deref().map(sanitize_inline),
         limit_resets_at: flow.limit_resets_at,
+        up_next: flow.up_next,
         since: flow.since,
         jump,
     }
@@ -870,11 +885,32 @@ pub(super) enum QuietFlowStatus {
     Done,
 }
 
+impl QuietFlowStatus {
+    pub(super) const fn word(self) -> Option<&'static str> {
+        match self {
+            QuietFlowStatus::Queued => Some("queued"),
+            QuietFlowStatus::Held => Some("held"),
+            QuietFlowStatus::Waiting => Some("waiting"),
+            QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FlowItem<'a> {
     pub flow: &'a FlowLine,
     pub status: QuietFlowStatus,
     pub machine: &'a str,
+}
+
+impl<'a> FlowItem<'a> {
+    fn waits_unnumbered(&self) -> bool {
+        self.flow.up_next.is_none()
+    }
+
+    fn numbered_on(&self) -> Option<&'a str> {
+        self.flow.up_next.map(|_| self.machine)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1073,7 +1109,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: format!(
                                 "paused at {} {}: {wide_reason}{wait}",
                                 flow.step, flow.stage
@@ -1094,7 +1130,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: wide,
                             why_narrow: format!("waiting {} {}", flow.step, flow.stage),
                             since: flow.since,
@@ -1112,7 +1148,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: wide,
                             why_narrow: "held".to_owned(),
                             since: flow.since,
@@ -1124,7 +1160,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),
                             why_narrow: format!("confirm merge {} {}", flow.step, flow.stage),
                             since: flow.since,
@@ -1262,6 +1298,9 @@ impl<'a> BoardView<'a> {
         flows.sort_by(|left, right| {
             left.status
                 .cmp(&right.status)
+                .then_with(|| left.waits_unnumbered().cmp(&right.waits_unnumbered()))
+                .then_with(|| left.numbered_on().cmp(&right.numbered_on()))
+                .then_with(|| left.flow.up_next.cmp(&right.flow.up_next))
                 .then_with(|| left.flow.since.is_none().cmp(&right.flow.since.is_none()))
                 .then_with(|| left.flow.since.cmp(&right.flow.since))
                 .then_with(|| left.flow.name.cmp(&right.flow.name))

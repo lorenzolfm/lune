@@ -25,10 +25,10 @@ use luned::api::{
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
     ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
-    NeedDoneRequest, On, SearchSessionsRequest, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    NeedDoneRequest, On, SearchSessionsRequest, SetReviewHiddenRequest, StartFlowRequest,
+    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest,
+    UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -554,6 +554,22 @@ impl Luned {
         Ok(reply.removed)
     }
 
+    pub fn set_review_hidden(
+        &mut self,
+        page: &GitHubPullPage,
+        hidden: bool,
+    ) -> Result<lune_domain::review_watch::SetHiddenOutcome, String> {
+        let request = SetReviewHiddenRequest {
+            on: self.asked_on(),
+            url: page.url().to_owned(),
+            hidden,
+        };
+        let reply = self.ask(|daemon, patience| async move {
+            daemon.set_review_hidden(patience, request).await
+        })?;
+        lune_domain::review_watch::SetHiddenOutcome::of_api(reply.outcome)
+    }
+
     pub fn read_review_findings(
         &mut self,
         pr: &GitHubPullPage,
@@ -798,6 +814,16 @@ impl Luned {
         Ok(reply.flow)
     }
 
+    pub fn move_flow(
+        &mut self,
+        mut request: luned::api::MoveFlowRequest,
+    ) -> Result<Option<FlowSummary>, String> {
+        request.on = self.asked_on();
+        let reply =
+            self.ask(|daemon, patience| async move { daemon.move_flow(patience, request).await })?;
+        Ok(reply.flow)
+    }
+
     pub fn start_orchestrator(
         &mut self,
         target: &Target,
@@ -973,7 +999,7 @@ impl Luned {
                     on: on.clone(),
                     terminal,
                 };
-                let waiting = daemon.waiting(luned::ANSWER, request).await;
+                let waiting = daemon.waiting(daemon::ASKING, request).await;
                 let waiting = waiting.map_err(|unasked| unasked.said(told))?;
                 match waiting.asks {
                     Some(waiting_response::Asks::Words(())) => {}
@@ -994,7 +1020,7 @@ impl Luned {
                     shown: Some(waiting.shown),
                     answer: Some(answer_request::Answer::Text(text.to_owned())),
                 };
-                match daemon.answer(luned::ANSWER, request).await {
+                match daemon.answer(daemon::ASKING, request).await {
                     Ok(()) => return Ok(()),
                     Err(Unasked::Asked(status)) if status.code() == Code::Aborted => {
                         tokio::time::sleep(TYPING_PAUSE).await;

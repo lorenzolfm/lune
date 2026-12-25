@@ -88,6 +88,7 @@ struct AgentView: View {
                 ? Spoken("Sending response…", .low) : nil,
             settles: AnnouncementBus.busySettle
         )
+        .announceReachability(of: state.machine.map(MachineReach.init), isActive: isActive)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },

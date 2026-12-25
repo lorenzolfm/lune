@@ -15,7 +15,9 @@ service Mux {
   rpc NewTerminal(NewTerminalRequest) returns (NewTerminalResponse);
   rpc CloseTerminal(CloseTerminalRequest) returns (CloseTerminalResponse);
   rpc SizeTerminal(SizeTerminalRequest) returns (SizeTerminalResponse);
-  rpc TagTerminal(TagTerminalRequest) returns (TagTerminalResponse);
+  rpc TagTerminal(TagTerminalRequest) returns (TagTerminalResponse) {
+    option deprecated = true;
+  }
   rpc Show(stream FromViewer) returns (stream ToViewer);
   rpc Info(InfoRequest) returns (InfoResponse);
 }
@@ -49,8 +51,8 @@ message SizeTerminalRequest {
 message SizeTerminalResponse {}
 
 message TagTerminalRequest {
-  TerminalKey terminal = 1;
-  bytes tag = 2;
+  reserved 1, 2;
+  reserved "terminal", "tag";
 }
 
 message TagTerminalResponse {}
