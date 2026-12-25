@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use luned::log;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
@@ -14,17 +14,26 @@ const POLL: Duration = Duration::from_secs(2);
 
 const POLL_SHARE: u32 = 10;
 
+const FILE_TIME_GRAIN: Duration = Duration::from_millis(100);
+
 pub const ENTRIES_MAX: usize = 4096;
 
 const _: () = assert!(!POLL.is_zero());
 const _: () = assert!(POLL_SHARE > 1);
+const _: () = assert!(!FILE_TIME_GRAIN.is_zero());
+const _: () = assert!(FILE_TIME_GRAIN.as_millis() < POLL.as_millis());
 const _: () = assert!(ENTRIES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp(u64);
 
 impl Stamp {
-    fn of<'a>(dirs: impl IntoIterator<Item = &'a Path>, wanted: &dyn Fn(&Path) -> bool) -> Stamp {
+    fn of<'a>(
+        dirs: impl IntoIterator<Item = &'a Path>,
+        wanted: &dyn Fn(&Path) -> bool,
+        now: SystemTime,
+    ) -> Stamp {
+        let settled = settled_by(now);
         let mut sum = 0_u64;
         for dir in dirs {
             let Ok(entries) = fs::read_dir(dir) else {
@@ -34,7 +43,7 @@ impl Stamp {
             for entry in entries.take(ENTRIES_MAX).flatten() {
                 let path = entry.path();
                 if wanted(&path) {
-                    sum = sum.wrapping_add(entry_hash(&path));
+                    sum = sum.wrapping_add(entry_hash(&path, settled));
                 }
             }
         }
@@ -48,7 +57,19 @@ fn unread_hash(dir: &Path) -> u64 {
     hasher.finish()
 }
 
-fn entry_hash(path: &Path) -> u64 {
+fn settled_by(now: SystemTime) -> Duration {
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(FILE_TIME_GRAIN)
+}
+
+fn changed_at(meta: &fs::Metadata) -> Duration {
+    let secs = u64::try_from(meta.ctime()).unwrap_or(0);
+    let nanos = u64::try_from(meta.ctime_nsec()).unwrap_or(0);
+    Duration::from_secs(secs).saturating_add(Duration::from_nanos(nanos))
+}
+
+fn entry_hash(path: &Path, settled: Duration) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -57,6 +78,8 @@ fn entry_hash(path: &Path) -> u64 {
     meta.ino().hash(&mut hasher);
     if !meta.is_dir() {
         (meta.size(), meta.ctime(), meta.ctime_nsec()).hash(&mut hasher);
+        let may_change_unseen = changed_at(&meta) > settled;
+        may_change_unseen.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -72,7 +95,7 @@ impl Poll {
         wanted: &dyn Fn(&Path) -> bool,
     ) -> Poll {
         let began = Instant::now();
-        let stamp = Stamp::of(dirs, wanted);
+        let stamp = Stamp::of(dirs, wanted, SystemTime::now());
         Poll {
             stamp,
             rest: rest_after(began.elapsed()),
@@ -90,7 +113,7 @@ impl Poll {
         dirs: impl IntoIterator<Item = &'a Path>,
         wanted: &dyn Fn(&Path) -> bool,
     ) -> bool {
-        let stamp = Stamp::of(dirs, wanted);
+        let stamp = Stamp::of(dirs, wanted, SystemTime::now());
         self.rest = rest_after(began.elapsed());
         let changed = stamp != self.stamp;
         self.stamp = stamp;
@@ -289,6 +312,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_stamped_in_the_grain_of_its_write_is_told_of_again_once_it_settles() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let file = dir.join("file");
+        fs::write(&file, "1").unwrap();
+        let written = SystemTime::UNIX_EPOCH + changed_at(&fs::metadata(&file).unwrap());
+        let stamp_after = |after: Duration| Stamp::of([dir], &all, written + after);
+
+        let settled = stamp_after(POLL);
+        assert_ne!(stamp_after(Duration::ZERO), settled);
+        let in_the_grain = FILE_TIME_GRAIN.saturating_sub(Duration::from_nanos(1));
+        assert_ne!(stamp_after(in_the_grain), settled);
+        assert_eq!(stamp_after(FILE_TIME_GRAIN), settled);
+        assert_eq!(stamp_after(POLL.saturating_mul(2)), settled);
+    }
+
+    #[test]
     fn a_poll_passes_over_what_is_not_wanted_and_rests_longer_where_it_is_slow() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
@@ -298,7 +338,9 @@ mod tests {
         assert!(!poll.changed(Instant::now(), [dir], &wanted));
         fs::write(dir.join("wanted"), "").unwrap();
         assert!(poll.changed(Instant::now(), [dir], &wanted));
-        assert!(!poll.changed(Instant::now(), [dir], &wanted));
+        eventually("a file left alone is told of no more", || {
+            (!poll.changed(Instant::now(), [dir], &wanted)).then_some(())
+        });
         fs::remove_dir_all(dir).unwrap();
         assert!(poll.changed(Instant::now(), [dir], &wanted));
 
