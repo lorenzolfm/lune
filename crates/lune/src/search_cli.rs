@@ -179,7 +179,14 @@ pub fn format_sessions(sessions: &[SessionSummary], now: SystemTime) -> String {
         if let Some(matched) = matched {
             let _ = writeln!(out, "  match: {}", matched.snippet);
         }
-        let _ = writeln!(out, "  resume: {}", resume_command(session));
+        if session.live {
+            let _ = writeln!(
+                out,
+                "  status: live session (focus in lune instead of resuming)"
+            );
+        } else {
+            let _ = writeln!(out, "  resume: {}", resume_command(session));
+        }
     }
     out
 }
@@ -255,15 +262,47 @@ mod tests {
             cwd: None,
             place: None,
             matched: None,
-            live: true,
             ..session()
         };
         assert_eq!(
             format_sessions(&[nowhere], later),
-            "[claude] [live] Fix timeout  -  2h ago\n  \
+            "[claude] Fix timeout  -  2h ago\n  \
              resume: claude --resume 11111111-1111-4111-8111-111111111111\n"
         );
+        let live = SessionSummary {
+            cwd: None,
+            place: None,
+            matched: None,
+            live: true,
+            ..session()
+        };
+        assert_eq!(
+            format_sessions(&[live], later),
+            "[claude] [live] Fix timeout  -  2h ago\n  \
+             status: live session (focus in lune instead of resuming)\n"
+        );
         assert_eq!(format_sessions(&[], later), "no matching sessions\n");
+    }
+
+    #[test]
+    fn live_session_json_keeps_live_and_resume_command_fields() {
+        let live = SessionSummary {
+            live: true,
+            ..session()
+        };
+        let encoded = serde_json::to_value(JsonSession::from_summary(&live)).unwrap();
+        assert_eq!(encoded["live"], serde_json::Value::Bool(true));
+        assert_eq!(
+            encoded["resume_command"],
+            serde_json::Value::String(
+                "cd '/repo/alpha beta' && claude --resume 11111111-1111-4111-8111-111111111111"
+                    .to_owned()
+            )
+        );
+        let formatted = format_sessions(&[live], session().last_activity + Duration::from_hours(1));
+        assert!(formatted.contains("[live]"));
+        assert!(formatted.contains("status: live session (focus in lune instead of resuming)"));
+        assert!(!formatted.contains("resume:"));
     }
 
     #[test]

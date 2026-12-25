@@ -76,6 +76,8 @@ const TITLE: &str = "lune";
 
 const HISTORY_LIMIT: u32 = 100;
 
+const HISTORY_PREVIEW_SCROLL_STEP: usize = 4;
+
 const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(150);
 
 const PREVIEW_DELAY: Duration = Duration::from_millis(200);
@@ -143,9 +145,9 @@ impl Listing {
         self.shown.as_ref().map_or(aim, |(on, _)| on)
     }
 
-    fn session_scopes(&self) -> Vec<SessionScope> {
-        let shown = self.shown.as_ref();
-        let housed = shown.and_then(|(on, place)| self.housed(on, place.project.id()));
+    fn session_scopes_on(&self, on: &Machine) -> Vec<SessionScope> {
+        let shown = self.shown.as_ref().filter(|(at, _)| at == on);
+        let housed = shown.and_then(|(at, place)| self.housed(at, place.project.id()));
         let worktree = shown.zip(housed).and_then(|((_, place), housed)| {
             let mut worktrees = housed.worktrees().iter();
             worktrees.find(|worktree| worktree.id == place.worktree)
@@ -360,6 +362,7 @@ enum Browse {
     History {
         on: Machine,
         scope: SessionScope,
+        harness: Option<agents::Harness>,
     },
     Files {
         on: Machine,
@@ -392,12 +395,14 @@ impl Browse {
     }
 
     fn history(listing: &Listing, aim: &Machine) -> Browse {
-        let [scope, ..] = &listing.session_scopes()[..] else {
+        let on = listing.sessions_on(aim).clone();
+        let [scope, ..] = &listing.session_scopes_on(&on)[..] else {
             unreachable!("every listing has a scope of all its sessions");
         };
         Browse::History {
-            on: listing.sessions_on(aim).clone(),
+            on,
             scope: scope.clone(),
+            harness: None,
         }
     }
 
@@ -671,6 +676,7 @@ pub enum Ask {
 pub struct SessionsAsk {
     pub on: Machine,
     pub scope: SessionScope,
+    pub harness: Option<agents::Harness>,
     pub query: String,
 }
 
@@ -933,9 +939,14 @@ fn sessions_found(
     about: SessionsAsk,
     wanted: &Wanted,
 ) -> Option<Result<SessionsPage, String>> {
-    let SessionsAsk { on, scope, query } = about;
+    let SessionsAsk {
+        on,
+        scope,
+        harness,
+        query,
+    } = about;
     match Luned::at_wanted(luned, &on, reach::ANSWER, wanted)? {
-        Ok(mut client) => client.sessions(query, &scope, HISTORY_LIMIT, wanted),
+        Ok(mut client) => client.sessions(query, &scope, harness, HISTORY_LIMIT, wanted),
         Err(why) => Some(Err(why)),
     }
 }
@@ -2041,7 +2052,9 @@ enum ActiveList<'a> {
     },
     Agents(&'a str),
     History {
+        on: &'a Machine,
         scope: &'a SessionScope,
+        harness: Option<agents::Harness>,
         term: &'a str,
     },
     Files(&'a str),
@@ -2304,6 +2317,7 @@ enum HistoryLookup {
     Asking {
         number: u64,
         about: SessionsAsk,
+        shown: Option<ListedSessions>,
     },
     Listed(ListedSessions),
     Failed(String),
@@ -2319,16 +2333,18 @@ impl HistoryLookup {
     fn shown(&self) -> Option<&ListedSessions> {
         match self {
             HistoryLookup::Listed(shown) => Some(shown),
-            HistoryLookup::Debouncing { shown, .. } => shown.as_ref(),
-            HistoryLookup::Idle | HistoryLookup::Asking { .. } | HistoryLookup::Failed(_) => None,
+            HistoryLookup::Debouncing { shown, .. } | HistoryLookup::Asking { shown, .. } => {
+                shown.as_ref()
+            }
+            HistoryLookup::Idle | HistoryLookup::Failed(_) => None,
         }
     }
 
     fn into_shown(self) -> Option<ListedSessions> {
         match self {
             HistoryLookup::Listed(shown) => Some(shown),
-            HistoryLookup::Debouncing { shown, .. } => shown,
-            HistoryLookup::Idle | HistoryLookup::Asking { .. } | HistoryLookup::Failed(_) => None,
+            HistoryLookup::Debouncing { shown, .. } | HistoryLookup::Asking { shown, .. } => shown,
+            HistoryLookup::Idle | HistoryLookup::Failed(_) => None,
         }
     }
 }
@@ -2412,6 +2428,7 @@ pub struct Picker {
     github_lookups_sent: u64,
     history_lookup: HistoryLookup,
     history_asks_sent: u64,
+    history_preview_scroll: usize,
     files_lookup: FilesLookup,
     files_asks_sent: u64,
     worktrees: Rows,
@@ -2526,6 +2543,7 @@ impl Picker {
             github_lookups_sent: 0,
             history_lookup: HistoryLookup::Idle,
             history_asks_sent: 0,
+            history_preview_scroll: 0,
             files_lookup: FilesLookup::Idle,
             files_asks_sent: 0,
             worktrees: Rows::default(),
@@ -2575,6 +2593,18 @@ impl Picker {
         let machines = self.machines();
         self.lookups.retain(|on, _| machines.contains(on));
         self.github_lookups.retain(|on, _| machines.contains(on));
+        if let Mode::Browse {
+            browse: Browse::History { on, scope, .. },
+            ..
+        } = &mut self.mode
+            && !machines.contains(on)
+        {
+            on.clone_from(self.listing.sessions_on(&self.aim));
+            let scopes = self.listing.session_scopes_on(on);
+            if !scopes.contains(scope) {
+                *scope = scopes[0].clone();
+            }
+        }
         self.ask_repositories();
         if matches!(
             self.mode,
@@ -2714,7 +2744,7 @@ impl Picker {
 
     fn sessions_wanted(&self) -> Option<SessionsAsk> {
         let Mode::Browse {
-            browse: Browse::History { on, scope },
+            browse: Browse::History { on, scope, harness },
             ..
         } = &self.mode
         else {
@@ -2723,6 +2753,7 @@ impl Picker {
         Some(SessionsAsk {
             on: on.clone(),
             scope: scope.clone(),
+            harness: *harness,
             query: self.term.as_str().trim().to_owned(),
         })
     }
@@ -2732,17 +2763,27 @@ impl Picker {
             return;
         };
         self.history_lookup = match std::mem::take(&mut self.history_lookup) {
-            HistoryLookup::Asking { number, about } if about == wanted => {
-                HistoryLookup::Asking { number, about }
-            }
+            HistoryLookup::Asking {
+                number,
+                about,
+                shown,
+            } if about == wanted => HistoryLookup::Asking {
+                number,
+                about,
+                shown,
+            },
             before => match before.into_shown() {
                 Some(shown) if shown.about == wanted => HistoryLookup::Listed(shown),
-                Some(_) | None => self.search_sessions(wanted),
+                shown => self.search_sessions(wanted, shown),
             },
         };
     }
 
-    fn search_sessions(&mut self, about: SessionsAsk) -> HistoryLookup {
+    fn search_sessions(
+        &mut self,
+        about: SessionsAsk,
+        shown: Option<ListedSessions>,
+    ) -> HistoryLookup {
         self.history_asks_sent += 1;
         let number = self.history_asks_sent;
         self.dirty.mark_history(true);
@@ -2750,7 +2791,11 @@ impl Picker {
             ask: number,
             about: about.clone(),
         });
-        HistoryLookup::Asking { number, about }
+        HistoryLookup::Asking {
+            number,
+            about,
+            shown,
+        }
     }
 
     fn debounce_sessions(&mut self) {
@@ -2776,13 +2821,14 @@ impl Picker {
 
     fn heard_sessions(&mut self, ask: u64, found: Result<SessionsPage, String>) {
         let about = match &self.history_lookup {
-            HistoryLookup::Asking { number, about } if *number == ask => about.clone(),
+            HistoryLookup::Asking { number, about, .. } if *number == ask => about.clone(),
             _ => return,
         };
         self.history_lookup = match found {
             Ok(page) => HistoryLookup::Listed(ListedSessions { about, page }),
             Err(why) => HistoryLookup::Failed(why),
         };
+        self.history_preview_scroll = 0;
         self.dirty.mark_history(true);
         self.rebuild_active_if_dirty();
         self.follow();
@@ -3705,6 +3751,7 @@ impl Picker {
                                     return Picked::Nothing;
                                 };
                                 self.history.at = Some(at);
+                                self.history_preview_scroll = 0;
                             }
                             (Browse::Files { .. }, Pick::FileRow(row)) => {
                                 let Some(at) =
@@ -4536,7 +4583,18 @@ impl Picker {
             let (body, picks, body_cadence) =
                 self.body(active, inner, rows.saturating_sub(notes.len()), wall);
             cadence.merge(body_cadence);
-            let count = self.list_count(active);
+            let mut count = self.list_count(active);
+            if matches!(active, ActiveList::History { .. })
+                && matches!(self.history_lookup, HistoryLookup::Asking { .. })
+            {
+                cadence.spin();
+                let glyph = SpinnerFrame::at(wall).glyph();
+                count = if count.is_empty() {
+                    glyph.to_owned()
+                } else {
+                    format!("{glyph} {count}")
+                };
+            }
             let (lines, body_at) = anchored(notes, body, rows);
             let results_title = self.results_title(active);
             framed(buffer, results, &results_title, &count, lines);
@@ -4663,9 +4721,14 @@ impl Picker {
                 ..
             } => ActiveList::Projects(term),
             Mode::Browse {
-                browse: Browse::History { scope, .. },
+                browse: Browse::History { on, scope, harness },
                 ..
-            } => ActiveList::History { scope, term },
+            } => ActiveList::History {
+                on,
+                scope,
+                harness: *harness,
+                term,
+            },
             Mode::Browse {
                 browse: Browse::Files { .. },
                 ..
@@ -4717,6 +4780,7 @@ impl Picker {
         if kind == BrowseKind::Projects {
             self.ask_github_repositories();
         }
+        self.history_preview_scroll = 0;
         self.ask_sessions();
         self.ask_worktree_files();
         if was_scoped {
@@ -4738,8 +4802,20 @@ impl Picker {
             ActiveList::Worktrees { .. } => BrowseKind::Worktrees.title().to_owned(),
             ActiveList::Agents(_) => BrowseKind::Agents.title().to_owned(),
             ActiveList::Projects(_) => BrowseKind::Projects.title().to_owned(),
-            ActiveList::History { scope, .. } => {
-                format!("{} · {}", BrowseKind::History.title(), scope.label())
+            ActiveList::History {
+                on, scope, harness, ..
+            } => {
+                let mut parts = vec![
+                    BrowseKind::History.title().to_owned(),
+                    scope.label().to_owned(),
+                ];
+                if let Some(harness) = harness {
+                    parts.push(agents::name(harness).to_owned());
+                }
+                if self.machines().len() > 1 {
+                    parts.push(self.machine_name(on));
+                }
+                parts.join(" · ")
             }
             ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
         }
@@ -4990,7 +5066,10 @@ impl Picker {
             Mode::Browse {
                 browse: Browse::History { .. },
                 ..
-            } => self.history.step(by),
+            } => {
+                self.history.step(by);
+                self.history_preview_scroll = 0;
+            }
             Mode::Browse {
                 browse: Browse::Files { .. },
                 ..
@@ -5073,9 +5152,55 @@ impl Picker {
                 self.step_session_scope();
                 Picked::Nothing
             }
+            KeyCode::Char('a') if control => {
+                self.step_session_harness();
+                Picked::Nothing
+            }
+            KeyCode::Char('o') if control => {
+                self.step_session_machine();
+                Picked::Nothing
+            }
             KeyCode::Char('r') if control => {
-                if let Some(stage) = self.rename_stage() {
+                if matches!(
+                    self.mode,
+                    Mode::Browse {
+                        browse: Browse::History { .. },
+                        ..
+                    }
+                ) && matches!(self.history_lookup, HistoryLookup::Failed(_))
+                {
+                    self.retry_sessions();
+                } else if let Some(stage) = self.rename_stage() {
                     self.set_browse_stage(stage);
+                }
+                Picked::Nothing
+            }
+            KeyCode::PageDown => {
+                if matches!(
+                    self.mode,
+                    Mode::Browse {
+                        browse: Browse::History { .. },
+                        ..
+                    }
+                ) && self.history.selected().is_some()
+                {
+                    self.history_preview_scroll = self
+                        .history_preview_scroll
+                        .saturating_add(HISTORY_PREVIEW_SCROLL_STEP);
+                }
+                Picked::Nothing
+            }
+            KeyCode::PageUp => {
+                if matches!(
+                    self.mode,
+                    Mode::Browse {
+                        browse: Browse::History { .. },
+                        ..
+                    }
+                ) {
+                    self.history_preview_scroll = self
+                        .history_preview_scroll
+                        .saturating_sub(HISTORY_PREVIEW_SCROLL_STEP);
                 }
                 Picked::Nothing
             }
@@ -5235,21 +5360,74 @@ impl Picker {
     }
 
     fn step_session_scope(&mut self) {
-        let scopes = self.listing.session_scopes();
         let Mode::Browse {
-            browse: Browse::History { on, scope },
+            browse: Browse::History { on, scope, .. },
             ..
         } = &mut self.mode
         else {
             return;
         };
-        on.clone_from(self.listing.sessions_on(&self.aim));
+        let scopes = self.listing.session_scopes_on(on);
         let kind = std::mem::discriminant(&*scope);
         let at = scopes
             .iter()
             .position(|scope| std::mem::discriminant(scope) == kind);
         let next = at.map_or(0, |at| (at + 1) % scopes.len());
         *scope = scopes[next].clone();
+        self.history_preview_scroll = 0;
+        self.ask_sessions();
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    fn step_session_harness(&mut self) {
+        let Mode::Browse {
+            browse: Browse::History { harness, .. },
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        *harness = next_harness_filter(*harness);
+        self.history_preview_scroll = 0;
+        self.ask_sessions();
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    fn step_session_machine(&mut self) {
+        let machines = self.machines();
+        if machines.len() <= 1 {
+            return;
+        }
+        let Mode::Browse {
+            browse: Browse::History { on, scope, .. },
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        let at = machines.iter().position(|machine| machine == on);
+        let next = at.map_or(0, |at| (at + 1) % machines.len());
+        *on = machines[next].clone();
+        let scopes = self.listing.session_scopes_on(on);
+        if !scopes.contains(scope) {
+            *scope = scopes[0].clone();
+        }
+        self.history_preview_scroll = 0;
+        self.ask_sessions();
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    fn retry_sessions(&mut self) {
+        if self.sessions_wanted().is_none() {
+            return;
+        }
+        self.history_preview_scroll = 0;
+        if matches!(self.history_lookup, HistoryLookup::Failed(_)) {
+            self.history_lookup = HistoryLookup::Idle;
+        }
         self.ask_sessions();
         self.rebuild_active_if_dirty();
         self.follow();
@@ -5286,7 +5464,13 @@ impl Picker {
     }
 
     fn enter_history(&mut self) -> Picked {
+        if matches!(self.history_lookup, HistoryLookup::Asking { .. }) {
+            return Picked::Nothing;
+        }
         let Some(row) = self.history.selected() else {
+            if matches!(self.history_lookup, HistoryLookup::Failed(_)) {
+                self.retry_sessions();
+            }
             return Picked::Nothing;
         };
         let HistoryKey { on, session } = &row.key;
@@ -5899,6 +6083,9 @@ impl Picker {
 
     fn edit_term(&mut self, edit: impl FnOnce(&mut SingleLine<TYPED_BYTES_MAX>) -> bool) {
         if edit(&mut self.term) {
+            if self.sessions_wanted().is_some() {
+                self.history_preview_scroll = 0;
+            }
             self.debounce_sessions();
             self.rebuild(true);
         }
@@ -6717,7 +6904,8 @@ impl Picker {
             }
             ActiveList::History { .. } => match &self.history_lookup {
                 HistoryLookup::Failed(why) => {
-                    notes.extend(menu::wrap(why, width, error));
+                    let note = format!("{why} (Ctrl+r or Enter to retry)");
+                    notes.extend(menu::wrap(&note, width, error));
                 }
                 lookup if lookup.shown().is_some_and(|shown| shown.page.truncated) => {
                     let note = "showing bounded results; narrow query or scope for more";
@@ -7735,6 +7923,7 @@ impl Picker {
 
     fn draw_history_preview(&self, buffer: &mut Buffer, area: Rect, wall: SystemTime) {
         let inner = usize::from(area.width.saturating_sub(2));
+        let inner_height = usize::from(area.height.saturating_sub(2));
         let grey = Style::new().fg(moonlight::MUTE);
         let text = Style::new().fg(moonlight::TEXT);
         let heading = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
@@ -7771,22 +7960,14 @@ impl Picker {
                 grey,
             ));
         }
-        lines.push(Line::default());
-        if let Some(prompt) = &session.first_prompt {
-            lines.push(Line::styled(" First prompt", heading));
-            lines.extend(menu::wrap(prompt, inner, text));
-            lines.push(Line::default());
-        }
-        if let Some(reply) = &session.latest_reply {
-            lines.push(Line::styled(" Latest reply", heading));
-            lines.extend(menu::wrap(reply, inner, text));
-            lines.push(Line::default());
-        }
         if let Some(matched) = &session.matched {
             let heading_said = format!(" Match ({})", matched.hits());
             lines.push(Line::styled(heading_said, heading));
-            lines.extend(menu::wrap(&matched.snippet, inner, text));
-            lines.push(Line::default());
+            let mut snippet = menu::wrap(&matched.snippet, inner, text);
+            if inner_height <= 12 && snippet.len() > 3 {
+                snippet.truncate(3);
+            }
+            lines.extend(snippet);
         }
         let footer = match self.resumes(&row.key) {
             Resumes::Focus(_) => "Enter focuses the running agent view".to_owned(),
@@ -7797,7 +7978,24 @@ impl Picker {
             Resumes::Refused(why) => why.to_owned(),
         };
         lines.extend(menu::wrap(&footer, inner, grey));
-        framed(buffer, area, row.shown(), &right, lines);
+        if session.first_prompt.is_some() || session.latest_reply.is_some() {
+            lines.push(Line::default());
+        }
+        if let Some(prompt) = &session.first_prompt {
+            lines.push(Line::styled(" First prompt", heading));
+            lines.extend(menu::wrap(prompt, inner, text));
+            if session.latest_reply.is_some() {
+                lines.push(Line::default());
+            }
+        }
+        if let Some(reply) = &session.latest_reply {
+            lines.push(Line::styled(" Latest reply", heading));
+            lines.extend(menu::wrap(reply, inner, text));
+        }
+        let max_scroll = lines.len().saturating_sub(inner_height);
+        let offset = self.history_preview_scroll.min(max_scroll);
+        let shown: Vec<Line<'static>> = lines.into_iter().skip(offset).collect();
+        framed(buffer, area, row.shown(), &right, shown);
     }
 
     fn draw_file_preview(&self, buffer: &mut Buffer, area: Rect) {
@@ -7975,6 +8173,9 @@ impl Picker {
                     }
                     Resumes::Refused(_) => PromptRight::None,
                 },
+                None if matches!(self.history_lookup, HistoryLookup::Failed(_)) => {
+                    PromptRight::Enter(Cow::Borrowed("Retry"))
+                }
                 None => PromptRight::None,
             },
             ActiveList::Files(_) => match self.files.selected() {
@@ -8178,13 +8379,28 @@ impl Picker {
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
-                    Browse::History { scope, .. } => vec![
-                        (Hint::Moves, "Move"),
-                        (Hint::Enter, "Resume"),
-                        (Hint::Ctrl('s'), scope.label()),
-                        (Hint::Tab, BrowseKind::History.next().title()),
-                        (Hint::Esc, "Close"),
-                    ],
+                    Browse::History { on, scope, harness } => {
+                        let failed = matches!(self.history_lookup, HistoryLookup::Failed(_));
+                        let enter_label = if failed && self.history.selected().is_none() {
+                            "Retry"
+                        } else {
+                            "Resume"
+                        };
+                        let mut hints = vec![(Hint::Moves, "Move"), (Hint::Enter, enter_label)];
+                        if failed {
+                            hints.push((Hint::Ctrl('r'), "Retry"));
+                        }
+                        if self.listing.session_scopes_on(on).len() > 1 {
+                            hints.push((Hint::Ctrl('s'), scope.label()));
+                        }
+                        hints.push((Hint::Ctrl('a'), harness.map_or("All agents", agents::name)));
+                        if self.machines().len() > 1 {
+                            hints.push((Hint::Ctrl('o'), "Machine"));
+                        }
+                        hints.push((Hint::Tab, BrowseKind::History.next().title()));
+                        hints.push((Hint::Esc, "Close"));
+                        hints
+                    }
                     Browse::Files { .. } => vec![
                         (Hint::Moves, "Move"),
                         (Hint::Enter, "Open"),
@@ -8208,6 +8424,16 @@ enum Tier {
 enum DomainHit {
     Name(Tier),
     Sub(Tier),
+}
+
+fn next_harness_filter(current: Option<agents::Harness>) -> Option<agents::Harness> {
+    match current {
+        None => agents::Harness::ALL.first().copied(),
+        Some(harness) => agents::Harness::ALL
+            .iter()
+            .position(|candidate| *candidate == harness)
+            .and_then(|at| agents::Harness::ALL.get(at + 1).copied()),
+    }
 }
 
 fn titled_name(name: &str) -> String {
@@ -15205,6 +15431,7 @@ mod tests {
             SessionsAsk {
                 on: Machine::Local,
                 scope: SessionScope::Workspace(directory("/home/you/fix")),
+                harness: None,
                 query: String::new(),
             }
         );
@@ -15236,7 +15463,7 @@ mod tests {
             sessions_asked(&mut picker).unwrap().1.scope,
             SessionScope::All
         );
-        assert!(!said(&picker).contains("Fix session picker"));
+        assert!(said(&picker).contains("Fix session picker"));
     }
 
     #[test]
@@ -15263,7 +15490,7 @@ mod tests {
         assert_eq!(picker.due(), None);
         let (ask, about) = sessions_asked(&mut picker).expect("one debounced search is emitted");
         assert_eq!(about.query, "picke");
-        assert_eq!(list(&picker).0, ["searching sessions…"]);
+        assert!(said(&picker).contains("Fix session picker"));
 
         picker.heard(Heard::Sessions {
             ask,
@@ -15341,7 +15568,7 @@ mod tests {
             ask: first,
             found: Ok(page(Vec::new())),
         });
-        assert_eq!(list(&picker).0, ["searching sessions…"]);
+        assert!(said(&picker).contains("Fix session picker"));
 
         picker.heard(Heard::Sessions {
             ask: second,
@@ -15360,7 +15587,7 @@ mod tests {
         assert_eq!(picker.due(), None);
         let (ask, about) = sessions_asked(&mut picker).expect("Enter searches at once");
         assert_eq!(about.query, "pick");
-        assert_eq!(list(&picker).0, ["searching sessions…"]);
+        assert!(said(&picker).contains("Fix session picker"));
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert_eq!(sessions_asked(&mut picker), None);
 
@@ -15418,10 +15645,179 @@ mod tests {
             ..works()
         };
         let mut picker = history_of(unshown, vec![summary(PAST, None)]);
-        assert!(said(&picker).contains("History · All"));
+        let shown = said(&picker);
+        assert!(shown.contains("History · All"));
+        assert!(!shown.contains("<Ctrl s>"), "{shown}");
         control(&mut picker, 's');
         assert_eq!(sessions_asked(&mut picker), None);
         assert!(said(&picker).contains("History · All"));
+    }
+
+    #[test]
+    fn history_debounces_typing_and_keeps_prior_rows_with_spinner() {
+        let mut picker = history_of(works(), vec![summary(PAST, Some("/home/you/fix"))]);
+        assert!(said(&picker).contains("Fix session picker"));
+        assert_eq!(picker.due(), None);
+
+        typed(&mut picker, "alpha");
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(said(&picker).contains("Fix session picker"));
+
+        let due = picker.due().expect("debounced session ask is scheduled");
+        picker.ticked(due.checked_sub(Duration::from_millis(1)).unwrap());
+        assert_eq!(sessions_asked(&mut picker), None);
+
+        picker.ticked(due);
+        let (ask, about) = sessions_asked(&mut picker).expect("one debounced ask fires");
+        assert_eq!(about.query, "alpha");
+        assert_eq!(picker.due(), None);
+
+        let over = Rect::new(0, 0, 200, 50);
+        let mut buffer = Buffer::empty(over);
+        let (_, cadence, _) = picker.draw(&mut buffer, over, now());
+        assert!(cadence.spinning(), "history spinner spins while asking");
+        let shown = said(&picker);
+        assert!(shown.contains("Fix session picker"), "{shown}");
+        assert!(shown.contains(SpinnerFrame::at(now()).glyph()), "{shown}");
+
+        picker.heard(Heard::Sessions {
+            ask,
+            found: Ok(page(vec![SessionSummary {
+                title: Some("Alpha session".to_owned()),
+                ..summary(PAST, Some("/home/you/fix"))
+            }])),
+        });
+        let mut after_buffer = Buffer::empty(over);
+        let (_, after_cadence, _) = picker.draw(&mut after_buffer, over, now());
+        assert!(!after_cadence.spinning());
+        assert!(said(&picker).contains("Alpha session"));
+    }
+
+    #[test]
+    fn history_preview_shows_match_and_action_without_clipping_and_scrolls() {
+        let long_prompt = format!("PROMPT_START {} PROMPT_END", "p".repeat(210));
+        let long_reply = format!("REPLY_START {} REPLY_END", "r".repeat(210));
+        let matched = SessionMatch {
+            count: std::num::NonZeroU32::new(4).unwrap(),
+            snippet: "matched needle inside transcript".to_owned(),
+        };
+        let found = SessionSummary {
+            first_prompt: Some(long_prompt),
+            latest_reply: Some(long_reply),
+            matched: Some(matched),
+            ..summary(PAST, Some("/home/you/fix/crates/lune"))
+        };
+        let mut picker = history_of(works(), vec![found]);
+        for (width, height) in [(120_u16, 30_u16), (160_u16, 40_u16)] {
+            let over = Rect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(over);
+            picker.draw(&mut buffer, over, now());
+            let area = Picker::area(over);
+            let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+            let preview = Layout::of(inner).preview.unwrap();
+            let top_text = text(&buffer, preview).join("\n");
+            assert!(
+                top_text.contains("Match (4 hits)"),
+                "{width}x{height}: {top_text}"
+            );
+            assert!(
+                top_text.contains("matched needle"),
+                "{width}x{height}: {top_text}"
+            );
+            assert!(
+                top_text.contains("Enter resumes:"),
+                "{width}x{height}: {top_text}"
+            );
+
+            press(&mut picker, KeyCode::PageDown);
+            press(&mut picker, KeyCode::PageDown);
+            let mut scrolled = Buffer::empty(over);
+            picker.draw(&mut scrolled, over, now());
+            let scrolled_text = text(&scrolled, preview).join("\n");
+            assert!(
+                scrolled_text.contains("PROMPT_START") || scrolled_text.contains("PROMPT_END"),
+                "{width}x{height} after PageDown: {scrolled_text}"
+            );
+
+            press(&mut picker, KeyCode::PageUp);
+            press(&mut picker, KeyCode::PageUp);
+            let mut returned = Buffer::empty(over);
+            picker.draw(&mut returned, over, now());
+            let returned_text = text(&returned, preview).join("\n");
+            assert!(
+                returned_text.contains("Match (4 hits)"),
+                "{width}x{height} after PageUp: {returned_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_failed_lookup_retries_with_ctrl_r_and_enter() {
+        let mut picker = Picker::open(1, List::History, works(), Machine::Local, at_host());
+        let (first_ask, _) = sessions_asked(&mut picker).unwrap();
+        picker.heard(Heard::Sessions {
+            ask: first_ask,
+            found: Err("daemon busy".to_owned()),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("daemon busy"), "{shown}");
+        assert!(shown.contains("Ctrl+r or Enter to retry"), "{shown}");
+        assert!(shown.contains("<Ctrl r>"), "{shown}");
+        assert!(shown.contains("Retry"), "{shown}");
+
+        control(&mut picker, 'r');
+        let (second_ask, _) = sessions_asked(&mut picker).expect("Ctrl+r retries failed lookup");
+        picker.heard(Heard::Sessions {
+            ask: second_ask,
+            found: Err("still busy".to_owned()),
+        });
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let (third_ask, _) = sessions_asked(&mut picker).expect("Enter retries when no rows");
+        picker.heard(Heard::Sessions {
+            ask: third_ask,
+            found: Ok(page(vec![summary(PAST, Some("/home/you/fix"))])),
+        });
+        assert!(said(&picker).contains("Fix session picker"));
+    }
+
+    #[test]
+    fn history_cycles_harness_filter_and_switches_machines() {
+        let remote: Destination = "you@mac".parse().unwrap();
+        let mut listing = works();
+        listing.remotes = vec![(remote.clone(), Runs::default())];
+        let mut picker = history_of(listing, vec![summary(PAST, Some("/home/you/fix"))]);
+        let initial = said(&picker);
+        assert!(initial.contains("<Ctrl s>"), "{initial}");
+        assert!(initial.contains("<Ctrl a>"), "{initial}");
+        assert!(initial.contains("<Ctrl o>"), "{initial}");
+
+        control(&mut picker, 'a');
+        let (ask, about) = sessions_asked(&mut picker).expect("Ctrl+a queries filtered harness");
+        assert_eq!(about.harness, Some(agents::Harness::ALL[0]));
+        assert!(
+            said(&picker).contains(agents::name(agents::Harness::ALL[0])),
+            "{}",
+            said(&picker)
+        );
+        picker.heard(Heard::Sessions {
+            ask,
+            found: Ok(page(vec![summary(PAST, Some("/home/you/fix"))])),
+        });
+
+        control(&mut picker, 'o');
+        let (ask, about) = sessions_asked(&mut picker).expect("Ctrl+o switches to remote machine");
+        assert_eq!(about.on, Machine::Remote(remote.clone()));
+        assert_eq!(about.scope, SessionScope::All);
+        assert_eq!(about.harness, Some(agents::Harness::ALL[0]));
+        let remote_shown = said(&picker);
+        assert!(remote_shown.contains("History · All"), "{remote_shown}");
+        assert!(remote_shown.contains("you@mac"), "{remote_shown}");
+        assert!(!remote_shown.contains("<Ctrl s>"), "{remote_shown}");
+        picker.heard(Heard::Sessions {
+            ask,
+            found: Ok(page(vec![])),
+        });
     }
 
     #[test]

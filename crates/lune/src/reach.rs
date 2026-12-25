@@ -276,15 +276,20 @@ impl Luned {
         &mut self,
         query: String,
         scope: &SessionScope,
+        harness: Option<Harness>,
         limit: u32,
         wanted: &Wanted,
     ) -> Option<Result<SessionsPage, String>> {
-        let (on, scope) = (self.asked_on(), Some(scope.to_api()));
+        let (on, scope, harness) = (
+            self.asked_on(),
+            Some(scope.to_api()),
+            harness.map(|harness| harness.to_api().into()),
+        );
         if query.trim().is_empty() {
             let request = ListSessionsRequest {
                 on,
                 scope,
-                harness: None,
+                harness,
                 limit,
             };
             let listed = self.ask_wanted(wanted, |daemon, patience| async move {
@@ -298,7 +303,7 @@ impl Luned {
             on,
             query,
             scope,
-            harness: None,
+            harness,
             limit,
         };
         let found = self.ask_wanted(wanted, |daemon, patience| async move {
