@@ -10,7 +10,7 @@ RUN set -eu; \
         shift; \
         checksum=$(sha256sum "$asset"); \
         versioned="$asset?v=${checksum%% *}"; \
-        sed -i -E "s|([\" ])${asset%.*}[.]${asset##*.}([\" ])|\\1$versioned\\2|g" "$@"; \
+        sed -i -E "s|([\" /])${asset%.*}[.]${asset##*.}([\" ])|\\1$versioned\\2|g" "$@"; \
         grep -Fq "$versioned" "$1"; \
     }; \
     for font in assets/fonts/*/*.woff2; do version "$font" styles.css index.html; done; \
