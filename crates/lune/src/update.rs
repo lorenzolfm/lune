@@ -804,7 +804,7 @@ impl Restart {
             }
         }
         if self.mux {
-            let updated = Luned::at(folder, &Machine::Local, reach::ANSWER)
+            let updated = Luned::at(folder, &Machine::Local, daemon::ASKING)
                 .and_then(|mut luned| luned.update_mux())
                 .and_then(|updated| mux_said(&updated));
             match updated {
@@ -879,7 +879,7 @@ fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
         }
     }
     if plan.has(Program::Mux) {
-        let updated = Luned::at(folder, &Machine::Local, reach::ANSWER)?.update_mux()?;
+        let updated = Luned::at(folder, &Machine::Local, daemon::ASKING)?.update_mux()?;
         said.push(mux_said(&updated)?);
     }
     Ok(said.join("; "))

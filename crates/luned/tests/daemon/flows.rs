@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use lune_waits::{eventually, eventually_or_stalled, eventually_showing};
+use luned::program;
 use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
@@ -17,7 +18,7 @@ pub fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 pub fn said(output: &Output) -> String {
@@ -553,7 +554,7 @@ pub fn head_oid(dir: &Path) -> String {
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"]);
-    let output = command.output().unwrap();
+    let output = program::output(&mut command).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -831,11 +832,12 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
     });
     eventually("the local feature branch is deleted", || {
         let mut branches = Command::new("git");
-        let listed = luned::local_git(&mut branches)
-            .current_dir(&main)
-            .args(["branch", "--list", "feat"])
-            .output()
-            .unwrap();
+        let listed = program::output(
+            luned::local_git(&mut branches)
+                .current_dir(&main)
+                .args(["branch", "--list", "feat"]),
+        )
+        .unwrap();
         said(&listed).is_empty().then_some(())
     });
     git(&up, &["rev-parse", "--verify", "refs/heads/feat"]);
@@ -1511,11 +1513,12 @@ esac
     );
     assert!(context_md.contains("<untrusted-pr-data>"), "{context_md}");
 
-    let git_status = Command::new("git")
-        .current_dir(&worktree)
-        .args(["status", "--porcelain"])
-        .output()
-        .unwrap();
+    let git_status = program::output(
+        Command::new("git")
+            .current_dir(&worktree)
+            .args(["status", "--porcelain"]),
+    )
+    .unwrap();
     assert!(
         git_status.stdout.is_empty(),
         "worktree must remain clean: {}",
@@ -1788,12 +1791,13 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     let stage1_stamp = fs::read_to_string(&stamp_file).unwrap();
     let mut paused_report = owned.host.vars().command(&LUNE);
     luned::local_git(&mut paused_report);
-    let refused_paused = paused_report
-        .current_dir(&feat)
-        .env(lune_domain::flows::STEP_STAMP_ENV, &stage1_stamp)
-        .args(["flow", "report", "too late"])
-        .output()
-        .unwrap();
+    let refused_paused = program::output(
+        paused_report
+            .current_dir(&feat)
+            .env(lune_domain::flows::STEP_STAMP_ENV, &stage1_stamp)
+            .args(["flow", "report", "too late"]),
+    )
+    .unwrap();
     assert!(
         !refused_paused.status.success(),
         "reporting on a paused flow with its prior stamp must be refused"
@@ -2786,11 +2790,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     assert!(final_md.contains(&fix_head[..7]), "{final_md}");
     assert!(final_md.contains("needs wider refactor"), "{final_md}");
 
-    let up_pr_head = Command::new("git")
-        .current_dir(&up)
-        .args(["rev-parse", "refs/heads/pr-42"])
-        .output()
-        .unwrap();
+    let up_pr_head = program::output(
+        Command::new("git")
+            .current_dir(&up)
+            .args(["rev-parse", "refs/heads/pr-42"]),
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&up_pr_head.stdout).trim(),
         head1,
@@ -3029,16 +3034,17 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
             format!("pub fn answer() -> u32 {{ {answer} }}\n"),
         )
         .unwrap();
-        let out = Command::new("cargo")
-            .args(["check", "--offline", "--quiet"])
-            .current_dir(dir)
-            .env("CARGO_HOME", &cargo_home)
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_BUILD_RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .output()
-            .unwrap();
+        let out = program::output(
+            Command::new("cargo")
+                .args(["check", "--offline", "--quiet"])
+                .current_dir(dir)
+                .env("CARGO_HOME", &cargo_home)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_BUILD_RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS"),
+        )
+        .unwrap();
         assert!(
             out.status.success(),
             "cargo check failed: {}",
@@ -3148,11 +3154,12 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
     });
     eventually("the built worktree's local branch is deleted", || {
         let mut branches = Command::new("git");
-        let listed = luned::local_git(&mut branches)
-            .current_dir(&main)
-            .args(["branch", "--list", "built"])
-            .output()
-            .unwrap();
+        let listed = program::output(
+            luned::local_git(&mut branches)
+                .current_dir(&main)
+                .args(["branch", "--list", "built"]),
+        )
+        .unwrap();
         said(&listed).is_empty().then_some(())
     });
     git(&up, &["rev-parse", "--verify", "refs/heads/built"]);
@@ -3223,11 +3230,12 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     let paused = make_wt("paused");
 
     let head_of = |dir: &Path| {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
+        let out = program::output(
+            Command::new("git")
+                .current_dir(dir)
+                .args(["rev-parse", "HEAD"]),
+        )
+        .unwrap();
         assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };

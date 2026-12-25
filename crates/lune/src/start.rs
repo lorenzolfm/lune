@@ -16,9 +16,10 @@ use luned::program;
 use luned::tools::{self, Tool};
 
 use crate::agents;
+use crate::daemon;
 use crate::flow;
 use crate::machines::Machine;
-use crate::reach::{self, Luned};
+use crate::reach::Luned;
 use crate::state;
 use crate::step::StepHarness;
 use crate::worktrees::{self, Landed, Landing, Opening, Went};
@@ -882,7 +883,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
     let pasted = Pasted::new(work.clone(), worked)
         .wanting(resolved.wanted())
         .expect("only a pull request link requests Wanted::AtHead");
-    let ready = Luned::at(path, &Machine::Local, reach::ANSWER)?
+    let ready = Luned::at(path, &Machine::Local, daemon::ASKING)?
         .paste(&pasted, drop)
         .map_err(said)?;
     let folder = PathBuf::from(ready.folder.as_str());

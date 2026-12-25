@@ -9,6 +9,7 @@ use lune_waits::eventually;
 use luned::api::daemon_client::DaemonClient;
 use luned::api::projects::Held;
 use luned::api::{On, PrunesRequest};
+use luned::program;
 use luned::prunes::{self, Came, Deleting, Goes, Plan, Pruned, Pushed, RemoteBranch};
 use serde_json::json;
 use tonic::Code;
@@ -23,7 +24,7 @@ const PLANNED: i32 = 3;
 fn said_by(dir: &Path, args: &[&str]) -> String {
     let mut git = std::process::Command::new("git");
     luned::local_git(&mut git);
-    let said = git.arg("-C").arg(dir).args(args).output().unwrap();
+    let said = program::output(git.arg("-C").arg(dir).args(args)).unwrap();
     assert!(
         said.status.success(),
         "git {args:?}: {}",
@@ -786,7 +787,7 @@ fn a_lune_in(host: &Host, dir: &Path) -> Child {
         .arg("bridge")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    let mut child = program::spawn(&mut command).unwrap();
     let mut said = [0; 6];
     child
         .stdout

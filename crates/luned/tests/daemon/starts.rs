@@ -15,6 +15,7 @@ use luned::api;
 use luned::api::projects::Held;
 use luned::api::terminal::State;
 use luned::folder;
+use luned::program;
 use luned::program::alone;
 use luned::shells;
 use rustix::fs::{Mode, OFlags};
@@ -323,6 +324,14 @@ impl Window {
             String::from_utf8(text).unwrap()
         });
         decoded.collect()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("lune shows:\n{}", self.screen().join("\n"));
+        }
     }
 }
 
@@ -713,10 +722,7 @@ fn a_named_lune_in_a_folder_project_says_the_folder_is_its_one_worktree() {
     let owned = Owned::new();
     let vault = directory("Vault");
     project(&owned.host, Path::new(&real(&vault.path)), None);
-    let output = lune(owned.host.vars(), &vault.path)
-        .arg(" foo ")
-        .output()
-        .unwrap();
+    let output = program::output(lune(owned.host.vars(), &vault.path).arg(" foo ")).unwrap();
     assert_eq!(output.status.code(), Some(1));
     let refusal = String::from_utf8(output.stderr).unwrap();
     let said = ": foo names no project, and Vault is a folder, and its own is its one worktree";
@@ -730,7 +736,7 @@ fn a_lune_whose_terminal_variables_name_no_terminal_opens_nothing() {
     let owned = Owned::new();
     let main = work_in(&owned, "named");
     let mut lune = lune(owned.host.vars(), &main.path);
-    let output = lune.env("LUNE_MUX_TERMINAL", "7").output().unwrap();
+    let output = program::output(lune.env("LUNE_MUX_TERMINAL", "7")).unwrap();
     assert_eq!(output.status.code(), Some(1));
     let refusal = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -757,10 +763,7 @@ fn a_named_lune_says_why_luned_keeps_no_more_projects_rather_than_go_to_another(
         project(&owned.host, Path::new(&real(&dir)), None);
     }
     let dir = directory("new");
-    let output = lune(owned.host.vars(), &dir.path)
-        .arg("new")
-        .output()
-        .unwrap();
+    let output = program::output(lune(owned.host.vars(), &dir.path).arg("new")).unwrap();
     assert_eq!(output.status.code(), Some(1));
     let refusal = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -1044,12 +1047,13 @@ fn said(programs: &[&str], args: &[&str]) -> String {
     let mut failed = Vec::new();
     for program in programs {
         let mut out = tempfile::tempfile().unwrap();
-        let spawned = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(out.try_clone().unwrap())
-            .stderr(out.try_clone().unwrap())
-            .spawn();
+        let spawned = program::spawn(
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out.try_clone().unwrap()),
+        );
         match spawned {
             Ok(mut child) => {
                 let ended = ended_within(program, &mut child);

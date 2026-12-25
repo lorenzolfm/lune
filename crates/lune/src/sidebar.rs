@@ -25985,9 +25985,9 @@ mod tests {
         sidebar.hear(without_nvim());
         assert_eq!(lit_place(&sidebar), where_nvim_going_by_itself_leaves_it());
         let (mut sidebar, later) = nvim_closed_twice_with_the_others_refused();
-        let late = Unchanged::InDoubt("luned did not answer in 15s".to_owned());
+        let late = Unchanged::InDoubt("luned did not answer in 30s".to_owned());
         sidebar.unclosed(&Machine::Local, &closes_nvim(), later, late);
-        let maybe = "menu: luned did not answer in 15s, so the view may be closed";
+        let maybe = "menu: luned did not answer in 30s, so the view may be closed";
         assert_eq!(sidebar.notices.newest(), Some(maybe));
         sidebar.hear(without_nvim());
         assert_eq!(

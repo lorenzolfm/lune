@@ -151,6 +151,7 @@ fn tops(window: &Window) -> Vec<(usize, usize)> {
 #[test]
 fn lune_shows_its_worktree_and_what_its_shell_prints() {
     let owned = Owned::new();
+    owned.host.notices_stay();
     let dir = work_in(&owned, "work");
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
@@ -183,6 +184,7 @@ fn lune_shows_its_worktree_and_what_its_shell_prints() {
 #[test]
 fn a_program_s_osc_52_copy_in_a_pane_reaches_lune_s_terminal_and_shows_the_note() {
     let owned = Owned::new();
+    owned.host.notices_stay();
     let dir = work_in(&owned, "work");
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
@@ -205,6 +207,7 @@ fn a_program_s_osc_52_copy_in_a_pane_reaches_lune_s_terminal_and_shows_the_note(
 #[test]
 fn a_click_on_a_pull_request_s_number_copies_its_link_and_says_so() {
     let owned = Owned::new();
+    owned.host.notices_stay();
     let dir = work_in(&owned, "work");
     let page = "https://github.com/owner/repo/pull/7";
     let pull = json!({ "number": 7, "state": "OPEN", "isDraft": false, "url": page });

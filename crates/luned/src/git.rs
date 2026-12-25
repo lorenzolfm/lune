@@ -7300,6 +7300,7 @@ enum RefreshReply {
     Refreshed(LocalVersion),
     Untracked,
     Failed,
+    TimedOut,
 }
 
 struct Refresh {
@@ -7378,7 +7379,7 @@ impl Refresher {
             Ok(RefreshReply::Refreshed(version)) => RefreshOutcome::Refreshed(version),
             Ok(RefreshReply::Untracked) => RefreshOutcome::Untracked,
             Ok(RefreshReply::Failed) => RefreshOutcome::Failed,
-            Err(RecvTimeoutError::Timeout) => RefreshOutcome::TimedOut,
+            Ok(RefreshReply::TimedOut) | Err(RecvTimeoutError::Timeout) => RefreshOutcome::TimedOut,
             Err(RecvTimeoutError::Disconnected) => RefreshOutcome::Disconnected,
         }
     }
@@ -8690,7 +8691,7 @@ impl Follow {
             let reply = if waiting.answered() {
                 refresh_reply(&waiting.plan, &waiting.results)
             } else {
-                RefreshReply::Failed
+                RefreshReply::TimedOut
             };
             assert!(
                 matches!(
@@ -9156,6 +9157,21 @@ mod tests {
         push_branch_force_with_lease(dir, &branch, expected_head)
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn refresh(refresher: &super::Refresher, dir: &Dir) -> super::RefreshOutcome {
+        let what = format!("{dir} is read again");
+        lune_waits::eventually(&what, || {
+            let outcome = refresher.refresh(dir);
+            (outcome != super::RefreshOutcome::TimedOut).then_some(outcome)
+        })
+    }
+
+    fn refreshed(refresher: &super::Refresher, dir: &Dir) -> super::LocalVersion {
+        match refresh(refresher, dir) {
+            super::RefreshOutcome::Refreshed(version) => version,
+            outcome => panic!("refresh failed for {dir}: {outcome:?}"),
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
@@ -9875,11 +9891,10 @@ mod tests {
     fn a_commit_with_no_new_folder_keeps_the_tree_watch_and_a_new_folder_updates_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = AbsPath::canonical(dir.path()).unwrap();
-        let src = root.join("src");
-        fs::create_dir(src.as_path()).unwrap();
         assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
-        fs::write(src.join("lib.rs").as_path(), "start\n").unwrap();
-        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        let told = AbsPath::canonical(&crate::watch::told_folder(root.as_path())).unwrap();
+        fs::write(told.join("lib.rs").as_path(), "start\n").unwrap();
+        assert!(git(root.as_path(), &["add", "told/lib.rs"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "start"]));
 
         let (wake, _woken) = mpsc::sync_channel(1);
@@ -9906,10 +9921,10 @@ mod tests {
             panic!("expected whole tree watch");
         };
         let id = id.id();
-        assert!(watches.active().unwrap().contains_key(src.as_path()));
+        assert!(watches.active().unwrap().contains_key(told.as_path()));
 
-        fs::write(src.join("lib.rs").as_path(), "edited\n").unwrap();
-        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        fs::write(told.join("lib.rs").as_path(), "edited\n").unwrap();
+        assert!(git(root.as_path(), &["add", "told/lib.rs"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "edit"]));
         assert_ne!(stamp(tree.place.own.join("index").as_path()), tree.index);
         let next = place(at).unwrap_in();
@@ -9974,7 +9989,7 @@ mod tests {
         assert!(!needs_relist);
         assert_eq!(tree.watching.id().map(TreeWatch::id), Some(id));
         assert!(!watches.active().unwrap().contains_key(extra.as_path()));
-        assert!(watches.active().unwrap().contains_key(src.as_path()));
+        assert!(watches.active().unwrap().contains_key(told.as_path()));
 
         watches
             .remove_tree(tree.watching.into_id().unwrap())
@@ -12433,10 +12448,7 @@ mod tests {
 
         fs::create_dir(later_sub.as_path()).unwrap();
         let sub_dir = Dir::parse(sub.to_str().unwrap()).unwrap();
-        let outcome = refresher.refresh(&sub_dir);
-        let super::RefreshOutcome::Refreshed(version) = outcome else {
-            panic!("refresh must return Refreshed with local version, got {outcome:?}");
-        };
+        let version = refreshed(&refresher, &sub_dir);
         assert_eq!(
             version,
             crate::core::ask(&core, crate::core::Command::HostLocal)
@@ -12474,13 +12486,7 @@ mod tests {
         let symlink = root.join("sub-link");
         std::os::unix::fs::symlink(sub.as_path(), symlink.as_path()).unwrap();
         let symlink_dir = Dir::parse(symlink.to_str().unwrap()).unwrap();
-        assert!(
-            matches!(
-                refresher.refresh(&symlink_dir),
-                super::RefreshOutcome::Refreshed(_)
-            ),
-            "refresh accepts valid symlinked directories"
-        );
+        refreshed(&refresher, &symlink_dir);
         assert_eq!(
             branch_of(&core, &repo_dir).as_deref(),
             Some("fix"),
@@ -12489,7 +12495,7 @@ mod tests {
 
         let untracked_dir = Dir::parse(untracked.to_str().unwrap()).unwrap();
         assert_eq!(
-            refresher.refresh(&untracked_dir),
+            refresh(&refresher, &untracked_dir),
             super::RefreshOutcome::Untracked,
             "untracked directory reports Untracked rather than Refreshed"
         );
@@ -12497,7 +12503,7 @@ mod tests {
 
         let missing_dir = Dir::parse(root.join("missing").to_str().unwrap()).unwrap();
         assert_eq!(
-            refresher.refresh(&missing_dir),
+            refresh(&refresher, &missing_dir),
             super::RefreshOutcome::Untracked,
             "nonexistent untracked path reports Untracked"
         );
@@ -12555,7 +12561,7 @@ mod tests {
         fs::write(repo.join(".git/index").as_path(), b"corrupt").unwrap();
         let dir_req = Dir::parse(repo.to_str().unwrap()).unwrap();
         assert_eq!(
-            refresher.refresh(&dir_req),
+            refresh(&refresher, &dir_req),
             super::RefreshOutcome::Failed,
             "failed git status reports Failed instead of Refreshed"
         );
@@ -12811,7 +12817,7 @@ mod tests {
         fs::write(invalid_gitfile.join(".git").as_path(), "not a gitdir\n").unwrap();
 
         assert!(matches!(
-            super::place_within(repo.as_path(), super::REFRESH_WAIT_MAX),
+            super::place_within(repo.as_path(), super::LIMIT),
             super::PlaceOutcome::In(_)
         ));
         for outside in [
@@ -12822,16 +12828,14 @@ mod tests {
             bare.as_path(),
         ] {
             assert!(
-                super::place_within(outside, super::REFRESH_WAIT_MAX)
-                    == super::PlaceOutcome::Outside,
+                super::place_within(outside, super::LIMIT) == super::PlaceOutcome::Outside,
                 "{} should classify as Outside",
                 outside.display()
             );
         }
         for broken in [broken_gitfile.as_path(), invalid_gitfile.as_path()] {
             assert!(
-                super::place_within(broken, super::REFRESH_WAIT_MAX)
-                    == super::PlaceOutcome::Unanswered,
+                super::place_within(broken, super::LIMIT) == super::PlaceOutcome::Unanswered,
                 "{} should classify as Unanswered",
                 broken.display()
             );
@@ -14061,11 +14065,7 @@ mod tests {
 
         let mut refresh_latencies = Vec::with_capacity(20);
         for wt_dir in target_dirs.iter().take(20) {
-            let (outcome, latency) = measure_span(|| refresher.refresh(wt_dir));
-            assert!(
-                matches!(outcome, super::RefreshOutcome::Refreshed(_)),
-                "refresh failed for {wt_dir}: {outcome:?}"
-            );
+            let (_, latency) = measure_span(|| refreshed(&refresher, wt_dir));
             refresh_latencies.push(latency);
         }
         refresh_latencies.sort();

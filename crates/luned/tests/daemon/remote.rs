@@ -33,6 +33,7 @@ use luned::issues::{DraftIssue, Filed};
 use luned::links::{
     self, At, Link, Pasted, Progress, Readied, Ready, Telling, Unready, Wanted, Work,
 };
+use luned::program;
 use luned::transcripts::SessionId;
 use luned::{ALONE, Daemon, KEPT, SWEEP, release};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -261,10 +262,8 @@ fn project_named(host: &Host, name: &str) {
 
 #[cfg(target_os = "linux")]
 fn ended(pid: u32) -> bool {
-    let stat = Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
+    let stat =
+        program::output(Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()])).unwrap();
     let stat = String::from_utf8(stat.stdout).unwrap();
     stat.trim().is_empty() || stat.trim().starts_with('Z')
 }
@@ -941,12 +940,8 @@ fn lune_ssh_adds_a_machine_and_says_how_luned_reaches_it() {
     let _far = start(far.vars()).unwrap();
     hosts(&here, "nowhere\n");
     let ssh_to = |destination: &str| {
-        let output = here
-            .vars()
-            .command(&LUNE)
-            .args(["ssh", destination])
-            .output()
-            .unwrap();
+        let output =
+            program::output(here.vars().command(&LUNE).args(["ssh", destination])).unwrap();
         let said = String::from_utf8(output.stdout).unwrap();
         (
             output.status.success(),
@@ -1911,22 +1906,23 @@ fn github_repositories_are_listed_and_cloned_locally_and_on_another_machine() {
     fs::create_dir(&cdk_origin).unwrap();
     fs::create_dir(&empty_origin).unwrap();
     let git_in = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
+        let out = program::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args),
+        )
+        .unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -2234,12 +2230,12 @@ fn a_new_project_is_made_with_wt_in_lune_here_and_on_another_machine() {
             );
             let mut log = Command::new("git");
             luned::local_git(&mut log);
-            let log = log
-                .arg("-C")
-                .arg(notes.join("main"))
-                .args(["log", "--format=%s"])
-                .output()
-                .unwrap();
+            let log = program::output(
+                log.arg("-C")
+                    .arg(notes.join("main"))
+                    .args(["log", "--format=%s"]),
+            )
+            .unwrap();
             assert!(log.status.success(), "{log:?}");
             assert_eq!(
                 String::from_utf8_lossy(&log.stdout).trim(),
@@ -2894,7 +2890,7 @@ fn a_link_whose_clone_a_folder_s_project_holds_makes_nothing() {
         .arg("-C")
         .arg(clone.join(".bare"))
         .args(["branch", "--list", "issue-7"]);
-    let branches = branches.output().unwrap();
+    let branches = program::output(&mut branches).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&branches.stdout),
         "",
@@ -2948,7 +2944,7 @@ fn a_link_whose_clone_no_project_holds_and_none_can_be_named_for_makes_nothing()
         .arg("-C")
         .arg(clone.join(".bare"))
         .args(["branch", "--list", "issue-7"]);
-    let branches = branches.output().unwrap();
+    let branches = program::output(&mut branches).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&branches.stdout),
         "",
@@ -3179,14 +3175,14 @@ fn ssh_says_what_host_a_remote_names_and_is_asked_of_no_option() {
 fn git_said(dir: &Path, args: &[&str]) -> String {
     let mut git = Command::new("git");
     luned::local_git(&mut git);
-    let said = git
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let said = program::output(
+        git.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(dir)
+            .args(args),
+    )
+    .unwrap();
     assert!(
         said.status.success(),
         "git {args:?}: {}",
@@ -4254,11 +4250,12 @@ fn a_worktree_where_a_pull_request_s_would_go_is_taken_off_its_head_branch() {
         );
         let mut luned = far.vars().command(&LUNED);
         luned::local_git(&mut luned);
-        let made = luned
-            .args(["worktree", "--repo"])
-            .arg(&main)
-            .arg(pull.url())
-            .output();
+        let made = program::output(
+            luned
+                .args(["worktree", "--repo"])
+                .arg(&main)
+                .arg(pull.url()),
+        );
         let made = made.unwrap();
         let stderr = String::from_utf8_lossy(&made.stderr);
         assert!(!made.status.success(), "{stderr}");
@@ -4296,12 +4293,13 @@ fn rev_parse(dir: &Path, what: &str) -> String {
 }
 
 fn rev_parse_verify(dir: &Path, what: &str) -> Option<String> {
-    let said = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--verify", "--quiet", what])
-        .output()
-        .unwrap();
+    let said = program::output(Command::new("git").arg("-C").arg(dir).args([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        what,
+    ]))
+    .unwrap();
     said.status
         .success()
         .then(|| String::from_utf8(said.stdout).unwrap().trim().to_owned())

@@ -7,6 +7,7 @@ use lune_waits::eventually;
 use luned::api::projects::Held;
 use luned::api::say::Does;
 use luned::api::terminal::State;
+use luned::program;
 
 use crate::host::{Host, LUNE, answered, script, start};
 use crate::own::Owned;
@@ -23,7 +24,8 @@ fn fake_claude(home: &Path) -> String {
          if [ \"$1\" = --session-id ]; then\n\
          echo '{{}}' > {home}/.claude/projects/-talk/$2.jsonl\n\
          fi\n\
-         printf '%s\\n' \"$@\" > {home}/claude-ran-$n\n\
+         printf '%s\\n' \"$@\" > {home}/claude-ran.part\n\
+         mv {home}/claude-ran.part {home}/claude-ran-$n\n\
          while read -r line; do :; done\n"
     )
 }
@@ -186,7 +188,7 @@ fn stop_hook(host: &Host, json: &str) -> Output {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    let mut child = program::spawn(&mut command).unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let (Ok(()) | Err(_)) = stdin.write_all(json.as_bytes());
     drop(stdin);
@@ -329,13 +331,15 @@ if [ "$headless" -eq 1 ]; then
         echo "mode=$mode"
         echo "session=$session"
         echo "words=$words"
-    }} > "{home}/claude-ran-$n"
+    }} > "{home}/claude-ran.part"
+    mv "{home}/claude-ran.part" "{home}/claude-ran-$n"
     printf '{{"type":"system","subtype":"init","session_id":"%s"}}\n' "$session"
     printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s"}}\n' "{reply}"
     exit 0
 fi
 echo $$ > "{home}/claude-pid"
-printf '%s\n' "$@" > "{home}/claude-ran-$n"
+printf '%s\n' "$@" > "{home}/claude-ran.part"
+mv "{home}/claude-ran.part" "{home}/claude-ran-$n"
 while read -r line; do :; done
 "#
     )

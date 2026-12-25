@@ -35,13 +35,13 @@ use crate::daemon::{
 use crate::folder::{self, Claimed, Folder};
 use crate::{log, program, release, remote, tasks};
 
-const CONNECT: Duration = Duration::from_secs(1);
+const CONNECT: Duration = Duration::from_secs(5);
 
 pub const ANSWER: Answer = Answer::of(Duration::from_secs(5));
 
 pub const BRIDGED: &[u8] = b"luned\n";
 
-pub const REACH: Duration = Duration::from_secs(10);
+pub const REACH: Duration = Duration::from_secs(25);
 
 pub(crate) const ROUND_TRIP: RoundTrip = RoundTrip::of(Duration::from_secs(5));
 

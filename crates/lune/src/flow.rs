@@ -20,7 +20,7 @@ use luned::api::{
 use crate::agents;
 use crate::daemon;
 use crate::machines::Machine;
-use crate::reach::{self, Luned};
+use crate::reach::Luned;
 use crate::state;
 use crate::step::StepHarness;
 use crate::worktrees;
@@ -792,7 +792,7 @@ pub fn start_on(
     let request = flows::start_request(
         worktree, mode, harness, flow_name, prompt, skills, effort, &terms,
     );
-    Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
+    Luned::at(folder, &Machine::Local, daemon::ASKING)?.start_flow(request)
 }
 
 pub fn start_review_on(
@@ -804,7 +804,7 @@ pub fn start_review_on(
     skills: Option<&flows::ReviewSkills>,
 ) -> Result<Option<FlowSummary>, String> {
     let request = flows::start_review_request(worktree, harness, pr, expected_head, skills);
-    Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_review_flow(request)
+    Luned::at(folder, &Machine::Local, daemon::ASKING)?.start_review_flow(request)
 }
 
 pub fn picked() -> Result<FlowHarness, String> {
@@ -988,7 +988,7 @@ fn start(
         &terms,
     );
     let response = tasks
-        .block_on(daemon.start_flow(luned::ANSWER, request))
+        .block_on(daemon.start_flow(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
     match response.flow.as_ref().map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
@@ -1113,7 +1113,7 @@ fn switch_one(
         harness: Some(to.harness().to_api().into()),
     };
     let response = tasks
-        .block_on(daemon.control_flow(luned::ANSWER, request))
+        .block_on(daemon.control_flow(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
     let flow = response.flow.as_ref().map(ListedFlow::of).transpose()?;
     if let Some(flow) = &flow {
@@ -1139,7 +1139,7 @@ fn control(
         harness: None,
     };
     let response = tasks
-        .block_on(daemon.control_flow(luned::ANSWER, request))
+        .block_on(daemon.control_flow(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
     match response.flow.as_ref().map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
@@ -1177,7 +1177,7 @@ fn set_hold(
     let mut changed = None;
     for request in requests {
         let response = tasks
-            .block_on(daemon.set_flow_hold(luned::ANSWER, request))
+            .block_on(daemon.set_flow_hold(daemon::ASKING, request))
             .map_err(|unasked| unasked.said(None))?;
         changed = response.flow;
     }
@@ -1219,7 +1219,7 @@ fn move_flow(
     };
     let request = flows::move_request(worktree, to);
     let response = tasks
-        .block_on(daemon.move_flow(luned::ANSWER, request))
+        .block_on(daemon.move_flow(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
     let summary = response
         .flow
@@ -1250,7 +1250,7 @@ fn set_limits(
         "a limit update sets at least one limit"
     );
     let response = tasks
-        .block_on(daemon.set_flow_limits(luned::ANSWER, request))
+        .block_on(daemon.set_flow_limits(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
     let summary = response
         .flow
@@ -1308,7 +1308,7 @@ fn report_step(
         step_stamp: step_stamp.as_str().to_owned(),
     };
     let response = tasks
-        .block_on(daemon.report_flow_step(luned::ANSWER, request))
+        .block_on(daemon.report_flow_step(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
     let summary = response
         .flow
@@ -1345,7 +1345,7 @@ fn fetch_list(
     daemon: &luned::Shared,
 ) -> Result<ListFlowsResponse, String> {
     tasks
-        .block_on(daemon.list_flows(luned::ANSWER, ListFlowsRequest { on: None }))
+        .block_on(daemon.list_flows(daemon::ASKING, ListFlowsRequest { on: None }))
         .map_err(|unasked| unasked.said(None))
 }
 

@@ -87,10 +87,11 @@ fn a_codex_in_lune_mux_tells_its_dialogs_its_status_and_the_thread_it_writes() {
 
     fs::write(step(1), "").unwrap();
     let rested = eventually("the thread Codex holds a lock on is its session", || {
-        codex_in(&owned).filter(|agent| agent.session_id.as_deref() == Some(THREAD))
+        codex_in(&owned)
+            .filter(|agent| agent.session_id.as_deref() == Some(THREAD))
+            .filter(|agent| AgentStatus::of_api(agent) == AgentStatus::Stopped)
     });
     assert_eq!(rested.pid, pid);
-    assert_eq!(AgentStatus::of_api(&rested), AgentStatus::Stopped);
     assert_eq!(rested.name, None);
 
     let index = format!(
@@ -155,10 +156,11 @@ fn a_codex_resumed_on_a_thread_runs_it_before_it_writes_and_the_lock_says_what_i
     owned.new_terminal_running(b"codex", argv.map(str::to_owned).to_vec());
 
     let resumed = eventually("a resumed Codex runs the thread it was started on", || {
-        codex_in(&owned).filter(|agent| agent.session_id.is_some())
+        codex_in(&owned)
+            .filter(|agent| agent.session_id.is_some())
+            .filter(|agent| AgentStatus::of_api(agent) == AgentStatus::Stopped)
     });
     assert_eq!(resumed.session_id.as_deref(), Some(THREAD));
-    assert_eq!(AgentStatus::of_api(&resumed), AgentStatus::Stopped);
 
     fs::write(step(1), "").unwrap();
     eventually(

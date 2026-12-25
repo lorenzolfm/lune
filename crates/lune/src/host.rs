@@ -87,6 +87,7 @@ use crate::clock::Moment;
 use crate::close::Act;
 use crate::comments::{self, WORKTREE_COMMENTS_MAX};
 use crate::copied::{self, Clip, Copies, Excerpt};
+use crate::daemon;
 use crate::dashboard;
 use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
@@ -113,7 +114,6 @@ use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
-use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
@@ -5819,7 +5819,7 @@ impl Runner {
                             | worktrees::Pulled::Opened { worktree, .. }
                             | worktrees::Pulled::Unopened { worktree, .. } => *worktree,
                         };
-                        let started = Luned::at(&luned, &on, reach::ANSWER)
+                        let started = Luned::at(&luned, &on, daemon::ASKING)
                             .and_then(|mut client| start.send(&mut client, worktree, harness));
                         match started {
                             Ok(Some(flow)) => {
@@ -5875,7 +5875,7 @@ impl Runner {
         let start = start.clone();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                let mut client = Luned::at(&luned, &on, daemon::ASKING)?;
                 start.send(&mut client, worktree, harness)
             });
             match result {
@@ -5920,7 +5920,7 @@ impl Runner {
         let count = fix.finding_ids().len();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                let mut client = Luned::at(&luned, &on, daemon::ASKING)?;
                 let request = lune_domain::flows::start_review_fix_request(worktree, harness, &fix);
                 client.start_review_fix_flow(request)
             });
@@ -5964,7 +5964,7 @@ impl Runner {
         let request = change.request(worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.set_flow_hold(request)
+                Luned::at(&luned, &on, daemon::ASKING)?.set_flow_hold(request)
             });
             match result {
                 Ok(_) => {
@@ -6007,7 +6007,7 @@ impl Runner {
         let before_harness = app.sidebar.flow_harness(&on, worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
+                Luned::at(&luned, &on, daemon::ASKING)?.control_flow(worktree, api_control, harness)
             });
             match result {
                 Ok(Some(summary)) if control == FlowControl::TakeOver => {
@@ -6109,7 +6109,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let started = caught(ORCHESTRATOR_PANICKED, || {
                 let started =
-                    Luned::at(&luned, &on, orchestrate::ASKING)?.start_orchestrator(&target)?;
+                    Luned::at(&luned, &on, daemon::ASKING)?.start_orchestrator(&target)?;
                 let worktree = WorktreeId::of(started.worktree).ok_or("luned said no worktree")?;
                 let view = ViewId::of(started.view).ok_or("luned said no view")?;
                 Ok((worktree, view))
@@ -7269,7 +7269,7 @@ impl Moves {
             }
             Moves::Flow(FlowMove { worktree, to }) => {
                 let request = flows::move_request(worktree, to);
-                let asked = || Luned::at(luned, on, reach::ANSWER)?.move_flow(request);
+                let asked = || Luned::at(luned, on, daemon::ASKING)?.move_flow(request);
                 match caught(FLOW_PANICKED, asked) {
                     Ok(_) => Event::FlowMoved { ticket },
                     Err(why) => Event::FlowUnmoved { ticket, why },

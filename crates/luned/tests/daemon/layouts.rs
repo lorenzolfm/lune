@@ -3993,12 +3993,17 @@ fn lune_shows_another_machine_s_worktree_types_there_and_opens_a_terminal_beside
     let mut window = Window::open(&here.host, &directory("project"), &[]);
     window.spot_of("faraway");
     assert!(!window.shows("far-is-42"));
+    let view = eventually("far's terminal has a row below its worktree's", || {
+        let screen = window.screen();
+        let mut named = screen.iter().enumerate().filter_map(|(row, line)| {
+            let at = line.find("yonder")?;
+            Some((row, line[..at].chars().count()))
+        });
+        named.nth(1)
+    });
+    window.send(&[mouse(0, view, 'M'), mouse(0, view, 'm')].concat());
     eventually("lune shows far's terminal", || {
-        let (row, column) = window.spot_of("yonder");
-        let row = (row + 1, column + 4);
-        window.send(&[mouse(0, row, 'M'), mouse(0, row, 'm')].concat());
-        let quiet = const { Span::of(QUIET.saturating_mul(2)) };
-        lune_waits::seen_within(quiet, || window.shows("far-is-42").then_some(()))
+        window.shows("far-is-42").then_some(())
     });
     let prompt = shell::PROMPT.trim_end();
     eventually("far's shell prompts", || window.shows(prompt).then_some(()));

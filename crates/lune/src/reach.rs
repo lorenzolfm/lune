@@ -999,7 +999,7 @@ impl Luned {
                     on: on.clone(),
                     terminal,
                 };
-                let waiting = daemon.waiting(luned::ANSWER, request).await;
+                let waiting = daemon.waiting(daemon::ASKING, request).await;
                 let waiting = waiting.map_err(|unasked| unasked.said(told))?;
                 match waiting.asks {
                     Some(waiting_response::Asks::Words(())) => {}
@@ -1020,7 +1020,7 @@ impl Luned {
                     shown: Some(waiting.shown),
                     answer: Some(answer_request::Answer::Text(text.to_owned())),
                 };
-                match daemon.answer(luned::ANSWER, request).await {
+                match daemon.answer(daemon::ASKING, request).await {
                     Ok(()) => return Ok(()),
                     Err(Unasked::Asked(status)) if status.code() == Code::Aborted => {
                         tokio::time::sleep(TYPING_PAUSE).await;

@@ -127,7 +127,7 @@ pub fn run(args: &SearchArgs<'_>, folder: &Path) -> ExitCode {
             return unreached.exit_code();
         }
     };
-    let found = match tasks.block_on(daemon.search_sessions(luned::ANSWER, request)) {
+    let found = match tasks.block_on(daemon.search_sessions(daemon::ASKING, request)) {
         Ok(found) => SessionsPage::of_api(found.sessions, found.truncated),
         Err(unasked) => {
             eprintln!("lune: {}", causes(&unasked));

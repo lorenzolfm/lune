@@ -15,6 +15,7 @@ const SCREEN: &str = r#"echo $$ > "$HOME/pid.draft" && mv "$HOME/pid.draft" "$HO
 stty raw -echo
 printf "$1"
 dd bs=1 count="$2" 2>/dev/null > "$HOME/pressed.raw"
+sleep "$5"
 printf "$3"
 dd bs=1 count="$4" 2>/dev/null >> "$HOME/pressed.raw"
 od -An -tx1 "$HOME/pressed.raw" | tr -s ' \n' ' ' > "$HOME/pressed.draft"
@@ -45,6 +46,7 @@ struct Shown<'a> {
     presses: usize,
     then: &'a str,
     presses_then: usize,
+    thinks_secs: u32,
 }
 
 impl Shown<'_> {
@@ -54,6 +56,7 @@ impl Shown<'_> {
             presses,
             then: "",
             presses_then: 0,
+            thinks_secs: 0,
         }
     }
 }
@@ -100,12 +103,14 @@ impl Menu {
         let script = Path::new(&self.owned.home()).join("screen.sh");
         fs::write(&script, SCREEN).unwrap();
         let (presses, presses_then) = (shown.presses.to_string(), shown.presses_then.to_string());
+        let thinks_secs = shown.thinks_secs.to_string();
         let argv = [
             script.to_str().unwrap(),
             shown.first,
             &presses,
             shown.then,
             &presses_then,
+            &thinks_secs,
         ];
         let argv = ["sh"].into_iter().chain(argv).map(str::to_owned).collect();
         let mux_api::TerminalKey { id, made_at } = self.owned.new_terminal_running(b"menu", argv);
@@ -255,6 +260,7 @@ fn a_choice_moves_the_cursor_to_it_and_presses_enter_once_it_is_there() {
         presses: 3,
         then: MOVED,
         presses_then: 1,
+        thinks_secs: 0,
     };
     let terminal = menu.opened(&shown);
     let waiting = menu.shown(&terminal, "Esc to cancel");
@@ -285,6 +291,7 @@ fn a_choice_is_not_entered_on_another_menu_that_asks_anew() {
         presses: 3,
         then: ASKED_ANEW,
         presses_then: 1,
+        thinks_secs: 0,
     };
     let terminal = menu.opened(&shown);
     let waiting = menu.shown(&terminal, "Esc to cancel");
@@ -359,6 +366,7 @@ fn pasted_words_are_not_entered_into_choices_the_paste_raised() {
         presses: 5,
         then: MENU,
         presses_then: 1,
+        thinks_secs: 1,
     };
     let terminal = menu.opened(&raised);
     let waiting = menu.shown(&terminal, "What next?");

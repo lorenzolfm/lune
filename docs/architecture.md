@@ -74,7 +74,7 @@ it" (`luned/src/client.rs`, `Older`).
   lune-mux terminal, no watcher and no open stream (`luned/src/daemon.rs`). It
   then waits at most 2s for its clients and exits, letting go of both its locks
   at once, so that a `lune` that comes meanwhile still starts the next one
-  within its 5s. Work still running then, such as a rebase's fetch, is left
+  within its 15s. Work still running then, such as a rebase's fetch, is left
   behind, as luned's own threads are. A call that is not streamed does not keep
   luned from being alone, so luned may cut one as it ends.
   lune-mux ends when its last terminal closes (`mux/src/mux.rs`), when its
