@@ -3430,7 +3430,7 @@ impl Projects {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File(_) => {
+            | View::File { .. } => {
                 return Err(format!("view {view} cannot show a ship's log"));
             }
         };

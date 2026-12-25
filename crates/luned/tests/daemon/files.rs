@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 
+use luned::api::read_worktree_file_response::{Body, Text};
 use luned::api::{GitFileState, ListWorktreeFilesRequest, ReadWorktreeFileRequest};
 use tonic::Code;
 
@@ -87,10 +88,14 @@ fn list_and_read_worktree_files_over_grpc_with_security_and_limits() {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(read.path, "src/lib.rs");
-        assert_eq!(read.content, "pub fn hello() -> u32 { 99 }\n");
-        assert!(!read.binary);
-        assert!(!read.truncated);
+        assert_eq!(read.total_bytes, 29);
+        assert_eq!(
+            read.body,
+            Some(Body::Text(Text {
+                content: "pub fn hello() -> u32 { 99 }\n".to_owned(),
+                truncated: false,
+            }))
+        );
 
         let truncated = client
             .read_worktree_file(ReadWorktreeFileRequest {
@@ -102,9 +107,14 @@ fn list_and_read_worktree_files_over_grpc_with_security_and_limits() {
             .await
             .unwrap()
             .into_inner();
-        assert!(truncated.truncated);
-        assert_eq!(truncated.content, "0123456789");
         assert_eq!(truncated.total_bytes, 36);
+        assert_eq!(
+            truncated.body,
+            Some(Body::Text(Text {
+                content: "0123456789".to_owned(),
+                truncated: true,
+            }))
+        );
 
         let binary = client
             .read_worktree_file(ReadWorktreeFileRequest {
@@ -116,8 +126,7 @@ fn list_and_read_worktree_files_over_grpc_with_security_and_limits() {
             .await
             .unwrap()
             .into_inner();
-        assert!(binary.binary);
-        assert_eq!(binary.content, "");
+        assert_eq!(binary.body, Some(Body::Binary(())));
 
         let traversal = client
             .read_worktree_file(ReadWorktreeFileRequest {

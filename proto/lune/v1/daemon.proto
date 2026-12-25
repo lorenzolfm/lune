@@ -1455,7 +1455,7 @@ message ShowRequest {
     google.protobuf.Empty dashboard = 19;
     OpenIn open_in = 20;
     google.protobuf.Empty take_size = 21;
-    google.protobuf.Empty file = 22;
+    File file = 22;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1489,6 +1489,10 @@ message ShowRequest {
   message OpenIn {
     string folder = 1;
     Opens opens = 2;
+  }
+
+  message File {
+    string path = 1;
   }
 
   message Focus {
@@ -1619,7 +1623,7 @@ message ShowResponse {
       Sleeping sleeping = 10;
       google.protobuf.Empty findings = 11;
       google.protobuf.Empty dashboard = 12;
-      google.protobuf.Empty file = 13;
+      File file = 13;
     }
     optional ShowRequest.Size phone_size = 9;
     reserved 8;
@@ -1627,6 +1631,10 @@ message ShowResponse {
 
     message Sleeping {
       Harness harness = 1;
+    }
+
+    message File {
+      string path = 1;
     }
   }
 
@@ -3358,9 +3366,14 @@ message ReadWorktreeFileRequest {
 }
 
 message ReadWorktreeFileResponse {
-  string path = 1;
-  string content = 2;
-  bool truncated = 3;
-  bool binary = 4;
-  uint64 total_bytes = 5;
+  uint64 total_bytes = 1;
+  oneof body {
+    Text text = 2;
+    google.protobuf.Empty binary = 3;
+  }
+
+  message Text {
+    string content = 1;
+    bool truncated = 2;
+  }
 }

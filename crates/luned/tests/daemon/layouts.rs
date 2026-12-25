@@ -392,7 +392,7 @@ fn key(view: &View) -> Option<TerminalKey> {
             | Found::Review(())
             | Found::Findings(())
             | Found::Dashboard(())
-            | Found::File(())
+            | Found::File(_)
             | Found::Sleeping(_),
         )
         | None => None,
@@ -1488,6 +1488,64 @@ fn the_dashboard_opens_once_in_its_own_tab_is_kept_listed_and_closed() {
 }
 
 #[test]
+fn a_file_view_opens_once_per_path_and_keeps_its_path_when_revived() {
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::new(&owned, worktree, 120, 30);
+    let terminal = shown.open();
+    let file = |path: &str| {
+        Event::File(show_request::File {
+            path: path.to_owned(),
+        })
+    };
+    let files_of = |laid: &Laid| -> Vec<(u64, String)> {
+        let views = laid.views.iter();
+        views
+            .filter_map(|view| match &view.found {
+                Some(Found::File(file)) => Some((view.id, file.path.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    shown.ask(file("src/main.rs"));
+    let laid = shown.until("a file view", |laid| laid.views.len() == 2);
+    let [(main, path)] = &files_of(&laid)[..] else {
+        panic!("one file view: {laid:?}");
+    };
+    let main = *main;
+    assert_eq!(path, "src/main.rs");
+    assert_eq!(focused_of(&laid), Some(main));
+
+    shown.ask(file("README.md"));
+    let laid = shown.until("a second file view", |laid| laid.views.len() == 3);
+    let paths: Vec<String> = files_of(&laid).into_iter().map(|(_, path)| path).collect();
+    assert_eq!(paths, ["src/main.rs", "README.md"]);
+
+    shown.ask(file("src/main.rs"));
+    let laid = shown.until("the first file view focused again", |laid| {
+        focused_of(laid) == Some(main)
+    });
+    assert_eq!(laid.views.len(), 3, "a second ask focuses the view it has");
+    eventually("the file view is kept with its path", || {
+        fs::read_to_string(kept(&owned.host))
+            .unwrap()
+            .contains(r#""path": "src/main.rs""#)
+            .then_some(())
+    });
+
+    shown.ask(Event::Close(main));
+    shown.until("the file view closed", |laid| laid.views.len() == 2);
+    let (_, revived) = revive_view(&owned.host).unwrap();
+    let laid = shown.until("the file view revived", |laid| laid.views.len() == 3);
+    assert!(
+        files_of(&laid).contains(&(revived, "src/main.rs".to_owned())),
+        "a revived file view shows the file it did: {laid:?}"
+    );
+    assert!(laid.views.iter().any(|view| view.id == terminal));
+}
+
+#[test]
 fn a_review_view_is_listed_reordered_and_closed_through_change_projects() {
     use luned::api::listed_view::Kind;
 
@@ -1632,7 +1690,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 21,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 22,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();

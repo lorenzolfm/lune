@@ -2443,7 +2443,7 @@ impl Known {
                         View::Review(_) => api::listed_view::Kind::Review(()),
                         View::Findings(_) => api::listed_view::Kind::Findings(()),
                         View::Dashboard(_) => api::listed_view::Kind::Dashboard(()),
-                        View::File(_) => api::listed_view::Kind::File(()),
+                        View::File { .. } => api::listed_view::Kind::File(()),
                     };
                     api::ListedView {
                         id: view.id().get(),

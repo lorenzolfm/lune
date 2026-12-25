@@ -1,3 +1,4 @@
+use lune_protocol::diff::RelativePath;
 use serde::{Deserialize, Serialize};
 
 use super::layout::{NODES_MAX, Preordered, Towards};
@@ -235,6 +236,7 @@ struct KeptDashboard {
 #[serde(deny_unknown_fields)]
 struct KeptFile {
     id: String,
+    path: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -565,7 +567,11 @@ fn read_tree(tree: Vec<KeptNode>) -> Result<Vec<Preordered<View>>, String> {
         KeptNode::Dashboard(KeptDashboard { id }) => {
             id.parse().map(|id| Preordered::View(View::Dashboard(id)))
         }
-        KeptNode::File(KeptFile { id }) => id.parse().map(|id| Preordered::View(View::File(id))),
+        KeptNode::File(KeptFile { id, path }) => {
+            let path = RelativePath::parse(path).map_err(|why| format!("file view {id}: {why}"))?;
+            id.parse()
+                .map(|id| Preordered::View(View::File { id, path }))
+        }
     });
     tree.collect()
 }
@@ -612,9 +618,10 @@ impl KeptLayout {
                     Preordered::View(View::Dashboard(id)) => {
                         KeptNode::Dashboard(KeptDashboard { id: id.to_string() })
                     }
-                    Preordered::View(View::File(id)) => {
-                        KeptNode::File(KeptFile { id: id.to_string() })
-                    }
+                    Preordered::View(View::File { id, path }) => KeptNode::File(KeptFile {
+                        id: id.to_string(),
+                        path: path.as_str().to_owned(),
+                    }),
                 })
                 .collect(),
         });
@@ -1205,6 +1212,33 @@ mod tests {
         assert_eq!(parse(&text(16)), Err(refused.to_owned()));
         let refused = "it is of version 15, which holds no dashboard";
         assert_eq!(parse(&text(15)), Err(refused.to_owned()));
+    }
+
+    #[test]
+    fn a_file_view_is_kept_with_its_path_and_only_from_version_22() {
+        let text = |version: u32, path: &str| {
+            format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "b",
+                "layout": {{"tabs": [{{"focus": {{"last": "0000000000000004"}},
+                "tree": [{{"file": {{"id": "0000000000000004", "path": "{path}"}}}}]}}]}}}}]}}}}]}}"#
+            )
+        };
+        let projects = parse(&text(22, "src/main.rs")).unwrap();
+        let (_, worktree) = projects.find(WorktreeId::of(2).unwrap()).unwrap();
+        let views: Vec<&View> = worktree.layout().views().collect();
+        let [View::File { id, path }] = views[..] else {
+            panic!("the layout holds its file view alone: {views:?}");
+        };
+        assert_eq!((id.get(), path.as_str()), (4, "src/main.rs"));
+        assert_eq!(parse(&written(&projects)), Ok(projects.clone()));
+        let refused = "it is of version 21, which holds no file";
+        assert_eq!(parse(&text(21, "src/main.rs")), Err(refused.to_owned()));
+        for refused in ["", "../b", "/b"] {
+            assert!(parse(&text(22, refused)).is_err(), "{refused:?}");
+        }
+        let unnamed = text(22, "b").replace(r#", "path": "b""#, "");
+        assert!(parse(&unnamed).is_err(), "a file view names its file");
     }
 
     #[test]

@@ -338,6 +338,23 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('?'), "Ask about selected lines"),
 ];
 
+pub(crate) const FILE_KEYS: [(Label, &str); 8] = [
+    (Label::two('j', 'k'), "Next line, line before"),
+    (
+        Label::Key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        "Half a page down",
+    ),
+    (
+        Label::Key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        "Half a page up",
+    ),
+    (Label::two('g', 'G'), "First, last line"),
+    (Label::char('/'), "Search the file"),
+    (Label::two('n', 'N'), "Next match, match before"),
+    (Label::code(KeyCode::Esc), "Clear the search"),
+    (Label::char('e'), "Edit at this line in $EDITOR"),
+];
+
 pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
@@ -7928,7 +7945,7 @@ fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 13] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 14] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -8001,6 +8018,7 @@ impl AllKeys {
         ];
         let visual = named_pane(&VISUAL_KEYS);
         let review = named_pane(&REVIEW_KEYS);
+        let file = named_pane(&FILE_KEYS);
         let dashboard = named_pane(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: single_key_label(Label::char(command.key()), keys),
@@ -8051,6 +8069,7 @@ impl AllKeys {
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
+            ("File", file),
             ("Dashboard", dashboard),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
@@ -10586,6 +10605,7 @@ mod tests {
             at(session_row(), Some('w')),
             [
                 " s  Switch",
+                " f  Quick open file…",
                 " n  New…",
                 " i  New in…",
                 " o  Open unopened",
@@ -10597,6 +10617,7 @@ mod tests {
             at(worktree_on(Machine::Local), Some('w')),
             [
                 " s  Switch",
+                " f  Quick open file…",
                 " n  New…",
                 " i  New in…",
                 " o  Open unopened",
@@ -14021,7 +14042,7 @@ mod tests {
         assert!(alt.contains("Alt R"), "{alt}");
 
         let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
-        for group_name in ["Visual", "Review", "Dashboard"] {
+        for group_name in ["Visual", "Review", "File", "Dashboard"] {
             let rows = &disabled_groups
                 .iter()
                 .find(|(name, _)| *name == group_name)

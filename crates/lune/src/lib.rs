@@ -552,6 +552,7 @@ mod tests {
             .chain(&menu::MENU_MOVES)
             .chain(&menu::SECTION_KEYS)
             .chain(&menu::VISUAL_KEYS)
+            .chain(&menu::FILE_KEYS)
             .chain(&menu::DASHBOARD_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled

@@ -22,6 +22,7 @@ use lune_domain::projects::{
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_protocol::diff::RelativePath;
 use lune_protocol::folder::Claimant;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
@@ -1296,12 +1297,14 @@ impl Daemon for Host {
         } = request.into_inner();
         let worktree =
             WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id(IdField::Worktree))?;
+        let path = RelativePath::parse(path)
+            .map_err(|why| InvalidRequest::field(RequestField::Path, why))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .read_worktree_file(ReadWorktreeFileRequest {
                     on: None,
                     worktree: worktree.get(),
-                    path,
+                    path: path.into(),
                     max_bytes,
                 })
                 .await;
@@ -1311,9 +1314,10 @@ impl Daemon for Host {
             let Rooted { dir, .. } = worktree_folder(&layouts, worktree).map_err(Status::from)?;
             files::read_worktree_file(&dir, &path, max_bytes)
                 .map(files::ReadFileContent::into_api)
-                .map_err(|err| match err {
-                    FileReadError::InvalidPath(why) => Status::invalid_argument(why),
-                    FileReadError::OutsideRoot(why) => Status::permission_denied(why),
+                .map_err(|error| match error {
+                    FileReadError::OutsideRoot(why) | FileReadError::Denied(why) => {
+                        Status::permission_denied(why)
+                    }
                     FileReadError::NotFound(why) => Status::not_found(why),
                     FileReadError::NotAFile(why) | FileReadError::Io(why) => {
                         Status::failed_precondition(why)

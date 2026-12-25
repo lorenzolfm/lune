@@ -1,16 +1,20 @@
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
-use std::path::{Component, Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lune_domain::projects::Dir;
+use lune_protocol::diff::RelativePath;
+use rustix::fs::OFlags;
 
 use crate::api::{
-    self, GitFileState, ListWorktreeFilesResponse, ReadWorktreeFileResponse,
-    WorktreeFileEntry as ApiWorktreeFileEntry,
+    ListWorktreeFilesResponse, ReadWorktreeFileResponse, WorktreeFileEntry as ApiWorktreeFileEntry,
+    read_worktree_file_response,
 };
 use crate::git::{self, FileState, Git};
+use crate::program::SAID_MAX;
 
 pub const WORKTREE_FILES_MAX: usize = 10_000;
 
@@ -43,7 +47,7 @@ const _: () = assert!(BINARY_SNIFF_BYTES > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeFileEntry {
-    pub path: String,
+    pub path: RelativePath,
     pub status: Option<FileState>,
 }
 
@@ -51,16 +55,15 @@ impl WorktreeFileEntry {
     #[must_use]
     pub fn into_api(self) -> ApiWorktreeFileEntry {
         ApiWorktreeFileEntry {
-            path: self.path,
-            status: self.status.map(|state| file_state_to_api(state).into()),
+            path: self.path.into(),
+            status: self.status.map(|state| state.to_api().into()),
         }
     }
 
     pub fn of_api(entry: ApiWorktreeFileEntry) -> Result<Self, String> {
-        let status = entry.status.map(file_state_of_api).transpose()?;
         Ok(Self {
-            path: entry.path,
-            status,
+            path: RelativePath::parse(entry.path)?,
+            status: entry.status.map(FileState::of_api).transpose()?,
         })
     }
 }
@@ -98,64 +101,61 @@ impl ListedWorktreeFiles {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileBody {
+    Text { content: String, truncated: bool },
+    Binary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadFileContent {
-    pub path: String,
-    pub content: String,
-    pub truncated: bool,
-    pub binary: bool,
     pub total_bytes: u64,
+    pub body: FileBody,
 }
 
 impl ReadFileContent {
     #[must_use]
     pub fn into_api(self) -> ReadWorktreeFileResponse {
+        use read_worktree_file_response::{Body, Text};
         ReadWorktreeFileResponse {
-            path: self.path,
-            content: self.content,
-            truncated: self.truncated,
-            binary: self.binary,
             total_bytes: self.total_bytes,
+            body: Some(match self.body {
+                FileBody::Text { content, truncated } => Body::Text(Text { content, truncated }),
+                FileBody::Binary => Body::Binary(()),
+            }),
         }
     }
 
-    #[must_use]
-    pub fn of_api(response: ReadWorktreeFileResponse) -> Self {
-        Self {
-            path: response.path,
-            content: response.content,
-            truncated: response.truncated,
-            binary: response.binary,
+    pub fn of_api(response: ReadWorktreeFileResponse) -> Result<Self, String> {
+        use read_worktree_file_response::{Body, Text};
+        let body = match response.body {
+            Some(Body::Text(Text { content, truncated })) => FileBody::Text { content, truncated },
+            Some(Body::Binary(())) => FileBody::Binary,
+            None => return Err("luned read a file as neither text nor binary".to_owned()),
+        };
+        Ok(Self {
             total_bytes: response.total_bytes,
-        }
+            body,
+        })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileReadError {
-    InvalidPath(String),
     OutsideRoot(String),
+    Denied(String),
     NotFound(String),
     NotAFile(String),
     Io(String),
 }
 
-const fn file_state_to_api(state: FileState) -> GitFileState {
-    match state {
-        FileState::Untracked => GitFileState::Untracked,
-        FileState::Unstaged => GitFileState::Unstaged,
-        FileState::Staged => GitFileState::Staged,
-        FileState::PartlyStaged => GitFileState::PartlyStaged,
-    }
-}
-
-fn file_state_of_api(raw: i32) -> Result<FileState, String> {
-    match GitFileState::try_from(raw) {
-        Ok(GitFileState::Untracked) => Ok(FileState::Untracked),
-        Ok(GitFileState::Unstaged) => Ok(FileState::Unstaged),
-        Ok(GitFileState::Staged) => Ok(FileState::Staged),
-        Ok(GitFileState::PartlyStaged) => Ok(FileState::PartlyStaged),
-        Ok(GitFileState::Unspecified) | Err(_) => {
-            Err(format!("luned sent {raw}, no git status of a file"))
+impl FileReadError {
+    fn of(path: &RelativePath, error: &io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::NotFound => FileReadError::NotFound(format!("file not found: {path}")),
+            ErrorKind::PermissionDenied => {
+                FileReadError::Denied(format!("permission denied: {path}"))
+            }
+            _ => FileReadError::Io(format!("could not read {path}: {error}")),
         }
     }
 }
@@ -164,122 +164,114 @@ fn should_skip_dir(name: &str) -> bool {
     SKIP_DIRECTORIES.contains(&name)
 }
 
-fn has_skipped_directory(path: &str) -> bool {
-    path.split('/').any(should_skip_dir)
+fn in_skipped_directory(path: &RelativePath) -> bool {
+    path.as_str()
+        .rsplit_once('/')
+        .is_some_and(|(folders, _)| folders.split('/').any(should_skip_dir))
 }
 
 pub fn list_worktree_files(root: &Dir) -> Result<ListedWorktreeFiles, String> {
-    let root_path = Path::new(root.as_str());
-    if !root_path.is_dir() {
-        return Err(format!("worktree folder {} does not exist", root.as_str()));
+    if !root.as_path().is_dir() {
+        return Err(format!("worktree folder {root} does not exist"));
     }
-    if let Some(listed) = list_git_files(root) {
-        return Ok(listed);
+    let mut git = Git::at(root, "ls-files");
+    git.args(["--cached", "--others", "--exclude-standard", "-z"]);
+    let (ran, unread_bytes) = git
+        .named(std::iter::empty::<&str>())
+        .run_prefix(GIT_LS_FILES_LIMIT, SAID_MAX)
+        .map_err(|error| format!("git ls-files in {root} could not be run: {error}"))?;
+    match ran.answer() {
+        Ok(mut listed) => {
+            let cut = unread_bytes > 0;
+            if cut {
+                let whole = listed.iter().rposition(|&byte| byte == 0);
+                listed.truncate(whole.map_or(0, |last| last + 1));
+            }
+            Ok(git_files(root, &listed, cut))
+        }
+        Err(why) if git::outside_place(why.as_bytes()) => Ok(list_folder_files(root.as_path())),
+        Err(why) => Err(format!("git ls-files in {root}: {why}")),
     }
-    Ok(list_folder_files(root_path))
 }
 
-fn list_git_files(root: &Dir) -> Option<ListedWorktreeFiles> {
-    let mut cmd = Git::at(root.as_str(), "ls-files");
-    cmd.args(["--cached", "--others", "--exclude-standard", "-z"]);
-    let stdout = cmd.run(GIT_LS_FILES_LIMIT).ok()?.answer().ok()?;
-    let statuses: HashMap<String, FileState> = git::worktree_status(root)
-        .map(|status| {
-            status
-                .files
-                .into_iter()
-                .map(|file| (file.path, file.state))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let root_path = Path::new(root.as_str());
-    let mut paths: Vec<String> = Vec::new();
-    let mut truncated = false;
-    for raw in stdout.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let Ok(path) = std::str::from_utf8(raw) else {
-            continue;
-        };
-        if has_skipped_directory(path) {
-            continue;
-        }
-        if !root_path.join(path).is_file() {
-            continue;
-        }
-        paths.push(path.to_owned());
-    }
-    paths.sort();
-    paths.dedup();
-    if paths.len() > WORKTREE_FILES_MAX {
-        paths.truncate(WORKTREE_FILES_MAX);
-        truncated = true;
-    }
-    let files = paths
+fn git_files(root: &Dir, listed: &[u8], cut: bool) -> ListedWorktreeFiles {
+    let states: HashMap<String, FileState> = git::worktree_files(root)
+        .unwrap_or_default()
         .into_iter()
-        .map(|path| {
-            let status = statuses.get(&path).copied();
-            WorktreeFileEntry { path, status }
+        .map(|file| (file.path, file.state))
+        .collect();
+    let mut paths: Vec<RelativePath> = listed
+        .split(|&byte| byte == 0)
+        .filter_map(|raw| RelativePath::parse(str::from_utf8(raw).ok()?.to_owned()).ok())
+        .filter(|path| !in_skipped_directory(path))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut found = paths
+        .into_iter()
+        .filter(|path| root.as_path().join(path).is_file());
+    let files = found
+        .by_ref()
+        .take(WORKTREE_FILES_MAX)
+        .map(|path| WorktreeFileEntry {
+            status: state_of(&states, &path),
+            path,
         })
         .collect();
-    Some(ListedWorktreeFiles { files, truncated })
+    ListedWorktreeFiles {
+        files,
+        truncated: cut || found.next().is_some(),
+    }
+}
+
+fn state_of(states: &HashMap<String, FileState>, path: &RelativePath) -> Option<FileState> {
+    let path = path.as_str();
+    let untracked_folders = path.match_indices('/').map(|(slash, _)| &path[..=slash]);
+    std::iter::once(path)
+        .chain(untracked_folders)
+        .find_map(|listed| states.get(listed).copied())
 }
 
 fn list_folder_files(root: &Path) -> ListedWorktreeFiles {
-    let mut queue = VecDeque::new();
-    queue.push_back(PathBuf::new());
-    let mut paths = Vec::new();
+    let mut queue = VecDeque::from([PathBuf::new()]);
+    let mut paths: Vec<RelativePath> = Vec::new();
     let mut truncated = false;
     let mut visited_dirs = 0usize;
 
-    while let Some(rel_dir) = queue.pop_front() {
+    'walk: while let Some(folder) = queue.pop_front() {
         if visited_dirs >= WALK_DIRECTORIES_MAX {
             truncated = true;
             break;
         }
         visited_dirs += 1;
-        let abs_dir = if rel_dir.as_os_str().is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&rel_dir)
-        };
-        let Ok(entries) = fs::read_dir(&abs_dir) else {
+        let Ok(entries) = fs::read_dir(root.join(&folder)) else {
             continue;
         };
         let mut children: Vec<_> = entries.filter_map(Result::ok).collect();
         children.sort_by_key(fs::DirEntry::file_name);
         for entry in children {
-            let Ok(file_type) = entry.file_type() else {
+            let (Ok(file_type), Ok(name)) = (entry.file_type(), entry.file_name().into_string())
+            else {
                 continue;
             };
-            if file_type.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
+            let path = folder.join(&name);
             if file_type.is_dir() {
-                if !should_skip_dir(name_str) {
-                    queue.push_back(rel_dir.join(name_str));
+                if !should_skip_dir(&name) {
+                    queue.push_back(path);
                 }
-            } else if file_type.is_file() {
-                if paths.len() >= WORKTREE_FILES_MAX {
+            } else if file_type.is_file()
+                && let Ok(path) = path.into_os_string().into_string()
+                && let Ok(path) = RelativePath::parse(path)
+            {
+                if paths.len() == WORKTREE_FILES_MAX {
                     truncated = true;
-                    break;
+                    break 'walk;
                 }
-                let rel = rel_dir.join(name_str);
-                let normalized = rel.to_string_lossy().replace('\\', "/");
-                paths.push(normalized);
+                paths.push(path);
             }
-        }
-        if truncated {
-            break;
         }
     }
-    paths.sort();
+    paths.sort_unstable();
     let files = paths
         .into_iter()
         .map(|path| WorktreeFileEntry { path, status: None })
@@ -287,139 +279,82 @@ fn list_folder_files(root: &Path) -> ListedWorktreeFiles {
     ListedWorktreeFiles { files, truncated }
 }
 
-fn validate_relative_path(raw: &str) -> Result<PathBuf, FileReadError> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(FileReadError::InvalidPath(
-            "file path must be a non-empty relative path".to_owned(),
-        ));
-    }
-    let path = Path::new(raw);
-    let mut cleaned = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => cleaned.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(FileReadError::InvalidPath(format!(
-                    "file path must stay inside the worktree: {raw}"
-                )));
-            }
-        }
-    }
-    if cleaned.as_os_str().is_empty() {
-        return Err(FileReadError::InvalidPath(
-            "file path must name a file inside the worktree".to_owned(),
-        ));
-    }
-    Ok(cleaned)
+fn open_resolved(file: &Path) -> io::Result<File> {
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(file)
 }
 
 pub fn read_worktree_file(
     root: &Dir,
-    raw_path: &str,
-    max_bytes: Option<u32>,
+    path: &RelativePath,
+    bytes_max: Option<u32>,
 ) -> Result<ReadFileContent, FileReadError> {
-    let rel = validate_relative_path(raw_path)?;
-    let canonical_root = fs::canonicalize(root.as_str()).map_err(|err| {
-        FileReadError::Io(format!(
-            "could not resolve worktree {}: {err}",
-            root.as_str()
-        ))
+    let refused = |error: io::Error| FileReadError::of(path, &error);
+    let real_root = fs::canonicalize(root).map_err(|error| {
+        FileReadError::Io(format!("could not resolve worktree {root}: {error}"))
     })?;
-    let candidate = canonical_root.join(&rel);
-    let canonical_file = fs::canonicalize(&candidate).map_err(|err| match err.kind() {
-        ErrorKind::NotFound => FileReadError::NotFound(format!("file not found: {raw_path}")),
-        ErrorKind::PermissionDenied => {
-            FileReadError::OutsideRoot(format!("permission denied: {raw_path}"))
-        }
-        _ => FileReadError::Io(format!("could not access {raw_path}: {err}")),
-    })?;
-    if !canonical_file.starts_with(&canonical_root) {
+    let real_file = fs::canonicalize(real_root.join(path)).map_err(refused)?;
+    if !real_file.starts_with(&real_root) {
         return Err(FileReadError::OutsideRoot(format!(
-            "path resolves outside the worktree root: {raw_path}"
+            "path resolves outside the worktree root: {path}"
         )));
     }
-    let metadata = fs::metadata(&canonical_file)
-        .map_err(|err| FileReadError::Io(format!("could not stat {raw_path}: {err}")))?;
+    let file = open_resolved(&real_file).map_err(refused)?;
+    let metadata = file.metadata().map_err(refused)?;
     if !metadata.is_file() {
         return Err(FileReadError::NotAFile(format!(
-            "path is not a regular file: {raw_path}"
+            "path is not a regular file: {path}"
         )));
     }
-    let total_bytes = metadata.len();
-    let requested = max_bytes.unwrap_or(FILE_READ_BYTES_MAX);
-    let limit = usize::try_from(requested.clamp(1, FILE_READ_BYTES_MAX))
-        .unwrap_or(FILE_READ_BYTES_MAX as usize);
-    let read_cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
-
-    let file = File::open(&canonical_file)
-        .map_err(|err| FileReadError::Io(format!("could not open {raw_path}: {err}")))?;
-    let mut buf = Vec::new();
-    file.take(read_cap)
-        .read_to_end(&mut buf)
-        .map_err(|err| FileReadError::Io(format!("could not read {raw_path}: {err}")))?;
-
-    let exceeded = buf.len() > limit;
-    if exceeded {
-        buf.truncate(limit);
-    }
-
-    let display_path = rel.to_string_lossy().replace('\\', "/");
-    let sniff = &buf[..buf.len().min(BINARY_SNIFF_BYTES)];
-    if sniff.contains(&0) {
-        return Ok(ReadFileContent {
-            path: display_path,
-            content: String::new(),
-            truncated: false,
-            binary: true,
-            total_bytes,
-        });
-    }
-
-    let content = match std::str::from_utf8(&buf) {
-        Ok(text) => text.to_owned(),
-        Err(err) => {
-            if exceeded && err.error_len().is_none() {
-                let valid = err.valid_up_to();
-                std::str::from_utf8(&buf[..valid])
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            } else {
-                return Ok(ReadFileContent {
-                    path: display_path,
-                    content: String::new(),
-                    truncated: false,
-                    binary: true,
-                    total_bytes,
-                });
-            }
-        }
-    };
-
+    let limit = bytes_max.map_or(FILE_READ_BYTES_MAX, |most| most.min(FILE_READ_BYTES_MAX));
+    let mut bytes = Vec::new();
+    file.take(u64::from(limit) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(refused)?;
     Ok(ReadFileContent {
-        path: display_path,
-        content,
-        truncated: exceeded,
-        binary: false,
-        total_bytes,
+        total_bytes: metadata.len(),
+        body: body_within(bytes, usize::try_from(limit).expect("a u32 fits a usize")),
     })
 }
 
-pub fn of_list_response(
-    response: api::ListWorktreeFilesResponse,
-) -> Result<ListedWorktreeFiles, String> {
-    ListedWorktreeFiles::of_api(response)
+fn body_within(mut bytes: Vec<u8>, limit: usize) -> FileBody {
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+        return FileBody::Binary;
+    }
+    match String::from_utf8(bytes) {
+        Ok(content) => FileBody::Text { content, truncated },
+        Err(error) if truncated && error.utf8_error().error_len().is_none() => {
+            let whole = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(whole);
+            FileBody::Text {
+                content: String::from_utf8(bytes).expect("the valid prefix of UTF-8 is UTF-8"),
+                truncated,
+            }
+        }
+        Err(_) => FileBody::Binary,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::process::Command;
 
     use lune_domain::projects::Dir;
+    use lune_protocol::diff::RelativePath;
     use tempfile::TempDir;
 
-    use super::{FILE_READ_BYTES_MAX, FileReadError, list_worktree_files, read_worktree_file};
+    use super::{
+        FILE_READ_BYTES_MAX, FileBody, FileReadError, ListedWorktreeFiles, ReadFileContent,
+        WORKTREE_FILES_MAX, list_worktree_files, read_worktree_file,
+    };
     use crate::git::{self, FileState};
 
     fn dir_of(temp: &TempDir) -> Dir {
@@ -431,6 +366,27 @@ mod tests {
         assert!(said.is_ok(), "git {args:?} in {}: {said:?}", dir.display());
     }
 
+    fn listed_in(listed: &ListedWorktreeFiles) -> Vec<(&str, Option<FileState>)> {
+        let files = listed.files.iter();
+        files
+            .map(|file| (file.path.as_str(), file.status))
+            .collect()
+    }
+
+    fn read(dir: &Dir, path: &str, most: Option<u32>) -> Result<ReadFileContent, FileReadError> {
+        read_worktree_file(dir, &RelativePath::parse(path.to_owned()).unwrap(), most)
+    }
+
+    fn text(content: &str, truncated: bool, total_bytes: u64) -> ReadFileContent {
+        ReadFileContent {
+            total_bytes,
+            body: FileBody::Text {
+                content: content.to_owned(),
+                truncated,
+            },
+        }
+    }
+
     #[test]
     fn list_worktree_files_respects_gitignore_skips_build_dirs_and_attaches_status() {
         let temp = TempDir::new().unwrap();
@@ -438,81 +394,164 @@ mod tests {
         git(root, &["init", "-q"]);
         fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
         fs::write(root.join("tracked.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("build"), "#!/bin/sh\n").unwrap();
+        fs::write(root.join("gone.rs"), "\n").unwrap();
         fs::create_dir_all(root.join("target")).unwrap();
         fs::write(root.join("target/artifact.bin"), b"123").unwrap();
-        git(root, &["add", ".gitignore", "tracked.rs"]);
+        git(
+            root,
+            &["add", ".gitignore", "tracked.rs", "build", "gone.rs"],
+        );
         git(root, &["commit", "-q", "-m", "init"]);
 
         fs::write(root.join("tracked.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
         fs::write(root.join("untracked.md"), "# hello\n").unwrap();
         fs::write(root.join("ignored.txt"), "secret\n").unwrap();
+        fs::remove_file(root.join("gone.rs")).unwrap();
+        fs::create_dir_all(root.join("fresh/deep")).unwrap();
+        fs::write(root.join("fresh/deep/new.rs"), "\n").unwrap();
 
         let listed = list_worktree_files(&dir_of(&temp)).unwrap();
         assert!(!listed.truncated);
-        let paths: Vec<&str> = listed.files.iter().map(|f| f.path.as_str()).collect();
-        assert!(paths.contains(&"tracked.rs"));
-        assert!(paths.contains(&"untracked.md"));
-        assert!(!paths.contains(&"ignored.txt"));
-        assert!(!paths.iter().any(|p| p.starts_with("target/")));
-
-        let tracked = listed
-            .files
-            .iter()
-            .find(|f| f.path == "tracked.rs")
-            .unwrap();
-        assert_eq!(tracked.status, Some(FileState::Unstaged));
-        let untracked = listed
-            .files
-            .iter()
-            .find(|f| f.path == "untracked.md")
-            .unwrap();
-        assert_eq!(untracked.status, Some(FileState::Untracked));
+        assert_eq!(
+            listed_in(&listed),
+            [
+                (".gitignore", None),
+                ("build", None),
+                ("fresh/deep/new.rs", Some(FileState::Untracked)),
+                ("tracked.rs", Some(FileState::Unstaged)),
+                ("untracked.md", Some(FileState::Untracked)),
+            ]
+        );
     }
 
     #[test]
-    fn read_worktree_file_rejects_traversal_and_escaping_symlink() {
+    fn a_folder_outside_git_is_walked_and_a_broken_repository_is_an_error() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), "\n").unwrap();
+        fs::write(root.join("notes/today.md"), "\n").unwrap();
+        fs::write(root.join("a\\b.txt"), "\n").unwrap();
+        fs::write(root.join("bell\u{7}.txt"), "\n").unwrap();
+
+        let listed = list_worktree_files(&dir_of(&temp)).unwrap();
+        assert!(!listed.truncated);
+        assert_eq!(
+            listed_in(&listed),
+            [("a\\b.txt", None), ("notes/today.md", None)]
+        );
+        for file in &listed.files {
+            read_worktree_file(&dir_of(&temp), &file.path, None).unwrap();
+        }
+
+        fs::write(root.join(".git"), "gitdir: /gone/worktrees/x\n").unwrap();
+        let refused = list_worktree_files(&dir_of(&temp)).unwrap_err();
+        assert!(refused.contains("git ls-files"), "{refused}");
+    }
+
+    #[test]
+    fn a_listing_over_its_bound_is_cut_and_says_so() {
+        let temp = TempDir::new().unwrap();
+        for at in 0..=WORKTREE_FILES_MAX {
+            fs::File::create(temp.path().join(format!("{at:05}"))).unwrap();
+        }
+        let walked = list_worktree_files(&dir_of(&temp)).unwrap();
+        assert_eq!(
+            (walked.files.len(), walked.truncated),
+            (WORKTREE_FILES_MAX, true)
+        );
+        git(temp.path(), &["init", "-q"]);
+        let listed = list_worktree_files(&dir_of(&temp)).unwrap();
+        assert_eq!(
+            (listed.files.len(), listed.truncated),
+            (WORKTREE_FILES_MAX, true)
+        );
+        fs::remove_file(temp.path().join("00000")).unwrap();
+        let listed = list_worktree_files(&dir_of(&temp)).unwrap();
+        assert_eq!(
+            (listed.files.len(), listed.truncated),
+            (WORKTREE_FILES_MAX, false)
+        );
+    }
+
+    #[test]
+    fn read_worktree_file_reads_only_regular_files_inside_the_worktree() {
         let outside = TempDir::new().unwrap();
         let secret = outside.path().join("secret.txt");
         fs::write(&secret, "top secret").unwrap();
 
         let worktree = TempDir::new().unwrap();
-        let link = worktree.path().join("escape.txt");
-        symlink(&secret, &link).unwrap();
+        let root = worktree.path();
+        symlink(&secret, root.join("escape.txt")).unwrap();
+        symlink(outside.path(), root.join("escape")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub mod a;\n").unwrap();
+        symlink("src/lib.rs", root.join("link.rs")).unwrap();
+        let made = Command::new("mkfifo").arg(root.join("pipe")).status();
+        assert!(made.unwrap().success());
 
         let dir = dir_of(&worktree);
+        for escaping in ["escape.txt", "escape/secret.txt"] {
+            assert!(matches!(
+                read(&dir, escaping, None),
+                Err(FileReadError::OutsideRoot(_))
+            ));
+        }
+        for unread in ["src", "pipe"] {
+            assert!(matches!(
+                read(&dir, unread, None),
+                Err(FileReadError::NotAFile(_))
+            ));
+        }
         assert!(matches!(
-            read_worktree_file(&dir, "../secret.txt", None),
-            Err(FileReadError::InvalidPath(_))
+            read(&dir, "src/gone.rs", None),
+            Err(FileReadError::NotFound(_))
         ));
-        assert!(matches!(
-            read_worktree_file(&dir, "/etc/passwd", None),
-            Err(FileReadError::InvalidPath(_))
-        ));
-        assert!(matches!(
-            read_worktree_file(&dir, "escape.txt", None),
-            Err(FileReadError::OutsideRoot(_))
-        ));
+        assert_eq!(
+            read(&dir, "link.rs", None),
+            Ok(text("pub mod a;\n", false, 11))
+        );
     }
 
     #[test]
     fn read_worktree_file_detects_binary_and_enforces_byte_limit() {
         let worktree = TempDir::new().unwrap();
-        fs::write(worktree.path().join("bin.dat"), b"hello\x00world").unwrap();
-        fs::write(worktree.path().join("long.txt"), "a".repeat(2048)).unwrap();
+        let root = worktree.path();
+        fs::write(root.join("nul.dat"), b"hello\x00world").unwrap();
+        fs::write(root.join("latin.txt"), b"caf\xe9").unwrap();
+        fs::write(root.join("long.txt"), "a".repeat(2048)).unwrap();
+        fs::write(root.join("wide.txt"), "é".repeat(4)).unwrap();
+        let huge = vec![b'a'; FILE_READ_BYTES_MAX as usize + 1];
+        fs::write(root.join("huge.txt"), &huge).unwrap();
         let dir = dir_of(&worktree);
 
-        let bin = read_worktree_file(&dir, "bin.dat", None).unwrap();
-        assert!(bin.binary);
-        assert_eq!(bin.content, "");
-
-        let limited = read_worktree_file(&dir, "long.txt", Some(100)).unwrap();
-        assert!(!limited.binary);
-        assert!(limited.truncated);
-        assert_eq!(limited.content.len(), 100);
-        assert_eq!(limited.total_bytes, 2048);
-
-        let capped = read_worktree_file(&dir, "long.txt", Some(FILE_READ_BYTES_MAX + 100)).unwrap();
-        assert!(!capped.truncated);
-        assert_eq!(capped.content.len(), 2048);
+        for (binary, total_bytes) in [("nul.dat", 11), ("latin.txt", 4)] {
+            assert_eq!(
+                read(&dir, binary, None),
+                Ok(ReadFileContent {
+                    total_bytes,
+                    body: FileBody::Binary,
+                })
+            );
+        }
+        assert_eq!(
+            read(&dir, "long.txt", Some(100)),
+            Ok(text(&"a".repeat(100), true, 2048))
+        );
+        assert_eq!(
+            read(&dir, "long.txt", Some(2048)),
+            Ok(text(&"a".repeat(2048), false, 2048))
+        );
+        assert_eq!(read(&dir, "wide.txt", Some(3)), Ok(text("é", true, 8)));
+        assert_eq!(
+            read(&dir, "huge.txt", Some(u32::MAX)),
+            Ok(text(
+                &"a".repeat(FILE_READ_BYTES_MAX as usize),
+                true,
+                u64::from(FILE_READ_BYTES_MAX) + 1
+            ))
+        );
     }
 }

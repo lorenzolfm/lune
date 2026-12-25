@@ -22972,6 +22972,7 @@ mod tests {
                 " Sidebar",
                 " Visual",
                 " Review",
+                " File",
                 " Dashboard",
                 " Commands",
                 " Pasted link",

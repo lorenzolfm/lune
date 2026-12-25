@@ -1,5 +1,6 @@
 use std::fmt;
 
+use lune_protocol::diff::RelativePath;
 use lune_protocol::v1 as api;
 
 use super::layout::{self, Leaf, Preordered, Rect, Removed, Sides, Towards, Tree};
@@ -492,7 +493,7 @@ pub enum View {
     Review(ViewId),
     Findings(ViewId),
     Dashboard(ViewId),
-    File(ViewId),
+    File { id: ViewId, path: RelativePath },
 }
 
 impl View {
@@ -504,7 +505,7 @@ impl View {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File(_) => None,
+            | View::File { .. } => None,
         }
     }
 }
@@ -517,7 +518,7 @@ impl Leaf for View {
             | View::Review(id)
             | View::Findings(id)
             | View::Dashboard(id)
-            | View::File(id) => *id,
+            | View::File { id, .. } => *id,
         }
     }
 }
@@ -1318,7 +1319,7 @@ impl Laid {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File(_) => {
+            | View::File { .. } => {
                 unreachable!("terminal {terminal} is made only as a terminal")
             }
         }

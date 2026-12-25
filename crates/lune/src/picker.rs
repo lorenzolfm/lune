@@ -16,6 +16,7 @@ use lune_domain::projects::{
     self, Argv, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId,
 };
 use lune_domain::rows::Unopened;
+use lune_protocol::diff::RelativePath;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
@@ -25,7 +26,9 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use luned::Destination;
-use luned::files::{FILE_PREVIEW_BYTES_MAX, ListedWorktreeFiles, ReadFileContent};
+use luned::files::{
+    FILE_PREVIEW_BYTES_MAX, FileBody, ListedWorktreeFiles, ReadFileContent, WORKTREE_FILES_MAX,
+};
 use luned::links::{self, Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::prunes;
@@ -558,7 +561,7 @@ pub enum Picked {
     OpenFile {
         on: Machine,
         worktree: WorktreeId,
-        path: String,
+        path: RelativePath,
     },
 }
 
@@ -608,7 +611,7 @@ pub enum Heard {
     FilePreview {
         on: Machine,
         worktree: WorktreeId,
-        path: String,
+        path: RelativePath,
         read: Result<ReadFileContent, String>,
     },
 }
@@ -657,7 +660,7 @@ pub enum Ask {
     FilePreview {
         on: Machine,
         worktree: WorktreeId,
-        path: String,
+        path: RelativePath,
     },
 }
 
@@ -912,7 +915,7 @@ pub enum Pick {
 pub struct FileKey {
     pub on: Machine,
     pub worktree: WorktreeId,
-    pub path: String,
+    pub path: RelativePath,
     pub status: Option<FileState>,
 }
 
@@ -2159,7 +2162,7 @@ type Looked = (Machine, ProjectId, Option<TerminalKey>);
 
 type Located = (Machine, Dir);
 
-type PreviewedFile = (Machine, WorktreeId, String);
+type PreviewedFile = (Machine, WorktreeId, RelativePath);
 
 type Found = (Option<Used>, label::Named, Vec<String>, Key);
 
@@ -2188,13 +2191,35 @@ enum Preview {
 #[derive(Debug)]
 enum FilePreview {
     Reading,
-    Ready {
+    Text {
         lines: Vec<Line<'static>>,
-        binary: bool,
         truncated: bool,
         total_bytes: u64,
     },
+    Binary {
+        total_bytes: u64,
+    },
     Failed(String),
+}
+
+impl FilePreview {
+    fn of(path: &RelativePath, read: Result<ReadFileContent, String>) -> Self {
+        match read {
+            Ok(ReadFileContent {
+                total_bytes,
+                body: FileBody::Text { content, truncated },
+            }) => FilePreview::Text {
+                lines: file_view::highlight_snippet(path, &content, PEEK_LINES_MAX),
+                truncated,
+                total_bytes,
+            },
+            Ok(ReadFileContent {
+                total_bytes,
+                body: FileBody::Binary,
+            }) => FilePreview::Binary { total_bytes },
+            Err(why) => FilePreview::Failed(why),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2801,22 +2826,7 @@ impl Picker {
                 path,
                 read,
             } => {
-                let preview = match read {
-                    Ok(file_read) => {
-                        let lines = if file_read.binary {
-                            Vec::new()
-                        } else {
-                            file_view::highlight_snippet(&path, &file_read.content, PEEK_LINES_MAX)
-                        };
-                        FilePreview::Ready {
-                            lines,
-                            binary: file_read.binary,
-                            truncated: file_read.truncated,
-                            total_bytes: file_read.total_bytes,
-                        }
-                    }
-                    Err(why) => FilePreview::Failed(why),
-                };
+                let preview = FilePreview::of(&path, read);
                 self.file_previews.insert((on, worktree, path), preview);
             }
             Heard::Listed { on, path, listed } => {
@@ -5897,7 +5907,7 @@ impl Picker {
                                 path: entry.path.clone(),
                                 status: entry.status,
                             };
-                            Row::plain(key, entry.path.clone())
+                            Row::plain(key, entry.path.to_string())
                         })
                         .collect()
                 } else {
@@ -5907,7 +5917,7 @@ impl Picker {
                             .files
                             .iter()
                             .filter_map(|entry| {
-                                let (score, hits) = fuzzy.hits(&entry.path)?;
+                                let (score, hits) = fuzzy.hits(entry.path.as_str())?;
                                 Some((score, entry, hits))
                             })
                             .collect()
@@ -5926,7 +5936,7 @@ impl Picker {
                                 path: entry.path.clone(),
                                 status: entry.status,
                             };
-                            Row::named(key, label::Named::whole(entry.path.clone()), hits)
+                            Row::named(key, label::Named::whole(entry.path.to_string()), hits)
                         })
                         .collect()
                 }
@@ -6629,8 +6639,10 @@ impl Picker {
                     notes.extend(menu::wrap(why, width, error));
                 }
                 FilesLookup::Listed { files, .. } if files.truncated => {
-                    let note = "showing bounded file list; type to filter";
-                    notes.extend(menu::wrap(note, width, Style::new().fg(moonlight::MUTE)));
+                    let note = format!(
+                        "only the first {WORKTREE_FILES_MAX} files are listed and searched"
+                    );
+                    notes.extend(menu::wrap(&note, width, Style::new().fg(moonlight::MUTE)));
                 }
                 FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Listed { .. } => {}
             },
@@ -7705,7 +7717,10 @@ impl Picker {
         let mut caption = vec![Span::raw(" ")];
         caption.extend(machined(&row.key.on, inner));
         let room = inner.saturating_sub(1 + caption.iter().map(Span::width).sum::<usize>());
-        caption.push(Span::styled(sidebar::tail(&row.key.path, room), grey));
+        caption.push(Span::styled(
+            sidebar::tail(row.key.path.as_str(), room),
+            grey,
+        ));
         let mut lines = vec![Line::from(caption), Line::default()];
         let mut right = match row.key.status {
             Some(FileState::Untracked) => "untracked".to_owned(),
@@ -7721,22 +7736,17 @@ impl Picker {
             Some(FilePreview::Failed(why)) => {
                 lines.extend(menu::wrap(why, inner, Style::new().fg(ERROR)));
             }
-            Some(FilePreview::Ready {
-                binary: true,
-                total_bytes,
-                ..
-            }) => {
+            Some(FilePreview::Binary { total_bytes }) => {
                 right = format!("{total_bytes} B");
                 lines.push(Line::styled(
                     format!(" binary file ({total_bytes} bytes)"),
                     grey,
                 ));
             }
-            Some(FilePreview::Ready {
+            Some(FilePreview::Text {
                 lines: preview_lines,
                 truncated,
                 total_bytes,
-                ..
             }) => {
                 right = format!("{total_bytes} B");
                 let max_body = usize::from(area.height.saturating_sub(4));
@@ -15143,9 +15153,13 @@ mod tests {
         assert_eq!(glyphs.len(), expected.len());
     }
 
+    fn relative(path: &str) -> RelativePath {
+        RelativePath::parse(path.to_owned()).unwrap()
+    }
+
     #[test]
     fn quick_open_lists_filters_previews_and_opens_worktree_files() {
-        use luned::files::{ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
 
         let listing = works();
         let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
@@ -15167,15 +15181,15 @@ mod tests {
             found: Ok(ListedWorktreeFiles {
                 files: vec![
                     WorktreeFileEntry {
-                        path: "Cargo.toml".to_owned(),
+                        path: relative("Cargo.toml"),
                         status: Some(FileState::Unstaged),
                     },
                     WorktreeFileEntry {
-                        path: "src/main.rs".to_owned(),
+                        path: relative("src/main.rs"),
                         status: Some(FileState::Untracked),
                     },
                     WorktreeFileEntry {
-                        path: "src/file_view.rs".to_owned(),
+                        path: relative("src/file_view.rs"),
                         status: None,
                     },
                 ],
@@ -15186,7 +15200,7 @@ mod tests {
 
         typed(&mut picker, "fview");
         assert_eq!(picker.files.rows.len(), 1);
-        assert_eq!(picker.files.rows[0].key.path, "src/file_view.rs");
+        assert_eq!(picker.files.rows[0].key.path.as_str(), "src/file_view.rs");
 
         let due = picker.due().expect("selected file schedules preview");
         picker.ticked(due);
@@ -15195,7 +15209,7 @@ mod tests {
             preview_asks.contains(&Ask::FilePreview {
                 on: Machine::Local,
                 worktree: expected_wt,
-                path: "src/file_view.rs".to_owned(),
+                path: relative("src/file_view.rs"),
             }),
             "preview asks were {preview_asks:?}"
         );
@@ -15203,13 +15217,13 @@ mod tests {
         picker.heard(Heard::FilePreview {
             on: Machine::Local,
             worktree: expected_wt,
-            path: "src/file_view.rs".to_owned(),
+            path: relative("src/file_view.rs"),
             read: Ok(ReadFileContent {
-                path: "src/file_view.rs".to_owned(),
-                content: "pub fn preview_marker() {}\n".to_owned(),
-                truncated: false,
-                binary: false,
                 total_bytes: 27,
+                body: FileBody::Text {
+                    content: "pub fn preview_marker() {}\n".to_owned(),
+                    truncated: false,
+                },
             }),
         });
         let rendered = said(&picker);
@@ -15220,14 +15234,14 @@ mod tests {
             Picked::OpenFile {
                 on: Machine::Local,
                 worktree: expected_wt,
-                path: "src/file_view.rs".to_owned(),
+                path: relative("src/file_view.rs"),
             }
         );
     }
 
     #[test]
     fn quick_open_preview_reports_binary_files_without_crashing() {
-        use luned::files::{ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
 
         let listing = works();
         let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
@@ -15239,7 +15253,7 @@ mod tests {
             ask: 1,
             found: Ok(ListedWorktreeFiles {
                 files: vec![WorktreeFileEntry {
-                    path: "assets/logo.png".to_owned(),
+                    path: relative("assets/logo.png"),
                     status: None,
                 }],
                 truncated: false,
@@ -15253,13 +15267,10 @@ mod tests {
         picker.heard(Heard::FilePreview {
             on: Machine::Local,
             worktree: expected_wt,
-            path: "assets/logo.png".to_owned(),
+            path: relative("assets/logo.png"),
             read: Ok(ReadFileContent {
-                path: "assets/logo.png".to_owned(),
-                content: String::new(),
-                truncated: false,
-                binary: true,
                 total_bytes: 2048,
+                body: FileBody::Binary,
             }),
         });
         let rendered = said(&picker);

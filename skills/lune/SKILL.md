@@ -464,6 +464,9 @@ and `Space l d`. When they ask you for one, tell them which:
   (`i l`), and "Open" (`i o`) or "Yank link" (`i y`) the issue a worktree works
   on: the one it was made for (GitHub or Linear), else the one its PR closes,
   shown as `#299` or `ENG-123` beside the PR's `!328`.
+  **Worktree** => "Quick open file…" (`Super p`, or `w f`) finds a file of the
+  current worktree by name and opens it in a read-only view, where `/` searches
+  and `e` opens it at that line in `$VISUAL` or `$EDITOR` in a split.
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.

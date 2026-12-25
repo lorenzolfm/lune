@@ -24,7 +24,7 @@ use lune_diff::viewer::{
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{DiffSide, FINDINGS_MAX, FindingId, ReviewFinding, ReviewReport};
-use lune_protocol::diff::ReadDiff;
+use lune_protocol::diff::{ReadDiff, RelativePath};
 use lune_protocol::said::Said;
 use luned::api::ReadDiffResponse;
 use luned::flows::review_store::UpdateOutcome;
@@ -179,7 +179,7 @@ pub enum ReviewAction {
         pr: Option<lune_protocol::github::GitHubPullPage>,
     },
     EditFile {
-        path: String,
+        path: RelativePath,
         line: usize,
     },
     FileFollowUp {
