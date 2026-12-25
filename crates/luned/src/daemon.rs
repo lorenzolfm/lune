@@ -2792,10 +2792,10 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.create_automation(forwarded).await;
         }
-        let resolved_project = self.resolve_automation_project(&req.project).await?;
+        let project = self.automation_project(req.project).await?;
         let spec = crate::automations::CreateSpec {
             name: req.name,
-            project: resolved_project,
+            project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2865,70 +2865,21 @@ impl Daemon for Host {
             .map(|harness| Harness::said(Some(harness)))
             .transpose()
             .map_err(InvalidRequest::new)?;
-        let parsed_launch = req
-            .launch_options
-            .as_ref()
-            .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
-            .transpose()
+        let LaunchOptions {
+            model,
+            effort,
+            permission_mode,
+        } = LaunchOptions::of_api(req.launch_options.clone())
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        let model_patch = match (
-            req.clear_model,
-            parsed_launch.as_ref().and_then(|opts| opts.model.clone()),
-        ) {
-            (true, Some(_)) => {
-                return Err(InvalidRequest::new("model and clear_model cannot both be set").into());
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(model)) => crate::automations::FieldPatch::Set(model),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
-        let effort_patch = match (
-            req.clear_effort,
-            parsed_launch.as_ref().and_then(|opts| opts.effort),
-        ) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("effort and clear_effort cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(effort)) => crate::automations::FieldPatch::Set(effort),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
-        let permission_mode_patch = match (
+        let model_patch = field_patch("model", model, req.clear_model)?;
+        let effort_patch = field_patch("effort", effort, req.clear_effort)?;
+        let permission_mode_patch = field_patch(
+            "permission_mode",
+            permission_mode,
             req.clear_permission_mode,
-            parsed_launch.as_ref().and_then(|opts| opts.permission_mode),
-        ) {
-            (true, Some(_)) => {
-                return Err(InvalidRequest::new(
-                    "permission_mode and clear_permission_mode cannot both be set",
-                )
-                .into());
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(mode)) => crate::automations::FieldPatch::Set(mode),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
-        let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("precheck and clear_precheck cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(cmd)) => crate::automations::FieldPatch::Set(cmd.clone()),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
-        let harness_patch = match (req.clear_harness, parsed_harness) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("harness and clear_harness cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(harness)) => crate::automations::FieldPatch::Set(harness),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
+        )?;
+        let precheck_patch = field_patch("precheck", req.precheck.clone(), req.clear_precheck)?;
+        let harness_patch = field_patch("harness", parsed_harness, req.clear_harness)?;
         let extra_agent_args_patch = if req.replace_extra_agent_args {
             Some(req.extra_agent_args.clone())
         } else if !req.extra_agent_args.is_empty() {
@@ -2944,14 +2895,14 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.update_automation(forwarded).await;
         }
-        let resolved_project = match req.project {
-            Some(raw) => Some(self.resolve_automation_project(&raw).await?),
+        let project = match req.project {
+            Some(asked) => Some(self.automation_project(asked).await?),
             None => None,
         };
         let spec = crate::automations::UpdateSpec {
             target: req.target,
             name: req.name,
-            project: resolved_project,
+            project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -5193,48 +5144,16 @@ impl Host {
         answered.await.map_err(|_| CoreError::Stopped)
     }
 
-    async fn resolve_automation_project(&self, raw: &str) -> Result<String, Status> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(InvalidRequest::new("project is blank").into());
-        }
-        if trimmed.len() > crate::automations::store::PROJECT_BYTES_MAX {
-            return Err(InvalidRequest::new(format!(
-                "project exceeds {} bytes",
-                crate::automations::store::PROJECT_BYTES_MAX
-            ))
-            .into());
-        }
-        let lookup = trimmed.to_owned();
-        if let Some(dir) = self
-            .ask(move |answer| Command::ProjectDirByName {
-                name: lookup,
-                answer,
-            })
-            .await?
-        {
-            let dir_str = dir.as_str().to_owned();
-            let missing_name = trimmed.to_owned();
-            let resolved = blocking(move || {
-                crate::projects::found(&dir_str).map_err(|_| {
-                    InvalidRequest::new(format!(
-                        "registered project `{missing_name}` directory does not exist: {dir_str}"
-                    ))
-                })
-            })
-            .await??;
-            return Ok(resolved.as_str().to_owned());
-        }
-        let candidate = trimmed.to_owned();
-        let resolved = blocking(move || {
-            crate::projects::found(&candidate).map_err(|_| {
-                InvalidRequest::new(format!(
-                    "project `{candidate}` is not a registered Lune project or existing directory"
-                ))
-            })
+    async fn automation_project(&self, asked: String) -> Result<Dir, Status> {
+        let name = asked.trim().to_owned();
+        let registered = self
+            .ask(|answer| Command::ProjectDirByName { name, answer })
+            .await?;
+        let found = blocking(move || {
+            crate::automations::find_project(&asked, registered).map_err(automation_daemon_error)
         })
         .await??;
-        Ok(resolved.as_str().to_owned())
+        Ok(found)
     }
 
     async fn ask_automations<T: Send + 'static>(
@@ -5449,6 +5368,21 @@ fn overnight_queue_to_api(
         orders,
         admission: Some(admission),
         notices: snapshot.notices,
+    }
+}
+
+fn field_patch<T>(
+    field: &str,
+    set: Option<T>,
+    clear: bool,
+) -> Result<crate::automations::FieldPatch<T>, InvalidRequest> {
+    match (set, clear) {
+        (Some(_), true) => Err(InvalidRequest::new(format!(
+            "{field} and clear_{field} cannot both be set"
+        ))),
+        (Some(value), false) => Ok(crate::automations::FieldPatch::Set(value)),
+        (None, true) => Ok(crate::automations::FieldPatch::Clear),
+        (None, false) => Ok(crate::automations::FieldPatch::Keep),
     }
 }
 

@@ -3215,7 +3215,7 @@ message AutomationRun {
   optional string summary = 8;
   optional string error = 9;
   optional int32 precheck_exit_code = 10;
-  string timezone = 11;
+  optional string timezone = 11;
 }
 
 message AutomationSummary {
@@ -3269,7 +3269,7 @@ message ShowAutomationRequest {
 message ShowAutomationResponse {
   AutomationJob job = 1;
   repeated AutomationRun recent_runs = 2;
-  uint32 total_runs = 3;
+  optional uint32 total_runs = 3;
 }
 
 message UpdateAutomationRequest {

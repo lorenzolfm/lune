@@ -7,6 +7,8 @@ mod answers;
 #[cfg(test)]
 mod attach;
 #[cfg(test)]
+mod automations;
+#[cfg(test)]
 mod bridge;
 #[cfg(test)]
 mod codex;

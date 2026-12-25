@@ -8,7 +8,7 @@ use luned::api::{
     AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationSessionMode,
     CreateAutomationRequest, ListAutomationRunsRequest, ListAutomationsRequest, On,
     RemoveAutomationRequest, RunAutomationNowRequest, ShowAutomationRequest,
-    UpdateAutomationRequest,
+    ShowAutomationResponse, UpdateAutomationRequest,
 };
 use luned::automations::schedule::{
     CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
@@ -664,11 +664,8 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 };
                 return match tasks.block_on(daemon.show_automation(daemon::ASKING, show_request)) {
                     Ok(response) => {
-                        if let Some(job) = response.job {
-                            let stored_runs = response
-                                .total_runs
-                                .max(u32::try_from(response.recent_runs.len()).unwrap_or(u32::MAX));
-                            print!("{}", format_remove_preview(&job, stored_runs));
+                        if let Some(job) = &response.job {
+                            print!("{}", format_remove_preview(job, &stored_runs(&response)));
                         }
                         eprintln!(
                             "lune: automations remove: deleted nothing; run it again with --yes to remove this automation and its run history"
@@ -710,17 +707,60 @@ fn run_update(verb: &str, request: UpdateAutomationRequest, folder: &Path) -> Ex
             return unreached.exit_code();
         }
     };
+    let clears = Clears::of(&request);
     match tasks.block_on(daemon.update_automation(daemon::ASKING, request)) {
         Ok(response) => {
-            if let Some(job) = response.job {
-                println!("{}", format_job_line(&job));
+            let Some(job) = response.job else {
+                return ExitCode::SUCCESS;
+            };
+            println!("{}", format_job_line(&job));
+            let kept = clears.kept_by(&job);
+            if kept.is_empty() {
+                return ExitCode::SUCCESS;
             }
-            ExitCode::SUCCESS
+            eprintln!(
+                "lune: automations {verb}: the luned that holds it is older and can't clear {} yet: update it",
+                kept.join(", ")
+            );
+            ExitCode::FAILURE
         }
         Err(unasked) => {
             eprintln!("lune: automations {verb}: {}", unasked.said(None));
             ExitCode::FAILURE
         }
+    }
+}
+
+struct Clears {
+    model: bool,
+    effort: bool,
+    permission_mode: bool,
+}
+
+impl Clears {
+    fn of(request: &UpdateAutomationRequest) -> Clears {
+        Clears {
+            model: request.clear_model,
+            effort: request.clear_effort,
+            permission_mode: request.clear_permission_mode,
+        }
+    }
+
+    fn kept_by(&self, job: &AutomationJob) -> Vec<&'static str> {
+        let Some(launch) = &job.launch_options else {
+            return Vec::new();
+        };
+        [
+            ("model", self.model && launch.model.is_some()),
+            ("effort", self.effort && launch.effort.is_some()),
+            (
+                "permission mode",
+                self.permission_mode && launch.permission_mode.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, kept)| kept.then_some(field))
+        .collect()
     }
 }
 
@@ -800,12 +840,7 @@ pub fn format_job_line(job: &AutomationJob) -> String {
 
 #[must_use]
 pub fn format_run_line(run: &AutomationRun) -> String {
-    let zone = if run.timezone.trim().is_empty() {
-        "local"
-    } else {
-        run.timezone.as_str()
-    };
-    format_run_line_in_zone(run, zone)
+    format_run_line_in_zone(run, run.timezone.as_deref().unwrap_or("local"))
 }
 
 #[must_use]
@@ -829,7 +864,15 @@ fn format_run_line_in_zone(run: &AutomationRun, zone: &str) -> String {
 }
 
 #[must_use]
-fn format_remove_preview(job: &AutomationJob, stored_runs: u32) -> String {
+fn stored_runs(shown: &ShowAutomationResponse) -> String {
+    shown.total_runs.map_or_else(
+        || format!("at least {}", shown.recent_runs.len()),
+        |total| total.to_string(),
+    )
+}
+
+#[must_use]
+fn format_remove_preview(job: &AutomationJob, stored_runs: &str) -> String {
     format!(
         "automation: {} ({})\nproject: {}\nstored runs: {}\n",
         job.name, job.id, job.project, stored_runs
@@ -911,12 +954,7 @@ fn format_job_details(job: &AutomationJob, runs: &[AutomationRun]) -> String {
     if !runs.is_empty() {
         let _ = writeln!(out, "recent runs:");
         for run in runs {
-            let zone = if run.timezone.trim().is_empty() {
-                job.timezone.as_str()
-            } else {
-                run.timezone.as_str()
-            };
-            let _ = writeln!(out, "  {}", format_run_line_in_zone(run, zone));
+            let _ = writeln!(out, "  {}", format_run_line_in_zone(run, &job.timezone));
         }
     }
     out
@@ -1013,7 +1051,7 @@ mod tests {
             summary: Some("all green".to_owned()),
             error: None,
             precheck_exit_code: None,
-            timezone: "America/New_York".to_owned(),
+            timezone: Some("America/New_York".to_owned()),
         };
 
         let expected_local = tz::format_in_zone(at, "America/New_York");
@@ -1035,10 +1073,42 @@ mod tests {
         assert!(details.contains("effort: high"));
         assert!(details.contains("permission mode: auto"));
 
-        let preview = format_remove_preview(&job, 42);
+        let preview = format_remove_preview(&job, "42");
         assert!(preview.contains("automation: morning-check (auto-1)"));
         assert!(preview.contains("project: /repos/lune"));
         assert!(preview.contains("stored runs: 42"));
+
+        let clears = Clears::of(&UpdateAutomationRequest {
+            clear_model: true,
+            clear_permission_mode: true,
+            ..UpdateAutomationRequest::default()
+        });
+        assert_eq!(clears.kept_by(&job), ["model", "permission mode"]);
+        let cleared = AutomationJob {
+            launch_options: LaunchOptions {
+                effort: Some("high".parse::<Effort>().unwrap()),
+                ..LaunchOptions::default()
+            }
+            .to_api(),
+            ..job
+        };
+        assert_eq!(clears.kept_by(&cleared), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn an_older_luned_that_counts_no_runs_gets_a_lower_bound() {
+        let shown = ShowAutomationResponse {
+            job: None,
+            recent_runs: vec![AutomationRun::default(); 20],
+            total_runs: None,
+        };
+        assert_eq!(stored_runs(&shown), "at least 20");
+        let counted = ShowAutomationResponse {
+            total_runs: Some(0),
+            recent_runs: Vec::new(),
+            ..shown
+        };
+        assert_eq!(stored_runs(&counted), "0");
     }
 
     #[test]

@@ -1,13 +1,15 @@
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{Harness, LaunchOptions};
+use lune_domain::projects::Dir;
 
 use crate::headless::{self, AgyAnswer};
 use crate::mux;
 use crate::program::{self, Ran};
+use crate::projects;
 
 use super::store::{
     ERROR_BYTES_MAX, PRECHECK_TIMEOUT_SECS_MAX, RunStatus, RunTrigger, SUMMARY_BYTES_MAX,
@@ -124,7 +126,8 @@ pub fn execute_job(
             .precheck_timeout_secs
             .clamp(1, PRECHECK_TIMEOUT_SECS_MAX);
         let timeout = Duration::from_secs(u64::from(timeout_secs));
-        if let PrecheckResult::Skipped { exit_code, reason } = run_precheck(precheck, &cwd, timeout)
+        if let PrecheckResult::Skipped { exit_code, reason } =
+            run_precheck(precheck, cwd.as_path(), timeout)
         {
             let finished_at_millis = time_to_millis(SystemTime::now()).max(started_at_millis);
             return RunOutcome {
@@ -158,7 +161,7 @@ pub fn execute_job(
 
     let (mut cmd, stdin) = match build_agent_command(
         harness,
-        &cwd,
+        cwd.as_path(),
         &job.prompt,
         &job.launch_options,
         &job.extra_agent_args,
@@ -404,17 +407,8 @@ fn parse_agent_stdout(harness: Harness, stdout: &[u8]) -> Result<String, String>
     Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
-fn resolve_cwd(project: &str) -> Result<PathBuf, String> {
-    let trimmed = project.trim();
-    assert_ne!(trimmed, "");
-    if let Ok(dir) = crate::projects::found(trimmed) {
-        return Ok(PathBuf::from(dir.as_str()));
-    }
-    let candidate = PathBuf::from(trimmed);
-    if candidate.is_dir() {
-        return Ok(candidate);
-    }
-    Err(format!("project directory does not exist: {trimmed}"))
+fn resolve_cwd(project: &str) -> Result<Dir, String> {
+    projects::found(project).map_err(|why| format!("project directory cannot be used: {why}"))
 }
 
 fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
@@ -518,28 +512,27 @@ mod tests {
                 .run
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains("project directory does not exist"))
+                .is_some_and(|e| e.contains("project directory cannot be used"))
         );
     }
 
     #[test]
-    fn unresolved_project_label_fails_instead_of_falling_back_to_scratch_folder() {
-        let job = sample_job(
-            "unregistered-project-label".to_owned(),
-            Some("exit 0".to_owned()),
-        );
+    fn a_project_that_is_no_absolute_path_fails_even_where_luned_s_own_folder_holds_it() {
+        assert!(Path::new("src").is_dir());
+        for project in ["unregistered-project-label", "src"] {
+            let job = sample_job(project.to_owned(), Some("exit 0".to_owned()));
 
-        let outcome = execute_job(
-            &job,
-            RunTrigger::Manual,
-            "run-unresolved".to_owned(),
-            SystemTime::UNIX_EPOCH,
-        );
-        assert_eq!(outcome.run.status, RunStatus::Failed);
-        assert!(outcome.run.error.as_deref().is_some_and(|e| {
-            e.contains("project directory does not exist")
-                && e.contains("unregistered-project-label")
-        }));
+            let outcome = execute_job(
+                &job,
+                RunTrigger::Manual,
+                "run-unresolved".to_owned(),
+                SystemTime::UNIX_EPOCH,
+            );
+            assert_eq!(outcome.run.status, RunStatus::Failed);
+            assert!(outcome.run.error.as_deref().is_some_and(|e| {
+                e.contains("project directory cannot be used") && e.contains(project)
+            }));
+        }
     }
 
     #[test]
