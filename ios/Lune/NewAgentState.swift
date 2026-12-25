@@ -139,6 +139,64 @@ struct NewAgentLaunchState: Equatable {
     }
 }
 
+enum NewAgentDismissGuard: Equatable {
+    case clean
+    case draft
+    case launching
+    case landed
+
+    init(
+        branch: String,
+        prompt: String,
+        model: String,
+        effort: String,
+        permissionMode: PermissionMode?,
+        isDictating: Bool,
+        isLocked: Bool,
+        isLanded: Bool
+    ) {
+        if isLanded {
+            self = .landed
+        } else if isLocked {
+            self = .launching
+        } else if Self.hasUnsavedDraft(
+            branch: branch,
+            prompt: prompt,
+            model: model,
+            effort: effort,
+            permissionMode: permissionMode,
+            isDictating: isDictating
+        ) {
+            self = .draft
+        } else {
+            self = .clean
+        }
+    }
+
+    var blocksInteractiveDismiss: Bool {
+        switch self {
+        case .clean, .landed: false
+        case .draft, .launching: true
+        }
+    }
+
+    private static func hasUnsavedDraft(
+        branch: String,
+        prompt: String,
+        model: String,
+        effort: String,
+        permissionMode: PermissionMode?,
+        isDictating: Bool
+    ) -> Bool {
+        if isDictating || permissionMode != nil {
+            return true
+        }
+        return [branch, prompt, model, effort].contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+}
+
 enum NewAgentHandoffStatus: Equatable {
     case ready(NewAgentDestination)
     case waiting

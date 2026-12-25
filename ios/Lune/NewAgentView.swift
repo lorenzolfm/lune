@@ -12,6 +12,7 @@ struct NewAgentView: View {
     let project: Project
     let onOpen: (NewAgentDestination) -> Void
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var launchChoices = NewAgentLaunchChoices()
@@ -19,7 +20,9 @@ struct NewAgentView: View {
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
+    @State private var confirmation: DestructiveConfirmation?
     @State private var refreshTask: Task<Void, Never>?
+    @State private var launchTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
 
     var body: some View {
@@ -44,9 +47,11 @@ struct NewAgentView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(dismissTitle) { dismiss() }
+                Button(dismissTitle) { requestDismiss() }
             }
         }
+        .interactiveDismissDisabled(dismissGuard.blocksInteractiveDismiss)
+        .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
             bottomBar(launchState: launchState, reach: reach)
         }
@@ -55,6 +60,8 @@ struct NewAgentView: View {
             dictation.stop()
             refreshTask?.cancel()
             refreshTask = nil
+            launchTask?.cancel()
+            launchTask = nil
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -64,6 +71,13 @@ struct NewAgentView: View {
         .onChange(of: outbox.locked) { _, locked in
             if locked {
                 dictation.stop()
+            } else {
+                confirmation = nil
+            }
+        }
+        .onChange(of: landed != nil) { _, isLanded in
+            if isLanded {
+                confirmation = nil
             }
         }
         .onChange(of: reach) { _, now in
@@ -86,8 +100,8 @@ struct NewAgentView: View {
             }
         }
         .onChange(of: outbox.outgoing) { _, now in
-            if let told = now.told() {
-                AccessibilityNotification.Announcement(told).post()
+            if let spoken = now.spoken {
+                announcements.post(spoken)
             }
         }
         .sensoryFeedback(trigger: outbox.outgoing) { _, now in
@@ -301,6 +315,34 @@ extension NewAgentView {
         )
     }
 
+    private var dismissGuard: NewAgentDismissGuard {
+        NewAgentDismissGuard(
+            branch: branch,
+            prompt: outbox.typed,
+            model: launchChoices.model,
+            effort: launchChoices.effort,
+            permissionMode: launchChoices.permissionMode,
+            isDictating: dictation.isActive,
+            isLocked: outbox.locked,
+            isLanded: landed != nil
+        )
+    }
+
+    private func requestDismiss() {
+        confirmation = DestructiveConfirmation.closingNewAgent(
+            dismissGuard,
+            cancel: { cancelLaunchAndDictation() },
+            dismiss: { dismiss() }
+        )
+    }
+
+    private func cancelLaunchAndDictation() {
+        focusedField = nil
+        dictation.stop()
+        launchTask?.cancel()
+        launchTask = nil
+    }
+
     private var trimmedBranch: String {
         branch.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -367,7 +409,9 @@ extension NewAgentView {
     }
 
     private func start() {
-        guard launchState(for: NewAgentReach(targetReach)).canStart else { return }
+        guard launchState(for: NewAgentReach(targetReach)).canStart, launchTask == nil else {
+            return
+        }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
@@ -383,7 +427,15 @@ extension NewAgentView {
                 throw Unanswered.Refused(why: Explained(made.words))
             }
             landed = made
+            confirmation = nil
         }
-        Task { await outbox.send(going) }
+        launchTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    launchTask = nil
+                }
+            }
+            await outbox.send(going)
+        }
     }
 }
