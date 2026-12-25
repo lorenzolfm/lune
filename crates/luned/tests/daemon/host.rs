@@ -417,6 +417,30 @@ if [ "$1 $2" = "pr merge" ]; then
     fi
     exit 0
 fi
+if [ "$1 $2 $4" = "api --hostname graphql" ]; then
+    owner=
+    name=
+    after=
+    prev=
+    for arg; do
+        if [ "$prev" = -f ] || [ "$prev" = -F ]; then
+            case "$arg" in
+            owner=*) owner=${arg#owner=} ;;
+            name=*) name=${arg#name=} ;;
+            after=*) after=${arg#after=} ;;
+            esac
+        fi
+        prev=$arg
+    done
+    echo "$owner/$name ${after:-first}" >> "$pulls/graphql-asked"
+    page="$pulls/graphql/$owner/$name/${after:-first}.json"
+    if [ -f "$page" ]; then
+        printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n'
+        exec cat "$page"
+    fi
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+fi
 if [ "$1" = api ]; then
     [ -f "$pulls/api" ] && exec cat "$pulls/api"
     echo "gh: Not Found (HTTP 404)" >&2
@@ -832,6 +856,51 @@ finish_pr_view "$?"
             "url": "https://github.com/owner/repo",
         });
         fs::write(self.pulls.join("repository"), said.to_string()).unwrap();
+    }
+
+    pub fn repository(&self, owner: &str, name: &str, default: &str, parent: Option<(&str, &str)>) {
+        let parent = parent.map(|(p_owner, p_name)| {
+            serde_json::json!({ "name": p_name, "owner": { "login": p_owner } })
+        });
+        let said = serde_json::json!({
+            "defaultBranchRef": { "name": default },
+            "parent": parent,
+            "url": format!("https://github.com/{owner}/{name}"),
+        });
+        fs::write(self.pulls.join("repository"), said.to_string()).unwrap();
+    }
+
+    pub fn graphql_page(
+        &self,
+        owner: &str,
+        name: &str,
+        after: Option<&str>,
+        payload: &serde_json::Value,
+    ) {
+        let key = after.unwrap_or("first");
+        let path = self
+            .pulls
+            .join(format!("graphql/{owner}/{name}/{key}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let writing = path.with_extension("writing");
+        fs::write(&writing, payload.to_string()).unwrap();
+        fs::rename(writing, path).unwrap();
+    }
+
+    pub fn graphql_asked(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("graphql-asked")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh graphql was asked does not read: {error}"),
+        }
+    }
+
+    pub fn based_asked(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("based")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh based_on was asked does not read: {error}"),
+        }
     }
 
     pub fn repositories(&self) -> usize {

@@ -1205,3 +1205,305 @@ fn a_far_row_lists_and_deletes_on_its_own_machine() {
         assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
     });
 }
+
+fn graphql_node(
+    owner: &str,
+    repo: &str,
+    number: u32,
+    state: &str,
+    base: &str,
+    head_branch: &str,
+    head_oid: &str,
+    head_owner: &str,
+    head_repo: &str,
+) -> serde_json::Value {
+    json!({
+        "number": number,
+        "state": state,
+        "url": format!("https://github.com/{owner}/{repo}/pull/{number}"),
+        "baseRefName": base,
+        "headRefName": head_branch,
+        "headRefOid": head_oid,
+        "author": { "login": "me" },
+        "headRepository": { "name": head_repo },
+        "headRepositoryOwner": { "login": head_owner },
+    })
+}
+
+fn graphql_page_payload(
+    has_next_page: bool,
+    end_cursor: Option<&str>,
+    nodes: &[serde_json::Value],
+) -> serde_json::Value {
+    json!({
+        "data": {
+            "rateLimit": {
+                "limit": 5000,
+                "remaining": 4990,
+                "resetAt": "2030-01-01T00:00:00Z",
+                "cost": 1
+            },
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {
+                        "hasNextPage": has_next_page,
+                        "endCursor": end_cursor,
+                    },
+                    "nodes": nodes,
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn many_merged_worktrees_prune_in_one_pass_from_batched_graphql() {
+    let host = Host::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let repository = Repository::new(&scratch);
+    host.gh.api("me\n");
+    host.gh.repository("o", "n", "main", None);
+
+    let count = 55_u32;
+    let mut nodes = Vec::new();
+    for i in 1..=count {
+        let name = format!("wt-{i:02}");
+        let head = repository.pushed(&name);
+        nodes.push(graphql_node(
+            "o", "n", i, "MERGED", "main", &name, &head, "o", "n",
+        ));
+    }
+
+    let based_open = repository.pushed("based-open");
+    nodes.push(graphql_node(
+        "o",
+        "n",
+        200,
+        "MERGED",
+        "main",
+        "based-open",
+        &based_open,
+        "o",
+        "n",
+    ));
+    nodes.push(graphql_node(
+        "o",
+        "n",
+        201,
+        "OPEN",
+        "based-open",
+        "child-open",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "o",
+        "n",
+    ));
+
+    let based_merged = repository.pushed("based-merged");
+    nodes.push(graphql_node(
+        "o",
+        "n",
+        300,
+        "MERGED",
+        "main",
+        "based-merged",
+        &based_merged,
+        "o",
+        "n",
+    ));
+    nodes.push(graphql_node(
+        "o",
+        "n",
+        301,
+        "MERGED",
+        "based-merged",
+        "child-merged",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "o",
+        "n",
+    ));
+
+    let page2_nodes = nodes.split_off(30);
+    host.gh.graphql_page(
+        "o",
+        "n",
+        None,
+        &graphql_page_payload(true, Some("p1"), &nodes),
+    );
+    host.gh.graphql_page(
+        "o",
+        "n",
+        Some("p1"),
+        &graphql_page_payload(false, None, &page2_nodes),
+    );
+
+    let _serving = serving(&host, &repository.at("main"));
+
+    let asked = prune(&host, &scratch, &repository.at("main"), &[]);
+    let (said, plan) = planned(&asked);
+    assert!(!said.contains("rate limit"), "{said}");
+    assert!(
+        said.contains("keep based-open !200: !201 is based on it"),
+        "{said}"
+    );
+    assert!(
+        said.contains("based-merged") && said.contains("!301 was merged into it"),
+        "{said}"
+    );
+    let delete_count = said
+        .lines()
+        .filter(|line| line.starts_with("delete "))
+        .count();
+    assert_eq!(delete_count, count as usize + 1, "{said}");
+
+    let told = prune(&host, &scratch, &repository.at("main"), &["--yes", &plan]);
+    assert!(
+        told.status.success(),
+        "{}",
+        String::from_utf8_lossy(&told.stderr)
+    );
+    for i in 1..=count {
+        let name = format!("wt-{i:02}");
+        assert!(!repository.at(&name).exists(), "{name} stays");
+        assert!(!repository.on_clone(&name), "{name} local branch stays");
+        assert!(!repository.on_origin(&name), "{name} remote branch stays");
+    }
+    assert!(repository.at("based-open").join(".git").is_file());
+    assert!(!repository.at("based-merged").exists());
+    assert!(repository.on_origin("based-merged"));
+
+    let asked = host.gh.asked();
+    assert!(
+        asked.iter().all(|item| item == "main"),
+        "expected no per-worktree pr view calls during prune: {asked:?}"
+    );
+    assert_eq!(host.gh.based_asked(), [] as [String; 0]);
+    assert_eq!(host.gh.graphql_asked(), ["o/n first", "o/n p1"]);
+    assert!(
+        host.gh.repositories() <= 3,
+        "expected at most 1 gh repo view per plan, got {}",
+        host.gh.repositories()
+    );
+}
+
+#[test]
+fn batched_prune_resolves_parent_open_prs_and_falls_back_past_page_cap() {
+    let host = Host::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let repository = Repository::new(&scratch);
+    host.gh.api("me\n");
+    host.gh.repository("o", "n", "main", Some(("parent", "n")));
+
+    let recent = repository.pushed("recent");
+    let open_parent = repository.pushed("open-parent");
+    let ancient = repository.pushed("ancient");
+
+    host.gh.graphql_page(
+        "o",
+        "n",
+        None,
+        &graphql_page_payload(
+            true,
+            Some("c1"),
+            &[
+                graphql_node("o", "n", 1, "MERGED", "main", "recent", &recent, "o", "n"),
+                graphql_node(
+                    "o",
+                    "n",
+                    2,
+                    "MERGED",
+                    "main",
+                    "open-parent",
+                    &open_parent,
+                    "o",
+                    "n",
+                ),
+            ],
+        ),
+    );
+    for page in 1..10_u32 {
+        let cursor = format!("c{page}");
+        let next = format!("c{}", page + 1);
+        host.gh.graphql_page(
+            "o",
+            "n",
+            Some(&cursor),
+            &graphql_page_payload(
+                true,
+                Some(&next),
+                &[graphql_node(
+                    "o",
+                    "n",
+                    100 + page,
+                    "MERGED",
+                    "main",
+                    &format!("noise-{page}"),
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "o",
+                    "n",
+                )],
+            ),
+        );
+    }
+
+    host.gh.graphql_page(
+        "parent",
+        "n",
+        None,
+        &graphql_page_payload(
+            false,
+            None,
+            &[graphql_node(
+                "parent",
+                "n",
+                50,
+                "OPEN",
+                "main",
+                "open-parent",
+                &open_parent,
+                "o",
+                "n",
+            )],
+        ),
+    );
+
+    host.gh.open("ancient", &merged(999, &ancient, "me"));
+
+    let _serving = serving(&host, &repository.at("main"));
+
+    let (said, plan) = planned(&prune(&host, &scratch, &repository.at("main"), &[]));
+    assert!(
+        said.contains("keep open-parent !2: !50 is open on its parent"),
+        "{said}"
+    );
+    assert!(said.contains("delete recent"), "{said}");
+    assert!(said.contains("delete ancient"), "{said}");
+
+    let told = prune(&host, &scratch, &repository.at("main"), &["--yes", &plan]);
+    assert!(
+        told.status.success(),
+        "{}",
+        String::from_utf8_lossy(&told.stderr)
+    );
+    assert!(!repository.at("recent").exists());
+    assert!(!repository.at("ancient").exists());
+    assert!(repository.at("open-parent").join(".git").is_file());
+
+    let asked = host.gh.asked();
+    assert!(asked.iter().any(|item| item == "ancient"), "{asked:?}");
+    assert!(!asked.iter().any(|item| item == "recent"), "{asked:?}");
+    assert!(
+        !asked.iter().any(|item| item.contains("open-parent")),
+        "{asked:?}"
+    );
+    let based = host.gh.based_asked();
+    assert!(
+        based.iter().any(|item| item.ends_with(" ancient")),
+        "{based:?}"
+    );
+    assert!(
+        !based.iter().any(|item| item.ends_with(" recent")),
+        "{based:?}"
+    );
+}
