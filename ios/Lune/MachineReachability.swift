@@ -321,9 +321,13 @@ struct OfflineHostBanner: View {
     let away: AwayMachine
     let switchAction: HostSwitchAction?
     let retry: (String) -> Void
+    @Environment(Luned.self) private var luned
 
-    var showsRetry: Bool {
-        switchAction == nil && away.status.isUnreached
+    func showsRetry(directReach: Reached?) -> Bool {
+        guard switchAction == nil, away.status.isUnreached, case .unreached? = directReach else {
+            return false
+        }
+        return true
     }
 
     var reachWords: ReachWords {
@@ -331,6 +335,7 @@ struct OfflineHostBanner: View {
     }
 
     var body: some View {
+        let directReach = luned.reaches.first(where: { $0.host == away.via })?.reached
         VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
             Label(away.name, systemImage: away.status.indicatorSymbol)
                 .font(Palette.Typography.rowTitle)
@@ -346,7 +351,7 @@ struct OfflineHostBanner: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
-            } else if showsRetry {
+            } else if showsRetry(directReach: directReach) {
                 Button {
                     retry(away.via)
                 } label: {

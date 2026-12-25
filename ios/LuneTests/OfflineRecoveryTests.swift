@@ -176,9 +176,20 @@ struct OfflineRecoveryTests {
         let reaching = AwayMachine(name: "mac", via: "hub", status: .reaching)
         let switchAction = HostSwitchAction(target: "linux") {}
 
-        #expect(OfflineHostBanner(away: unreached, switchAction: nil) { _ in }.showsRetry)
-        #expect(!OfflineHostBanner(away: reaching, switchAction: nil) { _ in }.showsRetry)
-        #expect(!OfflineHostBanner(away: unreached, switchAction: switchAction) { _ in }.showsRetry)
+        let unreachedBanner = OfflineHostBanner(away: unreached, switchAction: nil) { _ in }
+        #expect(unreachedBanner.showsRetry(directReach: offline))
+        #expect(!unreachedBanner.showsRetry(directReach: .reached))
+        #expect(!unreachedBanner.showsRetry(directReach: .reaching))
+        #expect(!unreachedBanner.showsRetry(directReach: nil))
+
+        let reachingBanner = OfflineHostBanner(away: reaching, switchAction: nil) { _ in }
+        #expect(!reachingBanner.showsRetry(directReach: offline))
+        #expect(!reachingBanner.showsRetry(directReach: .reaching))
+
+        let switchBanner = OfflineHostBanner(
+            away: unreached, switchAction: switchAction
+        ) { _ in }
+        #expect(!switchBanner.showsRetry(directReach: offline))
     }
 
     @Test func offlineHostBannerSuppressesEmbeddedReachWordsRetryForDirectHosts() {
@@ -187,17 +198,17 @@ struct OfflineRecoveryTests {
         let switchAction = HostSwitchAction(target: "linux") {}
 
         let retryOnly = OfflineHostBanner(away: directUnreached, switchAction: nil) { _ in }
-        #expect(retryOnly.showsRetry)
+        #expect(retryOnly.showsRetry(directReach: offline))
         #expect(!retryOnly.reachWords.showsInlineRetry(directReach: offline))
 
         let switchOnly = OfflineHostBanner(
             away: directUnreached, switchAction: switchAction
         ) { _ in }
-        #expect(!switchOnly.showsRetry)
+        #expect(!switchOnly.showsRetry(directReach: offline))
         #expect(!switchOnly.reachWords.showsInlineRetry(directReach: offline))
 
         let reaching = OfflineHostBanner(away: directReaching, switchAction: nil) { _ in }
-        #expect(!reaching.showsRetry)
+        #expect(!reaching.showsRetry(directReach: .reaching))
         #expect(!reaching.reachWords.showsInlineRetry(directReach: .reaching))
     }
 
