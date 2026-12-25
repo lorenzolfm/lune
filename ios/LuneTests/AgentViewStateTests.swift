@@ -71,30 +71,38 @@ struct AgentViewStateTests {
         let onlineState = AgentAvailability(agent: agent, machine: reached)
         let unknownMachine = AgentAvailability(agent: agent, machine: nil)
 
+        let withScreenFooter =
+            "Agent status and screen may be out of date until this machine reconnects."
+        let statusOnlyFooter = "Agent status may be out of date until this machine reconnects."
+
         #expect(offlineState.hasAgent)
         #expect(!offlineState.isReached)
         #expect(!offlineState.canInteract)
         #expect(offlineState.showsWaitingContent)
-        #expect(offlineState.staleFooter != nil)
+        #expect(offlineState.staleFooter(hasScreen: true) == withScreenFooter)
+        #expect(offlineState.staleFooter(hasScreen: false) == statusOnlyFooter)
         #expect(!offlineState.clearsScreenState(after: onlineState))
 
         #expect(reachingState.hasAgent)
         #expect(!reachingState.isReached)
         #expect(!reachingState.canInteract)
         #expect(reachingState.showsWaitingContent)
-        #expect(reachingState.staleFooter != nil)
+        #expect(reachingState.staleFooter(hasScreen: true) == withScreenFooter)
+        #expect(reachingState.staleFooter(hasScreen: false) == statusOnlyFooter)
 
         #expect(onlineState.hasAgent)
         #expect(onlineState.isReached)
         #expect(onlineState.canInteract)
         #expect(onlineState.showsWaitingContent)
-        #expect(onlineState.staleFooter == nil)
+        #expect(onlineState.staleFooter(hasScreen: true) == nil)
+        #expect(onlineState.staleFooter(hasScreen: false) == nil)
         #expect(!onlineState.clearsScreenState(after: offlineState))
 
         #expect(unknownMachine.hasAgent)
         #expect(!unknownMachine.isReached)
         #expect(!unknownMachine.canInteract)
-        #expect(unknownMachine.staleFooter != nil)
+        #expect(unknownMachine.staleFooter(hasScreen: true) == withScreenFooter)
+        #expect(unknownMachine.staleFooter(hasScreen: false) == statusOnlyFooter)
     }
 
     @Test func availabilityClearsStateWhenAgentExitsOrChangesIdentity() {
@@ -114,6 +122,7 @@ struct AgentViewStateTests {
         #expect(!exited.hasAgent)
         #expect(!exited.canInteract)
         #expect(!exited.showsWaitingContent)
-        #expect(exited.staleFooter == nil)
+        #expect(exited.staleFooter(hasScreen: true) == nil)
+        #expect(exited.staleFooter(hasScreen: false) == nil)
     }
 }
