@@ -33,6 +33,10 @@ pub const ASKING: Answer = Answer::of(Duration::from_secs(30));
 
 const _: () = assert!(luned::ANSWER.waits().as_millis() < ASKING.waits().as_millis());
 const _: () = assert!(luned::projects::CHANGE_MAX.as_millis() < ASKING.waits().as_millis());
+const _: () = assert!(
+    luned::mux::own::server::MADE_MAX.as_millis() < ASKING.waits().as_millis(),
+    "a lune-mux that never listens is told of within the time lune waits"
+);
 
 pub const START: Duration = Duration::from_secs(15);
 
