@@ -256,6 +256,12 @@ struct OfflineRecoveryTests {
         #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
     }
 
+    @Test func offlineMachinesSectionSymbolMatchesAwayReachability() {
+        #expect(OfflineMachinesSection.indicatorSymbol(for: .reaching) == "arrow.clockwise")
+        #expect(OfflineMachinesSection.indicatorSymbol(for: offline) == "wifi.exclamationmark")
+        #expect(OfflineMachinesSection.indicatorSymbol(for: .reached) == "wifi.exclamationmark")
+    }
+
     @Test func anIdleComposerOnlyDraftsUntilItsMachineIsReached() {
         for away in [reach("mac", reached: .reaching), reach("mac", reached: offline), nil] {
             #expect(ComposerAccess(busy: false, reach: away) == .draftOnly)

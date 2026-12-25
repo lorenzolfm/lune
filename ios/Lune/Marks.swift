@@ -4,9 +4,10 @@ import SwiftUI
 struct StatusDot: View {
     let tint: Color
     let status: String
+    @ScaledMetric(relativeTo: .subheadline) private var diameter: CGFloat = 9
 
     var body: some View {
-        Circle().fill(tint).frame(width: 9, height: 9).accessibilityLabel(status)
+        Circle().fill(tint).frame(width: diameter, height: diameter).accessibilityLabel(status)
     }
 }
 

@@ -116,14 +116,21 @@ struct OfflineMachinesSection: View {
         self.init(reaches: machines.map(MachineReach.init), staleFooter: staleFooter)
     }
 
+    static func indicatorSymbol(for reached: Reached) -> String {
+        AwayReach(reached)?.indicatorSymbol ?? "wifi.exclamationmark"
+    }
+
     var body: some View {
         let away = reaches.filter { !$0.isReached }
         if !away.isEmpty {
             Section {
                 ForEach(away, id: \.name) { reach in
                     VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                        Label(reach.name, systemImage: "wifi.exclamationmark")
-                            .font(Palette.Typography.rowTitle)
+                        Label(
+                            reach.name,
+                            systemImage: Self.indicatorSymbol(for: reach.reached)
+                        )
+                        .font(Palette.Typography.rowTitle)
                         ReachWords(reached: reach.reached, via: reach.via)
                             .font(Palette.Typography.rowSubtitle)
                     }

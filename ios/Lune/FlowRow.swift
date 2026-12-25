@@ -111,6 +111,7 @@ struct FlowRow: View {
             }
             HStack(spacing: 7) {
                 StatusDot(tint: Palette.flow(flow.state), status: flow.state.group.rawValue)
+                    .accessibilityHidden(true)
                 AdaptiveStack(spacing: 7) {
                     Text(flow.progress).font(Palette.Typography.rowSubtitle)
                     if let harnesses = flow.harnessWords {
