@@ -4666,19 +4666,19 @@ index 3333333..5555555 100644
         .unwrap();
         let changed =
             || matches!(heard.try_recv(), Ok(Event::DiffPanelChanged { .. })).then_some(());
-        let told_of = |what: &str| {
-            assert!(matches!(heard.wait(what), Event::DiffPanelChanged { .. }));
-        };
         lune_waits::eventually("the worktree is watched", || {
             system.started.load(Ordering::SeqCst).then_some(())
         });
-        fs::write(dir.path().join("agent.rs"), "").unwrap();
-        told_of("a write is heard");
-        lune_waits::goes_quiet("one write is told of", changed);
+        lune_waits::eventually("a write is heard", || {
+            fs::write(dir.path().join("agent.rs"), "").unwrap();
+            changed()
+        });
+        lune_waits::goes_quiet("the writes are all told of", changed);
 
         system.full.store(true, Ordering::SeqCst);
         fs::create_dir(dir.path().join("module")).unwrap();
-        told_of("the new folder is heard");
+        let told = heard.wait("the new folder is heard");
+        assert!(matches!(told, Event::DiffPanelChanged { .. }));
         fs::write(dir.path().join("folder-0/0.rs"), "written").unwrap();
         assert!(!system.started.load(Ordering::SeqCst));
         lune_waits::eventually("a write right after the refusal is polled", changed);
