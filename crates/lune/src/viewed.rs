@@ -133,14 +133,17 @@ const ZOOM_BADGE_HINT: &str = " ZOOM (Ctrl+w z) ";
 
 const ZOOM_BADGE_HINT_COLUMNS: u16 = 17;
 
-const OTHER_SIZE_BAR_HINT: &str = " other size · type to take ";
+const OTHER_SIZE_BAR_CLICK_HINT: &str = " other size · click or Ctrl+w = ";
+
+const OTHER_SIZE_BAR_TYPING_HINT: &str = " other size · click or type to take ";
 
 const OTHER_SIZE_BAR_SHORT: &str = " other size ";
 
 const _: () = assert!(ZOOM_BADGE.len() == ZOOM_BADGE_COLUMNS as usize);
 const _: () = assert!(ZOOM_BADGE_HINT.len() == ZOOM_BADGE_HINT_COLUMNS as usize);
 const _: () = assert!(ZOOM_BADGE_COLUMNS < ZOOM_BADGE_HINT_COLUMNS);
-const _: () = assert!(OTHER_SIZE_BAR_SHORT.len() < OTHER_SIZE_BAR_HINT.len());
+const _: () = assert!(OTHER_SIZE_BAR_SHORT.len() < OTHER_SIZE_BAR_CLICK_HINT.len());
+const _: () = assert!(OTHER_SIZE_BAR_SHORT.len() < OTHER_SIZE_BAR_TYPING_HINT.len());
 
 const UNSENT_MAX: usize = 256;
 
@@ -205,6 +208,7 @@ enum Moused {
     Go(WorktreeId),
     Focus(ViewId),
     Unzoom,
+    TakeSize,
     TakeBack(ViewId),
     Sent(TerminalKey, api::Mouse),
     Board(ViewId, Position),
@@ -1180,14 +1184,16 @@ impl Layout {
             SizeOwnership::Other => Some(if self.runs_in_layout() {
                 ForeignSize::InTerminal
             } else {
-                ForeignSize::CanTake
+                ForeignSize::CanTake {
+                    can_type: matches!(self.typing(), Typing::Into(_)),
+                }
             }),
             SizeOwnership::Owned | SizeOwnership::Unknown => None,
         }
     }
 
     fn needs_take_size(&self) -> bool {
-        self.foreign_size() == Some(ForeignSize::CanTake) && !self.take_size_asked
+        self.foreign_size().is_some_and(ForeignSize::can_take) && !self.take_size_asked
     }
 
     fn crop(&self, views: Rect) -> ViewportCrop {
@@ -2213,6 +2219,16 @@ impl Layout {
         }
         let Some(spot) = on_views(at) else {
             let spans = tab_spans(self.named_tabs(), width);
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(foreign) = self.foreign_size()
+                && foreign.can_take()
+                && let Some((column, badge_width, _)) =
+                    foreign_size_bar_badge(width, &spans, foreign)
+                && at.column >= column
+                && at.column < column.saturating_add(badge_width)
+            {
+                return Moused::TakeSize;
+            }
             let tab = down.then(|| span_under(&spans, at.column)).flatten();
             return match tab {
                 Some(tab) if tab != self.worktree => Moused::Go(tab),
@@ -2851,6 +2867,40 @@ fn draw_pending_go_border(buffer: &mut Buffer, views: Rect, outer: Rect) {
     );
 }
 
+fn foreign_size_bar_badge(
+    width: u16,
+    spans: &[TabSpan<WorktreeId>],
+    foreign: ForeignSize,
+) -> Option<(u16, u16, &'static str)> {
+    let tabs_end = spans
+        .last()
+        .map_or(0, |span| span.column.saturating_add(span.columns));
+    let free = width.saturating_sub(tabs_end);
+    let room = usize::from(if tabs_end > 0 {
+        free.saturating_sub(1)
+    } else {
+        free
+    });
+    let label = match foreign {
+        ForeignSize::CanTake { can_type: true } if room >= OTHER_SIZE_BAR_TYPING_HINT.width() => {
+            OTHER_SIZE_BAR_TYPING_HINT
+        }
+        ForeignSize::CanTake { can_type: false } if room >= OTHER_SIZE_BAR_CLICK_HINT.width() => {
+            OTHER_SIZE_BAR_CLICK_HINT
+        }
+        ForeignSize::CanTake { .. } | ForeignSize::InTerminal
+            if room >= OTHER_SIZE_BAR_SHORT.width() =>
+        {
+            OTHER_SIZE_BAR_SHORT
+        }
+        ForeignSize::CanTake { .. } | ForeignSize::InTerminal => return None,
+    };
+    let badge_width = u16::try_from(label.width()).expect("bar badge width fits in u16");
+    let column = width - badge_width;
+    assert!(column >= tabs_end, "size badge never covers worktree tabs");
+    Some((column, badge_width, label))
+}
+
 fn draw_foreign_size_bar(
     buffer: &mut Buffer,
     bar: Rect,
@@ -2865,33 +2915,14 @@ fn draw_foreign_size_bar(
         bar,
         "foreign size bar paints inside the buffer"
     );
-    let tabs_end = spans
-        .last()
-        .map_or(0, |span| span.column.saturating_add(span.columns));
-    let free = bar.width.saturating_sub(tabs_end);
-    let room = usize::from(if tabs_end > 0 {
-        free.saturating_sub(1)
-    } else {
-        free
-    });
-    let label = match foreign {
-        ForeignSize::CanTake if room >= OTHER_SIZE_BAR_HINT.width() => OTHER_SIZE_BAR_HINT,
-        ForeignSize::CanTake | ForeignSize::InTerminal if room >= OTHER_SIZE_BAR_SHORT.width() => {
-            OTHER_SIZE_BAR_SHORT
-        }
-        ForeignSize::CanTake | ForeignSize::InTerminal => return,
+    let Some((column, _, label)) = foreign_size_bar_badge(bar.width, spans, foreign) else {
+        return;
     };
-    let width = u16::try_from(label.width()).expect("bar badge width fits in u16");
-    let x = bar.right() - width;
-    assert!(
-        x >= bar.x + tabs_end,
-        "size badge never covers worktree tabs"
-    );
     let style = Style::new()
         .fg(moonlight::INK)
         .bg(moonlight::CYAN)
         .add_modifier(Modifier::BOLD);
-    buffer.set_string(x, bar.y, label, style);
+    buffer.set_string(bar.x + column, bar.y, label, style);
 }
 
 fn zoom_badge_text(outer: Rect) -> Option<(&'static str, u16)> {
@@ -4376,6 +4407,27 @@ impl Viewed {
         self.layout.foreign_size()
     }
 
+    fn ask_take_size(&mut self) {
+        if self.layout.needs_take_size()
+            && let Some(show) = self.show.active()
+        {
+            self.layout.take_size_asked = true;
+            show.ask(LayoutAsked::TakeSize);
+        }
+    }
+
+    #[must_use]
+    pub fn take_size(&mut self) -> Option<&'static str> {
+        match self.layout.foreign_size() {
+            Some(ForeignSize::CanTake { .. }) => {
+                self.ask_take_size();
+                None
+            }
+            Some(ForeignSize::InTerminal) => Some("cannot take size inside its own terminal"),
+            None => Some("this window already owns the layout size"),
+        }
+    }
+
     #[must_use]
     pub fn can_zoom(&self) -> bool {
         self.layout
@@ -4707,12 +4759,8 @@ impl Viewed {
             return;
         };
         let takes_size = events.iter().any(takes_size_event);
-        if takes_size
-            && self.layout.needs_take_size()
-            && let Some(show) = self.show.active()
-        {
-            self.layout.take_size_asked = true;
-            show.ask(LayoutAsked::TakeSize);
+        if takes_size {
+            self.ask_take_size();
         }
         let watcher = self
             .watcher
@@ -5079,6 +5127,10 @@ impl Viewed {
                     refused.is_none(),
                     "clicking the zoom badge always unzooms a zoomed pane"
                 );
+                Clicked::Nothing
+            }
+            Moused::TakeSize => {
+                let _ = self.take_size();
                 Clicked::Nothing
             }
             Moused::TakeBack(view) => {
@@ -6400,6 +6452,7 @@ pub(crate) mod tests {
             | Moused::Go(_)
             | Moused::Focus(_)
             | Moused::Unzoom
+            | Moused::TakeSize
             | Moused::TakeBack(_)
             | Moused::Board(..) => None,
         };
@@ -10686,7 +10739,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(cursor.map(|c| c.position), Some(Position::new(4, 2)));
         assert_eq!(row(&buffer, 2, 20, 40), " ".repeat(20));
         assert_eq!(row(&buffer, 6, 0, 40), " ".repeat(40));
-        assert!(row(&buffer, 0, 0, 40).contains("other size · type to take"));
+        assert!(row(&buffer, 0, 0, 40).contains("other size · click or type to take"));
 
         let empty_right = Spot { column: 25, row: 2 };
         let empty_below = Spot { column: 5, row: 7 };
@@ -10735,7 +10788,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(!layout.needs_take_size());
 
         layout.laid_out(make_laid(Some(false)));
-        assert_eq!(layout.foreign_size(), Some(ForeignSize::CanTake));
+        assert_eq!(
+            layout.foreign_size(),
+            Some(ForeignSize::CanTake { can_type: true })
+        );
         assert!(layout.needs_take_size());
 
         let mut inner = Layout::new(worktree(1), Some(key(1)));
@@ -10780,6 +10836,204 @@ diff --git a/src/lib.rs b/src/lib.rs
             ..key_said(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap()
         };
         assert!(!takes_size_event(&typed::Event::Key(unknown_press)));
+    }
+
+    #[test]
+    fn foreign_size_bar_is_pane_aware_and_clickable_without_overlapping_tabs() {
+        use show_response::view::Found as Said;
+
+        let make_laid = |found: Said, phone_size: Option<show_request::Size>| {
+            Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 60,
+                    rows: 10,
+                }),
+                views: vec![show_response::View {
+                    id: 11,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 60,
+                        rows: 10,
+                    }),
+                    found: Some(found),
+                    phone_size,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(11)),
+                version: None,
+                owns_size: Some(false),
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        let non_typing_views = [
+            (Said::Review(()), None),
+            (Said::Findings(()), None),
+            (Said::Dashboard(()), None),
+            (Said::Welcome(()), None),
+            (
+                Said::Sleeping(show_response::view::Sleeping {
+                    harness: luned::api::Harness::ClaudeCode.into(),
+                }),
+                None,
+            ),
+            (
+                Said::Key(api_key(1)),
+                Some(show_request::Size {
+                    columns: 40,
+                    rows: 12,
+                }),
+            ),
+        ];
+
+        for (found, phone_size) in non_typing_views {
+            let mut layout = Layout::new(worktree(1), None);
+            layout.laid_out(make_laid(found, phone_size));
+            assert_eq!(
+                layout.foreign_size(),
+                Some(ForeignSize::CanTake { can_type: false })
+            );
+            let area = Rect::new(0, 0, 80, 1);
+            let mut buffer = Buffer::empty(area);
+            draw_foreign_size_bar(&mut buffer, area, &[], layout.foreign_size().unwrap());
+            let row: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
+            assert!(row.contains(OTHER_SIZE_BAR_CLICK_HINT), "{row}");
+            assert!(!row.contains("type to take"), "{row}");
+            let badge_col = u16::try_from(row.find(OTHER_SIZE_BAR_CLICK_HINT).unwrap()).unwrap();
+            assert_eq!(
+                layout.moused(
+                    mouse(MouseEventKind::Down(MouseButton::Left)),
+                    Spot {
+                        row: 0,
+                        column: badge_col,
+                    },
+                    area.width,
+                ),
+                Moused::TakeSize
+            );
+            assert_eq!(
+                layout.moused(
+                    mouse(MouseEventKind::Down(MouseButton::Right)),
+                    Spot {
+                        row: 0,
+                        column: badge_col,
+                    },
+                    area.width,
+                ),
+                Moused::Nothing
+            );
+        }
+
+        let mut terminal_layout = Layout::new(worktree(1), None);
+        terminal_layout.worktree_tabs = Some(WorktreeTabs {
+            active_agent: None,
+            project: ProjectId::of(1).unwrap(),
+            tabs: vec![
+                Tab {
+                    worktree: worktree(1),
+                    name: "main".to_owned(),
+                },
+                Tab {
+                    worktree: worktree(2),
+                    name: "other".to_owned(),
+                },
+            ],
+        });
+        terminal_layout.laid_out(make_laid(Said::Key(api_key(1)), None));
+        assert_eq!(
+            terminal_layout.foreign_size(),
+            Some(ForeignSize::CanTake { can_type: true })
+        );
+
+        let wide = Rect::new(0, 0, 80, 1);
+        let spans = tab_spans(terminal_layout.named_tabs(), wide.width);
+        let mut wide_buf = Buffer::empty(wide);
+        draw_foreign_size_bar(
+            &mut wide_buf,
+            wide,
+            &spans,
+            terminal_layout.foreign_size().unwrap(),
+        );
+        let wide_row: String = (0..wide.width).map(|x| wide_buf[(x, 0)].symbol()).collect();
+        assert!(wide_row.contains(OTHER_SIZE_BAR_TYPING_HINT), "{wide_row}");
+        let (badge_col, _, _) =
+            foreign_size_bar_badge(wide.width, &spans, terminal_layout.foreign_size().unwrap())
+                .unwrap();
+        assert_eq!(
+            terminal_layout.moused(
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                Spot {
+                    row: 0,
+                    column: badge_col,
+                },
+                wide.width,
+            ),
+            Moused::TakeSize
+        );
+        let second_tab = spans[1].column;
+        assert_eq!(
+            terminal_layout.moused(
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                Spot {
+                    row: 0,
+                    column: second_tab,
+                },
+                wide.width,
+            ),
+            Moused::Go(worktree(2))
+        );
+
+        let compact = Rect::new(0, 0, 32, 1);
+        let compact_spans = tab_spans(terminal_layout.named_tabs(), compact.width);
+        let mut compact_buf = Buffer::empty(compact);
+        draw_foreign_size_bar(
+            &mut compact_buf,
+            compact,
+            &compact_spans,
+            terminal_layout.foreign_size().unwrap(),
+        );
+        let compact_row: String = (0..compact.width)
+            .map(|x| compact_buf[(x, 0)].symbol())
+            .collect();
+        assert!(compact_row.contains(OTHER_SIZE_BAR_SHORT), "{compact_row}");
+        assert!(!compact_row.contains("type to take"), "{compact_row}");
+        let (compact_col, _, _) = foreign_size_bar_badge(
+            compact.width,
+            &compact_spans,
+            terminal_layout.foreign_size().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            terminal_layout.moused(
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                Spot {
+                    row: 0,
+                    column: compact_col,
+                },
+                compact.width,
+            ),
+            Moused::TakeSize
+        );
+
+        let mut inner = Layout::new(worktree(1), Some(key(1)));
+        inner.laid_out(make_laid(Said::Key(api_key(1)), None));
+        assert_eq!(inner.foreign_size(), Some(ForeignSize::InTerminal));
+        let (inner_col, _, inner_label) =
+            foreign_size_bar_badge(wide.width, &[], ForeignSize::InTerminal).unwrap();
+        assert_eq!(inner_label, OTHER_SIZE_BAR_SHORT);
+        assert_eq!(
+            inner.moused(
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                Spot {
+                    row: 0,
+                    column: inner_col,
+                },
+                wide.width,
+            ),
+            Moused::Nothing
+        );
     }
 
     #[test]

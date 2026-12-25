@@ -24725,7 +24725,7 @@ mod tests {
         assert_eq!(
             spots.at(Position::new(issue_col, 0)),
             Link::parse("https://github.com/owner/repo/issues/1018")
-                .map(PageLink::GitHub)
+                .map(|link| statusbar::BarSpot::Link(PageLink::GitHub(link)))
                 .as_ref()
         );
     }

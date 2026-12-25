@@ -70,6 +70,7 @@ use crate::sidebar::{
 };
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
+use crate::statusbar::ForeignSize;
 use crate::sweep::Join;
 use crate::talk;
 use crate::viewed::{Placing, ScrollbackCommand, ScrollbackContext};
@@ -2592,6 +2593,7 @@ pub struct Context {
     hands_free: bool,
     can_dictate: bool,
     pane_layout: PaneLayout,
+    foreign_size: Option<ForeignSize>,
     aloud_active: bool,
     active_flows: Arc<[ActiveFlow]>,
     ship: Option<Box<Context>>,
@@ -2903,6 +2905,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            foreign_size: None,
             aloud_active: false,
             active_flows: Arc::default(),
             ship: None,
@@ -2922,6 +2925,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            foreign_size: None,
             aloud_active: false,
             active_flows: Arc::default(),
             ship: None,
@@ -2949,6 +2953,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            foreign_size: None,
             aloud_active: false,
             active_flows: Arc::default(),
             ship: None,
@@ -2978,6 +2983,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            foreign_size: None,
             aloud_active: false,
             active_flows: Arc::default(),
             ship: None,
@@ -3009,6 +3015,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            foreign_size: None,
             aloud_active: false,
             active_flows: Arc::default(),
             ship: None,
@@ -3040,6 +3047,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            foreign_size: None,
             aloud_active: false,
             active_flows: Arc::default(),
             ship: None,
@@ -3062,6 +3070,12 @@ impl Context {
     #[must_use]
     pub fn with_pane_layout(mut self, pane_layout: PaneLayout) -> Context {
         self.pane_layout = pane_layout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_foreign_size(mut self, foreign_size: Option<ForeignSize>) -> Context {
+        self.foreign_size = foreign_size;
         self
     }
 
@@ -3918,6 +3932,12 @@ impl Context {
                 PaneLayout::Single => return None,
                 PaneLayout::Split | PaneLayout::Zoomed => Offer::Shortcut(action.shortcut()?),
             },
+            Action::TakeSize => {
+                if !self.foreign_size.is_some_and(ForeignSize::can_take) {
+                    return None;
+                }
+                Offer::Shortcut(Shortcut::TakeSize)
+            }
             Action::SwapLeft
             | Action::SwapDown
             | Action::SwapUp
@@ -9730,6 +9750,7 @@ mod tests {
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
+            own_view().with_foreign_size(Some(ForeignSize::CanTake { can_type: true })),
             own_view().with_dictation_target(true),
             view_row(),
             agent_view,
@@ -14884,6 +14905,25 @@ mod tests {
 
         let single = own_view().with_pane_layout(PaneLayout::Single);
         assert!(single.offer(Action::ZoomPane).is_none());
+        assert!(single.offer(Action::TakeSize).is_none());
+        let nested = single
+            .clone()
+            .with_foreign_size(Some(ForeignSize::InTerminal));
+        assert!(nested.offer(Action::TakeSize).is_none());
+        let foreign_terminal = single
+            .clone()
+            .with_foreign_size(Some(ForeignSize::CanTake { can_type: true }));
+        assert!(matches!(
+            foreign_terminal.offer(Action::TakeSize),
+            Some(Offer::Shortcut(Shortcut::TakeSize))
+        ));
+        let foreign_non_terminal = single
+            .clone()
+            .with_foreign_size(Some(ForeignSize::CanTake { can_type: false }));
+        assert!(matches!(
+            foreign_non_terminal.offer(Action::TakeSize),
+            Some(Offer::Shortcut(Shortcut::TakeSize))
+        ));
         for action in pane_mutators {
             assert!(
                 single.offer(action).is_none(),

@@ -857,6 +857,7 @@ fn stepped(chord: Chord) -> Option<Direction> {
 enum WindowCommand {
     Step(Direction),
     Zoom,
+    TakeSize,
     Split(Towards),
     Swap(Direction),
     Resize { side: Direction, growth: Growth },
@@ -894,6 +895,7 @@ fn window_command(code: KeyCode, modifiers: KeyModifiers) -> Option<WindowComman
         KeyCode::Char('k') | KeyCode::Up if plain => WindowCommand::Step(Direction::Up),
         KeyCode::Char('l') | KeyCode::Right if plain => WindowCommand::Step(Direction::Right),
         KeyCode::Char('z') if plain => WindowCommand::Zoom,
+        KeyCode::Char('=') if plain => WindowCommand::TakeSize,
         KeyCode::Char('v') if plain => WindowCommand::Split(Towards::Right),
         KeyCode::Char('s') if plain => WindowCommand::Split(Towards::Down),
         _ => return None,
@@ -3673,7 +3675,7 @@ pub struct App {
     settling: Settling,
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
-    drawn_bar_links: Spots<pull::PageLink>,
+    drawn_bar_links: Spots<statusbar::BarSpot>,
     heard_subscriptions: subscriptions::Heard,
     hardware: hardware::Poll,
     updates: update::Updates,
@@ -10430,6 +10432,9 @@ impl App {
             match window_command(key.code, key.modifiers) {
                 Some(WindowCommand::Step(direction)) => self.step(direction, no_box, now.system),
                 Some(WindowCommand::Zoom) => self.on_pane_notice(now.system, Viewed::zoom_pane),
+                Some(WindowCommand::TakeSize) => {
+                    self.on_pane_notice(now.system, Viewed::take_size);
+                }
                 Some(WindowCommand::Split(towards)) => self.on_pane(now.system, |right| {
                     right.open(Opens::Shell, Placing::SplitTowards(towards));
                 }),
@@ -10936,6 +10941,7 @@ impl App {
             Shortcut::Grow => self.resize_view(Growth::Grow, wall),
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
             Shortcut::ZoomPane => self.on_pane_notice(wall, Viewed::zoom_pane),
+            Shortcut::TakeSize => self.on_pane_notice(wall, Viewed::take_size),
             Shortcut::SwapPane(direction) => {
                 self.on_pane_notice(wall, |right| right.swap_pane(direction));
             }
@@ -11003,10 +11009,12 @@ impl App {
         let pane_layout = self
             .viewed()
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
+        let foreign_size = self.viewed().and_then(Viewed::foreign_size);
         context
             .with_hands_free(self.hands_free.talk.on())
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
+            .with_foreign_size(foreign_size)
             .with_aloud_active(self.aloud_active())
     }
 
@@ -12244,7 +12252,12 @@ impl App {
         let button = || self.drawn_aloud.at(at).copied().map(Hit::Aloud);
         let bar_link = || {
             (!self.covered())
-                .then(|| self.drawn_bar_links.at(at).cloned().map(Hit::Number))
+                .then(|| {
+                    self.drawn_bar_links.at(at).cloned().map(|spot| match spot {
+                        statusbar::BarSpot::Link(link) => Hit::Number(link),
+                        statusbar::BarSpot::TakeSize => Hit::TakeSize,
+                    })
+                })
                 .flatten()
         };
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -12466,6 +12479,9 @@ impl App {
                 if let Some(aloud) = &mut self.aloud {
                     let _ = aloud.press(button);
                 }
+            }
+            Hit::TakeSize => {
+                self.on_pane_notice(now.system, Viewed::take_size);
             }
         }
     }
@@ -37415,6 +37431,14 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(
             window_command(KeyCode::Char('z'), KeyModifiers::CONTROL),
             Some(WindowCommand::Zoom)
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('='), KeyModifiers::NONE),
+            Some(WindowCommand::TakeSize)
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('='), KeyModifiers::CONTROL),
+            Some(WindowCommand::TakeSize)
         );
         assert_eq!(
             window_command(KeyCode::Char('v'), KeyModifiers::NONE),

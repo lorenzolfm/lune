@@ -41,7 +41,8 @@ const AWAY: &str = "☾ AWAY";
 const ZOOM_LABEL: &str = "ZOOM";
 const ZOOM_HINT_LABEL: &str = "ZOOM (Ctrl+w z)";
 const OTHER_SIZE_LABEL: &str = "OTHER SIZE";
-const OTHER_SIZE_HINT_LABEL: &str = "OTHER SIZE (type to take)";
+const OTHER_SIZE_CLICK_HINT_LABEL: &str = "OTHER SIZE (click or Ctrl+w =)";
+const OTHER_SIZE_TYPING_HINT_LABEL: &str = "OTHER SIZE (click or type to take)";
 const PILL_LEFT: &str = "\u{e0b6}";
 const PILL_RIGHT: &str = "\u{e0b4}";
 const NEW_DOT: &str = "•";
@@ -67,12 +68,26 @@ const _: () = assert!(HIGH_PERMILLE <= 1000);
 const _: () = assert!(MIN_RULE_GAP >= 3);
 const _: () = assert!(VIEW_LABEL_SOFT_MIN >= 4);
 const _: () = assert!(ZOOM_LABEL.len() < ZOOM_HINT_LABEL.len());
-const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_HINT_LABEL.len());
+const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_CLICK_HINT_LABEL.len());
+const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_TYPING_HINT_LABEL.len());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForeignSize {
-    CanTake,
+    CanTake { can_type: bool },
     InTerminal,
+}
+
+impl ForeignSize {
+    #[must_use]
+    pub const fn can_take(self) -> bool {
+        matches!(self, ForeignSize::CanTake { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BarSpot {
+    Link(PageLink),
+    TakeSize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -603,11 +618,17 @@ struct ViewRendered {
     age_since: Option<SystemTime>,
 }
 
+struct LunetaRendered {
+    spans: Vec<Span<'static>>,
+    take_size: Option<Range<usize>>,
+}
+
 struct Built {
     left: Vec<Span<'static>>,
     left_width: usize,
     right: Vec<Span<'static>>,
     right_width: usize,
+    take_size_spot: Option<Range<usize>>,
     link_spots: WorktreeLinks,
     cadence: Cadence,
 }
@@ -641,7 +662,7 @@ pub fn draw(
     snapshot: &Snapshot,
     spinner_frame: SpinnerFrame,
     wall: SystemTime,
-) -> (Spots<PageLink>, Cadence) {
+) -> (Spots<BarSpot>, Cadence) {
     assert_eq!(
         buffer.area.intersection(area),
         area,
@@ -660,16 +681,19 @@ pub fn draw(
 
     let built = fit(snapshot, inner, spinner_frame, wall);
     if built.needed_width() > inner {
-        let (minimal, style) = match (snapshot.away, snapshot.zoomed, snapshot.foreign_size) {
-            (true, ..) if width >= AWAY.width() => (AWAY, luneta_style(snapshot)),
-            (true, ..) if width >= "AWAY".width() => ("AWAY", luneta_style(snapshot)),
-            (true, ..) => ("!", luneta_style(snapshot)),
-            (false, true, _) if width >= ZOOM_LABEL.width() => (ZOOM_LABEL, zoom_style()),
-            (false, false, Some(_)) if width >= OTHER_SIZE_LABEL.width() => {
-                (OTHER_SIZE_LABEL, foreign_size_style())
-            }
-            (false, ..) => (MOON, luneta_style(snapshot)),
-        };
+        let (minimal, style, clickable_take_size) =
+            match (snapshot.away, snapshot.zoomed, snapshot.foreign_size) {
+                (true, ..) if width >= AWAY.width() => (AWAY, luneta_style(snapshot), false),
+                (true, ..) if width >= "AWAY".width() => ("AWAY", luneta_style(snapshot), false),
+                (true, ..) => ("!", luneta_style(snapshot), false),
+                (false, true, _) if width >= ZOOM_LABEL.width() => {
+                    (ZOOM_LABEL, zoom_style(), false)
+                }
+                (false, false, Some(foreign)) if width >= OTHER_SIZE_LABEL.width() => {
+                    (OTHER_SIZE_LABEL, foreign_size_style(), foreign.can_take())
+                }
+                (false, ..) => (MOON, luneta_style(snapshot), false),
+            };
         assert!(
             minimal.width() <= width,
             "minimal status bar fallback fits within area width"
@@ -682,7 +706,11 @@ pub fn draw(
             width - pad,
             style,
         );
-        return (Spots::default(), Cadence::default());
+        let mut spots = Spots::default();
+        if clickable_take_size {
+            spots.add(0, pad..(pad + minimal.width()), BarSpot::TakeSize);
+        }
+        return (spots.placed(area), Cadence::default());
     }
 
     let mut spans: Vec<Span<'static>> =
@@ -720,13 +748,28 @@ pub fn draw(
     buffer.set_line(area.x, area.y, &line, area.width);
 
     let mut spots = Spots::default();
+    if let Some(columns) = built.take_size_spot {
+        assert!(
+            columns.end + pad <= width,
+            "status bar take-size spot stays within the painted row"
+        );
+        spots.add(
+            0,
+            (columns.start + pad)..(columns.end + pad),
+            BarSpot::TakeSize,
+        );
+    }
     for spot in built.link_spots {
         let columns = spot.columns();
         assert!(
             columns.end + pad <= width,
             "status bar link spot stays within the painted row"
         );
-        spots.add(0, (columns.start + pad)..(columns.end + pad), spot.link);
+        spots.add(
+            0,
+            (columns.start + pad)..(columns.end + pad),
+            BarSpot::Link(spot.link),
+        );
     }
     (spots.placed(area), built.cadence)
 }
@@ -810,7 +853,12 @@ fn build(
     let mut link_spots = WorktreeLinks::default();
     let mut cadence = Cadence::default();
 
-    push_segment(&mut left, build_luneta(snapshot, policy));
+    let luneta = build_luneta(snapshot, policy);
+    let take_size_spot = luneta.take_size;
+    push_segment(&mut left, luneta.spans);
+    if let Some(columns) = &take_size_spot {
+        assert!(columns.end <= spans_width(&left));
+    }
     if let Some(model_effort) = build_model_effort(snapshot, policy) {
         push_segment(&mut left, model_effort);
     }
@@ -872,6 +920,7 @@ fn build(
         left_width,
         right,
         right_width,
+        take_size_spot,
         link_spots,
         cadence,
     }
@@ -928,8 +977,9 @@ fn foreign_size_style() -> Style {
 fn foreign_size_pill(foreign: ForeignSize, hint: bool) -> [Span<'static>; 3] {
     let cap = Style::new().fg(moonlight::CYAN);
     let label = match (foreign, hint) {
-        (ForeignSize::CanTake, true) => OTHER_SIZE_HINT_LABEL,
-        (ForeignSize::CanTake, false) | (ForeignSize::InTerminal, _) => OTHER_SIZE_LABEL,
+        (ForeignSize::CanTake { can_type: true }, true) => OTHER_SIZE_TYPING_HINT_LABEL,
+        (ForeignSize::CanTake { can_type: false }, true) => OTHER_SIZE_CLICK_HINT_LABEL,
+        (ForeignSize::CanTake { .. }, false) | (ForeignSize::InTerminal, _) => OTHER_SIZE_LABEL,
     };
     [
         Span::styled(PILL_LEFT, cap),
@@ -938,7 +988,7 @@ fn foreign_size_pill(foreign: ForeignSize, hint: bool) -> [Span<'static>; 3] {
     ]
 }
 
-fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
+fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> LunetaRendered {
     let mode = snapshot.focus.mode();
     let label = if snapshot.away { AWAY } else { MOON };
     let mut spans = vec![Span::styled(label, luneta_style(snapshot)), Span::raw(" ")];
@@ -954,12 +1004,19 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
         spans.push(Span::raw(" "));
         spans.extend(zoom_pill(policy.tier().show_zoom_hint()));
     }
+    let mut take_size = None;
     if let Some(foreign) = snapshot.foreign_size {
         spans.push(Span::raw(" "));
-        spans.extend(foreign_size_pill(foreign, policy.tier().show_size_hint()));
+        let start = spans_width(&spans);
+        let pill = foreign_size_pill(foreign, policy.tier().show_size_hint());
+        let width = spans_width(&pill);
+        spans.extend(pill);
+        if foreign.can_take() {
+            take_size = Some(start..(start + width));
+        }
     }
     if !policy.tier().show_tallies() || !snapshot.focus.sidebar_collapsed() {
-        return spans;
+        return LunetaRendered { spans, take_size };
     }
     let CollapsedTallies {
         waiting,
@@ -981,7 +1038,7 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("{glyph}{busy}"), style));
     }
-    spans
+    LunetaRendered { spans, take_size }
 }
 
 fn build_model_effort(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -1780,7 +1837,7 @@ mod tests {
         assert_eq!(
             spots.at(ratatui::layout::Position::new(pr_col, 0)),
             Link::parse("https://github.com/lorenzolfm/lune/pull/334")
-                .map(PageLink::GitHub)
+                .map(|link| BarSpot::Link(PageLink::GitHub(link)))
                 .as_ref()
         );
         let issue_start = rendered.find("#1018").expect("issue label is rendered");
@@ -1788,7 +1845,7 @@ mod tests {
         assert_eq!(
             spots.at(ratatui::layout::Position::new(issue_col, 0)),
             Link::parse("https://github.com/lorenzolfm/lune/issues/1018")
-                .map(PageLink::GitHub)
+                .map(|link| BarSpot::Link(PageLink::GitHub(link)))
                 .as_ref()
         );
         assert!(
@@ -2372,7 +2429,7 @@ mod tests {
         assert_eq!(buffer[(issue_col, 0)].style().fg, Some(moonlight::MAUVE));
         assert_eq!(
             spots.at(ratatui::layout::Position::new(issue_col, 0)),
-            Some(&issue_link)
+            Some(&BarSpot::Link(issue_link.clone()))
         );
         let plus_at = rendered.find("+2").unwrap();
         let plus_col = u16::try_from(rendered[..plus_at].width()).unwrap();
@@ -2398,7 +2455,7 @@ mod tests {
                 let col = u16::try_from(row[..row.find("#42✓").unwrap()].width()).unwrap();
                 assert_eq!(
                     spots.at(ratatui::layout::Position::new(col, 0)),
-                    Some(&issue_link),
+                    Some(&BarSpot::Link(issue_link.clone())),
                     "width={width}: {row}"
                 );
             } else {
@@ -2406,7 +2463,7 @@ mod tests {
                 for x in 0..width {
                     assert_ne!(
                         spots.at(ratatui::layout::Position::new(x, 0)),
-                        Some(&issue_link),
+                        Some(&BarSpot::Link(issue_link.clone())),
                         "dropped issue leaves no phantom spot at width={width}"
                     );
                 }
@@ -2437,7 +2494,7 @@ mod tests {
         );
         assert_eq!(
             spots.at(ratatui::layout::Position::new(linear_col, 0)),
-            Some(&linear_link)
+            Some(&BarSpot::Link(linear_link))
         );
     }
 
@@ -2953,7 +3010,7 @@ mod tests {
                         u16::try_from(col).unwrap(),
                         0
                     )),
-                    Some(&pr_link),
+                    Some(&BarSpot::Link(pr_link.clone())),
                     "PR link covers badge for {state:?}"
                 );
             }
@@ -3153,55 +3210,109 @@ mod tests {
     }
 
     #[test]
-    fn foreign_size_status_bar_shows_typing_hint_and_shortens_on_narrow_widths() {
+    fn foreign_size_status_bar_shows_pane_aware_hints_spots_and_narrow_fallbacks() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let owned = Snapshot::default();
         let wide_area = Rect::new(0, 0, 80, 1);
         let mut owned_buf = Buffer::empty(wide_area);
-        draw(&mut owned_buf, wide_area, &owned, SpinnerFrame::REST, wall);
+        let (owned_spots, _) = draw(&mut owned_buf, wide_area, &owned, SpinnerFrame::REST, wall);
         assert!(!row_text(&owned_buf, wide_area).contains(OTHER_SIZE_LABEL));
+        for x in 0..wide_area.width {
+            assert_ne!(
+                owned_spots.at(ratatui::layout::Position::new(x, 0)),
+                Some(&BarSpot::TakeSize)
+            );
+        }
 
-        let foreign = Snapshot {
-            foreign_size: Some(ForeignSize::CanTake),
+        let typing = Snapshot {
+            foreign_size: Some(ForeignSize::CanTake { can_type: true }),
             ..Snapshot::default()
         };
         let mut wide_buf = Buffer::empty(wide_area);
-        draw(&mut wide_buf, wide_area, &foreign, SpinnerFrame::REST, wall);
+        let (wide_spots, _) = draw(&mut wide_buf, wide_area, &typing, SpinnerFrame::REST, wall);
         let wide_row = row_text(&wide_buf, wide_area);
-        assert!(
-            wide_row.contains(&format!("{PILL_LEFT}{OTHER_SIZE_HINT_LABEL}{PILL_RIGHT}")),
-            "{wide_row}"
+        let wide_pill = format!("{PILL_LEFT}{OTHER_SIZE_TYPING_HINT_LABEL}{PILL_RIGHT}");
+        assert!(wide_row.contains(&wide_pill), "{wide_row}");
+        let pill_col =
+            u16::try_from(wide_row[..wide_row.find(&wide_pill).unwrap()].width()).unwrap();
+        for offset in 0..u16::try_from(wide_pill.width()).unwrap() {
+            assert_eq!(
+                wide_spots.at(ratatui::layout::Position::new(pill_col + offset, 0)),
+                Some(&BarSpot::TakeSize)
+            );
+        }
+        assert_eq!(
+            wide_spots.at(ratatui::layout::Position::new(
+                pill_col.saturating_sub(1),
+                0
+            )),
+            None
         );
         moonlight::assert_buffer_contrast(&wide_buf, "statusbar foreign size wide");
 
+        let non_typing = Snapshot {
+            foreign_size: Some(ForeignSize::CanTake { can_type: false }),
+            ..Snapshot::default()
+        };
+        let mut click_buf = Buffer::empty(wide_area);
+        let (click_spots, _) = draw(
+            &mut click_buf,
+            wide_area,
+            &non_typing,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let click_row = row_text(&click_buf, wide_area);
+        let click_pill = format!("{PILL_LEFT}{OTHER_SIZE_CLICK_HINT_LABEL}{PILL_RIGHT}");
+        assert!(click_row.contains(&click_pill), "{click_row}");
+        assert!(!click_row.contains("type to take"), "{click_row}");
+        let click_col =
+            u16::try_from(click_row[..click_row.find(&click_pill).unwrap()].width()).unwrap();
+        assert_eq!(
+            click_spots.at(ratatui::layout::Position::new(click_col, 0)),
+            Some(&BarSpot::TakeSize)
+        );
+        moonlight::assert_buffer_contrast(&click_buf, "statusbar foreign size click");
+
         let compact_area = Rect::new(0, 0, 26, 1);
         let mut compact_buf = Buffer::empty(compact_area);
-        draw(
+        let (compact_spots, _) = draw(
             &mut compact_buf,
             compact_area,
-            &foreign,
+            &typing,
             SpinnerFrame::REST,
             wall,
         );
         let compact_row = row_text(&compact_buf, compact_area);
-        assert!(
-            compact_row.contains(&format!("{PILL_LEFT}{OTHER_SIZE_LABEL}{PILL_RIGHT}")),
-            "{compact_row}"
-        );
+        let compact_pill = format!("{PILL_LEFT}{OTHER_SIZE_LABEL}{PILL_RIGHT}");
+        assert!(compact_row.contains(&compact_pill), "{compact_row}");
         assert!(!compact_row.contains("type to take"), "{compact_row}");
+        let compact_col =
+            u16::try_from(compact_row[..compact_row.find(&compact_pill).unwrap()].width()).unwrap();
+        assert_eq!(
+            compact_spots.at(ratatui::layout::Position::new(compact_col, 0)),
+            Some(&BarSpot::TakeSize)
+        );
         moonlight::assert_buffer_contrast(&compact_buf, "statusbar foreign size compact");
 
         let narrow_area = Rect::new(0, 0, 12, 1);
         let mut narrow_buf = Buffer::empty(narrow_area);
-        draw(
+        let (narrow_spots, _) = draw(
             &mut narrow_buf,
             narrow_area,
-            &foreign,
+            &typing,
             SpinnerFrame::REST,
             wall,
         );
         let narrow_row = row_text(&narrow_buf, narrow_area);
         assert!(narrow_row.contains(OTHER_SIZE_LABEL), "{narrow_row}");
+        let narrow_col =
+            u16::try_from(narrow_row[..narrow_row.find(OTHER_SIZE_LABEL).unwrap()].width())
+                .unwrap();
+        assert_eq!(
+            narrow_spots.at(ratatui::layout::Position::new(narrow_col, 0)),
+            Some(&BarSpot::TakeSize)
+        );
         moonlight::assert_buffer_contrast(&narrow_buf, "statusbar foreign size narrow");
 
         let in_terminal = Snapshot {
@@ -3209,7 +3320,7 @@ mod tests {
             ..Snapshot::default()
         };
         let mut inner_buf = Buffer::empty(wide_area);
-        draw(
+        let (inner_spots, _) = draw(
             &mut inner_buf,
             wide_area,
             &in_terminal,
@@ -3222,6 +3333,13 @@ mod tests {
             "{inner_row}"
         );
         assert!(!inner_row.contains("type to take"), "{inner_row}");
+        assert!(!inner_row.contains("click"), "{inner_row}");
+        for x in 0..wide_area.width {
+            assert_ne!(
+                inner_spots.at(ratatui::layout::Position::new(x, 0)),
+                Some(&BarSpot::TakeSize)
+            );
+        }
         moonlight::assert_buffer_contrast(&inner_buf, "statusbar foreign size inner");
     }
 
