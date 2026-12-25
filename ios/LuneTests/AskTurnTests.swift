@@ -178,4 +178,38 @@ struct AskTurnTests {
         confirmation.action()
         #expect(events == ["cancel", "dismiss"])
     }
+
+    @Test func idleHostSwitchSkipsConfirmationAndSwitchesImmediately() {
+        var events: [String] = []
+        let confirmation = DestructiveConfirmation.switchingHost(
+            to: "beta",
+            busy: false,
+            cancel: { events.append("cancel") },
+            switchHost: { events.append("switch") }
+        )
+
+        #expect(confirmation == nil)
+        #expect(events == ["switch"])
+    }
+
+    @Test func busyHostSwitchRequiresConfirmationBeforeCancellingAndSwitching() throws {
+        var events: [String] = []
+        let pending = DestructiveConfirmation.switchingHost(
+            to: "beta",
+            busy: true,
+            cancel: { events.append("cancel") },
+            switchHost: { events.append("switch") }
+        )
+        let confirmation = try #require(pending)
+
+        #expect(events.isEmpty)
+        #expect(confirmation.title.contains("beta"))
+        #expect(!confirmation.actionTitle.isEmpty)
+        #expect(confirmation.message.contains("beta"))
+        #expect(confirmation.message.lowercased().contains("cancel"))
+        #expect(confirmation.message.lowercased().contains("transcript"))
+
+        confirmation.action()
+        #expect(events == ["cancel", "switch"])
+    }
 }
