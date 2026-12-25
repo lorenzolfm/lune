@@ -427,6 +427,7 @@ pub struct Flow {
     pub pending_land_hold: Option<String>,
     pub land_hold_editable: bool,
     pub up_next: Option<u32>,
+    pub start_after: Option<String>,
     pub land_after: Option<String>,
 }
 
@@ -953,7 +954,12 @@ impl Model {
         flows.sort_by_cached_key(|entry| {
             let flow = &entry.flow;
             let up_next = flow.up_next.map(|number| (entry.machine.clone(), number));
-            (up_next, flow.since.is_none(), flow.since)
+            (
+                flow.up_next.is_none(),
+                up_next,
+                flow.since.is_none(),
+                flow.since,
+            )
         });
         Model {
             machines,
@@ -1405,6 +1411,12 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     if said.up_next.is_some() && state != FlowState::Queued {
         return Err("only a waiting flow has a number".to_owned());
     }
+    let start_after = said
+        .start_after
+        .as_ref()
+        .map(DependencySummary::of_api)
+        .transpose()?
+        .map(|after| after.target);
     let land_after = said
         .land_after
         .as_ref()
@@ -1547,6 +1559,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         pending_land_hold,
         land_hold_editable: said.land_hold_editable,
         up_next: said.up_next,
+        start_after,
         land_after,
     })
 }
@@ -4414,6 +4427,10 @@ mod tests {
             detail: Some("starts after #7 lands".to_owned()),
             since_secs: Some(100 - id),
             up_next,
+            start_after: (id == 1).then(|| api::FlowDependency {
+                target: "#7".to_owned(),
+                worktree: None,
+            }),
             land_after: (id == 1).then(|| api::FlowDependency {
                 target: "#8".to_owned(),
                 worktree: None,
@@ -4443,11 +4460,13 @@ mod tests {
             .collect();
         assert_eq!(
             flows,
-            [("old", None), ("first", Some(1)), ("second", Some(2))]
+            [("first", Some(1)), ("second", Some(2)), ("old", None)]
         );
-        let first = &model.flows[1].flow;
+        let first = &model.flows[0].flow;
         assert_eq!(first.detail.as_deref(), Some("starts after #7 lands"));
+        assert_eq!(first.start_after.as_deref(), Some("#7"));
         assert_eq!(first.land_after.as_deref(), Some("#8"));
+        assert_eq!(model.flows[2].flow.start_after, None);
 
         assert!(flow_of(1, &queued(1, Some(0))).is_err());
         let running = api::FlowSummary {

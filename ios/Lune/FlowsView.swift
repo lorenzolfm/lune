@@ -126,6 +126,25 @@ struct FlowsView: View {
                                                 failureTitle: FlowControlFeedback
                                                     .updateFailureTitle)
                                         )
+                                    },
+                                    onMoveFlow: { target in
+                                        flowCoordinator.moveFlow(
+                                            FlowControlTarget(entry: entry),
+                                            to: target,
+                                            in: luned,
+                                            feedback: flowFeedback(
+                                                failureTitle: FlowControlFeedback
+                                                    .updateFailureTitle)
+                                        )
+                                    },
+                                    onClearStartAfter: {
+                                        flowCoordinator.clearStartAfter(
+                                            of: FlowControlTarget(entry: entry),
+                                            in: luned,
+                                            feedback: flowFeedback(
+                                                failureTitle: FlowControlFeedback
+                                                    .updateFailureTitle)
+                                        )
                                     }
                                 )
                             }
@@ -256,6 +275,8 @@ private struct FlowRow: View {
     let perform: (FlowControl, Harness?) -> Void
     let onEditHold: () -> Void
     let onClearHold: () -> Void
+    let onMoveFlow: (MoveFlowTarget) -> Void
+    let onClearStartAfter: () -> Void
     @Environment(Luned.self) private var luned
 
     var body: some View {
@@ -292,7 +313,9 @@ private struct FlowRow: View {
                     disabled: actionsDisabled,
                     perform: perform,
                     onEditHold: onEditHold,
-                    onClearHold: onClearHold
+                    onClearHold: onClearHold,
+                    onMoveFlow: onMoveFlow,
+                    onClearStartAfter: onClearStartAfter
                 )
             }
         }
@@ -312,7 +335,9 @@ private struct FlowRow: View {
                 disabled: actionsDisabled,
                 perform: perform,
                 onEditHold: onEditHold,
-                onClearHold: onClearHold
+                onClearHold: onClearHold,
+                onMoveFlow: onMoveFlow,
+                onClearStartAfter: onClearStartAfter
             )
         }
     }
@@ -364,6 +389,12 @@ private struct FlowRow: View {
                 Text(detail)
                     .font(Palette.Typography.rowSubtitle)
                     .foregroundStyle(Palette.mute)
+                    .adaptiveLineLimit(2)
+            }
+            if let startAfterLine = flow.startAfterLine {
+                Label(startAfterLine, systemImage: "clock")
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.flow(.queued))
                     .adaptiveLineLimit(2)
             }
             if let holdLine = flow.pendingLandHoldLine {

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use lune_domain::flows::{HoldReason, StartLandHold, set_hold_request};
+use lune_domain::flows::{
+    HoldReason, MoveTo, StartLandHold, move_request, set_hold_request, set_start_after_request,
+};
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
 use lune_protocol::copy::ServiceState;
@@ -47,6 +49,14 @@ const WORKERS: usize = 2;
 const STEPS_HELD: usize = 16;
 
 pub const TACKLE: &str = "Tackle these";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum MoveFlowTarget {
+    First,
+    Last,
+    Before { worktree: u64 },
+    After { worktree: u64 },
+}
 
 #[uniffi::export(foreign)]
 pub trait Observer: Send + Sync {
@@ -903,6 +913,51 @@ impl Core {
         .await
     }
 
+    pub async fn clear_start_after(
+        &self,
+        on: Option<String>,
+        worktree: u64,
+    ) -> Result<Flow, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = clear_start_after_request(on, worktree)?;
+        self.on_runtime(async move {
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.set_flow_hold(request).await
+                })
+                .await?;
+            let said = reply
+                .flow
+                .as_ref()
+                .ok_or_else(|| Unanswered::unread("luned returned no flow"))?;
+            flow_of(worktree, said).map_err(Unanswered::unread)
+        })
+        .await
+    }
+
+    pub async fn move_flow(
+        &self,
+        on: Option<String>,
+        worktree: u64,
+        target: MoveFlowTarget,
+    ) -> Result<Flow, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = move_flow_request(on, worktree, target)?;
+        self.on_runtime(async move {
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.move_flow(request).await
+                })
+                .await?;
+            let said = reply
+                .flow
+                .as_ref()
+                .ok_or_else(|| Unanswered::unread("luned returned no flow"))?;
+            flow_of(worktree, said).map_err(Unanswered::unread)
+        })
+        .await
+    }
+
     pub async fn control_flow(
         &self,
         on: Option<String>,
@@ -1494,6 +1549,37 @@ fn hold_reason(typed: Option<&str>) -> Result<Option<HoldReason>, String> {
         .transpose()
 }
 
+fn clear_start_after_request(
+    on: Option<String>,
+    worktree: u64,
+) -> Result<api::SetFlowHoldRequest, Unanswered> {
+    let owner = WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
+    let mut request = set_start_after_request(owner, None);
+    request.on = self::on(on);
+    Ok(request)
+}
+
+fn move_flow_request(
+    on: Option<String>,
+    worktree: u64,
+    target: MoveFlowTarget,
+) -> Result<api::MoveFlowRequest, Unanswered> {
+    let owner = WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
+    let to = match target {
+        MoveFlowTarget::First => MoveTo::First,
+        MoveFlowTarget::Last => MoveTo::Last,
+        MoveFlowTarget::Before { worktree: other } => MoveTo::Before(
+            WorktreeId::of(other).ok_or_else(|| Unanswered::refused("target worktree has id 0"))?,
+        ),
+        MoveFlowTarget::After { worktree: other } => MoveTo::After(
+            WorktreeId::of(other).ok_or_else(|| Unanswered::refused("target worktree has id 0"))?,
+        ),
+    };
+    let mut request = move_request(owner, to);
+    request.on = self::on(on);
+    Ok(request)
+}
+
 fn control_flow_request(
     on: Option<String>,
     worktree: u64,
@@ -1853,6 +1939,69 @@ mod tests {
         let plain = control_flow_request(None, 42, FlowControl::Resume, None);
         assert_eq!(plain.control, i32::from(api::FlowControl::Resume));
         assert_eq!(plain.harness, None);
+    }
+
+    #[test]
+    fn move_flow_request_builds_all_targets_and_rejects_zero_worktrees() {
+        use api::move_flow_request::To;
+
+        let first = move_flow_request(Some("mac".to_owned()), 7, MoveFlowTarget::First).unwrap();
+        assert_eq!(
+            first.on,
+            Some(On {
+                destination: "mac".to_owned()
+            })
+        );
+        assert_eq!(first.worktree, 7);
+        assert_eq!(first.to, Some(To::First(())));
+
+        let last = move_flow_request(None, 7, MoveFlowTarget::Last).unwrap();
+        assert_eq!(last.on, None);
+        assert_eq!(last.worktree, 7);
+        assert_eq!(last.to, Some(To::Last(())));
+
+        let before = move_flow_request(None, 7, MoveFlowTarget::Before { worktree: 3 }).unwrap();
+        assert_eq!(before.to, Some(To::BeforeWorktree(3)));
+
+        let after = move_flow_request(None, 7, MoveFlowTarget::After { worktree: 9 }).unwrap();
+        assert_eq!(after.to, Some(To::AfterWorktree(9)));
+
+        assert!(matches!(
+            move_flow_request(None, 0, MoveFlowTarget::First),
+            Err(Unanswered::Refused { .. })
+        ));
+        assert!(matches!(
+            move_flow_request(None, 7, MoveFlowTarget::Before { worktree: 0 }),
+            Err(Unanswered::Refused { .. })
+        ));
+        assert!(matches!(
+            move_flow_request(None, 7, MoveFlowTarget::After { worktree: 0 }),
+            Err(Unanswered::Refused { .. })
+        ));
+    }
+
+    #[test]
+    fn clear_start_after_request_clears_dependency_and_rejects_zero_worktree() {
+        use api::set_flow_hold_request::Hold;
+
+        let request = clear_start_after_request(Some("mac".to_owned()), 11).unwrap();
+        assert_eq!(
+            request.on,
+            Some(On {
+                destination: "mac".to_owned()
+            })
+        );
+        assert_eq!(request.worktree, 11);
+        assert_eq!(request.hold, Some(Hold::ClearStartAfter(())));
+
+        let local = clear_start_after_request(None, 11).unwrap();
+        assert_eq!(local.on, None);
+        assert_eq!(local.hold, Some(Hold::ClearStartAfter(())));
+
+        assert!(matches!(
+            clear_start_after_request(None, 0),
+            Err(Unanswered::Refused { .. })
+        ));
     }
 
     #[test]

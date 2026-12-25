@@ -213,6 +213,12 @@ extension ProjectView {
         case .clearHold(let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.clearHold(of: target, in: luned, feedback: feedback)
+        case .moveFlow(let destination, let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.moveFlow(target, to: destination, in: luned, feedback: feedback)
+        case .clearStartAfter(let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.clearStartAfter(of: target, in: luned, feedback: feedback)
         }
     }
 

@@ -25,6 +25,7 @@ struct FlowDetailVisibilityTests {
             pendingLandHold: nil,
             landHoldEditable: false,
             upNext: nil,
+            startAfter: nil,
             landAfter: nil)
     }
 

@@ -66,8 +66,17 @@ extension Flow {
         harnessSwitchMode != nil
     }
 
+    var canManageQueue: Bool {
+        isQueued
+    }
+
+    var canClearStartAfter: Bool {
+        isQueued && startAfter != nil
+    }
+
     var hasMenuActions: Bool {
-        !controls.isEmpty || canSwitchHarness || landHoldEditable || awaitingIdleMenuText != nil
+        !controls.isEmpty || canSwitchHarness || landHoldEditable || canManageQueue
+            || awaitingIdleMenuText != nil
     }
 
     var switchHarnessControl: FlowControl? {
@@ -309,6 +318,66 @@ final class FlowControlCoordinator {
                     landHold: .unheld
                 )
                 return Spoken("Cleared land hold on \(target.worktreeName)")
+            }
+        )
+    }
+
+    func moveFlow(
+        _ target: FlowControlTarget,
+        to destination: MoveFlowTarget,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        guard !busy.contains(target.seat) else { return }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
+        let busyText: String
+        let doneText: String
+        switch destination {
+        case .first:
+            busyText = "Moving \(target.worktreeName) to first…"
+            doneText = "Moved \(target.worktreeName) to first"
+        case .last:
+            busyText = "Moving \(target.worktreeName) to last…"
+            doneText = "Moved \(target.worktreeName) to last"
+        case .before, .after:
+            busyText = "Moving \(target.worktreeName)…"
+            doneText = "Moved \(target.worktreeName)"
+        }
+        runBusy(
+            on: target.seat,
+            sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken(busyText, .low),
+            feedback: feedback,
+            operation: {
+                _ = try await luned.moveFlow(
+                    on: target.seat.machine,
+                    worktree: target.seat.worktree,
+                    target: destination
+                )
+                return Spoken(doneText)
+            }
+        )
+    }
+
+    func clearStartAfter(
+        of target: FlowControlTarget,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        guard !busy.contains(target.seat) else { return }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
+        runBusy(
+            on: target.seat,
+            sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken(
+                "Clearing start dependency on \(target.worktreeName)…", .low),
+            feedback: feedback,
+            operation: {
+                _ = try await luned.clearStartAfter(
+                    on: target.seat.machine,
+                    worktree: target.seat.worktree
+                )
+                return Spoken("Cleared start dependency on \(target.worktreeName)")
             }
         )
     }

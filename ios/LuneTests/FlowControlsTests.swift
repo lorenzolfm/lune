@@ -12,7 +12,8 @@ struct FlowControlsTests {
         harness: Harness? = .claudeCode,
         harnessNext: Harness? = nil,
         controls: [FlowControl] = [],
-        overnight: Bool = false
+        overnight: Bool = false,
+        startAfter: String? = nil
     ) -> Flow {
         Flow(
             harness: harness,
@@ -33,6 +34,7 @@ struct FlowControlsTests {
             pendingLandHold: nil,
             landHoldEditable: false,
             upNext: nil,
+            startAfter: startAfter,
             landAfter: nil)
     }
 
@@ -61,6 +63,7 @@ struct FlowControlsTests {
             pendingLandHold: nil,
             landHoldEditable: false,
             upNext: nil,
+            startAfter: nil,
             landAfter: nil)
     }
 
@@ -249,8 +252,10 @@ extension FlowControlsTests {
                 coordinator.submitHoldEdit(
                     of: target, reason: "wait", in: luned, feedback: feedback)
                 coordinator.clearHold(of: target, in: luned, feedback: feedback)
+                coordinator.moveFlow(target, to: .first, in: luned, feedback: feedback)
+                coordinator.clearStartAfter(of: target, in: luned, feedback: feedback)
 
-                #expect(failures.withLock { $0 } == Array(repeating: reason, count: 5))
+                #expect(failures.withLock { $0 } == Array(repeating: reason, count: 7))
                 #expect(coordinator.pendingAbort == nil)
                 #expect(!coordinator.isBusy(target.seat))
 

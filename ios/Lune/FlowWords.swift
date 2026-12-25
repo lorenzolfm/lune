@@ -51,12 +51,21 @@ extension Flow {
         }
     }
 
+    var isQueued: Bool {
+        state == .queued
+    }
+
     var isHeld: Bool {
         if case .held = state { true } else { false }
     }
 
     var hasLandHold: Bool {
         isHeld || pendingLandHold != nil
+    }
+
+    var startAfterLine: String? {
+        guard let startAfter else { return nil }
+        return "Starts after \(startAfter)"
     }
 
     var pendingLandHoldLine: String? {

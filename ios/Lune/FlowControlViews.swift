@@ -7,6 +7,8 @@ struct FlowControlButtons: View {
     let perform: (FlowControl, Harness?) -> Void
     var onEditHold: (() -> Void)?
     var onClearHold: (() -> Void)?
+    var onMoveFlow: ((MoveFlowTarget) -> Void)?
+    var onClearStartAfter: (() -> Void)?
 
     var body: some View {
         if let waiting = flow.awaitingIdleMenuText {
@@ -22,6 +24,24 @@ struct FlowControlButtons: View {
             ) {
                 perform(control, nil)
             }
+            .disabled(disabled)
+        }
+        if flow.canManageQueue, let onMoveFlow {
+            Button("Move to first", systemImage: "arrow.up.to.line") {
+                onMoveFlow(.first)
+            }
+            .disabled(disabled)
+            Button("Move to last", systemImage: "arrow.down.to.line") {
+                onMoveFlow(.last)
+            }
+            .disabled(disabled)
+        }
+        if flow.canClearStartAfter, let onClearStartAfter {
+            Button(
+                "Clear start dependency",
+                systemImage: "clock.badge.xmark",
+                action: onClearStartAfter
+            )
             .disabled(disabled)
         }
         if flow.landHoldEditable, let onEditHold {
@@ -63,6 +83,8 @@ struct FlowControlMenu: View {
     let perform: (FlowControl, Harness?) -> Void
     var onEditHold: (() -> Void)?
     var onClearHold: (() -> Void)?
+    var onMoveFlow: ((MoveFlowTarget) -> Void)?
+    var onClearStartAfter: (() -> Void)?
 
     var body: some View {
         Menu {
@@ -71,7 +93,9 @@ struct FlowControlMenu: View {
                 disabled: disabled,
                 perform: perform,
                 onEditHold: onEditHold,
-                onClearHold: onClearHold
+                onClearHold: onClearHold,
+                onMoveFlow: onMoveFlow,
+                onClearStartAfter: onClearStartAfter
             )
         } label: {
             Image(systemName: "ellipsis.circle")
