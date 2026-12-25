@@ -415,29 +415,20 @@ pub fn of_list_response(
 mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::process::Command;
 
     use lune_domain::projects::Dir;
     use tempfile::TempDir;
 
     use super::{FILE_READ_BYTES_MAX, FileReadError, list_worktree_files, read_worktree_file};
-    use crate::git::FileState;
+    use crate::git::{self, FileState};
 
     fn dir_of(temp: &TempDir) -> Dir {
         Dir::parse(temp.path().to_str().unwrap()).unwrap()
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
+        let said = git::scratch(dir, args);
+        assert!(said.is_ok(), "git {args:?} in {}: {said:?}", dir.display());
     }
 
     #[test]
