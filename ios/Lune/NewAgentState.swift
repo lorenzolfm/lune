@@ -18,6 +18,13 @@ enum NewAgentDestination: Hashable {
         case .terminal: "terminal"
         }
     }
+
+    var readyAnnouncement: String {
+        switch self {
+        case .agent: "Agent ready"
+        case .terminal: "Terminal ready"
+        }
+    }
 }
 
 struct NewAgentDestinationView: View {
@@ -179,6 +186,23 @@ enum NewAgentHandoffStatus: Equatable {
             "Reaching \(machine)…"
         case .offline(let machine):
             "\(machine) is offline. Refresh to try reaching it again."
+        }
+    }
+
+    func settledSpoken(isRefreshing: Bool) -> SettledSpoken? {
+        if case .ready(let destination) = self {
+            return SettledSpoken(Spoken(destination.readyAnnouncement))
+        }
+        if isRefreshing {
+            return SettledSpoken(Spoken("Refreshing…", .low), settles: AnnouncementBus.busySettle)
+        }
+        switch self {
+        case .waiting:
+            return SettledSpoken(
+                Spoken("Waiting for the terminal to appear…", .low),
+                settles: AnnouncementBus.busySettle)
+        case .ready, .reaching, .offline:
+            return nil
         }
     }
 }

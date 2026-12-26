@@ -52,16 +52,23 @@ struct AgentView: View {
     @FocusState private var typing: Bool
     @State private var confirmation: DestructiveConfirmation?
     @State private var sensory = SensoryCue()
+    @State private var surface = UUID()
 
     var body: some View {
         let state = currentState()
         let availability = state.availability
+        let host = terminal.terminalID.machine
+        let reach = state.machine.map(MachineReach.init)
+        let shows = isActive && availability.showsWaitingContent
+        let screenStatus = AgentScreenStatus(
+            availability: availability, machine: host, hasWaiting: waiting != nil,
+            hasUnreadError: unread != nil, isActive: isActive)
         let reading = availability.screenReading(active: isActive && scenePhase == .active)
         MoonList {
             if let machine = state.machine {
                 OfflineMachinesSection(machines: [machine], staleFooter: availability.staleFooter)
             }
-            AgentStatusHeader(agent: state.agent, machine: terminal.terminalID.machine)
+            AgentStatusHeader(agent: state.agent, machine: host)
             if availability.showsWaitingContent {
                 if let unanswered {
                     Section { ErrorNotice(unanswered, dismiss: { self.unanswered = nil }) }
@@ -79,16 +86,14 @@ struct AgentView: View {
                 waitingSections(availability: availability)
             }
         }
+        .announce(shows ? unanswered.map(Spoken.error) : nil)
+        .announce(shows ? unread.map(Spoken.error) : nil)
         .announce(
-            isActive && availability.showsWaitingContent ? unanswered.map(Spoken.error) : nil
-        )
-        .announce(isActive && availability.showsWaitingContent ? unread.map(Spoken.error) : nil)
-        .announce(
-            isActive && availability.showsWaitingContent && answering
-                ? Spoken("Sending response…", .low) : nil,
+            shows && answering ? Spoken("Sending response…", .low) : nil,
             settles: AnnouncementBus.busySettle
         )
-        .announceReachability(of: state.machine.map(MachineReach.init), isActive: isActive)
+        .announce(screenStatus?.settledSpoken, isActive: isActive, surface: surface)
+        .announceReachability(of: reach, isActive: isActive, surface: surface)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },

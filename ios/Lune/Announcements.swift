@@ -127,6 +127,55 @@ struct Spoken: Equatable {
         }
         return Spoken("\(names.count) machines back online: \(names.joined(separator: ", "))")
     }
+
+    static func projectListError(on machine: String, reason: String) -> Spoken {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Spoken.error("Couldn’t load projects on \(machine)")
+        }
+        return Spoken.error("Couldn’t load projects on \(machine): \(trimmed)")
+    }
+}
+
+struct SettledSpoken: Equatable {
+    let spoken: Spoken
+    let settles: Duration
+
+    init(_ spoken: Spoken, settles: Duration = .zero) {
+        self.spoken = spoken
+        self.settles = settles
+    }
+}
+
+enum AgentScreenStatus: Equatable {
+    case unavailable(machine: String)
+    case loading
+
+    init?(
+        availability: AgentAvailability, machine: String, hasWaiting: Bool, hasUnreadError: Bool,
+        isActive: Bool
+    ) {
+        guard isActive else { return nil }
+        if !availability.hasAgent {
+            precondition(!machine.isEmpty, "agent machine name must not be empty")
+            self = .unavailable(machine: machine)
+        } else if availability.isReached, !hasWaiting, !hasUnreadError {
+            self = .loading
+        } else {
+            return nil
+        }
+    }
+
+    var settledSpoken: SettledSpoken {
+        switch self {
+        case .unavailable(let machine):
+            SettledSpoken(Spoken("\(copyText(key: .agentUnavailable).summary) on \(machine)"))
+        case .loading:
+            SettledSpoken(
+                Spoken("Loading agent screen", .low), settles: AnnouncementBus.busySettle)
+        }
+    }
 }
 
 struct AnnouncementCue: Equatable {

@@ -356,6 +356,41 @@ struct ReachabilityAnnouncementsTests {
         #expect(outages.heard([reach("desktop", .reached)]).isEmpty)
     }
 
+    @Test func projectErrorsSpeakOnlyNewOrChangedUnkeptErrorsWhileFrontmost() {
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let tree = UUID()
+        let project = UUID()
+        bus.uncover(tree)
+        bus.uncover(tree)
+        #expect(bus.isFrontmost(tree))
+
+        var tracker = MachineProjectErrors([MachineProjectError(name: "mac", error: "initial")])
+        #expect(tracker.heard([MachineProjectError(name: "mac", error: " initial ")]).isEmpty)
+        #expect(
+            tracker.heard([MachineProjectError(name: "mac", error: "timeout")])
+                == [Spoken("Error: Couldn’t load projects on mac: timeout", .high)])
+        #expect(tracker.heard([MachineProjectError(name: "mac", error: "timeout")]).isEmpty)
+        #expect(
+            tracker.heard([MachineProjectError(name: "mac", error: "   ")])
+                == [Spoken("Error: Couldn’t load projects on mac", .high)])
+        #expect(tracker.heard([MachineProjectError(name: "mac", error: nil)]).isEmpty)
+
+        bus.uncover(project)
+        for spoken in tracker.heard([MachineProjectError(name: "mac", error: "hidden")])
+        where bus.isFrontmost(tree) {
+            bus.post(spoken)
+        }
+        #expect(delivered.isEmpty)
+
+        bus.close(project)
+        for spoken in tracker.heard([MachineProjectError(name: "mac", error: "visible")])
+        where bus.isFrontmost(tree) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [Spoken("Error: Couldn’t load projects on mac: visible", .high)])
+    }
+
     private let offline = Reached.unreached(why: Explained("offline"), since: nil)
 
     private func reach(_ name: String, _ reached: Reached) -> MachineReach {

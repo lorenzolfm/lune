@@ -21,6 +21,63 @@ struct AnnouncementsTests {
                 == Spoken("5 of 100 lines back"))
         #expect(live.spoken(since: scrolled) == Spoken("Returned to live view"))
     }
+
+    @Test func agentScreenStatusMapsUnavailableAndSettledLoadingOnlyWhenActive() {
+        let reached = emptyMachine("vps", reached: .reached)
+        let offline = emptyMachine(
+            "vps", reached: .unreached(why: Explained("offline"), since: nil))
+        let agent = sampleAgent(machine: "vps")
+        let online = AgentAvailability(agent: agent, machine: reached)
+        let away = AgentAvailability(agent: agent, machine: offline)
+        let exited = AgentAvailability(agent: nil, machine: reached)
+
+        #expect(
+            AgentScreenStatus(
+                availability: exited, machine: "vps", hasWaiting: false,
+                hasUnreadError: false, isActive: false) == nil)
+        #expect(
+            AgentScreenStatus(
+                availability: online, machine: "vps", hasWaiting: false,
+                hasUnreadError: false, isActive: false) == nil)
+        #expect(
+            AgentScreenStatus(
+                availability: exited, machine: "vps", hasWaiting: false,
+                hasUnreadError: false, isActive: true)?.settledSpoken
+                == SettledSpoken(Spoken("\(copyText(key: .agentUnavailable).summary) on vps")))
+        #expect(
+            AgentScreenStatus(
+                availability: online, machine: "vps", hasWaiting: false,
+                hasUnreadError: false, isActive: true)?.settledSpoken
+                == SettledSpoken(
+                    Spoken("Loading agent screen", .low), settles: AnnouncementBus.busySettle))
+        #expect(
+            AgentScreenStatus(
+                availability: online, machine: "vps", hasWaiting: true,
+                hasUnreadError: false, isActive: true) == nil)
+        #expect(
+            AgentScreenStatus(
+                availability: online, machine: "vps", hasWaiting: false,
+                hasUnreadError: true, isActive: true) == nil)
+        #expect(
+            AgentScreenStatus(
+                availability: away, machine: "vps", hasWaiting: false,
+                hasUnreadError: false, isActive: true) == nil)
+    }
+
+    @Test func settledLoadingCancelsBeforeBusySettleCompletes() async {
+        var posted: [Spoken] = []
+        let sleeps = PendingSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let loading = AgentScreenStatus.loading.settledSpoken
+        let pending = bus.post(loading.spoken, settles: loading.settles)
+        await Task.yield()
+        #expect(posted.isEmpty)
+        bus.cancel(pending)
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted.isEmpty)
+    }
 }
 
 @MainActor
