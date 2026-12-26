@@ -266,7 +266,6 @@ pub(crate) enum PruneError {
         why: String,
     },
     Git(String),
-    RefMoved,
     Parse(String),
     Io(String),
     Precondition(String),
@@ -283,12 +282,32 @@ impl fmt::Display for PruneError {
             | PruneError::Parse(why)
             | PruneError::Io(why)
             | PruneError::Precondition(why) => f.write_str(why),
-            PruneError::RefMoved => f.write_str("it has moved"),
         }
     }
 }
 
 impl std::error::Error for PruneError {}
+
+#[derive(Debug)]
+enum Unremoved {
+    Worktree(PruneError),
+    FarBranchStays { remote: RemoteName, why: PruneError },
+    FarBranchGone { remote: RemoteName, why: PruneError },
+}
+
+impl fmt::Display for Unremoved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unremoved::Worktree(why) => why.fmt(f),
+            Unremoved::FarBranchStays { remote, why } => {
+                write!(f, "its branch on {remote} stays: {why}")
+            }
+            Unremoved::FarBranchGone { remote, why } => {
+                write!(f, "{why}; its branch on {remote} has gone")
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Deleting {
@@ -669,17 +688,10 @@ fn git_says(ran: io::Result<Ran>, asked: &'static str) -> Result<Vec<u8>, PruneE
         command: asked,
         error: error.to_string(),
     })?;
-    match ran {
-        Ran::Ended { status, stderr, .. }
-            if !status.success() && stderr.windows(MOVED.len()).any(|window| window == MOVED) =>
-        {
-            Err(PruneError::RefMoved)
-        }
-        ran => ran.answer().map_err(|why| PruneError::GitFailed {
-            command: asked,
-            why,
-        }),
-    }
+    ran.answer().map_err(|why| PruneError::GitFailed {
+        command: asked,
+        why,
+    })
 }
 
 fn worktrees(common: &OsDir) -> Result<Vec<Listed>, PruneError> {
@@ -1907,7 +1919,7 @@ fn deleted(agreed: AgreedPlan, occupied: impl Fn() -> Result<Occupied, String>) 
         let came = match removed(&common, &goes, &protected, &occupied) {
             Ok(()) => match branch_deleted(&common, &goes, &protected) {
                 Ok(()) => Came::Gone,
-                Err(why) => Came::WentBut(why.to_string()),
+                Err(why) => Came::WentBut(why.reason()),
             },
             Err(why) => Came::Stays(why.to_string()),
         };
@@ -1936,22 +1948,28 @@ fn removed(
     goes: &Goes,
     protected: &ProtectedBranches,
     occupied: &impl Fn() -> Result<Occupied, String>,
-) -> Result<(), PruneError> {
+) -> Result<(), Unremoved> {
     assert!(
         !protected.protects_local(&goes.branch, goes.pushed_remote()),
         "refusing to prune default branch {}",
         goes.branch
     );
-    let verified = stands_as_planned(common, goes, occupied)?;
+    let verified = stands_as_planned(common, goes, occupied).map_err(Unremoved::Worktree)?;
     let Pushed::Goes(far) = &goes.pushed else {
-        return worktree_removed(common, verified);
+        return worktree_removed(common, verified).map_err(Unremoved::Worktree);
     };
     let _ = verified;
-    far_branch_deleted(common, &goes.head, far, protected)?;
+    far_branch_deleted(common, &goes.head, far, protected).map_err(|why| {
+        Unremoved::FarBranchStays {
+            remote: far.remote.clone(),
+            why,
+        }
+    })?;
     stands_as_planned(common, goes, occupied)
         .and_then(|verified| worktree_removed(common, verified))
-        .map_err(|why| {
-            PruneError::Precondition(format!("{why}; its branch on {} has gone", far.remote))
+        .map_err(|why| Unremoved::FarBranchGone {
+            remote: far.remote.clone(),
+            why,
         })
 }
 
@@ -2203,24 +2221,22 @@ fn far_branch_deleted(
             .run_alone(GIT_SAYS),
         "push",
     )
-    .map(|_| ())
-    .map_err(|why| PruneError::Git(format!("its branch on {remote} stays: {why}")))
+    .map(drop)
 }
 
 fn branch_deleted(
     common: &OsDir,
     goes: &Goes,
     protected: &ProtectedBranches,
-) -> Result<(), PruneError> {
+) -> Result<(), BranchError> {
     assert!(
         !protected.protects_local(&goes.branch, goes.pushed_remote()),
         "refusing to delete default branch {}",
         goes.branch
     );
     let listed = worktrees(common)
-        .map_err(|why| PruneError::Git(format!("its branch {} stays: {why}", goes.branch)))?;
+        .map_err(|why| BranchError::Retry(format!("its branch {} stays: {why}", goes.branch)))?;
     delete_local_tip(common, &goes.branch, &goes.head, &listed)
-        .map_err(|err| PruneError::Precondition(err.reason()))
 }
 
 fn delete_local_tip(
@@ -2253,14 +2269,15 @@ fn delete_local_tip(
     let mut git = Git::of(common, "update-ref");
     git.args(["--no-deref", "-d"]);
     let name = format!("refs/heads/{branch}");
-    match git_says(
-        git.named([name.as_str(), head.as_str()]).run(GIT_SAYS),
-        "update-ref -d",
-    ) {
-        Ok(_) => {}
-        Err(PruneError::RefMoved) => return Err(BranchError::Kept(stays("it has moved"))),
-        Err(why) => return Err(BranchError::Retry(stays(&why.to_string()))),
-    }
+    match git.named([name.as_str(), head.as_str()]).run(GIT_SAYS) {
+        Ok(Ran::Ended { status, stderr, .. })
+            if !status.success() && stderr.windows(MOVED.len()).any(|window| window == MOVED) =>
+        {
+            return Err(BranchError::Kept(stays("it has moved")));
+        }
+        ran => git_says(ran, "update-ref -d")
+            .map_err(|why| BranchError::Retry(stays(&why.to_string())))?,
+    };
     unset(common, branch).map_err(|why| {
         BranchError::Kept(format!(
             "its branch {branch} went, but its settings stay: {why}"
@@ -2271,18 +2288,11 @@ fn delete_local_tip(
 fn unset(common: &OsDir, branch: &ShortBranch) -> Result<(), PruneError> {
     let mut git = Git::of(common, "config");
     git.arg("--remove-section");
-    let ran = git.named([format!("branch.{branch}")]).run(GIT_SAYS);
-    match ran.map_err(|error| PruneError::GitSpawn {
-        command: "config",
-        error: error.to_string(),
-    })? {
-        Ran::Ended { status, stderr, .. } if !status.success() && stderr.starts_with(UNSET) => {
+    match git.named([format!("branch.{branch}")]).run(GIT_SAYS) {
+        Ok(Ran::Ended { status, stderr, .. }) if !status.success() && stderr.starts_with(UNSET) => {
             Ok(())
         }
-        ran => ran.answer().map(drop).map_err(|why| PruneError::GitFailed {
-            command: "config",
-            why,
-        }),
+        ran => git_says(ran, "config").map(drop),
     }
 }
 
@@ -3577,7 +3587,7 @@ mod tests {
         let why = "its branch fix stays: it has moved";
         assert_eq!(
             branch_deleted(common, &seen, &protected),
-            Err(PruneError::Precondition(why.to_owned()))
+            Err(BranchError::Kept(why.to_owned()))
         );
         assert_eq!(
             tip("fix"),
@@ -3648,12 +3658,12 @@ mod tests {
         );
         assert_eq!(
             branch_deleted(common, &goes, &protected),
-            Err(PruneError::Precondition(why.clone()))
+            Err(BranchError::Kept(why.clone()))
         );
         fs::remove_dir_all(&other).unwrap();
         assert_eq!(
             branch_deleted(common, &goes, &protected),
-            Err(PruneError::Precondition(why)),
+            Err(BranchError::Kept(why)),
             "git still lists it, as prunable"
         );
         let left = git::scratch(
@@ -4384,51 +4394,76 @@ mod tests {
     }
 
     #[test]
-    fn git_says_classifies_ref_moved_from_raw_stderr_bytes_and_formats_prune_errors() {
-        use std::os::unix::process::ExitStatusExt as _;
-        use std::process::ExitStatus;
+    fn a_push_a_hook_refuses_says_what_the_hook_said_whatever_its_words() {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let failed = ExitStatus::from_raw(128 << 8);
-        let moved = git_says(
-            Ok(Ran::Ended {
-                status: failed,
-                stdout: Vec::new(),
-                stderr: b"fatal: cannot lock ref 'refs/heads/fix': is at aaa but expected bbb\n"
-                    .to_vec(),
-            }),
-            "update-ref -d",
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let (up, repository, folder) = (scratch.join("up"), scratch.join("r"), scratch.join("w"));
+        ran(
+            &scratch,
+            &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
         );
-        assert_eq!(moved, Err(PruneError::RefMoved));
-        assert_eq!(PruneError::RefMoved.to_string(), "it has moved");
-
-        let other = git_says(
-            Ok(Ran::Ended {
-                status: failed,
-                stdout: Vec::new(),
-                stderr: b"fatal: unable to create lock file\n".to_vec(),
-            }),
-            "update-ref -d",
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
         );
-        assert_eq!(
-            other,
-            Err(PruneError::GitFailed {
-                command: "update-ref -d",
-                why: "fatal: unable to create lock file".to_owned(),
+        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        ran(
+            &repository,
+            &["remote", "add", "origin", up.to_str().unwrap()],
+        );
+        let at = folder.to_str().unwrap();
+        ran(&repository, &["worktree", "add", "-q", "-b", "fix", at]);
+        ran(&repository, &["push", "-q", "origin", "fix"]);
+        let hooks = scratch.join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        let script = "#!/bin/sh\necho 'got 1 approval but expected 2' >&2\nexit 1\n";
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        ran(
+            &repository,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let common = &common_in(&repository);
+        let said = git::scratch(&repository, &["rev-parse", "refs/heads/fix"]).unwrap();
+        let goes = Goes {
+            head: oid(String::from_utf8(said).unwrap().trim_end()),
+            ..goes(at, Pushed::Goes(on_origin("fix")), None)
+        };
+        let nobody = || {
+            Ok(Occupied {
+                views: Vec::new(),
+                agents: Vec::new(),
+                lunes: Vec::new(),
             })
-        );
+        };
+        let refused = removed(common, &goes, &protected_main(), &nobody).unwrap_err();
+        assert!(matches!(
+            &refused,
+            Unremoved::FarBranchStays {
+                why: PruneError::GitFailed {
+                    command: "push",
+                    ..
+                },
+                ..
+            }
+        ));
         assert_eq!(
-            other.unwrap_err().to_string(),
-            "git update-ref -d: fatal: unable to create lock file"
+            refused.to_string(),
+            "its branch on origin stays: git push: got 1 approval but expected 2"
         );
+        assert!(folder.join(".git").is_file());
+        let heads = remote_heads(common, &remote("origin")).unwrap();
+        assert!(heads.contains_key("fix"));
+    }
 
-        let spawn = git_says(Err(io::Error::other("missing git")), "status");
+    #[test]
+    fn git_that_does_not_start_is_named_with_why() {
+        let unstarted = git_says(Err(io::Error::other("missing git")), "status").unwrap_err();
         assert_eq!(
-            spawn.as_ref().unwrap_err().to_string(),
-            "git status could not be run: missing git"
-        );
-        let error: &dyn std::error::Error = spawn.as_ref().unwrap_err();
-        assert_eq!(
-            error.to_string(),
+            unstarted.to_string(),
             "git status could not be run: missing git"
         );
     }
