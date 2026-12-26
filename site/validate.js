@@ -11,16 +11,19 @@ const vm = require("node:vm");
 const PAGE_URL = new URL("https://lune.lorenzo.sh/index.html");
 const SCRIPT_TIMEOUT_MS = 5000;
 const VIEWPORTS = [
-  { width: 360, height: 740 },
   { width: 768, height: 1024 },
   { width: 1280, height: 560 },
   { width: 1440, height: 900 }
 ];
 const STILL_VIEWPORTS = [
+  { width: 320, height: 568 },
+  { width: 360, height: 740 },
   { width: 640, height: 360 },
+  { width: 640, height: 600 },
   { width: 844, height: 390 },
   { width: 1280, height: 559 }
 ];
+const ALL_VIEWPORTS = [...VIEWPORTS, ...STILL_VIEWPORTS];
 const SECTION_HEIGHT = 3000;
 const SCROLL_STEP = 60;
 const MIN_TEXT_CONTRAST = 4.5;
@@ -537,7 +540,7 @@ function validateContrast(blocks, elements) {
     hasAncestor(element, elements.find((candidate) => candidate.tagName === "BODY")) && element.tagName !== "SCRIPT");
   const controls = elements.filter((element) => ["A", "BUTTON"].includes(element.tagName));
   assert(readable.length > 0 && controls.length > 0, "expected text and controls to check");
-  for (const viewport of VIEWPORTS) {
+  for (const viewport of ALL_VIEWPORTS) {
     for (const state of ["", "hover"]) {
       const read = createCascade(blocks, viewport, state);
       for (const element of readable) {
@@ -565,7 +568,7 @@ function validateContrast(blocks, elements) {
 }
 
 function validateStaticVisibility(blocks, elements) {
-  for (const viewport of VIEWPORTS) {
+  for (const viewport of ALL_VIEWPORTS) {
     const read = createCascade(blocks, viewport, "");
     for (const element of elements) {
       if (isHiddenFromReaders(element) || !(element.ownText.trim() || element.tagName === "IMG")) continue;
@@ -575,6 +578,56 @@ function validateStaticVisibility(blocks, elements) {
         assert(read(node, ["display"]) !== "none", "not shown without JavaScript: " + where);
         assert((read(node, ["visibility"]) ?? "visible") === "visible", "hidden without JavaScript: " + where);
         assert(node.getAttribute("hidden") === null, "hidden attribute without JavaScript: " + where);
+      }
+    }
+  }
+}
+
+function horizontalGap(read, element) {
+  const value = read(element, ["column-gap", "gap"]);
+  if (value === null) return 0;
+  const parts = value.trim().split(/\s+/);
+  return Number.parseFloat(parts.length > 1 ? parts[1] : parts[0]);
+}
+
+function validateReflow(blocks, document) {
+  const root = document.documentElement;
+  const header = document.querySelector("header");
+  const clock = document.querySelector("#clock");
+  const installCodes = document.querySelectorAll("[data-copy]")
+    .map((button) => button.parentElement.querySelector("code"))
+    .filter(Boolean);
+  assert(header, "missing header element");
+  assert(clock, "missing clock element");
+  assert(installCodes.length > 0, "expected install code blocks");
+
+  for (const viewport of ALL_VIEWPORTS) {
+    const read = createCascade(blocks, viewport, "");
+    for (const live of [false, true]) {
+      root.classList.toggle("live", live);
+      const gap = horizontalGap(read, header);
+      assert(Number.isFinite(gap) && gap > 0,
+        "header missing horizontal column gap at " + viewport.width + "x" + viewport.height + (live ? " live" : " static"));
+    }
+    root.classList.remove("live");
+    assert.equal(read(clock, ["display"]), "none",
+      "decorative #clock must be hidden in static mode at " + viewport.width + "x" + viewport.height);
+    if (viewport.width <= 640) {
+      root.classList.add("live");
+      assert.equal(read(clock, ["display"]), "none",
+        "decorative #clock must be hidden at narrow width " + viewport.width + "x" + viewport.height);
+      root.classList.remove("live");
+    }
+    for (const code of installCodes) {
+      const tabindex = code.getAttribute("tabindex");
+      const focusable = tabindex !== null && Number.isInteger(Number(tabindex)) && Number(tabindex) >= 0;
+      const whiteSpace = read(code, ["white-space"]) ?? "normal";
+      const overflowWrap = read(code, ["overflow-wrap", "word-wrap"]) ?? "normal";
+      if (!focusable) {
+        assert(whiteSpace !== "nowrap" && whiteSpace !== "pre",
+          "unfocusable install code must wrap at " + viewport.width + "x" + viewport.height + ": " + code.textContent);
+        assert(["anywhere", "break-word"].includes(overflowWrap),
+          "unfocusable install code must allow word breaking at " + viewport.width + "x" + viewport.height + ": " + code.textContent);
       }
     }
   }
@@ -664,7 +717,7 @@ function validateShareCard(root, document, elements) {
   }
 }
 
-function validateCss(root, elements) {
+function validateCss(root, document, elements) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
   const { blocks, urls } = parseCss(css);
@@ -681,6 +734,7 @@ function validateCss(root, elements) {
     .map((element) => element.getAttribute("href")));
   validateContrast(blocks, elements);
   validateStaticVisibility(blocks, elements);
+  validateReflow(blocks, document);
 }
 
 function siteFile(root, pathname) {
@@ -857,8 +911,9 @@ function startApp({ html, appSource }, { viewport = VIEWPORTS[0], reducedMotion 
 }
 
 async function validateModeSwitch(source) {
-  const portrait = { width: 390, height: 844 };
+  const portrait = { width: 768, height: 1024 };
   const landscape = { width: 844, height: 390 };
+  const narrow = { width: 320, height: 568 };
   const staticApp = startApp(source, { viewport: landscape });
   const staticSnapshot = snapshot(staticApp.elements);
   const staticPhase = staticApp.document.querySelector("#phase").getAttribute("d");
@@ -923,6 +978,11 @@ async function validateModeSwitch(source) {
   assertStill("rotating to short landscape");
   app.updateMedia({ viewport: portrait });
   assertLive("rotating back to portrait");
+  queueFrameInFullLiveState();
+  app.updateMedia({ viewport: narrow });
+  assertStill("resizing to narrow width");
+  app.updateMedia({ viewport: portrait });
+  assertLive("resizing back to wide portrait");
   queueFrameInFullLiveState();
   app.updateMedia({ reducedMotion: true });
   assertStill("enabling reduced motion");
@@ -1064,7 +1124,7 @@ async function validateSite(directory) {
   assert(document.body, "missing document body");
   assert(!document.documentElement.classList.contains("live"), "the page must start static, without JavaScript");
   validateLandmarks(document, elements);
-  validateCss(root, elements);
+  validateCss(root, document, elements);
   validateShareCard(root, document, elements);
   const appFile = siteFile(root, "/app.js");
   validateReferences(root, document, elements, appFile);
