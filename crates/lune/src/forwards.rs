@@ -362,9 +362,6 @@ impl ForwardsModal {
             return Keyed::Nothing;
         }
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         match key.code {
             KeyCode::Esc => return Keyed::Close,
             KeyCode::Char('c') if ctrl => return Keyed::Close,
@@ -415,67 +412,11 @@ impl ForwardsModal {
                     token,
                 };
             }
-            KeyCode::Left if plain => {
-                let _ = self.input.move_left();
-                return Keyed::Nothing;
-            }
-            KeyCode::Right if plain => {
-                let _ = self.input.move_right();
-                return Keyed::Nothing;
-            }
-            KeyCode::Home if plain => {
-                let _ = self.input.move_home();
-                return Keyed::Nothing;
-            }
-            KeyCode::End if plain => {
-                let _ = self.input.move_end();
-                return Keyed::Nothing;
-            }
-            KeyCode::Char('a') if ctrl => {
-                let _ = self.input.move_home();
-                return Keyed::Nothing;
-            }
-            KeyCode::Char('e') if ctrl => {
-                let _ = self.input.move_end();
-                return Keyed::Nothing;
-            }
-            KeyCode::Backspace if plain || ctrl => {
-                if self.input.backspace() {
+            _ => {
+                if self.input.edit(key) {
                     self.cursor = 0;
                 }
-                return Keyed::Nothing;
             }
-            KeyCode::Delete if plain => {
-                if self.input.delete() {
-                    self.cursor = 0;
-                }
-                return Keyed::Nothing;
-            }
-            KeyCode::Char('u') if ctrl => {
-                if self.input.delete_to_start() {
-                    self.cursor = 0;
-                }
-                return Keyed::Nothing;
-            }
-            KeyCode::Char('k') if ctrl => {
-                if self.input.delete_to_end() {
-                    self.cursor = 0;
-                }
-                return Keyed::Nothing;
-            }
-            KeyCode::Char('w') if ctrl => {
-                if self.input.delete_word_backward() {
-                    self.cursor = 0;
-                }
-                return Keyed::Nothing;
-            }
-            KeyCode::Char(ch) if plain && !ch.is_control() => {
-                if self.input.insert(ch) {
-                    self.cursor = 0;
-                }
-                return Keyed::Nothing;
-            }
-            _ => {}
         }
         Keyed::Nothing
     }

@@ -2053,9 +2053,10 @@ impl Prompt {
     }
 
     pub fn paste(&mut self, text: &str) {
-        let _ = self.typed.insert_str(text);
-        self.wrong = None;
-        self.retyped();
+        if self.typed.insert_str(text) {
+            self.wrong = None;
+            self.retyped();
+        }
     }
 
     fn retyped(&mut self) {
@@ -2107,8 +2108,8 @@ impl Prompt {
     }
 
     #[must_use]
-    pub fn typed_line(&self) -> &SingleLine<TYPED_BYTES_MAX> {
-        &self.typed
+    pub fn typed_row(&self, width: usize) -> (Line<'static>, u16) {
+        typed_row(&self.typed, width)
     }
 
     #[must_use]
@@ -2431,23 +2432,17 @@ impl ProjectQuery {
 
     #[must_use]
     pub fn edit(&mut self, key: &KeyEvent) -> QueryKey {
-        let result = match type_key(key, &mut self.0) {
+        match type_key(key, &mut self.0) {
             Typed::Close => QueryKey::Close,
             Typed::Back => QueryKey::Back,
-            Typed::Typing { changed } => {
-                if changed {
-                    QueryKey::Changed
-                } else {
-                    QueryKey::Unchanged
-                }
-            }
-            Typed::Enter => QueryKey::Unchanged,
-        };
-        assert!(
-            self.0.as_str().len() <= PROJECT_QUERY_BYTES_MAX,
-            "edited project query stays within PROJECT_QUERY_BYTES_MAX"
-        );
-        result
+            Typed::Typing { changed: true } => QueryKey::Changed,
+            Typed::Typing { changed: false } | Typed::Enter => QueryKey::Unchanged,
+        }
+    }
+
+    #[must_use]
+    pub fn row(&self, width: usize) -> (Line<'static>, u16) {
+        typed_row(&self.0, width)
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -2479,62 +2474,27 @@ fn moves(key: &KeyEvent) -> Option<isize> {
 }
 
 fn type_key<const BYTES_MAX: usize>(key: &KeyEvent, typed: &mut SingleLine<BYTES_MAX>) -> Typed {
-    let ctrl = key.modifiers == KeyModifiers::CONTROL;
-    if key.code == KeyCode::Char('c') && ctrl {
-        return Typed::Close;
-    }
-    if ctrl {
-        let changed = match key.code {
-            KeyCode::Backspace => typed.backspace(),
-            KeyCode::Char('a') => {
-                let _ = typed.move_home();
-                false
-            }
-            KeyCode::Char('e') => {
-                let _ = typed.move_end();
-                false
-            }
-            KeyCode::Char('u') => typed.delete_to_start(),
-            KeyCode::Char('k') => typed.delete_to_end(),
-            KeyCode::Char('w') => typed.delete_word_backward(),
-            _ => false,
-        };
-        return Typed::Typing { changed };
-    }
-    if !bare(key) {
-        return Typed::Typing { changed: false };
-    }
     match key.code {
-        KeyCode::Esc => Typed::Back,
-        KeyCode::Enter => Typed::Enter,
-        KeyCode::Backspace if typed.is_empty() => Typed::Back,
-        KeyCode::Backspace => Typed::Typing {
-            changed: typed.backspace(),
+        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => Typed::Close,
+        KeyCode::Esc if bare(key) => Typed::Back,
+        KeyCode::Enter if bare(key) => Typed::Enter,
+        KeyCode::Backspace if bare(key) && typed.is_empty() => Typed::Back,
+        _ => Typed::Typing {
+            changed: typed.edit(key),
         },
-        KeyCode::Delete => Typed::Typing {
-            changed: typed.delete(),
-        },
-        KeyCode::Left => {
-            let _ = typed.move_left();
-            Typed::Typing { changed: false }
-        }
-        KeyCode::Right => {
-            let _ = typed.move_right();
-            Typed::Typing { changed: false }
-        }
-        KeyCode::Home => {
-            let _ = typed.move_home();
-            Typed::Typing { changed: false }
-        }
-        KeyCode::End => {
-            let _ = typed.move_end();
-            Typed::Typing { changed: false }
-        }
-        KeyCode::Char(c) => Typed::Typing {
-            changed: typed.insert(c),
-        },
-        _ => Typed::Typing { changed: false },
     }
+}
+
+fn typed_row<const BYTES_MAX: usize>(
+    typed: &SingleLine<BYTES_MAX>,
+    width: usize,
+) -> (Line<'static>, u16) {
+    let viewport = typed.viewport(width.saturating_sub(1));
+    let row = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(viewport.text.to_owned(), Style::new().fg(ACCENT)),
+    ]);
+    (row, viewport.cursor_col.saturating_add(1))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6068,10 +6028,7 @@ impl InteractiveMenu {
                 }
             },
             InteractiveStage::Typing { mut keys, prompt } => {
-                if key.code == KeyCode::Backspace
-                    && (bare(key) || key.modifiers == KeyModifiers::CONTROL)
-                    && prompt.typed().is_empty()
-                {
+                if key.code == KeyCode::Backspace && prompt.typed().is_empty() {
                     return stays(
                         InteractiveStage::Typing { keys, prompt },
                         InteractiveWants::Nothing,
@@ -6566,12 +6523,7 @@ impl InteractiveMenu {
                 )
             }
             InteractiveStage::Typing { keys, prompt } => {
-                let viewport = prompt.typed_line().viewport(width.saturating_sub(1));
-                let col = 1u16.saturating_add(viewport.cursor_col);
-                let query_line = Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(viewport.text.to_owned(), Style::new().fg(ACCENT)),
-                ]);
+                let (query_line, col) = prompt.typed_row(width);
                 text_cursor = Some((0, col));
                 let mut body = vec![query_line];
                 let harness_error = prompt.harness_error(keys.agent.harness());
@@ -9467,10 +9419,9 @@ mod tests {
 
         let (menu, _) = stays(opened(whole.clone(), Some('s')));
         let (menu, _) = stays(menu.key(&char('l')));
-        let back = KeyEvent::from(KeyCode::Backspace);
-        let (menu, _) = stays(menu.key(&back));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
         assert!(title(&menu).contains(" lune/card "), "{}", title(&menu));
-        let (menu, _) = stays(menu.key(&back));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         assert!(title(&menu).contains(" lune/main "), "{}", title(&menu));
         assert_eq!(menu.context(), &whole);
     }
@@ -15141,16 +15092,16 @@ mod tests {
         prompt = step(prompt, &left, &mut agent);
         prompt = step(prompt, &char('a'), &mut agent);
         assert_eq!(prompt.typed(), "feat/branch");
-        assert_eq!(prompt.typed_line().cursor(), 8);
+        assert_eq!(prompt.typed_row(40).1, 9);
 
         prompt = step(prompt, &home, &mut agent);
-        assert_eq!(prompt.typed_line().cursor(), 0);
+        assert_eq!(prompt.typed_row(40).1, 1);
         prompt = step(prompt, &bs, &mut agent);
         assert_eq!(prompt.typed(), "feat/branch");
         prompt = step(prompt, &right, &mut agent);
-        assert_eq!(prompt.typed_line().cursor(), 1);
+        assert_eq!(prompt.typed_row(40).1, 2);
         prompt = step(prompt, &end, &mut agent);
-        assert_eq!(prompt.typed_line().cursor(), 11);
+        assert_eq!(prompt.typed_row(40).1, 12);
 
         let (menu, _) = stays(opened(view_row(), Some('m')));
         let (menu, _) = stays(menu.key(&char('a')));
@@ -15165,6 +15116,22 @@ mod tests {
         let (lines_home, _, _, cursor_home) = menu.lines(10, 6, SpinnerFrame::REST);
         assert_eq!(text(&lines_home)[1], " abcdefghi");
         assert_eq!(cursor_home, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_paste_that_adds_nothing_keeps_what_is_wrong_on_screen() {
+        let prompt = Prompt::branch(ProjectRow::new("alpha", 7));
+        let mut agent = PICKED;
+        let Prompted::Typing(mut prompt) =
+            prompt.key(&KeyCode::Enter.into(), &Machine::Local, &mut agent)
+        else {
+            panic!("a branch with no name keeps the prompt open");
+        };
+        assert!(matches!(prompt.says(), Says::Wrong(_)));
+        prompt.paste("\n");
+        assert!(matches!(prompt.says(), Says::Wrong(_)));
+        prompt.paste("x");
+        assert!(matches!(prompt.says(), Says::Hint(_)));
     }
 
     fn full_diff_panel() -> ActivePane {

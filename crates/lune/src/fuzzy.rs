@@ -1,7 +1,12 @@
 use std::cell::RefCell;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use frizbee::{Config, Matcher, Scoring};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation as _;
+
+use crate::cursor::Field;
+use crate::menu;
+use crate::sweep::cells;
 
 pub type Score = u16;
 
@@ -18,10 +23,7 @@ pub struct SingleLineViewport<'a> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SingleLine<const BYTES_MAX: usize> {
-    text: String,
-    cursor: usize,
-}
+pub struct SingleLine<const BYTES_MAX: usize>(Field<String>);
 
 impl<const BYTES_MAX: usize> SingleLine<BYTES_MAX> {
     const CHECK: () = assert!(BYTES_MAX > 0);
@@ -30,306 +32,118 @@ impl<const BYTES_MAX: usize> SingleLine<BYTES_MAX> {
     #[must_use]
     pub fn new() -> Self {
         let () = Self::CHECK;
-        Self {
-            text: String::new(),
-            cursor: 0,
-        }
-    }
-
-    fn assert_invariants(&self) {
-        assert!(self.text.len() <= BYTES_MAX);
-        assert!(self.cursor <= self.text.len());
-        assert!(self.text.is_char_boundary(self.cursor));
-    }
-
-    fn prev_char_boundary(&self, at: usize) -> usize {
-        assert!(at <= self.text.len());
-        assert!(self.text.is_char_boundary(at));
-        self.text[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(idx, _)| idx)
-    }
-
-    fn next_char_boundary(&self, at: usize) -> usize {
-        assert!(at <= self.text.len());
-        assert!(self.text.is_char_boundary(at));
-        self.text[at..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |c| at + c.len_utf8())
+        Self(Field::default())
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    #[must_use]
-    pub fn cursor(&self) -> usize {
-        self.cursor
+        self.0.as_str()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.0.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
-        self.assert_invariants();
+        self.0 = Field::default();
     }
 
     pub fn push(&mut self, c: char) -> bool {
-        let () = Self::CHECK;
-        if c.is_control() || self.text.len().saturating_add(c.len_utf8()) > BYTES_MAX {
-            self.assert_invariants();
-            return false;
-        }
-        self.text.push(c);
-        self.cursor = self.text.len();
-        self.assert_invariants();
-        true
+        self.0.move_end();
+        self.insert(c)
     }
 
     pub fn push_str(&mut self, text: &str) -> bool {
-        let () = Self::CHECK;
-        let before = self.text.len();
-        for c in text.chars().take(Self::PASTE_CHARS_MAX) {
-            if c.is_control() {
-                continue;
-            }
-            if self.text.len().saturating_add(c.len_utf8()) > BYTES_MAX {
-                break;
-            }
-            self.text.push(c);
-        }
-        let changed = self.text.len() != before;
-        if changed {
-            self.cursor = self.text.len();
-        }
-        self.assert_invariants();
-        changed
+        self.0.move_end();
+        self.insert_str(text)
     }
 
     pub fn pop(&mut self) -> bool {
-        let popped = self.text.pop().is_some();
-        if popped {
-            self.cursor = self.cursor.min(self.text.len());
-        }
-        self.assert_invariants();
-        popped
+        self.0.move_end();
+        self.0.backspace()
     }
 
-    pub fn insert(&mut self, c: char) -> bool {
-        let () = Self::CHECK;
-        self.assert_invariants();
-        if c.is_control() || self.text.len().saturating_add(c.len_utf8()) > BYTES_MAX {
-            return false;
-        }
-        self.text.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-        self.assert_invariants();
-        true
+    fn insert(&mut self, c: char) -> bool {
+        self.insert_str(c.encode_utf8(&mut [0; 4]))
     }
 
     pub fn insert_str(&mut self, text: &str) -> bool {
         let () = Self::CHECK;
-        self.assert_invariants();
-        let room = BYTES_MAX.saturating_sub(self.text.len());
-        let mut chunk = String::new();
+        let room = BYTES_MAX - self.as_str().len();
+        let mut fitting = String::new();
         for c in text.chars().take(Self::PASTE_CHARS_MAX) {
             if c.is_control() {
                 continue;
             }
-            if chunk.len().saturating_add(c.len_utf8()) > room {
+            if fitting.len() + c.len_utf8() > room {
                 break;
             }
-            chunk.push(c);
+            fitting.push(c);
         }
-        if chunk.is_empty() {
-            return false;
-        }
-        self.text.insert_str(self.cursor, &chunk);
-        self.cursor += chunk.len();
-        self.assert_invariants();
-        true
+        let changed = self.0.insert_str(&fitting);
+        assert!(self.as_str().len() <= BYTES_MAX);
+        changed
     }
 
-    pub fn backspace(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == 0 {
-            return false;
+    pub fn edit(&mut self, key: &KeyEvent) -> bool {
+        let bare = menu::bare(key);
+        let control = key.modifiers == KeyModifiers::CONTROL;
+        match key.code {
+            KeyCode::Left if bare => self.0.move_left(),
+            KeyCode::Right if bare => self.0.move_right(),
+            KeyCode::Home if bare => self.0.move_home(),
+            KeyCode::End if bare => self.0.move_end(),
+            KeyCode::Char('a') if control => self.0.move_home(),
+            KeyCode::Char('e') if control => self.0.move_end(),
+            KeyCode::Backspace => return self.0.backspace(),
+            KeyCode::Delete if bare => return self.0.delete(),
+            KeyCode::Char('u') if control => return self.0.delete_to_line_start(),
+            KeyCode::Char('k') if control => return self.0.delete_to_line_end(),
+            KeyCode::Char('w') if control => return self.0.delete_prev_word(),
+            KeyCode::Char(c) if bare => return self.insert(c),
+            _ => {}
         }
-        let prev = self.prev_char_boundary(self.cursor);
-        assert!(prev < self.cursor);
-        self.text.drain(prev..self.cursor);
-        self.cursor = prev;
-        self.assert_invariants();
-        true
-    }
-
-    pub fn delete(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == self.text.len() {
-            return false;
-        }
-        let next = self.next_char_boundary(self.cursor);
-        assert!(next > self.cursor);
-        self.text.drain(self.cursor..next);
-        self.assert_invariants();
-        true
-    }
-
-    pub fn move_left(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor = self.prev_char_boundary(self.cursor);
-        self.assert_invariants();
-        true
-    }
-
-    pub fn move_right(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == self.text.len() {
-            return false;
-        }
-        self.cursor = self.next_char_boundary(self.cursor);
-        self.assert_invariants();
-        true
-    }
-
-    pub fn move_home(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor = 0;
-        self.assert_invariants();
-        true
-    }
-
-    pub fn move_end(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == self.text.len() {
-            return false;
-        }
-        self.cursor = self.text.len();
-        self.assert_invariants();
-        true
-    }
-
-    pub fn delete_to_start(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == 0 {
-            return false;
-        }
-        self.text.drain(..self.cursor);
-        self.cursor = 0;
-        self.assert_invariants();
-        true
-    }
-
-    pub fn delete_to_end(&mut self) -> bool {
-        self.assert_invariants();
-        if self.cursor == self.text.len() {
-            return false;
-        }
-        self.text.truncate(self.cursor);
-        self.assert_invariants();
-        true
-    }
-
-    pub fn delete_word_backward(&mut self) -> bool {
-        self.assert_invariants();
-        let mut at = self.cursor;
-        while at > 0 {
-            let prev = self.prev_char_boundary(at);
-            assert!(prev < at);
-            let ch = self.text[prev..at].chars().next().unwrap_or(' ');
-            if !ch.is_whitespace() {
-                break;
-            }
-            at = prev;
-        }
-        while at > 0 {
-            let prev = self.prev_char_boundary(at);
-            assert!(prev < at);
-            let ch = self.text[prev..at].chars().next().unwrap_or(' ');
-            if ch.is_whitespace() {
-                break;
-            }
-            at = prev;
-        }
-        if at == self.cursor {
-            return false;
-        }
-        self.text.drain(at..self.cursor);
-        self.cursor = at;
-        self.assert_invariants();
-        true
+        false
     }
 
     #[must_use]
     pub fn viewport(&self, width: usize) -> SingleLineViewport<'_> {
-        self.assert_invariants();
-        if width == 0 {
-            return SingleLineViewport {
-                text: "",
-                cursor_col: 0,
-            };
-        }
-        let char_width = |c: char| UnicodeWidthChar::width(c).unwrap_or(0);
-        let cursor_char_width = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map_or(1, char_width)
-            .max(1)
-            .min(width);
-        let max_before = width - cursor_char_width;
+        let (before, after) = self.0.split_at_cursor();
+        let under_cursor = after.graphemes(true).next().map_or(1, cells).max(1);
+        let room = width.saturating_sub(under_cursor);
 
-        let mut start = 0;
-        let mut before_width: usize = self.text[..self.cursor].chars().map(char_width).sum();
-        if before_width > max_before {
-            for (idx, c) in self.text[..self.cursor].char_indices() {
-                start = idx + c.len_utf8();
-                before_width -= char_width(c);
-                if before_width <= max_before {
-                    break;
-                }
-            }
-        }
-        assert!(self.text.is_char_boundary(start));
-        assert!(start <= self.cursor);
-        assert!(before_width <= max_before);
-
-        let mut end = start;
-        let mut shown_width = 0;
-        for (rel, c) in self.text[start..].char_indices() {
-            let cw = char_width(c);
-            if shown_width + cw > width {
+        let mut start = before.len();
+        let mut cursor_col = 0;
+        for (at, grapheme) in before.grapheme_indices(true).rev() {
+            let col = cursor_col + cells(grapheme);
+            if col > room {
                 break;
             }
-            shown_width += cw;
-            end = start + rel + c.len_utf8();
+            start = at;
+            cursor_col = col;
         }
-        assert!(self.text.is_char_boundary(end));
-        assert!(end >= start);
-        assert!(shown_width <= width);
+
+        let mut end = before.len();
+        let mut shown = cursor_col;
+        for grapheme in after.graphemes(true) {
+            shown += cells(grapheme);
+            if shown > width {
+                break;
+            }
+            end += grapheme.len();
+        }
 
         SingleLineViewport {
-            text: &self.text[start..end],
-            cursor_col: u16::try_from(before_width).unwrap_or(u16::MAX),
+            text: &self.as_str()[start..end],
+            cursor_col: u16::try_from(cursor_col).unwrap_or(u16::MAX),
         }
     }
 }
 
 impl<const BYTES_MAX: usize> std::fmt::Display for SingleLine<BYTES_MAX> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
+        f.write_str(self.as_str())
     }
 }
 
@@ -485,178 +299,112 @@ mod tests {
         assert_eq!(anywhere.score("review"), anywhere.score("docs (Review:4)"));
     }
 
-    #[test]
-    fn single_line_supports_cursor_movement_and_mid_line_editing() {
-        let mut line = SingleLine::<64>::new();
-        assert_eq!(line.as_str(), "");
-        assert_eq!(line.cursor(), 0);
-        assert!(!line.backspace());
-        assert!(!line.delete());
-        assert!(!line.move_left());
-        assert!(!line.move_right());
-        assert!(!line.move_home());
-        assert!(!line.move_end());
+    fn line<const BYTES_MAX: usize>(before: &str, after: &str) -> SingleLine<BYTES_MAX> {
+        let mut line = SingleLine::new();
+        assert!(line.is_empty() && line.insert_str(after) != after.is_empty());
+        line.edit(&KeyEvent::from(KeyCode::Home));
+        assert_ne!(line.insert_str(before), before.is_empty());
+        assert_eq!(line.0.split_at_cursor(), (before, after));
+        line
+    }
 
-        assert!(line.insert_str("ac"));
-        assert_eq!(line.as_str(), "ac");
-        assert_eq!(line.cursor(), 2);
-
-        assert!(line.move_left());
-        assert_eq!(line.cursor(), 1);
-        assert!(line.insert('b'));
-        assert_eq!(line.as_str(), "abc");
-        assert_eq!(line.cursor(), 2);
-
-        assert!(line.move_home());
-        assert_eq!(line.cursor(), 0);
-        assert!(line.insert('!'));
-        assert_eq!(line.as_str(), "!abc");
-        assert_eq!(line.cursor(), 1);
-
-        assert!(line.delete());
-        assert_eq!(line.as_str(), "!bc");
-        assert_eq!(line.cursor(), 1);
-
-        assert!(line.move_right());
-        assert_eq!(line.cursor(), 2);
-        assert!(line.backspace());
-        assert_eq!(line.as_str(), "!c");
-        assert_eq!(line.cursor(), 1);
-
-        assert!(line.move_end());
-        assert_eq!(line.cursor(), 2);
-        assert!(line.insert_str("de\n\tf"));
-        assert_eq!(line.as_str(), "!cdef");
-        assert_eq!(line.cursor(), 5);
+    fn control(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
     #[test]
-    fn single_line_supports_line_and_word_deletions() {
-        let mut line = SingleLine::<64>::new();
-        assert!(line.insert_str("one two   three four"));
-        assert!(line.move_left());
-        assert!(line.move_left());
-        assert!(line.move_left());
-        assert!(line.move_left());
-        assert_eq!(line.cursor(), 16);
-
-        assert!(line.delete_to_end());
-        assert_eq!(line.as_str(), "one two   three ");
-        assert_eq!(line.cursor(), 16);
-        assert!(!line.delete_to_end());
-
-        assert!(line.delete_word_backward());
-        assert_eq!(line.as_str(), "one two   ");
-        assert_eq!(line.cursor(), 10);
-
-        assert!(line.delete_word_backward());
-        assert_eq!(line.as_str(), "one ");
-        assert_eq!(line.cursor(), 4);
-
-        assert!(line.insert_str("tail"));
-        assert!(line.move_left());
-        assert!(line.move_left());
-        assert!(line.delete_to_start());
-        assert_eq!(line.as_str(), "il");
-        assert_eq!(line.cursor(), 0);
-        assert!(!line.delete_to_start());
-        assert!(!line.delete_word_backward());
+    fn single_line_keys_edit_at_the_cursor_and_report_only_changed_text() {
+        let (left, right) = (KeyCode::Left.into(), KeyCode::Right.into());
+        let (home, end) = (KeyCode::Home.into(), KeyCode::End.into());
+        let (backspace, delete) = (KeyCode::Backspace.into(), KeyCode::Delete.into());
+        let alt_backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+        let super_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER);
+        let cases: [(KeyEvent, (&str, &str), bool); 16] = [
+            (left, ("one tw", "o six"), false),
+            (right, ("one two ", "six"), false),
+            (home, ("", "one two six"), false),
+            (control('a'), ("", "one two six"), false),
+            (end, ("one two six", ""), false),
+            (control('e'), ("one two six", ""), false),
+            (backspace, ("one tw", " six"), true),
+            (alt_backspace, ("one tw", " six"), true),
+            (delete, ("one two", "six"), true),
+            (control('u'), ("", " six"), true),
+            (control('k'), ("one two", ""), true),
+            (control('w'), ("one ", " six"), true),
+            (KeyCode::Char('!').into(), ("one two!", " six"), true),
+            (KeyCode::Char('\n').into(), ("one two", " six"), false),
+            (super_k, ("one two", " six"), false),
+            (KeyCode::Up.into(), ("one two", " six"), false),
+        ];
+        for (key, split, changed) in cases {
+            let mut line = line::<64>("one two", " six");
+            assert_eq!(line.edit(&key), changed, "{key:?}");
+            assert_eq!(line.0.split_at_cursor(), split, "{key:?}");
+        }
+        for key in [left, home, backspace, control('u'), control('w')] {
+            let mut line = line::<64>("", "one");
+            assert!(!line.edit(&key), "{key:?}");
+            assert_eq!(line.0.split_at_cursor(), ("", "one"), "{key:?}");
+        }
+        for key in [right, end, delete, control('k')] {
+            let mut line = line::<64>("one", "");
+            assert!(!line.edit(&key), "{key:?}");
+            assert_eq!(line.0.split_at_cursor(), ("one", ""), "{key:?}");
+        }
     }
 
     #[test]
-    fn single_line_respects_utf8_boundaries_and_byte_limits() {
-        let mut line = SingleLine::<6>::new();
-        assert!(line.insert_str("aéb"));
-        assert_eq!(line.as_str(), "aéb");
-        assert_eq!(line.cursor(), 4);
-
-        assert!(line.move_left());
-        assert_eq!(line.cursor(), 3);
-        assert!(line.move_left());
-        assert_eq!(line.cursor(), 1);
-
-        assert!(!line.insert('\n'));
-        assert!(line.insert('é'));
-        assert_eq!(line.as_str(), "aééb");
-        assert_eq!(line.cursor(), 3);
-
-        assert!(!line.insert('x'));
-        assert!(!line.insert_str("xy"));
-        assert_eq!(line.as_str(), "aééb");
-
-        assert!(line.delete());
-        assert_eq!(line.as_str(), "aéb");
-        assert_eq!(line.cursor(), 3);
-
-        assert!(line.backspace());
-        assert_eq!(line.as_str(), "ab");
-        assert_eq!(line.cursor(), 1);
+    fn single_line_inserts_stay_on_one_line_and_within_its_bytes() {
+        let mut line = line::<6>("a", "b");
+        assert!(line.insert_str("\né\t"));
+        assert_eq!(line.0.split_at_cursor(), ("aé", "b"));
+        assert!(!line.insert_str("\n\t"));
+        assert!(line.insert_str("céd"));
+        assert_eq!(line.0.split_at_cursor(), ("aéc", "b"));
+        assert!(line.edit(&KeyCode::Char('d').into()));
+        assert!(!line.edit(&KeyCode::Char('e').into()));
+        assert!(!line.insert_str("e"));
+        assert_eq!(line.0.split_at_cursor(), ("aécd", "b"));
     }
 
     #[test]
-    fn single_line_viewport_scrolls_horizontally_and_handles_wide_chars() {
-        let mut line = SingleLine::<64>::new();
-        assert_eq!(
-            line.viewport(0),
-            SingleLineViewport {
-                text: "",
-                cursor_col: 0,
-            }
-        );
-        assert!(line.insert_str("0123456789"));
-        assert_eq!(
-            line.viewport(5),
-            SingleLineViewport {
-                text: "6789",
-                cursor_col: 4,
-            }
-        );
+    fn single_line_appends_and_pops_at_its_end_wherever_the_cursor_is() {
+        let mut line = line::<64>("a", "b");
+        assert!(line.push('c'));
+        assert_eq!(line.0.split_at_cursor(), ("abc", ""));
+        line.edit(&KeyCode::Home.into());
+        assert!(line.push_str("de"));
+        assert_eq!(line.0.split_at_cursor(), ("abcde", ""));
+        line.edit(&KeyCode::Home.into());
+        assert!(line.pop());
+        assert_eq!(line.0.split_at_cursor(), ("abcd", ""));
+    }
 
-        assert!(line.move_left());
-        assert_eq!(
-            line.viewport(5),
-            SingleLineViewport {
-                text: "56789",
-                cursor_col: 4,
-            }
-        );
-
-        assert!(line.move_home());
-        assert_eq!(
-            line.viewport(5),
-            SingleLineViewport {
-                text: "01234",
-                cursor_col: 0,
-            }
-        );
-
-        assert!(line.move_right());
-        assert!(line.move_right());
-        assert_eq!(
-            line.viewport(5),
-            SingleLineViewport {
-                text: "01234",
-                cursor_col: 2,
-            }
-        );
-
-        let mut wide = SingleLine::<64>::new();
-        assert!(wide.insert_str("a中中b"));
-        assert_eq!(
-            wide.viewport(5),
-            SingleLineViewport {
-                text: "中b",
-                cursor_col: 3,
-            }
-        );
-        assert!(wide.move_left());
-        assert!(wide.move_left());
-        assert_eq!(
-            wide.viewport(5),
-            SingleLineViewport {
-                text: "a中中",
-                cursor_col: 3,
-            }
-        );
+    #[test]
+    fn single_line_viewport_keeps_the_cursor_in_view() {
+        let cases = [
+            (("", ""), 0, "", 0),
+            (("ab", "c"), 0, "", 0),
+            (("0123456789", ""), 5, "6789", 4),
+            (("012345678", "9"), 5, "56789", 4),
+            (("", "0123456789"), 5, "01234", 0),
+            (("01", "23456789"), 5, "01234", 2),
+            (("a中中b", ""), 5, "中b", 3),
+            (("a中", "中b"), 5, "a中中", 3),
+            (("", "中"), 1, "", 0),
+            (("a", "👩\u{200d}💻b"), 4, "a👩\u{200d}💻b", 1),
+            (("a👩\u{200d}💻", "b"), 4, "a👩\u{200d}💻b", 3),
+            (("a👩\u{200d}💻", "bc"), 3, "👩\u{200d}💻b", 2),
+            (("❤\u{fe0f}", ""), 4, "❤\u{fe0f}", 2),
+            (("cafe\u{301}", "s"), 8, "cafe\u{301}s", 4),
+        ];
+        for ((before, after), width, text, cursor_col) in cases {
+            assert_eq!(
+                line::<64>(before, after).viewport(width),
+                SingleLineViewport { text, cursor_col },
+                "{before:?} | {after:?} at {width}"
+            );
+        }
     }
 }
