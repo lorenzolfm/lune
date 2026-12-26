@@ -3426,7 +3426,11 @@ impl Projects {
         let folder = match held {
             View::Welcome(_) => self.folder_of(held_in.id()),
             View::Terminal(step) if step.role().is_none() => self.folder_of(held_in.id()),
-            View::Terminal(_) | View::Review(_) | View::Findings(_) | View::Dashboard(_) => {
+            View::Terminal(_)
+            | View::Review(_)
+            | View::Findings(_)
+            | View::Dashboard(_)
+            | View::File { .. } => {
                 return Err(format!("view {view} cannot show a ship's log"));
             }
         };
@@ -4306,7 +4310,7 @@ mod tests {
         assert_eq!(log.id().view(), held);
         assert_eq!(log.folder(), &dir("/w/lune/topic"));
         assert_eq!(parse(&written(&logged)).unwrap(), logged);
-        let earlier = written(&logged).replace("\"version\": 21", "\"version\": 19");
+        let earlier = written(&logged).replace("\"version\": 22", "\"version\": 19");
         assert!(parse(&earlier).unwrap_err().contains("no ship's log"));
         for refused in [held, terminal_view(101).view(), terminal_view(999).view()] {
             assert!(change(&logged, turn(refused)).is_err());

@@ -15,6 +15,8 @@ mod codex;
 #[cfg(test)]
 mod demand;
 #[cfg(test)]
+mod files;
+#[cfg(test)]
 mod flows;
 #[cfg(test)]
 mod folder;

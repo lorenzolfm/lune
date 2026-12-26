@@ -22,6 +22,7 @@ use lune_domain::projects::{
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_protocol::diff::RelativePath;
 use lune_protocol::folder::Claimant;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
@@ -70,25 +71,28 @@ use crate::api::{
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
     ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
-    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest, ListWorktreeFilesResponse,
+    MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest, MoveFlowResponse,
+    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
     OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
     PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
     PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
-    SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest, SetFlowHoldResponse,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse,
-    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
-    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    ReadWorktreeFileRequest, ReadWorktreeFileResponse, RebaseRequest, RebaseResponse,
+    ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
+    SayRequest, SearchSessionsRequest, SearchSessionsResponse, SendInputRequest,
+    SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse,
+    SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest, ShowResponse, StartFlowRequest,
+    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest,
+    UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
+use crate::files::{self, FileReadError};
 use crate::folder::{self, Refusal};
 use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
@@ -1254,6 +1258,75 @@ impl Daemon for Host {
             .await?
             .map_err(PreconditionFailed::new)?;
         Ok(Response::new(ListContentsResponse { listed }))
+    }
+
+    async fn list_worktree_files(
+        &self,
+        request: Request<ListWorktreeFilesRequest>,
+    ) -> Result<Response<ListWorktreeFilesResponse>, Status> {
+        let ListWorktreeFilesRequest { on, worktree } = request.into_inner();
+        let worktree =
+            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id(IdField::Worktree))?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_worktree_files(ListWorktreeFilesRequest {
+                    on: None,
+                    worktree: worktree.get(),
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let listed = blocking(move || -> Result<_, DaemonError> {
+            let Rooted { dir, .. } = worktree_folder(&layouts, worktree)?;
+            let out = files::list_worktree_files(&dir).map_err(PreconditionFailed::new)?;
+            Ok(out.into_api())
+        })
+        .await??;
+        Ok(Response::new(listed))
+    }
+
+    async fn read_worktree_file(
+        &self,
+        request: Request<ReadWorktreeFileRequest>,
+    ) -> Result<Response<ReadWorktreeFileResponse>, Status> {
+        let ReadWorktreeFileRequest {
+            on,
+            worktree,
+            path,
+            max_bytes,
+        } = request.into_inner();
+        let worktree =
+            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id(IdField::Worktree))?;
+        let path = RelativePath::parse(path)
+            .map_err(|why| InvalidRequest::field(RequestField::Path, why))?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .read_worktree_file(ReadWorktreeFileRequest {
+                    on: None,
+                    worktree: worktree.get(),
+                    path: path.into(),
+                    max_bytes,
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let read = blocking(move || -> Result<ReadWorktreeFileResponse, Status> {
+            let Rooted { dir, .. } = worktree_folder(&layouts, worktree).map_err(Status::from)?;
+            files::read_worktree_file(&dir, &path, max_bytes)
+                .map(files::ReadFileContent::into_api)
+                .map_err(|error| match error {
+                    FileReadError::OutsideRoot(why) | FileReadError::Denied(why) => {
+                        Status::permission_denied(why)
+                    }
+                    FileReadError::NotFound(why) => Status::not_found(why),
+                    FileReadError::NotAFile(why) | FileReadError::Io(why) => {
+                        Status::failed_precondition(why)
+                    }
+                })
+        })
+        .await
+        .map_err(Status::from)??;
+        Ok(Response::new(read))
     }
 
     async fn waiting(

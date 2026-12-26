@@ -23,6 +23,8 @@ service Daemon {
   rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
   rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
+  rpc ListWorktreeFiles(ListWorktreeFilesRequest) returns (ListWorktreeFilesResponse);
+  rpc ReadWorktreeFile(ReadWorktreeFileRequest) returns (ReadWorktreeFileResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc SearchSessions(SearchSessionsRequest) returns (SearchSessionsResponse);
@@ -1102,6 +1104,7 @@ message ListedView {
     google.protobuf.Empty review = 4;
     google.protobuf.Empty findings = 5;
     google.protobuf.Empty dashboard = 6;
+    google.protobuf.Empty file = 7;
   }
 }
 
@@ -1452,6 +1455,7 @@ message ShowRequest {
     google.protobuf.Empty dashboard = 19;
     OpenIn open_in = 20;
     google.protobuf.Empty take_size = 21;
+    File file = 22;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1485,6 +1489,10 @@ message ShowRequest {
   message OpenIn {
     string folder = 1;
     Opens opens = 2;
+  }
+
+  message File {
+    string path = 1;
   }
 
   message Focus {
@@ -1615,6 +1623,7 @@ message ShowResponse {
       Sleeping sleeping = 10;
       google.protobuf.Empty findings = 11;
       google.protobuf.Empty dashboard = 12;
+      File file = 13;
     }
     optional ShowRequest.Size phone_size = 9;
     reserved 8;
@@ -1622,6 +1631,10 @@ message ShowResponse {
 
     message Sleeping {
       Harness harness = 1;
+    }
+
+    message File {
+      string path = 1;
     }
   }
 
@@ -3328,4 +3341,39 @@ message ListAutomationRunsRequest {
 
 message ListAutomationRunsResponse {
   repeated AutomationRun runs = 1;
+}
+
+message ListWorktreeFilesRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+}
+
+message ListWorktreeFilesResponse {
+  repeated WorktreeFileEntry files = 1;
+  bool truncated = 2;
+}
+
+message WorktreeFileEntry {
+  string path = 1;
+  optional GitFileState status = 2;
+}
+
+message ReadWorktreeFileRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  string path = 3;
+  optional uint32 max_bytes = 4;
+}
+
+message ReadWorktreeFileResponse {
+  uint64 total_bytes = 1;
+  oneof body {
+    Text text = 2;
+    google.protobuf.Empty binary = 3;
+  }
+
+  message Text {
+    string content = 1;
+    bool truncated = 2;
+  }
 }

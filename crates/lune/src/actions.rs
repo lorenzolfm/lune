@@ -96,6 +96,8 @@ pub const SHRINK: Chord = (KeyCode::Char('-'), KeyModifiers::ALT);
 
 pub const PROJECTS: Chord = (KeyCode::Char('o'), KeyModifiers::SUPER);
 
+pub const QUICK_OPEN: Chord = (KeyCode::Char('p'), KeyModifiers::SUPER);
+
 pub const REVIVE: Chord = (KeyCode::Char('T'), KeyModifiers::SUPER);
 
 #[must_use]
@@ -289,6 +291,7 @@ pub enum Shortcut {
     Projects,
     Agents,
     History,
+    QuickOpen,
     ReadAloud,
     ControlAloud(aloud::Control),
     Dictate,
@@ -366,6 +369,7 @@ actions! {
     NewWelcome,
     UnreadTerminal,
     Worktrees,
+    QuickOpen,
     NewWorktree,
     NewWorktreeIn,
     OpenWorktree,
@@ -744,6 +748,14 @@ impl Action {
                 ChordScope::Anywhere,
                 "Switch",
                 &["finder", "jump", "pick"],
+            ),
+            Action::QuickOpen => sub_chord(
+                Domain::Worktree,
+                'f',
+                QUICK_OPEN,
+                ChordScope::Anywhere,
+                "Quick open file…",
+                &["files", "browse", "find", "view", "path"],
             ),
             Action::NewWorktree => {
                 sub(Domain::Worktree, 'n', "New…", &["branch", "create", "task"])
@@ -1641,6 +1653,7 @@ impl Action {
             Action::Projects => Some(Shortcut::Projects),
             Action::Agents => Some(Shortcut::Agents),
             Action::SessionHistory => Some(Shortcut::History),
+            Action::QuickOpen => Some(Shortcut::QuickOpen),
             Action::ReadAloud => Some(Shortcut::ReadAloud),
             Action::PauseAloud => Some(Shortcut::ControlAloud(Control::Toggle)),
             Action::StopAloud => Some(Shortcut::ControlAloud(Control::Stop)),

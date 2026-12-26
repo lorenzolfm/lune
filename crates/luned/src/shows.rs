@@ -7,6 +7,7 @@ use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Arranged, Dir, Opens, Size, ViewId, WorktreeId};
 use lune_domain::projects::{FRAME_CELLS, LAYOUT_VIEWS_MAX};
+use lune_protocol::diff::RelativePath;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
@@ -152,6 +153,7 @@ pub enum Found {
     Review,
     Findings,
     Dashboard,
+    File(RelativePath),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,7 +174,8 @@ impl View {
             | Found::Welcome
             | Found::Review
             | Found::Findings
-            | Found::Dashboard => None,
+            | Found::Dashboard
+            | Found::File(_) => None,
         }
     }
 
@@ -186,7 +189,8 @@ impl View {
             | Found::Welcome
             | Found::Review
             | Found::Findings
-            | Found::Dashboard => None,
+            | Found::Dashboard
+            | Found::File(_) => None,
         }
     }
 }
@@ -496,6 +500,9 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
                 Said::Review(()) => Found::Review,
                 Said::Findings(()) => Found::Findings,
                 Said::Dashboard(()) => Found::Dashboard,
+                Said::File(file) => Found::File(
+                    RelativePath::parse(file.path).map_err(|why| format!("view {id}: {why}"))?,
+                ),
                 Said::Key(_) => unreachable!("live terminal handled above"),
             }
         }
@@ -647,6 +654,7 @@ pub enum FocusAsked {
     Review,
     Findings,
     Dashboard,
+    File(RelativePath),
     Close(ViewId),
     Focus(ViewId),
     Step {
@@ -725,6 +733,7 @@ impl Outgoing {
                     FocusAsked::Review => Event::Review(()),
                     FocusAsked::Findings => Event::Findings(()),
                     FocusAsked::Dashboard => Event::Dashboard(()),
+                    FocusAsked::File(path) => Event::File(show_request::File { path: path.into() }),
                     FocusAsked::Close(view) => Event::Close(view.get()),
                     FocusAsked::Focus(view) => {
                         let to = show_request::focus::To::View(view.get());

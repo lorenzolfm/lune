@@ -4373,7 +4373,7 @@ fn not_a_directory(stderr: &[u8]) -> bool {
         && stderr.trim_ascii_end().ends_with(b": Not a directory")
 }
 
-fn outside_place(stderr: &[u8]) -> bool {
+pub(crate) fn outside_place(stderr: &[u8]) -> bool {
     stderr.starts_with(IN_NO_REPOSITORY.as_bytes())
         || stderr.starts_with(NOT_IN_WORK_TREE.as_bytes())
         || stderr.starts_with(BARE_UNREAD.as_bytes())

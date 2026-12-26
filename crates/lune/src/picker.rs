@@ -16,6 +16,7 @@ use lune_domain::projects::{
     self, Argv, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId,
 };
 use lune_domain::rows::Unopened;
+use lune_protocol::diff::RelativePath;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
@@ -25,6 +26,9 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use luned::Destination;
+use luned::files::{
+    FILE_PREVIEW_BYTES_MAX, FileBody, ListedWorktreeFiles, ReadFileContent, WORKTREE_FILES_MAX,
+};
 use luned::links::{self, Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::prunes;
@@ -32,6 +36,7 @@ use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
 use luned::screens::{self, ScreenDump};
 use luned::sessions::{SessionMatch, SessionScope, SessionSummary, SessionsPage};
+use luned::source_control::FileState;
 use luned::transcripts::SessionId;
 
 use crate::actions::{self, Action, Domain, Pasted, Shortcut, Spec};
@@ -41,6 +46,7 @@ use crate::attached;
 use crate::cadence::Cadence;
 use crate::checks;
 use crate::close::{self, Act, Plan};
+use crate::file_view;
 use crate::flow::FlowStart;
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events, no_service};
@@ -284,6 +290,7 @@ pub enum List {
     Agents,
     Projects,
     History,
+    Files,
 }
 
 impl List {
@@ -293,6 +300,7 @@ impl List {
             actions::PALETTE => Some(List::Actions),
             actions::WORKTREES => Some(List::Worktrees),
             actions::PROJECTS => Some(List::Projects),
+            actions::QUICK_OPEN => Some(List::Files),
             _ => None,
         }
     }
@@ -304,6 +312,7 @@ enum BrowseKind {
     Agents,
     Projects,
     History,
+    Files,
 }
 
 impl BrowseKind {
@@ -313,6 +322,7 @@ impl BrowseKind {
             BrowseKind::Agents => BrowseKind::Projects,
             BrowseKind::Projects => BrowseKind::History,
             BrowseKind::History => BrowseKind::Worktrees,
+            BrowseKind::Files => BrowseKind::Files,
         }
     }
 
@@ -322,6 +332,7 @@ impl BrowseKind {
             BrowseKind::Agents => BrowseKind::Worktrees,
             BrowseKind::Projects => BrowseKind::Agents,
             BrowseKind::History => BrowseKind::Projects,
+            BrowseKind::Files => BrowseKind::Files,
         }
     }
 
@@ -331,16 +342,26 @@ impl BrowseKind {
             BrowseKind::Agents => "Agents",
             BrowseKind::Projects => "Projects",
             BrowseKind::History => "History",
+            BrowseKind::Files => "Files",
         }
     }
 }
 
 #[derive(Debug)]
 enum Browse {
-    Worktrees { scope: Option<Scope> },
+    Worktrees {
+        scope: Option<Scope>,
+    },
     Agents,
     Projects,
-    History { on: Machine, scope: SessionScope },
+    History {
+        on: Machine,
+        scope: SessionScope,
+    },
+    Files {
+        on: Machine,
+        worktree: Option<WorktreeId>,
+    },
 }
 
 impl Browse {
@@ -350,6 +371,20 @@ impl Browse {
             BrowseKind::Agents => Browse::Agents,
             BrowseKind::Projects => Browse::Projects,
             BrowseKind::History => Browse::history(listing, aim),
+            BrowseKind::Files => Browse::files(listing, aim),
+        }
+    }
+
+    fn files(listing: &Listing, aim: &Machine) -> Browse {
+        match &listing.shown {
+            Some((on, place)) => Browse::Files {
+                on: on.clone(),
+                worktree: Some(place.worktree),
+            },
+            None => Browse::Files {
+                on: aim.clone(),
+                worktree: None,
+            },
         }
     }
 
@@ -369,6 +404,7 @@ impl Browse {
             Browse::Agents => BrowseKind::Agents,
             Browse::Projects => BrowseKind::Projects,
             Browse::History { .. } => BrowseKind::History,
+            Browse::Files { .. } => BrowseKind::Files,
         }
     }
 }
@@ -408,6 +444,10 @@ impl Mode {
                 browse: Browse::history(listing, aim),
                 stage: BrowseStage::search(),
             },
+            List::Files => Mode::Browse {
+                browse: Browse::files(listing, aim),
+                stage: BrowseStage::search(),
+            },
         }
     }
 
@@ -441,6 +481,10 @@ impl Mode {
                 browse: Browse::History { .. },
                 ..
             } => List::History,
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => List::Files,
         }
     }
 }
@@ -514,6 +558,11 @@ pub enum Picked {
         worktree: Option<WorktreeId>,
         argv: Argv,
     },
+    OpenFile {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
+    },
 }
 
 pub enum Heard {
@@ -553,6 +602,18 @@ pub enum Heard {
         skills: Result<Vec<skills::Skill>, String>,
         default_skills: Result<Option<Vec<SkillName>>, String>,
     },
+    WorktreeFiles {
+        on: Machine,
+        worktree: WorktreeId,
+        ask: u64,
+        found: Result<ListedWorktreeFiles, String>,
+    },
+    FilePreview {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
+        read: Result<ReadFileContent, String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,6 +651,16 @@ pub enum Ask {
     Sessions {
         ask: u64,
         about: SessionsAsk,
+    },
+    WorktreeFiles {
+        on: Machine,
+        worktree: WorktreeId,
+        ask: u64,
+    },
+    FilePreview {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
     },
 }
 
@@ -638,6 +709,18 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             ask,
             found: Err(why),
         },
+        Ask::WorktreeFiles { on, worktree, ask } => Heard::WorktreeFiles {
+            on,
+            worktree,
+            ask,
+            found: Err(why),
+        },
+        Ask::FilePreview { on, worktree, path } => Heard::FilePreview {
+            on,
+            worktree,
+            path,
+            read: Err(why),
+        },
     }
 }
 
@@ -656,6 +739,8 @@ pub fn ask(
             | Ask::Skills { .. }
             | Ask::FlowSkills { .. }
             | Ask::Sessions { .. }
+            | Ask::WorktreeFiles { .. }
+            | Ask::FilePreview { .. }
     ) && luned.is_none()
     {
         return Some(refused_heard(ask, no_service()));
@@ -770,6 +855,37 @@ pub fn ask(
                 Heard::Sessions { ask, found }
             })
         }
+        Ask::WorktreeFiles { on, worktree, ask } => {
+            let luned = luned
+                .expect("worktree files ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let found = Luned::at(&luned, &on, reach::ANSWER)
+                    .and_then(|mut client| client.list_worktree_files(worktree));
+                Heard::WorktreeFiles {
+                    on,
+                    worktree,
+                    ask,
+                    found,
+                }
+            })
+        }
+        Ask::FilePreview { on, worktree, path } => {
+            let luned = luned
+                .expect("file preview ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let read = Luned::at(&luned, &on, reach::ANSWER).and_then(|mut client| {
+                    client.read_worktree_file(worktree, &path, Some(FILE_PREVIEW_BYTES_MAX))
+                });
+                Heard::FilePreview {
+                    on,
+                    worktree,
+                    path,
+                    read,
+                }
+            })
+        }
     };
     slot.run_due(
         events,
@@ -790,8 +906,23 @@ pub enum Pick {
     Row(Key),
     ProjectRow(ProjectKey),
     HistoryRow(HistoryKey),
+    FileRow(FileKey),
     Skill(skills::Name),
     Flow(WorktreeId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileKey {
+    pub on: Machine,
+    pub worktree: WorktreeId,
+    pub path: RelativePath,
+    pub status: Option<FileState>,
+}
+
+impl FileKey {
+    fn same(&self, other: &FileKey) -> bool {
+        self.on == other.on && self.worktree == other.worktree && self.path == other.path
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1214,6 +1345,12 @@ impl RowKey for ProjectKey {
 impl RowKey for HistoryKey {
     fn same(&self, other: &Self) -> bool {
         HistoryKey::same(self, other)
+    }
+}
+
+impl RowKey for FileKey {
+    fn same(&self, other: &Self) -> bool {
+        FileKey::same(self, other)
     }
 }
 
@@ -1867,6 +2004,7 @@ enum ActiveList<'a> {
         scope: &'a SessionScope,
         term: &'a str,
     },
+    Files(&'a str),
 }
 
 impl<'a> ActiveList<'a> {
@@ -1878,7 +2016,8 @@ impl<'a> ActiveList<'a> {
             | ActiveList::Commands { term, .. }
             | ActiveList::Worktrees { term, .. }
             | ActiveList::Agents(term)
-            | ActiveList::History { term, .. } => term,
+            | ActiveList::History { term, .. }
+            | ActiveList::Files(term) => term,
         }
     }
 }
@@ -2023,6 +2162,8 @@ type Looked = (Machine, ProjectId, Option<TerminalKey>);
 
 type Located = (Machine, Dir);
 
+type PreviewedFile = (Machine, WorktreeId, RelativePath);
+
 type Found = (Option<Used>, label::Named, Vec<String>, Key);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2044,6 +2185,58 @@ impl Fill {
 enum Preview {
     Screen(Looked),
     Dir(Located),
+    File(PreviewedFile),
+}
+
+#[derive(Debug)]
+enum FilePreview {
+    Reading,
+    Text {
+        lines: Vec<Line<'static>>,
+        truncated: bool,
+        total_bytes: u64,
+    },
+    Binary {
+        total_bytes: u64,
+    },
+    Failed(String),
+}
+
+impl FilePreview {
+    fn of(path: &RelativePath, read: Result<ReadFileContent, String>) -> Self {
+        match read {
+            Ok(ReadFileContent {
+                total_bytes,
+                body: FileBody::Text { content, truncated },
+            }) => FilePreview::Text {
+                lines: file_view::highlight_snippet(path, &content, PEEK_LINES_MAX),
+                truncated,
+                total_bytes,
+            },
+            Ok(ReadFileContent {
+                total_bytes,
+                body: FileBody::Binary,
+            }) => FilePreview::Binary { total_bytes },
+            Err(why) => FilePreview::Failed(why),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum FilesLookup {
+    #[default]
+    Idle,
+    Asking {
+        number: u64,
+        on: Machine,
+        worktree: WorktreeId,
+    },
+    Listed {
+        on: Machine,
+        worktree: WorktreeId,
+        files: ListedWorktreeFiles,
+    },
+    Failed(String),
 }
 
 #[derive(Debug)]
@@ -2091,6 +2284,7 @@ struct Dirty {
     projects: Option<bool>,
     actions: Option<bool>,
     history: Option<bool>,
+    files: Option<bool>,
 }
 
 impl Dirty {
@@ -2104,6 +2298,7 @@ impl Dirty {
         Self::mark(&mut self.projects, snap);
         Self::mark(&mut self.actions, snap);
         Self::mark(&mut self.history, snap);
+        Self::mark(&mut self.files, snap);
     }
 
     fn mark_worktrees(&mut self, snap: bool) {
@@ -2121,6 +2316,10 @@ impl Dirty {
     fn mark_history(&mut self, snap: bool) {
         Self::mark(&mut self.history, snap);
     }
+
+    fn mark_files(&mut self, snap: bool) {
+        Self::mark(&mut self.files, snap);
+    }
 }
 
 #[cfg(test)]
@@ -2131,6 +2330,7 @@ struct RebuildCounts {
     projects: usize,
     actions: usize,
     history: usize,
+    files: usize,
     pick_project: usize,
 }
 
@@ -2147,15 +2347,19 @@ pub struct Picker {
     github_lookups_sent: u64,
     history_lookup: HistoryLookup,
     history_asks_sent: u64,
+    files_lookup: FilesLookup,
+    files_asks_sent: u64,
     worktrees: Rows,
     agents: Rows,
     projects: Rows<ProjectKey>,
     history: Rows<HistoryKey>,
+    files: Rows<FileKey>,
     dirty: Dirty,
     #[cfg(test)]
     rebuild_counts: RebuildCounts,
     peeks: HashMap<Looked, Peek>,
     contents: HashMap<Located, Contents>,
+    file_previews: HashMap<PreviewedFile, FilePreview>,
     wanted: Option<(Preview, Instant)>,
     asking: Vec<Ask>,
     aim: Machine,
@@ -2257,15 +2461,19 @@ impl Picker {
             github_lookups_sent: 0,
             history_lookup: HistoryLookup::Idle,
             history_asks_sent: 0,
+            files_lookup: FilesLookup::Idle,
+            files_asks_sent: 0,
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
             history: Rows::default(),
+            files: Rows::default(),
             dirty: Dirty::default(),
             #[cfg(test)]
             rebuild_counts: RebuildCounts::default(),
             peeks: HashMap::new(),
             contents: HashMap::new(),
+            file_previews: HashMap::new(),
             wanted: None,
             asking: Vec::new(),
             aim,
@@ -2284,6 +2492,7 @@ impl Picker {
             picker.ask_github_repositories();
         }
         picker.ask_sessions();
+        picker.ask_worktree_files();
         picker.rebuild(true);
         picker
     }
@@ -2493,6 +2702,78 @@ impl Picker {
         self.follow();
     }
 
+    fn ask_worktree_files(&mut self) {
+        let Mode::Browse {
+            browse:
+                Browse::Files {
+                    on,
+                    worktree: Some(worktree),
+                },
+            ..
+        } = &self.mode
+        else {
+            return;
+        };
+        match &self.files_lookup {
+            FilesLookup::Asking {
+                on: asked_on,
+                worktree: asked_wt,
+                ..
+            }
+            | FilesLookup::Listed {
+                on: asked_on,
+                worktree: asked_wt,
+                ..
+            } if asked_on == on && *asked_wt == *worktree => return,
+            FilesLookup::Asking { .. }
+            | FilesLookup::Listed { .. }
+            | FilesLookup::Failed(_)
+            | FilesLookup::Idle => {}
+        }
+        let on = on.clone();
+        let worktree = *worktree;
+        self.files_asks_sent += 1;
+        let ask = self.files_asks_sent;
+        self.files_lookup = FilesLookup::Asking {
+            number: ask,
+            on: on.clone(),
+            worktree,
+        };
+        self.dirty.mark_files(true);
+        self.asking.push(Ask::WorktreeFiles { on, worktree, ask });
+    }
+
+    fn heard_worktree_files(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        ask: u64,
+        found: Result<ListedWorktreeFiles, String>,
+    ) {
+        let matches_ask = matches!(
+            &self.files_lookup,
+            FilesLookup::Asking {
+                number,
+                on: asked_on,
+                worktree: asked_wt,
+            } if *number == ask && *asked_on == on && *asked_wt == worktree
+        );
+        if !matches_ask {
+            return;
+        }
+        self.files_lookup = match found {
+            Ok(files) => FilesLookup::Listed {
+                on,
+                worktree,
+                files,
+            },
+            Err(why) => FilesLookup::Failed(why),
+        };
+        self.dirty.mark_files(true);
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
     pub fn heard(&mut self, heard: Heard) -> Picked {
         match heard {
             Heard::Peek {
@@ -2533,6 +2814,21 @@ impl Picker {
                 self.refresh_projects_after_lookup();
             }
             Heard::Sessions { ask, found } => self.heard_sessions(ask, found),
+            Heard::WorktreeFiles {
+                on,
+                worktree,
+                ask,
+                found,
+            } => self.heard_worktree_files(on, worktree, ask, found),
+            Heard::FilePreview {
+                on,
+                worktree,
+                path,
+                read,
+            } => {
+                let preview = FilePreview::of(&path, read);
+                self.file_previews.insert((on, worktree, path), preview);
+            }
             Heard::Listed { on, path, listed } => {
                 let contents = match listed {
                     Ok(listed) => Contents::of(&listed),
@@ -3324,6 +3620,15 @@ impl Picker {
                                 };
                                 self.history.at = Some(at);
                             }
+                            (Browse::Files { .. }, Pick::FileRow(row)) => {
+                                let Some(at) =
+                                    self.files.rows.iter().position(|it| it.key.same(&row))
+                                else {
+                                    self.set_browse_stage(BrowseStage::Search { error });
+                                    return Picked::Nothing;
+                                };
+                                self.files.at = Some(at);
+                            }
                             _ => {
                                 self.set_browse_stage(BrowseStage::Search { error });
                                 return Picked::Nothing;
@@ -3896,6 +4201,7 @@ impl Picker {
         let asked = match preview {
             Preview::Screen(looked) => self.peeks.contains_key(looked),
             Preview::Dir(located) => self.contents.contains_key(located),
+            Preview::File(file) => self.file_previews.contains_key(file),
         };
         (!asked).then(|| *since + PREVIEW_DELAY)
     }
@@ -3923,6 +4229,14 @@ impl Picker {
                 self.contents
                     .insert((on.clone(), path.clone()), Contents::Reading);
                 self.asking.push(Ask::List { on, path });
+            }
+            Preview::File((on, worktree, path)) => {
+                if self.file_previews.len() >= PEEKS_MAX {
+                    self.file_previews.clear();
+                }
+                self.file_previews
+                    .insert((on.clone(), worktree, path.clone()), FilePreview::Reading);
+                self.asking.push(Ask::FilePreview { on, worktree, path });
             }
         }
     }
@@ -4145,6 +4459,7 @@ impl Picker {
             ActiveList::Agents(_) => BrowseKind::Agents.title().to_owned(),
             ActiveList::Projects(_) => BrowseKind::Projects.title().to_owned(),
             ActiveList::History { .. } => BrowseKind::History.title().to_owned(),
+            ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
         };
         let input_right = self
             .palette_uses_agent()
@@ -4256,6 +4571,10 @@ impl Picker {
                 browse: Browse::History { scope, .. },
                 ..
             } => ActiveList::History { scope, term },
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => ActiveList::Files(term),
         }
     }
 
@@ -4268,6 +4587,7 @@ impl Picker {
             ActiveList::Worktrees { .. } => count(self.worktrees.at, self.worktrees.rows.len()),
             ActiveList::Agents(_) => count(self.agents.at, self.agents.rows.len()),
             ActiveList::History { .. } => count(self.history.at, self.history.rows.len()),
+            ActiveList::Files(_) => count(self.files.at, self.files.rows.len()),
         }
     }
 
@@ -4286,7 +4606,8 @@ impl Picker {
             } => scope.as_ref(),
             Mode::Commands { .. }
             | Mode::Browse {
-                browse: Browse::Agents | Browse::Projects | Browse::History { .. },
+                browse:
+                    Browse::Agents | Browse::Projects | Browse::History { .. } | Browse::Files { .. },
                 ..
             } => None,
         }
@@ -4302,6 +4623,7 @@ impl Picker {
             self.ask_github_repositories();
         }
         self.ask_sessions();
+        self.ask_worktree_files();
         if was_scoped {
             self.dirty.mark_worktrees(true);
         }
@@ -4324,6 +4646,7 @@ impl Picker {
             ActiveList::History { scope, .. } => {
                 format!("{} · {}", BrowseKind::History.title(), scope.label())
             }
+            ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
         }
     }
 
@@ -4573,6 +4896,10 @@ impl Picker {
                 browse: Browse::History { .. },
                 ..
             } => self.history.step(by),
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => self.files.step(by),
         }
     }
 
@@ -4589,6 +4916,20 @@ impl Picker {
             };
             self.term.clear();
             self.rebuild(true);
+            return Picked::Nothing;
+        }
+        if (key.code, key.modifiers) == actions::QUICK_OPEN {
+            if matches!(
+                self.mode,
+                Mode::Browse {
+                    browse: Browse::Files { .. },
+                    ..
+                }
+            ) {
+                return Picked::Close;
+            }
+            self.term.clear();
+            self.switch_browse(BrowseKind::Files);
             return Picked::Nothing;
         }
         match key.code {
@@ -4740,7 +5081,7 @@ impl Picker {
                 matches!(key, ProjectKey::Housed { on: at, goes, .. } if *at == on && goes.project().id() == project)
             }),
             Mode::Browse {
-                browse: Browse::History { .. },
+                browse: Browse::History { .. } | Browse::Files { .. },
                 ..
             } => {}
         }
@@ -4888,6 +5229,10 @@ impl Picker {
                 browse: Browse::History { .. },
                 ..
             } => return self.enter_history(),
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => return self.enter_file(),
         };
         let Some(row) = rows.selected() else {
             return Picked::Nothing;
@@ -5313,7 +5658,7 @@ impl Picker {
                 ..
             } => &self.agents,
             Mode::Browse {
-                browse: Browse::Projects | Browse::History { .. },
+                browse: Browse::Projects | Browse::History { .. } | Browse::Files { .. },
                 ..
             } => return Picked::Nothing,
         };
@@ -5412,7 +5757,7 @@ impl Picker {
             },
             Mode::Commands { .. }
             | Mode::Browse {
-                browse: Browse::Agents | Browse::History { .. },
+                browse: Browse::Agents | Browse::History { .. } | Browse::Files { .. },
                 ..
             } => None,
         }
@@ -5517,7 +5862,93 @@ impl Picker {
                     self.rebuild_history(snap);
                 }
             }
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => {
+                if let Some(snap) = self.dirty.files.take() {
+                    self.rebuild_files(snap);
+                }
+            }
         }
+    }
+
+    fn enter_file(&self) -> Picked {
+        let Some(row) = self.files.selected() else {
+            return Picked::Nothing;
+        };
+        Picked::OpenFile {
+            on: row.key.on.clone(),
+            worktree: row.key.worktree,
+            path: row.key.path.clone(),
+        }
+    }
+
+    fn rebuild_files(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.files += 1;
+        }
+        let rows = match &self.files_lookup {
+            FilesLookup::Listed {
+                on,
+                worktree,
+                files,
+            } => {
+                let term = self.term.as_str();
+                if term.is_empty() {
+                    files
+                        .files
+                        .iter()
+                        .map(|entry| {
+                            let key = FileKey {
+                                on: on.clone(),
+                                worktree: *worktree,
+                                path: entry.path.clone(),
+                                status: entry.status,
+                            };
+                            Row::plain(key, entry.path.to_string())
+                        })
+                        .collect()
+                } else {
+                    let mut matched = Typos::found(|typos| {
+                        let fuzzy = Fuzzy::new(term, typos);
+                        files
+                            .files
+                            .iter()
+                            .filter_map(|entry| {
+                                let (score, hits) = fuzzy.hits(entry.path.as_str())?;
+                                Some((score, entry, hits))
+                            })
+                            .collect()
+                    });
+                    matched.sort_by(|(a_score, a_entry, _), (b_score, b_entry, _)| {
+                        Reverse(*a_score)
+                            .cmp(&Reverse(*b_score))
+                            .then_with(|| a_entry.path.cmp(&b_entry.path))
+                    });
+                    matched
+                        .into_iter()
+                        .map(|(_, entry, hits)| {
+                            let key = FileKey {
+                                on: on.clone(),
+                                worktree: *worktree,
+                                path: entry.path.clone(),
+                                status: entry.status,
+                            };
+                            Row::named(key, label::Named::whole(entry.path.to_string()), hits)
+                        })
+                        .collect()
+                }
+            }
+            FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Failed(_) => Vec::new(),
+        };
+        let held = self
+            .files
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
+        self.files.replace(rows, held.as_ref(), 0);
     }
 
     fn rebuild_history(&mut self, snap: bool) {
@@ -6084,6 +6515,12 @@ impl Picker {
                 ))),
                 _ => None,
             },
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => self.files.selected().map(|row| {
+                Preview::File((row.key.on.clone(), row.key.worktree, row.key.path.clone()))
+            }),
         };
         match (preview, &self.wanted) {
             (Some(preview), Some((wanted, _))) if preview == *wanted => {}
@@ -6097,6 +6534,11 @@ impl Picker {
                     Preview::Dir(located) => {
                         if matches!(self.contents.get(located), Some(Contents::Failed(_))) {
                             self.contents.remove(located);
+                        }
+                    }
+                    Preview::File(file) => {
+                        if matches!(self.file_previews.get(file), Some(FilePreview::Failed(_))) {
+                            self.file_previews.remove(file);
                         }
                     }
                 }
@@ -6191,6 +6633,18 @@ impl Picker {
                 HistoryLookup::Idle
                 | HistoryLookup::Asking { .. }
                 | HistoryLookup::Listed { .. } => {}
+            },
+            ActiveList::Files(_) => match &self.files_lookup {
+                FilesLookup::Failed(why) => {
+                    notes.extend(menu::wrap(why, width, error));
+                }
+                FilesLookup::Listed { files, .. } if files.truncated => {
+                    let note = format!(
+                        "only the first {WORKTREE_FILES_MAX} files are listed and searched"
+                    );
+                    notes.extend(menu::wrap(&note, width, Style::new().fg(moonlight::MUTE)));
+                }
+                FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Listed { .. } => {}
             },
         }
         notes
@@ -6324,8 +6778,87 @@ impl Picker {
                     },
                 );
             }
+            ActiveList::Files(_) => {
+                self.render_rows(
+                    &self.files,
+                    active,
+                    width,
+                    room,
+                    &mut lines,
+                    &mut spots,
+                    |shown, row_width| {
+                        (
+                            Self::file_row_line(shown, row_width),
+                            Pick::FileRow(shown.key.clone()),
+                        )
+                    },
+                );
+            }
         }
         (lines, spots, cadence)
+    }
+
+    fn file_row_line(row: &Row<FileKey>, width: usize) -> Line<'static> {
+        let status_width = 3usize;
+        let status_span = match row.key.status {
+            Some(FileState::Untracked) => Span::styled("?  ", Style::new().fg(moonlight::GREEN)),
+            Some(FileState::Staged) => Span::styled("A  ", Style::new().fg(moonlight::GREEN)),
+            Some(FileState::Unstaged) => Span::styled("M  ", Style::new().fg(moonlight::YELLOW)),
+            Some(FileState::PartlyStaged) => {
+                Span::styled("MM ", Style::new().fg(moonlight::YELLOW))
+            }
+            None => Span::raw("   "),
+        };
+        let path_room = width.saturating_sub(status_width);
+        let path = row.shown();
+        let path_chars: Vec<char> = path.chars().collect();
+        let total_width = path.width();
+        let mut start_char = 0usize;
+        let mut prefix_ellipsis = false;
+        if total_width > path_room && path_room > 1 {
+            prefix_ellipsis = true;
+            let budget = path_room.saturating_sub(1);
+            let mut used = 0usize;
+            start_char = path_chars.len();
+            for (idx, ch) in path_chars.iter().enumerate().rev() {
+                let w = unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0);
+                if used + w > budget {
+                    break;
+                }
+                used += w;
+                start_char = idx;
+            }
+        }
+        let mut spans = vec![status_span];
+        if prefix_ellipsis {
+            spans.push(Span::styled("…", Style::new().fg(moonlight::MUTE)));
+        }
+        let hit_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let normal_style = Style::new().fg(moonlight::TEXT);
+        let dir_style = Style::new().fg(moonlight::MUTE);
+        let last_slash = path_chars.iter().rposition(|ch| *ch == '/');
+        let mut current = String::new();
+        let mut current_style = normal_style;
+        for (idx, ch) in path_chars.iter().enumerate().skip(start_char) {
+            let style = if row.hits.binary_search(&idx).is_ok() {
+                hit_style
+            } else if last_slash.is_some_and(|slash| idx <= slash) {
+                dir_style
+            } else {
+                normal_style
+            };
+            if style != current_style {
+                if !current.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut current), current_style));
+                }
+                current_style = style;
+            }
+            current.push(*ch);
+        }
+        if !current.is_empty() {
+            spans.push(Span::styled(current, current_style));
+        }
+        Line::from(spans)
     }
 
     fn history_row_line(
@@ -6806,6 +7339,13 @@ impl Picker {
                 HistoryLookup::Idle | HistoryLookup::Listed { .. } => {}
             }
         }
+        if matches!(active, ActiveList::Files(_)) {
+            match self.files_lookup {
+                FilesLookup::Asking { .. } => return "listing worktree files…".to_owned(),
+                FilesLookup::Failed(_) => return "could not list files".to_owned(),
+                FilesLookup::Idle | FilesLookup::Listed { .. } => {}
+            }
+        }
         let term = active.term();
         if !term.is_empty() {
             return format!("no match for \"{term}\"");
@@ -6841,6 +7381,19 @@ impl Picker {
             ActiveList::Agents(_) => "no agents running".to_owned(),
             ActiveList::History { scope, .. } => {
                 format!("no sessions in {} scope", scope.label().to_lowercase())
+            }
+            ActiveList::Files(_) => {
+                if matches!(
+                    self.mode,
+                    Mode::Browse {
+                        browse: Browse::Files { worktree: None, .. },
+                        ..
+                    }
+                ) {
+                    "no active worktree".to_owned()
+                } else {
+                    "no files in worktree".to_owned()
+                }
             }
         }
     }
@@ -6934,6 +7487,13 @@ impl Picker {
                 ..
             } => {
                 self.draw_history_preview(buffer, area, wall);
+                return cadence;
+            }
+            Mode::Browse {
+                browse: Browse::Files { .. },
+                ..
+            } => {
+                self.draw_file_preview(buffer, area);
                 return cadence;
             }
         };
@@ -7141,6 +7701,70 @@ impl Picker {
         framed(buffer, area, row.shown(), &right, lines);
     }
 
+    fn draw_file_preview(&self, buffer: &mut Buffer, area: Rect) {
+        let inner = usize::from(area.width.saturating_sub(2));
+        let grey = Style::new().fg(moonlight::MUTE);
+        let Some(row) = self.files.selected() else {
+            let msg = if matches!(self.files_lookup, FilesLookup::Asking { .. }) {
+                " listing worktree files…"
+            } else {
+                " nothing highlighted"
+            };
+            framed(buffer, area, "Preview", "", vec![Line::styled(msg, grey)]);
+            return;
+        };
+        let key = (row.key.on.clone(), row.key.worktree, row.key.path.clone());
+        let mut caption = vec![Span::raw(" ")];
+        caption.extend(machined(&row.key.on, inner));
+        let room = inner.saturating_sub(1 + caption.iter().map(Span::width).sum::<usize>());
+        caption.push(Span::styled(
+            sidebar::tail(row.key.path.as_str(), room),
+            grey,
+        ));
+        let mut lines = vec![Line::from(caption), Line::default()];
+        let mut right = match row.key.status {
+            Some(FileState::Untracked) => "untracked".to_owned(),
+            Some(FileState::Staged) => "staged".to_owned(),
+            Some(FileState::Unstaged) => "modified".to_owned(),
+            Some(FileState::PartlyStaged) => "staged + modified".to_owned(),
+            None => String::new(),
+        };
+        match self.file_previews.get(&key) {
+            None | Some(FilePreview::Reading) => {
+                lines.push(Line::styled(" reading…", grey));
+            }
+            Some(FilePreview::Failed(why)) => {
+                lines.extend(menu::wrap(why, inner, Style::new().fg(ERROR)));
+            }
+            Some(FilePreview::Binary { total_bytes }) => {
+                right = format!("{total_bytes} B");
+                lines.push(Line::styled(
+                    format!(" binary file ({total_bytes} bytes)"),
+                    grey,
+                ));
+            }
+            Some(FilePreview::Text {
+                lines: preview_lines,
+                truncated,
+                total_bytes,
+            }) => {
+                right = format!("{total_bytes} B");
+                let max_body = usize::from(area.height.saturating_sub(4));
+                if preview_lines.is_empty() {
+                    lines.push(Line::styled(" empty file", grey));
+                } else {
+                    for line in preview_lines.iter().take(max_body) {
+                        lines.push(line.clone());
+                    }
+                    if *truncated {
+                        lines.push(Line::styled(" … (preview truncated)", grey));
+                    }
+                }
+            }
+        }
+        framed(buffer, area, row.shown(), &right, lines);
+    }
+
     fn draw_contents(&self, buffer: &mut Buffer, area: Rect, name: &str, on: &Machine, path: &Dir) {
         let inner = usize::from(area.width.saturating_sub(2));
         let grey = Style::new().fg(moonlight::MUTE);
@@ -7252,6 +7876,10 @@ impl Picker {
                     }
                     Resumes::Refused(_) => PromptRight::None,
                 },
+                None => PromptRight::None,
+            },
+            ActiveList::Files(_) => match self.files.selected() {
+                Some(row) => PromptRight::Enter(Cow::Owned(there("Open", &row.key.on))),
                 None => PromptRight::None,
             },
         };
@@ -7456,6 +8084,11 @@ impl Picker {
                         (Hint::Enter, "Resume"),
                         (Hint::Ctrl('s'), scope.label()),
                         (Hint::Tab, BrowseKind::History.next().title()),
+                        (Hint::Esc, "Close"),
+                    ],
+                    Browse::Files { .. } => vec![
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Open"),
                         (Hint::Esc, "Close"),
                     ],
                 },
@@ -14043,6 +14676,7 @@ mod tests {
                     projects: usize::from(active == List::Projects),
                     actions: usize::from(active == List::Actions),
                     history: usize::from(active == List::History),
+                    files: usize::from(active == List::Files),
                     pick_project: 0,
                 }
             );
@@ -14056,6 +14690,7 @@ mod tests {
                     projects: if active == List::Projects { 3 } else { 0 },
                     actions: if active == List::Actions { 3 } else { 0 },
                     history: if active == List::History { 3 } else { 0 },
+                    files: if active == List::Files { 3 } else { 0 },
                     pick_project: 0,
                 }
             );
@@ -14067,6 +14702,7 @@ mod tests {
                     projects: (active != List::Projects).then_some(true),
                     actions: (active != List::Actions).then_some(true),
                     history: (active != List::History).then_some(true),
+                    files: (active != List::Files).then_some(true),
                 }
             );
         }
@@ -14515,5 +15151,129 @@ mod tests {
             glyphs.insert(glyph);
         }
         assert_eq!(glyphs.len(), expected.len());
+    }
+
+    fn relative(path: &str) -> RelativePath {
+        RelativePath::parse(path.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn quick_open_lists_filters_previews_and_opens_worktree_files() {
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let asks = picker.asks();
+        assert!(
+            asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 1,
+            }),
+            "asks were {asks:?}"
+        );
+
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![
+                    WorktreeFileEntry {
+                        path: relative("Cargo.toml"),
+                        status: Some(FileState::Unstaged),
+                    },
+                    WorktreeFileEntry {
+                        path: relative("src/main.rs"),
+                        status: Some(FileState::Untracked),
+                    },
+                    WorktreeFileEntry {
+                        path: relative("src/file_view.rs"),
+                        status: None,
+                    },
+                ],
+                truncated: false,
+            }),
+        });
+        assert_eq!(picker.files.rows.len(), 3);
+
+        typed(&mut picker, "fview");
+        assert_eq!(picker.files.rows.len(), 1);
+        assert_eq!(picker.files.rows[0].key.path.as_str(), "src/file_view.rs");
+
+        let due = picker.due().expect("selected file schedules preview");
+        picker.ticked(due);
+        let preview_asks = picker.asks();
+        assert!(
+            preview_asks.contains(&Ask::FilePreview {
+                on: Machine::Local,
+                worktree: expected_wt,
+                path: relative("src/file_view.rs"),
+            }),
+            "preview asks were {preview_asks:?}"
+        );
+
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("src/file_view.rs"),
+            read: Ok(ReadFileContent {
+                total_bytes: 27,
+                body: FileBody::Text {
+                    content: "pub fn preview_marker() {}\n".to_owned(),
+                    truncated: false,
+                },
+            }),
+        });
+        let rendered = said(&picker);
+        assert!(rendered.contains("preview_marker"), "{rendered}");
+
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::OpenFile {
+                on: Machine::Local,
+                worktree: expected_wt,
+                path: relative("src/file_view.rs"),
+            }
+        );
+    }
+
+    #[test]
+    fn quick_open_preview_reports_binary_files_without_crashing() {
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![WorktreeFileEntry {
+                    path: relative("assets/logo.png"),
+                    status: None,
+                }],
+                truncated: false,
+            }),
+        });
+        let due = picker
+            .due()
+            .expect("selected binary file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("assets/logo.png"),
+            read: Ok(ReadFileContent {
+                total_bytes: 2048,
+                body: FileBody::Binary,
+            }),
+        });
+        let rendered = said(&picker);
+        assert!(rendered.contains("binary file (2048 bytes)"), "{rendered}");
     }
 }

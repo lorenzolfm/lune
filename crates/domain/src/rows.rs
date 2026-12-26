@@ -313,6 +313,7 @@ pub enum NonTerminalKind {
     Review,
     Findings,
     Dashboard,
+    File,
 }
 
 impl NonTerminalKind {
@@ -323,6 +324,7 @@ impl NonTerminalKind {
             NonTerminalKind::Review => "Diff",
             NonTerminalKind::Findings => "Findings",
             NonTerminalKind::Dashboard => "Dashboard",
+            NonTerminalKind::File => "File",
         }
     }
 }
@@ -892,6 +894,10 @@ fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, Strin
                 Some(api::listed_view::Kind::Dashboard(())) => View::NonTerminal {
                     id,
                     kind: NonTerminalKind::Dashboard,
+                },
+                Some(api::listed_view::Kind::File(())) => View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::File,
                 },
                 None => {
                     return Err(format!("view {id} of worktree {named} says no view kind"));
@@ -2178,6 +2184,10 @@ mod tests {
                     id,
                     kind: NonTerminalKind::Dashboard,
                 } => (id.get(), "dashboard"),
+                View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::File,
+                } => (id.get(), "file"),
             })
             .collect();
         assert_eq!(

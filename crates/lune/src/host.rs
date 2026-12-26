@@ -36,6 +36,7 @@ use lune_domain::rows;
 use lune_protocol::copy::{
     ActionKind, CatalogEntry, ReviewPostState, ServiceState, format as copy_format,
 };
+use lune_protocol::diff::RelativePath;
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{
     GitHubIssuePage, GitHubPullPage, IssueNumber, NameWithOwner, PullPage,
@@ -154,6 +155,7 @@ use crate::viewed::{
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
+use luned::files::ReadFileContent;
 use luned::flows::review_store::SavedReview;
 #[cfg(test)]
 use luned::keys::SingleKeyShortcuts;
@@ -511,6 +513,12 @@ pub enum Event {
         worktree: WorktreeId,
         revision: NonZeroU64,
         loaded: Result<Arc<LoadedDiff>, String>,
+    },
+    FileLoaded {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
+        read: Result<ReadFileContent, String>,
     },
     DiffPanelLoaded {
         on: Machine,
@@ -1910,6 +1918,7 @@ impl Right {
             | viewed::FocusedKind::Welcome
             | viewed::FocusedKind::Review { .. }
             | viewed::FocusedKind::Findings { .. }
+            | viewed::FocusedKind::File { .. }
             | viewed::FocusedKind::Dashboard
             | viewed::FocusedKind::Sleeping => None,
         }
@@ -3138,6 +3147,11 @@ enum Effect {
         page: GitHubPullPage,
     },
     ResolveNeed(dashboard::NeedTarget),
+    ReadFile {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -4859,6 +4873,49 @@ impl Runner {
                             .expect("need done error notice is non-empty");
                         events.deliver(Event::Notice(Level::Error, note));
                     }
+                }));
+            }
+            Effect::ReadFile { on, worktree, path } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::FileLoaded {
+                                on,
+                                worktree,
+                                path,
+                                read: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::FileLoaded {
+                                on,
+                                worktree,
+                                path,
+                                read: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let read = Luned::at(&luned, &on, reach::ANSWER)
+                        .and_then(|mut client| client.read_worktree_file(worktree, &path, None));
+                    events.deliver(Event::FileLoaded {
+                        on,
+                        worktree,
+                        path,
+                        read,
+                    });
                 }));
             }
             Effect::Picker { number, ask } => {
@@ -6762,6 +6819,17 @@ impl App {
             Effect::ResolveNeed(_) => {
                 self.notice_at(Level::Error, format!("mark need done: {why}"), now);
             }
+            Effect::ReadFile { on, worktree, path } => {
+                self.apply_at(
+                    Event::FileLoaded {
+                        on,
+                        worktree,
+                        path,
+                        read: Err(why),
+                    },
+                    now,
+                );
+            }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
                 self.apply_at(Event::Picker { number, heard }, now);
@@ -7504,6 +7572,7 @@ impl App {
                     Some(heeded) => self.heeded(heeded, now.system),
                     None => false,
                 };
+                self.read_unread_files();
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
                 dirty |= self.sync_review_findings(SyncUrgency::Background);
@@ -7581,6 +7650,21 @@ impl App {
                 dirty |= self.maybe_fetch_diff(refetch);
                 dirty
             }
+            Event::FileLoaded {
+                on,
+                worktree,
+                path,
+                read,
+            } => self
+                .pane
+                .with_viewed_mut(|right| {
+                    if *right.machine() == on && right.worktree() == worktree {
+                        right.file_loaded(worktree, &path, &read)
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false),
             Event::DiffPanelLoaded {
                 on,
                 worktree,
@@ -9488,9 +9572,9 @@ impl App {
                             self.paste(&text) | left
                         }
                         OpenHolder::Terminal(_)
-                            if self
-                                .viewed()
-                                .is_some_and(|v| v.reviews() || v.showing_findings()) =>
+                            if self.viewed().is_some_and(|v| {
+                                v.reviews() || v.showing_findings() || v.showing_file()
+                            }) =>
                         {
                             self.paste(&text) | left
                         }
@@ -9993,7 +10077,7 @@ impl App {
                 }
                 if self
                     .viewed()
-                    .is_some_and(|v| v.reviews() || v.showing_findings())
+                    .is_some_and(|v| v.reviews() || v.showing_findings() || v.showing_file())
                 {
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
@@ -10352,6 +10436,7 @@ impl App {
             Shortcut::Projects => self.open_picker(List::Projects, wall),
             Shortcut::Agents => self.open_picker(List::Agents, wall),
             Shortcut::History => self.open_picker(List::History, wall),
+            Shortcut::QuickOpen => self.open_picker(List::Files, wall),
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
@@ -10649,6 +10734,20 @@ impl App {
             }
             ReviewAction::ResolveNeed(target) => {
                 self.queue_effect(Effect::ResolveNeed(target));
+                true
+            }
+            ReviewAction::EditFile { path, line } => {
+                match Argv::parse(crate::file_view::editor_argv(&path, line)) {
+                    Ok(argv) => {
+                        let beside = Placing::SplitTowards(Towards::Right);
+                        self.with_shown(|right| right.open(Opens::Command(argv), beside));
+                        self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("open editor: {why}"));
+                    }
+                }
                 true
             }
         }
@@ -14523,6 +14622,29 @@ impl App {
                 self.make_worktree(MakeWorktree::ToResume { on, folder, argv });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
+            Picked::OpenFile { on, worktree, path } => {
+                self.go_worktree(&on, worktree, None, wall);
+                self.with_shown(|right| right.open_file(path));
+                self.read_unread_files();
+                self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+            }
+        }
+    }
+
+    fn read_unread_files(&mut self) {
+        let unread = self.pane.with_viewed_mut(|right| {
+            let (on, worktree) = (right.machine().clone(), right.worktree());
+            let paths = right.start_file_reads().into_iter();
+            paths
+                .map(|path| Effect::ReadFile {
+                    on: on.clone(),
+                    worktree,
+                    path,
+                })
+                .collect::<Vec<_>>()
+        });
+        for read in unread.unwrap_or_default() {
+            self.queue_effect(read);
         }
     }
 
@@ -34397,7 +34519,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                         columns,
                         rows: 28,
                     }),
-                    found: Some(*found),
+                    found: Some(found.clone()),
                     phone_size: None,
                 })
                 .collect(),
@@ -34417,6 +34539,123 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             now,
         );
+    }
+
+    fn relative(path: &str) -> RelativePath {
+        RelativePath::parse(path.to_owned()).unwrap()
+    }
+
+    fn file_found(path: &str) -> luned::api::show_response::view::Found {
+        luned::api::show_response::view::Found::File(luned::api::show_response::view::File {
+            path: path.to_owned(),
+        })
+    }
+
+    fn read_as(path: &str, content: &str) -> Event {
+        Event::FileLoaded {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            path: relative(path),
+            read: Ok(ReadFileContent {
+                total_bytes: content.len() as u64,
+                body: luned::files::FileBody::Text {
+                    content: content.to_owned(),
+                    truncated: false,
+                },
+            }),
+        }
+    }
+
+    fn take_file_reads(app: &mut App) -> Vec<RelativePath> {
+        app.take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ReadFile { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pick_file(app: &mut App, path: &str, now: Moment) {
+        let picked = Picked::OpenFile {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            path: relative(path),
+        };
+        app.picked(picked, now);
+    }
+
+    #[test]
+    fn a_file_view_is_read_once_it_is_laid_and_again_when_it_is_picked_again() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "local"))), now);
+        pick_file(&mut app, "src/a.rs", now);
+        assert_eq!(take_file_reads(&mut app), [], "no view shows the file yet");
+
+        lay_views(&mut app, &[file_found("src/a.rs"), file_found("b.md")], now);
+        let both = [relative("src/a.rs"), relative("b.md")];
+        assert_eq!(take_file_reads(&mut app), both);
+        lay_views(&mut app, &[file_found("src/a.rs"), file_found("b.md")], now);
+        assert_eq!(take_file_reads(&mut app), [], "both reads are under way");
+
+        app.handle_at(read_as("b.md", "second marker\n"), now);
+        app.handle_at(read_as("src/a.rs", "first marker\n"), now);
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now));
+        let marked = screen.iter().find(|row| row.contains("first marker"));
+        let marked = marked.unwrap_or_else(|| panic!("{screen:#?}"));
+        assert!(
+            marked.find("first marker") < marked.find("second marker"),
+            "each view draws its own file: {marked}"
+        );
+
+        pick_file(&mut app, "src/a.rs", now);
+        assert_eq!(take_file_reads(&mut app), [relative("src/a.rs")]);
+    }
+
+    #[test]
+    fn a_file_view_searches_a_paste_and_edits_beside_itself_in_insert() {
+        let state = tempfile::tempdir().unwrap();
+        let served = state.path().join("served");
+        luned::folder::make(&served).unwrap();
+        let launch = Launch {
+            folder: Ok(served),
+            dir: state.path().to_owned(),
+            columns: 140,
+            rows: 28,
+        };
+        let (mut app, _inbox) = App::open(launch, state.path());
+        app.sidebar.dismiss_every_notice();
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "local"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+        lay_views(&mut app, &[file_found("a.txt")], now);
+        app.handle_at(read_as("a.txt", "one\ntwo\nthree\n"), now);
+
+        let press = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_at(Event::Input(Input::Paste("three".to_owned())), now);
+        press(&mut app, KeyCode::Char(' '));
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("/three _"), "Space is typed: {screen}");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("3/3"), "{screen}");
+
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert_eq!(
+            app.viewed().unwrap().focused_kind(),
+            viewed::FocusedKind::AwaitingTerminal,
+            "the editor's terminal is asked for"
+        );
+        assert!(app.sidebar.notices().newest().is_none());
     }
 
     fn lay_findings(app: &mut App, now: Moment) {
