@@ -303,9 +303,11 @@ lune update [--mux]
   or quoted exact phrases. `--scope workspace` and `--scope project` keep to the
   worktree or the project of the folder it runs in, so neither goes with `--on`;
   `--harness` and `--limit` (20, at most 200) narrow it too. Each session says a
-  `resume:` command that works from any folder, and `--json` prints one JSON
-  object a line. It searches the newest sessions and the end of each long one,
-  and says on stderr when it left some out. It exits 5 where no luned runs.
+  `resume:` command that works from any folder, or a `status:` line instead while
+  it is live. `--json` prints one JSON object a line, with `live` and
+  `resume_command` for every session. It searches the newest sessions and the end
+  of each long one, and says on stderr when it left some out. It exits 5 where no
+  luned runs.
 - `needs` asks the user for what only they can do: `lune needs "<what>" --do
   "<exact action>"` opens a need for the project of the folder it runs in
   (`main` elsewhere), journals it as `needs_you`, and reads "<project> needs
