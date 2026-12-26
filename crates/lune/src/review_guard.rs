@@ -266,22 +266,48 @@ pub enum ReviewGuardError {
     EmptyWorktreePath,
     CurrentDir(io::Error),
     NonUtf8Path(PathBuf),
-    Canonicalize { path: PathBuf, source: io::Error },
+    Canonicalize {
+        path: PathBuf,
+        source: io::Error,
+    },
     NonUtf8CanonicalPath(PathBuf),
     FilesystemRootWorktree,
     WorktreeSnapshot(String),
     CurrentExe(io::Error),
     AllocateGuardDir(PathBuf),
-    CreateGuardDir { path: PathBuf, source: io::Error },
-    Io { path: PathBuf, source: io::Error },
-    PathTooLong { max: usize, program: Option<String> },
+    CreateGuardDir {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    ShimPathTooLong,
+    PathTooLong {
+        tool: GuardedTool,
+    },
     JoinPaths(std::env::JoinPathsError),
-    UnsafeRulePath { harness: &'static str, path: String },
-    CanonicalizeShimDir { path: PathBuf, source: io::Error },
-    PathUnset { program: String },
-    ProgramNotFound { program: String },
-    NonUtf8Argument { context: &'static str },
-    TooManyArguments { tool: GuardedTool, max: usize },
+    UnsafeRulePath {
+        harness: RulePathHarness,
+        path: String,
+    },
+    CanonicalizeShimDir {
+        path: PathBuf,
+        source: io::Error,
+    },
+    PathUnset {
+        tool: GuardedTool,
+    },
+    ProgramNotFound {
+        tool: GuardedTool,
+    },
+    NonUtf8Argument {
+        context: &'static str,
+    },
+    TooManyArguments {
+        tool: GuardedTool,
+    },
     GitRefused(String),
     GhRefused(String),
 }
@@ -331,42 +357,44 @@ impl fmt::Display for ReviewGuardError {
                 path.display()
             ),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::PathTooLong {
-                max,
-                program: Some(program),
-            } => write!(
+            Self::ShimPathTooLong => write!(
                 f,
-                "review-only guard: PATH exceeds {max} entries while locating `{program}`"
+                "review-only guard: PATH exceeds {PATH_ENTRIES_MAX} entries"
             ),
-            Self::PathTooLong { max, program: None } => {
-                write!(f, "review-only guard: PATH exceeds {max} entries")
-            }
+            Self::PathTooLong { tool } => write!(
+                f,
+                "review-only guard: PATH exceeds {PATH_ENTRIES_MAX} entries while locating `{}`",
+                tool.program()
+            ),
             Self::JoinPaths(source) => {
                 write!(f, "review-only guard could not construct PATH: {source}")
             }
             Self::UnsafeRulePath { harness, path } => write!(
                 f,
-                "review-only step refused on {harness}: worktree path {path:?} cannot be safely encoded in deny rules"
+                "review-only step refused on {}: worktree path {path:?} cannot be safely encoded in deny rules",
+                harness.label()
             ),
             Self::CanonicalizeShimDir { path, source } => write!(
                 f,
                 "review-only guard could not canonicalize shim directory {}: {source}",
                 path.display()
             ),
-            Self::PathUnset { program } => write!(
+            Self::PathUnset { tool } => write!(
                 f,
-                "review-only guard: PATH is unset; could not find real `{program}`"
+                "review-only guard: PATH is unset; could not find real `{}`",
+                tool.program()
             ),
-            Self::ProgramNotFound { program } => write!(
+            Self::ProgramNotFound { tool } => write!(
                 f,
-                "review-only guard: could not find real `{program}` on PATH"
+                "review-only guard: could not find real `{}` on PATH",
+                tool.program()
             ),
             Self::NonUtf8Argument { context } => {
                 write!(f, "review-only step: non-UTF-8 {context} is not allowed")
             }
-            Self::TooManyArguments { tool, max } => write!(
+            Self::TooManyArguments { tool } => write!(
                 f,
-                "review-only step: {} invocation exceeds {max} arguments",
+                "review-only step: {} invocation exceeds {SHIM_ARGS_MAX} arguments",
                 tool.program()
             ),
             Self::GitRefused(reason) | Self::GhRefused(reason) => {
@@ -393,6 +421,7 @@ impl std::error::Error for ReviewGuardError {
             | Self::FilesystemRootWorktree
             | Self::WorktreeSnapshot(_)
             | Self::AllocateGuardDir(_)
+            | Self::ShimPathTooLong
             | Self::PathTooLong { .. }
             | Self::UnsafeRulePath { .. }
             | Self::PathUnset { .. }
@@ -669,10 +698,7 @@ fn build_shim_path(guard_dir: &GuardDir) -> Result<OsString, ReviewGuardError> {
     if let Some(existing) = std::env::var_os("PATH") {
         for entry in std::env::split_paths(&existing) {
             if entries.len() >= PATH_ENTRIES_MAX {
-                return Err(ReviewGuardError::PathTooLong {
-                    max: PATH_ENTRIES_MAX,
-                    program: None,
-                });
+                return Err(ReviewGuardError::ShimPathTooLong);
             }
             entries.push(entry);
         }
@@ -682,23 +708,31 @@ fn build_shim_path(guard_dir: &GuardDir) -> Result<OsString, ReviewGuardError> {
     Ok(joined)
 }
 
-#[derive(Clone, Copy)]
-enum RulePathHarness {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulePathHarness {
     Claude,
     Agy,
 }
 
+impl RulePathHarness {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+}
+
 fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), ReviewGuardError> {
-    let (label, invalid_extra) = match harness {
-        RulePathHarness::Claude => (
-            "claude",
+    let invalid_extra = match harness {
+        RulePathHarness::Claude => {
             path.contains(',')
                 || path.contains('*')
                 || path.contains('?')
                 || path.contains('[')
-                || path.contains(']'),
-        ),
-        RulePathHarness::Agy => ("agy", false),
+                || path.contains(']')
+        }
+        RulePathHarness::Agy => false,
     };
     let invalid = path.is_empty()
         || path.contains('\0')
@@ -708,7 +742,7 @@ fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), Review
         || invalid_extra;
     if invalid {
         return Err(ReviewGuardError::UnsafeRulePath {
-            harness: label,
+            harness,
             path: path.to_owned(),
         });
     }
@@ -873,7 +907,7 @@ pub fn run_shim(tool: GuardedTool, args: &[OsString], shim_dir: &GuardDir) -> Ex
         eprintln!("{why}");
         return ExitCode::from(EXIT_CODE_REFUSED);
     }
-    let real_program = match find_real_program(tool.program(), shim_dir) {
+    let real_program = match find_real_program(tool, shim_dir) {
         Ok(program) => program,
         Err(why) => {
             eprintln!("{why}");
@@ -912,11 +946,7 @@ fn scrub_dangerous_env(command: &mut Command, rules: &ReviewGuardPolicy) {
     }
 }
 
-fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, ReviewGuardError> {
-    assert_ne!(program, "");
-    assert!(!program.contains('/'));
-    assert!(!program.contains('\0'));
-
+fn find_real_program(tool: GuardedTool, shim_dir: &GuardDir) -> Result<PathBuf, ReviewGuardError> {
     let guard_dir = shim_dir.as_path();
     let guard_canonical =
         fs::canonicalize(guard_dir).map_err(|source| ReviewGuardError::CanonicalizeShimDir {
@@ -924,20 +954,15 @@ fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, Revi
             source,
         })?;
 
-    let path_var = std::env::var_os("PATH").ok_or_else(|| ReviewGuardError::PathUnset {
-        program: program.to_owned(),
-    })?;
+    let path_var = std::env::var_os("PATH").ok_or(ReviewGuardError::PathUnset { tool })?;
     for (entries_scanned, path_entry) in std::env::split_paths(&path_var).enumerate() {
         if entries_scanned >= PATH_ENTRIES_MAX {
-            return Err(ReviewGuardError::PathTooLong {
-                max: PATH_ENTRIES_MAX,
-                program: Some(program.to_owned()),
-            });
+            return Err(ReviewGuardError::PathTooLong { tool });
         }
         if is_guard_dir(&path_entry, guard_dir, &guard_canonical) {
             continue;
         }
-        let candidate = path_entry.join(program);
+        let candidate = path_entry.join(tool.program());
         if !is_executable_file(&candidate) {
             continue;
         }
@@ -949,9 +974,7 @@ fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, Revi
         }
         return Ok(candidate);
     }
-    Err(ReviewGuardError::ProgramNotFound {
-        program: program.to_owned(),
-    })
+    Err(ReviewGuardError::ProgramNotFound { tool })
 }
 
 fn is_guard_dir(candidate: &Path, guard_dir: &Path, guard_canonical: &Path) -> bool {
@@ -1019,7 +1042,6 @@ pub fn check_git(args: &[OsString]) -> Result<(), ReviewGuardError> {
     if args.len() > SHIM_ARGS_MAX {
         return Err(ReviewGuardError::TooManyArguments {
             tool: GuardedTool::Git,
-            max: SHIM_ARGS_MAX,
         });
     }
     let rules = policy();
@@ -1467,7 +1489,6 @@ pub fn check_gh(args: &[OsString]) -> Result<(), ReviewGuardError> {
     if args.len() > SHIM_ARGS_MAX {
         return Err(ReviewGuardError::TooManyArguments {
             tool: GuardedTool::Gh,
-            max: SHIM_ARGS_MAX,
         });
     }
     let rules = policy();
@@ -2022,7 +2043,7 @@ mod tests {
         assert!(matches!(
             claude_bad_err,
             ReviewGuardError::UnsafeRulePath {
-                harness: "claude",
+                harness: RulePathHarness::Claude,
                 ref path,
             } if path.ends_with("bad,path")
         ));
@@ -2040,7 +2061,7 @@ mod tests {
         assert!(matches!(
             agy_bad_err,
             ReviewGuardError::UnsafeRulePath {
-                harness: "agy",
+                harness: RulePathHarness::Agy,
                 ref path,
             } if path.ends_with("agy)bad")
         ));
@@ -2094,7 +2115,6 @@ mod tests {
             git_oversized,
             ReviewGuardError::TooManyArguments {
                 tool: GuardedTool::Git,
-                max: SHIM_ARGS_MAX,
             }
         ));
         assert_eq!(
@@ -2107,7 +2127,6 @@ mod tests {
             gh_oversized,
             ReviewGuardError::TooManyArguments {
                 tool: GuardedTool::Gh,
-                max: SHIM_ARGS_MAX,
             }
         ));
         assert_eq!(
