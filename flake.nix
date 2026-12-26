@@ -221,6 +221,14 @@
             ./Cargo.lock
           ];
 
+          testFolders = pkgs.lib.fileset.unions (
+            pkgs.lib.concatMap (dir: [
+              (pkgs.lib.fileset.maybeMissing (./crates + "/${dir}/examples"))
+              (pkgs.lib.fileset.maybeMissing (./crates + "/${dir}/tests"))
+            ]) crateDirs
+          );
+          programFiles = pkgs.lib.fileset.difference cargoFiles testFolders;
+
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = cargoFiles;
@@ -231,6 +239,22 @@
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
               ./clippy.toml
+            ];
+          };
+
+          programLintSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              programFiles
+              ./clippy.toml
+            ];
+          };
+
+          voicelessSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              programFiles
+              ./.config/nextest.toml
             ];
           };
 
@@ -553,27 +577,26 @@
                 done
               '';
 
-          testThreadsPerCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else 4;
-          testThreadsUncappedMax = 23 / testThreadsPerCore;
+          testArgsFor =
+            source:
+            checksArgs
+            // {
+              src = source;
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+              disallowedRequisites = [
+                toolchain
+                cargoVendorDir
+                source
+                pkgs.protobuf
+                pkgs.cmake
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
 
-          testArgs = checksArgs // {
-            src = testSrc;
-            doCheck = false;
-            doInstallCargoArtifacts = false;
-            disallowedRequisites = [
-              toolchain
-              cargoVendorDir
-              src
-              testSrc
-              pkgs.protobuf
-              pkgs.cmake
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
-
-            LUNE_BUILT = "1";
-            NEXTEST_SHOW_PROGRESS = "counter";
-            NEXTEST_DOUBLE_SPAWN = "0";
-          };
+              LUNE_BUILT = "1";
+              NEXTEST_SHOW_PROGRESS = "counter";
+              NEXTEST_DOUBLE_SPAWN = "0";
+            };
 
           testPath = ''
             export PATH="${localToolchain}/bin:${pkgs.lib.makeBinPath testTools}:$PATH"
@@ -586,23 +609,27 @@
             fi
           '';
 
-          setTestThreads = ''
-            case "''${NIX_BUILD_CORES:-}" in
-              "" | *[!0-9]* | 0*)
-                echo "lune-tests: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
-                exit 1
-                ;;
-              [1-${toString testThreadsUncappedMax}])
-                test_threads=$((NIX_BUILD_CORES * ${toString testThreadsPerCore}))
-                ;;
-              *)
-                test_threads=24
-                ;;
-            esac
-          '';
+          testThreadsMax = 24;
+          setTestThreads =
+            threadsPerCore:
+            let
+              perCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else threadsPerCore;
+            in
+            ''
+              case "''${NIX_BUILD_CORES:-}" in
+                "" | *[!0-9]* | 0*)
+                  echo "lune-tests: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
+                  exit 1
+                  ;;
+              esac
+              test_threads=$((NIX_BUILD_CORES * ${toString perCore}))
+              if (( test_threads > ${toString testThreadsMax} )); then
+                test_threads=${toString testThreadsMax}
+              fi
+            '';
 
           testBuild = craneLib.mkCargoDerivation (
-            testArgs
+            testArgsFor testSrc
             // {
               pnameSuffix = "-test-build";
               cargoArtifacts = checksDeps;
@@ -624,34 +651,29 @@
             }
           );
 
-          testPartsCount = if pkgs.stdenv.hostPlatform.isDarwin then 1 else 2;
+          tested = craneLib.mkCargoDerivation (
+            testArgsFor testSrc
+            // {
+              pnameSuffix = "-tested";
+              cargoArtifacts = null;
 
-          testedPart =
-            part:
-            craneLib.mkCargoDerivation (
-              testArgs
-              // {
-                pnameSuffix = "-tested-${toString part}-of-${toString testPartsCount}";
-                cargoArtifacts = null;
-
-                buildPhaseCargoCommand = ''
-                  ${setTestThreads}
-                  ${testPath}
-                  ${pkgs.lib.getExe nextest} --built "${testBuild}" --profile ci \
-                    --partition "slice:${toString part}/${toString testPartsCount}" --test-threads "$test_threads"
-                '';
-              }
-            );
+              buildPhaseCargoCommand = ''
+                ${setTestThreads 8}
+                ${testPath}
+                ${pkgs.lib.getExe nextest} --built "${testBuild}" --profile ci --test-threads "$test_threads"
+              '';
+            }
+          );
 
           testedVoiceless = craneLib.mkCargoDerivation (
-            testArgs
+            testArgsFor voicelessSrc
             // {
               pnameSuffix = "-tested-voiceless";
               cargoArtifacts = voicelessDeps;
 
               buildPhaseCargoCommand = ''
                 ${requireChecksProfile}
-                ${setTestThreads}
+                ${setTestThreads 4}
                 ${testPath}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   -p lune --lib --no-default-features --test-threads "$test_threads"
@@ -659,16 +681,10 @@
             }
           );
 
-          testChecks =
-            pkgs.lib.listToAttrs (
-              pkgs.lib.genList (index: {
-                name = "cargo-tests-${toString (index + 1)}";
-                value = testedPart (index + 1);
-              }) testPartsCount
-            )
-            // {
-              cargo-tests-voiceless = testedVoiceless;
-            };
+          testChecks = {
+            cargo-tests = tested;
+            cargo-tests-voiceless = testedVoiceless;
+          };
 
           tests = pkgs.linkFarm "lune-tests" testChecks;
 
@@ -769,7 +785,7 @@
           clippyReleaseArgs = {
             pname = "luned-release-clippy";
             inherit version cargoVendorDir;
-            src = lintSrc;
+            src = programLintSrc;
             strictDeps = true;
 
             CARGO_PROFILE = "release";
@@ -803,7 +819,7 @@
           clippyCrossReleaseArgs = {
             pname = "luned-cross-release-clippy";
             inherit version cargoVendorDir;
-            src = lintSrc;
+            src = programLintSrc;
             strictDeps = true;
 
             CARGO_PROFILE = "release";
@@ -837,46 +853,32 @@
               allowedReferences = [ ];
             }
           );
-          deny = craneLib.cargoDeny {
-            inherit (daemon) pname version cargoVendorDir;
-            src = denySrc;
-            cargoDenyExtraArgs = "--offline --locked";
-            allowedReferences = [ ];
-          };
-
-          advisoryDbDir = "advisory-db-3157b0e258782691";
-
-          advisories = craneLib.cargoDeny {
-            inherit (daemon) version cargoVendorDir;
-            pname = "luned-advisories";
-            src = denySrc;
-            cargoDenyChecks = "advisories --allow index-failure";
-            cargoDenyExtraArgs = "--offline --locked";
-            allowedReferences = [ ];
-            preBuild = ''
-              db="$CARGO_HOME/advisory-dbs/${advisoryDbDir}"
-              mkdir -p "$db/.git"
-              cp -r --no-preserve=mode ${advisory-db}/crates "$db/crates"
-              touch "$db/.git/FETCH_HEAD"
-            '';
-          };
-
-          markerCheck =
-            name: attrs: command:
-            pkgs.runCommand name ({ allowedReferences = [ ]; } // attrs) command;
-
-          nixFiles = pkgs.lib.fileset.toSource {
+          profileFailuresOfBuilds = import ./nix/profiles.nix {
             root = ./.;
-            fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
+            inherit checksProfile;
+            derivationProfiles = {
+              checksDeps = checksDeps.CARGO_PROFILE or null;
+              voicelessDeps = voicelessDeps.CARGO_PROFILE or null;
+              testBuild = testBuild.CARGO_PROFILE or null;
+              testedVoiceless = testedVoiceless.CARGO_PROFILE or null;
+              clippy = clippy.CARGO_PROFILE or null;
+              clippyRelease = clippyRelease.CARGO_PROFILE or null;
+              clippyCrossRelease = clippyCrossRelease.CARGO_PROFILE or null;
+              releaseDeps = releaseDeps.CARGO_PROFILE or null;
+              luned = compiled.CARGO_PROFILE or null;
+            };
           };
 
-          nixLint =
-            tool: args:
-            markerCheck "lune-${tool.pname}" { } ''
-              cd ${nixFiles}
-              ${pkgs.lib.getExe tool} ${args}
-              touch "$out"
-            '';
+          codeMarkdownFailures =
+            let
+              rootPrefix = "${toString ./.}/";
+            in
+            import ./nix/code-markdown.nix {
+              root = ./.;
+              evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+              );
+            };
 
           rustfmtWrapper = pkgs.writeShellScript "rustfmt" ''
             ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
@@ -884,7 +886,19 @@
 
           ciCacheHelper = import ./nix/ci-cache.nix {
             inherit pkgs system cachedArtifactPaths;
-            root = ./.;
+            root = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./.github/workflows
+                ./flake.nix
+                ./flake.lock
+                ./nix/profiles.nix
+                ./Cargo.toml
+                ./Cargo.lock
+                ./rust-toolchain.toml
+                (pkgs.lib.fileset.fileFilter (file: file.name == "Cargo.toml") ./crates)
+              ];
+            };
             groupsBySystem = ciCacheGroupsBySystem;
             allSystemsCiCache = allCiCache;
             rawSharedGroups = {
@@ -905,202 +919,12 @@
           ciCache = ciCacheHelper.groups;
           ciCacheExport = ciCacheHelper.export;
 
-          crossLintChecks = {
+          clippyChecks = {
+            inherit clippy;
             clippy-cross = clippyCross;
             clippy-cross-release = clippyCrossRelease;
-          };
-
-          linuxLintChecks = {
-            inherit clippy deny;
-            ci-cache = ciCacheHelper.check;
-            fmt =
-              let
-                fmtSrc = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./Cargo.toml
-                    (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" || file.name == "Cargo.toml") ./crates)
-                    (pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.)
-                    ./proto
-                  ];
-                };
-              in
-              markerCheck "lune-fmt"
-                {
-                  nativeBuildInputs = [
-                    toolchain.availableComponents.cargo
-                    toolchain.availableComponents.rustfmt
-                    pkgs.buf
-                    pkgs.findutils
-                    pkgs.nixfmt
-                  ];
-                }
-                ''
-                  export HOME="$TMPDIR"
-                  cd ${fmtSrc}
-                  RUSTFMT=${rustfmtWrapper} cargo fmt --all --check
-                  if [[ -z "$(find . -name '*.nix' -print -quit)" ]]; then
-                    echo "lune-fmt: no .nix files found in fmtSrc" >&2
-                    exit 1
-                  fi
-                  find . -name '*.nix' -print0 | xargs -0 nixfmt --check
-                  buf format --diff --exit-code proto
-                  touch "$out"
-                '';
             clippy-release = clippyRelease;
-            statix = nixLint pkgs.statix "check .";
-            swift =
-              let
-                swift = import ./nix/swift.nix { inherit pkgs; };
-              in
-              markerCheck "lune-swift"
-                {
-                  src = pkgs.lib.fileset.toSource {
-                    root = ./.;
-                    fileset = pkgs.lib.fileset.unions [
-                      (pkgs.lib.fileset.fileFilter (file: file.hasExt "swift") ./ios)
-                      ./ios/.swiftlint.yml
-                    ];
-                  };
-                }
-                ''
-                  cd "$src"
-                  find . -name '*.swift' -print0 | ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe swift.check}
-                  touch "$out"
-                '';
-            deadnix = nixLint pkgs.deadnix "--hidden --fail .";
-            nextest-cleanup = nextest.check;
-            profiles =
-              let
-                failures = import ./nix/profiles.nix {
-                  root = ./.;
-                  inherit checksProfile;
-                  derivationProfiles = {
-                    checksDeps = checksDeps.CARGO_PROFILE or null;
-                    voicelessDeps = voicelessDeps.CARGO_PROFILE or null;
-                    testBuild = testBuild.CARGO_PROFILE or null;
-                    testedVoiceless = testedVoiceless.CARGO_PROFILE or null;
-                    clippy = clippy.CARGO_PROFILE or null;
-                    clippyRelease = clippyRelease.CARGO_PROFILE or null;
-                    clippyCrossRelease = clippyCrossRelease.CARGO_PROFILE or null;
-                    releaseDeps = releaseDeps.CARGO_PROFILE or null;
-                    luned = compiled.CARGO_PROFILE or null;
-                  };
-                };
-              in
-              markerCheck "lune-profiles" { } (
-                if failures == [ ] then
-                  ''touch "$out"''
-                else
-                  ''
-                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
-                    exit 1
-                  ''
-              );
-            ios-inputs =
-              let
-                failures = (import ./nix/ios-inputs.nix { root = ./.; }).errors;
-              in
-              markerCheck "lune-ios-inputs" { } (
-                if failures == [ ] then
-                  ''touch "$out"''
-                else
-                  ''
-                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
-                    exit 1
-                  ''
-              );
-            code-markdown =
-              let
-                rootPrefix = "${toString ./.}/";
-                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
-                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
-                );
-                failures = import ./nix/code-markdown.nix {
-                  root = ./.;
-                  inherit evaluatedCargoMarkdown;
-                };
-              in
-              markerCheck "lune-code-markdown" { } (
-                if failures == [ ] then
-                  ''touch "$out"''
-                else
-                  ''
-                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
-                    exit 1
-                  ''
-              );
-            comments =
-              let
-                comments = import ./nix/comments.nix { inherit pkgs; };
-              in
-              markerCheck "lune-comments" { } ''
-                cd ${./.}
-                find . -type f -print0 | ${pkgs.lib.getExe comments}
-                touch "$out"
-              '';
-            tla = markerCheck "lune-tla" { } ''
-              ${pkgs.lib.getExe tla.check} ${./tla}
-              touch "$out"
-            '';
-            typescript =
-              let
-                typescript = import ./nix/typescript.nix { inherit pkgs; };
-              in
-              markerCheck "lune-typescript"
-                {
-                  src = pkgs.lib.fileset.toSource {
-                    root = ./.;
-                    fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "ts") ./crates;
-                  };
-                }
-                ''
-                  cd "$src"
-                  find . -name '*.ts' -print0 | ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe typescript}
-                  touch "$out"
-                '';
-            workflows =
-              let
-                workflows = import ./nix/workflows.nix { inherit pkgs; };
-              in
-              markerCheck "lune-workflows"
-                {
-                  nativeBuildInputs = [ pkgs.git ];
-                  src = pkgs.lib.fileset.toSource {
-                    root = ./.;
-                    fileset = pkgs.lib.fileset.unions [
-                      ./.github/workflows
-                      ./install.sh
-                      ./site/Dockerfile
-                      (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
-                    ];
-                  };
-                }
-                ''
-                  cp -R "$src/." .
-                  git init --quiet
-                  git add --force .
-                  ${pkgs.lib.getExe workflows}
-                  touch "$out"
-                '';
-            site =
-              let
-                site = import ./nix/site.nix { inherit pkgs; };
-              in
-              markerCheck "lune-site" { } ''
-                ${pkgs.lib.getExe site} ${./site}
-                touch "$out"
-              '';
           };
-
-          crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
-            builtins.attrNames crossLintChecks
-          );
-
-          lintChecks =
-            pkgs.lib.throwIfNot (crossLintOverlap == [ ])
-              "flake.nix: crossLintChecks overlaps linuxLintChecks: ${pkgs.lib.concatStringsSep ", " crossLintOverlap}"
-              (linuxLintChecks // crossLintChecks);
 
           outputsOf = artifact: map (output: artifact.${output}.outPath) artifact.outputs;
 
@@ -1122,7 +946,7 @@
 
           cachedArtifactPaths = nixpkgs.lib.concatMap outputsOf cachedArtifacts;
 
-          cachedChecks = lintChecks // testChecks;
+          cachedChecks = clippyChecks // testChecks;
 
           cachedDerivations = cachedArtifacts ++ builtins.attrValues cachedChecks;
           rawCachedPaths =
@@ -1157,72 +981,73 @@
             check: next: nixpkgs.lib.throwIfNot check.ok check.message next
           ) rawCachedPaths cachedChecksList;
 
-          cachedCheck = markerCheck "lune-cached" { } (
-            builtins.seq (builtins.deepSeq cachedPaths (builtins.deepSeq allCiCache null)) ''
-              touch "$out"
-            ''
-          );
-
-          lints-linux = pkgs.linkFarm "lune-lints-linux" (
-            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) (
-              linuxLintChecks // { cached = cachedCheck; }
-            )
-          );
-
-          lints-cross = pkgs.linkFarm "lune-lints-cross" (
-            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) crossLintChecks
-          );
-
-          lints = pkgs.linkFarm "lune-lints" (
-            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) (
-              lintChecks // { cached = cachedCheck; }
-            )
-          );
-
-          withoutReadme = pkgs.lib.fileset.toSource {
+          withoutDocs = pkgs.lib.fileset.toSource {
             root = ./.;
-            fileset = pkgs.lib.fileset.difference ./. ./README.md;
+            fileset = pkgs.lib.fileset.difference ./. (
+              pkgs.lib.fileset.unions [
+                ./AGENTS.md
+                ./README.md
+                ./docs
+                ./ios
+                ./site
+              ]
+            );
           };
-          otherCommit = (import "${withoutReadme}/flake.nix").outputs (
+          otherCommit = (import "${withoutDocs}/flake.nix").outputs (
             inputs
             // {
               self = {
-                outPath = withoutReadme;
+                outPath = withoutDocs;
                 rev = "0000000000000000000000000000000000000000";
                 lastModified = self.lastModified + 1;
               };
             }
           );
-          releaseEval = markerCheck "lune-release-eval" { } (
-            pkgs.lib.throwIfNot (builtins.all
-              (
-                target:
-                let
-                  package = bySystem.${target}.luned;
-                  other = otherCommit.packages.${target}.luned;
-                in
-                package.compiled.drvPath == other.compiled.drvPath && package.drvPath != other.drvPath
-              )
-              systems
-            ) "changing README.md and the commit time must change only luned packaging" ''touch "$out"''
+          releaseEvalFailures = builtins.filter (failure: failure != null) (
+            map (
+              target:
+              let
+                package = bySystem.${target}.luned;
+                other = otherCommit.packages.${target}.luned;
+              in
+              if package.compiled.drvPath == other.compiled.drvPath && package.drvPath != other.drvPath then
+                null
+              else
+                "changing the docs and the commit time must change only luned packaging, not what is compiled for ${target}"
+            ) systems
+            ++ map (
+              name:
+              if cachedChecks.${name}.drvPath == otherCommit.checks.${system}.${name}.drvPath then
+                null
+              else
+                "changing only the docs, the site or the iOS app must not run ${name} again"
+            ) (builtins.attrNames cachedChecks)
           );
 
-          gateChecks = {
-            inherit advisories dev;
-            release-eval = releaseEval;
+          lint = import ./nix/lint.nix {
+            inherit
+              pkgs
+              toolchain
+              rustfmtWrapper
+              cargoVendorDir
+              denySrc
+              ;
+            advisoryDb = {
+              directory = "advisory-db-3157b0e258782691";
+              source = advisory-db;
+            };
+            ciCacheCheck = ciCacheHelper.check;
+            nextestCheck = nextest.check;
+            evaluated = {
+              cached = map (check: check.message) (builtins.filter (check: !check.ok) cachedChecksList);
+              ci-paths = import ./nix/ci-paths.nix { root = ./.; };
+              code-markdown = codeMarkdownFailures;
+              profiles = profileFailuresOfBuilds;
+              release-eval = releaseEvalFailures;
+            };
           };
 
-          workflowChecks = cachedChecks // {
-            cached = cachedCheck;
-            inherit lints lints-linux lints-cross;
-          };
-
-          gateOverlap = builtins.filter (name: workflowChecks ? ${name}) (builtins.attrNames gateChecks);
-
-          checks =
-            pkgs.lib.throwIfNot (gateOverlap == [ ])
-              "flake.nix: gateChecks overlaps the checks the workflow builds: ${pkgs.lib.concatStringsSep ", " gateOverlap}"
-              (workflowChecks // gateChecks);
+          checks = clippyChecks // testChecks // { inherit dev lint; };
 
           dev = import ./nix/dev {
             inherit

@@ -1,8 +1,45 @@
 [nix]
 systems = ["x86_64-linux"]
 
+[nix.when."checks.{system}.clippy-cross-release"]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "clippy.toml",
+  "rust-toolchain.toml",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "crates/*/Cargo.toml",
+  "crates/*/build.rs",
+  "crates/luned/src/git.rs",
+]
+
+[nix.when."checks.{system}.clippy-release"]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "clippy.toml",
+  "rust-toolchain.toml",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "crates/*/Cargo.toml",
+  "crates/*/build.rs",
+  "crates/luned/src/git.rs",
+]
+
 [[steps]]
 name = "breaking"
+when.paths = [
+  "proto/**",
+  "crates/protocol/src/level.rs",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "nix/dev/default.nix",
+  "nix/dev/commands/lint.nix",
+]
 command = ["nix", "run", "--inputs-from", ".", "nixpkgs#bashNonInteractive", "--", "-euc", '''
 if [ -z "${GARIMPO_BASE_SHA:-}" ]; then
   echo "Skipping protocol comparison because GARIMPO_BASE_SHA is unset or empty."

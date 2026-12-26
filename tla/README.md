@@ -22,7 +22,8 @@ dev verify
 
 This runs `lune-tla` (from [`nix/tla.nix`](../nix/tla.nix)) over this folder, using an everystate pinned by hash from
 npm, and prints how many distinct states each spec covers. CI runs the same check as part of
-`checks.x86_64-linux.lints`. To read the counterexample trace of one guard's broken config:
+`checks.x86_64-linux.lint`, and `checks.x86_64-linux.lint.tla` runs it alone. To read the counterexample trace of one
+guard's broken config:
 
 ```sh
 dev verify FlowLifecycle.GuardInFlightOpen
