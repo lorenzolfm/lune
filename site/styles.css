@@ -22,6 +22,7 @@ main:focus{outline:0}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .skip{position:fixed;z-index:9;top:-80px;left:20px;background:var(--paper);color:var(--ink);padding:12px 18px}
 .skip:focus{top:12px}
+.skip:focus-visible{box-shadow:0 0 0 4px var(--ink)}
 
 .scene{position:absolute;inset:0 0 auto;height:100vh;height:100lvh;overflow:hidden;z-index:-1;contain:strict}
 .live .scene{position:fixed}
@@ -51,7 +52,8 @@ nav{display:flex;gap:26px;justify-self:end}
 nav a{text-decoration:none;padding-block:10px;font-weight:700}nav a:hover{text-decoration:underline}
 .live .morning{color:var(--paper)}
 .lightsky header,.lightsky .morning,html:not(.live) .morning{color:var(--ink)}
-.lightsky header :focus-visible{outline-color:var(--ink)}
+.lightsky header :focus-visible,.lightsky .skip:focus-visible{outline-color:var(--ink)}
+.lightsky .skip:focus-visible{box-shadow:0 0 0 4px var(--paper)}
 
 .hero{min-height:100svh;padding:clamp(104px,17vh,200px) var(--side) 40px}
 .hero .copy{max-width:min(54vw,860px)}
