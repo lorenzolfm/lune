@@ -42,6 +42,24 @@ NoFlow == [phase |-> "none", mode |-> "unattended", view |-> 0, generation |-> 0
 NoSnapshot == [heard |-> FALSE, revision |-> 0, held |-> FALSE]
 NoStart == [mode |-> "none", revision |-> 0]
 
+Started == 1..MaxGeneration
+Flows ==
+    [phase : {"none"}, mode : {"unattended"}, view : {0}, generation : Generations]
+    \cup [phase : {"running"}, mode : {"unattended"}, view : 0..MaxViews, generation : Started]
+    \cup [phase : {"stopping"}, mode : {"unattended"}, view : ViewIds, generation : Started]
+    \cup [phase : {"opening"}, mode : {"interactive"}, view : {0}, generation : Started]
+    \cup [phase : {"waiting", "paused_waiting"}, mode : {"interactive"}, view : ViewIds,
+          generation : Started]
+    \cup [phase : {"paused"}, mode : Modes, view : 0..MaxViews, generation : Started]
+Messages ==
+    [says : {"known"}, revision : Revisions, holds : BOOLEAN]
+    \cup [says : {"start"}, revision : 1..MaxRevision, mode : Modes]
+Openers ==
+    [generation : Started, kind : Modes, state : {"spawned", "failed"}, view : {0},
+     replaces : 0..MaxViews]
+    \cup [generation : Started, kind : Modes, state : {"opened"}, view : ViewIds,
+          replaces : 0..MaxViews]
+
 UnusedViews == { v \in ViewIds : views[v] = "unused" }
 FreshView == CHOOSE v \in UnusedViews : \A u \in UnusedViews : v <= u
 StepViews == { v \in ViewIds : views[v] \in {"step", "interactive", "exited"} }
@@ -60,7 +78,7 @@ StayingAgents == { v \in ViewIds : views[v] \in {"step", "interactive"} /\ ~Leav
 ClosedIn(shown, v) == IF v /= 0 /\ shown[v] /= "user" THEN [shown EXCEPT ![v] = "closed"] ELSE shown
 
 Init ==
-    /\ layouts = [revision |-> 0, holds |-> FALSE, went |-> FALSE]
+    /\ layouts = [revision |-> 0, worktree |-> "unborn"]
     /\ coreQueue = << >>
     /\ core = [revision |-> 0, holds |-> FALSE, told |-> FALSE]
     /\ flowsQueue = << >>
@@ -77,58 +95,53 @@ Init ==
     /\ openedStale = FALSE
 
 TypeOK ==
-    /\ layouts \in [revision : Revisions, holds : BOOLEAN, went : BOOLEAN]
+    /\ layouts \in [revision : Revisions, worktree : {"unborn", "held", "gone"}]
     /\ coreQueue \in Seq([revision : Revisions, holds : BOOLEAN])
     /\ Len(coreQueue) <= MaxRevision
     /\ core \in [revision : Revisions, holds : BOOLEAN, told : BOOLEAN]
-    /\ flowsQueue \in Seq([says : {"known", "start"}, revision : Revisions, holds : BOOLEAN, mode : Modes])
+    /\ flowsQueue \in Seq(Messages)
     /\ Len(flowsQueue) <= 2
-    /\ asking \in [mode : Modes \cup {"none"}, revision : Revisions]
+    /\ asking \in {NoStart} \cup [mode : Modes, revision : 1..MaxRevision]
     /\ starts \in 0..MaxStarts
-    /\ known \in [heard : BOOLEAN, revision : Revisions, held : BOOLEAN]
+    /\ known \in {NoSnapshot} \cup [heard : {TRUE}, revision : Revisions, held : BOOLEAN]
     /\ seen \in Revisions
     /\ IgnoreStaleWorktrees /\ seen /= 0 /\ known.heard => known.revision < seen
-    /\ flow.phase \in {"none", "running", "opening", "waiting", "paused", "paused_waiting", "stopping"}
-    /\ flow.mode \in Modes
-    /\ flow.view \in 0..MaxViews
-    /\ flow.generation \in Generations
-    /\ flow.phase \in {"none", "opening"} => flow.view = 0
-    /\ flow.phase \in {"waiting", "paused_waiting", "stopping"} => flow.view /= 0
-    /\ flow.view /= 0 => views[flow.view] \in {"step", "interactive", "exited", "user", "closed"}
-    /\ nextGeneration \in 1..(MaxGeneration + 1)
+    /\ flow \in Flows
+    /\ flow.view /= 0 => views[flow.view] /= "unused"
+    /\ nextGeneration \in (flow.generation + 1)..(MaxGeneration + 1)
     /\ startedAt \in Revisions
+    /\ flow.phase /= "none" => startedAt /= 0
     /\ views \in [ViewIds -> {"unused", "step", "interactive", "exited", "user", "closed"}]
-    /\ openWorkers \subseteq
-        [generation : 1..MaxGeneration, kind : Modes, state : {"spawned", "opened", "failed"},
-         view : 0..MaxViews, replaces : 0..MaxViews]
-    /\ \A w \in openWorkers : (w.state = "opened") = (w.view /= 0)
+    /\ openWorkers \subseteq Openers
+    /\ \A w \in openWorkers : w.generation < nextGeneration
     /\ takeOverWorkers \subseteq
-        [generation : 1..MaxGeneration, stops : ViewIds, state : {"waiting", "ended", "gave_up"}]
+        [generation : Started, stops : ViewIds, state : {"waiting", "ended", "gave_up"}]
     /\ openedStale \in BOOLEAN
 
 -----------------------------------------------------------------------------
 
-LayoutsChange(holds, went) ==
+LayoutsHold == layouts.worktree = "held"
+
+LayoutsChange(worktree) ==
     /\ layouts.revision < MaxRevision
     /\ LET revision == layouts.revision + 1 IN
-        /\ layouts' = [revision |-> revision, holds |-> holds, went |-> went]
-        /\ coreQueue' = Append(coreQueue, [revision |-> revision, holds |-> holds])
+        /\ layouts' = [revision |-> revision, worktree |-> worktree]
+        /\ coreQueue' = Append(coreQueue, [revision |-> revision, holds |-> worktree = "held"])
     /\ UNCHANGED <<core, flowsQueue, asking, starts, known, seen, flow, nextGeneration, startedAt,
                    openWorkers, takeOverWorkers, openedStale>>
 
 LayoutsAddsWorktree ==
-    /\ ~layouts.holds
-    /\ ~layouts.went
-    /\ LayoutsChange(TRUE, FALSE)
+    /\ layouts.worktree = "unborn"
+    /\ LayoutsChange("held")
     /\ UNCHANGED views
 
 LayoutsDropsWorktree ==
-    /\ layouts.holds
-    /\ LayoutsChange(FALSE, TRUE)
+    /\ LayoutsHold
+    /\ LayoutsChange("gone")
     /\ views' = [v \in ViewIds |-> IF views[v] = "unused" THEN "unused" ELSE "closed"]
 
 LayoutsChangesElsewhere ==
-    /\ LayoutsChange(layouts.holds, layouts.went)
+    /\ LayoutsChange(layouts.worktree)
     /\ UNCHANGED views
 
 CoreHearsProjects ==
@@ -142,11 +155,11 @@ CoreTellsFlows ==
     /\ Len(flowsQueue) < 2
     /\ core' = [core EXCEPT !.told = TRUE]
     /\ flowsQueue' = Append(flowsQueue,
-        [says |-> "known", revision |-> core.revision, holds |-> core.holds, mode |-> "unattended"])
+        [says |-> "known", revision |-> core.revision, holds |-> core.holds])
     /\ UNCHANGED <<layouts, coreQueue, asking, starts, known, seen, flow, nextGeneration, startedAt, viewVars>>
 
 DaemonReadsFolder(mode) ==
-    /\ layouts.holds
+    /\ LayoutsHold
     /\ asking = NoStart
     /\ starts < MaxStarts
     /\ asking' = [mode |-> mode, revision |-> layouts.revision]
@@ -157,7 +170,7 @@ DaemonSendsStart ==
     /\ asking /= NoStart
     /\ Len(flowsQueue) < 2
     /\ flowsQueue' = Append(flowsQueue,
-        [says |-> "start", revision |-> asking.revision, holds |-> TRUE, mode |-> asking.mode])
+        [says |-> "start", revision |-> asking.revision, mode |-> asking.mode])
     /\ asking' = NoStart
     /\ UNCHANGED <<layouts, coreQueue, core, starts, known, seen, flow, nextGeneration, startedAt, viewVars>>
 
@@ -204,7 +217,7 @@ FlowsHearsStart ==
 WorkerOpensTerminal(w) ==
     /\ w \in openWorkers
     /\ w.state = "spawned"
-    /\ layouts.holds
+    /\ LayoutsHold
     /\ UnusedViews /= {}
     /\ views' = [ClosedIn(views, w.replaces) EXCEPT
         ![FreshView] = IF w.kind = "unattended" THEN "step" ELSE "interactive"]
@@ -297,7 +310,7 @@ ControlTakeOverPaused ==
     /\ \/ /\ flow.view /= 0
           /\ views[flow.view] /= "closed"
           /\ views' = [views EXCEPT ![flow.view] = "user"]
-       \/ /\ layouts.holds
+       \/ /\ LayoutsHold
           /\ UnusedViews /= {}
           /\ views' = [views EXCEPT ![FreshView] = "user"]
     /\ UNCHANGED <<worktreeVars, startedAt, openWorkers, takeOverWorkers, openedStale>>
@@ -333,7 +346,7 @@ FlowsHearsStepEnded(t) ==
         IF stale /\ BindTakeOverToGeneration
         THEN UNCHANGED <<flow, views, openedStale>>
         ELSE /\ flow' = IF flow.phase = "stopping" THEN [flow EXCEPT !.phase = "paused"] ELSE flow
-             /\ IF layouts.holds /\ UnusedViews /= {}
+             /\ IF LayoutsHold /\ UnusedViews /= {}
                 THEN /\ views' = [views EXCEPT ![FreshView] = "user"]
                      /\ openedStale' = (openedStale \/ stale)
                 ELSE UNCHANGED <<views, openedStale>>
@@ -389,10 +402,10 @@ NoOrphanedStepView ==
     openWorkers = {} => StepViews \subseteq {flow.view}
 
 StartedFlowSurvivesCoreSync ==
-    (startedAt /= 0 /\ layouts.holds) => flow.phase /= "none"
+    (startedAt /= 0 /\ LayoutsHold) => flow.phase /= "none"
 
 NoFlowOutlivesItsWorktree ==
-    (/\ ~layouts.holds
+    (/\ ~LayoutsHold
      /\ coreQueue = << >>
      /\ core.told
      /\ \A i \in 1..Len(flowsQueue) : flowsQueue[i].says /= "known")

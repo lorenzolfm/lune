@@ -54,6 +54,9 @@ that comes back with it `FALSE`. Every guard is in the code today except `EndMad
   line, and `CHECK_DEADLOCK FALSE`, each entry indented four spaces. It rejects any other line, even one TLC accepts
   (`INVARIANT X`, `G=TRUE`), rather than miss a guard or an invariant in it.
 
+`TypeOK` lists the shapes a variable can take, each with only the fields that state has, so a transition into a state
+the code can't be in breaks it. Keep it that tight when you add a field or a state.
+
 A guard stays in its spec for as long as the code has the fix. When the code moves on, change the action that models it
 and the tables here, then update the *Confirmed against* line below once you've re-read the code it touches. When a
 model finds a new race, add the fix as a guard and say here that the code doesn't have it yet.
@@ -84,9 +87,9 @@ interactive, with its opener and take-over threads and the user's Pause, Resume,
 | `FlowsHearsStart` | `luned/src/flows/mod.rs` `start_flow_on_terms` → `check_start` → `Worktrees::saw` |
 | `WorkerOpensTerminal(w)`, `WorkerFailsToOpen(w)` | `luned/src/flows/mod.rs` `spawn_open_terminal`'s thread → `luned/src/layouts.rs` `OpenShipStep` or `OpenNamedTerminal`; `replace` closes the view it `replaces` |
 | `FlowsHearsOpened(w)`, `FlowsHearsUnopened(w)` | `luned/src/flows/mod.rs` `handle_worker_done`, `abandoned`; `domain/src/flows.rs` `on_view_opened`, `late_view_opened`, `pause_opening_step` |
-| `StepExits(v)` | the step's process ends, on its own or by its stop file → `luned/src/layouts.rs` `heard_listed`, `step_running` |
+| `StepExits(v)` | the step's process ends, on its own or by its stop file → `luned/src/layouts.rs` `heard_listed`, `step_running`; for a ship, its exit file → `luned/src/flows/ship_steps.rs` `ship_step_running` |
 | `ControlPause` | `domain/src/flows.rs` `FlowRun::on_pause` |
-| `ControlReopen` | Resume from `Resumes::Restart` (`resume_from_pause` → `enter_stage`) and RetryStep, both behind `luned/src/flows/mod.rs` `busy_wait` |
+| `ControlReopen` | Resume from `StoppedResumes::Restart` (`resume_from_pause` → `enter_stage`) and RetryStep, both behind `luned/src/flows/mod.rs` `busy_wait` |
 | `ControlResumeWaiting` | Resume from `StoppedResumes::WaitInteractive` |
 | `ControlTakeOverRunning` | `domain/src/flows.rs` `on_take_over` → `StoppingForTakeOver`; `luned/src/flows/mod.rs` starts the `flow-takeover` thread |
 | `ControlTakeOverPaused` | TakeOver from Paused: `luned/src/flows/mod.rs` `open_take_over`, or a focus of the view it holds |
@@ -97,7 +100,8 @@ interactive, with its opener and take-over threads and the user's Pause, Resume,
 Invariants:
 
 - `AtMostOneActiveAgent`: at most one unattended step runs in the worktree, and at most one agent that isn't already on
-  its way out. No take-over opens after its generation was superseded (`openedStale`).
+  its way out. No take-over opens after its generation was superseded (`openedStale`). A take-over's agent is the
+  user's and isn't counted, so Resume may start a step while one is still open.
 - `NoOrphanedStepView`: once every opener has been heard, the only step view still open is the flow's.
 - `StartedFlowSurvivesCoreSync`: a started flow on a worktree that `layouts` still holds, and that nobody aborted, is
   not dropped from `flows`' registry.
@@ -119,8 +123,12 @@ Where the model differs from the code at `786df628`:
 - `StepExits` may happen at any time, or never. In the code a step told to stop reads its stop file, which only makes
   the exit more likely, so the model has no stop file.
 - `ControlReopen` stands for every control that opens the step again, from any phase that allows one of them.
-- A failed opener always closes the view it replaces. In `spawn_open_terminal` one path doesn't: a `StepOrder` too long
-  to be written.
+- A ship's unattended steps share one terminal, its ship's log, and a step starts there only once `flows` hears its
+  opener and writes the order (`luned/src/flows/ship_steps.rs` `ordered_step`). One heard too late never starts. The
+  model gives each step a view of its own that runs as soon as it opens, as review flows do, so it allows more than a
+  ship does.
+- A failed opener always closes the view it replaces. The code leaves it open when the opener panics or can't start
+  (`WORKERS_MAX` run already, or no thread), and when a `StepOrder` is too long to be written.
 - Not modelled: step success and stage advance, the landing phases and their openers, `network_retry_in_flight`, a
   merged flow still removing its worktree, `handle_mux_replaced`, Antigravity's sign-in, and daemon restarts.
 
@@ -149,11 +157,11 @@ and `owns` watches it. Its terminals may end, it may empty or crash, and `layout
 | `LayoutsRestores(v)` | `restore_begin` → `Call::Tags` → `adopt` for one still live, `remade` for one that isn't |
 | `MuxMakes` | `luned/src/mux/own/server.rs` `made_in_worktree` (`on_started`), answered as `Answer::Made { at }` |
 | `MuxTimesOut` | `Server::make` passes its `MADE` deadline, and `mux/src/mux.rs` `Asker` is dropped |
-| `MuxFinishesTimedOutSpawn(p)` | `Reserved::start` → `Model::place`, which refuses a `Slot::Abandoned` |
+| `MuxFinishesTimedOutSpawn(v)` | `Reserved::start` → `Model::place`, which refuses a `Slot::Abandoned` |
 | `LayoutsHearsMade` | `luned/src/layouts.rs` `heard_made` → `made`, as `Heard::Seen` if the last listing holds its key, or `reap` |
 | `LayoutsHearsUnmade` | `unopened` for an open; a restore keeps the view and tries again |
 | `LayoutsDropsViewBeingMade` | any change that takes the view out of the store while its make is out, such as the projects file read again |
-| `MuxReaps` | the `layouts mux` thread runs `Terminals::closed` for `Call::Reap` |
+| `MuxReaps` | the `layouts mux` thread runs `Terminals::closed` for `Call::Reap`; closing the last terminal empties `lune-mux` here too |
 | `LayoutsHearsOwns` | `Command::Listed` and `Command::Emptied` (`heard_listed`), `Command::Crashed` and `Command::Unreached` |
 
 Invariants:

@@ -33,6 +33,7 @@ vars == <<
 Daemons == 1..MaxDaemons
 ClockMax == Sweep + Start + 1
 Holds(d) == dState[d] \in {"claimed", "serving", "unsocketed", "draining"}
+Timed(d) == dState[d] \in {"claimed", "unsocketed", "draining"}
 
 Init ==
     /\ clock = 0
@@ -67,7 +68,8 @@ TypeOK ==
     /\ (cStarting = "started") = (cChild /= 0)
     /\ \A d \in Daemons : (dState[d] = "unborn") = (d >= nextDaemon)
     /\ \A d \in Daemons : Holds(d) = (lockHolder = d)
-    /\ sockOwner /= 0 => dState[sockOwner] = "serving"
+    /\ \A d \in Daemons : Timed(d) = (dUntil[d] /= 0)
+    /\ \A d \in Daemons : (dState[d] = "serving") = (sockOwner = d)
     /\ termed /= 0 => dState[termed] = "dead"
 
 Reaches == sockOwner /= 0
@@ -104,8 +106,9 @@ DaemonNoticesSocketGone(d) ==
 DaemonFinishesDrain(d) ==
     /\ dState[d] = "draining"
     /\ dState' = [dState EXCEPT ![d] = "dead"]
+    /\ dUntil' = [dUntil EXCEPT ![d] = 0]
     /\ lockHolder' = 0
-    /\ UNCHANGED <<clock, sockOwner, nextDaemon, dUntil, ended, termed, stopperStarts,
+    /\ UNCHANGED <<clock, sockOwner, nextDaemon, ended, termed, stopperStarts,
                    cPhase, cStarting, cChild, cDeadline>>
 
 DaemonClaims(d) ==
@@ -121,8 +124,9 @@ DaemonClaims(d) ==
 DaemonListens(d) ==
     /\ dState[d] = "claimed"
     /\ dState' = [dState EXCEPT ![d] = "serving"]
+    /\ dUntil' = [dUntil EXCEPT ![d] = 0]
     /\ sockOwner' = d
-    /\ UNCHANGED <<clock, lockHolder, nextDaemon, dUntil, ended, termed, stopperStarts,
+    /\ UNCHANGED <<clock, lockHolder, nextDaemon, ended, termed, stopperStarts,
                    cPhase, cStarting, cChild, cDeadline>>
 
 ExternalSigterm(d) ==
@@ -130,9 +134,10 @@ ExternalSigterm(d) ==
     /\ termed = 0
     /\ termed' = d
     /\ dState' = [dState EXCEPT ![d] = "dead"]
+    /\ dUntil' = [dUntil EXCEPT ![d] = 0]
     /\ lockHolder' = IF lockHolder = d THEN 0 ELSE lockHolder
     /\ sockOwner' = IF sockOwner = d THEN 0 ELSE sockOwner
-    /\ UNCHANGED <<clock, nextDaemon, dUntil, ended, stopperStarts, cPhase, cStarting, cChild, cDeadline>>
+    /\ UNCHANGED <<clock, nextDaemon, ended, stopperStarts, cPhase, cStarting, cChild, cDeadline>>
 
 StopperStartsAnother ==
     /\ termed /= 0

@@ -34,24 +34,40 @@ vars == <<
 >>
 
 Clocks == 0..MaxClock
+Muxes == {1, 2}
 Unknown == [is |-> "unknown", mux |-> 0, at |-> 0]
 Seen(m) == [is |-> "seen", mux |-> m, at |-> 0]
 Made(m, at) == [is |-> "made", mux |-> m, at |-> at]
 NoCall == [view |-> "none", restores |-> FALSE]
 NoListing == [mux |-> 0, upTo |-> 0, views |-> {}]
 NoAnswer == [is |-> "none", view |-> "none", restores |-> FALSE, mux |-> 0, at |-> 0]
+Asleep == [watches |-> 0, since |-> 0, told |-> NoListing]
 
-LiveNow == { v \in Views : mux.runs /= 0 /\ live[v] = mux.runs }
+Listings == [mux : Muxes, upTo : Clocks, views : SUBSET Views]
+KnownAs ==
+    {Unknown}
+    \cup [is : {"seen"}, mux : Muxes, at : {0}]
+    \cup [is : {"made"}, mux : Muxes, at : 1..MaxClock]
+Messages ==
+    [says : {"listed"}, since : Clocks, listing : Listings]
+    \cup [says : {"emptied", "went"}, since : Clocks, listing : {NoListing}]
+Answers ==
+    {NoAnswer}
+    \cup [is : {"made"}, view : Views, restores : BOOLEAN, mux : Muxes, at : 1..MaxClock]
+    \cup [is : {"failed"}, view : Views, restores : BOOLEAN, mux : {0}, at : {0}]
+
 Making(v) == call.view = v \/ answer.view = v
 Unheard(v) == answer.is = "made" /\ answer.view = v
 MayCall == call = NoCall /\ answer = NoAnswer /\ reaping = "none"
 NextMux == IF mux.runs = 0 THEN 2 ELSE mux.runs
-ListingNow == [mux |-> mux.runs, upTo |-> placedAt, views |-> LiveNow]
+MuxLeftWith(stay, starting) ==
+    IF mux.runs = 1 /\ stay = {} /\ starting = {} THEN [runs |-> 0, ended |-> "emptied"] ELSE mux
+ListingNow == [mux |-> mux.runs, upTo |-> placedAt, views |-> live]
 
 Init ==
     /\ clock = 1
     /\ mux = [runs |-> 1, ended |-> "no"]
-    /\ live = [v \in Views |-> IF v = "v1" THEN 1 ELSE 0]
+    /\ live = {"v1"}
     /\ placedAt = 0
     /\ pending = {}
     /\ unopened = Views \ {"v1"}
@@ -69,40 +85,41 @@ TypeOK ==
     /\ clock \in 1..MaxClock
     /\ mux \in [runs : 0..2, ended : {"no", "emptied", "crashed"}]
     /\ (mux.runs = 1) = (mux.ended = "no")
-    /\ live \in [Views -> 0..2]
+    /\ live \subseteq Views
+    /\ mux.runs = 0 => live \cup pending = {}
+    /\ mux.runs = 1 => live \cup pending /= {}
     /\ placedAt \in Clocks
-    /\ pending \subseteq [view : Views, mux : 1..2]
+    /\ pending \subseteq Views
     /\ unopened \subseteq Views
     /\ store \subseteq Views
     /\ store \cap unopened = {}
-    /\ known \in [Views -> [is : {"unknown", "seen", "made"}, mux : 0..2, at : Clocks]]
-    /\ last \in [mux : 0..2, upTo : Clocks, views : SUBSET Views]
-    /\ owns \in [watches : 0..2, since : Clocks, told : [mux : 0..2, upTo : Clocks, views : SUBSET Views]]
+    /\ known \in [Views -> KnownAs]
+    /\ last \in {NoListing} \cup Listings
+    /\ owns \in {Asleep} \cup [watches : Muxes, since : Clocks, told : Listings]
+    /\ owns.told.mux = owns.watches
     /\ woken \in BOOLEAN
-    /\ heard \in Seq([says : {"listed", "emptied", "went"}, since : Clocks,
-                     listing : [mux : 0..2, upTo : Clocks, views : SUBSET Views]])
+    /\ heard \in Seq(Messages)
     /\ Len(heard) <= 2
-    /\ call \in [view : Views \cup {"none"}, restores : BOOLEAN]
-    /\ answer \in [is : {"none", "made", "failed"}, view : Views \cup {"none"}, restores : BOOLEAN,
-                   mux : 0..2, at : Clocks]
+    /\ call \in {NoCall} \cup [view : Views, restores : BOOLEAN]
+    /\ answer \in Answers
     /\ reaping \in Views \cup {"none"}
+    /\ call /= NoCall => answer = NoAnswer /\ reaping = "none"
+    /\ answer /= NoAnswer => reaping = "none"
 
 -----------------------------------------------------------------------------
 
 Mux1LosesTerminal(v) ==
     /\ mux.runs = 1
-    /\ live[v] = 1
-    /\ live' = [live EXCEPT ![v] = 0]
-    /\ mux' = IF pending = {} /\ \A u \in Views \ {v} : live[u] /= 1
-              THEN [runs |-> 0, ended |-> "emptied"]
-              ELSE mux
+    /\ v \in live
+    /\ live' = live \ {v}
+    /\ mux' = MuxLeftWith(live \ {v}, pending)
     /\ UNCHANGED <<clock, placedAt, pending, unopened, store, known, owns, woken, heard, last, call,
                    answer, reaping>>
 
 Mux1Crashes ==
     /\ mux.runs = 1
     /\ mux' = [runs |-> 0, ended |-> "crashed"]
-    /\ live' = [v \in Views |-> 0]
+    /\ live' = {}
     /\ pending' = {}
     /\ UNCHANGED <<clock, placedAt, unopened, store, known, owns, woken, heard, last, call, answer,
                    reaping>>
@@ -121,7 +138,7 @@ OwnsHearsEnd ==
     /\ owns.watches = 1
     /\ mux.runs /= 1
     /\ Len(heard) < 2
-    /\ owns' = [watches |-> 0, since |-> 0, told |-> NoListing]
+    /\ owns' = Asleep
     /\ heard' = Append(heard,
         [says |-> IF mux.ended = "emptied" THEN "emptied" ELSE "went",
          since |-> owns.since, listing |-> NoListing])
@@ -158,7 +175,7 @@ LayoutsRestores(v) ==
     /\ v \in store
     /\ known[v] = Unknown
     /\ clock < MaxClock
-    /\ IF v \in LiveNow
+    /\ IF v \in live
        THEN /\ clock' = clock + 1
             /\ known' = [known EXCEPT ![v] = Made(mux.runs, clock + 1)]
             /\ woken' = TRUE
@@ -172,7 +189,7 @@ MuxMakes ==
     /\ clock < MaxClock
     /\ clock' = clock + 1
     /\ mux' = [mux EXCEPT !.runs = NextMux]
-    /\ live' = [live EXCEPT ![call.view] = NextMux]
+    /\ live' = live \cup {call.view}
     /\ placedAt' = clock + 1
     /\ answer' = [is |-> "made", view |-> call.view, restores |-> call.restores,
                   mux |-> NextMux, at |-> clock + 1]
@@ -182,20 +199,18 @@ MuxMakes ==
 MuxTimesOut ==
     /\ call /= NoCall
     /\ mux' = [mux EXCEPT !.runs = NextMux]
-    /\ pending' = pending \cup {[view |-> call.view, mux |-> NextMux]}
+    /\ pending' = pending \cup {call.view}
     /\ answer' = [is |-> "failed", view |-> call.view, restores |-> call.restores, mux |-> 0, at |-> 0]
     /\ call' = NoCall
     /\ UNCHANGED <<clock, live, placedAt, unopened, store, known, owns, woken, heard, last, reaping>>
 
-MuxFinishesTimedOutSpawn(p) ==
-    /\ p \in pending
-    /\ pending' = pending \ {p}
+MuxFinishesTimedOutSpawn(v) ==
+    /\ v \in pending
+    /\ pending' = pending \ {v}
     /\ IF ReapTimedOutSpawn
        THEN /\ UNCHANGED live
-            /\ mux' = IF mux.runs = 1 /\ pending = {p} /\ LiveNow = {}
-                      THEN [runs |-> 0, ended |-> "emptied"]
-                      ELSE mux
-       ELSE /\ live' = [live EXCEPT ![p.view] = p.mux]
+            /\ mux' = MuxLeftWith(live, pending \ {v})
+       ELSE /\ live' = live \cup {v}
             /\ UNCHANGED mux
     /\ UNCHANGED <<clock, placedAt, unopened, store, known, owns, woken, heard, last, call, answer,
                    reaping>>
@@ -241,9 +256,10 @@ LayoutsDropsViewBeingMade ==
 
 MuxReaps ==
     /\ reaping /= "none"
-    /\ live' = [live EXCEPT ![reaping] = 0]
+    /\ live' = live \ {reaping}
+    /\ mux' = MuxLeftWith(live \ {reaping}, pending)
     /\ reaping' = "none"
-    /\ UNCHANGED <<clock, mux, placedAt, pending, unopened, store, known, owns, woken, heard, last,
+    /\ UNCHANGED <<clock, placedAt, pending, unopened, store, known, owns, woken, heard, last,
                    call, answer>>
 
 LayoutsHearsOwns ==
@@ -282,7 +298,7 @@ Next ==
     \/ \E v \in Views : LayoutsRestores(v)
     \/ MuxMakes
     \/ MuxTimesOut
-    \/ \E p \in pending : MuxFinishesTimedOutSpawn(p)
+    \/ \E v \in pending : MuxFinishesTimedOutSpawn(v)
     \/ LayoutsHearsMade
     \/ LayoutsHearsUnmade
     \/ LayoutsDropsViewBeingMade
@@ -294,18 +310,18 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 
 LiveMadeNotWiped ==
-    \A v \in LiveNow \cap store : known[v].mux = mux.runs \/ Unheard(v)
+    \A v \in live \cap store : known[v].mux = mux.runs \/ Unheard(v)
 
 NoOrphanedMuxTerminal ==
-    \A v \in LiveNow : v \in store \/ Unheard(v) \/ reaping = v
+    \A v \in live : v \in store \/ Unheard(v) \/ reaping = v
 
 NoMissedOwnsWake ==
-    (owns.watches = 0 /\ \E v \in LiveNow : known[v].mux = 2) => woken
+    (owns.watches = 0 /\ \E v \in live : known[v].mux = 2) => woken
 
 OwnsIsCaughtUp ==
     owns.watches /= 0 /\ owns.watches = mux.runs /\ owns.told = ListingNow /\ heard = << >>
 
 NoDeadTerminalStaysKnown ==
-    OwnsIsCaughtUp => \A v \in Views : known[v] = Unknown \/ v \in LiveNow
+    OwnsIsCaughtUp => \A v \in Views : known[v] = Unknown \/ v \in live
 
 =============================================================================
