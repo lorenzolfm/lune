@@ -2,12 +2,13 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_domain::reviews::CommentCounts;
 use lune_protocol::copy::{CatalogEntry, ReviewPostState, format as copy_format};
 use lune_protocol::github::GitHubPullPage;
+use luned::keys::SingleKeyShortcuts;
 use luned::review_post::{
     InspectedReviewPost, Inspection, PostOutcome, PostedReview, ReadyToPost, Submission, Unposted,
     short_sha,
@@ -22,7 +23,7 @@ use crate::cadence::Cadence;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
-use crate::menu::{self, Hint};
+use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR};
@@ -363,47 +364,46 @@ impl ReviewPost {
         assert!(*scroll < count);
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
-        let bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let control = key.modifiers == KeyModifiers::CONTROL;
-        if key.code == KeyCode::Char('c') && control {
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> Keyed {
+        let pane_key = PaneKey::of(key, shortcuts);
+        if pane_key == PaneKey::Ctrl('c') {
             return Keyed::Close;
         }
         match &self.stage {
             Stage::Checking | Stage::Posting { .. } => {
-                if key.code == KeyCode::Esc && bare {
+                if pane_key == PaneKey::Bare(KeyCode::Esc) {
                     Keyed::Close
                 } else {
                     Keyed::Nothing
                 }
             }
             Stage::Failed(_) | Stage::NothingToPost { .. } => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) && bare {
+                if matches!(pane_key, PaneKey::Bare(KeyCode::Esc | KeyCode::Enter)) {
                     Keyed::Close
                 } else {
                     Keyed::Nothing
                 }
             }
-            Stage::Confirm { .. } => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => {
+            Stage::Confirm { .. } => match pane_key {
+                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
                     self.begin_submit().map_or(Keyed::Nothing, Keyed::Post)
                 }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc if bare => Keyed::Close,
-                KeyCode::Char('j') | KeyCode::Down if bare => {
+                PaneKey::Shortcut('n' | 'N') | PaneKey::Bare(KeyCode::Esc) => Keyed::Close,
+                PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => {
                     self.scroll(1);
                     Keyed::Nothing
                 }
-                KeyCode::Char('k') | KeyCode::Up if bare => {
+                PaneKey::Shortcut('k') | PaneKey::Bare(KeyCode::Up) => {
                     self.scroll(-1);
                     Keyed::Nothing
                 }
                 _ => Keyed::Nothing,
             },
-            Stage::Posted { posted, .. } => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => {
+            Stage::Posted { posted, .. } => match pane_key {
+                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
                     Keyed::Yank(posted.review_url().url().to_owned())
                 }
-                KeyCode::Enter | KeyCode::Esc if bare => Keyed::Close,
+                PaneKey::Bare(KeyCode::Enter | KeyCode::Esc) => Keyed::Close,
                 _ => Keyed::Nothing,
             },
         }
@@ -414,6 +414,7 @@ impl ReviewPost {
         buffer: &mut Buffer,
         over: Rect,
         wall: SystemTime,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
@@ -559,7 +560,13 @@ impl ReviewPost {
                     "Post"
                 };
                 (
-                    vec![(Hint::Char('y'), confirm_label), (Hint::Esc, "Cancel")],
+                    vec![
+                        (
+                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                            confirm_label,
+                        ),
+                        (Hint::Esc, "Cancel"),
+                    ],
                     false,
                 )
             }
@@ -604,7 +611,13 @@ impl ReviewPost {
                 }
                 append_fitted(&mut lines, header, body, content_room);
                 (
-                    vec![(Hint::Char('y'), "Yank link"), (Hint::Esc, "Close")],
+                    vec![
+                        (
+                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                            "Yank link",
+                        ),
+                        (Hint::Esc, "Close"),
+                    ],
                     false,
                 )
             }
@@ -721,13 +734,18 @@ mod tests {
     }
 
     fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+        KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
     }
 
     fn rendered(modal: &ReviewPost) -> String {
         let area = Rect::new(0, 0, 100, 24);
         let mut buffer = Buffer::empty(area);
-        let _ = modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let _ = modal.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let mut text = String::new();
         for y in 0..area.height {
             for x in 0..area.width {
@@ -800,7 +818,10 @@ mod tests {
         );
         assert!(screen.contains("src/lib.rs:10"), "{screen}");
 
-        let submitting = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        let submitting = expect_post(modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(submitting.reviewed_head().as_str(), SHA_A);
         assert_eq!(submitting.head_policy(), PostHeadPolicy::RequireCurrent);
 
@@ -820,13 +841,19 @@ mod tests {
         assert!(posted_screen.contains(url), "{posted_screen}");
 
         assert_eq!(
-            modal.key(&key(KeyCode::Char('y'))),
+            modal.key(
+                &key(KeyCode::Char('y')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Yank(url.to_owned())
         );
         modal.mark_yanked();
         let yanked_screen = rendered(&modal);
         assert!(yanked_screen.contains("Link yanked"), "{yanked_screen}");
-        assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            modal.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -837,7 +864,10 @@ mod tests {
         assert!(screen.contains("PR head moved"), "{screen}");
         assert!(screen.contains("outdated"), "{screen}");
 
-        let submitting = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        let submitting = expect_post(modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(submitting.reviewed_head().as_str(), SHA_A);
         assert_eq!(submitting.head_policy(), PostHeadPolicy::AllowOutdated);
 
@@ -851,7 +881,10 @@ mod tests {
     fn head_moved_race_returns_to_confirm_and_refused_or_changed_reports_unposted() {
         let (mut modal, _) = ReviewPost::new(ReviewPostId::of(3), Machine::Local, page(), dir());
         assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
-        let first = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        let first = expect_post(modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(first.head_policy(), PostHeadPolicy::RequireCurrent);
 
         modal.posted(Ok(PostOutcome::HeadMoved(
@@ -860,7 +893,10 @@ mod tests {
         let moved_screen = rendered(&modal);
         assert!(moved_screen.contains("PR head moved"), "{moved_screen}");
 
-        let second = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        let second = expect_post(modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(second.head_policy(), PostHeadPolicy::AllowOutdated);
 
         modal.posted(Err(Unposted::Refused(
@@ -875,12 +911,18 @@ mod tests {
             refused_screen.contains("Every finding remains unposted"),
             "{refused_screen}"
         );
-        assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            modal.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
 
         let (mut changed_modal, _) =
             ReviewPost::new(ReviewPostId::of(8), Machine::Local, page(), dir());
         assert!(changed_modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
-        let _ = expect_post(changed_modal.key(&key(KeyCode::Char('y'))));
+        let _ = expect_post(changed_modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         changed_modal.posted(Ok(PostOutcome::Changed));
         let changed_screen = rendered(&changed_modal);
         assert!(
@@ -914,8 +956,17 @@ mod tests {
         assert!(modal.inspected(Ok(empty)));
         let screen = rendered(&modal);
         assert!(screen.contains("already posted"), "{screen}");
-        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
-        assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            modal.key(
+                &key(KeyCode::Char('y')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -924,25 +975,61 @@ mod tests {
             ReviewPost::new(ReviewPostId::of(5), Machine::Local, page(), dir());
         assert!(failed_modal.inspected(Err("no review found".to_owned())));
         assert!(rendered(&failed_modal).contains("no review found"));
-        assert_eq!(failed_modal.key(&key(KeyCode::Enter)), Keyed::Close);
+        assert_eq!(
+            failed_modal.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Close
+        );
 
         let (mut modal, _) = ReviewPost::new(ReviewPostId::of(6), Machine::Local, page(), dir());
         assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 3))));
         modal.scroll(-5);
-        assert_eq!(modal.key(&key(KeyCode::Char('j'))), Keyed::Nothing);
-        assert_eq!(modal.key(&key(KeyCode::Char('j'))), Keyed::Nothing);
-        assert_eq!(modal.key(&key(KeyCode::Char('j'))), Keyed::Nothing);
+        assert_eq!(
+            modal.key(
+                &key(KeyCode::Char('j')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(
+                &key(KeyCode::Char('j')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(
+                &key(KeyCode::Char('j')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         modal.scroll(100);
-        assert_eq!(modal.key(&key(KeyCode::Char('k'))), Keyed::Nothing);
+        assert_eq!(
+            modal.key(
+                &key(KeyCode::Char('k')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
 
-        let _ = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        let _ = expect_post(modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         modal.posted(Err(Unposted::InDoubt("gh api timed out".to_owned())));
         assert!(rendered(&modal).contains("Review may have been posted"));
 
         let (mut warn_modal, _) =
             ReviewPost::new(ReviewPostId::of(7), Machine::Local, page(), dir());
         assert!(warn_modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
-        let _ = expect_post(warn_modal.key(&key(KeyCode::Char('y'))));
+        let _ = expect_post(warn_modal.key(
+            &key(KeyCode::Char('y')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         let url = "https://github.com/acme/widget/pull/42#pullrequestreview-11";
         warn_modal.posted(Ok(PostOutcome::Posted(PostedReview::new(
             page(),
@@ -953,5 +1040,61 @@ mod tests {
         ))));
         let warn_screen = rendered(&warn_modal);
         assert!(warn_screen.contains("disk full"), "{warn_screen}");
+    }
+
+    #[test]
+    fn review_post_respects_single_key_shortcuts_modes() {
+        use crossterm::event::KeyModifiers;
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled};
+
+        let render_in = |modal: &ReviewPost, mode| {
+            let area = Rect::new(0, 0, 100, 24);
+            let mut buffer = Buffer::empty(area);
+            let _ = modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, mode);
+            let mut text = String::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    text.push_str(buffer[(x, y)].symbol());
+                }
+                text.push('\n');
+            }
+            text
+        };
+
+        let (mut modal, _) = ReviewPost::new(ReviewPostId::of(8), Machine::Local, page(), dir());
+        assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 2))));
+
+        assert_eq!(
+            modal.key(&key(KeyCode::Char('y')), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(&key(KeyCode::Char('n')), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.key(&key(KeyCode::Char('y')), Alt), Keyed::Nothing);
+        assert!(render_in(&modal, Alt).contains("<Alt y>"));
+        assert!(render_in(&modal, Disabled).contains("<Ctrl y>"));
+
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let _ = expect_post(modal.key(&ctrl_y, Disabled));
+
+        let url = "https://github.com/acme/widget/pull/42#pullrequestreview-99";
+        modal.posted(Ok(PostOutcome::Posted(PostedReview::new(
+            page(),
+            GitOid::parse(SHA_A).unwrap(),
+            ReviewLink::parse_for_pull(url, &page()).unwrap(),
+            PostedCount::of(2).unwrap(),
+            None,
+        ))));
+        assert!(render_in(&modal, Alt).contains("<Alt y>"));
+        assert!(render_in(&modal, Disabled).contains("<Ctrl y>"));
+        assert_eq!(
+            modal.key(&key(KeyCode::Char('y')), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.key(&ctrl_y, Disabled), Keyed::Yank(url.to_owned()));
+        let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+        assert_eq!(modal.key(&alt_y, Alt), Keyed::Yank(url.to_owned()));
     }
 }

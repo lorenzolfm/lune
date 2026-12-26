@@ -1507,33 +1507,35 @@ enum QuitConfirmOutcome {
 }
 
 impl QuitConfirm {
-    fn key(key: &KeyEvent) -> QuitConfirmOutcome {
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+    fn key(key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> QuitConfirmOutcome {
+        if key.kind != KeyEventKind::Press {
             return QuitConfirmOutcome::Continue;
         }
-        match key.code {
-            KeyCode::Char('y') => QuitConfirmOutcome::Confirm,
-            KeyCode::Char('n' | 'q') | KeyCode::Esc => QuitConfirmOutcome::Cancel,
+        match menu::PaneKey::of(key, shortcuts) {
+            menu::PaneKey::Ctrl('y') | menu::PaneKey::Shortcut('y') => QuitConfirmOutcome::Confirm,
+            menu::PaneKey::Shortcut('n' | 'q') | menu::PaneKey::Bare(KeyCode::Esc) => {
+                QuitConfirmOutcome::Cancel
+            }
             _ => QuitConfirmOutcome::Continue,
         }
     }
 
-    fn draw(&self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+    fn draw(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
         let box_room = brief::BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 4 {
             return None;
         }
+        let yes = menu::pane_hint('y', shortcuts).unwrap_or(menu::Hint::Ctrl('y'));
         let keys = [
             Line::default(),
-            menu::keys_line(
-                inner,
-                &[
-                    (menu::Hint::Char('y'), "Quit anyway"),
-                    (menu::Hint::Esc, "Cancel"),
-                ],
-            ),
+            menu::keys_line(inner, &[(yes, "Quit anyway"), (menu::Hint::Esc, "Cancel")]),
         ];
         let mut lines = warning_lines(self.risk.warning(), inner, room - keys.len());
         lines.extend(keys);
@@ -1570,42 +1572,36 @@ impl CommentTargetPicker {
         }
     }
 
-    fn key(&mut self, key: &KeyEvent) -> CommentTargetOutcome {
+    fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> CommentTargetOutcome {
         if key.kind == KeyEventKind::Release {
             return CommentTargetOutcome::Continue;
         }
-        let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
         let len = self.targets.len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if bare => CommentTargetOutcome::Cancel,
-            KeyCode::Char('j') | KeyCode::Down if bare => {
+        match menu::PaneKey::of(key, shortcuts) {
+            menu::PaneKey::Bare(KeyCode::Esc) | menu::PaneKey::Shortcut('q') => {
+                CommentTargetOutcome::Cancel
+            }
+            menu::PaneKey::Shortcut('j') | menu::PaneKey::Bare(KeyCode::Down) => {
                 if self.cursor + 1 < len {
                     self.cursor += 1;
                 }
                 CommentTargetOutcome::Continue
             }
-            KeyCode::Char('k') | KeyCode::Up if bare => {
+            menu::PaneKey::Shortcut('k') | menu::PaneKey::Bare(KeyCode::Up) => {
                 self.cursor = self.cursor.saturating_sub(1);
                 CommentTargetOutcome::Continue
             }
-            KeyCode::Char('g') | KeyCode::Home if bare => {
+            menu::PaneKey::Shortcut('g') | menu::PaneKey::Bare(KeyCode::Home) => {
                 self.cursor = 0;
                 CommentTargetOutcome::Continue
             }
-            KeyCode::Char('G') if shift || bare => {
+            menu::PaneKey::Shortcut('G') | menu::PaneKey::Bare(KeyCode::End) => {
                 if len > 0 {
                     self.cursor = len - 1;
                 }
                 CommentTargetOutcome::Continue
             }
-            KeyCode::End if bare => {
-                if len > 0 {
-                    self.cursor = len - 1;
-                }
-                CommentTargetOutcome::Continue
-            }
-            KeyCode::Enter if bare => {
+            menu::PaneKey::Bare(KeyCode::Enter) => {
                 let Some(target) = self.targets.get(self.cursor).cloned() else {
                     return CommentTargetOutcome::Cancel;
                 };
@@ -10301,8 +10297,9 @@ impl App {
                     return true;
                 }
                 Some(Over::Issue(issue)) => {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
                     let number = issue.number();
-                    match issue.key(key) {
+                    match issue.key(key, shortcuts) {
                         issue::Keyed::Nothing => {}
                         issue::Keyed::Draft => self.draft_issue(),
                         issue::Keyed::CancelDraft(attempt) => {
@@ -10314,7 +10311,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Ack(ack)) => {
-                    match ack.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match ack.key(key, shortcuts) {
                         ack::Keyed::Nothing => {}
                         ack::Keyed::Post => self.post_ack(),
                         ack::Keyed::Yank(url) => self.yank(Some(url)),
@@ -10323,7 +10321,8 @@ impl App {
                     return true;
                 }
                 Some(Over::ReviewPost(post)) => {
-                    match post.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match post.key(key, shortcuts) {
                         review_post::Keyed::Nothing => {}
                         review_post::Keyed::Post(submitting) => {
                             self.queue_effect(Effect::PostReviewComments(submitting));
@@ -10345,7 +10344,8 @@ impl App {
                     return true;
                 }
                 Some(Over::PastReviews(picker)) => {
-                    match picker.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match picker.key(key, shortcuts) {
                         PastReviewsOutcome::Continue => {}
                         PastReviewsOutcome::Close => self.give(self.pane.side(), None, now.system),
                         PastReviewsOutcome::Open(saved) => {
@@ -10356,7 +10356,8 @@ impl App {
                     return true;
                 }
                 Some(Over::CommentTargets(picker)) => {
-                    match picker.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match picker.key(key, shortcuts) {
                         CommentTargetOutcome::Continue => {}
                         CommentTargetOutcome::Cancel => {
                             self.give(self.pane.side(), None, now.system);
@@ -10386,7 +10387,8 @@ impl App {
                     return true;
                 }
                 Some(Over::QuitConfirm(confirm)) => {
-                    match QuitConfirm::key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match QuitConfirm::key(key, shortcuts) {
                         QuitConfirmOutcome::Continue => {}
                         QuitConfirmOutcome::Cancel => {
                             self.give(self.pane.side(), None, now.system);
@@ -10400,7 +10402,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Picker(picker)) => {
-                    let did = picker.key(key);
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let did = picker.key(key, shortcuts);
                     self.picked(did, now);
                     return true;
                 }
@@ -10410,7 +10413,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Update(modal)) => {
-                    let keyed = modal.key(key);
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let keyed = modal.key(key, shortcuts);
                     self.updated(keyed, now.system);
                     return true;
                 }
@@ -10616,8 +10620,9 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 let open = self.log.as_mut().expect("the log holds the keys");
-                match open.window.key(key, self.sidebar.notices()) {
+                match open.window.key(key, self.sidebar.notices(), shortcuts) {
                     log_window::Keyed::Nothing => {}
                     log_window::Keyed::Close => {
                         self.log = None;
@@ -12554,10 +12559,11 @@ impl App {
                 self.follow(asked, now);
             }
             Hit::Picker(number, pick) => {
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 if let Some(Over::Picker(picker)) = &mut self.over
                     && picker.number() == number
                 {
-                    let did = picker.click(pick);
+                    let did = picker.click(pick, shortcuts);
                     self.picked(did, now);
                 }
             }
@@ -12866,6 +12872,39 @@ impl App {
             Asked::DashboardResolveNeed => {
                 if let Some(need) = self.viewed().and_then(Viewed::dashboard_need).cloned() {
                     let _ = self.handle_review_action(ReviewAction::ResolveNeed(need), wall);
+                }
+            }
+            Asked::DashboardToggleAutomationPause => {
+                if let Some(target) = self
+                    .viewed()
+                    .and_then(Viewed::dashboard_automation)
+                    .cloned()
+                {
+                    let _ = self
+                        .handle_review_action(ReviewAction::ToggleAutomationPause(target), wall);
+                }
+            }
+            Asked::DashboardRunAutomationNow => {
+                if let Some(target) = self
+                    .viewed()
+                    .and_then(Viewed::dashboard_automation)
+                    .cloned()
+                {
+                    let _ = self.handle_review_action(ReviewAction::RunAutomationNow(target), wall);
+                }
+            }
+            Asked::FileCommand(command) => {
+                let action = self
+                    .pane
+                    .with_viewed_mut(|viewed| viewed.file_command(command))
+                    .unwrap_or(crate::file_view::FileAction::None);
+                match action {
+                    crate::file_view::FileAction::None => {}
+                    crate::file_view::FileAction::Redraw => self.pacing.mark_dirty(),
+                    crate::file_view::FileAction::Edit { path, line } => {
+                        let _ =
+                            self.handle_review_action(ReviewAction::EditFile { path, line }, wall);
+                    }
                 }
             }
             Asked::ScrollbackCommand(command) => {
@@ -14036,7 +14075,15 @@ impl App {
         let drawer = self
             .source_control_of(on, worktree)
             .expect("the diff panel of the worktree is open");
-        for action in [drawer.open(), drawer.start(intent)] {
+        let opened = drawer.open();
+        let started = drawer.start(intent);
+        let actions =
+            if intent == SourceControlIntent::Refresh && !matches!(opened, DrawerAction::None) {
+                [opened, DrawerAction::None]
+            } else {
+                [opened, started]
+            };
+        for action in actions {
             match action {
                 DrawerAction::Ask(ask) => self.ask_source_control(on, worktree, ask, now),
                 DrawerAction::None | DrawerAction::FixCommitWithAgent(_) => {}
@@ -17855,7 +17902,7 @@ impl App {
             Some(open) => {
                 let (log_cadence, log_cursor) =
                     open.window
-                        .draw(buffer, right, self.sidebar.notices(), now.system);
+                        .draw(buffer, right, self.sidebar.notices(), now.system, shortcuts);
                 cadence.merge(log_cadence);
                 (Drawn::Nothing, log_cursor)
             }
@@ -17880,12 +17927,12 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Ack(ack)) => {
-                let (ack_cadence, cursor) = ack.draw(buffer, right, now.system);
+                let (ack_cadence, cursor) = ack.draw(buffer, right, now.system, shortcuts);
                 cadence.merge(ack_cadence);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::ReviewPost(post)) => {
-                let (post_cadence, cursor) = post.draw(buffer, right, now.system);
+                let (post_cadence, cursor) = post.draw(buffer, right, now.system, shortcuts);
                 cadence.merge(post_cadence);
                 (Drawn::Nothing, cursor, None)
             }
@@ -17898,11 +17945,12 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::QuitConfirm(confirm)) => {
-                let cursor = confirm.draw(buffer, right);
+                let cursor = confirm.draw(buffer, right, shortcuts);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Picker(picker)) => {
-                let (drawn, picker_cadence, cursor) = picker.draw(buffer, right, now.system);
+                let (drawn, picker_cadence, cursor) =
+                    picker.draw(buffer, right, now.system, shortcuts);
                 cadence.merge(picker_cadence);
                 (drawn, cursor, None)
             }
@@ -17912,7 +17960,7 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Update(modal)) => {
-                let cursor = modal.draw(buffer, right);
+                let cursor = modal.draw(buffer, right, shortcuts);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Dictation(dictation, under)) => {
@@ -17938,7 +17986,8 @@ impl App {
             }
             None => match self.sidebar.floating() {
                 Some(Floating::Menu(menu)) => {
-                    let (drawn, menu_cadence, cursor) = menu.draw(buffer, right, now.system);
+                    let (drawn, menu_cadence, cursor) =
+                        menu.draw(buffer, right, now.system, shortcuts);
                     cadence.merge(menu_cadence);
                     (drawn, None, cursor)
                 }
@@ -25489,7 +25538,12 @@ mod tests {
         let Some(Over::Picker(picker)) = &app.over else {
             panic!("projects picker stays open after NO_LUNED refusal");
         };
-        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        let (_, cadence, _) = picker.draw(
+            &mut buffer,
+            Rect::new(0, 0, 100, 24),
+            now.system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(
             !cadence.spinning(),
             "projects picker stops spinning when luned is absent"
@@ -25557,7 +25611,12 @@ mod tests {
         let Some(Over::Picker(picker)) = &app.over else {
             panic!("projects picker stays open after overflow refusal");
         };
-        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        let (_, cadence, _) = picker.draw(
+            &mut buffer,
+            Rect::new(0, 0, 100, 24),
+            now.system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(
             !cadence.spinning(),
             "picker stops spinning when EFFECTS_MAX refuses its ask"
@@ -32635,7 +32694,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
             };
             let area = Rect::new(0, 0, 100, 30);
             let mut buffer = Buffer::empty(area);
-            let _ = picker.draw(&mut buffer, area, now.system);
+            let _ = picker.draw(
+                &mut buffer,
+                area,
+                now.system,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             (0..area.height)
                 .map(|y| {
                     (0..area.width)
@@ -32953,7 +33017,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         };
         let area = Rect::new(0, 0, 100, 30);
         let mut buffer = Buffer::empty(area);
-        let _ = picker.draw(&mut buffer, area, now.system);
+        let _ = picker.draw(
+            &mut buffer,
+            area,
+            now.system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let shown = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -40331,5 +40400,116 @@ diff --git a/src/lib.rs b/src/lib.rs
         updated.stage = lune_domain::reviews::ReviewStage::Posted;
         assert!(poll(&mut app, Ok(vec![updated.clone()])));
         assert!(!poll(&mut app, Ok(vec![updated])));
+    }
+
+    #[test]
+    fn quit_confirm_and_comment_target_picker_respect_single_key_shortcuts() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let bare = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        for mode in [Enabled, Alt, Disabled] {
+            assert!(matches!(
+                QuitConfirm::key(&KeyEvent::from(KeyCode::Enter), mode),
+                QuitConfirmOutcome::Continue
+            ));
+        }
+        assert!(matches!(
+            QuitConfirm::key(&bare('y'), Disabled),
+            QuitConfirmOutcome::Continue
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&bare('y'), Alt),
+            QuitConfirmOutcome::Continue
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&alt('y'), Alt),
+            QuitConfirmOutcome::Confirm
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&ctrl('y'), Disabled),
+            QuitConfirmOutcome::Confirm
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&bare('q'), Disabled),
+            QuitConfirmOutcome::Continue
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&KeyEvent::from(KeyCode::Esc), Disabled),
+            QuitConfirmOutcome::Cancel
+        ));
+
+        let confirm = QuitConfirm {
+            risk: QuitRisk::Unsaved,
+            restart: None,
+        };
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        let _ = confirm.draw(&mut buf, area, Disabled);
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("<Ctrl y>"), "{rendered}");
+
+        let target_a = WorktreeAgent {
+            key: TerminalKey {
+                id: std::num::NonZeroU32::new(1).unwrap(),
+                made: lune_domain::mux::OwnMade::from_nanos(1),
+            },
+            pid: 10,
+            label: "claude".to_owned(),
+            status: lune_protocol::agent_status::AgentStatus::Idle,
+        };
+        let target_b = WorktreeAgent {
+            key: TerminalKey {
+                id: std::num::NonZeroU32::new(2).unwrap(),
+                made: lune_domain::mux::OwnMade::from_nanos(2),
+            },
+            pid: 20,
+            label: "codex".to_owned(),
+            status: lune_protocol::agent_status::AgentStatus::Idle,
+        };
+        let mut comments = CommentBuffer::new();
+        comments
+            .add(
+                lune_diff::viewer::CommentAnchor::new(
+                    lune_diff::patch::FilePath::parse("src/lib.rs").unwrap(),
+                    lune_diff::viewer::LineRange::single(1),
+                    lune_diff::viewer::CommentSide::Right,
+                    lune_diff::viewer::ExcerptText::new("let x = 1;".to_owned()).unwrap(),
+                ),
+                "check this",
+            )
+            .unwrap();
+        let batch = comments.format_batch(4096).unwrap();
+        let mut picker = CommentTargetPicker::new(
+            Machine::Local,
+            WorktreeId::of(1).unwrap(),
+            vec![target_a, target_b],
+            batch,
+        );
+        for ch in ['j', 'k', 'g', 'q'] {
+            assert!(matches!(
+                picker.key(&bare(ch), Disabled),
+                CommentTargetOutcome::Continue
+            ));
+        }
+        assert_eq!(picker.cursor, 0);
+        assert!(matches!(
+            picker.key(&KeyEvent::from(KeyCode::Down), Disabled),
+            CommentTargetOutcome::Continue
+        ));
+        assert_eq!(picker.cursor, 1);
+        assert!(matches!(
+            picker.key(&KeyEvent::from(KeyCode::Enter), Disabled),
+            CommentTargetOutcome::Selected { target, .. } if target.label == "codex"
+        ));
     }
 }

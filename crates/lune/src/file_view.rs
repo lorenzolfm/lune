@@ -43,6 +43,31 @@ impl FileAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCommand {
+    Edit,
+    Search,
+    NextMatch,
+    PrevMatch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilePaneContext {
+    pub can_search: bool,
+    pub has_matches: bool,
+}
+
+impl FilePaneContext {
+    #[must_use]
+    pub const fn fits(self, command: FileCommand) -> bool {
+        match command {
+            FileCommand::Edit => true,
+            FileCommand::Search => self.can_search,
+            FileCommand::NextMatch | FileCommand::PrevMatch => self.has_matches,
+        }
+    }
+}
+
 type Query = SingleLine<SEARCH_QUERY_BYTES_MAX>;
 
 #[derive(Clone, Debug, Default)]
@@ -399,6 +424,44 @@ impl FilePane {
         };
     }
 
+    pub fn pane_context(&self) -> FilePaneContext {
+        match &self.state {
+            FilePaneState::Text(text) => FilePaneContext {
+                can_search: true,
+                has_matches: !text.search.matches.is_empty(),
+            },
+            FilePaneState::Unread
+            | FilePaneState::Reading
+            | FilePaneState::Binary { .. }
+            | FilePaneState::Failed(_) => FilePaneContext {
+                can_search: false,
+                has_matches: false,
+            },
+        }
+    }
+
+    pub fn run_command(&mut self, command: FileCommand) -> FileAction {
+        let text = match &mut self.state {
+            FilePaneState::Text(text) => Some(text),
+            _ => None,
+        };
+        match command {
+            FileCommand::Edit => FileAction::Edit {
+                line: text.map_or(1, |text| text.cursor + 1),
+                path: self.path.clone(),
+            },
+            FileCommand::Search => {
+                FileAction::redraw_if(text.is_some_and(|text| text.start_search()))
+            }
+            FileCommand::NextMatch => {
+                FileAction::redraw_if(text.is_some_and(|text| text.step_match(true)))
+            }
+            FileCommand::PrevMatch => {
+                FileAction::redraw_if(text.is_some_and(|text| text.step_match(false)))
+            }
+        }
+    }
+
     pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> FileAction {
         if let FilePaneState::Text(text) = &mut self.state
             && text.search.typing
@@ -406,17 +469,19 @@ impl FilePane {
             return FileAction::redraw_if(text.search_key(key));
         }
         let key = PaneKey::of(key, shortcuts);
-        let text = match &mut self.state {
-            FilePaneState::Text(text) => Some(text),
-            _ => None,
-        };
-        if key == PaneKey::Shortcut('e') {
-            return FileAction::Edit {
-                line: text.map_or(1, |text| text.cursor + 1),
-                path: self.path.clone(),
-            };
+        match key {
+            PaneKey::Shortcut('e') => self.run_command(FileCommand::Edit),
+            PaneKey::Shortcut('/') => self.run_command(FileCommand::Search),
+            PaneKey::Shortcut('n') => self.run_command(FileCommand::NextMatch),
+            PaneKey::Shortcut('N') => self.run_command(FileCommand::PrevMatch),
+            _ => {
+                let text = match &mut self.state {
+                    FilePaneState::Text(text) => Some(text),
+                    _ => None,
+                };
+                FileAction::redraw_if(text.is_some_and(|text| text.pane_key(key)))
+            }
         }
-        FileAction::redraw_if(text.is_some_and(|text| text.pane_key(key)))
     }
 
     pub fn paste(&mut self, pasted: &str) -> bool {
@@ -484,8 +549,9 @@ pub fn tab_label(path: &RelativePath) -> &str {
 }
 
 fn edit_hint(shortcuts: SingleKeyShortcuts) -> String {
-    menu::pane_keys("e", shortcuts)
-        .map_or_else(String::new, |key| format!(" · {key} opens it in $EDITOR"))
+    let key = menu::pane_keys("e", shortcuts)
+        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::FileEdit));
+    format!(" · {key} opens it in $EDITOR")
 }
 
 fn fill_row(buffer: &mut Buffer, area: Rect, y: u16, style: Style) {
@@ -874,7 +940,11 @@ mod tests {
         let rows = drawn(&mut pane, 80, 6, Enabled);
         assert!(rows[1].contains("Binary file (4096 bytes)"), "{rows:?}");
         assert!(rows[1].contains("e opens it in $EDITOR"), "{rows:?}");
-        assert!(!drawn(&mut pane, 80, 6, Disabled)[1].contains("$EDITOR"));
+        let disabled_rows = drawn(&mut pane, 80, 6, Disabled);
+        assert!(
+            disabled_rows[1].contains("Space l e opens it in $EDITOR"),
+            "{disabled_rows:?}"
+        );
 
         let truncated = ReadFileContent {
             total_bytes: 999_999,
@@ -926,5 +996,40 @@ mod tests {
         let content = "fn a() {}\nfn b() {}\nfn c() {}\n";
         let lines = highlight_snippet(&relative("foo.rs"), content, 2);
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn file_pane_commands_and_context_work_in_disabled_mode() {
+        use super::FileCommand;
+
+        let mut pane = pane_of("src/main.rs", text(MAIN));
+        let initial = pane.pane_context();
+        assert!(initial.fits(FileCommand::Edit));
+        assert!(initial.fits(FileCommand::Search));
+        assert!(!initial.fits(FileCommand::NextMatch));
+        assert!(!initial.fits(FileCommand::PrevMatch));
+
+        assert_eq!(
+            pane.run_command(FileCommand::Edit),
+            edit_at("src/main.rs", 1)
+        );
+        assert_eq!(pane.run_command(FileCommand::Search), FileAction::Redraw);
+        assert!(pane.is_capturing_keys());
+        for ch in "let".chars() {
+            assert_eq!(
+                press(&mut pane, KeyCode::Char(ch), KeyModifiers::NONE, Disabled),
+                FileAction::Redraw
+            );
+        }
+        assert_eq!(
+            press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Disabled),
+            FileAction::Redraw
+        );
+        assert!(!pane.is_capturing_keys());
+        let matched = pane.pane_context();
+        assert!(matched.fits(FileCommand::NextMatch));
+        assert!(matched.fits(FileCommand::PrevMatch));
+        assert_eq!(pane.run_command(FileCommand::NextMatch), FileAction::Redraw);
+        assert_eq!(pane.run_command(FileCommand::PrevMatch), FileAction::Redraw);
     }
 }

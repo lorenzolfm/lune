@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent};
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -8,7 +9,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::cadence::Cadence;
-use crate::menu::{self, Hint};
+use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::notices::{Level, Mark, Notice, Notices};
 use crate::sidebar;
@@ -71,30 +72,32 @@ pub fn fits(over: Rect) -> bool {
 }
 
 impl LogWindow {
-    pub fn key(&mut self, key: &KeyEvent, notices: &Notices) -> Keyed {
-        if key.kind == KeyEventKind::Release {
-            return Keyed::Nothing;
-        }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return Keyed::Close,
-            KeyCode::Char('y') => {
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        notices: &Notices,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Keyed {
+        match PaneKey::of(key, shortcuts) {
+            PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('q') => return Keyed::Close,
+            PaneKey::Shortcut('y') | PaneKey::Ctrl('y') => {
                 return self.yank(notices).map_or(Keyed::Nothing, Keyed::Yank);
             }
-            KeyCode::Down | KeyCode::Char('j') if self.below > 0 => {
+            PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') if self.below > 0 => {
                 self.above += 1;
                 self.below -= 1;
                 self.scroll = Scroll::Down(self.above);
             }
-            KeyCode::Up | KeyCode::Char('k') if self.above > 0 => {
+            PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') if self.above > 0 => {
                 self.above -= 1;
                 self.below += 1;
                 self.scroll = Scroll::Down(self.above);
             }
-            KeyCode::Down | KeyCode::Char('j') => self.step(notices, 1),
-            KeyCode::Up | KeyCode::Char('k') => self.step(notices, -1),
-            KeyCode::Home | KeyCode::Char('g') => self.first(notices),
-            KeyCode::End | KeyCode::Char('G') => self.last(notices),
-            KeyCode::Char('e') => {
+            PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => self.step(notices, 1),
+            PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => self.step(notices, -1),
+            PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => self.first(notices),
+            PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => self.last(notices),
+            PaneKey::Shortcut('e') | PaneKey::Ctrl('e') => {
                 self.errors_only = !self.errors_only;
                 self.unscroll();
             }
@@ -116,6 +119,7 @@ impl LogWindow {
         over: Rect,
         notices: &Notices,
         wall: SystemTime,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         assert!(fits(over), "the log is open only where it fits");
@@ -156,8 +160,14 @@ impl LogWindow {
             inner,
             &[
                 (Hint::Moves, "Move"),
-                (Hint::Char('e'), filter),
-                (Hint::Char('y'), "Yank"),
+                (
+                    menu::pane_hint('e', shortcuts).unwrap_or(Hint::Ctrl('e')),
+                    filter,
+                ),
+                (
+                    menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                    "Yank",
+                ),
                 (Hint::Esc, "Close"),
             ],
         ));
@@ -391,12 +401,22 @@ mod tests {
     }
 
     fn press(window: &mut LogWindow, notices: &Notices, code: KeyCode) -> Keyed {
-        window.key(&KeyEvent::new(code, KeyModifiers::NONE), notices)
+        window.key(
+            &KeyEvent::new(code, KeyModifiers::NONE),
+            notices,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        )
     }
 
     fn drawn(window: &mut LogWindow, notices: &Notices, area: Rect) -> Vec<String> {
         let mut buffer = Buffer::empty(area);
-        let _ = window.draw(&mut buffer, area, notices, moment(30).system);
+        let _ = window.draw(
+            &mut buffer,
+            area,
+            notices,
+            moment(30).system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         (area.y..area.bottom())
             .map(|y| {
                 let row = (area.x..area.right()).map(|x| buffer[(x, y)].symbol());
@@ -409,7 +429,13 @@ mod tests {
     fn selected_notice_stands_out_from_the_next_entry() {
         let area = Rect::new(0, 0, 60, 10);
         let mut buffer = Buffer::empty(area);
-        let _ = LogWindow::default().draw(&mut buffer, area, &notices(), moment(30).system);
+        let _ = LogWindow::default().draw(
+            &mut buffer,
+            area,
+            &notices(),
+            moment(30).system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_ne!(buffer[(5, 2)].bg, buffer[(5, 3)].bg);
         moonlight::assert_buffer_contrast(&buffer, "log entries");
     }
@@ -589,6 +615,83 @@ mod tests {
                 .yank(&notices)
                 .map(|line| line.ends_with(" failure 2")),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn log_window_respects_single_key_shortcuts_modes() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled};
+
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Info, said("info entry"));
+        notices.push(Level::Error, said("error entry"));
+        let mut window = LogWindow::default();
+        let area = Rect::new(0, 0, 80, 12);
+
+        let draw_in = |window: &mut LogWindow, mode| {
+            let mut buffer = Buffer::empty(area);
+            let _ = window.draw(&mut buffer, area, &notices, SystemTime::UNIX_EPOCH, mode);
+            let mut out = String::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    out.push_str(buffer[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        let alt_screen = draw_in(&mut window, Alt);
+        assert!(alt_screen.contains("<Alt y>"), "{alt_screen}");
+        assert!(alt_screen.contains("<Alt e>"), "{alt_screen}");
+
+        let disabled_screen = draw_in(&mut window, Disabled);
+        assert!(disabled_screen.contains("<Ctrl y>"), "{disabled_screen}");
+        assert!(disabled_screen.contains("<Ctrl e>"), "{disabled_screen}");
+
+        assert_eq!(
+            window.key(&KeyEvent::from(KeyCode::Char('q')), &notices, Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            window.key(&KeyEvent::from(KeyCode::Char('y')), &notices, Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            window.key(&KeyEvent::from(KeyCode::Char('e')), &notices, Disabled),
+            Keyed::Nothing
+        );
+        assert!(matches!(
+            window.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                &notices,
+                Disabled,
+            ),
+            Keyed::Yank(text) if text.contains("error entry")
+        ));
+        assert_eq!(
+            window.key(
+                &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+                &notices,
+                Disabled,
+            ),
+            Keyed::Nothing
+        );
+        let filtered = draw_in(&mut window, Disabled);
+        assert!(filtered.contains("error entry"), "{filtered}");
+        assert!(!filtered.contains("info entry"), "{filtered}");
+
+        assert_eq!(
+            window.key(
+                &KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+                &notices,
+                Alt,
+            ),
+            Keyed::Close
+        );
+        assert_eq!(
+            window.key(&KeyEvent::from(KeyCode::Esc), &notices, Disabled),
+            Keyed::Close
         );
     }
 }

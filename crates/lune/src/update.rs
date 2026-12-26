@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use luned::api::update_mux_response::Did;
 use luned::api::{BuildsResponse, UpdateMuxResponse, builds_response};
 use luned::builds::Installed;
+use luned::keys::SingleKeyShortcuts;
 use luned::release::{self, Build};
 use luned::{Destination, log};
 use ratatui::buffer::Buffer;
@@ -24,7 +25,7 @@ use crate::daemon;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
-use crate::menu::{self, Hint};
+use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::review_findings::wrap_box_text;
@@ -588,14 +589,8 @@ impl Modal {
     }
 
     #[must_use]
-    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
-        if key.kind == KeyEventKind::Release {
-            return Keyed::Nothing;
-        }
-        let bare = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
-        if !bare {
-            return Keyed::Nothing;
-        }
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> Keyed {
+        let pane_key = PaneKey::of(key, shortcuts);
         let chosen = self.items.get(self.cursor);
         if self.confirming {
             let Some(item) = chosen else {
@@ -608,37 +603,37 @@ impl Modal {
             };
             let plan = Box::new(plan);
             let on = item.on.clone();
-            return match key.code {
-                KeyCode::Char('y') => Keyed::Update {
+            return match pane_key {
+                PaneKey::Shortcut('y') | PaneKey::Ctrl('y') => Keyed::Update {
                     plan,
                     on,
                     idle: false,
                 },
-                KeyCode::Char('i') => Keyed::Update {
+                PaneKey::Shortcut('i') | PaneKey::Ctrl('i') => Keyed::Update {
                     plan,
                     on,
                     idle: true,
                 },
-                KeyCode::Esc | KeyCode::Char('n') => {
+                PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('n') => {
                     self.confirming = false;
                     Keyed::Nothing
                 }
                 _ => Keyed::Nothing,
             };
         }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Keyed::Close,
-            KeyCode::Char('j') | KeyCode::Down => {
+        match pane_key {
+            PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('q') => Keyed::Close,
+            PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => {
                 if self.cursor + 1 < self.items.len() {
                     self.cursor += 1;
                 }
                 Keyed::Nothing
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            PaneKey::Shortcut('k') | PaneKey::Bare(KeyCode::Up) => {
                 self.cursor = self.cursor.saturating_sub(1);
                 Keyed::Nothing
             }
-            KeyCode::Enter => {
+            PaneKey::Bare(KeyCode::Enter) => {
                 let Some(item) = chosen else {
                     return Keyed::Close;
                 };
@@ -661,7 +656,7 @@ impl Modal {
     }
 
     #[must_use]
-    pub fn lines(&self, inner: usize) -> Vec<Line<'static>> {
+    pub fn lines(&self, inner: usize, shortcuts: SingleKeyShortcuts) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if self.items.is_empty() {
             lines.push(Line::styled(
@@ -703,12 +698,19 @@ impl Modal {
         }
         lines.push(Line::default());
         let asks = self.confirming && self.items.get(self.cursor).is_some();
+        let confirm_keys = [
+            (
+                menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                "Restart every terminal now",
+            ),
+            (
+                menu::pane_hint('i', shortcuts).unwrap_or(Hint::Ctrl('i')),
+                "Once no agent works",
+            ),
+            (Hint::Esc, "Keep it"),
+        ];
         let keys: &[(Hint, &str)] = if asks {
-            &[
-                (Hint::Char('y'), "Restart every terminal now"),
-                (Hint::Char('i'), "Once no agent works"),
-                (Hint::Esc, "Keep it"),
-            ]
+            &confirm_keys
         } else {
             &[(Hint::Enter, "Update"), (Hint::Esc, "Close")]
         };
@@ -716,12 +718,17 @@ impl Modal {
         lines
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
         let box_room = BoxRoom::of(area)?;
         if box_room.inner() < 10 || box_room.room() < 3 {
             return None;
         }
-        let lines = self.lines(box_room.inner());
+        let lines = self.lines(box_room.inner(), shortcuts);
         let right = match self.items.len() {
             1 => "1 behind".to_owned(),
             count => format!("{count} behind"),
@@ -1155,14 +1162,17 @@ mod tests {
         let _ = updates.ask(&[Machine::Local], Instant::now());
         let _ = updates.heard(&Machine::Local, Ok(all_old), Instant::now());
         let mut modal = Modal::open(updates.items());
-        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let press = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         assert_eq!(
-            modal.key(&press(KeyCode::Enter)),
+            modal.key(
+                &press(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing,
             "it asks first"
         );
         let shown: String = modal
-            .lines(80)
+            .lines(80, luned::keys::SingleKeyShortcuts::Enabled)
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1174,12 +1184,27 @@ mod tests {
             1,
             "only the chosen item says what it does: {shown}"
         );
-        let Keyed::Update { plan, idle, .. } = modal.key(&press(KeyCode::Char('i'))) else {
+        let Keyed::Update { plan, idle, .. } = modal.key(
+            &press(KeyCode::Char('i')),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ) else {
             panic!("i updates once no agent works");
         };
         assert!(idle && plan.has(Program::Mux));
-        assert_eq!(modal.key(&press(KeyCode::Esc)), Keyed::Nothing);
-        assert_eq!(modal.key(&press(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            modal.key(
+                &press(KeyCode::Esc),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(
+                &press(KeyCode::Esc),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -1204,5 +1229,73 @@ mod tests {
                 mux: false,
             }
         );
+    }
+
+    #[test]
+    fn update_modal_respects_single_key_shortcuts_modes() {
+        use crossterm::event::KeyModifiers;
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let all_old = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let _ = updates.ask(&[Machine::Local], Instant::now());
+        let _ = updates.heard(&Machine::Local, Ok(all_old), Instant::now());
+
+        let mut modal = Modal::open(updates.items());
+        let bare = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        assert_eq!(
+            modal.key(&KeyEvent::from(KeyCode::Enter), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.key(&bare('y'), Disabled), Keyed::Nothing);
+        assert_eq!(modal.key(&bare('i'), Disabled), Keyed::Nothing);
+        assert_eq!(modal.key(&bare('n'), Disabled), Keyed::Nothing);
+        assert_eq!(modal.key(&bare('y'), Alt), Keyed::Nothing);
+        assert_eq!(modal.key(&bare('i'), Alt), Keyed::Nothing);
+
+        let alt_shown: String = modal
+            .lines(80, Alt)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(alt_shown.contains("<Alt y>"), "{alt_shown}");
+        assert!(alt_shown.contains("<Alt i>"), "{alt_shown}");
+
+        let disabled_shown: String = modal
+            .lines(80, Disabled)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(disabled_shown.contains("<Ctrl y>"), "{disabled_shown}");
+        assert!(disabled_shown.contains("<Ctrl i>"), "{disabled_shown}");
+
+        assert!(matches!(
+            modal.key(&ctrl('i'), Disabled),
+            Keyed::Update { idle: true, .. }
+        ));
+        assert_eq!(
+            modal.key(&KeyEvent::from(KeyCode::Enter), Alt),
+            Keyed::Nothing
+        );
+        assert!(matches!(
+            modal.key(&alt('y'), Alt),
+            Keyed::Update { idle: false, .. }
+        ));
+        assert_eq!(
+            modal.key(&KeyEvent::from(KeyCode::Esc), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.key(&bare('q'), Disabled), Keyed::Nothing);
+        assert_eq!(modal.key(&alt('q'), Alt), Keyed::Close);
+        assert_eq!(modal.key(&bare('q'), Enabled), Keyed::Close);
     }
 }
