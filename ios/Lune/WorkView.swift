@@ -136,6 +136,44 @@ struct WorkView: View {
                 }
             } else if request.isLoading {
                 LabeledProgressView("Loading issues and pull requests")
+            } else if visibleError == nil, let unavailable = hostReachability.unavailableState {
+                Section {
+                    unavailableState(for: unavailable)
+                }
+            }
+        }
+    }
+
+    private func unavailableState(for unavailable: WorkUnavailableState) -> some View {
+        ContentUnavailableView {
+            switch unavailable {
+            case .reaching:
+                Label("Connecting to \(machine)", systemImage: "arrow.clockwise")
+            case .offline:
+                Label("\(machine) is offline", systemImage: "wifi.exclamationmark")
+            case .removed:
+                Label(
+                    "\(machine) is unavailable",
+                    systemImage: "desktopcomputer.trianglebadge.exclamationmark"
+                )
+            }
+        } description: {
+            switch unavailable {
+            case .reaching:
+                Text("Issues and pull requests will load once \(machine) connects.")
+            case .offline:
+                Text("Issues and pull requests will load when \(machine) reconnects.")
+            case .removed:
+                Text(
+                    "The phone no longer shows \(machine). Refresh to check connected machines."
+                )
+            }
+        } actions: {
+            if unavailable == .removed {
+                Button("Refresh") {
+                    Task { await luned.refresh() }
+                }
+                .touchTarget()
             }
         }
     }
