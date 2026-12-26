@@ -1,6 +1,36 @@
 import LunePhone
 import SwiftUI
 
+enum AgentScreenStatus: Equatable {
+    case unavailable(machine: String)
+    case loading
+
+    init?(
+        availability: AgentAvailability, machine: String, hasWaiting: Bool, hasUnreadError: Bool,
+        isActive: Bool
+    ) {
+        guard isActive else { return nil }
+        if !availability.hasAgent {
+            precondition(!machine.isEmpty, "agent machine name must not be empty")
+            self = .unavailable(machine: machine)
+        } else if availability.isReached, !hasWaiting, !hasUnreadError {
+            self = .loading
+        } else {
+            return nil
+        }
+    }
+
+    var settledSpoken: SettledSpoken {
+        switch self {
+        case .unavailable(let machine):
+            SettledSpoken(Spoken("\(copyText(key: .agentUnavailable).summary) on \(machine)"))
+        case .loading:
+            SettledSpoken(
+                Spoken("Loading agent screen", .low), settles: AnnouncementBus.busySettle)
+        }
+    }
+}
+
 struct AgentStatusHeader: View {
     let agent: Agent?
     let machine: String

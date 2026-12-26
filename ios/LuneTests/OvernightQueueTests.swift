@@ -320,6 +320,26 @@ struct OvernightQueueCoordinatorTests {
         #expect(coordinator.errors["nixos"] == nil)
     }
 
+    @Test func loadFailureSpeaksHighPriorityOncePerNewReasonOnlyWhenVisible() async {
+        let coordinator = OvernightQueueCoordinator()
+        let fetcher = FakeOvernightQueueFetcher()
+        var posted: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { posted.append($0) })
+        let err1 = Unanswered.Refused(why: Explained("timeout"))
+        let err2 = Unanswered.Refused(why: Explained("disk full"))
+        await loadSingle(coordinator, fetcher: fetcher, announcements: bus, result: .failure(err1))
+        #expect(posted.isEmpty)
+        coordinator.isVisible = true
+        for outcome: Result<OvernightQueue?, Error> in [
+            .failure(err1), .failure(err1), .failure(err2), .success(nil), .failure(err2),
+        ] {
+            await loadSingle(coordinator, fetcher: fetcher, announcements: bus, result: outcome)
+        }
+        let first = Spoken("Error: Couldn’t load overnight queue on nixos: timeout", .high)
+        let second = Spoken("Error: Couldn’t load overnight queue on nixos: disk full", .high)
+        #expect(posted == [first, second, second])
+    }
+
     private func loadSingle(
         _ coordinator: OvernightQueueCoordinator,
         fetcher: FakeOvernightQueueFetcher,
