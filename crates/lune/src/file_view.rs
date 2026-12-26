@@ -308,11 +308,12 @@ impl FileText {
             } else {
                 None
             };
-            let mut number = Style::new().fg(moonlight::MUTE);
-            if let Some(backdrop) = backdrop {
+            let number = if let Some(backdrop) = backdrop {
                 fill_row(buffer, area, y, Style::new().bg(backdrop));
-                number = number.bg(backdrop);
-            }
+                moonlight::on(moonlight::MUTE, backdrop)
+            } else {
+                Style::new().fg(moonlight::MUTE)
+            };
             let mut spans = vec![Span::styled(format!("{:>digits$}  ", index + 1), number)];
             spans.extend(highlighted_spans(line, backdrop, &needle));
             draw_spans(buffer, area, y, &spans);
@@ -621,10 +622,11 @@ fn push_styled_slice(
     bg: Option<Color>,
     query_hit: Option<(usize, usize)>,
 ) {
-    let mut base = Style::new().fg(role_color(role));
-    if let Some(bg) = bg {
-        base = base.bg(bg);
-    }
+    let base = if let Some(bg) = bg {
+        moonlight::on(role_color(role), bg)
+    } else {
+        Style::new().fg(role_color(role))
+    };
     let Some((hit_start, hit_end)) = query_hit else {
         if let Some(slice) = line.get(start..end) {
             out.push(Span::styled(slice.to_owned(), base));
@@ -716,8 +718,10 @@ mod tests {
     use luned::keys::SingleKeyShortcuts::{self, Alt, Disabled, Enabled};
     use ratatui::buffer::Buffer;
     use ratatui::layout::{Position, Rect};
+    use ratatui::style::{Color, Modifier};
 
     use super::{FileAction, FilePane, editor_argv_for, highlight_snippet, tab_label};
+    use crate::moonlight;
 
     const MAIN: &str = "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n";
 
@@ -742,15 +746,20 @@ mod tests {
         pane
     }
 
+    fn render(pane: &mut FilePane, width: u16, height: u16, mode: SingleKeyShortcuts) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, true, mode);
+        buffer
+    }
+
     fn drawn(
         pane: &mut FilePane,
         width: u16,
         height: u16,
         mode: SingleKeyShortcuts,
     ) -> Vec<String> {
-        let area = Rect::new(0, 0, width, height);
-        let mut buffer = Buffer::empty(area);
-        pane.draw(&mut buffer, area, true, mode);
+        let buffer = render(pane, width, height, mode);
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
@@ -926,5 +935,80 @@ mod tests {
         let content = "fn a() {}\nfn b() {}\nfn c() {}\n";
         let lines = highlight_snippet(&relative("foo.rs"), content, 2);
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn file_pane_rows_and_search_matches_keep_readable_contrast() {
+        const SOURCE: &str = "// needle on cursor\nfn needle() {\n    // needle in comment\n    let value = \"needle\";\n}\n";
+        let mut pane = pane_of("src/main.rs", text(SOURCE));
+        let plain = render(&mut pane, 60, 8, Enabled);
+        moonlight::assert_buffer_contrast(&plain, "file pane without search");
+
+        let none = KeyModifiers::NONE;
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        for typed in "needle".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+
+        let searched = render(&mut pane, 60, 8, Enabled);
+        moonlight::assert_buffer_contrast(&searched, "file pane with search matches");
+
+        let cursor_gutter = &searched[(2, 1)];
+        assert_eq!(cursor_gutter.symbol(), "1");
+        assert_eq!(cursor_gutter.fg, moonlight::MUTE);
+        assert_eq!(cursor_gutter.bg, moonlight::CURSOR);
+
+        let cursor_comment = &searched[(5, 1)];
+        assert_eq!(cursor_comment.symbol(), "/");
+        assert_eq!(cursor_comment.fg, moonlight::MUTE);
+        assert_eq!(cursor_comment.bg, moonlight::CURSOR);
+
+        let code_match_gutter = &searched[(2, 2)];
+        assert_eq!(code_match_gutter.symbol(), "2");
+        assert_eq!(code_match_gutter.fg, moonlight::TEXT);
+        assert_eq!(code_match_gutter.bg, moonlight::SELECTED);
+
+        let keyword_on_match = &searched[(5, 2)];
+        assert_eq!(keyword_on_match.symbol(), "f");
+        assert_eq!(keyword_on_match.fg, moonlight::MAUVE);
+        assert_eq!(keyword_on_match.bg, moonlight::SELECTED);
+
+        let inline_hit = &searched[(8, 2)];
+        assert_eq!(inline_hit.symbol(), "n");
+        assert_eq!(inline_hit.fg, moonlight::INK);
+        assert_eq!(inline_hit.bg, moonlight::YELLOW);
+        assert!(inline_hit.modifier.contains(Modifier::BOLD));
+
+        let comment_match_gutter = &searched[(2, 3)];
+        assert_eq!(comment_match_gutter.symbol(), "3");
+        assert_eq!(comment_match_gutter.fg, moonlight::TEXT);
+        assert_eq!(comment_match_gutter.bg, moonlight::SELECTED);
+
+        let comment_prefix_on_match = &searched[(9, 3)];
+        assert_eq!(comment_prefix_on_match.symbol(), "/");
+        assert_eq!(comment_prefix_on_match.fg, moonlight::TEXT);
+        assert_eq!(comment_prefix_on_match.bg, moonlight::SELECTED);
+
+        let comment_inline_hit = &searched[(12, 3)];
+        assert_eq!(comment_inline_hit.symbol(), "n");
+        assert_eq!(comment_inline_hit.fg, moonlight::INK);
+        assert_eq!(comment_inline_hit.bg, moonlight::YELLOW);
+        assert!(comment_inline_hit.modifier.contains(Modifier::BOLD));
+
+        let comment_suffix_on_match = &searched[(19, 3)];
+        assert_eq!(comment_suffix_on_match.symbol(), "i");
+        assert_eq!(comment_suffix_on_match.fg, moonlight::TEXT);
+        assert_eq!(comment_suffix_on_match.bg, moonlight::SELECTED);
+
+        let string_on_match = &searched[(21, 4)];
+        assert_eq!(string_on_match.symbol(), "\"");
+        assert_eq!(string_on_match.fg, moonlight::GREEN);
+        assert_eq!(string_on_match.bg, moonlight::SELECTED);
+
+        let unmatched_gutter = &searched[(2, 5)];
+        assert_eq!(unmatched_gutter.symbol(), "5");
+        assert_eq!(unmatched_gutter.fg, moonlight::MUTE);
+        assert_eq!(unmatched_gutter.bg, Color::Reset);
     }
 }
