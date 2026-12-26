@@ -135,6 +135,25 @@ struct Spoken: Equatable {
         }
         return Spoken("\(names.count) machines back online: \(names.joined(separator: ", "))")
     }
+
+    static func projectListError(on machine: String, reason: String) -> Spoken {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Spoken.error("Couldn’t load projects on \(machine)")
+        }
+        return Spoken.error("Couldn’t load projects on \(machine): \(trimmed)")
+    }
+}
+
+struct SettledSpoken: Equatable {
+    let spoken: Spoken
+    let settles: Duration
+
+    init(_ spoken: Spoken, settles: Duration = .zero) {
+        self.spoken = spoken
+        self.settles = settles
+    }
 }
 
 struct AnnouncementCue: Equatable {

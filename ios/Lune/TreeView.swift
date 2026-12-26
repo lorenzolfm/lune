@@ -5,6 +5,7 @@ struct TreeView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @State private var failed: ActionFailure?
+    @State private var surface = UUID()
 
     var body: some View {
         MoonList {
@@ -14,7 +15,8 @@ struct TreeView: View {
         }
         .refreshable { await luned.refresh() }
         .actionFailureAlert($failed)
-        .announceOfflineMachines(model.machines)
+        .announceOfflineMachines(model.machines, surface: surface)
+        .announceProjectErrors(of: model.machines, surface: surface)
     }
 }
 

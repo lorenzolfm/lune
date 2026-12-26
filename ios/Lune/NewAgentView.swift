@@ -21,12 +21,14 @@ struct NewAgentView: View {
     @State private var landed: Landed?
     @State private var confirmation: DestructiveConfirmation?
     @State private var refreshTask: Task<Void, Never>?
+    @State private var surface = UUID()
     @FocusState private var focusedField: Field?
 
     var body: some View {
         let targetReach = self.targetReach
         let reach = NewAgentReach(targetReach)
         let launchState = self.launchState(for: reach)
+        let handoff = landed.map { handoffStatus(for: $0, reach: reach) }
         MoonList {
             if let targetReach {
                 OfflineMachinesSection(reaches: [targetReach])
@@ -47,7 +49,8 @@ struct NewAgentView: View {
         }
         .refreshable { await luned.refresh() }
         .announce(landed.map { Spoken($0.words) })
-        .announceReachability(of: targetReach)
+        .announce(handoff?.settledSpoken(isRefreshing: refreshTask != nil), surface: surface)
+        .announceReachability(of: targetReach, surface: surface)
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)

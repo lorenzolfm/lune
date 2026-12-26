@@ -6,6 +6,16 @@ protocol OvernightQueueFetching: Sendable {
     func overnightQueue(on machine: String) async throws -> OvernightQueue?
 }
 
+extension OvernightQueueFailure {
+    var spoken: Spoken {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Spoken.error("Couldn’t load overnight queue on \(machine)")
+        }
+        return Spoken.error("Couldn’t load overnight queue on \(machine): \(trimmed)")
+    }
+}
+
 @Observable
 final class OvernightQueueCoordinator {
     private static let reloadPassesMax = 4
@@ -15,6 +25,7 @@ final class OvernightQueueCoordinator {
     private(set) var loading: Set<String> = []
     private(set) var busyOrders: Set<OvernightOrderKey> = []
     private(set) var pruningMachines: Set<String> = []
+    private var announcedErrors: [String: String] = [:]
     private var reloading: Set<String> = []
     private var changes: [String: Int] = [:]
     var isVisible = false
@@ -35,6 +46,7 @@ final class OvernightQueueCoordinator {
         let kept = Set(machines)
         queues = queues.filter { kept.contains($0.key) }
         errors = errors.filter { kept.contains($0.key) }
+        announcedErrors = announcedErrors.filter { kept.contains($0.key) }
         changes = changes.filter { kept.contains($0.key) }
         reloading = reloading.intersection(kept)
     }
@@ -75,6 +87,7 @@ final class OvernightQueueCoordinator {
                 guard !Task.isCancelled else { return }
                 if changes[machine] == version {
                     errors.removeValue(forKey: machine)
+                    announcedErrors.removeValue(forKey: machine)
                     if let queue {
                         let previous = queues[machine]
                         queues[machine] = queue
@@ -87,7 +100,9 @@ final class OvernightQueueCoordinator {
             } catch {
                 guard !Task.isCancelled else { return }
                 if changes[machine] == version {
-                    errors[machine] = reason(error)
+                    let message = reason(error)
+                    errors[machine] = message
+                    announceLoadFailure(on: machine, reason: message, announcements: announcements)
                 }
             }
             guard reloading.contains(machine) else { return }
@@ -160,6 +175,7 @@ final class OvernightQueueCoordinator {
             let previous = queues[machine]
             changes[machine, default: 0] += 1
             errors.removeValue(forKey: machine)
+            announcedErrors.removeValue(forKey: machine)
             queues[machine] = queue
             feedback.announcements.post(mutation.completed(on: machine))
             announceChanges(
@@ -184,5 +200,15 @@ final class OvernightQueueCoordinator {
         for spoken in after.spoken(since: before) {
             announcements.post(spoken)
         }
+    }
+
+    private func announceLoadFailure(
+        on machine: String, reason message: String, announcements: AnnouncementBus
+    ) {
+        guard isVisible else { return }
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard announcedErrors[machine] != normalized else { return }
+        announcedErrors[machine] = normalized
+        announcements.post(OvernightQueueFailure(machine: machine, message: message).spoken)
     }
 }
