@@ -2,7 +2,7 @@
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, Metadata, TryLockError};
 use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ use lune_domain::reviews::{
 use lune_protocol::github::GitHubPullPage;
 
 use super::store;
+use crate::stamp::FileStamp;
 
 const LOCK_RETRIES_MAX: usize = 200;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
@@ -41,21 +42,20 @@ thread_local! {
     static TEST_REPORT_PARSES: Cell<usize> = const { Cell::new(0) };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    modified: SystemTime,
-    len: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ReviewDirStat {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewDirStamp {
     json: FileStamp,
     findings: Option<FileStamp>,
 }
 
+struct ReviewDirStat {
+    modified: SystemTime,
+    stamp: ReviewDirStamp,
+}
+
 #[derive(Clone, Debug)]
 struct CachedReview {
-    stat: ReviewDirStat,
+    stamp: ReviewDirStamp,
     saved: Arc<SavedReview>,
 }
 
@@ -118,21 +118,28 @@ fn review_cache() -> &'static Mutex<ReviewMetadataCache> {
     CACHE.get_or_init(|| Mutex::new(ReviewMetadataCache::default()))
 }
 
-fn stat_regular_file(path: &Path) -> Result<Option<FileStamp>, ()> {
+fn stat_regular_file(path: &Path) -> Result<Option<Metadata>, ()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => Ok(Some(FileStamp {
-            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            len: meta.len(),
-        })),
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(meta)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Ok(_) | Err(_) => Err(()),
     }
 }
 
+fn modified_of(meta: &Metadata) -> SystemTime {
+    meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 fn stat_review_dir(sha_dir: &Path) -> Option<ReviewDirStat> {
     let json = stat_regular_file(&sha_dir.join(REVIEW_JSON_FILE)).ok()??;
     let findings = stat_regular_file(&sha_dir.join(FINDINGS_FILE)).ok()?;
-    Some(ReviewDirStat { json, findings })
+    Some(ReviewDirStat {
+        modified: modified_of(&json),
+        stamp: ReviewDirStamp {
+            json: FileStamp::of(&json),
+            findings: findings.as_ref().map(FileStamp::of),
+        },
+    })
 }
 
 struct ReviewLock(File);
@@ -438,13 +445,13 @@ pub fn latest_loaded_review_for_pull(
         let Ok(head_sha) = GitOid::parse(&sha_name) else {
             continue;
         };
-        let Ok(Some(json_stamp)) = stat_regular_file(&sha_dir.join(REVIEW_JSON_FILE)) else {
+        let Ok(Some(json)) = stat_regular_file(&sha_dir.join(REVIEW_JSON_FILE)) else {
             continue;
         };
         candidates.push(PullReviewCandidate {
             head_sha,
             sha_dir,
-            modified: json_stamp.modified,
+            modified: modified_of(&json),
         });
     }
     candidates.sort_by(|left, right| {
@@ -455,7 +462,7 @@ pub fn latest_loaded_review_for_pull(
     assert!(dirs_scanned <= DIRS_SCANNED_MAX);
     for candidate in candidates.into_iter().take(SAVED_REVIEWS_MAX) {
         if let Some((loaded, _)) =
-            load_pull_review_with_stat(pr, candidate.head_sha, candidate.sha_dir)
+            load_stamped_pull_review(pr, candidate.head_sha, candidate.sha_dir)
         {
             return Ok(Some(loaded));
         }
@@ -474,13 +481,13 @@ fn sort_saved_reviews(reviews: &mut [SavedReview]) {
     reviews.sort_by(compare_saved_reviews);
 }
 
-fn load_pull_review_with_stat(
+fn load_stamped_pull_review(
     pr: &GitHubPullPage,
     head_sha: GitOid,
     sha_dir: PathBuf,
-) -> Option<(LoadedSavedReview, ReviewDirStat)> {
+) -> Option<(LoadedSavedReview, ReviewDirStamp)> {
     let _lock = ReviewLock::acquire_shared_if_exists(&sha_dir).ok()??;
-    let stat = stat_review_dir(&sha_dir)?;
+    let ReviewDirStat { modified, stamp } = stat_review_dir(&sha_dir)?;
     let LoadReviewOutcome::Loaded { report, pr_summary } =
         load_review_dir_locked(&sha_dir, &head_sha)
     else {
@@ -494,11 +501,11 @@ fn load_pull_review_with_stat(
         summary: pr_summary
             .clone()
             .or_else(|| report.summary_str().map(str::to_owned)),
-        modified: stat.json.modified,
+        modified,
         counts: SavedReviewCounts::of(&report),
         stage: report.stage(),
     };
-    Some(((saved, report, pr_summary), stat))
+    Some(((saved, report, pr_summary), stamp))
 }
 
 fn collect_pull_reviews(
@@ -516,23 +523,21 @@ fn collect_pull_reviews(
         let Ok(head_sha) = GitOid::parse(&sha_name) else {
             continue;
         };
-        let Some(stat) = stat_review_dir(&sha_dir) else {
+        let Some(ReviewDirStat { stamp, .. }) = stat_review_dir(&sha_dir) else {
             continue;
         };
         if let Some(cached) = prev_cache.get(&sha_dir)
-            && cached.stat == stat
-            && cached.saved.pr == *pr
-            && cached.saved.head_sha == head_sha
+            && cached.stamp == stamp
         {
             out.push((*cached.saved).clone());
             let _ = next_cache.insert(sha_dir, cached.clone());
             continue;
         }
-        if let Some(((saved, _, _), loaded_stat)) =
-            load_pull_review_with_stat(pr, head_sha, sha_dir.clone())
+        if let Some(((saved, _, _), stamp)) =
+            load_stamped_pull_review(pr, head_sha, sha_dir.clone())
         {
             let cached = CachedReview {
-                stat: loaded_stat,
+                stamp,
                 saved: Arc::new(saved.clone()),
             };
             let _ = next_cache.insert(sha_dir, cached);
@@ -795,6 +800,7 @@ mod tests {
     use lune_domain::reviews::FindingId;
 
     use super::*;
+    use crate::stamp::rewritten_with_its_old_times;
 
     fn sample_json(head: &GitOid, body: &str, edited: bool) -> String {
         let edited_field = if edited { r#","edited":true"# } else { "" };
@@ -1286,6 +1292,30 @@ mod tests {
     }
 
     #[test]
+    fn list_reviews_rereads_a_rewrite_that_keeps_size_inode_and_modified_time() {
+        let state = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/78").unwrap();
+        let sha = sha_for_index(1);
+        let dir = lune_domain::reviews::review_dir(state.path(), &pr, &sha).unwrap();
+        let report = ReviewReport::parse(&sample_json(&sha, "v1", false)).unwrap();
+        save_review_dir(&dir, &report, Some("One initial")).unwrap();
+        let listed_summary = || {
+            let listed = list_reviews(state.path()).unwrap();
+            assert_eq!(listed.len(), 1);
+            listed[0].summary.clone()
+        };
+        assert_eq!(listed_summary().as_deref(), Some("One initial"));
+
+        let findings = dir.join(FINDINGS_FILE);
+        let revised = fs::read_to_string(&findings)
+            .unwrap()
+            .replace("One initial", "One revised");
+        rewritten_with_its_old_times(&findings, revised.as_bytes());
+
+        assert_eq!(listed_summary().as_deref(), Some("One revised"));
+    }
+
+    #[test]
     fn latest_loaded_review_for_pull_parses_only_newest_and_falls_back_on_corrupt() {
         let state = tempfile::tempdir().unwrap();
         let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/99").unwrap();
@@ -1392,7 +1422,7 @@ mod tests {
             let Ok(head_sha) = GitOid::parse(&sha_name) else {
                 continue;
             };
-            let Some((loaded, _)) = load_pull_review_with_stat(&pr, head_sha, sha_dir) else {
+            let Some((loaded, _)) = load_stamped_pull_review(&pr, head_sha, sha_dir) else {
                 continue;
             };
             let is_newer = baseline_best
