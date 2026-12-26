@@ -48,17 +48,17 @@ use crate::attached::{
     tab_spans_capped, text, within,
 };
 use crate::copied::Excerpt;
-use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
+use crate::dashboard::{self, Board, DashboardAction, DashboardPane, NeedTarget};
 use crate::file_view::{self, FileAction, FilePane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
 use crate::icons;
 use crate::machines::Machine;
-use crate::menu::{self, PaneKey};
+use crate::menu::{self, ActivePane, PaneKey};
 use crate::moonlight;
 use crate::review::{
-    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewDiffContext,
-    ReviewFindingsContext, ReviewPane, RibbonOverlay,
+    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewDiffCommand, ReviewPane,
+    RibbonOverlay,
 };
 use crate::review_findings::{
     self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
@@ -267,10 +267,28 @@ pub enum ScrollbackCommand {
     TextFlash,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollbackContext {
     pub selecting: bool,
     pub has_search: bool,
+}
+
+impl ScrollbackContext {
+    #[must_use]
+    pub const fn fits(self, command: ScrollbackCommand) -> bool {
+        match command {
+            ScrollbackCommand::Search
+            | ScrollbackCommand::SelectChar
+            | ScrollbackCommand::SelectLine
+            | ScrollbackCommand::Top
+            | ScrollbackCommand::Bottom
+            | ScrollbackCommand::NextWord
+            | ScrollbackCommand::PrevWord
+            | ScrollbackCommand::TextFlash => true,
+            ScrollbackCommand::NextMatch | ScrollbackCommand::PrevMatch => self.has_search,
+            ScrollbackCommand::Yank => self.selecting,
+        }
+    }
 }
 
 pub enum VisualKeyed {
@@ -3700,53 +3718,40 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn review_findings_context(&self) -> ReviewFindingsContext {
+    pub fn active_pane(&self) -> ActivePane {
         let Some(view) = self.layout.focused() else {
-            return ReviewFindingsContext::None;
+            return ActivePane::Plain;
         };
+        if self.layout.awaiting.is_some() {
+            return ActivePane::Plain;
+        }
         if let Some(pane) = self.layout.reviews.get(&view) {
-            return pane.findings_context();
+            return if pane.is_capturing_keys() {
+                ActivePane::Plain
+            } else {
+                ActivePane::Review {
+                    findings: pane.findings_context(),
+                    diff: pane.diff_context(),
+                }
+            };
         }
         if let Some(pane) = self.layout.findings.get(&view) {
-            return pane.findings_context();
+            return ActivePane::Findings(pane.findings_context());
         }
-        ReviewFindingsContext::None
+        if self.dashboard_need().is_some() {
+            return ActivePane::DashboardNeed;
+        }
+        self.scrollback_context()
+            .map_or(ActivePane::Plain, ActivePane::Scrollback)
     }
 
     #[must_use]
-    pub fn review_diff_context(&self) -> Option<ReviewDiffContext> {
+    pub fn dashboard_need(&self) -> Option<&NeedTarget> {
         let view = self.layout.focused()?;
-        self.layout
-            .reviews
-            .get(&view)
-            .and_then(ReviewPane::diff_context)
+        self.layout.dashboards.get(&view)?.chosen_need()
     }
 
-    #[must_use]
-    pub fn dashboard_can_resolve(&self) -> bool {
-        self.layout
-            .focused()
-            .and_then(|view| self.layout.dashboards.get(&view))
-            .is_some_and(DashboardPane::can_resolve_need)
-    }
-
-    #[must_use]
-    pub fn resolve_dashboard_need(&self) -> ReviewAction {
-        let action = self
-            .layout
-            .focused()
-            .and_then(|view| self.layout.dashboards.get(&view))
-            .map_or(DashboardAction::None, DashboardPane::resolve_need);
-        match action {
-            DashboardAction::ResolveNeed(target) => ReviewAction::ResolveNeed(target),
-            DashboardAction::None | DashboardAction::Redraw | DashboardAction::Jump(_) => {
-                ReviewAction::None
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn scrollback_context(&self) -> Option<ScrollbackContext> {
+    fn scrollback_context(&self) -> Option<ScrollbackContext> {
         let key = self.layout.focused_key()?;
         if !self.layout.screens.contains_key(&key) || self.layout.visual_typing() {
             return None;
@@ -3792,7 +3797,6 @@ impl Viewed {
     pub fn review_command(
         &mut self,
         command: ReviewCommand,
-        has_capacity: bool,
         shortcuts: SingleKeyShortcuts,
     ) -> ReviewAction {
         let Some(view) = self.layout.focused() else {
@@ -3841,7 +3845,22 @@ impl Viewed {
             .reviews
             .get_mut(&view)
             .map_or(ReviewAction::None, |pane| {
-                pane.run_command(command, has_capacity, shortcuts)
+                pane.run_command(command, shortcuts)
+            })
+    }
+
+    #[must_use]
+    pub fn review_diff_command(
+        &mut self,
+        command: ReviewDiffCommand,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
+        self.layout
+            .focused()
+            .and_then(|view| self.layout.reviews.get_mut(&view))
+            .map_or(ReviewAction::None, |pane| {
+                pane.run_diff_command(command, has_capacity, shortcuts)
             })
     }
 

@@ -54,7 +54,7 @@ use crate::printed::{self, Printed};
 use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
-use crate::review::{ReviewCommand, ReviewDiffContext, ReviewFindingsContext};
+use crate::review::{ReviewCommand, ReviewDiffCommand, ReviewDiffContext, ReviewFindingsContext};
 use crate::sections::{
     CLEAR_LEFT_ORDERS, HIDE_REVIEW, OvernightOrderEntry, Relation, Section, Showing,
     TOGGLE_HIDDEN_REVIEWS,
@@ -2317,6 +2317,7 @@ impl Chain {
             | Offer::OpenFindings(..)
             | Offer::PastReviews
             | Offer::ReviewCommand(_)
+            | Offer::ReviewDiffCommand(_)
             | Offer::DiffPanel(_)
             | Offer::DiffPanelCommand(_)
             | Offer::SourceControl(..)
@@ -2549,21 +2550,27 @@ pub enum HiddenReviewsToggle {
     Shown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivePane {
+    #[default]
+    Plain,
+    Review {
+        findings: ReviewFindingsContext,
+        diff: ReviewDiffContext,
+    },
+    Findings(ReviewFindingsContext),
+    DiffPanel(DiffPanelContext),
+    DashboardNeed,
+    WaitingOrders,
+    Scrollback(ScrollbackContext),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "menu context tracks independent focus and capability flags"
-)]
 pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
-    review_findings: Option<ReviewFindingsContext>,
-    review_diff: Option<ReviewDiffContext>,
-    diff_panel: Option<DiffPanelContext>,
-    dashboard_can_resolve: bool,
-    overnight_waiting_orders: bool,
-    scrollback: Option<ScrollbackContext>,
+    pane: ActivePane,
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: bool,
@@ -2749,6 +2756,7 @@ enum Offer<'t> {
     OpenFindings(WorktreeId),
     PastReviews,
     ReviewCommand(ReviewCommand),
+    ReviewDiffCommand(ReviewDiffCommand),
     DiffPanel(WorktreeId),
     DiffPanelCommand(DiffPanelCommand),
     SourceControl(WorktreeId, SourceControlIntent),
@@ -2869,12 +2877,7 @@ impl Context {
             machine,
             focus: Focus::Machine,
             origin,
-            review_findings: None,
-            review_diff: None,
-            diff_panel: None,
-            dashboard_can_resolve: false,
-            overnight_waiting_orders: false,
-            scrollback: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2891,12 +2894,7 @@ impl Context {
             machine,
             focus: Focus::Project(project),
             origin,
-            review_findings: None,
-            review_diff: None,
-            diff_panel: None,
-            dashboard_can_resolve: false,
-            overnight_waiting_orders: false,
-            scrollback: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2921,12 +2919,7 @@ impl Context {
                 worktree,
             },
             origin,
-            review_findings: None,
-            review_diff: None,
-            diff_panel: None,
-            dashboard_can_resolve: false,
-            overnight_waiting_orders: false,
-            scrollback: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2953,12 +2946,7 @@ impl Context {
                 view: Box::new(view),
             },
             origin,
-            review_findings: None,
-            review_diff: None,
-            diff_panel: None,
-            dashboard_can_resolve: false,
-            overnight_waiting_orders: false,
-            scrollback: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2987,12 +2975,7 @@ impl Context {
                 rest,
             },
             origin,
-            review_findings: None,
-            review_diff: None,
-            diff_panel: None,
-            dashboard_can_resolve: false,
-            overnight_waiting_orders: false,
-            scrollback: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -3021,12 +3004,7 @@ impl Context {
                 kind,
             },
             origin,
-            review_findings: None,
-            review_diff: None,
-            diff_panel: None,
-            dashboard_can_resolve: false,
-            overnight_waiting_orders: false,
-            scrollback: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -3119,43 +3097,53 @@ impl Context {
     }
 
     #[must_use]
-    pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
-        self.review_findings = Some(if self.worktree_row().is_some() {
-            findings
-        } else {
-            ReviewFindingsContext::None
-        });
+    pub fn with_pane(mut self, pane: ActivePane) -> Context {
+        self.pane = pane;
         self
     }
 
-    #[must_use]
-    pub fn with_review_diff(mut self, review_diff: Option<ReviewDiffContext>) -> Context {
-        self.review_diff = review_diff;
-        self
+    fn review_findings(&self) -> ReviewFindingsContext {
+        match self.pane {
+            ActivePane::Review { findings, .. } | ActivePane::Findings(findings)
+                if self.worktree_row().is_some() =>
+            {
+                findings
+            }
+            ActivePane::Plain
+            | ActivePane::Review { .. }
+            | ActivePane::Findings(_)
+            | ActivePane::DiffPanel(_)
+            | ActivePane::DashboardNeed
+            | ActivePane::WaitingOrders
+            | ActivePane::Scrollback(_) => ReviewFindingsContext::None,
+        }
     }
 
-    #[must_use]
-    pub fn with_diff_panel(mut self, diff_panel: Option<DiffPanelContext>) -> Context {
-        self.diff_panel = diff_panel;
-        self
+    fn review_diff_offer(&self, command: ReviewDiffCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::Review { diff, .. } if diff.fits(command) => {
+                Some(Offer::ReviewDiffCommand(command))
+            }
+            _ => None,
+        }
     }
 
-    #[must_use]
-    pub fn with_dashboard_can_resolve(mut self, can_resolve: bool) -> Context {
-        self.dashboard_can_resolve = can_resolve;
-        self
+    fn diff_panel_offer(&self, command: DiffPanelCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::DiffPanel(panel) if panel.fits(command) => {
+                Some(Offer::DiffPanelCommand(command))
+            }
+            _ => None,
+        }
     }
 
-    #[must_use]
-    pub fn with_overnight_waiting_orders(mut self, waiting: bool) -> Context {
-        self.overnight_waiting_orders = waiting;
-        self
-    }
-
-    #[must_use]
-    pub fn with_scrollback(mut self, scrollback: Option<ScrollbackContext>) -> Context {
-        self.scrollback = scrollback;
-        self
+    fn scrollback_offer(&self, command: ScrollbackCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::Scrollback(scrollback) if scrollback.fits(command) => {
+                Some(Offer::ScrollbackCommand(command))
+            }
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -3369,56 +3357,17 @@ impl Context {
                 }
                 _ => return None,
             },
-            Action::ScrollbackSearch => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::Search)
-            }
-            Action::ScrollbackNextMatch => {
-                let scrollback = self.scrollback?;
-                scrollback
-                    .has_search
-                    .then_some(Offer::ScrollbackCommand(ScrollbackCommand::NextMatch))?
-            }
-            Action::ScrollbackPrevMatch => {
-                let scrollback = self.scrollback?;
-                scrollback
-                    .has_search
-                    .then_some(Offer::ScrollbackCommand(ScrollbackCommand::PrevMatch))?
-            }
-            Action::ScrollbackSelectChar => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::SelectChar)
-            }
-            Action::ScrollbackSelectLine => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::SelectLine)
-            }
-            Action::ScrollbackYank => {
-                let scrollback = self.scrollback?;
-                scrollback
-                    .selecting
-                    .then_some(Offer::ScrollbackCommand(ScrollbackCommand::Yank))?
-            }
-            Action::ScrollbackTop => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::Top)
-            }
-            Action::ScrollbackBottom => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::Bottom)
-            }
-            Action::ScrollbackNextWord => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::NextWord)
-            }
-            Action::ScrollbackPrevWord => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::PrevWord)
-            }
-            Action::ScrollbackTextFlash => {
-                self.scrollback?;
-                Offer::ScrollbackCommand(ScrollbackCommand::TextFlash)
-            }
+            Action::ScrollbackSearch => self.scrollback_offer(ScrollbackCommand::Search)?,
+            Action::ScrollbackNextMatch => self.scrollback_offer(ScrollbackCommand::NextMatch)?,
+            Action::ScrollbackPrevMatch => self.scrollback_offer(ScrollbackCommand::PrevMatch)?,
+            Action::ScrollbackSelectChar => self.scrollback_offer(ScrollbackCommand::SelectChar)?,
+            Action::ScrollbackSelectLine => self.scrollback_offer(ScrollbackCommand::SelectLine)?,
+            Action::ScrollbackYank => self.scrollback_offer(ScrollbackCommand::Yank)?,
+            Action::ScrollbackTop => self.scrollback_offer(ScrollbackCommand::Top)?,
+            Action::ScrollbackBottom => self.scrollback_offer(ScrollbackCommand::Bottom)?,
+            Action::ScrollbackNextWord => self.scrollback_offer(ScrollbackCommand::NextWord)?,
+            Action::ScrollbackPrevWord => self.scrollback_offer(ScrollbackCommand::PrevWord)?,
+            Action::ScrollbackTextFlash => self.scrollback_offer(ScrollbackCommand::TextFlash)?,
             Action::Worktrees => Offer::Shortcut(Shortcut::Worktrees),
             Action::NewWorktree => Offer::NewWorktree(self.project_row()?),
             Action::NewWorktreeIn => Offer::NewWorktreeIn,
@@ -3564,9 +3513,9 @@ impl Context {
                     FlowHarnessState::of(flow),
                 )
             }
-            Action::ClearOvernightOrders => self
-                .overnight_waiting_orders
-                .then_some(Offer::ClearOvernightOrders)?,
+            Action::ClearOvernightOrders => {
+                (self.pane == ActivePane::WaitingOrders).then_some(Offer::ClearOvernightOrders)?
+            }
             Action::NewReview => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::NewReview(worktree.place.worktree, Some(view.view()))
@@ -3585,55 +3534,22 @@ impl Context {
                 | Focus::NonTerminal { worktree, .. } => Offer::DiffPanel(worktree.place.worktree),
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::DiffPanelReload => {
-                self.diff_panel?;
-                Offer::DiffPanelCommand(DiffPanelCommand::Reload)
-            }
-            Action::DiffPanelNextFile => {
-                let panel = self.diff_panel?;
-                panel
-                    .populated
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::NextFile))?
-            }
-            Action::DiffPanelPrevFile => {
-                let panel = self.diff_panel?;
-                panel
-                    .populated
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::PrevFile))?
-            }
+            Action::DiffPanelReload => self.diff_panel_offer(DiffPanelCommand::Reload)?,
+            Action::DiffPanelNextFile => self.diff_panel_offer(DiffPanelCommand::NextFile)?,
+            Action::DiffPanelPrevFile => self.diff_panel_offer(DiffPanelCommand::PrevFile)?,
             Action::DiffPanelToggleSelect => {
-                let panel = self.diff_panel?;
-                panel
-                    .populated
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::ToggleSelect))?
+                self.diff_panel_offer(DiffPanelCommand::ToggleSelect)?
             }
-            Action::DiffPanelAddComment => {
-                let panel = self.diff_panel?;
-                panel
-                    .populated
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::AddComment))?
-            }
-            Action::DiffPanelEditComment => {
-                let panel = self.diff_panel?;
-                (panel.populated && panel.has_comment_at_cursor)
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::EditComment))?
-            }
+            Action::DiffPanelAddComment => self.diff_panel_offer(DiffPanelCommand::AddComment)?,
+            Action::DiffPanelEditComment => self.diff_panel_offer(DiffPanelCommand::EditComment)?,
             Action::DiffPanelBrowseComments => {
-                let panel = self.diff_panel?;
-                panel
-                    .has_comments
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::BrowseComments))?
+                self.diff_panel_offer(DiffPanelCommand::BrowseComments)?
             }
             Action::DiffPanelSendComments => {
-                let panel = self.diff_panel?;
-                panel
-                    .has_comments
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::SendComments))?
+                self.diff_panel_offer(DiffPanelCommand::SendComments)?
             }
             Action::DiffPanelUndoDeleteComment => {
-                let panel = self.diff_panel?;
-                (panel.populated && panel.can_undo_comment)
-                    .then_some(Offer::DiffPanelCommand(DiffPanelCommand::UndoDeleteComment))?
+                self.diff_panel_offer(DiffPanelCommand::UndoDeleteComment)?
             }
             Action::Review | Action::IllegalStates | Action::TigerStyle => {
                 Offer::Skill(self.open_place()?, action.skill()?)
@@ -3663,37 +3579,37 @@ impl Context {
                     return None;
                 }
             }
-            Action::ReviewNextFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewNextFinding => match self.review_findings() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::NextFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewPrevFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewPrevFinding => match self.review_findings() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::PrevFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewEditFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewEditFinding => match self.review_findings() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::EditDraft),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewPickFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewPickFinding => match self.review_findings() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::TogglePick),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewActOnFindings => match self.review_findings.unwrap_or_default() {
+            Action::ReviewActOnFindings => match self.review_findings() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::ActOnPicked)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewFileFollowUp => match self.review_findings.unwrap_or_default() {
+            Action::ReviewFileFollowUp => match self.review_findings() {
                 ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::FileFollowUp)
                 }
@@ -3701,106 +3617,48 @@ impl Context {
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewReloadFindings => {
-                if self.review_findings.is_some() && self.review_diff.is_none() {
+            Action::ReviewReloadFindings => match self.pane {
+                ActivePane::Review { .. } | ActivePane::Findings(_) => {
                     Offer::ReviewCommand(ReviewCommand::ReloadFindings)
-                } else {
-                    return None;
                 }
-            }
-            Action::ReviewReloadDiff => {
-                self.review_diff?;
-                Offer::ReviewCommand(ReviewCommand::ReloadDiff)
-            }
-            Action::ReviewAddComment => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::AddLocalComment))?
-            }
-            Action::ReviewEditComment => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && !diff.selecting && diff.has_local_comment_at_cursor)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::EditLocalComment))?
-            }
+                _ => return None,
+            },
+            Action::ReviewReloadDiff => self.review_diff_offer(ReviewDiffCommand::Reload)?,
+            Action::ReviewAddComment => self.review_diff_offer(ReviewDiffCommand::AddComment)?,
+            Action::ReviewEditComment => self.review_diff_offer(ReviewDiffCommand::EditComment)?,
             Action::ReviewBrowseComments => {
-                let diff = self.review_diff?;
-                diff.has_local_comments
-                    .then_some(Offer::ReviewCommand(ReviewCommand::BrowseLocalComments))?
+                self.review_diff_offer(ReviewDiffCommand::BrowseComments)?
             }
             Action::ReviewSendComments => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && diff.has_local_comments)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::SendLocalComments))?
+                self.review_diff_offer(ReviewDiffCommand::SendComments)?
             }
             Action::ReviewUndoDeleteComment => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && !diff.selecting && diff.can_undo_local_comment)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::UndoDeleteLocalComment))?
+                self.review_diff_offer(ReviewDiffCommand::UndoDeleteComment)?
             }
-            Action::ReviewNextHunk => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::NextHunk))?
-            }
-            Action::ReviewPrevHunk => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::PrevHunk))?
-            }
-            Action::ReviewNextFile => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::NextFile))?
-            }
-            Action::ReviewPrevFile => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::PrevFile))?
-            }
+            Action::ReviewNextHunk => self.review_diff_offer(ReviewDiffCommand::NextHunk)?,
+            Action::ReviewPrevHunk => self.review_diff_offer(ReviewDiffCommand::PrevHunk)?,
+            Action::ReviewNextFile => self.review_diff_offer(ReviewDiffCommand::NextFile)?,
+            Action::ReviewPrevFile => self.review_diff_offer(ReviewDiffCommand::PrevFile)?,
             Action::ReviewToggleLayout => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::ToggleLayout))?
+                self.review_diff_offer(ReviewDiffCommand::ToggleLayout)?
             }
             Action::ReviewToggleFileTree => {
-                let diff = self.review_diff?;
-                diff.loaded
-                    .then_some(Offer::ReviewCommand(ReviewCommand::ToggleFileTree))?
+                self.review_diff_offer(ReviewDiffCommand::ToggleFileTree)?
             }
             Action::ReviewMarkFileViewed => {
-                let diff = self.review_diff?;
-                diff.loaded
-                    .then_some(Offer::ReviewCommand(ReviewCommand::MarkFileViewed))?
+                self.review_diff_offer(ReviewDiffCommand::MarkFileViewed)?
             }
             Action::ReviewToggleSelect => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::ToggleSelect))?
+                self.review_diff_offer(ReviewDiffCommand::ToggleSelect)?
             }
-            Action::ReviewSearchDiff => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::SearchDiff))?
-            }
-            Action::ReviewNextMatch => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && diff.has_search)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::NextMatch))?
-            }
-            Action::ReviewPrevMatch => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && diff.has_search)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::PrevMatch))?
-            }
+            Action::ReviewSearchDiff => self.review_diff_offer(ReviewDiffCommand::Search)?,
+            Action::ReviewNextMatch => self.review_diff_offer(ReviewDiffCommand::NextMatch)?,
+            Action::ReviewPrevMatch => self.review_diff_offer(ReviewDiffCommand::PrevMatch)?,
             Action::ReviewExplainSelection => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && diff.has_selection)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::ExplainSelection))?
+                self.review_diff_offer(ReviewDiffCommand::ExplainSelection)?
             }
             Action::ReviewAskSelection => {
-                let diff = self.review_diff?;
-                (diff.loaded && diff.in_diff && diff.has_selection)
-                    .then_some(Offer::ReviewCommand(ReviewCommand::AskSelection))?
+                self.review_diff_offer(ReviewDiffCommand::AskSelection)?
             }
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
@@ -3987,9 +3845,9 @@ impl Context {
             Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
-            Action::DashboardResolveNeed => self
-                .dashboard_can_resolve
-                .then_some(Offer::DashboardResolveNeed)?,
+            Action::DashboardResolveNeed => {
+                (self.pane == ActivePane::DashboardNeed).then_some(Offer::DashboardResolveNeed)?
+            }
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
@@ -4630,6 +4488,7 @@ pub enum Done {
     },
     PastReviews,
     ReviewCommand(ReviewCommand),
+    ReviewDiffCommand(ReviewDiffCommand),
     DiffPanel {
         on: Machine,
         worktree: WorktreeId,
@@ -5784,6 +5643,9 @@ impl InteractiveMenu {
             }),
             Offer::PastReviews => InteractiveDid::Closed(Done::PastReviews),
             Offer::ReviewCommand(command) => InteractiveDid::Closed(Done::ReviewCommand(command)),
+            Offer::ReviewDiffCommand(command) => {
+                InteractiveDid::Closed(Done::ReviewDiffCommand(command))
+            }
             Offer::Dashboard(worktree) => InteractiveDid::Closed(Done::Dashboard {
                 on: context.machine().clone(),
                 worktree,
@@ -6321,7 +6183,7 @@ impl InteractiveMenu {
                     )
                 } else if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
                     && key.code == KeyCode::Char('P')
-                    && context.overnight_waiting_orders
+                    && context.pane == ActivePane::WaitingOrders
                 {
                     InteractiveDid::ClearOvernightOrders
                 } else {
@@ -6618,7 +6480,7 @@ impl InteractiveMenu {
                 if !order.is_starting() {
                     items.push(('d', "Remove order"));
                 }
-                if self.context.overnight_waiting_orders {
+                if self.context.pane == ActivePane::WaitingOrders {
                     items.push(('P', "Clear orders that need you"));
                 }
                 let mut body = Vec::with_capacity(items.len());
@@ -8886,8 +8748,10 @@ mod tests {
 
     use super::*;
     use crate::close::Doing;
+    use crate::diff_panel::DiffPanelRows;
     use crate::printed::Kept;
     use crate::pull::{At, Found, Link, Readied, Ready, Work};
+    use crate::review::{ReviewDiffCursor, ReviewDiffFocus};
     use crate::sidebar::Listed;
     use crate::skills::Skill;
     use crate::spots::Hit;
@@ -9686,28 +9550,14 @@ mod tests {
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding),
-            worktree_on(Machine::Local).with_diff_panel(Some(DiffPanelContext {
-                populated: true,
-                selecting: false,
-                has_comments: true,
-                has_comment_at_cursor: true,
-                can_undo_comment: true,
-            })),
-            worktree_on(Machine::Local).with_review_diff(Some(ReviewDiffContext {
-                loaded: true,
-                in_diff: true,
-                selecting: false,
-                has_selection: true,
-                has_local_comments: true,
-                has_local_comment_at_cursor: true,
-                can_undo_local_comment: true,
-                has_search: true,
-            })),
-            worktree_on(Machine::Local).with_dashboard_can_resolve(true),
+            worktree_on(Machine::Local)
+                .with_pane(ActivePane::Findings(ReviewFindingsContext::OnFinding)),
+            worktree_on(Machine::Local).with_pane(full_diff_panel()),
+            worktree_on(Machine::Local).with_pane(full_review_diff()),
+            worktree_on(Machine::Local).with_pane(ActivePane::DashboardNeed),
             Context::of_machine(Machine::Local, Origin::Sidebar)
-                .with_overnight_waiting_orders(true),
-            own_view().with_scrollback(Some(ScrollbackContext {
+                .with_pane(ActivePane::WaitingOrders),
+            own_view().with_pane(ActivePane::Scrollback(ScrollbackContext {
                 selecting: true,
                 has_search: true,
             })),
@@ -13998,18 +13848,18 @@ mod tests {
         assert!(!no_findings.fits(Action::ReviewEditFinding));
         assert!(!no_findings.fits(Action::ReviewReloadFindings));
 
-        let unavailable_findings =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::None);
+        let unavailable_findings = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::None));
         assert!(unavailable_findings.fits(Action::ReviewReloadFindings));
         assert!(!unavailable_findings.fits(Action::ReviewEditFinding));
         assert!(
             Context::of_machine(Machine::Remote("far".parse().unwrap()), Origin::Views)
-                .with_review_findings(ReviewFindingsContext::None)
+                .with_pane(ActivePane::Findings(ReviewFindingsContext::None))
                 .fits(Action::ReviewReloadFindings)
         );
 
-        let summary_only =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::SummaryOnly);
+        let summary_only = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::SummaryOnly));
         assert!(summary_only.fits(Action::ReviewFindings));
         assert!(summary_only.fits(Action::ReviewReloadFindings));
         assert!(!summary_only.fits(Action::ReviewNextFinding));
@@ -14018,8 +13868,8 @@ mod tests {
         assert!(!summary_only.fits(Action::ReviewPickFinding));
         assert!(!summary_only.fits(Action::ReviewActOnFindings));
 
-        let with_list_only =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::Findings);
+        let with_list_only = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::Findings));
         assert!(with_list_only.fits(Action::ReviewFindings));
         assert!(with_list_only.fits(Action::ReviewNextFinding));
         assert!(with_list_only.fits(Action::ReviewPrevFinding));
@@ -14027,8 +13877,8 @@ mod tests {
         assert!(!with_list_only.fits(Action::ReviewEditFinding));
         assert!(!with_list_only.fits(Action::ReviewPickFinding));
 
-        let on_finding =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding);
+        let on_finding = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::OnFinding));
         assert!(on_finding.fits(Action::ReviewEditFinding));
         assert!(on_finding.fits(Action::ReviewPickFinding));
         assert!(on_finding.fits(Action::ReviewActOnFindings));
@@ -14938,168 +14788,191 @@ mod tests {
         }
     }
 
+    fn full_diff_panel() -> ActivePane {
+        ActivePane::DiffPanel(DiffPanelContext {
+            has_comments: true,
+            rows: Some(DiffPanelRows {
+                on_comment: true,
+                can_undo: true,
+            }),
+        })
+    }
+
+    fn review_diff(has_comments: bool, focus: ReviewDiffFocus) -> ActivePane {
+        ActivePane::Review {
+            findings: ReviewFindingsContext::None,
+            diff: ReviewDiffContext {
+                has_comments,
+                focus,
+            },
+        }
+    }
+
+    fn full_review_diff() -> ActivePane {
+        let cursor = ReviewDiffCursor::OnLine {
+            has_comment: true,
+            can_undo: true,
+        };
+        review_diff(
+            true,
+            ReviewDiffFocus::Diff {
+                cursor,
+                has_excerpt: true,
+                has_search: true,
+            },
+        )
+    }
+
+    const DIFF_PANEL_ACTIONS: [Action; 9] = [
+        Action::DiffPanelReload,
+        Action::DiffPanelNextFile,
+        Action::DiffPanelPrevFile,
+        Action::DiffPanelToggleSelect,
+        Action::DiffPanelAddComment,
+        Action::DiffPanelEditComment,
+        Action::DiffPanelBrowseComments,
+        Action::DiffPanelSendComments,
+        Action::DiffPanelUndoDeleteComment,
+    ];
+
+    const REVIEW_DIFF_ACTIONS: [Action; 19] = [
+        Action::ReviewReloadDiff,
+        Action::ReviewAddComment,
+        Action::ReviewEditComment,
+        Action::ReviewBrowseComments,
+        Action::ReviewSendComments,
+        Action::ReviewUndoDeleteComment,
+        Action::ReviewNextHunk,
+        Action::ReviewPrevHunk,
+        Action::ReviewNextFile,
+        Action::ReviewPrevFile,
+        Action::ReviewToggleLayout,
+        Action::ReviewToggleFileTree,
+        Action::ReviewMarkFileViewed,
+        Action::ReviewToggleSelect,
+        Action::ReviewSearchDiff,
+        Action::ReviewNextMatch,
+        Action::ReviewPrevMatch,
+        Action::ReviewExplainSelection,
+        Action::ReviewAskSelection,
+    ];
+
+    const SCROLLBACK_ACTIONS: [Action; 11] = [
+        Action::ScrollbackSearch,
+        Action::ScrollbackNextMatch,
+        Action::ScrollbackPrevMatch,
+        Action::ScrollbackSelectChar,
+        Action::ScrollbackSelectLine,
+        Action::ScrollbackYank,
+        Action::ScrollbackTop,
+        Action::ScrollbackBottom,
+        Action::ScrollbackNextWord,
+        Action::ScrollbackPrevWord,
+        Action::ScrollbackTextFlash,
+    ];
+
+    fn fitting(pane: ActivePane, actions: &[Action]) -> Vec<Action> {
+        let context = own_view().with_pane(pane);
+        let fits = actions.iter().filter(|action| context.fits(**action));
+        fits.copied().collect()
+    }
+
     #[test]
     fn pane_actions_are_gated_by_active_pane_and_state() {
-        let plain = worktree_on(Machine::Local);
-        for action in [
-            Action::DiffPanelReload,
-            Action::DiffPanelNextFile,
-            Action::DiffPanelToggleSelect,
-            Action::DiffPanelAddComment,
-            Action::DiffPanelEditComment,
-            Action::DiffPanelBrowseComments,
-            Action::DiffPanelSendComments,
-            Action::DiffPanelUndoDeleteComment,
-            Action::ReviewReloadDiff,
-            Action::ReviewAddComment,
-            Action::ReviewEditComment,
-            Action::ReviewBrowseComments,
-            Action::ReviewSendComments,
-            Action::ReviewUndoDeleteComment,
-            Action::ReviewNextHunk,
-            Action::ReviewToggleLayout,
-            Action::ReviewToggleFileTree,
-            Action::ReviewMarkFileViewed,
-            Action::ReviewToggleSelect,
-            Action::ReviewSearchDiff,
-            Action::ReviewNextMatch,
-            Action::ReviewExplainSelection,
-            Action::ReviewAskSelection,
-            Action::DashboardResolveNeed,
-            Action::ClearOvernightOrders,
-            Action::ScrollbackSearch,
-            Action::ScrollbackNextMatch,
-            Action::ScrollbackSelectChar,
-            Action::ScrollbackYank,
-            Action::ScrollbackTextFlash,
-        ] {
-            assert!(
-                plain.offer(action).is_none(),
-                "{action:?} must be withheld outside its owning pane"
-            );
-        }
-
-        let diff_empty = plain.clone().with_diff_panel(Some(DiffPanelContext {
-            populated: false,
-            selecting: false,
-            has_comments: false,
-            has_comment_at_cursor: false,
-            can_undo_comment: false,
-        }));
-        assert!(diff_empty.offer(Action::DiffPanelReload).is_some());
-        assert!(diff_empty.offer(Action::DiffPanelNextFile).is_none());
-        assert!(diff_empty.offer(Action::DiffPanelAddComment).is_none());
-
-        let diff_full = plain.clone().with_diff_panel(Some(DiffPanelContext {
-            populated: true,
+        let every: Vec<Action> = [
+            &DIFF_PANEL_ACTIONS[..],
+            &REVIEW_DIFF_ACTIONS[..],
+            &SCROLLBACK_ACTIONS[..],
+            &[Action::DashboardResolveNeed, Action::ClearOvernightOrders],
+        ]
+        .concat();
+        let full_scrollback = ActivePane::Scrollback(ScrollbackContext {
             selecting: true,
-            has_comments: true,
-            has_comment_at_cursor: true,
-            can_undo_comment: true,
-        }));
-        for action in [
-            Action::DiffPanelReload,
-            Action::DiffPanelNextFile,
-            Action::DiffPanelPrevFile,
-            Action::DiffPanelToggleSelect,
-            Action::DiffPanelAddComment,
-            Action::DiffPanelEditComment,
-            Action::DiffPanelBrowseComments,
-            Action::DiffPanelSendComments,
-            Action::DiffPanelUndoDeleteComment,
+            has_search: true,
+        });
+        for (pane, owned) in [
+            (ActivePane::Plain, &[][..]),
+            (
+                ActivePane::Findings(ReviewFindingsContext::OnFinding),
+                &[][..],
+            ),
+            (full_diff_panel(), &DIFF_PANEL_ACTIONS[..]),
+            (full_review_diff(), &REVIEW_DIFF_ACTIONS[..]),
+            (full_scrollback, &SCROLLBACK_ACTIONS[..]),
+            (
+                ActivePane::DashboardNeed,
+                &[Action::DashboardResolveNeed][..],
+            ),
+            (
+                ActivePane::WaitingOrders,
+                &[Action::ClearOvernightOrders][..],
+            ),
         ] {
-            assert!(diff_full.offer(action).is_some(), "{action:?}");
+            assert_eq!(fitting(pane, &every), owned, "{pane:?}");
         }
 
-        let review_loading = plain.clone().with_review_diff(Some(ReviewDiffContext {
-            loaded: false,
-            in_diff: false,
-            selecting: false,
-            has_selection: false,
-            has_local_comments: false,
-            has_local_comment_at_cursor: false,
-            can_undo_local_comment: false,
-            has_search: false,
-        }));
-        assert!(review_loading.offer(Action::ReviewReloadDiff).is_some());
-        assert!(review_loading.offer(Action::ReviewNextHunk).is_none());
-        assert!(review_loading.offer(Action::ReviewNextMatch).is_none());
-        assert!(
-            review_loading
-                .offer(Action::ReviewExplainSelection)
-                .is_none()
+        let empty_panel = ActivePane::DiffPanel(DiffPanelContext {
+            has_comments: false,
+            rows: None,
+        });
+        assert_eq!(
+            fitting(empty_panel, &DIFF_PANEL_ACTIONS),
+            [Action::DiffPanelReload]
         );
 
-        let review_active = plain.clone().with_review_diff(Some(ReviewDiffContext {
-            loaded: true,
-            in_diff: true,
-            selecting: false,
-            has_selection: true,
-            has_local_comments: true,
-            has_local_comment_at_cursor: true,
-            can_undo_local_comment: true,
-            has_search: true,
-        }));
-        for action in [
-            Action::ReviewReloadDiff,
-            Action::ReviewAddComment,
+        let unloaded = review_diff(false, ReviewDiffFocus::Unloaded);
+        assert_eq!(
+            fitting(unloaded, &REVIEW_DIFF_ACTIONS),
+            [Action::ReviewReloadDiff]
+        );
+        assert_eq!(
+            fitting(
+                review_diff(true, ReviewDiffFocus::Tree),
+                &REVIEW_DIFF_ACTIONS
+            ),
+            [
+                Action::ReviewReloadDiff,
+                Action::ReviewBrowseComments,
+                Action::ReviewToggleFileTree,
+                Action::ReviewMarkFileViewed,
+            ]
+        );
+        let selecting = ReviewDiffFocus::Diff {
+            cursor: ReviewDiffCursor::Selecting,
+            has_excerpt: true,
+            has_search: false,
+        };
+        let while_selecting = fitting(review_diff(true, selecting), &REVIEW_DIFF_ACTIONS);
+        for withheld in [
             Action::ReviewEditComment,
-            Action::ReviewBrowseComments,
-            Action::ReviewSendComments,
             Action::ReviewUndoDeleteComment,
-            Action::ReviewNextHunk,
-            Action::ReviewPrevHunk,
-            Action::ReviewNextFile,
-            Action::ReviewPrevFile,
-            Action::ReviewToggleLayout,
-            Action::ReviewToggleFileTree,
-            Action::ReviewMarkFileViewed,
-            Action::ReviewToggleSelect,
-            Action::ReviewSearchDiff,
             Action::ReviewNextMatch,
             Action::ReviewPrevMatch,
-            Action::ReviewExplainSelection,
-            Action::ReviewAskSelection,
         ] {
-            assert!(review_active.offer(action).is_some(), "{action:?}");
+            assert!(!while_selecting.contains(&withheld), "{withheld:?}");
         }
+        assert!(while_selecting.contains(&Action::ReviewExplainSelection));
 
-        let dashboard = plain.clone().with_dashboard_can_resolve(true);
-        assert!(dashboard.offer(Action::DashboardResolveNeed).is_some());
-
-        let flows = Context::of_machine(Machine::Local, Origin::Sidebar)
-            .with_overnight_waiting_orders(true);
-        assert!(flows.offer(Action::ClearOvernightOrders).is_some());
-
-        let scrollback_idle = own_view().with_scrollback(Some(ScrollbackContext {
+        let idle = ActivePane::Scrollback(ScrollbackContext {
             selecting: false,
             has_search: false,
-        }));
-        assert!(scrollback_idle.offer(Action::ScrollbackSearch).is_some());
-        assert!(
-            scrollback_idle
-                .offer(Action::ScrollbackSelectChar)
-                .is_some()
-        );
-        assert!(scrollback_idle.offer(Action::ScrollbackNextMatch).is_none());
-        assert!(scrollback_idle.offer(Action::ScrollbackYank).is_none());
+        });
+        let while_idle = fitting(idle, &SCROLLBACK_ACTIONS);
+        for withheld in [
+            Action::ScrollbackNextMatch,
+            Action::ScrollbackPrevMatch,
+            Action::ScrollbackYank,
+        ] {
+            assert!(!while_idle.contains(&withheld), "{withheld:?}");
+        }
+        assert_eq!(while_idle.len(), SCROLLBACK_ACTIONS.len() - 3);
 
-        let scrollback_active = own_view().with_scrollback(Some(ScrollbackContext {
-            selecting: true,
-            has_search: true,
-        }));
-        assert!(
-            scrollback_active
-                .offer(Action::ScrollbackNextMatch)
-                .is_some()
-        );
-        assert!(
-            scrollback_active
-                .offer(Action::ScrollbackPrevMatch)
-                .is_some()
-        );
-        assert!(scrollback_active.offer(Action::ScrollbackYank).is_some());
+        let on_a_review = worktree_on(Machine::Local).with_pane(full_review_diff());
+        assert!(on_a_review.fits(Action::ReviewReloadFindings));
+    }
 
+    #[test]
+    fn disabled_mode_keys_with_a_menu_action_name_the_menu() {
         let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
         for (group_name, expected_desc) in [
             ("Overnight queue", "Clear orders that need you"),

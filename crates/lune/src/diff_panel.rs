@@ -117,17 +117,32 @@ pub enum DiffPanelCommand {
     UndoDeleteComment,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "context snapshot tracks independent diff panel action preconditions"
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffPanelContext {
-    pub populated: bool,
-    pub selecting: bool,
     pub has_comments: bool,
-    pub has_comment_at_cursor: bool,
-    pub can_undo_comment: bool,
+    pub rows: Option<DiffPanelRows>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffPanelRows {
+    pub on_comment: bool,
+    pub can_undo: bool,
+}
+
+impl DiffPanelContext {
+    #[must_use]
+    pub fn fits(self, command: DiffPanelCommand) -> bool {
+        match command {
+            DiffPanelCommand::Reload => true,
+            DiffPanelCommand::BrowseComments | DiffPanelCommand::SendComments => self.has_comments,
+            DiffPanelCommand::NextFile
+            | DiffPanelCommand::PrevFile
+            | DiffPanelCommand::ToggleSelect
+            | DiffPanelCommand::AddComment => self.rows.is_some(),
+            DiffPanelCommand::EditComment => self.rows.is_some_and(|rows| rows.on_comment),
+            DiffPanelCommand::UndoDeleteComment => self.rows.is_some_and(|rows| rows.can_undo),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1107,69 +1122,25 @@ impl DiffPanel {
         if self.is_capturing_keys() || self.source_control.is_open() {
             return None;
         }
-        let (populated, selecting) = match &self.state {
+        let rows = match &self.state {
             PanelState::Loaded(LoadedState {
-                content: LoadedContent::Populated(rows),
+                content: LoadedContent::Populated(_),
                 ..
-            }) => (true, rows.is_selecting()),
+            }) => Some(DiffPanelRows {
+                on_comment: self.cached_comment_at_cursor().is_some(),
+                can_undo: self.comments.can_undo(),
+            }),
             PanelState::Loading
             | PanelState::Failed { .. }
             | PanelState::Loaded(LoadedState {
                 content: LoadedContent::Empty,
                 ..
-            }) => (false, false),
+            }) => None,
         };
         Some(DiffPanelContext {
-            populated,
-            selecting,
             has_comments: !self.comments.is_empty(),
-            has_comment_at_cursor: self.has_comment_at_cursor(),
-            can_undo_comment: self.comments.can_undo(),
+            rows,
         })
-    }
-
-    fn has_comment_at_cursor(&self) -> bool {
-        if self.comments.is_empty() {
-            return false;
-        }
-        let PanelState::Loaded(loaded) = &self.state else {
-            return false;
-        };
-        let LoadedContent::Populated(rows) = &loaded.content else {
-            return false;
-        };
-        let row = rows.current_row();
-        let patch = loaded.diff.patch();
-        if let Some(cache) = &self.comment_cache
-            && cache.key.comment_revision == self.comments.revision()
-        {
-            return cache.for_row(row, patch).next().is_some();
-        }
-        let PanelRow::File(file_row) = row else {
-            return false;
-        };
-        let Some(file) = patch.files.get(file_row.file_index()) else {
-            return false;
-        };
-        let file_path = file.path();
-        let matches = |side: CommentSide, line: u32| {
-            self.comments.comments().iter().any(|comment| {
-                let anchor = comment.anchor();
-                anchor.path() == file_path && anchor.side() == side && anchor.lines().end() == line
-            })
-        };
-        match file_row {
-            FileRow::Added(address) => matches(CommentSide::Right, address.get(file).line),
-            FileRow::Deleted(address) => matches(CommentSide::Left, address.get(file).line),
-            FileRow::Context(address) => {
-                let line = address.get(file);
-                matches(CommentSide::Left, line.old_line)
-                    || matches(CommentSide::Right, line.new_line)
-            }
-            FileRow::FileHeader { .. } | FileRow::HunkHeader { .. } | FileRow::Notice { .. } => {
-                false
-            }
-        }
     }
 
     pub fn run_command(
@@ -1483,6 +1454,10 @@ impl DiffPanel {
     fn current_comment_id(&mut self) -> Option<CommentId> {
         let body_width = usize::from(self.content_body().width);
         self.ensure_comment_cache(body_width);
+        self.cached_comment_at_cursor()
+    }
+
+    fn cached_comment_at_cursor(&self) -> Option<CommentId> {
         let PanelState::Loaded(loaded) = &self.state else {
             return None;
         };
@@ -6377,12 +6352,22 @@ new mode 100755\n";
         );
     }
 
+    fn selecting(panel: &DiffPanel) -> bool {
+        matches!(
+            &panel.state,
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(rows),
+                ..
+            }) if rows.is_selecting()
+        )
+    }
+
     #[test]
     fn disabled_mode_menu_commands_drive_stranded_diff_panel_workflows() {
         let mut panel = DiffPanel::loading(said("feat"));
         panel.resize(Rect::new(0, 0, 72, 24));
         let loading_ctx = panel.context().expect("loading panel exposes context");
-        assert!(!loading_ctx.populated);
+        assert_eq!(loading_ctx.rows, None);
         assert_eq!(
             panel.run_command(DiffPanelCommand::Reload, true, SingleKeyShortcuts::Disabled,),
             DiffPanelAction::Reload
@@ -6390,8 +6375,8 @@ new mode 100755\n";
 
         assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
         let loaded_ctx = panel.context().expect("loaded panel exposes context");
-        assert!(loaded_ctx.populated);
-        assert!(!loaded_ctx.selecting);
+        assert!(loaded_ctx.fits(DiffPanelCommand::NextFile));
+        assert!(!loaded_ctx.fits(DiffPanelCommand::SendComments));
 
         assert_eq!(
             panel.key_with_capacity(&key(KeyCode::Char('r')), true, SingleKeyShortcuts::Disabled),
@@ -6434,7 +6419,7 @@ new mode 100755\n";
             ),
             DiffPanelAction::None
         );
-        assert!(panel.context().expect("selecting").selecting);
+        assert!(selecting(&panel));
         assert_eq!(
             panel.run_command(
                 DiffPanelCommand::AddComment,
@@ -6459,8 +6444,8 @@ new mode 100755\n";
         );
         assert!(!panel.is_capturing_keys());
         let with_comment = panel.context().expect("comment saved");
-        assert!(with_comment.has_comments);
-        assert!(with_comment.has_comment_at_cursor);
+        assert!(with_comment.fits(DiffPanelCommand::SendComments));
+        assert!(with_comment.fits(DiffPanelCommand::EditComment));
 
         assert_eq!(
             panel.run_command(
@@ -6503,7 +6488,8 @@ new mode 100755\n";
         let _ =
             panel.key_with_capacity(&key(KeyCode::Char('d')), true, SingleKeyShortcuts::Disabled);
         let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled);
-        assert!(panel.context().expect("undo available").can_undo_comment);
+        let undoes = panel.context().expect("undo available");
+        assert!(undoes.fits(DiffPanelCommand::UndoDeleteComment));
         assert_eq!(
             panel.run_command(
                 DiffPanelCommand::UndoDeleteComment,

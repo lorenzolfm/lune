@@ -47,6 +47,7 @@ use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
 use luned::issues::{DraftIssue, ListedRemotes, OnGitHub};
+use luned::keys::SingleKeyShortcuts;
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
@@ -110,7 +111,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
+use crate::menu::{self, ActivePane, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -124,7 +125,9 @@ use crate::prune;
 use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
 use crate::rebase;
-use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
+use crate::review::{
+    self, LoadedDiff, ReviewAction, ReviewDiffCommand, RibbonCacheKey, RibbonOverlay,
+};
 use crate::review_findings::{
     FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReview,
     PastReviewsOutcome, PastReviewsPicker, ReviewMutation, ReviewSource, execute_review_mutation,
@@ -157,8 +160,6 @@ use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 use luned::files::ReadFileContent;
 use luned::flows::review_store::SavedReview;
-#[cfg(test)]
-use luned::keys::SingleKeyShortcuts;
 
 pub enum Made {
     Worktree {
@@ -10021,26 +10022,9 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
-                let (on, worktree, action, changed) = {
-                    let open = self
-                        .diff_panel
-                        .as_mut()
-                        .expect("the diff panel holds the keys");
-                    let before = open.panel.comments().revision();
-                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
-                        || self
-                            .worktree_comments
-                            .contains_key(&(open.source.machine(), open.worktree));
-                    let shortcuts = self.sidebar.single_key_shortcuts();
-                    let action = open.panel.key_with_capacity(key, has_capacity, shortcuts);
-                    let changed = (open.panel.comments().revision() != before)
-                        .then(|| open.panel.comments().clone());
-                    (open.source.machine(), open.worktree, action, changed)
-                };
-                if let Some(comments) = changed {
-                    self.store_worktree_comments(&on, worktree, &comments);
-                }
-                self.handle_diff_panel_action(on, worktree, action, now);
+                self.drive_diff_panel(now, |panel, has_capacity, shortcuts| {
+                    panel.key_with_capacity(key, has_capacity, shortcuts)
+                });
                 true
             }
             OpenHolder::Terminal(_) => {
@@ -10452,79 +10436,49 @@ impl App {
     }
 
     fn context(&self) -> menu::Context {
-        let context = match self.overlay() {
-            PanelOverlay::DiffPanel => {
-                let base = match self.pane.side() {
-                    SplitSide::Sidebar(_) => self.sidebar.row_context(),
-                    SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
-                        Some(Right::Home(shown)) => {
-                            self.sidebar.home_context(&shown.on, shown.project)
-                        }
-                        Some(Right::Worktree(_)) => self.sidebar.worktree_context(),
-                        Some(Right::Making(shown)) => {
-                            menu::Context::of_machine(shown.on.clone(), Origin::Views)
-                        }
-                        None => menu::Context::of_machine(Machine::Local, Origin::Views),
-                    },
-                };
-                base.with_diff_panel(
-                    self.diff_panel
-                        .as_ref()
-                        .and_then(|open| open.panel.context()),
-                )
-                .with_overnight_waiting_orders(false)
+        let context = match self.pane.side() {
+            SplitSide::Sidebar(_) => self.sidebar.row_context(),
+            SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
+                Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
+                Some(Right::Worktree(viewed)) => {
+                    if viewed.reviews()
+                        || viewed.showing_findings()
+                        || viewed.welcomes()
+                        || viewed.showing_dashboard()
+                    {
+                        self.sidebar.worktree_context()
+                    } else if let Some(view) = viewed.focused_sleeping() {
+                        self.sidebar.sleeping_context(view)
+                    } else {
+                        self.sidebar.view_context()
+                    }
+                }
+                Some(Right::Making(shown)) => {
+                    menu::Context::of_machine(shown.on.clone(), Origin::Views)
+                }
+                None => menu::Context::of_machine(Machine::Local, Origin::Views),
+            },
+        };
+        let context = match (self.overlay(), self.pane.side()) {
+            (PanelOverlay::DiffPanel, _) => {
+                let panel = self.diff_panel.as_ref();
+                let panel = panel.and_then(|open| open.panel.context());
+                context.with_pane(panel.map_or(ActivePane::Plain, ActivePane::DiffPanel))
             }
-            PanelOverlay::Log => match self.pane.side() {
-                SplitSide::Sidebar(_) => self
-                    .sidebar
-                    .row_context()
-                    .with_overnight_waiting_orders(false),
-                SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
-                    Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
-                    Some(Right::Worktree(_)) => self.sidebar.worktree_context(),
-                    Some(Right::Making(shown)) => {
-                        menu::Context::of_machine(shown.on.clone(), Origin::Views)
-                    }
-                    None => menu::Context::of_machine(Machine::Local, Origin::Views),
-                },
-            },
-            PanelOverlay::None => match self.pane.side() {
-                SplitSide::Sidebar(_) => self.sidebar.row_context(),
-                SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
-                    Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
-                    Some(Right::Worktree(viewed)) => {
-                        if viewed.reviews() {
-                            self.sidebar
-                                .worktree_context()
-                                .with_review_findings(viewed.review_findings_context())
-                                .with_review_diff(viewed.review_diff_context())
-                        } else if viewed.showing_findings() {
-                            self.sidebar
-                                .worktree_context()
-                                .with_review_findings(viewed.review_findings_context())
-                        } else if viewed.showing_dashboard() {
-                            self.sidebar
-                                .worktree_context()
-                                .with_dashboard_can_resolve(viewed.dashboard_can_resolve())
-                        } else if viewed.welcomes() {
-                            self.sidebar.worktree_context()
-                        } else if let Some(view) = viewed.focused_sleeping() {
-                            self.sidebar.sleeping_context(view)
-                        } else {
-                            let context = self.sidebar.view_context();
-                            if self.pane.side().is_insert() {
-                                context
-                            } else {
-                                context.with_scrollback(viewed.scrollback_context())
-                            }
-                        }
-                    }
-                    Some(Right::Making(shown)) => {
-                        menu::Context::of_machine(shown.on.clone(), Origin::Views)
-                    }
-                    None => menu::Context::of_machine(Machine::Local, Origin::Views),
-                },
-            },
+            (PanelOverlay::Log, _) => context.with_pane(ActivePane::Plain),
+            (
+                PanelOverlay::None,
+                SplitSide::Session(ViewMode::Normal) | SplitSide::Collapsed(ViewMode::Normal),
+            ) => {
+                let active = self.viewed().map(Viewed::active_pane);
+                context.with_pane(active.unwrap_or_default())
+            }
+            (
+                PanelOverlay::None,
+                SplitSide::Sidebar(_)
+                | SplitSide::Session(ViewMode::Insert)
+                | SplitSide::Collapsed(ViewMode::Insert),
+            ) => context,
         };
         let pane_layout = self
             .viewed()
@@ -10534,6 +10488,28 @@ impl App {
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
             .with_aloud_active(self.aloud_active())
+    }
+
+    fn drive_diff_panel(
+        &mut self,
+        now: Moment,
+        drive: impl FnOnce(&mut DiffPanel, bool, SingleKeyShortcuts) -> DiffPanelAction,
+    ) {
+        let Some(open) = &mut self.diff_panel else {
+            return;
+        };
+        let (on, worktree) = (open.source.machine(), open.worktree);
+        let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+            || self.worktree_comments.contains_key(&(on.clone(), worktree));
+        let before = open.panel.comments().revision();
+        let shortcuts = self.sidebar.single_key_shortcuts();
+        let action = drive(&mut open.panel, has_capacity, shortcuts);
+        let changed =
+            (open.panel.comments().revision() != before).then(|| open.panel.comments().clone());
+        if let Some(comments) = changed {
+            self.store_worktree_comments(&on, worktree, &comments);
+        }
+        self.handle_diff_panel_action(on, worktree, action, now);
     }
 
     fn handle_diff_panel_action(
@@ -10662,6 +10638,28 @@ impl App {
         let mut dirty = home_dirty | self.heeded(heeded, now);
         dirty |= self.handle_review_action(action, now);
         dirty
+    }
+
+    fn run_review_diff_command(&mut self, command: ReviewDiffCommand, now: SystemTime) {
+        let shortcuts = self.sidebar.single_key_shortcuts();
+        let mut changed_comments = None;
+        let action = self.pane.with_viewed_mut(|viewed| {
+            let key = (viewed.machine().clone(), viewed.worktree());
+            let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                || self.worktree_comments.contains_key(&key);
+            let before = viewed.review_comments().map(CommentBuffer::revision);
+            let action = viewed.review_diff_command(command, has_capacity, shortcuts);
+            if let Some(comments) = viewed.review_comments()
+                && before != Some(comments.revision())
+            {
+                changed_comments = Some((key, comments.clone()));
+            }
+            action
+        });
+        if let Some(((on, worktree), comments)) = changed_comments {
+            self.store_worktree_comments(&on, worktree, &comments);
+        }
+        let _ = self.handle_review_action(action.unwrap_or(ReviewAction::None), now);
     }
 
     #[must_use]
@@ -12096,61 +12094,25 @@ impl App {
             }
             Asked::ReviewCommand(command) => {
                 let shortcuts = self.sidebar.single_key_shortcuts();
-                let mut changed_comments = None;
                 let action = self
                     .pane
-                    .with_viewed_mut(|viewed| {
-                        let before = viewed.review_comments().map(CommentBuffer::revision);
-                        let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
-                            || self
-                                .worktree_comments
-                                .contains_key(&(viewed.machine().clone(), viewed.worktree()));
-                        let action = viewed.review_command(command, has_capacity, shortcuts);
-                        if let Some(comments) = viewed.review_comments()
-                            && before != Some(comments.revision())
-                        {
-                            changed_comments = Some((
-                                viewed.machine().clone(),
-                                viewed.worktree(),
-                                comments.clone(),
-                            ));
-                        }
-                        action
-                    })
+                    .with_viewed_mut(|viewed| viewed.review_command(command, shortcuts))
                     .unwrap_or(ReviewAction::None);
-                if let Some((on, worktree, comments)) = changed_comments {
-                    self.store_worktree_comments(&on, worktree, &comments);
-                }
                 let _ = self.handle_review_action(action, wall);
             }
+            Asked::ReviewDiffCommand(command) => self.run_review_diff_command(command, wall),
             Asked::DiffPanelCommand(command) => {
-                let result = self.diff_panel.as_mut().map(|open| {
-                    let before = open.panel.comments().revision();
-                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
-                        || self
-                            .worktree_comments
-                            .contains_key(&(open.source.machine(), open.worktree));
-                    let shortcuts = self.sidebar.single_key_shortcuts();
-                    let action = open.panel.run_command(command, has_capacity, shortcuts);
-                    let changed = (open.panel.comments().revision() != before)
-                        .then(|| open.panel.comments().clone());
-                    (open.source.machine(), open.worktree, action, changed)
+                self.drive_diff_panel(now, |panel, has_capacity, shortcuts| {
+                    panel.run_command(command, has_capacity, shortcuts)
                 });
-                if let Some((on, worktree, action, changed)) = result {
-                    if let Some(comments) = changed {
-                        self.store_worktree_comments(&on, worktree, &comments);
-                    }
-                    self.handle_diff_panel_action(on, worktree, action, now);
-                }
             }
             Asked::DashboardResolveNeed => {
-                let action = self
-                    .viewed()
-                    .map_or(ReviewAction::None, Viewed::resolve_dashboard_need);
-                let _ = self.handle_review_action(action, wall);
+                if let Some(need) = self.viewed().and_then(Viewed::dashboard_need).cloned() {
+                    let _ = self.handle_review_action(ReviewAction::ResolveNeed(need), wall);
+                }
             }
             Asked::ScrollbackCommand(command) => {
-                if !self.pane.side().is_insert()
+                if matches!(self.holder(), Holder::Terminal(ViewMode::Normal))
                     && let Some(keyed) = self
                         .pane
                         .with_viewed_mut(|viewed| viewed.scrollback_command(command))
@@ -27805,6 +27767,181 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 None
             }
         }
+    }
+
+    fn app_on_a_terminal() -> (App, Inbox, tempfile::TempDir, Moment) {
+        let (mut app, inbox, state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.viewed_mut()
+            .unwrap()
+            .apply_test_frame(visual_test_frame(
+                11,
+                &["alpha beta  gamma", "delta eps  alpha "],
+                Some((0, 0)),
+                luned::mux::own::frames::Scrollback::ZERO,
+            ))
+            .unwrap();
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        (app, inbox, state, now)
+    }
+
+    fn type_keys(app: &mut App, typed: &str, now: Moment) {
+        for character in typed.chars() {
+            let key = KeyEvent::from(KeyCode::Char(character));
+            app.handle_at(Event::Input(Input::Key(key)), now);
+        }
+    }
+
+    fn run_from_palette(app: &mut App, group: &str, named: &str, now: Moment) {
+        let (code, modifiers) = crate::actions::PALETTE;
+        let opens = KeyEvent::new(code, modifiers);
+        app.handle_at(Event::Input(Input::Key(opens)), now);
+        for typed in [group, named] {
+            assert!(matches!(app.over, Some(Over::Picker(_))));
+            type_keys(app, typed, now);
+            let enter = KeyEvent::from(KeyCode::Enter);
+            app.handle_at(Event::Input(Input::Key(enter)), now);
+        }
+        assert!(app.over.is_none(), "{named} ran and closed the palette");
+    }
+
+    #[test]
+    fn the_menu_over_a_panel_still_acts_on_the_view_beneath() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, now) = app_on_a_terminal();
+        let on_the_view = [
+            Action::CloseTerminal,
+            Action::UnreadTerminal,
+            Action::SplitRight,
+        ];
+        let beneath = app.context();
+        for action in on_the_view {
+            assert!(beneath.fits(action), "{action:?}");
+        }
+        assert!(beneath.fits(Action::ScrollbackSearch));
+        assert!(!beneath.fits(Action::DiffPanelReload));
+
+        let worktree = WorktreeId::of(100).unwrap();
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let over_diff = app.context();
+        assert_eq!(over_diff.focus(), beneath.focus());
+        for action in on_the_view {
+            assert!(over_diff.fits(action), "{action:?} under the diff panel");
+        }
+        assert!(over_diff.fits(Action::DiffPanelReload));
+        assert!(!over_diff.fits(Action::ScrollbackSearch));
+
+        app.close_diff_panel(now.system);
+        app.follow(Asked::Log(LogCommand::Open), now);
+        let over_log = app.context();
+        assert_eq!(over_log.focus(), beneath.focus());
+        assert!(!over_log.fits(Action::DiffPanelReload));
+        assert!(!over_log.fits(Action::ScrollbackSearch));
+    }
+
+    #[test]
+    fn scrollback_commands_run_from_the_space_menu_and_the_palette() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, now) = app_on_a_terminal();
+        type_keys(&mut app, " t/", now);
+        assert!(app.viewed().unwrap().visual_typing());
+        type_keys(&mut app, "alpha", now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.context().fits(Action::ScrollbackNextMatch));
+
+        run_from_palette(&mut app, "terminal", "select by line", now);
+        assert_eq!(app.mode(), statusbar::Mode::Visual);
+        type_keys(&mut app, " ty", now);
+        assert!(take_copied_excerpt(&mut app).is_some());
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        run_from_palette(&mut app, "terminal", "search scrollback", now);
+        assert!(app.viewed().unwrap().visual_typing());
+    }
+
+    #[test]
+    fn a_scrollback_command_waits_for_a_terminal_that_holds_the_keys() {
+        use crate::viewed::ScrollbackCommand;
+
+        let (mut app, _inbox, _state, now) = app_on_a_terminal();
+        for side in [
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            SplitSide::Session(ViewMode::Insert),
+        ] {
+            app.give(side, None, now.system);
+            app.follow(Asked::ScrollbackCommand(ScrollbackCommand::SelectLine), now);
+            app.follow(Asked::ScrollbackCommand(ScrollbackCommand::Search), now);
+            assert!(!app.viewed().unwrap().visual_selecting(), "{side:?}");
+            assert!(!app.viewed().unwrap().visual_typing(), "{side:?}");
+        }
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        app.follow(Asked::ScrollbackCommand(ScrollbackCommand::Search), now);
+        assert!(!app.viewed().unwrap().visual_typing());
+        app.assert_visual_invariants();
+    }
+
+    #[test]
+    fn review_diff_commands_store_comments_and_wait_out_an_open_editor() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, _) = app_on_a_review(
+            "0123456789abcdef0123456789abcdef01234567",
+            luned::api::show_response::view::Found::Review(()),
+        );
+        let now = Moment::now();
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        for code in [KeyCode::Down, KeyCode::Down] {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        }
+        type_keys(&mut app, " rC", now);
+        for action in [
+            Action::ReviewReloadDiff,
+            Action::ReviewReloadFindings,
+            Action::ReviewNextFinding,
+            Action::ReviewActOnFindings,
+        ] {
+            assert!(
+                !app.context().fits(action),
+                "{action:?} would do nothing while the editor is open"
+            );
+        }
+        app.handle_at(Event::Input(Input::Paste("pending".to_owned())), now);
+        let saves = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.handle_at(Event::Input(Input::Key(saves)), now);
+        let kept = (Machine::Local, WorktreeId::of(100).unwrap());
+        assert_eq!(app.worktree_comments[&kept].current.len(), 1);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Delete))),
+            now,
+        );
+        assert!(!app.worktree_comments.contains_key(&kept));
+        type_keys(&mut app, " rZ", now);
+        assert_eq!(app.worktree_comments[&kept].current.len(), 1);
     }
 
     #[test]

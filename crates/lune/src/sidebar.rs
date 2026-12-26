@@ -93,7 +93,7 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
+    self, ActivePane, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
     HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
     MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
     PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
@@ -109,7 +109,7 @@ use crate::prune;
 use crate::pull::{
     Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, WorkFrom, Worked,
 };
-use crate::review::ReviewCommand;
+use crate::review::{ReviewCommand, ReviewDiffCommand};
 use crate::sections::{
     self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
     ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
@@ -3133,6 +3133,7 @@ pub enum Asked {
         view: Option<ViewKey>,
     },
     ReviewCommand(ReviewCommand),
+    ReviewDiffCommand(ReviewDiffCommand),
     DiffPanelCommand(DiffPanelCommand),
     DashboardResolveNeed,
     ScrollbackCommand(ScrollbackCommand),
@@ -10613,21 +10614,15 @@ impl SidebarState {
                 .orchestrators
                 .lit()
                 .and_then(|entry| self.context_at(&entry.on, entry.place()?, Origin::Sidebar)),
-            Showing::Flows => {
-                let context = match self.flows.lit() {
-                    Some(FlowItem::Flow(flow)) => {
-                        self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
-                    }
-                    Some(FlowItem::Overnight(order)) => {
-                        Some(Context::of_machine(order.on.clone(), Origin::Sidebar))
-                    }
-                    None => None,
-                };
-                let context = context.unwrap_or_else(|| {
-                    Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
-                });
-                Some(context.with_overnight_waiting_orders(self.has_waiting_overnight_orders()))
-            }
+            Showing::Flows => match self.flows.lit() {
+                Some(FlowItem::Flow(flow)) => {
+                    self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
+                }
+                Some(FlowItem::Overnight(order)) => {
+                    Some(Context::of_machine(order.on.clone(), Origin::Sidebar))
+                }
+                None => None,
+            },
             Showing::Reviews => {
                 let machine = self.reviews_machine();
                 assert_eq!(machine, self.lit_machine().unwrap_or_default());
@@ -10651,9 +10646,12 @@ impl SidebarState {
                 Some(context)
             }
         };
-        let context = context.unwrap_or_else(|| {
+        let mut context = context.unwrap_or_else(|| {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
         });
+        if self.has_waiting_overnight_orders() {
+            context = context.with_pane(ActivePane::WaitingOrders);
+        }
         assert_eq!(
             context.origin(),
             Origin::Sidebar,
@@ -11715,6 +11713,7 @@ impl SidebarState {
             Done::OpenFindings { on, worktree } => Asked::OpenFindings { on, worktree },
             Done::PastReviews => Asked::PastReviews,
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
+            Done::ReviewDiffCommand(command) => Asked::ReviewDiffCommand(command),
             Done::DiffPanelCommand(command) => Asked::DiffPanelCommand(command),
             Done::DashboardResolveNeed => Asked::DashboardResolveNeed,
             Done::ScrollbackCommand(command) => Asked::ScrollbackCommand(command),

@@ -425,26 +425,23 @@ impl Nav {
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
-            PaneKey::Shortcut('r') if kind == KeyEventKind::Press => self.resolve_need(),
+            PaneKey::Shortcut('r') if kind == KeyEventKind::Press => self
+                .chosen_need()
+                .cloned()
+                .map_or(DashboardAction::None, DashboardAction::ResolveNeed),
             _ => DashboardAction::None,
         }
     }
 
-    fn resolve_need(&self) -> DashboardAction {
-        let Some(target) = &self.visible_need else {
-            return DashboardAction::None;
-        };
+    fn chosen_need(&self) -> Option<&NeedTarget> {
+        let visible = self.visible_need.as_ref()?;
         match &self.chosen {
             Some(Chosen {
                 selection: Selection::Need(chosen),
                 ..
-            }) if chosen == target => DashboardAction::ResolveNeed(target.clone()),
-            _ => DashboardAction::None,
+            }) if chosen == visible => Some(visible),
+            _ => None,
         }
-    }
-
-    fn can_resolve_need(&self) -> bool {
-        matches!(self.resolve_need(), DashboardAction::ResolveNeed(_))
     }
 }
 
@@ -544,16 +541,9 @@ impl DashboardPane {
     }
 
     #[must_use]
-    pub fn can_resolve_need(&self) -> bool {
-        self.loaded.is_some() && self.nav.can_resolve_need()
-    }
-
-    #[must_use]
-    pub fn resolve_need(&self) -> DashboardAction {
-        if self.loaded.is_none() {
-            return DashboardAction::None;
-        }
-        self.nav.resolve_need()
+    pub fn chosen_need(&self) -> Option<&NeedTarget> {
+        self.loaded.as_ref()?;
+        self.nav.chosen_need()
     }
 
     #[must_use]

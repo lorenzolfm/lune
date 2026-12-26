@@ -2983,14 +2983,13 @@ fn dashboard_resolve_need_command_works_in_disabled_mode() {
     pane.show(Arc::new(fixture));
     let _ = screen(&mut pane, 120, 40);
 
-    assert!(pane.can_resolve_need());
     assert_eq!(
         pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Disabled),
         DashboardAction::None
     );
     assert_eq!(
-        pane.resolve_need(),
-        DashboardAction::ResolveNeed(NeedTarget {
+        pane.chosen_need(),
+        Some(&NeedTarget {
             on: Machine::Local,
             id: NonZeroU32::new(9).unwrap(),
         })
@@ -2999,6 +2998,5 @@ fn dashboard_resolve_need_command_works_in_disabled_mode() {
     let empty = board_single(Vec::new(), Vec::new(), Vec::new());
     let mut empty_pane = DashboardPane::default();
     empty_pane.show(Arc::new(empty));
-    assert!(!empty_pane.can_resolve_need());
-    assert_eq!(empty_pane.resolve_need(), DashboardAction::None);
+    assert_eq!(empty_pane.chosen_need(), None);
 }
