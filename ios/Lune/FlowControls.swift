@@ -14,12 +14,14 @@ enum ExpectedTerminal: Equatable {
     }
 }
 
-struct FlowControlTarget: Equatable {
+struct FlowControlTarget: Equatable, Identifiable {
     let seat: WorktreeSeat
     let project: UInt64
     let worktreeName: String
     let flow: Flow
     let expectedTerminal: ExpectedTerminal
+
+    var id: WorktreeSeat { seat }
 
     init(entry: FlowEntry) {
         seat = entry.seat

@@ -1505,27 +1505,6 @@ fn switch_cell(next: Option<FlowHarness>) -> String {
     next.map_or_else(String::new, |next| format!("  → {}", next.program()))
 }
 
-fn pending_hold_label(flow: &super::model::FlowLine) -> Option<String> {
-    if let Some(hold) = flow
-        .pending_land_hold
-        .as_deref()
-        .map(str::trim)
-        .filter(|hold| !hold.is_empty())
-    {
-        if flow.land_after.is_some() {
-            Some(hold.to_owned())
-        } else {
-            Some(format!("hold: {hold}"))
-        }
-    } else {
-        flow.land_after
-            .as_deref()
-            .map(str::trim)
-            .filter(|target| !target.is_empty())
-            .map(|target| format!("lands after {target}"))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FlowShed {
     Nothing,
@@ -1718,29 +1697,23 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                 if avail >= label.len() {
                     segs.push(Seg::new(format!("  {label}"), style));
                     let rest = avail - label.len();
-                    if let Some(detail) = detail.as_deref()
-                        && rest > DETAIL_SEP_CELLS
-                    {
-                        let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
+                    let said = [detail.as_deref(), item.flow.pending_hold.as_deref()];
+                    let said: Vec<&str> = said.into_iter().flatten().collect();
+                    if rest > DETAIL_SEP_CELLS {
+                        let clipped = clip_width(&said.join(" · "), rest - DETAIL_SEP_CELLS);
                         let clipped = clipped.trim_end();
                         if !clipped.is_empty() {
                             segs.push(Seg::new(format!(" · {clipped}"), mute()));
                         }
                     }
                 }
-            } else if matches!(
-                item.status,
-                QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done
-            ) && let Some(pending) = pending_hold_label(item.flow)
-            {
+            } else if let Some(hold) = item.flow.pending_hold.as_deref() {
                 let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
                 let avail = inner.saturating_sub(used).saturating_sub(2);
-                if avail > 0 {
-                    let clipped = clip_width(&pending, avail);
-                    let clipped = clipped.trim_end();
-                    if !clipped.is_empty() {
-                        segs.push(Seg::new(format!("  {clipped}"), mute()));
-                    }
+                let clipped = clip_width(hold, avail);
+                let clipped = clipped.trim_end();
+                if !clipped.is_empty() {
+                    segs.push(Seg::new(format!("  {clipped}"), mute()));
                 }
             }
             let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));

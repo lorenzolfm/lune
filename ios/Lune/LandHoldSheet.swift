@@ -1,41 +1,5 @@
-import Foundation
 import LunePhone
 import SwiftUI
-
-enum LandAfterInput {
-    static func parse(_ raw: String) -> LandAfterTarget? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("#") {
-            let digits = String(trimmed.dropFirst())
-            guard !digits.isEmpty,
-                digits.allSatisfy({ $0.isASCII && $0.isNumber }),
-                let number = UInt32(digits),
-                number > 0
-            else {
-                return nil
-            }
-            return .prNumber(number: number)
-        }
-        guard let url = URL(string: trimmed),
-            let scheme = url.scheme?.lowercased(),
-            scheme == "https" || scheme == "http",
-            let host = url.host(),
-            !host.isEmpty
-        else {
-            return nil
-        }
-        let parts = url.pathComponents
-        guard let pullIndex = parts.firstIndex(of: "pull"),
-            parts.indices.contains(pullIndex + 1),
-            let number = UInt32(parts[pullIndex + 1]),
-            number > 0
-        else {
-            return nil
-        }
-        return .prUrl(url: trimmed)
-    }
-}
 
 enum LandHoldKind: String, CaseIterable, Identifiable {
     case manual = "Manual hold"
@@ -44,44 +8,62 @@ enum LandHoldKind: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct LandHoldSheet: View {
+enum LandAfterChoice: Equatable {
+    case typed(String)
+    case flow(worktree: UInt64)
+
+    var typedText: String {
+        get {
+            if case .typed(let text) = self { text } else { "" }
+        }
+        set {
+            if case .flow = self, newValue.isEmpty { return }
+            self = .typed(newValue)
+        }
+    }
+
+    func target(among flows: [FlowEntry]) -> LandAfterTarget? {
+        switch self {
+        case .typed(let text): landAfterTyped(typed: text)
+        case .flow(let worktree):
+            flows.contains { $0.worktree == worktree } ? .worktree(id: worktree) : nil
+        }
+    }
+}
+
+extension [FlowEntry] {
+    func landingBefore(_ seat: WorktreeSeat) -> [FlowEntry] {
+        filter { entry in
+            entry.machine == seat.machine
+                && entry.worktree != seat.worktree
+                && entry.flow.lands()
+                && !entry.flow.canStartNew
+        }
+    }
+}
+
+struct LandHoldSheet<Options: View>: View {
     let title: String
     let message: String
     let submitLabel: String
-    let machine: String
-    let currentWorktree: UInt64
-    let showsModePicker: Bool
-    let onSubmit: (Bool, LandHold) -> Void
+    let seat: WorktreeSeat
+    @ViewBuilder let options: Options
+    let onSubmit: (LandHold) -> Void
     let onCancel: () -> Void
 
     @Environment(Luned.self) private var luned
     @State private var kind: LandHoldKind = .manual
     @State private var reason = ""
-    @State private var targetInput = ""
-    @State private var selectedWorktree: UInt64?
-    @State private var interactive = false
+    @State private var after: LandAfterChoice = .typed("")
 
     private var activeFlows: [FlowEntry] {
-        (luned.model?.flows ?? []).filter { entry in
-            entry.machine == machine
-                && entry.worktree != currentWorktree
-                && !entry.flow.canStartNew
-        }
+        (luned.model?.flows ?? []).landingBefore(seat)
     }
 
-    private var resolvedHold: LandHold? {
+    private var hold: LandHold? {
         switch kind {
-        case .manual:
-            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .manual(reason: trimmed.isEmpty ? nil : trimmed)
-        case .landAfter:
-            if let worktree = selectedWorktree {
-                return .landAfter(target: .worktree(id: worktree))
-            }
-            if let parsed = LandAfterInput.parse(targetInput) {
-                return .landAfter(target: parsed)
-            }
-            return nil
+        case .manual: .manual(reason: reason)
+        case .landAfter: after.target(among: activeFlows).map { .landAfter(target: $0) }
         }
     }
 
@@ -99,20 +81,11 @@ struct LandHoldSheet: View {
                     Text(message)
                 }
 
-                if showsModePicker {
-                    Section("Mode") {
-                        Picker("Flow mode", selection: $interactive) {
-                            Text("Auto").tag(false)
-                            Text("Interactive").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                }
+                options
 
-                if kind == .manual {
-                    manualSection
-                } else {
-                    landAfterSection
+                switch kind {
+                case .manual: manualSection
+                case .landAfter: landAfterSections
                 }
             }
             .navigationTitle(title)
@@ -122,11 +95,11 @@ struct LandHoldSheet: View {
                     Button("Cancel", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    let hold = hold
                     Button(submitLabel) {
-                        guard let hold = resolvedHold else { return }
-                        onSubmit(interactive, hold)
+                        if let hold { onSubmit(hold) }
                     }
-                    .disabled(resolvedHold == nil)
+                    .disabled(hold == nil)
                 }
             }
         }
@@ -139,28 +112,24 @@ struct LandHoldSheet: View {
     }
 
     @ViewBuilder
-    private var landAfterSection: some View {
+    private var landAfterSections: some View {
         Section {
-            TextField("PR #N or URL", text: $targetInput)
+            TextField("PR #N or URL", text: $after.typedText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .onChange(of: targetInput) { _, updated in
-                    if !updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        selectedWorktree = nil
-                    }
-                }
         } header: {
             Text("Pull request")
         } footer: {
             Text("Enter #N or a GitHub pull request URL, or pick an active flow below.")
         }
 
-        if !activeFlows.isEmpty {
+        let flows = activeFlows
+        if !flows.isEmpty {
             Section("Active flows") {
-                ForEach(activeFlows, id: \.seat) { entry in
+                ForEach(flows, id: \.seat) { entry in
+                    let choice = LandAfterChoice.flow(worktree: entry.worktree)
                     Button {
-                        selectedWorktree = entry.worktree
-                        targetInput = ""
+                        after = choice
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
@@ -171,7 +140,7 @@ struct LandHoldSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if selectedWorktree == entry.worktree {
+                            if after == choice {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(.tint)
                                     .accessibilityLabel("Selected")

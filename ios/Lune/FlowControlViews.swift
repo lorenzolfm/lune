@@ -167,28 +167,23 @@ private struct FlowHoldEditModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(
-                isPresented: Binding(
-                    get: { coordinator.pendingHoldEdit != nil },
-                    set: { if !$0 { coordinator.dismissHoldEdit() } }
+                item: Binding(
+                    get: { coordinator.pendingHoldEdit },
+                    set: { if $0 == nil { coordinator.dismissHoldEdit() } }
                 )
-            ) {
-                if let target = coordinator.pendingHoldEdit {
-                    LandHoldSheet(
-                        title: "Hold before land",
-                        message: target.flow.holdEditMessage(worktree: target.worktreeName),
-                        submitLabel: "Save hold",
-                        machine: target.seat.machine,
-                        currentWorktree: target.seat.worktree,
-                        showsModePicker: false,
-                        onSubmit: { _, landHold in
-                            coordinator.submitHoldEdit(
-                                of: target, landHold: landHold, in: luned, feedback: feedback)
-                        },
-                        onCancel: {
-                            coordinator.dismissHoldEdit()
-                        }
-                    )
-                }
+            ) { target in
+                LandHoldSheet(
+                    title: "Hold before land",
+                    message: target.flow.holdEditMessage(worktree: target.worktreeName),
+                    submitLabel: "Save hold",
+                    seat: target.seat,
+                    options: { EmptyView() },
+                    onSubmit: { landHold in
+                        coordinator.submitHoldEdit(
+                            of: target, landHold: landHold, in: luned, feedback: feedback)
+                    },
+                    onCancel: { coordinator.dismissHoldEdit() }
+                )
             }
     }
 }

@@ -13,8 +13,8 @@ use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
 use lune_domain::flows::{
-    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FlowBadgeKind, FlowControl, FlowPlace, FlowStatus, FlowTitle,
-    LandingPlace, LandingTurn, MoveTo,
+    FlowBadgeKind, FlowControl, FlowPlace, FlowStatus, FlowTitle, LandingPlace, LandingTurn,
+    MoveTo, flow_lands,
 };
 #[cfg(test)]
 use lune_domain::flows::{FlowLabel, PauseReason};
@@ -16203,22 +16203,14 @@ impl FlowOrders {
 }
 
 pub(crate) fn lands(flow: &FlowRow) -> bool {
-    ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow.flow_name.as_str())
+    flow_lands(flow.flow_name.as_str())
 }
 
 fn flow_notes(flow: &FlowRow) -> Vec<String> {
-    let lands = flow.pending_land_hold.as_deref();
-    let lands = lands.filter(|_| !flow.is_held()).map(|hold| {
-        if flow.land_after.is_some() {
-            hold.to_owned()
-        } else {
-            format!("hold: {hold}")
-        }
-    });
     flow.awaiting_idle
         .clone()
         .into_iter()
-        .chain(lands)
+        .chain(flow.pending_hold_said())
         .collect()
 }
 
@@ -16258,12 +16250,9 @@ fn flow_line_text(flow: &FlowRow) -> String {
     } else {
         flow.badge.clone()
     };
-    match flow.pending_land_hold.as_deref() {
-        Some(lands) if !flow.is_held() && flow.land_after.is_some() => {
-            format!("{base} · {lands}")
-        }
-        Some(hold) if !flow.is_held() => format!("{base} · hold: {hold}"),
-        Some(_) | None => base,
+    match flow.pending_hold_said() {
+        Some(hold) => format!("{base} · {hold}"),
+        None => base,
     }
 }
 

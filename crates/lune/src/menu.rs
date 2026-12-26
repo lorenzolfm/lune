@@ -1314,14 +1314,10 @@ enum Typing {
         worktree: WorktreeId,
         mode: FlowMode,
     },
-    FlowStartPrHeld {
-        worktree: WorktreeId,
-        pick: FlowPick,
-        picked_flow: bool,
-    },
+    FlowStartPrHeld(FlowPick),
     FlowHold {
         worktree: WorktreeId,
-        replaces: Option<String>,
+        hint: Cow<'static, str>,
     },
     FlowAfter(FlowPick),
     Link {
@@ -1368,7 +1364,7 @@ impl Typing {
             Typing::Branch(_) => WORKTREE_TITLE,
             Typing::Rename(_) => RENAME_TITLE,
             Typing::FlowPrompt { .. } => SHIP_PROMPT_TITLE,
-            Typing::FlowStartPrHeld { .. } => "Ship PR (held)",
+            Typing::FlowStartPrHeld(_) => "Ship PR (held)",
             Typing::FlowHold { .. } => "Hold before land",
             Typing::FlowAfter(pick) => pick.title(),
             Typing::Link { kind, .. } => kind.title(),
@@ -1382,12 +1378,8 @@ impl Typing {
             Typing::Rename(Renames::Terminal(_) | Renames::Worktree(_)) => UNRENAME_HINT,
             Typing::Rename(Renames::Project(_)) => RENAME_HINT,
             Typing::FlowPrompt { .. } => SHIP_PROMPT_HINT,
-            Typing::FlowHold {
-                replaces: Some(hint),
-                ..
-            } => hint.as_str(),
-            Typing::FlowHold { replaces: None, .. } => "optional reason for a manual hold",
-            Typing::FlowStartPrHeld { .. } => {
+            Typing::FlowHold { hint, .. } => hint,
+            Typing::FlowStartPrHeld(_) => {
                 "optional hold reason, or pick a flow, #N, or PR link to land after"
             }
             Typing::FlowAfter(pick) => pick.hint(),
@@ -1400,7 +1392,7 @@ impl Typing {
             Typing::Machine => "Add",
             Typing::Branch(_) => "Make",
             Typing::Rename(_) => "Rename",
-            Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld { .. } => "Ship",
+            Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld(_) => "Ship",
             Typing::FlowHold { .. } => "Hold",
             Typing::FlowAfter(_) => "Pick",
             Typing::Link { kind, .. } => kind.enter(),
@@ -1409,7 +1401,7 @@ impl Typing {
 
     fn launches_agent(&self) -> bool {
         match self {
-            Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld { .. } => true,
+            Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld(_) => true,
             Typing::Link { kind, .. } => kind.launches_agent(),
             Typing::Machine
             | Typing::Branch(_)
@@ -1421,7 +1413,7 @@ impl Typing {
 
     fn harness_error(&self, harness: Harness) -> Option<String> {
         match self {
-            Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld { .. } => {
+            Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld(_) => {
                 FlowHarness::of(harness).err()
             }
             Typing::Link { kind, .. } => Pulls::of(kind.pull(), harness).err(),
@@ -1491,27 +1483,17 @@ impl Typing {
                     }
                 }
             }
-            Typing::FlowStartPrHeld {
-                worktree,
-                pick,
-                picked_flow,
-            } => {
-                let hold = if picked_flow {
-                    match pick.chosen(typed) {
-                        Ok(HoldChange::Land(Some(hold))) => Ok(hold),
-                        Ok(_) => unreachable!("FlowStartPrHeld always uses Waits::ToLand"),
-                        Err(why) => Err(why),
-                    }
-                } else if let Some(target) = crate::flow::typed_target(typed) {
-                    target.map(StartLandHold::After)
-                } else {
-                    named(typed, lune_domain::flows::HoldReason::parse).map(StartLandHold::Manual)
+            Typing::FlowStartPrHeld(pick) => {
+                let hold = match pick.named(typed) {
+                    Some(after) => after.map(StartLandHold::After),
+                    None => named(typed, lune_domain::flows::HoldReason::parse)
+                        .map(StartLandHold::Manual),
                 };
                 match hold {
                     Ok(land_hold) => match FlowHarness::of(harness) {
                         Ok(harness) => Entered::Done(Done::StartFlow {
                             on: on.clone(),
-                            worktree,
+                            worktree: pick.worktree(),
                             harness,
                             start: FlowStart::Ship {
                                 mode: FlowMode::Unattended,
@@ -2040,10 +2022,7 @@ impl Prompt {
             return Prompted::Switched(self, agent.harness());
         }
         if let Some(by) = moves(key)
-            && matches!(
-                self.typing,
-                Typing::FlowAfter(_) | Typing::FlowStartPrHeld { .. }
-            )
+            && let Typing::FlowAfter(_) | Typing::FlowStartPrHeld(_) = self.typing
         {
             self.step(by);
             return Prompted::Typing(self);
@@ -2082,53 +2061,23 @@ impl Prompt {
     }
 
     fn retyped(&mut self) {
-        match &mut self.typing {
-            Typing::FlowAfter(pick) => pick.typed(),
-            Typing::FlowStartPrHeld {
-                pick, picked_flow, ..
-            } => {
-                pick.typed();
-                *picked_flow = false;
-            }
-            _ => {}
+        if let Typing::FlowAfter(pick) | Typing::FlowStartPrHeld(pick) = &mut self.typing {
+            pick.typed();
         }
     }
 
     pub fn step(&mut self, by: isize) {
-        match &mut self.typing {
-            Typing::FlowAfter(pick) => {
-                pick.step(by, self.typed.as_str());
-                self.wrong = None;
-            }
-            Typing::FlowStartPrHeld {
-                pick, picked_flow, ..
-            } if pick.has_matches(self.typed.as_str()) => {
-                if *picked_flow {
-                    pick.step(by, self.typed.as_str());
-                } else {
-                    *picked_flow = true;
-                    if by < 0 {
-                        pick.step(by, self.typed.as_str());
-                    }
-                }
-                self.wrong = None;
-            }
-            _ => {}
+        if let Typing::FlowAfter(pick) | Typing::FlowStartPrHeld(pick) = &mut self.typing {
+            pick.step(by, self.typed.as_str());
+            self.wrong = None;
         }
     }
 
     #[must_use]
     pub fn light_flow(&mut self, worktree: WorktreeId) -> bool {
         match &mut self.typing {
-            Typing::FlowAfter(pick) => pick.light(worktree, self.typed.as_str()),
-            Typing::FlowStartPrHeld {
-                pick, picked_flow, ..
-            } => {
-                let lit = pick.light(worktree, self.typed.as_str());
-                if lit {
-                    *picked_flow = true;
-                }
-                lit
+            Typing::FlowAfter(pick) | Typing::FlowStartPrHeld(pick) => {
+                pick.light(worktree, self.typed.as_str())
             }
             _ => false,
         }
@@ -2141,10 +2090,9 @@ impl Prompt {
         rows_max: usize,
     ) -> (Vec<Line<'static>>, Spots<WorktreeId>) {
         match &self.typing {
-            Typing::FlowAfter(pick) => pick.lines(self.typed.as_str(), width, rows_max),
-            Typing::FlowStartPrHeld {
-                pick, picked_flow, ..
-            } => pick.lines_with_focus(self.typed.as_str(), width, rows_max, *picked_flow),
+            Typing::FlowAfter(pick) | Typing::FlowStartPrHeld(pick) => {
+                pick.lines(self.typed.as_str(), width, rows_max)
+            }
             _ => (Vec::new(), Spots::default()),
         }
     }
@@ -3575,12 +3523,8 @@ impl Context {
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
                 }
-                let pick = FlowPick::new(worktree, Waits::ToLand, &self.active_flows);
-                Offer::Typed(Typing::FlowStartPrHeld {
-                    worktree,
-                    pick,
-                    picked_flow: false,
-                })
+                let pick = FlowPick::optional(worktree, Waits::ToLand, &self.active_flows);
+                Offer::Typed(Typing::FlowStartPrHeld(pick))
             }
             Action::FlowStartPromptAuto => {
                 let (worktree, flow) = self.worktree_flow()?;
@@ -3623,24 +3567,18 @@ impl Context {
             Action::FlowSetHold => {
                 let (worktree, flow) = self.worktree_flow()?;
                 let flow = flow.filter(|flow| flow.land_hold_editable)?;
-                let replaces = flow.has_land_hold().then(|| {
-                    let current = if flow.is_held() {
-                        flow.detail
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|detail| !detail.is_empty())
-                            .or(flow.pending_land_hold.as_deref())
-                    } else {
-                        flow.pending_land_hold.as_deref()
-                    };
-                    match current.map(str::trim).filter(|hold| !hold.is_empty()) {
-                        Some(hold) => format!("optional reason; replaces current hold: {hold}"),
-                        None => {
-                            "optional reason; a manual hold replaces the current one".to_owned()
+                let hint = if flow.has_land_hold() {
+                    let detail = flow.detail.as_ref().filter(|_| flow.is_held());
+                    match detail.or(flow.pending_land_hold.as_ref()) {
+                        Some(hold) => {
+                            format!("optional reason; replaces current hold: {hold}").into()
                         }
+                        None => "optional reason; a manual hold replaces the current one".into(),
                     }
-                });
-                Offer::Typed(Typing::FlowHold { worktree, replaces })
+                } else {
+                    "optional reason for a manual hold".into()
+                };
+                Offer::Typed(Typing::FlowHold { worktree, hint })
             }
             Action::FlowClearHold => {
                 let (worktree, flow) = self.worktree_flow()?;

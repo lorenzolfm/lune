@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -620,21 +619,6 @@ fn parse_cli_terms_in(
     })
 }
 
-pub fn typed_target(said: &str) -> Option<Result<flows::AskedDependency, String>> {
-    let said = said.trim();
-    if let Some(rest) = said.strip_prefix('#') {
-        let digits = !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit());
-        let number = rest.parse::<NonZeroU32>().ok().filter(|_| digits);
-        return Some(
-            number
-                .map(flows::AskedDependency::PrNumber)
-                .ok_or_else(|| format!("{said} is not a pull request number")),
-        );
-    }
-    let page = luned::ack::parse_pull_link(said).ok()?;
-    Some(Ok(flows::AskedDependency::Pr(page)))
-}
-
 fn parse_cli_target(
     flag: &str,
     raw: &str,
@@ -647,7 +631,7 @@ fn parse_cli_target(
             "{flag} needs a pull request URL, #N, or worktree directory"
         ));
     }
-    if let Some(typed) = typed_target(said) {
+    if let Some(typed) = flows::AskedDependency::typed(said) {
         return typed.map(CliTarget::Typed);
     }
     let dir = at.folder(said);
@@ -1641,6 +1625,8 @@ fn control_name(control: flows::FlowControl) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use lune_domain::flows::HoldReason;
     use lune_protocol::github::PullPage;
     use luned::api;

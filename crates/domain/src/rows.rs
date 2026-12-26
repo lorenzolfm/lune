@@ -246,6 +246,16 @@ impl FlowRow {
     }
 
     #[must_use]
+    pub fn pending_hold_said(&self) -> Option<String> {
+        let hold = self.pending_land_hold.as_deref();
+        let hold = hold.filter(|_| !self.is_held())?;
+        Some(match self.land_after {
+            Some(_) => hold.to_owned(),
+            None => format!("hold: {hold}"),
+        })
+    }
+
+    #[must_use]
     pub fn active_agent(&self) -> Option<(ViewId, Harness)> {
         Some((self.active_view?, self.harness?))
     }

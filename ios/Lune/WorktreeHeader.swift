@@ -19,37 +19,37 @@ enum ProjectFlowAction {
     }
 }
 
-struct StartHeldFlowAlert: ViewModifier {
-    let machine: String
-    @Binding var worktree: Worktree?
-    let start: (Worktree, Bool, LandHold) -> Void
+struct HeldStart: Identifiable {
+    let worktree: Worktree
 
-    func body(content: Content) -> some View {
-        content
-            .sheet(
-                isPresented: Binding(
-                    get: { worktree != nil },
-                    set: { if !$0 { worktree = nil } }
-                )
-            ) {
-                if let target = worktree {
-                    LandHoldSheet(
-                        title: "Start held PR flow",
-                        message: "Start a PR flow on \(target.name) that pauses before landing.",
-                        submitLabel: "Start",
-                        machine: machine,
-                        currentWorktree: target.id,
-                        showsModePicker: true,
-                        onSubmit: { interactive, landHold in
-                            worktree = nil
-                            start(target, interactive, landHold)
-                        },
-                        onCancel: {
-                            worktree = nil
-                        }
-                    )
+    var id: UInt64 { worktree.id }
+}
+
+struct HeldStartSheet: View {
+    let machine: String
+    let worktree: Worktree
+    let start: (_ interactive: Bool, _ landHold: LandHold) -> Void
+    let onCancel: () -> Void
+    @State private var interactive = false
+
+    var body: some View {
+        LandHoldSheet(
+            title: "Start held PR flow",
+            message: "Start a PR flow on \(worktree.name) that pauses before landing.",
+            submitLabel: "Start",
+            seat: WorktreeSeat(machine: machine, worktree: worktree.id),
+            options: {
+                Section("Mode") {
+                    Picker("Flow mode", selection: $interactive) {
+                        Text("Auto").tag(false)
+                        Text("Interactive").tag(true)
+                    }
+                    .pickerStyle(.segmented)
                 }
-            }
+            },
+            onSubmit: { start(interactive, $0) },
+            onCancel: onCancel
+        )
     }
 }
 

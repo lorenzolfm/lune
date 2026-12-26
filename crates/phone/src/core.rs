@@ -9,13 +9,12 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use lune_domain::flows::{
-    AskedDependency, HoldReason, MoveTo, StartLandHold, move_request, set_hold_request,
-    set_start_after_request,
+    AskedTerms, HoldReason, MoveTo, StartLandHold, move_request, set_hold_request,
+    set_start_after_request, start_entry,
 };
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
 use lune_protocol::copy::ServiceState;
-use lune_protocol::github::PullPage;
 use lune_protocol::turn::{SessionId, Turn};
 use lune_protocol::watch::{HostVersion, WatchedAfter};
 use tokio::net::UnixStream;
@@ -30,9 +29,7 @@ use tower::service_fn;
 use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{
-    Flow, FlowControl, Harness, LandAfterTarget, LandHold, Telling, TerminalKey, flow_of,
-};
+use crate::model::{Flow, FlowControl, Harness, LandHold, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{
@@ -1513,28 +1510,13 @@ fn hold_reason(typed: Option<&str>) -> Result<Option<HoldReason>, String> {
         .transpose()
 }
 
-fn parse_land_hold(land_hold: LandHold) -> Result<Option<StartLandHold>, Unanswered> {
-    match land_hold {
-        LandHold::Unheld => Ok(None),
-        LandHold::Manual { reason } => Ok(Some(StartLandHold::Manual(
-            hold_reason(reason.as_deref()).map_err(Unanswered::refused)?,
-        ))),
-        LandHold::LandAfter { target } => {
-            let after = match target {
-                LandAfterTarget::Worktree { id } => AskedDependency::Worktree(
-                    WorktreeId::of(id).ok_or_else(|| Unanswered::refused("worktree has id 0"))?,
-                ),
-                LandAfterTarget::PrNumber { number } => AskedDependency::PrNumber(
-                    NonZeroU32::new(number)
-                        .ok_or_else(|| Unanswered::refused("a pull request number is positive"))?,
-                ),
-                LandAfterTarget::PrUrl { url } => {
-                    AskedDependency::Pr(PullPage::parse(url.trim()).map_err(Unanswered::refused)?)
-                }
-            };
-            Ok(Some(StartLandHold::After(after)))
-        }
-    }
+fn asked_land_hold(land_hold: LandHold) -> Result<Option<StartLandHold>, Unanswered> {
+    let hold = match land_hold {
+        LandHold::Unheld => return Ok(None),
+        LandHold::Manual { reason } => hold_reason(reason.as_deref()).map(StartLandHold::Manual),
+        LandHold::LandAfter { target } => target.try_into().map(StartLandHold::After),
+    };
+    hold.map(Some).map_err(Unanswered::refused)
 }
 
 fn start_flow_request(
@@ -1544,37 +1526,14 @@ fn start_flow_request(
     prompt: Option<String>,
     land_hold: LandHold,
 ) -> Result<api::StartFlowRequest, Unanswered> {
-    use api::start_flow_request::{Entry, HeldStart, ManualHold, held_start};
     let mode = if interactive {
         api::FlowMode::Interactive
     } else {
         api::FlowMode::Unattended
     };
-    let hold = parse_land_hold(land_hold)?;
-    let entry = match (hold, prompt) {
-        (Some(hold), implement_prompt) => {
-            let hold = match hold {
-                StartLandHold::Manual(reason) => held_start::Hold::Manual(ManualHold {
-                    reason: reason.map(|why| why.as_str().to_owned()),
-                }),
-                StartLandHold::After(AskedDependency::Worktree(after_wt)) => {
-                    held_start::Hold::AfterWorktree(after_wt.get())
-                }
-                StartLandHold::After(AskedDependency::PrNumber(number)) => {
-                    held_start::Hold::AfterPrNumber(number.get())
-                }
-                StartLandHold::After(AskedDependency::Pr(pr)) => {
-                    held_start::Hold::AfterPrUrl(pr.url().to_owned())
-                }
-            };
-            Entry::HeldStart(HeldStart {
-                implement_prompt,
-                effort: None,
-                hold: Some(hold),
-            })
-        }
-        (None, Some(words)) => Entry::ImplementPrompt(words),
-        (None, None) => Entry::PullRequest(()),
+    let terms = AskedTerms {
+        land_hold: asked_land_hold(land_hold)?,
+        ..AskedTerms::default()
     };
     Ok(api::StartFlowRequest {
         on: self::on(on),
@@ -1582,7 +1541,7 @@ fn start_flow_request(
         flow_name: None,
         mode: mode.into(),
         harness: api::Harness::Unspecified.into(),
-        entry: Some(entry),
+        entry: Some(start_entry(prompt, None, &terms)),
         review_skills: None,
     })
 }
@@ -1592,7 +1551,7 @@ fn set_flow_hold_request(
     worktree: u64,
     land_hold: LandHold,
 ) -> Result<api::SetFlowHoldRequest, Unanswered> {
-    let hold = parse_land_hold(land_hold)?;
+    let hold = asked_land_hold(land_hold)?;
     let owner = WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
     let mut request = set_hold_request(owner, hold.as_ref());
     request.on = self::on(on);
@@ -1657,6 +1616,7 @@ fn switch_taken(asked: Option<Harness>, flow: Option<&api::FlowSummary>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::LandAfterTarget;
 
     #[test]
     fn chat_only_accepts_text_after_the_expected_agent_identifies_its_session() {

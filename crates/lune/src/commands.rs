@@ -263,7 +263,7 @@ pub enum Command {
         ack: bool,
         #[arg(
             value_name = "PR_LINK",
-            value_parser = luned::ack::parse_pull_link,
+            value_parser = PullPage::of_link,
             help = "The link of a pull request on GitHub, with or without its `https://`"
         )]
         link: PullPage,

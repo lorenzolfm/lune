@@ -11,7 +11,7 @@ use lune_domain::reviews::{
     review_dir,
 };
 use lune_protocol::github::{
-    GitHubPullPage, PULL_PAGE_BYTES_MAX, PullNumber, PullPage, WorkNumber,
+    GitHubPullPage, PULL_PAGE_BYTES_MAX, PullNumber, PullPage, unprefixed,
 };
 use lune_protocol::status::RefusalScope;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use crate::flows::store;
 use crate::git;
 use crate::github::{self, Resource};
 use crate::journal::{Kind, Noted};
-use crate::links::{self, Link, Remotes};
+use crate::links::{self, Remotes};
 use crate::program::{self, Ran, Wanted};
 use crate::state;
 
@@ -304,26 +304,8 @@ pub fn format_body(kind: AckKind, head: &GitOid, note: Option<&AckNote>) -> Stri
     }
 }
 
-enum PullUrlError {
-    Issue,
-    Invalid,
-}
-
-fn unprefixed_host(host: &str) -> &str {
-    match host.get(..4) {
-        Some(prefix)
-            if prefix.eq_ignore_ascii_case("www.")
-                && host.len() > 4
-                && !host[4..].starts_with('-') =>
-        {
-            &host[4..]
-        }
-        _ => host,
-    }
-}
-
 fn gh_host(page: &PullPage) -> String {
-    unprefixed_host(page.host()).to_ascii_lowercase()
+    unprefixed(page.host()).to_ascii_lowercase()
 }
 
 fn gh_pull_url(page: &PullPage) -> String {
@@ -333,74 +315,6 @@ fn gh_pull_url(page: &PullPage) -> String {
         page.repository(),
         page.number().get()
     )
-}
-
-pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("expected a GitHub pull request link".to_owned());
-    }
-    if let Some(link) = Link::parse(trimmed) {
-        return match link.label() {
-            WorkNumber::Pull(_) => PullPage::parse(&link.url()),
-            WorkNumber::Issue(_) => {
-                Err(format!("{trimmed:?} is an issue link, not a pull request"))
-            }
-        };
-    }
-    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let after_scheme = if clean
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-    {
-        &clean[8..]
-    } else if clean
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-    {
-        &clean[7..]
-    } else {
-        clean
-    };
-    let canonical = match canonical_pull_url(after_scheme) {
-        Ok(canonical) => canonical,
-        Err(PullUrlError::Issue) => {
-            return Err(format!("{trimmed:?} is an issue link, not a pull request"));
-        }
-        Err(PullUrlError::Invalid) => {
-            return Err(format!("{trimmed:?} is no GitHub pull request link"));
-        }
-    };
-    PullPage::parse(&canonical).map_err(|_| format!("{trimmed:?} is no GitHub pull request link"))
-}
-
-fn canonical_pull_url(after_scheme: &str) -> Result<String, PullUrlError> {
-    let mut parts = after_scheme.split('/');
-    let host = parts
-        .next()
-        .filter(|part| !part.is_empty())
-        .ok_or(PullUrlError::Invalid)?;
-    let host = unprefixed_host(host).to_ascii_lowercase();
-    let owner = parts
-        .next()
-        .filter(|part| !part.is_empty())
-        .ok_or(PullUrlError::Invalid)?;
-    let repository = parts
-        .next()
-        .filter(|part| !part.is_empty())
-        .ok_or(PullUrlError::Invalid)?;
-    let kind = parts.next().ok_or(PullUrlError::Invalid)?;
-    let number = parts
-        .next()
-        .filter(|part| !part.is_empty())
-        .ok_or(PullUrlError::Invalid)?;
-    if kind == "issues" {
-        return Err(PullUrlError::Issue);
-    }
-    if kind != "pull" {
-        return Err(PullUrlError::Invalid);
-    }
-    Ok(format!("https://{host}/{owner}/{repository}/pull/{number}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1119,40 +1033,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_pull_link_accepts_github_and_subpaths_and_rejects_issues() {
-        for raw in [
-            "https://github.com/owner/repo/pull/42",
-            "github.com/owner/repo/pull/42",
-            "https://github.com/owner/repo/pull/42/files",
-            "https://github.com/owner/repo/pull/42#issuecomment-99",
-            "https://ghe.example/owner/repo/pull/42/commits",
-            "https://www.GitHub.com/owner/repo/pull/42",
-            "HTTPS://WWW.GITHUB.COM/owner/repo/pull/42",
-            "https://WWW.ghe.example/owner/repo/pull/42",
-        ] {
-            let page = parse_pull_link(raw).unwrap();
-            assert_eq!(page.number().get().get(), 42);
-            assert_eq!(page.repository().to_string(), "owner/repo");
-            assert!(!page.host().starts_with("www."), "{raw} -> {}", page.host());
-            assert_eq!(page.host(), page.host().to_ascii_lowercase());
-        }
+    fn a_host_gh_reads_is_never_taken_as_a_flag() {
         let dash_after_www = PullPage::parse("https://www.-flag/owner/repo/pull/42").unwrap();
         assert!(!gh_host(&dash_after_www).starts_with('-'));
-        let ghe_owner_pull =
-            parse_pull_link("https://ghe.example/pull/repo/pull/42/files").unwrap();
-        assert_eq!(ghe_owner_pull.repository().to_string(), "pull/repo");
-        assert_eq!(ghe_owner_pull.number().get().get(), 42);
-
-        let ghe_repo_pull = parse_pull_link("https://ghe.example/owner/pull/pull/42").unwrap();
-        assert_eq!(ghe_repo_pull.repository().to_string(), "owner/pull");
-        assert_eq!(ghe_repo_pull.number().get().get(), 42);
-
-        assert!(parse_pull_link("https://github.com/owner/repo/issues/42").is_err());
-        let ghe_issue = parse_pull_link("https://ghe.example/owner/repo/issues/42").unwrap_err();
-        assert!(ghe_issue.contains("issue link"), "{ghe_issue}");
-        assert!(parse_pull_link("https://--flag/owner/repo/pull/42").is_err());
-        assert!(parse_pull_link("not a link").is_err());
-        assert!(parse_pull_link("").is_err());
     }
 
     #[test]

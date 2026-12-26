@@ -30,6 +30,11 @@ pub const FLOW_NAME_REVIEW: &str = "review";
 
 pub const FLOW_NAME_FIX: &str = "fix";
 
+#[must_use]
+pub fn flow_lands(flow_name: &str) -> bool {
+    ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow_name)
+}
+
 pub const REBASE_ATTEMPTS_MAX_DEFAULT: u32 = 3;
 
 pub const FIX_CHECKS_ATTEMPTS_MAX_DEFAULT: u32 = 3;
@@ -2328,6 +2333,22 @@ pub enum AskedDependency {
 
 impl AskedDependency {
     #[must_use]
+    pub fn typed(said: &str) -> Option<Result<AskedDependency, String>> {
+        let said = said.trim();
+        if let Some(rest) = said.strip_prefix('#') {
+            let digits = rest.bytes().all(|byte| byte.is_ascii_digit());
+            let number = rest.parse::<NonZeroU32>().ok().filter(|_| digits);
+            return Some(
+                number
+                    .map(AskedDependency::PrNumber)
+                    .ok_or_else(|| format!("{said} is not a pull request number")),
+            );
+        }
+        let page = PullPage::of_link(said).ok()?;
+        Some(Ok(AskedDependency::Pr(page)))
+    }
+
+    #[must_use]
     pub fn to_api(&self) -> api::FlowTarget {
         use api::flow_target::Target;
         api::FlowTarget {
@@ -2389,13 +2410,30 @@ pub fn start_request(
     effort: Option<Effort>,
     terms: &AskedTerms,
 ) -> api::StartFlowRequest {
+    api::StartFlowRequest {
+        on: None,
+        worktree: worktree.get(),
+        flow_name,
+        mode: mode.to_api().into(),
+        harness: harness.harness().to_api().into(),
+        entry: Some(start_entry(prompt, effort, terms)),
+        review_skills: review_skills.to_api(),
+    }
+}
+
+#[must_use]
+pub fn start_entry(
+    prompt: Option<String>,
+    effort: Option<Effort>,
+    terms: &AskedTerms,
+) -> api::start_flow_request::Entry {
     use api::start_flow_request::{
         Entry, HeldStart, ImplementWithEffort, ManualHold, OrderedStart, held_start, ordered_start,
     };
     let manual = |reason: &Option<HoldReason>| ManualHold {
         reason: reason.as_ref().map(|why| why.as_str().to_owned()),
     };
-    let entry = match &terms.land_hold {
+    match &terms.land_hold {
         hold if terms.orders() => Entry::OrderedStart(OrderedStart {
             implement_prompt: prompt,
             effort: effort.map(|level| level.as_str().to_owned()),
@@ -2434,15 +2472,6 @@ pub fn start_request(
                 hold: Some(hold),
             })
         }
-    };
-    api::StartFlowRequest {
-        on: None,
-        worktree: worktree.get(),
-        flow_name,
-        mode: mode.to_api().into(),
-        harness: harness.harness().to_api().into(),
-        entry: Some(entry),
-        review_skills: review_skills.to_api(),
     }
 }
 
