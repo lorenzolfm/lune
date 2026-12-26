@@ -551,14 +551,38 @@ function validateContrast(blocks, elements) {
     }
     const read = createCascade(blocks, viewport, "focus");
     const root = elements.find((element) => element.tagName === "HTML");
+    const skipDarkSurfaces = ["#0b2a43", "#0a2136"];
+    const skipLightSurfaces = ["#7fb0bb", "#5fa3b3", "#f0563c"];
+    const skipStaticLightSurfaces = ["#ffb27c", "#f0563c"];
     for (const [control, sky] of controls.flatMap((element) =>
       element.closest("header") ? [[element, false]] : [[element, false], [element, true]])) {
       root.classList.toggle("lightsky", sky);
       const outline = read(control, ["outline"]);
       const color = read(control, ["outline-color"]) ?? /(?:#|rgb).*$/.exec(outline ?? "")?.[0];
       assert(color, "no focus outline on: " + control.textContent.trim());
-      assertContrast(parseCssColor(color), surfaceColor(read, control.parentElement), MIN_NON_TEXT_CONTRAST,
-        "focus outline on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+      const outlineColor = parseCssColor(color);
+      if (control.classList.contains("skip")) {
+        const surfaces = sky ? skipLightSurfaces : skipDarkSurfaces;
+        for (const surface of surfaces) {
+          assertContrast(outlineColor, parseCssColor(surface), MIN_NON_TEXT_CONTRAST,
+            "focus outline on \"" + control.textContent.trim() + "\" over " + surface + " at " + viewport.width + "px" + (sky ? " by day" : ""));
+        }
+        const shadow = read(control, ["box-shadow"]);
+        const halo = /(?:#|rgb).*$/.exec(shadow ?? "")?.[0];
+        assert(halo, "no two-color focus halo on: " + control.textContent.trim());
+        const haloColor = parseCssColor(halo);
+        assertContrast(outlineColor, haloColor, MIN_NON_TEXT_CONTRAST,
+          "focus halo on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+        if (!sky) {
+          for (const surface of skipStaticLightSurfaces) {
+            assertContrast(haloColor, parseCssColor(surface), MIN_NON_TEXT_CONTRAST,
+              "static focus halo on \"" + control.textContent.trim() + "\" over " + surface + " at " + viewport.width + "px");
+          }
+        }
+      } else {
+        assertContrast(outlineColor, surfaceColor(read, control.parentElement), MIN_NON_TEXT_CONTRAST,
+          "focus outline on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+      }
     }
     root.classList.remove("lightsky");
   }
@@ -1021,12 +1045,29 @@ async function validateCopy(source) {
   const working = { writeText: async (text) => { written.push(text); } };
   const denied = { writeText: async () => { throw new Error("clipboard denied"); } };
 
+  const labelsByCommand = new Map();
+  const commandsByLabel = new Map();
   for (const button of buttons) {
     const code = button.parentElement.querySelector("code");
     const command = button.getAttribute("data-copy");
     assert.equal(button.getAttribute("type"), "button");
     assert.equal(code.textContent, command, "the button copies another command than the one shown");
     const label = button.textContent;
+    const accessibleLabel = button.getAttribute("aria-label")?.trim() ?? "";
+    assert(accessibleLabel.includes("Copy") && accessibleLabel !== "Copy",
+      "copy button must have a descriptive aria-label containing Copy: " + command);
+    if (labelsByCommand.has(command)) {
+      assert.equal(labelsByCommand.get(command), accessibleLabel,
+        "identical copy commands must share one aria-label: " + command);
+    } else {
+      labelsByCommand.set(command, accessibleLabel);
+    }
+    if (commandsByLabel.has(accessibleLabel)) {
+      assert.equal(commandsByLabel.get(accessibleLabel), command,
+        "distinct copy commands must have unique aria-label values: " + accessibleLabel);
+    } else {
+      commandsByLabel.set(accessibleLabel, command);
+    }
 
     const click = async (clipboard, expectedLabel, expectedFallbackCalls) => {
       if (clipboard) context.navigator.clipboard = clipboard; else delete context.navigator.clipboard;
