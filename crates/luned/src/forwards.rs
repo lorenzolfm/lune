@@ -763,7 +763,7 @@ where
     T: Send + 'static,
     F: Fn(WindowCredit) -> T + Send + 'static,
 {
-    fn spawn(self) -> TcpWriterTask {
+    fn start(self) -> TcpWriterTask {
         TcpWriterTask::Running(AbortOnDrop::new(tokio::spawn(self.run())))
     }
 
@@ -1938,7 +1938,7 @@ async fn proxy_local_connection(
         write_error_prefix: "local write failed",
         shutdown_error_prefix: "local shutdown failed",
     }
-    .spawn();
+    .start();
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     let loop_end = loop {
@@ -2930,7 +2930,7 @@ async fn run_server_open_connection(
         write_error_prefix: "write failed",
         shutdown_error_prefix: "shutdown failed",
     }
-    .spawn();
+    .start();
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     loop {
@@ -4619,7 +4619,7 @@ mod tests {
             write_error_prefix: "local write failed",
             shutdown_error_prefix: "local shutdown failed",
         }
-        .spawn();
+        .start();
 
         for index in 0..TUNNEL_WINDOW_REFILL_FRAMES {
             let chunk = TunnelChunk::parse(vec![u8::try_from(index % 251).unwrap()]).unwrap();
@@ -4666,7 +4666,7 @@ mod tests {
                 write_error_prefix: "write failed",
                 shutdown_error_prefix: "shutdown failed",
             }
-            .spawn();
+            .start();
             drop(close_tx);
             let close_joined = close_task.drain().await.expect("close writer was running");
             assert_eq!(
@@ -4692,7 +4692,7 @@ mod tests {
             write_error_prefix: "local write failed",
             shutdown_error_prefix: "local shutdown failed",
         }
-        .spawn();
+        .start();
         err_tx
             .send(TcpWriterInput::Data(TunnelChunk::parse(vec![1]).unwrap()))
             .await
