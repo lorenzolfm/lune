@@ -238,7 +238,7 @@ impl Desktop {
         }
         let (orders, taken) = channel::unbounded_channel();
         let serving = events.to_loop();
-        let worker = thread::spawn(move || serve(taken, &serving, notifications));
+        let worker = thread::spawn(move || serve(taken, &serving, &notifications));
         let voice = match voiced::VOICE {
             Ok(voiced) => {
                 peers::wait_voice(voiced, events.to_loop(), luned.clone());
@@ -565,12 +565,12 @@ fn expand_tilde(raw: &str, home: Option<&OsStr>) -> PathBuf {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop, notifications: NotificationsConfig) {
+fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop, notifications: &NotificationsConfig) {
     luned::tasks::shared().block_on(freedesktop::serve(orders, events, notifications));
 }
 
 #[cfg(target_os = "macos")]
-fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop, notifications: NotificationsConfig) {
+fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop, notifications: &NotificationsConfig) {
     notifier::serve(orders, events, notifications);
 }
 
@@ -632,7 +632,7 @@ mod freedesktop {
     pub async fn serve(
         orders: UnboundedReceiver<Order>,
         events: &ToLoop,
-        notifications: NotificationsConfig,
+        notifications: &NotificationsConfig,
     ) {
         let mut said = false;
         let mut warned_sounds = HashSet::new();
@@ -656,7 +656,7 @@ mod freedesktop {
                             up.retain(|_, was| was.by == posted.by);
                             up.insert(alert.key.clone(), posted);
                             if let Some(sound) = alert.sound {
-                                play(sound, &notifications, &mut warned_sounds);
+                                play(sound, notifications, &mut warned_sounds);
                             }
                         }
                         Err(error) => say(events, &mut said, &why(&error)),
@@ -666,7 +666,7 @@ mod freedesktop {
                     Ok(posted) => {
                         told.retain(|(was, _)| was.by == posted.by);
                         if let Some(sound) = telling.came.sound() {
-                            play(sound, &notifications, &mut warned_sounds);
+                            play(sound, notifications, &mut warned_sounds);
                         }
                         told.push((posted, telling.came));
                     }
@@ -1978,6 +1978,7 @@ mod notifier {
         posting_for(alert, group, clicked, TERMINAL)
     }
 
+    #[cfg(test)]
     pub fn posting_for(
         alert: &Alert,
         group: &str,
@@ -2019,6 +2020,7 @@ mod notifier {
         telling_for(told, TERMINAL)
     }
 
+    #[cfg(test)]
     pub fn telling_for(told: &Told, terminal_bundle: &str) -> Vec<String> {
         let sound_name = told.came.sound().map(|sound| sounded(sound).to_owned());
         telling_with_sound(told, terminal_bundle, sound_name.as_deref())
@@ -2121,7 +2123,7 @@ mod notifier {
     pub(super) fn serve(
         mut orders: tokio::sync::mpsc::UnboundedReceiver<super::Order>,
         events: &ToLoop,
-        notifications: NotificationsConfig,
+        notifications: &NotificationsConfig,
     ) {
         use super::{Order, say};
 
@@ -2147,7 +2149,7 @@ mod notifier {
                     posted.insert(alert.key.clone());
                     let bundle = crate::terminal::macos_bundle_id();
                     let plan =
-                        plan_macos_sound(alert.sound, &notifications, home.as_deref(), &sound_dirs);
+                        plan_macos_sound(alert.sound, notifications, home.as_deref(), &sound_dirs);
                     let sound_name = match &plan {
                         MacosSoundPlan::NotifierSound(name) => Some(name.as_str()),
                         MacosSoundPlan::MissingCustom(raw) => {
@@ -2176,7 +2178,7 @@ mod notifier {
                     let bundle = crate::terminal::macos_bundle_id();
                     let plan = plan_macos_sound(
                         told.came.sound(),
-                        &notifications,
+                        notifications,
                         home.as_deref(),
                         &sound_dirs,
                     );

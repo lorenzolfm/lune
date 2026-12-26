@@ -549,9 +549,11 @@ unknown_field = true
 
     #[test]
     fn warnings_are_bounded_and_do_not_echo_user_values() {
+        use std::fmt::Write as _;
+
         let mut toml = String::from("[notifications]\n");
         for index in 0..(CONFIG_WARNINGS_MAX + 10) {
-            toml.push_str(&format!("unknown_{index} = \"secret_value_{index}\"\n"));
+            let _ = writeln!(toml, "unknown_{index} = \"secret_value_{index}\"");
         }
         let loaded = parse_config_toml(&toml);
         assert_eq!(loaded.warnings.len(), CONFIG_WARNINGS_MAX);
