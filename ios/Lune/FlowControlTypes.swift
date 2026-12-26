@@ -65,11 +65,7 @@ extension Flow {
     }
 
     var canManageQueue: Bool {
-        isQueued
-    }
-
-    var canClearStartAfter: Bool {
-        isQueued && startAfter != nil
+        upNext != nil
     }
 
     var hasMenuActions: Bool {

@@ -36,7 +36,7 @@ struct FlowControlButtons: View {
             }
             .disabled(disabled)
         }
-        if flow.canClearStartAfter, let onClearStartAfter {
+        if flow.startAfter != nil, let onClearStartAfter {
             Button(
                 "Clear start dependency",
                 systemImage: "clock.badge.xmark",

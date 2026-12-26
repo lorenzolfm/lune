@@ -136,31 +136,23 @@ struct FlowHoldTests {
                 == "Pause feat before landing until released.")
     }
 
-    @Test func queuedFlowsExposeStartAfterLineAndQueueActionsOnlyWhenEligible() {
+    @Test func onlyNumberedFlowsOfferQueueActionsAndBlockedOnesSayWhatTheyStartAfter() {
         let blocked = flow(state: .queued, upNext: 2, startAfter: "#42")
-        #expect(blocked.isQueued)
         #expect(blocked.startAfterLine == "Starts after #42")
         #expect(blocked.canManageQueue)
-        #expect(blocked.canClearStartAfter)
         #expect(blocked.hasMenuActions)
 
         let unblocked = flow(state: .queued, upNext: 1)
-        #expect(unblocked.isQueued)
         #expect(unblocked.startAfterLine == nil)
         #expect(unblocked.canManageQueue)
-        #expect(!unblocked.canClearStartAfter)
-        #expect(unblocked.hasMenuActions)
 
-        let running = flow(state: .running, startAfter: "#42")
-        #expect(!running.isQueued)
-        #expect(running.startAfterLine == "Starts after #42")
-        #expect(!running.canManageQueue)
-        #expect(!running.canClearStartAfter)
+        let queuedByAnOlderLuned = flow(state: .queued)
+        #expect(!queuedByAnOlderLuned.canManageQueue)
+
+        #expect(!flow(state: .running).canManageQueue)
 
         let done = flow(state: .merged)
-        #expect(!done.isQueued)
         #expect(!done.canManageQueue)
-        #expect(!done.canClearStartAfter)
         #expect(!done.hasMenuActions)
     }
 

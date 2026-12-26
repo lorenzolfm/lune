@@ -6915,6 +6915,11 @@ impl DependencySummary {
             pull,
         })
     }
+
+    #[must_use]
+    pub fn start_detail(&self) -> String {
+        clamp_reason(&format!("starts after {} lands", self.target))
+    }
 }
 
 impl FlowSummary {
@@ -13782,8 +13787,7 @@ impl FlowRegistry {
             return None;
         }
         if let Some(after) = run.start_after() {
-            let target = self.dependency_summary(run, after).target;
-            return Some(clamp_reason(&format!("starts after {target} lands")));
+            return Some(self.dependency_summary(run, after).start_detail());
         }
         let project = self.project_name_of(worktree);
         let waits = match self.full_for(&self.running(), worktree) {
