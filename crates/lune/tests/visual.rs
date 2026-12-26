@@ -145,6 +145,12 @@ impl LiveScreen {
                     self.lines[usize::from(index)] = line;
                 }
             }
+            Rows::Scrolled { by, rows } => {
+                by.rotate(&mut self.lines);
+                for (index, line) in rows {
+                    self.lines[usize::from(index)] = line;
+                }
+            }
         }
     }
 

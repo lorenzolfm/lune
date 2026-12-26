@@ -215,6 +215,7 @@ pub struct Viewer {
     pub frames: ViewerOut,
     pub colours: Colours,
     pub came: Arrival,
+    pub scroll_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1755,7 +1756,12 @@ impl Thread {
                 if watcher.back != 0 {
                     continue;
                 }
-                let Some(since) = bottom_since(watcher.shown.as_ref(), flags, &drawn) else {
+                let Some(since) = bottom_since(
+                    watcher.shown.as_ref(),
+                    flags,
+                    &drawn,
+                    watcher.viewer.scroll_frames,
+                ) else {
                     watcher.owed = false;
                     continue;
                 };
@@ -1812,7 +1818,13 @@ impl Thread {
                     .find(|(back, _)| *back == watcher.back)
                     .map(|(_, view)| Arc::clone(view))
                     .expect("a view from where the client looks, drawn above");
-                back_since(watcher.shown.as_ref(), flags, &view).map(|since| (since, view))
+                back_since(
+                    watcher.shown.as_ref(),
+                    flags,
+                    &view,
+                    watcher.viewer.scroll_frames,
+                )
+                .map(|since| (since, view))
             };
             let Some((since, view)) = change else {
                 watcher.freshen_back();
@@ -2092,7 +2104,12 @@ impl Drained {
     }
 }
 
-fn bottom_since(shown: Option<&Shown>, flags: Flags, drawn: &Drawn<'_>) -> Option<Since> {
+fn bottom_since(
+    shown: Option<&Shown>,
+    flags: Flags,
+    drawn: &Drawn<'_>,
+    scroll_frames: bool,
+) -> Option<Since> {
     assert_eq!(flags.scrollback.back(), 0);
     let Some(shown) = shown else {
         return Some(Since::Whole);
@@ -2102,13 +2119,26 @@ fn bottom_since(shown: Option<&Shown>, flags: Flags, drawn: &Drawn<'_>) -> Optio
             if shown.flags == flags && *draw == drawn.draw() {
                 return None;
             }
-            Some(drawn.since(*draw))
+            Some(if scroll_frames {
+                drawn.since(*draw)
+            } else {
+                drawn.since_changed(*draw)
+            })
         }
-        At::Back { view: before, .. } => Some(drawn.view().since(before)),
+        At::Back { view: before, .. } => Some(if scroll_frames {
+            drawn.view().since(before)
+        } else {
+            drawn.view().since_changed(before)
+        }),
     }
 }
 
-fn back_since(shown: Option<&Shown>, flags: Flags, view: &View) -> Option<Since> {
+fn back_since(
+    shown: Option<&Shown>,
+    flags: Flags,
+    view: &View,
+    scroll_frames: bool,
+) -> Option<Since> {
     assert!(flags.scrollback.back() > 0);
     let Some(shown) = shown else {
         return Some(Since::Whole);
@@ -2118,7 +2148,11 @@ fn back_since(shown: Option<&Shown>, flags: Flags, view: &View) -> Option<Since>
             if shown.flags == flags && before.as_ref() == view {
                 return None;
             }
-            Some(view.since(before))
+            Some(if scroll_frames {
+                view.since(before)
+            } else {
+                view.since_changed(before)
+            })
         }
         At::Bottom(_) => Some(Since::Whole),
     }
@@ -2573,6 +2607,15 @@ mod tests {
     }
 
     fn add_watcher(thread: &mut Thread, client: ClientId, back: usize) -> ViewerGoing {
+        add_watcher_with_scroll(thread, client, back, false)
+    }
+
+    fn add_watcher_with_scroll(
+        thread: &mut Thread,
+        client: ClientId,
+        back: usize,
+        scroll_frames: bool,
+    ) -> ViewerGoing {
         let (out, rx) = viewer_channel();
         thread.watchers.push(Watcher {
             viewer: Viewer {
@@ -2580,6 +2623,7 @@ mod tests {
                 frames: out,
                 colours: Colours::default(),
                 came: Arrival::next(&mut None),
+                scroll_frames,
             },
             back,
             shown: None,
@@ -3002,6 +3046,58 @@ mod tests {
         assert_eq!(changed.rows.len(), 2);
         assert_eq!(changed.rows[0].index, 0);
         assert_eq!(changed.rows[1].index, 1);
+    }
+
+    #[test]
+    fn upgraded_watcher_gets_scrolled_frame_while_legacy_watcher_gets_changed() {
+        let mut thread = test_thread(Size::new(20, 5).unwrap(), SCROLLBACK_BYTES);
+        let mut clients = None;
+        let mut upgraded =
+            add_watcher_with_scroll(&mut thread, ClientId::next(&mut clients), 0, true);
+        let mut legacy =
+            add_watcher_with_scroll(&mut thread, ClientId::next(&mut clients), 0, false);
+
+        thread.screen.write(b"a0\r\na1\r\na2\r\na3\r\na4").unwrap();
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP + Duration::from_millis(10))
+            .unwrap();
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        assert!(matches!(
+            take_frame(&mut upgraded).rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+        assert!(matches!(
+            take_frame(&mut legacy).rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+
+        thread.screen.write(b"\r\na5").unwrap();
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let upgraded_frame = take_frame(&mut upgraded);
+        let legacy_frame = take_frame(&mut legacy);
+        let Some(api::frame::Rows::Scrolled(scrolled)) = upgraded_frame.rows else {
+            panic!(
+                "upgraded watcher should receive Scrolled, got {:?}",
+                upgraded_frame.rows
+            );
+        };
+        assert_eq!(scrolled.by, 1);
+        assert_eq!(scrolled.rows.len(), 1);
+        assert_eq!(scrolled.rows[0].index, 4);
+
+        let Some(api::frame::Rows::Changed(changed)) = legacy_frame.rows else {
+            panic!(
+                "legacy watcher should receive Changed, got {:?}",
+                legacy_frame.rows
+            );
+        };
+        assert_eq!(changed.rows.len(), 5);
     }
 
     struct ChunkedReader(VecDeque<io::Result<Vec<u8>>>);

@@ -48,6 +48,7 @@ impl Greeting {
         api::Greeting {
             colours: Some(colours(self.foreground, self.background)),
             runs_in: runs_in.map(TerminalKey::said),
+            scroll_frames: true,
         }
     }
 }

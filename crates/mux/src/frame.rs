@@ -50,7 +50,16 @@ pub struct Flags {
     pub scrollback: Scrollback,
 }
 
-fn assert_changed_rows(rows: &[u16], row_count: usize) {
+fn assert_rows(since: &Since, row_count: usize) {
+    let rows = match since {
+        Since::Whole => return,
+        Since::Changed(rows) => rows,
+        Since::Scrolled { by, rows } => {
+            let said = by.said_by(rows.iter().map(|&row| usize::from(row)), row_count);
+            assert_eq!(said, Ok(()));
+            rows
+        }
+    };
     assert!(rows.is_sorted_by(|above, below| above < below));
     assert!(
         rows.last()
@@ -104,9 +113,9 @@ pub fn batch<'a>(
     if diffs.len() > 1 {
         cache.resize_with(view.lines().len(), CachedLine::default);
         for since in diffs.clone() {
+            assert_rows(since, cache.len());
             match since {
-                Since::Changed(rows) => {
-                    assert_changed_rows(rows, cache.len());
+                Since::Changed(rows) | Since::Scrolled { rows, .. } => {
                     for &index in rows {
                         cache[usize::from(index)].remaining += 1;
                     }
@@ -131,9 +140,7 @@ pub fn batch<'a>(
 
 #[must_use]
 pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
-    if let Since::Changed(rows) = since {
-        assert_changed_rows(rows, view.lines().len());
-    }
+    assert_rows(since, view.lines().len());
     said_with(terminal, view, since, flags, |index| {
         line_said(&view.lines()[index])
     })
@@ -146,15 +153,21 @@ fn said_with(
     flags: Flags,
     mut line: impl FnMut(usize) -> api::Line,
 ) -> api::Frame {
+    let mut rows_said = |rows: &[u16]| {
+        rows.iter()
+            .map(|&index| api::Row {
+                index: index.into(),
+                line: Some(line(usize::from(index))),
+            })
+            .collect()
+    };
     let rows = match since {
         Since::Changed(rows) => api::frame::Rows::Changed(api::Changed {
-            rows: rows
-                .iter()
-                .map(|&index| api::Row {
-                    index: index.into(),
-                    line: Some(line(usize::from(index))),
-                })
-                .collect(),
+            rows: rows_said(rows),
+        }),
+        Since::Scrolled { by, rows } => api::frame::Rows::Scrolled(api::Scrolled {
+            by: by.by(),
+            rows: rows_said(rows),
         }),
         Since::Whole => api::frame::Rows::Whole(api::Whole {
             lines: (0..view.lines().len()).map(line).collect(),
@@ -248,10 +261,12 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+
     use super::{Flags, MUX_SCROLLBACK_ROWS_MAX, Scrollback, batch, said};
     use crate::api;
     use crate::asked::TerminalKey;
-    use crate::screen::{SCROLLBACK_BYTES_NONE, Screen, Since, Size};
+    use crate::screen::{RowShift, SCROLLBACK_BYTES_NONE, Screen, Since, Size};
 
     #[test]
     fn scrollback_rejects_back_beyond_total_and_overflow() {
@@ -303,6 +318,10 @@ mod tests {
 
         let diffs = [
             Since::Changed(vec![0, 2]),
+            Since::Scrolled {
+                by: RowShift::Up(NonZeroU16::MIN),
+                rows: vec![3],
+            },
             Since::Changed(vec![1, 2, 3]),
             Since::Whole,
             Since::Changed(Vec::new()),
@@ -312,6 +331,72 @@ mod tests {
             let diffs = &diffs[..count];
             let frames = batch(key, view, diffs.iter(), flags);
             assert!(frames.eq(diffs.iter().map(|diff| said(key, view, diff, flags))));
+        }
+    }
+
+    #[test]
+    fn a_styled_one_line_scroll_cuts_wire_bytes_by_most_of_the_screens_rows() {
+        use prost::Message as _;
+
+        let key = TerminalKey::parse(
+            "terminal",
+            Some(api::TerminalKey {
+                id: 1,
+                made_at: Some(prost_types::Timestamp {
+                    seconds: 60,
+                    nanos: 0,
+                }),
+            }),
+        )
+        .unwrap();
+
+        for (columns, rows, min_ratio) in [(80u16, 24u16, 18usize), (160u16, 50u16, 35usize)] {
+            let mut screen =
+                Screen::new(Size::new(columns, rows).unwrap(), SCROLLBACK_BYTES_NONE).unwrap();
+            let prefix_len = usize::from(columns).saturating_sub(10);
+            let filler = "x".repeat(prefix_len);
+            for line_no in 0..rows {
+                let text = if line_no == 0 {
+                    format!(
+                        "\x1b[38;5;{}mL{line_no:03} {filler}\x1b[0m",
+                        16 + (line_no % 200)
+                    )
+                } else {
+                    format!(
+                        "\r\n\x1b[38;5;{}mL{line_no:03} {filler}\x1b[0m",
+                        16 + (line_no % 200)
+                    )
+                };
+                screen.write(text.as_bytes()).unwrap();
+            }
+            let initial_draw = screen.drawn().unwrap().draw();
+            let next_line = format!("\r\n\x1b[38;5;196mNEXT {filler}\x1b[0m");
+            screen.write(next_line.as_bytes()).unwrap();
+            let drawn = screen.drawn().unwrap();
+            let scrolled_since = drawn.since(initial_draw);
+            let legacy_since = drawn.since_changed(initial_draw);
+            assert_eq!(
+                scrolled_since,
+                Since::Scrolled {
+                    by: RowShift::Up(NonZeroU16::MIN),
+                    rows: vec![rows - 1],
+                }
+            );
+            let flags = Flags {
+                clusters: true,
+                tracks: false,
+                scrollback: Scrollback::at_bottom(0).unwrap(),
+            };
+            let scrolled_bytes = said(key, drawn.view(), &scrolled_since, flags)
+                .encode_to_vec()
+                .len();
+            let legacy_bytes = said(key, drawn.view(), &legacy_since, flags)
+                .encode_to_vec()
+                .len();
+            assert!(
+                legacy_bytes / scrolled_bytes >= min_ratio,
+                "{columns}x{rows}: scrolled={scrolled_bytes}B vs legacy={legacy_bytes}B"
+            );
         }
     }
 }

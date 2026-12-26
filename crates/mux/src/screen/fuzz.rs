@@ -4,7 +4,7 @@ mod seeded;
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::made::Made;
 
-use super::{Draw, Ending, Pushed, Screen, Since, Size, View};
+use super::{Draw, Ending, Pushed, RowShift, Screen, Since, Size, View};
 use crate::api;
 use crate::asked::{SIDE_MAX, TerminalKey};
 use crate::frame::{self, Flags, Scrollback};
@@ -372,6 +372,48 @@ struct AssembledFrame {
     scrollback: u32,
 }
 
+fn lines_before(previous: Option<&AssembledFrame>, size: Size) -> Result<Vec<api::Line>, String> {
+    let previous = previous.ok_or("a delta frame arrived before any whole frame")?;
+    if previous.size != size {
+        return Err(format!(
+            "delta frame size {size:?} differs from previous {:?}",
+            previous.size
+        ));
+    }
+    Ok(previous.lines.clone())
+}
+
+fn replace_rows(lines: &mut [api::Line], rows: &[api::Row], columns: u16) -> Result<(), String> {
+    let row_count = lines.len();
+    if rows.len() > row_count {
+        return Err(format!(
+            "delta frame has {} rows for {row_count} rows",
+            rows.len()
+        ));
+    }
+    let mut previous_index: Option<usize> = None;
+    for row in rows {
+        let index = usize::try_from(row.index)
+            .map_err(|_| format!("row index {} overflows usize", row.index))?;
+        if index >= row_count {
+            return Err(format!("row index {index} out of {row_count}"));
+        }
+        if let Some(last) = previous_index
+            && index <= last
+        {
+            return Err(format!("row indices not ascending: {index} after {last}"));
+        }
+        previous_index = Some(index);
+        let line = row
+            .line
+            .as_ref()
+            .ok_or_else(|| format!("delta row {index} has no line"))?;
+        validate_wire_line(line, columns)?;
+        lines[index] = line.clone();
+    }
+    Ok(())
+}
+
 fn apply_frame(
     previous: Option<&AssembledFrame>,
     frame: &api::Frame,
@@ -417,41 +459,20 @@ fn apply_frame(
             }
             lines.clone()
         }
-        api::frame::Rows::Changed(api::Changed { rows: changed }) => {
-            let previous = previous.ok_or("changed frame arrived before any whole frame")?;
-            if previous.size != size {
-                return Err(format!(
-                    "changed frame size {size:?} differs from previous {:?}",
-                    previous.size
-                ));
-            }
-            if changed.len() > row_count {
-                return Err(format!(
-                    "changed frame has {} rows for {row_count} rows",
-                    changed.len()
-                ));
-            }
-            let mut next = previous.lines.clone();
-            let mut previous_index: Option<usize> = None;
-            for row in changed {
-                let index = usize::try_from(row.index)
-                    .map_err(|_| format!("row index {} overflows usize", row.index))?;
-                if index >= row_count {
-                    return Err(format!("row index {index} out of {row_count}"));
-                }
-                if let Some(last) = previous_index
-                    && index <= last
-                {
-                    return Err(format!("row indices not ascending: {index} after {last}"));
-                }
-                previous_index = Some(index);
-                let line = row
-                    .line
-                    .as_ref()
-                    .ok_or_else(|| format!("changed row {index} has no line"))?;
-                validate_wire_line(line, columns)?;
-                next[index] = line.clone();
-            }
+        api::frame::Rows::Changed(api::Changed { rows }) => {
+            let mut next = lines_before(previous, size)?;
+            replace_rows(&mut next, rows, columns)?;
+            next
+        }
+        api::frame::Rows::Scrolled(api::Scrolled { by, rows }) => {
+            let mut next = lines_before(previous, size)?;
+            let shift = RowShift::within(*by, size.rows()).map_err(|error| error.to_string())?;
+            shift.rotate(&mut next);
+            replace_rows(&mut next, rows, columns)?;
+            let said = rows.iter().map(|row| row.index as usize);
+            shift
+                .said_by(said, row_count)
+                .map_err(|error| error.to_string())?;
             next
         }
     };
@@ -526,14 +547,26 @@ fn check_watcher_against_drawn<'w>(
     );
 
     if let Some(previous) = watcher.as_ref() {
-        let diff_since = drawn.view().since(&previous.seen.view);
-        let diff_frame = frame::said(key, drawn.view(), &diff_since, flags);
-        let applied_diff = apply_frame(Some(&previous.seen.frame), &diff_frame)
-            .expect("View::since bottom frame applies cleanly");
-        assert_eq!(
-            applied_diff, *expected_whole,
-            "View::since frame applied over previous frame diverged from whole frame"
-        );
+        let legacy = [
+            drawn.since_changed(previous.draw),
+            drawn.view().since_changed(&previous.seen.view),
+        ];
+        for since in &legacy {
+            assert!(
+                !matches!(since, Since::Scrolled { .. }),
+                "a legacy viewer got {since:?}"
+            );
+        }
+        let viewed = drawn.view().since(&previous.seen.view);
+        for since in legacy.iter().chain([&viewed]) {
+            let frame = frame::said(key, drawn.view(), since, flags);
+            let applied = apply_frame(Some(&previous.seen.frame), &frame)
+                .expect("a bottom frame applies cleanly over the previous one");
+            assert_eq!(
+                applied, *expected_whole,
+                "{since:?} applied over the previous frame diverged from the whole frame"
+            );
+        }
     }
 
     watcher.insert(BottomSeen {

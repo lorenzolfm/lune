@@ -6,6 +6,7 @@ use lune_domain::projects::{Side, Size};
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::moonlight;
 use lune_protocol::mux::v1 as mux;
+use lune_protocol::row_shift::RowShift;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -295,6 +296,7 @@ fn greeting() -> mux::Greeting {
     mux::Greeting {
         colours: Some(colours),
         runs_in: None,
+        scroll_frames: true,
     }
 }
 
@@ -531,6 +533,26 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     Ok(Row { runs, text })
 }
 
+struct ChangedRows {
+    dirty: Vec<bool>,
+    painted: Vec<(usize, Row)>,
+}
+
+fn changed_rows(rows: Vec<mux::Row>, size: Size) -> Result<ChangedRows, String> {
+    let (width, height) = size.get();
+    let mut dirty = vec![false; usize::from(height)];
+    let mut painted = Vec::with_capacity(rows.len().min(dirty.len()));
+    for mux::Row { index, line } in rows {
+        let at = usize::try_from(index).ok().filter(|at| *at < dirty.len());
+        let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
+        if std::mem::replace(&mut dirty[at], true) {
+            return Err(format!("a frame changes row {index} twice"));
+        }
+        painted.push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
+    }
+    Ok(ChangedRows { dirty, painted })
+}
+
 fn frame_size(size: Option<mux::Size>) -> Result<Size, String> {
     let size = size.ok_or("a frame has no size")?;
     let columns = Side::of("columns", size.columns)
@@ -624,37 +646,56 @@ impl Painter {
                         ));
                     }
                 };
-                let mut changed = vec![false; usize::from(height)];
-                let mut rows_painted = Vec::with_capacity(rows.len().min(usize::from(height)));
-                for mux::Row { index, line } in rows {
-                    let at = usize::try_from(index).ok().filter(|at| *at < changed.len());
-                    let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
-                    if std::mem::replace(&mut changed[at], true) {
-                        return Err(format!("a frame changes row {index} twice"));
-                    }
-                    rows_painted
-                        .push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
-                }
+                let ChangedRows {
+                    dirty: changed,
+                    painted,
+                } = changed_rows(rows, size)?;
                 match &mut shown.pending {
                     Pending::Whole => {
-                        for (at, row) in rows_painted {
+                        for (at, row) in painted {
                             shown.grid.rows[at] = row;
                         }
                     }
                     Pending::None => {
-                        for (at, row) in rows_painted {
+                        for (at, row) in painted {
                             shown.grid.rows[at] = row;
                         }
                         shown.pending = Pending::Changed { dirty: changed };
                     }
                     Pending::Changed { dirty } => {
                         assert_eq!(dirty.len(), shown.grid.rows.len());
-                        for (at, row) in rows_painted {
+                        for (at, row) in painted {
                             shown.grid.rows[at] = row;
                             dirty[at] = true;
                         }
                     }
                 }
+                (
+                    shown.grid.cursor,
+                    shown.grid.scrolled_back,
+                    shown.grid.scrollback,
+                ) = (cursor, scrolled_back, scrollback);
+            }
+            mux::frame::Rows::Scrolled(mux::Scrolled { by, rows }) => {
+                let shown = match seen {
+                    Seen::Shown(shown) if shown_size(&shown.grid) == size => shown,
+                    Seen::Opening | Seen::Shown(_) | Seen::Ended(_) => {
+                        return Err(format!(
+                            "a frame scrolls rows of a {width}x{height} screen the phone has not seen whole"
+                        ));
+                    }
+                };
+                let shift =
+                    RowShift::within(by, size.rows.cells()).map_err(|error| error.to_string())?;
+                let ChangedRows { painted, .. } = changed_rows(rows, size)?;
+                shift
+                    .said_by(painted.iter().map(|(at, _)| *at), usize::from(height))
+                    .map_err(|error| error.to_string())?;
+                shift.rotate(&mut shown.grid.rows);
+                for (at, row) in painted {
+                    shown.grid.rows[at] = row;
+                }
+                shown.pending = Pending::Whole;
                 (
                     shown.grid.cursor,
                     shown.grid.scrolled_back,
@@ -2073,6 +2114,109 @@ mod tests {
         assert_eq!(bad.unwrap_err(), "a frame has no row 4");
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("failed Rows::Changed must leave prior pending delta intact");
+        };
+        assert_eq!(delta.rows.len(), 1);
+        assert_eq!(delta.rows[0].index, 0);
+        assert_eq!(delta.rows[0].row.text, "k");
+    }
+
+    #[test]
+    fn scrolled_frame_shifts_rows_in_place_and_rejects_invalid_shifts_without_clobbering_pending() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let scrolled_frame = |by: i32, rows: Vec<(u32, mux::Line)>| mux::Frame {
+            terminal: Some(key_of()),
+            size: Some(mux::Size {
+                columns: 3,
+                rows: 4,
+            }),
+            rows: Some(mux::frame::Rows::Scrolled(mux::Scrolled {
+                by,
+                rows: rows
+                    .into_iter()
+                    .map(|(index, row_line)| mux::Row {
+                        index,
+                        line: Some(row_line),
+                    })
+                    .collect(),
+            })),
+            cursor: None,
+            clusters: true,
+            mouse_tracking: false,
+            scrolled_back: 0,
+            scrollback: 12,
+        };
+        let r = |ch: &str| line(vec![narrow(ch), blank(), blank()]);
+
+        assert!(
+            shown(&tell_seen, &painter, scrolled_frame(1, vec![(3, r("e"))])).is_err(),
+            "scrolled frame before whole must fail"
+        );
+
+        shown(
+            &tell_seen,
+            &painter,
+            whole(3, vec![r("a"), r("b"), r("c"), r("d")]),
+        )
+        .unwrap();
+        let Framed::Shown { .. } = runtime.block_on(view.next()) else {
+            panic!("initial whole frame");
+        };
+
+        shown(&tell_seen, &painter, scrolled_frame(1, vec![(3, r("e"))])).unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("scrolled frame emits Framed::Shown");
+        };
+        let texts: Vec<&str> = grid.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, vec!["b", "c", "d", "e"]);
+        assert_eq!((grid.scrolled_back, grid.scrollback), (0, 12));
+
+        let mut down = scrolled_frame(-2, vec![(0, r("x")), (1, r("y"))]);
+        down.scrolled_back = 2;
+        shown(&tell_seen, &painter, down).unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("downward scrolled frame emits Framed::Shown");
+        };
+        let texts: Vec<&str> = grid.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, vec!["x", "y", "b", "c"]);
+        assert_eq!((grid.scrolled_back, grid.scrollback), (2, 12));
+
+        shown(&tell_seen, &painter, changed(3, 4, vec![(0, r("k"))])).unwrap();
+        assert_eq!(
+            shown(&tell_seen, &painter, scrolled_frame(0, vec![(0, r("z"))])).unwrap_err(),
+            "a scrolled frame shifts by 0 rows"
+        );
+        assert_eq!(
+            shown(&tell_seen, &painter, scrolled_frame(4, vec![(0, r("z"))])).unwrap_err(),
+            "a frame of 4 rows cannot scroll by 4"
+        );
+        assert_eq!(
+            shown(
+                &tell_seen,
+                &painter,
+                scrolled_frame(i32::MIN, vec![(0, r("z"))])
+            )
+            .unwrap_err(),
+            format!("a frame of 4 rows cannot scroll by {}", i32::MIN)
+        );
+        assert_eq!(
+            shown(
+                &tell_seen,
+                &painter,
+                scrolled_frame(1, vec![(0, r("z")), (0, r("q"))]),
+            )
+            .unwrap_err(),
+            "a frame changes row 0 twice"
+        );
+        assert_eq!(
+            shown(&tell_seen, &painter, scrolled_frame(2, vec![(3, r("z"))])).unwrap_err(),
+            "a frame scrolled by 2 says 1 of the rows it reveals"
+        );
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("failed Scrolled must leave prior pending delta intact");
         };
         assert_eq!(delta.rows.len(), 1);
         assert_eq!(delta.rows[0].index, 0);

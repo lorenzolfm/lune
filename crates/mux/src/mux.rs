@@ -854,6 +854,7 @@ mod model {
     struct Viewing {
         out: ViewerOut,
         colours: Colours,
+        scroll_frames: bool,
         shows: ViewerShows,
         _gone: oneshot::Sender<()>,
     }
@@ -1670,10 +1671,15 @@ mod model {
         ) -> Result<ClientId, Status> {
             refuse_if_full(self.viewers.viewing.len(), CLIENTS_MAX, "clients")?;
             let client = ClientId::next(&mut self.viewers.last_client);
-            let Greeting { colours, runs_in } = greeting;
+            let Greeting {
+                colours,
+                runs_in,
+                scroll_frames,
+            } = greeting;
             let viewing = Viewing {
                 out,
                 colours,
+                scroll_frames,
                 shows: ViewerShows::new(runs_in),
                 _gone: gone,
             };
@@ -1800,6 +1806,7 @@ mod model {
                                     frames: viewing.out.clone(),
                                     colours: viewing.colours,
                                     came,
+                                    scroll_frames: viewing.scroll_frames,
                                 }
                             })
                             .collect()
@@ -2460,6 +2467,7 @@ pub(crate) mod tests {
                 Greeting {
                     colours: Colours::default(),
                     runs_in: None,
+                    scroll_frames: false,
                 },
                 out,
                 gone,
@@ -2594,6 +2602,7 @@ pub(crate) mod tests {
                 Greeting {
                     colours: Colours::default(),
                     runs_in: None,
+                    scroll_frames: false,
                 },
                 out,
                 gone,
@@ -2769,6 +2778,7 @@ pub(crate) mod tests {
         let greeting = Greeting {
             colours: Colours::default(),
             runs_in: None,
+            scroll_frames: false,
         };
         let client = mux.view(greeting, out, gone).unwrap();
         let shown = ShownKeys::try_from_set(BTreeSet::from([first])).unwrap();
