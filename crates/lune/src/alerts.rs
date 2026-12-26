@@ -1,541 +1,89 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
-use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_domain::projects::ProjectId;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::program_status::Message;
 use lune_protocol::said::Said;
-use luned::Destination;
 use luned::api::Agent;
 use luned::log;
 use luned::notifications::{CategoryMode, NotificationCategory, NotificationsConfig};
 use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, one_line};
 
 use crate::brief;
-use crate::folder_watch::Watch;
-use crate::host::{Event, Events, ToLoop, no_service};
+use crate::host::{Event, Events, no_service};
 use crate::jobs;
 use crate::machines::Machine;
+use crate::mutes::{Mutes, Toggled, Within};
 use crate::picker::{Here, Seated};
+use crate::scopes;
 use crate::sidebar::{TerminalPlace, ViewPlace};
-use crate::state::{
-    self, Changes, DirTarget, Loaded, LocalWrites, Observed, ReadOutcome, WriteClock,
-};
-
-const MUTE_LOCAL: &str = "-";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MuteTarget<'a> {
-    Machine(&'a Machine),
-    Project(&'a Machine, ProjectId),
-    Worktree(&'a Machine, WorktreeId),
+pub enum Silenced {
+    Off,
+    MachineInConfig,
+    Muted(Within),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnedMuteTarget {
-    Machine(Machine),
-    Project(Machine, ProjectId),
-    Worktree(Machine, WorktreeId),
-}
-
-impl OwnedMuteTarget {
-    #[must_use]
-    pub fn as_target(&self) -> MuteTarget<'_> {
-        match self {
-            OwnedMuteTarget::Machine(machine) => MuteTarget::Machine(machine),
-            OwnedMuteTarget::Project(machine, project) => MuteTarget::Project(machine, *project),
-            OwnedMuteTarget::Worktree(machine, worktree) => {
-                MuteTarget::Worktree(machine, *worktree)
-            }
-        }
-    }
-}
-
-impl MuteTarget<'_> {
-    fn file(self) -> (MuteKept, String) {
-        match self {
-            MuteTarget::Machine(Machine::Local) => (MuteKept::Machines, MUTE_LOCAL.to_owned()),
-            MuteTarget::Machine(Machine::Remote(destination)) => {
-                let name = spelled_machine(destination);
-                assert!(
-                    !name.contains(':'),
-                    "a machine's mute file is apart from its projects'"
-                );
-                assert_ne!(
-                    name, MUTE_LOCAL,
-                    "another machine's mute file is apart from this one's"
-                );
-                (MuteKept::Machines, name)
-            }
-            MuteTarget::Project(machine, project) => {
-                mute_kept_on(machine, format!("project-{:016x}", project.get()))
-            }
-            MuteTarget::Worktree(machine, worktree) => {
-                mute_kept_on(machine, format!("worktree-{:016x}", worktree.get()))
-            }
-        }
-    }
-}
-
-fn mute_kept_on(machine: &Machine, name: String) -> (MuteKept, String) {
-    match machine {
-        Machine::Local => (MuteKept::Sessions, name),
-        Machine::Remote(destination) => (
-            MuteKept::Machines,
-            format!("{}:{name}", spelled_machine(destination)),
-        ),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum MuteKept {
-    Sessions,
-    Machines,
-}
-
-fn spelled_machine(destination: &Destination) -> String {
-    let mut spelled = String::new();
-    for (at, c) in destination.to_string().char_indices() {
-        if matches!(c, '%' | '/' | ':') || (at == 0 && c == '.') {
-            write!(spelled, "%{:02X}", u32::from(c)).expect("a string takes what is written");
-        } else {
-            spelled.push(c);
-        }
-    }
-    spelled
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MuteSet {
-    Unchanged,
-    Changed,
-    SharingLost,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MuteChange {
-    Sessions { name: String, present: bool },
-    Machines { name: String, present: bool },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MuteUpdate {
-    Delta {
-        observed: Observed,
-        changes: Vec<MuteChange>,
-    },
-    Snapshot {
-        observed: Observed,
-        sessions: Option<BTreeSet<String>>,
-        machines: Option<BTreeSet<String>>,
-    },
-}
-
-#[derive(Debug, Default)]
-enum MuteSharing {
-    Folders {
-        sessions: PathBuf,
-        machines: PathBuf,
-    },
-    #[default]
-    Alone,
-    Lost(String),
-}
-
-#[derive(Default)]
-pub struct Mutes {
-    sessions: BTreeSet<String>,
-    machines: BTreeSet<String>,
-    sharing: MuteSharing,
-    writes: LocalWrites<(MuteKept, String)>,
-}
-
-impl std::fmt::Debug for Mutes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mutes")
-            .field("sessions", &self.sessions)
-            .field("machines", &self.machines)
-            .field("sharing", &self.sharing)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Mutes {
-    #[must_use]
-    pub fn shared(state_folder: &state::Folder) -> Self {
-        let dirs = state_folder
-            .path("muted")
-            .and_then(|sessions| Ok((sessions, state_folder.path("muted-machines")?)));
-        match dirs {
-            Ok((sessions, machines)) => Mutes::within(sessions, machines),
-            Err(unset) => Mutes {
-                sharing: MuteSharing::Lost(unset.to_string()),
-                ..Mutes::default()
-            },
-        }
-    }
-
-    fn within(sessions: PathBuf, machines: PathBuf) -> Self {
-        let made = [&sessions, &machines]
-            .into_iter()
-            .try_for_each(|dir| fs::create_dir_all(dir).map_err(|error| (dir.clone(), error)));
-        let sharing = match made {
-            Ok(()) => MuteSharing::Folders { sessions, machines },
-            Err((dir, error)) => MuteSharing::Lost(format!("{}: {error}", dir.display())),
-        };
-        let mut mutes = Mutes {
-            sharing,
-            ..Mutes::default()
-        };
-        mutes.reload();
-        mutes
-    }
-
-    #[must_use]
-    pub fn dirs(&self) -> Vec<&Path> {
-        match &self.sharing {
-            MuteSharing::Folders { sessions, machines } => vec![sessions, machines],
-            MuteSharing::Alone | MuteSharing::Lost(_) => Vec::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn lost(&self) -> Option<&str> {
-        match &self.sharing {
-            MuteSharing::Lost(why) => Some(why),
-            MuteSharing::Folders { .. } | MuteSharing::Alone => None,
-        }
-    }
-
-    #[must_use]
-    pub fn contains(&self, target: MuteTarget<'_>) -> bool {
-        let (kept, name) = target.file();
-        self.names(kept).contains(&name)
-    }
-
-    #[must_use]
-    pub fn is_muted(&self, machine: &Machine, project: ProjectId, worktree: WorktreeId) -> bool {
-        self.contains(MuteTarget::Machine(machine))
-            || self.contains(MuteTarget::Project(machine, project))
-            || self.contains(MuteTarget::Worktree(machine, worktree))
-    }
-
-    pub fn set(&mut self, target: MuteTarget<'_>, muted: bool) -> MuteSet {
-        let (kept, name) = target.file();
-        self.set_file(kept, name, muted)
-    }
-
-    pub fn toggle(&mut self, target: MuteTarget<'_>) -> (bool, MuteSet) {
-        let next = !self.contains(target);
-        let outcome = self.set(target, next);
-        (next, outcome)
-    }
-
-    fn set_file(&mut self, kept: MuteKept, name: String, muted: bool) -> MuteSet {
-        let mut lost = false;
-        let mut wrote = None;
-        if let MuteSharing::Folders { sessions, machines } = &self.sharing {
-            let dir = match kept {
-                MuteKept::Sessions => sessions,
-                MuteKept::Machines => machines,
-            };
-            let path = dir.join(&name);
-            let guard = self.writes.begin();
-            let written = if muted {
-                fs::write(&path, "")
-            } else {
-                fs::remove_file(&path).or_else(|error| match error.kind() {
-                    ErrorKind::NotFound => Ok(()),
-                    _ => Err(error),
-                })
-            };
-            let settled = guard.finish();
-            match written {
-                Ok(()) => wrote = Some(settled),
-                Err(error) => {
-                    self.sharing = MuteSharing::Lost(format!("{}: {error}", path.display()));
-                    self.writes.clear();
-                    lost = true;
-                }
-            }
-        }
-        if let Some(settled) = wrote {
-            self.writes.record((kept, name.clone()), settled);
-        }
-        let names = match kept {
-            MuteKept::Sessions => &mut self.sessions,
-            MuteKept::Machines => &mut self.machines,
-        };
-        let changed = if muted {
-            names.insert(name)
-        } else {
-            names.remove(&name)
-        };
-        if changed {
-            MuteSet::Changed
-        } else if lost {
-            MuteSet::SharingLost
-        } else {
-            MuteSet::Unchanged
-        }
-    }
-
-    fn names(&self, kept: MuteKept) -> &BTreeSet<String> {
-        match kept {
-            MuteKept::Sessions => &self.sessions,
-            MuteKept::Machines => &self.machines,
-        }
-    }
-
-    fn apply_snapshot(
-        &mut self,
-        sessions: Option<BTreeSet<String>>,
-        machines: Option<BTreeSet<String>>,
-    ) -> bool {
-        let mut changed = false;
-        for (current, read) in [
-            (&mut self.sessions, sessions),
-            (&mut self.machines, machines),
-        ] {
-            let Some(read) = read else {
-                continue;
-            };
-            if read != *current {
-                *current = read;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    pub fn apply(&mut self, update: MuteUpdate) -> bool {
-        let MuteSharing::Folders { .. } = &self.sharing else {
-            return false;
-        };
-        match update {
-            MuteUpdate::Delta { observed, changes } => {
-                assert!(!changes.is_empty(), "a mute delta carries changes");
-                if !self.writes.accept(observed) {
-                    return false;
-                }
-                let mut changed = false;
-                for change in changes {
-                    let (kept, name, present) = match change {
-                        MuteChange::Sessions { name, present } => {
-                            (MuteKept::Sessions, name, present)
-                        }
-                        MuteChange::Machines { name, present } => {
-                            (MuteKept::Machines, name, present)
-                        }
-                    };
-                    if self.writes.protects(&(kept, name.clone())) {
-                        continue;
-                    }
-                    let names = match kept {
-                        MuteKept::Sessions => &mut self.sessions,
-                        MuteKept::Machines => &mut self.machines,
-                    };
-                    changed |= if present {
-                        names.insert(name)
-                    } else {
-                        names.remove(&name)
-                    };
-                }
-                changed
-            }
-            MuteUpdate::Snapshot {
-                observed,
-                mut sessions,
-                mut machines,
-            } => {
-                if !self.writes.accept(observed) {
-                    return false;
-                }
-                for (kept, current, read) in [
-                    (MuteKept::Sessions, &self.sessions, &mut sessions),
-                    (MuteKept::Machines, &self.machines, &mut machines),
-                ] {
-                    let Some(read) = read.as_mut() else {
-                        continue;
-                    };
-                    for (local_kept, name) in self.writes.protected() {
-                        if *local_kept != kept {
-                            continue;
-                        }
-                        if current.contains(name) {
-                            read.insert(name.clone());
-                        } else {
-                            read.remove(name);
-                        }
-                    }
-                }
-                self.apply_snapshot(sessions, machines)
-            }
-        }
-    }
-
-    pub fn reload(&mut self) -> bool {
-        let MuteSharing::Folders { sessions, machines } = &self.sharing else {
-            return false;
-        };
-        let sessions = scan_mute_dir(sessions);
-        let machines = scan_mute_dir(machines);
-        self.apply_snapshot(sessions, machines)
-    }
-
-    fn targets(&self) -> Option<MuteTargets> {
-        let MuteSharing::Folders { sessions, machines } = &self.sharing else {
-            return None;
-        };
-        Some(MuteTargets {
-            sessions: DirTarget::new(sessions.clone()),
-            machines: DirTarget::new(machines.clone()),
-            write_clock: self.writes.clock(),
+impl fmt::Display for Silenced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Silenced::Off => "config.toml turns notifications off",
+            Silenced::MachineInConfig => "config.toml mutes the machine",
+            Silenced::Muted(Within::Machine) => "its machine is muted",
+            Silenced::Muted(Within::Project(_)) => "its project is muted",
+            Silenced::Muted(Within::Worktree(..)) => "its worktree is muted",
         })
     }
 }
 
-fn scan_mute_dir(dir: &Path) -> Option<BTreeSet<String>> {
-    let entries = fs::read_dir(dir).ok()?;
-    Some(
-        entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .collect(),
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteNow {
+    Muted,
+    Unmuted,
+    StillSilent(Silenced),
 }
 
-enum LoadedMutes {
-    Delta(Vec<MuteChange>),
-    Snapshot {
-        sessions: Option<BTreeSet<String>>,
-        machines: Option<BTreeSet<String>>,
-    },
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub struct MuteToggled {
+    pub now: MuteNow,
+    pub lost: Option<String>,
+    pub acts: Vec<Act>,
 }
 
-impl LoadedMutes {
-    fn into_update(self, observed: Observed) -> MuteUpdate {
-        match self {
-            LoadedMutes::Delta(changes) => MuteUpdate::Delta { observed, changes },
-            LoadedMutes::Snapshot { sessions, machines } => MuteUpdate::Snapshot {
-                observed,
-                sessions,
-                machines,
-            },
-        }
-    }
-}
-
-struct MuteTargets {
-    sessions: DirTarget,
-    machines: DirTarget,
-    write_clock: WriteClock,
-}
-
-impl MuteTargets {
-    fn read_snapshot(&self) -> Option<LoadedMutes> {
-        let sessions = scan_mute_dir(self.sessions.dir());
-        let machines = scan_mute_dir(self.machines.dir());
-        if sessions.is_none() && machines.is_none() {
-            return None;
-        }
-        Some(LoadedMutes::Snapshot { sessions, machines })
-    }
-
-    fn read_changes(&self, changes: &Changes) -> Option<LoadedMutes> {
-        match changes {
-            Changes::Rescan => self.read_snapshot(),
-            Changes::Paths(paths) => {
-                assert!(!paths.is_empty(), "watched mute paths are never empty");
-                assert!(
-                    paths.len() <= state::PATHS_MAX,
-                    "watched mute paths never exceed PATHS_MAX"
-                );
-                let mut rescan = false;
-                let mut deltas = Vec::new();
-                for path in paths {
-                    if self.sessions.matches_dir(path) || self.machines.matches_dir(path) {
-                        rescan = true;
-                        break;
-                    }
-                    let Some(name) = path
-                        .file_name()
-                        .and_then(|name| name.to_os_string().into_string().ok())
-                    else {
-                        continue;
-                    };
-                    if self.sessions.owns(path) {
-                        if let Some(present) = state::path_present(path) {
-                            deltas.push(MuteChange::Sessions { name, present });
-                        }
-                    } else if self.machines.owns(path)
-                        && let Some(present) = state::path_present(path)
-                    {
-                        deltas.push(MuteChange::Machines { name, present });
-                    }
-                }
-                if rescan {
-                    self.read_snapshot()
-                } else if deltas.is_empty() {
-                    None
-                } else {
-                    Some(LoadedMutes::Delta(deltas))
-                }
-            }
-        }
-    }
-
-    fn load(&self, changes: &Changes) -> (Option<MuteUpdate>, bool) {
-        match self.write_clock.read_stable(|| self.read_changes(changes)) {
-            ReadOutcome::Settled(observed, loaded) => (Some(loaded.into_update(observed)), false),
-            ReadOutcome::Raced(observed, loaded) => (Some(loaded.into_update(observed)), true),
-            ReadOutcome::Empty => (None, false),
-            ReadOutcome::RacedEmpty => (None, true),
-        }
-    }
-}
-
-pub fn watch_mutes(mutes: &Mutes, events: ToLoop) -> notify::Result<Watch> {
-    let dirs = mutes.dirs();
-    let targets = mutes.targets();
-    state::watch(&dirs, events, move |changes| {
-        let Some(targets) = targets.as_ref() else {
-            return Loaded {
-                event: None,
-                raced: false,
-            };
-        };
-        let (update, raced) = targets.load(changes);
-        Loaded {
-            event: update.map(Event::Mutes),
-            raced,
-        }
-    })
-}
-
-fn machine_config_muted(config: &NotificationsConfig, machine: &Machine) -> bool {
-    match machine {
-        Machine::Local => config.is_machine_muted("local"),
-        Machine::Remote(destination) => config.is_machine_muted(&destination.to_string()),
-    }
-}
-
-fn want_may_notify(config: &NotificationsConfig, want: &Want, has_message: bool) -> bool {
+fn silenced(
+    config: &NotificationsConfig,
+    mutes: &Mutes,
+    on: &Machine,
+    within: Within,
+) -> Option<Silenced> {
     if !config.enabled {
-        return false;
+        return Some(Silenced::Off);
     }
+    let in_config = match on {
+        Machine::Local => config.muted_machines.here,
+        Machine::Remote(destination) => config.muted_machines.remotes.contains(destination),
+    };
+    if in_config {
+        return Some(Silenced::MachineInConfig);
+    }
+    mutes.silencing(on, within).map(Silenced::Muted)
+}
+
+fn posts(config: &NotificationsConfig, want: &Want, has_message: bool) -> bool {
+    let on = |category| config.mode_for(category) != CategoryMode::Off;
     match want {
-        Want::Done => config.done != CategoryMode::Off,
-        Want::Error => config.error != CategoryMode::Off,
-        Want::Wait(Wait::Input) => config.asked != CategoryMode::Off,
-        Want::Wait(Wait::Auth) => config.auth != CategoryMode::Off,
-        Want::Wait(Wait::Other(_) | Wait::Unsaid) => config.wants != CategoryMode::Off,
+        Want::Done => on(NotificationCategory::Done),
+        Want::Error => on(NotificationCategory::Error),
+        Want::Wait(Wait::Input) => on(NotificationCategory::Asked),
+        Want::Wait(Wait::Auth) => on(NotificationCategory::Auth),
+        Want::Wait(Wait::Other(_) | Wait::Unsaid) => on(NotificationCategory::Wants),
         Want::Wait(Wait::Permission) => {
-            config.permission != CategoryMode::Off
-                || (!has_message && config.plan != CategoryMode::Off)
+            on(NotificationCategory::Permission) || (!has_message && on(NotificationCategory::Plan))
         }
     }
 }
@@ -808,14 +356,17 @@ struct Followed {
 }
 
 impl Followed {
+    fn within(&self) -> Within {
+        Within::Worktree(self.place.listed().project(), self.place.worktree())
+    }
+
     fn does(
         &mut self,
         key: &Key,
         doing: Doing,
         now: Instant,
         numbered: &mut u64,
-        focused: bool,
-        muted: bool,
+        quiet: bool,
         config: &NotificationsConfig,
     ) -> Vec<Act> {
         if self.state.is(&doing) {
@@ -826,17 +377,13 @@ impl Followed {
             acts.push(Act::Close(key.clone()));
         }
         self.state = match (&self.state, doing) {
-            (State::Busy, Doing::Idle)
-                if !focused && !muted && want_may_notify(config, &Want::Done, false) =>
-            {
+            (State::Busy, Doing::Idle) if !quiet && posts(config, &Want::Done, false) => {
                 *numbered += 1;
                 acts.push(Act::Read(self.due(key, *numbered, Want::Done, None, false)));
                 State::Idle(Told::Reading(*numbered))
             }
             (State::Busy, Doing::Done { message })
-                if !focused
-                    && !muted
-                    && want_may_notify(config, &Want::Done, message.is_some()) =>
+                if !quiet && posts(config, &Want::Done, message.is_some()) =>
             {
                 *numbered += 1;
                 acts.push(Act::Read(self.due(
@@ -852,9 +399,7 @@ impl Followed {
                 }
             }
             (_, Doing::Error { message })
-                if !focused
-                    && !muted
-                    && want_may_notify(config, &Want::Error, message.is_some()) =>
+                if !quiet && posts(config, &Want::Error, message.is_some()) =>
             {
                 *numbered += 1;
                 acts.push(Act::Read(self.due(
@@ -895,7 +440,7 @@ impl Followed {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Alerts {
     followed: HashMap<Key, Followed>,
     listed: HashMap<Machine, HashSet<ProjectId>>,
@@ -928,40 +473,49 @@ impl Alerts {
     }
 
     #[must_use]
-    pub fn mutes(&self) -> &Mutes {
-        &self.mutes
+    pub fn silenced(&self, on: &Machine, within: Within) -> Option<Silenced> {
+        silenced(&self.config, &self.mutes, on, within)
     }
 
-    pub fn toggle_mute(&mut self, target: MuteTarget<'_>) -> (bool, MuteSet, Vec<Act>) {
-        let (muted, outcome) = self.mutes.toggle(target);
-        let acts = if muted {
-            self.close_muted()
+    pub fn toggle_mute(&mut self, on: &Machine, within: Within) -> MuteToggled {
+        let Toggled {
+            muted,
+            sharing_lost,
+        } = self.mutes.toggle(on, within);
+        let lost = if sharing_lost {
+            self.mutes.lost().map(str::to_owned)
         } else {
-            Vec::new()
+            None
         };
-        (muted, outcome, acts)
+        let now = match (muted, self.silenced(on, within)) {
+            (true, _) => MuteNow::Muted,
+            (false, None) => MuteNow::Unmuted,
+            (false, Some(still)) => MuteNow::StillSilent(still),
+        };
+        MuteToggled {
+            now,
+            lost,
+            acts: self.close_silenced(),
+        }
     }
 
-    pub fn apply_mutes(&mut self, update: MuteUpdate) -> Vec<Act> {
+    pub fn apply_mutes(&mut self, update: scopes::Update) -> Vec<Act> {
         if !self.mutes.apply(update) {
             return Vec::new();
         }
-        self.close_muted()
+        self.close_silenced()
     }
 
-    fn close_muted(&mut self) -> Vec<Act> {
+    fn close_silenced(&mut self) -> Vec<Act> {
         let mut acts = Vec::new();
         for (key, followed) in &mut self.followed {
-            let project = followed.place.listed().project();
-            let worktree = followed.place.worktree();
-            if machine_config_muted(&self.config, &key.on)
-                || self.mutes.is_muted(&key.on, project, worktree)
-            {
-                if followed.state.is_up() {
-                    acts.push(Act::Close(key.clone()));
-                }
-                followed.state.down();
+            if silenced(&self.config, &self.mutes, &key.on, followed.within()).is_none() {
+                continue;
             }
+            if followed.state.is_up() {
+                acts.push(Act::Close(key.clone()));
+            }
+            followed.state.down();
         }
         acts
     }
@@ -1024,18 +578,15 @@ impl Alerts {
                     followed.place = place;
                     followed.label = label;
                     followed.transcript = transcript;
-                    let focused = self.focused;
-                    let project = followed.place.listed().project();
-                    let worktree = followed.place.worktree();
-                    let muted = machine_config_muted(&self.config, &key.on)
-                        || self.mutes.is_muted(&key.on, project, worktree);
+                    let quiet = self.focused
+                        || silenced(&self.config, &self.mutes, &key.on, followed.within())
+                            .is_some();
                     acts.extend(followed.does(
                         &key,
                         doing,
                         now,
                         &mut self.numbered,
-                        focused,
-                        muted,
+                        quiet,
                         &self.config,
                     ));
                 } else {
@@ -1120,10 +671,7 @@ impl Alerts {
     pub fn ticked(&mut self, now: Instant) -> Vec<Act> {
         let mut acts = Vec::new();
         for (key, followed) in &mut self.followed {
-            let project = followed.place.listed().project();
-            let worktree = followed.place.worktree();
-            let muted = machine_config_muted(&self.config, &key.on)
-                || self.mutes.is_muted(&key.on, project, worktree);
+            let within = followed.within();
             let State::Waiting {
                 wait,
                 message,
@@ -1140,7 +688,9 @@ impl Alerts {
                 continue;
             }
             let want = Want::Wait(wait.clone());
-            if muted || !want_may_notify(&self.config, &want, message.is_some()) {
+            if silenced(&self.config, &self.mutes, &key.on, within).is_some()
+                || !posts(&self.config, &want, message.is_some())
+            {
                 *hold = Hold::Told(Told::Not);
                 continue;
             }
@@ -1161,10 +711,7 @@ impl Alerts {
     pub fn again(&mut self) -> Vec<Act> {
         let mut acts = Vec::new();
         for (key, followed) in &mut self.followed {
-            let project = followed.place.listed().project();
-            let worktree = followed.place.worktree();
-            let muted = machine_config_muted(&self.config, &key.on)
-                || self.mutes.is_muted(&key.on, project, worktree);
+            let within = followed.within();
             let (wait, message) = match &mut followed.state {
                 State::Idle(told) | State::Done { told, .. } | State::Error { told, .. } => {
                     *told = Told::Not;
@@ -1177,7 +724,9 @@ impl Alerts {
                     ..
                 } if *told == Told::Shown => {
                     let want = Want::Wait(wait.clone());
-                    if muted || !want_may_notify(&self.config, &want, message.is_some()) {
+                    if silenced(&self.config, &self.mutes, &key.on, within).is_some()
+                        || !posts(&self.config, &want, message.is_some())
+                    {
                         *told = Told::Not;
                         continue;
                     }
@@ -1202,11 +751,8 @@ impl Alerts {
         let Some(followed) = self.followed.get_mut(&read.alert.key) else {
             return false;
         };
-        let project = followed.place.listed().project();
-        let worktree = followed.place.worktree();
-        let blocked = !self.config.enabled
-            || machine_config_muted(&self.config, &read.alert.key.on)
-            || self.mutes.is_muted(&read.alert.key.on, project, worktree)
+        let on = &read.alert.key.on;
+        let blocked = silenced(&self.config, &self.mutes, on, followed.within()).is_some()
             || self.config.mode_for(read.alert.kind.category()) == CategoryMode::Off;
         match followed.state.told() {
             Some(told) if *told == Told::Reading(read.number) => {
@@ -1255,7 +801,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sound {
     Question,
     Bell,
@@ -1271,15 +817,7 @@ pub struct Alert {
 }
 
 impl Alert {
-    pub fn of(due: &Due, end: Option<&TranscriptEnd>) -> Alert {
-        Alert::of_with_config(due, end, &NotificationsConfig::default())
-    }
-
-    pub fn of_with_config(
-        due: &Due,
-        end: Option<&TranscriptEnd>,
-        config: &NotificationsConfig,
-    ) -> Alert {
+    pub fn of(due: &Due, end: Option<&TranscriptEnd>, config: &NotificationsConfig) -> Alert {
         let turn = end.map_or_default(Turn::of);
         let tool = turn.tool.as_ref();
         let message = due.message.as_ref().map(Message::as_str);
@@ -1379,35 +917,30 @@ pub struct Read {
 }
 
 #[must_use]
-pub fn unread_with_config(due: &Due, why: &str, config: &NotificationsConfig) -> Read {
+pub fn unread(due: &Due, why: &str, config: &NotificationsConfig) -> Read {
     log::say(&format!("an alert's transcript was not read: {why}"));
     Read {
         number: due.number,
-        alert: Alert::of_with_config(due, None, config),
+        alert: Alert::of(due, None, config),
     }
 }
 
-#[cfg(test)]
-pub fn read(due: Due, luned: Option<&Path>, events: &Events) -> Option<Read> {
-    read_with_config(due, luned, events, &NotificationsConfig::default())
-}
-
-pub fn read_with_config(
+pub fn read(
     due: Due,
     luned: Option<&Path>,
     events: &Events,
     config: &NotificationsConfig,
 ) -> Option<Read> {
     if due.transcript.is_some() && luned.is_none() {
-        return Some(unread_with_config(&due, &no_service(), config));
+        return Some(unread(&due, &no_service(), config));
     }
     let slot = match jobs::try_slot() {
         Ok(slot) => slot,
-        Err(busy) => return Some(unread_with_config(&due, &busy.to_string(), config)),
+        Err(busy) => return Some(unread(&due, &busy.to_string(), config)),
     };
     let luned = luned.map(Path::to_owned);
     let config = config.clone();
-    let fallback = Alert::of_with_config(&due, None, &config);
+    let fallback = Alert::of(&due, None, &config);
     let number = due.number;
     slot.run_due(
         events,
@@ -1435,7 +968,7 @@ pub fn read_with_config(
                     Err(why) => unread(why),
                 }
             });
-            reply.pay(Ok(Alert::of_with_config(&due, end.as_ref(), &config)));
+            reply.pay(Ok(Alert::of(&due, end.as_ref(), &config)));
         },
     );
     None
@@ -1447,6 +980,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use lune_domain::projects::WorktreeId;
     use luned::Destination;
     use luned::api::agent::ReportedStatus;
     use luned::api::blocked_status::Reason as ApiBlockedReason;
@@ -1524,10 +1058,14 @@ mod tests {
         acts.iter().filter_map(closed).collect()
     }
 
+    fn alert_of(due: &Due, end: Option<&TranscriptEnd>) -> Alert {
+        Alert::of(due, end, &NotificationsConfig::default())
+    }
+
     fn read(due: &Due) -> Read {
         Read {
             number: due.number,
-            alert: Alert::of(due, None),
+            alert: alert_of(due, None),
         }
     }
 
@@ -1873,7 +1411,7 @@ mod tests {
     #[test]
     fn only_a_wait_sounds() {
         let sound = |want, again| {
-            Alert::of(
+            alert_of(
                 &Due {
                     again,
                     ..due(want, Machine::Local)
@@ -1919,7 +1457,7 @@ mod tests {
             let Act::Read(due) = act else {
                 unreachable!("it only reads")
             };
-            assert!(due.again && Alert::of(due, None).sound.is_none(), "{due:?}");
+            assert!(due.again && alert_of(due, None).sound.is_none(), "{due:?}");
             assert!(alerts.read(&read(due)), "{due:?} goes up");
         }
         assert!(
@@ -1930,7 +1468,7 @@ mod tests {
             alerts.read(&read(&three)),
             "what was on its way up goes up as it was"
         );
-        assert_eq!(Alert::of(&three, None).sound, Some(Sound::Bell));
+        assert_eq!(alert_of(&three, None).sound, Some(Sound::Bell));
         let acts = alerts.again();
         assert_eq!(reads(&acts).len(), 2, "each wait up goes up again");
         shown(&mut alerts, &acts);
@@ -2036,7 +1574,7 @@ mod tests {
             subagent,
         ]);
         let said = |wait, end: Option<&TranscriptEnd>| {
-            let alert = Alert::of(&due(Want::Wait(wait), Machine::Local), end);
+            let alert = alert_of(&due(Want::Wait(wait), Machine::Local), end);
             (alert.kind, alert.title, alert.body)
         };
         let title = |headline| format!("fix the sidebar — {headline}");
@@ -2098,13 +1636,13 @@ mod tests {
             assistant(&json!([{"type": "text", "text": format!("Done:\n\n{long}")}])),
             json!({"type": "system", "subtype": "turn_duration"}),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Remote(nixos())), Some(&said));
+        let alert = alert_of(&due(Want::Done, Machine::Remote(nixos())), Some(&said));
         assert_eq!(alert.title, "fix the sidebar on nixos — done");
         assert!(alert.body.starts_with("Done: word word"), "{}", alert.body);
         assert_eq!(alert.body.chars().count(), BODY_CHARS);
         assert!(alert.body.ends_with('…'));
         assert_eq!(
-            Alert::of(&due(Want::Done, Machine::Local), None).body,
+            alert_of(&due(Want::Done, Machine::Local), None).body,
             "Its turn is over"
         );
     }
@@ -2118,7 +1656,7 @@ mod tests {
                 "args": {"CommandLine": "\"cargo test\"", "toolSummary": "\"Run tests\""}
             }]
         })]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&perm),
         );
@@ -2134,7 +1672,7 @@ mod tests {
                 "args": {"questions": "[{\"question\":\"Which harness?\"}]"}
             }]
         })]);
-        let alert = Alert::of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&ask));
+        let alert = alert_of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&ask));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Asked, "Which harness?")
@@ -2144,7 +1682,7 @@ mod tests {
             json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}),
             json!({"type": "PLANNER_RESPONSE", "content": "All tests pass."}),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&done));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
@@ -2175,7 +1713,7 @@ mod tests {
             result("c1"),
             pi_message(&json!({"role": "assistant", "content": [call("c2", "cargo test")]})),
         ]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&perm),
         );
@@ -2193,7 +1731,7 @@ mod tests {
                 {"type": "text", "text": "All tests pass."}
             ]})),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&done));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
@@ -2237,7 +1775,7 @@ mod tests {
             output("c1"),
             call("c2", "exec_command", r#"{"cmd":"cargo test"}"#),
         ]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&perm),
         );
@@ -2251,7 +1789,7 @@ mod tests {
             "request_user_input",
             r#"{"questions":[{"question":"Keep or drop?"}]}"#,
         )]);
-        let alert = Alert::of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&asked));
+        let alert = alert_of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&asked));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Asked, "Keep or drop?")
@@ -2270,7 +1808,7 @@ mod tests {
                 }
             }),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&done));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
@@ -2283,14 +1821,14 @@ mod tests {
                 "last_agent_message": "Finished the rollout reader.",
             }
         })]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&complete));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&complete));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "Finished the rollout reader.")
         );
 
         let blank_tool = codex_end(&[call("c5", "   ", "{}")]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&blank_tool),
         );
@@ -2312,7 +1850,7 @@ mod tests {
             "tool_calls": [{"name": "   ", "args": {}}]
         })]);
         for blank in [&blank_claude, &blank_pi, &blank_agy] {
-            let alert = Alert::of(
+            let alert = alert_of(
                 &due(Want::Wait(Wait::Permission), Machine::Local),
                 Some(blank),
             );
@@ -2353,7 +1891,7 @@ mod tests {
         let Act::Read(due_done) = &acts[0] else {
             unreachable!()
         };
-        let alert = Alert::of(due_done, None);
+        let alert = alert_of(due_done, None);
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "Fixed the bug.")
@@ -2367,7 +1905,7 @@ mod tests {
         let [Act::Close(_), Act::Read(due_err)] = acts.as_slice() else {
             unreachable!()
         };
-        let alert = Alert::of(due_err, None);
+        let alert = alert_of(due_err, None);
         assert_eq!(
             (
                 alert.kind,
@@ -2393,7 +1931,7 @@ mod tests {
         let Act::Read(due_auth) = &acts[0] else {
             unreachable!()
         };
-        let alert = Alert::of(due_auth, None);
+        let alert = alert_of(due_auth, None);
         assert_eq!(
             (
                 alert.kind,
@@ -2410,118 +1948,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mutes_persist_across_instances_and_isolate_machines_projects_worktrees() {
-        let scratch = tempfile::tempdir().expect("tempdir");
-        let root = scratch.path().join("lune");
-        let mut here = Mutes::within(root.join("muted"), root.join("muted-machines"));
-        let mut there = Mutes::within(root.join("muted"), root.join("muted-machines"));
-        let vps = Machine::Remote("me@vps:22".parse().expect("dest"));
-        let project = ProjectId::of(7).expect("project");
-        let worktree = WorktreeId::of(7).expect("worktree");
+    fn seated_in(worktree: u64, pid: u32, doing: Doing) -> Seated {
+        Seated {
+            place: TerminalPlace::new_in("work", 10, worktree, pid),
+            ..seated(pid, doing)
+        }
+    }
 
-        assert_eq!(
-            here.set(MuteTarget::Project(&Machine::Local, project), true),
-            MuteSet::Changed
-        );
-        assert_eq!(
-            here.set(MuteTarget::Worktree(&vps, worktree), true),
-            MuteSet::Changed
-        );
-        assert!(there.reload());
-        assert!(there.contains(MuteTarget::Project(&Machine::Local, project)));
-        assert!(!there.contains(MuteTarget::Worktree(&Machine::Local, worktree)));
-        assert!(there.contains(MuteTarget::Worktree(&vps, worktree)));
-        assert!(!there.contains(MuteTarget::Project(&vps, project)));
-
-        assert_eq!(
-            there.set(MuteTarget::Machine(&Machine::Local), true),
-            MuteSet::Changed
-        );
-        assert!(here.reload());
-        assert!(here.is_muted(&Machine::Local, ProjectId::of(99).expect("p"), worktree));
-        assert!(!here.is_muted(
-            &vps,
-            ProjectId::of(99).expect("p"),
-            WorktreeId::of(99).expect("w")
-        ));
-        assert_eq!((here.lost(), there.lost()), (None, None));
+    fn in_worktree(worktree: u64) -> Within {
+        Within::Worktree(
+            work(),
+            WorktreeId::of(worktree).expect("non-zero worktree id"),
+        )
     }
 
     #[test]
-    fn muted_machine_project_and_worktree_suppress_and_close_active_alerts() {
+    fn a_mute_closes_what_is_up_and_holds_back_what_comes_only_where_it_reaches() {
         let now = Instant::now();
         let mut alerts = Alerts::default();
-        let wt1 = WorktreeId::of(1).expect("wt1");
-        let wt2 = WorktreeId::of(2).expect("wt2");
-        let other_place = TerminalPlace::new_in("work", 10, 2, 2);
-        let seated_wt2 = Seated {
-            place: other_place,
-            label: "agent 2".to_owned(),
-            mark: Mark::Unreported,
-            status: String::new(),
-            since: None,
-            dir: "lune/wt2".to_owned(),
-            pid: 2,
-            transcript: None,
-            doing: Doing::Busy,
-        };
-        assert_eq!(
-            alerts.heard(here(vec![seated(1, Doing::Busy), seated_wt2]), now),
-            []
-        );
-
-        let acts = alerts.heard(
-            here(vec![
-                seated(1, Doing::Done { message: None }),
-                Seated {
-                    place: TerminalPlace::new_in("work", 10, 2, 2),
-                    label: "agent 2".to_owned(),
-                    mark: Mark::Unreported,
-                    status: String::new(),
-                    since: None,
-                    dir: "lune/wt2".to_owned(),
-                    pid: 2,
-                    transcript: None,
-                    doing: Doing::Done { message: None },
-                },
-            ]),
-            now,
-        );
+        let both = |doing: fn() -> Doing| here(vec![seated(1, doing()), seated_in(2, 2, doing())]);
+        let failed = || Doing::Error { message: None };
+        let ended = || Doing::Done { message: None };
+        assert_eq!(alerts.heard(both(|| Doing::Busy), now), []);
+        let acts = alerts.heard(both(ended), now);
         assert_eq!(reads(&acts).len(), 2);
         shown(&mut alerts, &acts);
 
-        let (muted, outcome, closed) =
-            alerts.toggle_mute(MuteTarget::Worktree(&Machine::Local, wt1));
-        assert!(muted);
-        assert_eq!(outcome, MuteSet::Changed);
-        assert_eq!(closes(&closed), [key(1)]);
+        let toggled = alerts.toggle_mute(&Machine::Local, in_worktree(1));
+        assert_eq!((toggled.now, &toggled.lost), (MuteNow::Muted, &None));
+        assert_eq!(toggled.acts, [Act::Close(key(1))]);
 
-        let acts = alerts.heard(
-            here(vec![
-                seated(1, Doing::Error { message: None }),
-                Seated {
-                    place: TerminalPlace::new_in("work", 10, 2, 2),
-                    label: "agent 2".to_owned(),
-                    mark: Mark::Unreported,
-                    status: String::new(),
-                    since: None,
-                    dir: "lune/wt2".to_owned(),
-                    pid: 2,
-                    transcript: None,
-                    doing: Doing::Error { message: None },
-                },
-            ]),
-            now,
-        );
+        let acts = alerts.heard(both(failed), now);
         assert_eq!(reads(&acts), [(2, Want::Error)]);
         shown(&mut alerts, &acts);
 
-        let (muted_proj, _, closed_proj) =
-            alerts.toggle_mute(MuteTarget::Project(&Machine::Local, work()));
-        assert!(muted_proj);
-        assert_eq!(closes(&closed_proj), [key(2)]);
-        assert!(alerts.mutes().is_muted(&Machine::Local, work(), wt2));
+        let project = Within::Project(work());
+        let toggled = alerts.toggle_mute(&Machine::Local, project);
+        assert_eq!(toggled.now, MuteNow::Muted);
+        assert_eq!(toggled.acts, [Act::Close(key(2))]);
+    }
+
+    #[test]
+    fn an_unmute_says_what_silences_it_still() {
+        let mut alerts = Alerts::default();
+        let (on, one) = (Machine::Local, in_worktree(1));
+        let mut toggled = |within| alerts.toggle_mute(&on, within).now;
+        assert_eq!(toggled(one), MuteNow::Muted);
+        assert_eq!(toggled(one), MuteNow::Unmuted);
+        assert_eq!(toggled(Within::Machine), MuteNow::Muted);
+        assert_eq!(toggled(one), MuteNow::Muted);
+        assert_eq!(
+            toggled(one),
+            MuteNow::StillSilent(Silenced::Muted(Within::Machine))
+        );
+
+        let mut in_config = NotificationsConfig::default();
+        in_config.muted_machines.here = true;
+        let mut alerts = Alerts::with_config(false, in_config, Mutes::default());
+        assert_eq!(alerts.toggle_mute(&on, one).now, MuteNow::Muted);
+        assert_eq!(
+            alerts.toggle_mute(&on, one).now,
+            MuteNow::StillSilent(Silenced::MachineInConfig)
+        );
+    }
+
+    #[test]
+    fn an_alert_whose_transcript_is_read_as_its_worktree_is_muted_stays_down() {
+        let now = Instant::now();
+        let mut alerts = Alerts::default();
+        let _ = alerts.heard(here(vec![seated(1, Doing::Busy)]), now);
+        let acts = alerts.heard(here(vec![seated(1, Doing::Done { message: None })]), now);
+        let [Act::Read(due)] = acts.as_slice() else {
+            panic!("one alert is due: {acts:?}");
+        };
+        let _ = alerts.toggle_mute(&Machine::Local, in_worktree(1));
+        assert!(!alerts.read(&read(due)));
     }
 
     #[test]
@@ -2539,7 +2040,7 @@ mod tests {
         );
 
         let mut muted_remote = NotificationsConfig::default();
-        muted_remote.muted_machines.insert("nixos".to_owned());
+        muted_remote.muted_machines.remotes.insert(nixos());
         let mut remote_alerts = Alerts::with_config(false, muted_remote, Mutes::default());
         let remote = Machine::Remote(nixos());
         assert_eq!(
@@ -2584,7 +2085,7 @@ mod tests {
         let Act::Read(due_done) = &done_acts[0] else {
             unreachable!()
         };
-        let done_alert = Alert::of_with_config(due_done, None, &custom);
+        let done_alert = Alert::of(due_done, None, &custom);
         assert_eq!(done_alert.sound, Some(Sound::Bell));
 
         let perm_heard = cat_alerts.heard(here(vec![seated(1, waits(Wait::Permission, 10))]), now);
@@ -2595,7 +2096,7 @@ mod tests {
         let Act::Read(due_perm) = &perm_acts[0] else {
             unreachable!()
         };
-        let perm_alert = Alert::of_with_config(due_perm, None, &custom);
+        let perm_alert = Alert::of(due_perm, None, &custom);
         assert_eq!(perm_alert.kind, Kind::Permission);
         assert_eq!(perm_alert.sound, None);
     }

@@ -51,6 +51,7 @@ use crate::issue::Repository;
 use crate::log_window::LogCommand;
 use crate::machines::Machine;
 use crate::moonlight;
+use crate::mutes::Within;
 use crate::printed::{self, Printed};
 use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
@@ -2358,7 +2359,7 @@ impl Chain {
             | Offer::Board(_)
             | Offer::Section(_)
             | Offer::ToggleMotion
-            | Offer::ToggleMute
+            | Offer::ToggleMute(_)
             | Offer::Talk(_)
             | Offer::TalkSpeaks
             | Offer::TalkHandsFree
@@ -2801,7 +2802,7 @@ enum Offer<'t> {
     Board(Option<WorktreeId>),
     Section(Showing),
     ToggleMotion,
-    ToggleMute,
+    ToggleMute(Within),
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -3177,7 +3178,25 @@ impl Context {
             {
                 "Hide hidden reviews"
             }
+            Action::ToggleMute => match self.within() {
+                Within::Machine => "Mute machine",
+                Within::Project(_) => "Mute project",
+                Within::Worktree(..) => "Mute worktree",
+            },
             _ => action.name(),
+        }
+    }
+
+    fn within(&self) -> Within {
+        match &self.focus {
+            Focus::Machine => Within::Machine,
+            Focus::Project(target) => Within::Project(target.project.id()),
+            Focus::Worktree { worktree, .. }
+            | Focus::View { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => {
+                Within::Worktree(worktree.place.project.id(), worktree.place.worktree)
+            }
         }
     }
 
@@ -3951,7 +3970,7 @@ impl Context {
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::PauseToasts => Offer::Log(LogCommand::TogglePause),
-            Action::ToggleMute => Offer::ToggleMute,
+            Action::ToggleMute => Offer::ToggleMute(self.within()),
             Action::LogOpen => Offer::Log(LogCommand::Open),
             Action::LogClose => Offer::Log(LogCommand::Close),
             Action::LogYank => Offer::Log(LogCommand::Yank),
@@ -4601,7 +4620,10 @@ pub enum Done {
         worktree: Option<WorktreeId>,
     },
     ToggleMotion,
-    ToggleMute,
+    ToggleMute {
+        on: Machine,
+        within: Within,
+    },
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -5758,7 +5780,10 @@ impl InteractiveMenu {
             }),
             Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::ToggleMotion => InteractiveDid::Closed(Done::ToggleMotion),
-            Offer::ToggleMute => InteractiveDid::Closed(Done::ToggleMute),
+            Offer::ToggleMute(within) => InteractiveDid::Closed(Done::ToggleMute {
+                on: context.machine().clone(),
+                within,
+            }),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),
@@ -14940,6 +14965,35 @@ mod tests {
             closed(menu.key(&char('d'))),
             Done::Shortcut(Shortcut::Dictate)
         );
+    }
+
+    #[test]
+    fn a_mute_names_and_reaches_what_the_menu_was_opened_on() {
+        let machine = Context::of_machine(Machine::Local, Origin::Views);
+        let in_worktree = Within::Worktree(project().id(), WorktreeId::of(1).unwrap());
+        for (context, label, within) in [
+            (machine, "Mute machine", Within::Machine),
+            (
+                session_row(),
+                "Mute project",
+                Within::Project(project().id()),
+            ),
+            (own_view(), "Mute worktree", in_worktree),
+        ] {
+            let on = context.machine().clone();
+            let (menu, _) = stays(opened(context, Some('n')));
+            let lines = text(&menu.lines(40, 14, SpinnerFrame::REST).0);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!(" m  {label}"))),
+                "{lines:?}"
+            );
+            assert_eq!(
+                closed(menu.key(&char('m'))),
+                Done::ToggleMute { on, within }
+            );
+        }
     }
 
     #[test]

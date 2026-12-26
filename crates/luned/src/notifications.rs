@@ -1,15 +1,19 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 use lune_protocol::said::Said;
 use toml::Value;
 
+use crate::Destination;
 use crate::config_file::{OwnerPolicy, config_path, read_config_file};
 
 const CONFIG_WARNINGS_MAX: usize = 16;
 const MUTED_MACHINES_MAX: usize = 256;
 
 const VOLUME_THOUSANDTHS_MAX: u16 = 1_000;
+
+pub const HERE: &str = "local";
 
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 const _: () = assert!(MUTED_MACHINES_MAX > 0);
@@ -70,13 +74,8 @@ impl NotificationVolume {
     }
 
     #[must_use]
-    pub const fn is_default(self) -> bool {
+    pub const fn is_full(self) -> bool {
         self.thousandths == VOLUME_THOUSANDTHS_MAX
-    }
-
-    #[must_use]
-    pub fn as_f64(self) -> f64 {
-        f64::from(self.thousandths) / f64::from(VOLUME_THOUSANDTHS_MAX)
     }
 
     #[must_use]
@@ -112,6 +111,51 @@ impl Default for NotificationVolume {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustomSound {
+    Named(Said),
+    File(PathBuf),
+    InHome(PathBuf),
+}
+
+impl CustomSound {
+    fn parse(said: Said) -> Option<Self> {
+        if let Some(rest) = said.strip_prefix("~/") {
+            return Some(Self::InHome(PathBuf::from(rest)));
+        }
+        if Path::new(said.as_str()).is_absolute() {
+            return Some(Self::File(PathBuf::from(said.as_str())));
+        }
+        (!said.contains('/')).then_some(Self::Named(said))
+    }
+}
+
+impl fmt::Display for CustomSound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(name) => f.write_str(name.as_str()),
+            Self::File(path) => write!(f, "{}", path.display()),
+            Self::InHome(rest) => write!(f, "~/{}", rest.display()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MutedMachines {
+    pub here: bool,
+    pub remotes: BTreeSet<Destination>,
+}
+
+impl MutedMachines {
+    fn mute(&mut self, named: Destination) {
+        if named.as_str() == HERE || named.is_here() {
+            self.here = true;
+        } else {
+            self.remotes.insert(named);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationsConfig {
     pub enabled: bool,
     pub asked: CategoryMode,
@@ -121,9 +165,9 @@ pub struct NotificationsConfig {
     pub wants: CategoryMode,
     pub done: CategoryMode,
     pub error: CategoryMode,
-    pub muted_machines: BTreeSet<String>,
-    pub question_sound: Option<Said>,
-    pub bell_sound: Option<Said>,
+    pub muted_machines: MutedMachines,
+    pub question_sound: Option<CustomSound>,
+    pub bell_sound: Option<CustomSound>,
     pub volume: NotificationVolume,
 }
 
@@ -138,7 +182,7 @@ impl Default for NotificationsConfig {
             wants: CategoryMode::System,
             done: CategoryMode::Silent,
             error: CategoryMode::System,
-            muted_machines: BTreeSet::new(),
+            muted_machines: MutedMachines::default(),
             question_sound: None,
             bell_sound: None,
             volume: NotificationVolume::DEFAULT,
@@ -158,11 +202,6 @@ impl NotificationsConfig {
             NotificationCategory::Done => self.done,
             NotificationCategory::Error => self.error,
         }
-    }
-
-    #[must_use]
-    pub fn is_machine_muted(&self, machine_name: &str) -> bool {
-        self.muted_machines.contains(machine_name)
     }
 }
 
@@ -341,7 +380,7 @@ fn parse_category_into(
     }
 }
 
-fn parse_muted_machines(value: &Value, target: &mut BTreeSet<String>, warnings: &mut Vec<String>) {
+fn parse_muted_machines(value: &Value, target: &mut MutedMachines, warnings: &mut Vec<String>) {
     let Some(items) = value.as_array() else {
         push_warning(
             warnings,
@@ -363,23 +402,22 @@ fn parse_muted_machines(value: &Value, target: &mut BTreeSet<String>, warnings: 
             );
             continue;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            push_warning(
+        match raw.parse::<Destination>() {
+            Ok(named) => target.mute(named),
+            Err(_) => push_warning(
                 warnings,
-                "notifications.muted_machines entries must be non-empty without control characters"
-                    .to_owned(),
-            );
-            continue;
+                format!(
+                    "notifications.muted_machines entries must each be {HERE:?} or an ssh destination"
+                ),
+            ),
         }
-        target.insert(trimmed.to_owned());
     }
 }
 
 fn parse_sound_into(
     key: &str,
     value: &Value,
-    target: &mut Option<Said>,
+    target: &mut Option<CustomSound>,
     warnings: &mut Vec<String>,
 ) {
     let Some(raw) = value.as_str() else {
@@ -398,7 +436,13 @@ fn parse_sound_into(
         );
         return;
     }
-    *target = Some(parsed);
+    match CustomSound::parse(parsed) {
+        Some(sound) => *target = Some(sound),
+        None => push_warning(
+            warnings,
+            format!("notifications.{key} must be a sound's name, an absolute path or one in ~/"),
+        ),
+    }
 }
 
 fn parse_volume(value: &Value) -> Result<NotificationVolume, String> {
@@ -422,10 +466,51 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    fn named(name: &str) -> CustomSound {
+        CustomSound::Named(Said::new(name.to_owned()).expect("a name"))
+    }
+
+    #[test]
+    fn a_sound_is_a_name_or_a_path_that_no_working_directory_changes() {
+        let sound = |raw: &str| {
+            parse_config_toml(&format!("[notifications]\nbell_sound = '{raw}'\n"))
+                .config
+                .bell_sound
+        };
+        assert_eq!(sound("Submarine"), Some(named("Submarine")));
+        assert_eq!(
+            sound("/a/b.wav"),
+            Some(CustomSound::File("/a/b.wav".into()))
+        );
+        assert_eq!(sound("~/b.wav"), Some(CustomSound::InHome("b.wav".into())));
+        for relative in ["a/b.wav", "./b.wav", "../b.wav", "~other/b.wav"] {
+            assert_eq!(sound(relative), None, "{relative}");
+        }
+    }
+
+    #[test]
+    fn this_machine_is_muted_by_any_of_its_names() {
+        let mutes = |name: &str| {
+            parse_config_toml(&format!("[notifications]\nmuted_machines = ['{name}']\n"))
+                .config
+                .muted_machines
+        };
+        let here = MutedMachines {
+            here: true,
+            remotes: BTreeSet::new(),
+        };
+        let uname = rustix::system::uname();
+        let node = uname.nodename().to_string_lossy();
+        for name in [HERE, "localhost", &node] {
+            assert_eq!(mutes(name), here, "{name}");
+        }
+    }
 
     #[test]
     fn missing_or_empty_notifications_section_returns_defaults() {
@@ -444,7 +529,7 @@ mod tests {
         assert_eq!(defaults.wants, CategoryMode::System);
         assert_eq!(defaults.done, CategoryMode::Silent);
         assert_eq!(defaults.error, CategoryMode::System);
-        assert!(defaults.muted_machines.is_empty());
+        assert_eq!(defaults.muted_machines, MutedMachines::default());
         assert_eq!(defaults.question_sound, None);
         assert_eq!(defaults.bell_sound, None);
         assert_eq!(defaults.volume, NotificationVolume::DEFAULT);
@@ -477,14 +562,18 @@ volume = 0.5
         assert_eq!(loaded.config.wants, CategoryMode::Off);
         assert_eq!(loaded.config.done, CategoryMode::System);
         assert_eq!(loaded.config.error, CategoryMode::Off);
-        assert!(loaded.config.is_machine_muted("nixos"));
-        assert!(loaded.config.is_machine_muted("local"));
-        assert!(!loaded.config.is_machine_muted("other"));
         assert_eq!(
-            loaded.config.question_sound.as_deref(),
-            Some("/usr/share/sounds/custom.ogg")
+            loaded.config.muted_machines,
+            MutedMachines {
+                here: true,
+                remotes: BTreeSet::from(["nixos".parse().expect("destination")]),
+            }
         );
-        assert_eq!(loaded.config.bell_sound.as_deref(), Some("Submarine"));
+        assert_eq!(
+            loaded.config.question_sound,
+            Some(CustomSound::File("/usr/share/sounds/custom.ogg".into()))
+        );
+        assert_eq!(loaded.config.bell_sound, Some(named("Submarine")));
         assert_eq!(loaded.config.volume.format_decimal(), "0.5");
         assert_eq!(loaded.config.volume.as_pulseaudio(), 32_768);
     }
@@ -499,7 +588,7 @@ volume = 0.5
 
         let full = parse_config_toml("[notifications]\nvolume = 1\n");
         assert!(full.warnings.is_empty(), "{:?}", full.warnings);
-        assert!(full.config.volume.is_default());
+        assert!(full.config.volume.is_full());
         assert_eq!(full.config.volume.format_decimal(), "1.0");
         assert_eq!(full.config.volume.as_pulseaudio(), 65_536);
 
@@ -532,7 +621,7 @@ enabled = "yes"
 asked = "loud"
 done = "off"
 muted_machines = ["good", "", 42, "bad\nname"]
-question_sound = ""
+question_sound = "sounds/ask.oga"
 bell_sound = "ok-sound"
 unknown_field = true
 "#;
@@ -540,20 +629,23 @@ unknown_field = true
         assert!(loaded.config.enabled);
         assert_eq!(loaded.config.asked, CategoryMode::System);
         assert_eq!(loaded.config.done, CategoryMode::Off);
-        assert!(loaded.config.is_machine_muted("good"));
-        assert_eq!(loaded.config.muted_machines.len(), 1);
+        assert_eq!(
+            loaded.config.muted_machines,
+            MutedMachines {
+                here: false,
+                remotes: BTreeSet::from(["good".parse().expect("destination")]),
+            }
+        );
         assert_eq!(loaded.config.question_sound, None);
-        assert_eq!(loaded.config.bell_sound.as_deref(), Some("ok-sound"));
+        assert_eq!(loaded.config.bell_sound, Some(named("ok-sound")));
         assert_eq!(loaded.warnings.len(), 7, "{:?}", loaded.warnings);
     }
 
     #[test]
     fn warnings_are_bounded_and_do_not_echo_user_values() {
-        use std::fmt::Write as _;
-
         let mut toml = String::from("[notifications]\n");
         for index in 0..(CONFIG_WARNINGS_MAX + 10) {
-            let _ = writeln!(toml, "unknown_{index} = \"secret_value_{index}\"");
+            writeln!(toml, "unknown_{index} = \"secret_value_{index}\"").expect("a string grows");
         }
         let loaded = parse_config_toml(&toml);
         assert_eq!(loaded.warnings.len(), CONFIG_WARNINGS_MAX);
