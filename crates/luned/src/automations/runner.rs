@@ -1,14 +1,16 @@
-use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::projects::Dir;
 
+use crate::core;
 use crate::headless::{self, AgyAnswer};
+use crate::mcp::{EphemeralFile, LaunchInjection, LoadedMcp, PreparedMcp, ProjectName};
 use crate::mux;
 use crate::program::{self, Ran};
 use crate::projects;
@@ -94,6 +96,7 @@ pub fn execute_job(
     trigger: RunTrigger,
     run_id: String,
     started_at: SystemTime,
+    core: &SyncSender<core::Command>,
 ) -> RunOutcome {
     assert_ne!(run_id.trim(), "");
     let harness = job.effective_harness();
@@ -163,9 +166,9 @@ pub fn execute_job(
     };
     let resuming = job.session_mode == SessionMode::Reuse && job.session_id.is_some();
 
-    let (mcp_args, _mcp_guard) = prepare_automation_mcp(harness, job, &run_id);
+    let (mcp_args, _mcp_guard) = prepare_automation_mcp(harness, job, &run_id, &cwd, core);
 
-    let (mut cmd, stdin) = match build_agent_command_with_mcp(
+    let (mut cmd, stdin) = match build_agent_command(
         harness,
         cwd.as_path(),
         &job.prompt,
@@ -289,36 +292,9 @@ pub fn execute_job(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "agent command builder takes per-job launch fields"
-)]
-pub fn build_agent_command(
-    harness: Harness,
-    cwd: &Path,
-    prompt: &str,
-    launch_options: &LaunchOptions,
-    extra_agent_args: &[String],
-    session_mode: SessionMode,
-    session_id: Option<&str>,
-    resuming: bool,
-) -> io::Result<(Command, Stdio)> {
-    build_agent_command_with_mcp(
-        harness,
-        cwd,
-        prompt,
-        launch_options,
-        extra_agent_args,
-        &[],
-        session_mode,
-        session_id,
-        resuming,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "agent command builder takes per-job launch fields plus prepared MCP args"
 )]
-pub fn build_agent_command_with_mcp(
+pub fn build_agent_command(
     harness: Harness,
     cwd: &Path,
     prompt: &str,
@@ -331,6 +307,10 @@ pub fn build_agent_command_with_mcp(
 ) -> io::Result<(Command, Stdio)> {
     assert!(cwd.is_dir());
     assert_eq!(launch_options.validate(harness), Ok(()));
+    assert!(
+        mcp_args.is_empty() || crate::mcp::launch_injection(harness) == LaunchInjection::Supported,
+        "no MCP args are prepared for a harness that takes none"
+    );
     let (mut cmd, stdin) = match harness {
         Harness::ClaudeCode => {
             let mut claude = Command::new(Harness::ClaudeCode.program());
@@ -451,23 +431,26 @@ pub fn build_agent_command_with_mcp(
     Ok((cmd, stdin))
 }
 
-fn mcp_project_name(project: &str) -> Option<&str> {
-    let trimmed = project.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.contains('/') {
-        Path::new(trimmed).file_name().and_then(OsStr::to_str)
-    } else {
-        Some(trimmed)
-    }
+fn project_name(
+    cwd: &Dir,
+    core: &SyncSender<core::Command>,
+) -> Result<Option<ProjectName>, String> {
+    let spot = projects::spot(cwd.as_str())?;
+    let unkept = spot.dir().last().to_owned();
+    let kept = core::ask(core, |answer| core::Command::ProjectHolding {
+        spot,
+        answer,
+    })
+    .ok_or_else(|| "luned's core has stopped".to_owned())??;
+    let name = kept.map_or(unkept, |name| name.as_str().to_owned());
+    Ok(ProjectName::parse(&name).ok())
 }
 
 fn automation_mcp_warnings(
     harness: Harness,
     job_name: &str,
     run_id: &str,
-    prepared: &crate::mcp::PreparedMcp,
+    prepared: &PreparedMcp,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(unsupported) = &prepared.unsupported {
@@ -483,33 +466,37 @@ fn prepare_automation_mcp(
     harness: Harness,
     job: &StoredJob,
     run_id: &str,
-) -> (Vec<String>, Option<crate::mcp::EphemeralFile>) {
+    cwd: &Dir,
+    core: &SyncSender<core::Command>,
+) -> (Vec<String>, Option<EphemeralFile>) {
     if crate::mcp::should_skip_injection(harness, &job.extra_agent_args) {
         return (Vec::new(), None);
     }
-    let launch_id = AUTOMATION_MCP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let project_name =
-        mcp_project_name(&job.project).and_then(|raw| crate::mcp::ProjectName::parse(raw).ok());
     let loaded = crate::mcp::default_config_path()
-        .map_or_else(crate::mcp::LoadedMcp::default, |path| {
-            crate::mcp::load_from(&path)
-        });
+        .map_or_else(LoadedMcp::default, |path| crate::mcp::load_from(&path));
     for warning in &loaded.warnings {
         crate::log::say(&format!("config.toml: {warning}"));
     }
+    let registry = &loaded.registry;
+    let project = if registry.projects.is_empty() {
+        Ok(None)
+    } else {
+        project_name(cwd, core)
+            .map_err(|why| format!("the project whose MCP rules apply is unknown: {why}"))
+    };
+    let launch_id = AUTOMATION_MCP_SEQ.fetch_add(1, Ordering::Relaxed);
     let lookup = |name: &str| std::env::var(name).ok();
-    let prepared = crate::folder::find()
-        .map_err(|error| error.to_string())
-        .and_then(|runtime_dir| {
-            crate::mcp::prepare_from_registry(
-                &loaded.registry,
-                harness,
-                project_name.as_ref(),
-                &runtime_dir,
-                launch_id,
-                &lookup,
-            )
-        });
+    let prepared = project.and_then(|project| {
+        let runtime_dir = crate::folder::find().map_err(|error| error.to_string())?;
+        crate::mcp::prepare_from_registry(
+            registry,
+            harness,
+            project.as_ref(),
+            &runtime_dir,
+            launch_id,
+            &lookup,
+        )
+    });
     match prepared {
         Ok(prepared) => {
             for warning in automation_mcp_warnings(harness, &job.name, run_id, &prepared) {
@@ -605,6 +592,10 @@ mod tests {
         }
     }
 
+    fn unasked_core() -> SyncSender<core::Command> {
+        std::sync::mpsc::sync_channel(1).0
+    }
+
     #[test]
     fn failing_precheck_skips_run_without_spawning_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -620,6 +611,7 @@ mod tests {
             RunTrigger::Manual,
             "run-1".to_owned(),
             SystemTime::UNIX_EPOCH,
+            &unasked_core(),
         );
         assert_eq!(outcome.run.status, RunStatus::SkippedPrecheck);
         assert_eq!(outcome.run.precheck_exit_code, Some(3));
@@ -638,6 +630,7 @@ mod tests {
             RunTrigger::Manual,
             "run-missing".to_owned(),
             SystemTime::UNIX_EPOCH,
+            &unasked_core(),
         );
         assert_eq!(outcome.run.status, RunStatus::Failed);
         assert!(
@@ -660,6 +653,7 @@ mod tests {
                 RunTrigger::Manual,
                 "run-unresolved".to_owned(),
                 SystemTime::UNIX_EPOCH,
+                &unasked_core(),
             );
             assert_eq!(outcome.run.status, RunStatus::Failed);
             assert!(outcome.run.error.as_deref().is_some_and(|e| {
@@ -703,6 +697,7 @@ mod tests {
             "check",
             &options,
             &["--verbose".to_owned()],
+            &[],
             SessionMode::Fresh,
             None,
             false,
@@ -727,6 +722,7 @@ mod tests {
                 permission_mode: Some(PermissionMode::AutoAcceptEdits),
             },
             &[],
+            &[],
             SessionMode::Reuse,
             Some("sess-123"),
             true,
@@ -746,6 +742,7 @@ mod tests {
             "check",
             &options,
             &[],
+            &[],
             SessionMode::Fresh,
             None,
             false,
@@ -764,6 +761,7 @@ mod tests {
             dir.path(),
             "check",
             &options,
+            &[],
             &[],
             SessionMode::Fresh,
             None,
@@ -822,7 +820,7 @@ env = { MISSING_VAR = "${MISSING_VAR}" }
 
         {
             let _guard = prepared_claude.artifact;
-            let (claude_cmd, _) = build_agent_command_with_mcp(
+            let (claude_cmd, _) = build_agent_command(
                 Harness::ClaudeCode,
                 dir.path(),
                 "check",
@@ -860,7 +858,7 @@ env = { MISSING_VAR = "${MISSING_VAR}" }
         )
         .unwrap();
         assert!(prepared_codex.artifact.is_none());
-        let (codex_cmd, _) = build_agent_command_with_mcp(
+        let (codex_cmd, _) = build_agent_command(
             Harness::Codex,
             dir.path(),
             "check",

@@ -6,8 +6,9 @@ use std::thread;
 use lune_waits::eventually;
 use serde_json::{Value, json};
 
-use crate::host::{Host, LUNE, Vars, answered, start};
+use crate::host::{Host, LUNE, Vars, answered, script, start};
 use crate::projects::project;
+use crate::starts::cloned;
 
 const PLANNED: i32 = 3;
 
@@ -155,5 +156,57 @@ fn a_wait_ends_and_names_its_run_where_luned_stops_before_the_run_does() {
         let stderr = String::from_utf8_lossy(&waited.stderr);
         assert_eq!(waited.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains(&id), "{stderr}");
+    });
+}
+
+#[test]
+fn an_automation_in_a_worktree_gets_only_the_mcp_servers_its_project_allows() {
+    let host = Host::new();
+    let vars = host.vars();
+    let home = fs::canonicalize(host.home.path()).unwrap();
+    let given = home.join("given");
+    let given_shown = given.display();
+    script(
+        &host.bin().join("claude"),
+        &format!(
+            "for word in \"$@\"; do\n\
+               if [ \"$last\" = --mcp-config ]; then\n\
+                 {{ printf '%s\\n' \"$word\"; cat \"$word\"; }} > {given_shown}.part\n\
+                 mv {given_shown}.part {given_shown}\n\
+               fi\n\
+               last=\"$word\"\n\
+             done\n\
+             printf 'NO_ACTION\\n'\n"
+        ),
+    );
+    let config = home.join(".config/lune");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[mcp.servers.good]\ncommand = \"good-mcp\"\n\
+         [mcp.servers.kept_out]\ncommand = \"kept-out-mcp\"\n\
+         [mcp.projects.day-job]\ndisable = [\"kept_out\"]\n",
+    )
+    .unwrap();
+    let _luned = start(vars).unwrap();
+    let clone = cloned("work", &[]);
+    let root = fs::canonicalize(&clone.path).unwrap();
+    project(&host, &root, Some("day-job"));
+
+    let worktree = root.join("main").display().to_string();
+    let mut create = vec!["create", "--name", "triage", "--project", &worktree];
+    create.extend(["--prompt", "check", "--preset", "daily", "--at", "09:00"]);
+    done(vars, &[&create[..], &["--paused"]].concat());
+    done(vars, &["run", "triage"]);
+
+    let given = eventually("claude is given an MCP config", || {
+        fs::read_to_string(&given).ok()
+    });
+    let (path, config) = given.split_once('\n').unwrap();
+    let config: Value = serde_json::from_str(config).unwrap();
+    let servers: Vec<&String> = config["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(servers, ["good"]);
+    eventually("the MCP config goes once the run ends", || {
+        (!Path::new(path).exists()).then_some(())
     });
 }

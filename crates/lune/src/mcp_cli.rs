@@ -173,6 +173,15 @@ pub enum Action {
     },
 }
 
+impl Action {
+    const fn validates_servers(&self) -> bool {
+        match self {
+            Self::List { .. } | Self::Add { .. } | Self::Import { .. } | Self::Check { .. } => true,
+            Self::Remove { .. } | Self::Toggle { .. } => false,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct JsonListOutput<'a> {
     project: Option<&'a ProjectName>,
@@ -199,8 +208,7 @@ fn write_preflight_warnings(err: &mut impl io::Write, issues: &[PreflightIssue])
     for issue in issues {
         let target = issue
             .harness
-            .as_deref()
-            .map_or_else(String::new, |harness| format!(" [{harness}]"));
+            .map_or_else(String::new, |harness| format!(" [{}]", harness.program()));
         let _ = writeln!(
             err,
             "warning: {}{target}: {} ({})",
@@ -219,7 +227,10 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
     };
     let claude_json = default_claude_json_path();
     let codex_toml = default_codex_config_path();
-    let daemon_env = daemon_env_for_folder(folder);
+    let daemon_env = action
+        .validates_servers()
+        .then(|| daemon_env_for_folder(folder))
+        .flatten();
     let current_env = |name: &str| std::env::var(name).ok();
     let daemon_lookup = daemon_env
         .as_ref()
@@ -296,10 +307,7 @@ fn execute_with_env(
                 .filter(|issue| {
                     harness_filter.is_none_or(|target| {
                         servers.iter().any(|server| server.name == issue.server)
-                            && issue
-                                .harness
-                                .as_deref()
-                                .is_none_or(|h| h == target.program())
+                            && issue.harness.is_none_or(|harness| harness == target)
                     })
                 })
                 .collect();
@@ -391,7 +399,9 @@ fn execute_with_env(
                 deny: deny_set,
             };
             write_server(config_path, &server_name, &config)?;
-            let report = preflight_server(&server_name, &config, current_env, daemon_env);
+            let defaults = load_from(config_path).registry.defaults;
+            let report =
+                preflight_server(&defaults, &server_name, &config, current_env, daemon_env);
             write_preflight_warnings(err, &report.issues);
             writeln!(
                 out,
@@ -457,6 +467,7 @@ fn execute_with_env(
                 summary.imported_count + summary.skipped_count,
                 summary.records.len()
             );
+            let defaults = load_from(config_path).registry.defaults;
             for record in &summary.records {
                 match record.disposition {
                     ImportDisposition::SkippedExisting => {
@@ -476,6 +487,7 @@ fn execute_with_env(
                             .find(|item| item.name == record.name && item.origin == record.origin)
                         {
                             let report = preflight_server(
+                                &defaults,
                                 &found.name,
                                 &found.config,
                                 current_env,
@@ -512,8 +524,8 @@ fn execute_with_env(
                 current_env,
                 daemon_env,
             );
-            let has_errors = report.has_errors();
             let error_count = report.error_count();
+            let problem_count = loaded.warnings.len();
             if *json {
                 let payload = JsonCheckOutput {
                     project: project_name.as_ref(),
@@ -524,8 +536,8 @@ fn execute_with_env(
                     .map_err(|error| format!("failed to serialize json: {error}"))?;
                 writeln!(out, "{text}").map_err(|error| error.to_string())?;
             } else {
-                for warning in &loaded.warnings {
-                    let _ = writeln!(err, "warning: config.toml: {warning}");
+                for problem in &loaded.warnings {
+                    let _ = writeln!(err, "error: config.toml: {problem}");
                 }
                 if report.server_count == 0 && loaded.warnings.is_empty() {
                     writeln!(out, "no MCP servers configured")
@@ -536,7 +548,7 @@ fn execute_with_env(
                             PreflightSeverity::Error => "error",
                             PreflightSeverity::Warning => "warn",
                         };
-                        let target = issue.harness.as_deref().unwrap_or("all");
+                        let target = issue.harness.map_or("all", Harness::program);
                         writeln!(
                             out,
                             "{level}\t{}\t{target}\t{} ({})",
@@ -559,10 +571,13 @@ fn execute_with_env(
                     .map_err(|error| error.to_string())?;
                 }
             }
-            if has_errors {
-                return Err(format!("{error_count} MCP pre-flight error(s) found"));
+            match (problem_count, error_count) {
+                (0, 0) => Ok(()),
+                (0, _) => Err(format!("{error_count} MCP pre-flight error(s) found")),
+                (_, _) => Err(format!(
+                    "{problem_count} config.toml problem(s) and {error_count} MCP pre-flight error(s) found"
+                )),
             }
-            Ok(())
         }
     }
 }
@@ -935,5 +950,68 @@ mod tests {
         )
         .unwrap();
         assert!(String::from_utf8(out).unwrap().contains("0 error(s)"));
+    }
+
+    #[test]
+    fn check_fails_on_a_config_that_drops_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        for (config, said) in [
+            ("[mcp.servers.github\n", "it did not parse"),
+            (
+                "[mcp.servers.github]\nargs = [\"-y\"]\n",
+                "mcp.servers.github",
+            ),
+        ] {
+            fs::write(&config_path, config).unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let checked = execute(
+                &Action::Check {
+                    project: None,
+                    json: false,
+                },
+                &config_path,
+                None,
+                None,
+                &mut out,
+                &mut err,
+            );
+            let why = checked.expect_err("a dropped server fails the check");
+            assert!(why.contains("1 config.toml problem(s)"), "{why}");
+            let stderr = String::from_utf8(err).unwrap();
+            assert!(stderr.contains(said), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn add_warns_only_of_harnesses_the_defaults_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        fs::write(
+            &config_path,
+            "[mcp.defaults]\ndeny_harnesses = [\"codex\"]\n",
+        )
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        execute(
+            &Action::Add {
+                name: "my.dotted".to_owned(),
+                command: Some("npx".to_owned()),
+                arg: Vec::new(),
+                env: Vec::new(),
+                url: None,
+                header: Vec::new(),
+                allow: Vec::new(),
+                deny: Vec::new(),
+                disabled: false,
+            },
+            &config_path,
+            None,
+            None,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(err).unwrap(), "");
     }
 }

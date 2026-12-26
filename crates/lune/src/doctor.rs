@@ -112,7 +112,7 @@ fn collect(folder: &Path) -> Vec<Check> {
             "not found in PATH (optional agent harness)",
         ));
     }
-    let (luned_check, daemon_pid) = check_luned_with_pid(folder);
+    let (luned_check, daemon_pid) = check_luned(folder);
     checks.push(luned_check);
     checks.push(check_mux(folder));
     checks.push(check_mcp(daemon_pid));
@@ -176,12 +176,7 @@ fn probe_gh_auth(timeout: Duration) -> Check {
     }
 }
 
-#[cfg(test)]
-fn check_luned(folder: &Path) -> Check {
-    check_luned_with_pid(folder).0
-}
-
-fn check_luned_with_pid(folder: &Path) -> (Check, Option<u32>) {
+fn check_luned(folder: &Path) -> (Check, Option<u32>) {
     let tasks = luned::tasks::shared();
     match tasks.block_on(daemon::info(folder)) {
         Ok(info) => {
@@ -245,12 +240,20 @@ fn check_mcp_with(
     };
     let loaded = load_from(path);
     let report = preflight_registry(&loaded.registry, None, current_env, daemon_env);
-    if report.has_errors() {
-        let details: Vec<String> = report
+    let of_severity = |severity: PreflightSeverity| {
+        report
             .issues
             .iter()
-            .filter(|issue| issue.severity == PreflightSeverity::Error)
+            .filter(move |issue| issue.severity == severity)
             .map(|issue| format!("{}: {} ({})", issue.server, issue.message, issue.hint))
+    };
+    let unapplied = loaded
+        .warnings
+        .iter()
+        .map(|warning| format!("config.toml: {warning}"));
+    if report.has_errors() {
+        let details: Vec<String> = of_severity(PreflightSeverity::Error)
+            .chain(unapplied)
             .collect();
         return Check::new(
             "mcp",
@@ -263,19 +266,10 @@ fn check_mcp_with(
             ),
         );
     }
-    if !loaded.warnings.is_empty() || report.warning_count() > 0 {
-        let mut details: Vec<String> = loaded
-            .warnings
-            .iter()
-            .map(|warning| format!("config.toml: {warning}"))
-            .collect();
-        details.extend(
-            report
-                .issues
-                .iter()
-                .filter(|issue| issue.severity == PreflightSeverity::Warning)
-                .map(|issue| format!("{}: {} ({})", issue.server, issue.message, issue.hint)),
-        );
+    let details: Vec<String> = unapplied
+        .chain(of_severity(PreflightSeverity::Warning))
+        .collect();
+    if !details.is_empty() {
         return Check::new("mcp", Status::Warn, details.join("; "));
     }
     if report.server_count == 0 {
@@ -464,7 +458,7 @@ mod tests {
     fn read_only_socket_checks_report_stopped_without_spawning() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("lune");
-        let luned_check = check_luned(&missing);
+        let (luned_check, _) = check_luned(&missing);
         assert_eq!(luned_check.status, Status::Warn, "{luned_check:?}");
         assert!(
             luned_check.detail.contains("not running"),
@@ -569,6 +563,18 @@ mod tests {
         assert_eq!(failed.status, Status::Fail, "{failed:?}");
         assert!(failed.detail.contains("GITHUB_TOKEN"), "{failed:?}");
         assert!(failed.detail.contains("export GITHUB_TOKEN"), "{failed:?}");
+
+        let dropped_path = dir.path().join("dropped.toml");
+        fs::write(
+            &dropped_path,
+            "[mcp.servers.github]\ncommand = \"npx\"\nargs = [\"${GITHUB_TOKEN}\"]\n\
+             [mcp.servers.dropped]\nargs = [\"alone\"]\n",
+        )
+        .expect("write config");
+        let both = check_mcp_with(Some(&dropped_path), &empty_env, None);
+        assert_eq!(both.status, Status::Fail, "{both:?}");
+        assert!(both.detail.contains("GITHUB_TOKEN"), "{both:?}");
+        assert!(both.detail.contains("mcp.servers.dropped"), "{both:?}");
 
         let daemon_drift = check_mcp_with(Some(&config_path), &ok_env, Some(&empty_env));
         assert_eq!(daemon_drift.status, Status::Fail, "{daemon_drift:?}");

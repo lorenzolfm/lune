@@ -566,11 +566,26 @@ pub enum PreflightSeverity {
     Warning,
 }
 
+#[expect(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands a serialize_with function a reference to its field"
+)]
+fn serialize_harness<S: Serializer>(
+    harness: &Option<Harness>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    harness.map(Harness::program).serialize(serializer)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PreflightIssue {
     pub server: ServerName,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_harness"
+    )]
+    pub harness: Option<Harness>,
     pub severity: PreflightSeverity,
     pub message: String,
     pub hint: String,
@@ -1345,40 +1360,25 @@ impl McpRegistry {
         name: &ServerName,
         project: Option<&ProjectName>,
     ) -> Vec<(Harness, &'static str)> {
-        let Some(server) = self.servers.get(name) else {
+        let allowed_by_server = self
+            .servers
+            .get(name)
+            .is_some_and(|server| server.allow.is_some());
+        let allowed_by_project = project
+            .and_then(|project_name| self.projects.get(project_name))
+            .and_then(|rules| rules.servers.get(name))
+            .is_some_and(|server_override| server_override.allow.is_some());
+        if self.defaults.allow_harnesses.is_none() && !allowed_by_server && !allowed_by_project {
             return Vec::new();
-        };
-        if !self.base_enabled_for(name, project) {
-            return Vec::new();
         }
-        let mut allow = server.allow;
-        let mut deny = server.deny;
-        if let Some(rules) = project.and_then(|project_name| self.projects.get(project_name))
-            && let Some(server_override) = rules.servers.get(name)
-        {
-            if let Some(override_allow) = server_override.allow {
-                allow = Some(override_allow);
-            }
-            if let Some(override_deny) = server_override.deny {
-                deny = override_deny;
-            }
-        }
-        let mut matched = Vec::new();
-        for harness in Harness::ALL {
-            let LaunchInjection::Unsupported { why } = launch_injection(harness) else {
-                continue;
-            };
-            let explicit_global = self
-                .defaults
-                .allow_harnesses
-                .is_some_and(|set| set.contains(harness));
-            let explicit_server = allow.is_some_and(|set| set.contains(harness));
-            let denied = self.defaults.deny_harnesses.contains(harness) || deny.contains(harness);
-            if (explicit_global || explicit_server) && !denied {
-                matched.push((harness, why));
-            }
-        }
-        matched
+        Harness::ALL
+            .into_iter()
+            .filter(|&harness| self.server_targets_harness(name, harness, project))
+            .filter_map(|harness| match launch_injection(harness) {
+                LaunchInjection::Supported => None,
+                LaunchInjection::Unsupported { why } => Some((harness, why)),
+            })
+            .collect()
     }
 }
 
@@ -1801,7 +1801,7 @@ pub fn preflight_registry(
         for (harness, why) in registry.explicit_unsupported_harnesses(&server.name, project) {
             report.issues.push(PreflightIssue {
                 server: server.name.clone(),
-                harness: Some(harness.program().to_owned()),
+                harness: Some(harness),
                 severity: PreflightSeverity::Warning,
                 message: format!(
                     "{} does not support per-launch MCP injection",
@@ -1823,15 +1823,15 @@ pub fn preflight_registry(
                 hint: "fix the ${ENV_VAR} placeholder in config.toml".to_owned(),
             });
         }
-        let mut current_has_missing = false;
-        let mut daemon_has_missing = false;
+        let mut missing_in_shell = false;
+        let mut missing_in_daemon = false;
         for var_name in &vars {
             let in_current = current_env(var_name).is_some();
             let in_daemon = daemon_env.map(|lookup| lookup(var_name).is_some());
             match (in_current, in_daemon) {
                 (true, None | Some(true)) => {}
                 (true, Some(false)) => {
-                    daemon_has_missing = true;
+                    missing_in_daemon = true;
                     report.issues.push(PreflightIssue {
                         server: server.name.clone(),
                         harness: None,
@@ -1843,7 +1843,7 @@ pub fn preflight_registry(
                     });
                 }
                 (false, Some(true)) => {
-                    current_has_missing = true;
+                    missing_in_shell = true;
                     report.issues.push(PreflightIssue {
                         server: server.name.clone(),
                         harness: None,
@@ -1857,8 +1857,8 @@ pub fn preflight_registry(
                     });
                 }
                 (false, Some(false)) => {
-                    current_has_missing = true;
-                    daemon_has_missing = true;
+                    missing_in_shell = true;
+                    missing_in_daemon = true;
                     report.issues.push(PreflightIssue {
                         server: server.name.clone(),
                         harness: None,
@@ -1870,7 +1870,7 @@ pub fn preflight_registry(
                     });
                 }
                 (false, None) => {
-                    current_has_missing = true;
+                    missing_in_shell = true;
                     report.issues.push(PreflightIssue {
                         server: server.name.clone(),
                         harness: None,
@@ -1881,61 +1881,112 @@ pub fn preflight_registry(
                 }
             }
         }
-        if server.harnesses.contains(Harness::ClaudeCode) && syntax_errors.is_empty() {
-            let mut reported_expansion: Option<String> = None;
-            if !current_has_missing
-                && let Err(why) = expand_transport(&server.transport, current_env)
-            {
-                reported_expansion = Some(why.clone());
-                report.issues.push(PreflightIssue {
-                    server: server.name.clone(),
-                    harness: Some(Harness::ClaudeCode.program().to_owned()),
-                    severity: PreflightSeverity::Error,
-                    message: why,
-                    hint: "check the server command, URL, and expanded values in config.toml"
-                        .to_owned(),
-                });
+        for harness in Harness::ALL {
+            if !server.harnesses.contains(harness) {
+                continue;
             }
-            if !daemon_has_missing
-                && let Some(daemon_lookup) = daemon_env
-                && let Err(why) = expand_transport(&server.transport, &daemon_lookup)
-                && reported_expansion.as_deref() != Some(why.as_str())
-            {
+            let incompatible = match harness {
+                Harness::Codex => codex_compatibility_issues(&server.name, &server.transport),
+                Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => Vec::new(),
+            };
+            let refuses_any_env = !incompatible.is_empty() || !syntax_errors.is_empty();
+            for (message, hint) in incompatible {
                 report.issues.push(PreflightIssue {
                     server: server.name.clone(),
-                    harness: Some(Harness::ClaudeCode.program().to_owned()),
-                    severity: PreflightSeverity::Error,
-                    message: format!("in running luned: {why}"),
-                    hint: "check the environment variables in running luned and restart it"
-                        .to_owned(),
-                });
-            }
-        }
-        if server.harnesses.contains(Harness::Codex) {
-            for (message, hint) in codex_compatibility_issues(&server.name, &server.transport) {
-                report.issues.push(PreflightIssue {
-                    server: server.name.clone(),
-                    harness: Some(Harness::Codex.program().to_owned()),
+                    harness: Some(harness),
                     severity: PreflightSeverity::Error,
                     message,
                     hint,
                 });
             }
+            if refuses_any_env {
+                continue;
+            }
+            let in_shell = if missing_in_shell {
+                None
+            } else {
+                launch_refusal(harness, &server.name, &server.transport, current_env)
+            };
+            let in_daemon = daemon_env
+                .filter(|_| !missing_in_daemon)
+                .and_then(|lookup| {
+                    launch_refusal(harness, &server.name, &server.transport, &lookup)
+                });
+            report.issues.extend(
+                refusal_issues(in_shell, in_daemon, daemon_env.is_some())
+                    .into_iter()
+                    .map(|(severity, message, hint)| PreflightIssue {
+                        server: server.name.clone(),
+                        harness: Some(harness),
+                        severity,
+                        message,
+                        hint: hint.to_owned(),
+                    }),
+            );
         }
     }
     assert!(report.enabled_count <= report.server_count);
     report
 }
 
+fn launch_refusal(
+    harness: Harness,
+    name: &ServerName,
+    transport: &McpTransport,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    match harness {
+        Harness::ClaudeCode => expand_transport(transport, lookup).err(),
+        Harness::Codex => prepare_codex_server(name, transport, lookup).err(),
+        Harness::Pi | Harness::Antigravity => None,
+    }
+}
+
+fn refusal_issues(
+    in_shell: Option<String>,
+    in_daemon: Option<String>,
+    daemon_checked: bool,
+) -> Vec<(PreflightSeverity, String, &'static str)> {
+    assert!(daemon_checked || in_daemon.is_none());
+    if let Some(why) = &in_shell
+        && (!daemon_checked || in_daemon.as_ref() == Some(why))
+    {
+        return vec![(
+            PreflightSeverity::Error,
+            why.clone(),
+            "check the server command, URL, and expanded values in config.toml",
+        )];
+    }
+    let shell_alone = in_shell.map(|why| {
+        (
+            PreflightSeverity::Warning,
+            format!("in this shell: {why}"),
+            "check the environment variables in this shell before luned restarts from it",
+        )
+    });
+    let running = in_daemon.map(|why| {
+        (
+            PreflightSeverity::Error,
+            format!("in running luned: {why}"),
+            "check the environment variables in running luned and restart it",
+        )
+    });
+    shell_alone.into_iter().chain(running).collect()
+}
+
 #[must_use]
 pub fn preflight_server(
+    defaults: &McpDefaults,
     name: &ServerName,
     config: &McpServerConfig,
     current_env: &impl Fn(&str) -> Option<String>,
     daemon_env: Option<&EnvLookup<'_>>,
 ) -> PreflightReport {
-    let mut registry = McpRegistry::default();
-    registry.servers.insert(name.clone(), config.clone());
+    let registry = McpRegistry {
+        defaults: defaults.clone(),
+        servers: BTreeMap::from([(name.clone(), config.clone())]),
+        projects: BTreeMap::new(),
+    };
     preflight_registry(&registry, None, current_env, daemon_env)
 }
 
@@ -3437,12 +3488,12 @@ allow = ["pi"]
         }));
         assert!(report.issues.iter().any(|issue| {
             issue.server == server_name("my.dotted")
-                && issue.harness.as_deref() == Some("codex")
+                && issue.harness == Some(Harness::Codex)
                 && issue.message.contains("'.'")
         }));
         assert!(report.issues.iter().any(|issue| {
             issue.server == server_name("my.dotted")
-                && issue.harness.as_deref() == Some("codex")
+                && issue.harness == Some(Harness::Codex)
                 && issue.message.contains("API_KEY")
         }));
         assert!(report.issues.iter().any(|issue| {
@@ -3453,13 +3504,13 @@ allow = ["pi"]
         }));
         assert!(report.issues.iter().any(|issue| {
             issue.server == server_name("remote")
-                && issue.harness.as_deref() == Some("codex")
+                && issue.harness == Some(Harness::Codex)
                 && issue.message.contains("X-Custom")
         }));
         assert!(report.issues.iter().any(|issue| {
             issue.server == server_name("pi_only")
                 && issue.severity == PreflightSeverity::Warning
-                && issue.harness.as_deref() == Some("pi")
+                && issue.harness == Some(Harness::Pi)
         }));
         assert!(
             !report
@@ -3474,6 +3525,61 @@ allow = ["pi"]
             env_map.lookup("SECRET_KEY").as_deref(),
             Some("do-not-leak-me")
         );
+    }
+
+    #[test]
+    fn preflight_refuses_what_a_launch_refuses_and_only_warns_of_this_shell_alone() {
+        let loaded = parse(
+            r#"
+[mcp.servers.tool]
+command = "${TOOL}"
+allow = ["codex"]
+"#,
+        );
+        let set = |_: &str| Some("tool-mcp".to_owned());
+        let blank = |_: &str| Some(String::new());
+        let severities = |shell: &EnvLookup<'_>, daemon: Option<&EnvLookup<'_>>| {
+            let report = preflight_registry(&loaded.registry, None, &shell, daemon);
+            report
+                .issues
+                .into_iter()
+                .map(|issue| (issue.harness, issue.severity))
+                .collect::<Vec<_>>()
+        };
+        let codex = Some(Harness::Codex);
+        let refused = [(codex, PreflightSeverity::Error)];
+        assert_eq!(severities(&set, Some(&set)), []);
+        assert_eq!(severities(&blank, None), refused);
+        assert_eq!(severities(&blank, Some(&blank)), refused);
+        assert_eq!(severities(&set, Some(&blank)), refused);
+        assert_eq!(
+            severities(&blank, Some(&set)),
+            [(codex, PreflightSeverity::Warning)]
+        );
+    }
+
+    #[test]
+    fn preflight_names_an_unsupported_harness_only_where_a_server_is_sent_to_it() {
+        let loaded = parse(
+            r#"
+[mcp.defaults]
+allow_harnesses = ["claude", "pi"]
+
+[mcp.servers.claude_only]
+command = "npx"
+allow = ["claude"]
+
+[mcp.servers.both]
+command = "npx"
+"#,
+        );
+        let report = preflight_registry(&loaded.registry, None, &|_: &str| None, None);
+        let named: Vec<_> = report
+            .issues
+            .iter()
+            .map(|issue| (issue.server.as_str(), issue.harness))
+            .collect();
+        assert_eq!(named, [("both", Some(Harness::Pi))]);
     }
 
     #[test]

@@ -103,6 +103,7 @@ lune mcp add <name> [--command <cmd>] [--arg <arg>...] [--env <KEY=VAL>...] [--u
 lune mcp remove <name>
 lune mcp toggle <name> [--project <name>] [--enable|--disable]
 lune mcp import [--from <claude|codex|all>] [--dry-run] [--overwrite]
+lune mcp check [--project <name>] [--json]
 lune terminate [--yes <plan>]
 lune info
 lune doctor
@@ -368,9 +369,12 @@ lune update [--mux]
   shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `doctor` checks external tools (`git`, `gh`, `gh auth status`, `zoxide`, `eza`,
   and agent harnesses) and reports `luned` and `lune-mux` socket readiness
-  read-only without starting either daemon, exiting 1 only when `git` fails or
-  a socket does: one that does not answer, or whose program is too new for this
-  lune. A daemon that does not run, or an older one, is a warning.
+  read-only without starting either daemon. It also checks the MCP servers in
+  `config.toml`. It exits 1 only when `git` fails, an enabled MCP server cannot
+  be launched, or a socket fails: one that does not answer, or whose program is
+  too new for this lune. A daemon that does not run, or an older one, is a
+  warning, and so is an entry of `config.toml` that lune cannot use, on which
+  `lune mcp check` exits 1.
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
