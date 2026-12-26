@@ -82,14 +82,9 @@ impl Seen {
         );
         let cursor = style.cursor();
         for (at, line) in tail.iter().enumerate().skip(live).rev() {
-            if let Some((indent, chosen)) = cursor_on(line, cursor) {
-                let seen = match style {
-                    PromptStyle::Claude => menu_at(tail, at, indent, chosen),
-                    PromptStyle::Codex => match codex_menu_at(tail, at, indent, chosen) {
-                        Some(seen) => seen,
-                        None => continue,
-                    },
-                };
+            if let Some((indent, chosen)) = cursor_on(line, cursor)
+                && let Some(seen) = menu_at(tail, at, indent, chosen, style)
+            {
                 return seen;
             }
         }
@@ -154,118 +149,99 @@ impl Choices {
     }
 }
 
-fn menu_at(tail: &[&str], at: usize, indent: usize, chosen: &str) -> Seen {
-    assert!(at < tail.len(), "the cursor is on a line of the screen");
-    let sibling = indent + CURSOR_WIDTH;
-    let mut above = Vec::new();
-    let mut first = at;
-    for (on, line) in tail[..at].iter().enumerate().rev() {
+fn scan_siblings<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+    sibling: usize,
+    mut accept: impl FnMut(&'a str) -> Option<&'a str>,
+) -> (Vec<&'a str>, Option<usize>) {
+    let mut found = Vec::new();
+    let mut last = None;
+    for (on, line) in lines {
         match row(line, sibling) {
-            Row::Choice(label) => {
-                above.push(label);
-                first = on;
+            Row::Choice(text) => {
+                let Some(label) = accept(text) else {
+                    break;
+                };
+                found.push(label);
+                last = Some(on);
             }
             Row::Under => {}
             Row::Apart => break,
         }
     }
-    let mut below = Vec::new();
-    for line in &tail[at + 1..] {
-        match row(line, sibling) {
-            Row::Choice(label) => below.push(label),
-            Row::Under => {}
-            Row::Apart => break,
-        }
-    }
-    if above.is_empty() && below.is_empty() {
-        return Seen::Alone(chosen.to_owned());
-    }
-    let shown = above.iter().rev().chain([&chosen]).chain(below.iter());
-    let labels: Vec<String> = shown
-        .enumerate()
-        .map(|(index, label)| unnumbered(index, label))
-        .collect();
-    assert_eq!(labels.len(), above.len() + 1 + below.len());
-    if labels.len() > CHOICES_MAX {
-        return Seen::TooMany(labels.len());
-    }
-    let asked = tail[..first]
-        .iter()
-        .map(|line| (*line).to_owned())
-        .collect();
-    let choices = Choices {
-        labels,
-        at: above.len(),
-        asked,
-    };
-    assert!(
-        choices.labels.len() >= 2,
-        "a menu offers a choice besides the cursor's"
-    );
-    assert!(
-        choices.at < choices.labels.len(),
-        "the cursor is on one of the choices"
-    );
-    Seen::Menu(choices)
+    (found, last)
 }
 
-fn codex_menu_at(tail: &[&str], at: usize, indent: usize, chosen: &str) -> Option<Seen> {
+fn menu_at(
+    tail: &[&str],
+    at: usize,
+    indent: usize,
+    chosen: &str,
+    style: PromptStyle,
+) -> Option<Seen> {
     assert!(at < tail.len(), "the cursor is on a line of the screen");
-    let (chosen_number, chosen_label) = numbered_choice(chosen)?;
     let sibling = indent + CURSOR_WIDTH;
-    let mut above: Vec<&str> = Vec::new();
-    let mut first = at;
-    let mut expected_above = chosen_number - 1;
-    for (on, line) in tail[..at].iter().enumerate().rev() {
-        if expected_above == 0 {
-            break;
+    let (above, first, chosen_label, below) = match style {
+        PromptStyle::Claude => {
+            let (above, topmost) =
+                scan_siblings(tail[..at].iter().copied().enumerate().rev(), sibling, Some);
+            let (below, _) =
+                scan_siblings(tail[at + 1..].iter().copied().enumerate(), sibling, Some);
+            (above, topmost.unwrap_or(at), chosen, below)
         }
-        match row(line, sibling) {
-            Row::Choice(text) => {
-                let Some((number, label)) = numbered_choice(text) else {
-                    break;
-                };
-                if number != expected_above {
-                    break;
-                }
-                above.push(label);
-                first = on;
-                expected_above -= 1;
+        PromptStyle::Codex => {
+            let (chosen_number, chosen_label) = numbered_choice(chosen)?;
+            let mut expected_above = chosen_number - 1;
+            let (above, topmost) = scan_siblings(
+                tail[..at].iter().copied().enumerate().rev(),
+                sibling,
+                |text| {
+                    if expected_above == 0 {
+                        return None;
+                    }
+                    let (number, label) = numbered_choice(text)?;
+                    (number == expected_above).then(|| {
+                        expected_above -= 1;
+                        label
+                    })
+                },
+            );
+            if expected_above != 0 {
+                return None;
             }
-            Row::Under => {}
-            Row::Apart => break,
+            let mut expected_below = chosen_number.checked_add(1);
+            let (below, _) = scan_siblings(
+                tail[at + 1..].iter().copied().enumerate(),
+                sibling,
+                |text| {
+                    let expected = expected_below?;
+                    let (number, label) = numbered_choice(text)?;
+                    (number == expected).then(|| {
+                        expected_below = expected.checked_add(1);
+                        label
+                    })
+                },
+            );
+            (above, topmost.unwrap_or(at), chosen_label, below)
         }
-    }
-    if expected_above != 0 {
-        return None;
-    }
-    let mut below: Vec<&str> = Vec::new();
-    let mut expected_below = chosen_number + 1;
-    for line in &tail[at + 1..] {
-        match row(line, sibling) {
-            Row::Choice(text) => {
-                let Some((number, label)) = numbered_choice(text) else {
-                    break;
-                };
-                if number != expected_below {
-                    break;
-                }
-                below.push(label);
-                expected_below += 1;
-            }
-            Row::Under => {}
-            Row::Apart => break,
-        }
-    }
+    };
     if above.is_empty() && below.is_empty() {
-        return None;
+        return match style {
+            PromptStyle::Claude => Some(Seen::Alone(chosen.to_owned())),
+            PromptStyle::Codex => None,
+        };
     }
-    let labels: Vec<String> = above
+    let shown = above
         .iter()
         .rev()
         .chain([&chosen_label])
-        .chain(below.iter())
-        .map(|label| (*label).to_owned())
+        .chain(below.iter());
+    let labels: Vec<String> = shown
+        .enumerate()
+        .map(|(index, label)| match style {
+            PromptStyle::Claude => unnumbered(index, label),
+            PromptStyle::Codex => (*label).to_owned(),
+        })
         .collect();
     assert_eq!(labels.len(), above.len() + 1 + below.len());
     if labels.len() > CHOICES_MAX {
@@ -900,6 +876,70 @@ mod tests {
         assert_eq!(
             detect_trust_prompt_text("+ const s = \"Yes, I trust this folder\";"),
             None
+        );
+    }
+
+    #[test]
+    fn codex_menu_enforces_choices_max_boundary() {
+        let numbered = |count: usize| {
+            let rest = (2..=count).map(|number| format!("   {number}. Option {number}\n"));
+            format!(" Pick one\n › 1. Option 1\n{}", rest.collect::<String>())
+        };
+        let Seen::Menu(choices) = Seen::of_style(&numbered(CHOICES_MAX), PromptStyle::Codex) else {
+            panic!("codex menu at CHOICES_MAX should parse as a menu");
+        };
+        assert_eq!(choices.labels().len(), CHOICES_MAX);
+        assert_eq!(choices.at(), 0);
+        assert_eq!(
+            Seen::of_style(&numbered(CHOICES_MAX + 1), PromptStyle::Codex),
+            Seen::TooMany(CHOICES_MAX + 1)
+        );
+    }
+
+    #[test]
+    fn codex_non_consecutive_cursors_fall_back_to_earlier_menu_or_words() {
+        let fallback_from_orphan =
+            " Run command?\n › 1. Yes, proceed\n   2. No, cancel\n\n › 2. Orphan line\n";
+        assert_eq!(
+            Seen::of_style(fallback_from_orphan, PromptStyle::Codex),
+            Seen::Menu(Choices {
+                labels: vec!["Yes, proceed".to_owned(), "No, cancel".to_owned()],
+                at: 0,
+                asked: vec![" Run command?".to_owned()],
+            })
+        );
+
+        let fallback_from_singleton =
+            " Run command?\n › 1. Yes, proceed\n   2. No, cancel\n\n › 1. Standalone item\n";
+        assert_eq!(
+            Seen::of_style(fallback_from_singleton, PromptStyle::Codex),
+            Seen::Menu(Choices {
+                labels: vec!["Yes, proceed".to_owned(), "No, cancel".to_owned()],
+                at: 0,
+                asked: vec![" Run command?".to_owned()],
+            })
+        );
+
+        let missing_above = " Pick one\n   1. First\n › 3. Skipped\n";
+        assert_eq!(
+            Seen::of_style(missing_above, PromptStyle::Codex),
+            Seen::Words
+        );
+
+        let missing_below = " Pick one\n › 1. First\n   3. Skipped\n";
+        assert_eq!(
+            Seen::of_style(missing_below, PromptStyle::Codex),
+            Seen::Words
+        );
+
+        let stops_at_gap = " Pick one\n › 1. First\n   2. Second\n   4. Skipped\n";
+        assert_eq!(
+            Seen::of_style(stops_at_gap, PromptStyle::Codex),
+            Seen::Menu(Choices {
+                labels: vec!["First".to_owned(), "Second".to_owned()],
+                at: 0,
+                asked: vec![" Pick one".to_owned()],
+            })
         );
     }
 }
