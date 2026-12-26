@@ -14599,8 +14599,7 @@ mod tests {
         let mut wt_row = fix_worktree_row();
         wt_row.flow = Some(Box::new(lune_domain::rows::FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,

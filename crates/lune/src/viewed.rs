@@ -4565,10 +4565,17 @@ impl Viewed {
     #[must_use]
     pub fn board_cadence(&self) -> Cadence {
         let mut cadence = Cadence::default();
-        for pane in self.layout.boards.values() {
-            cadence.merge(pane.cadence());
+        for (view, _) in self.layout.drawn() {
+            if let Some(pane) = self.layout.boards.get(&view.id) {
+                cadence.merge(pane.cadence());
+            }
         }
         cadence
+    }
+
+    #[must_use]
+    pub fn drags_card(&self) -> bool {
+        self.layout.boards.values().any(BoardPane::is_dragging)
     }
 
     pub fn show_board(&mut self, board: &Arc<Board>) {

@@ -652,22 +652,21 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     );
     let running = flow_in(&owned.host, &first);
     let land = api::FlowStageKind::Land.into();
-    assert_eq!(
-        (running.stage_kind, running.start_place),
-        (Some(land), None)
-    );
-    let place = running.landing_place.expect("a landing flow has its place");
+    assert_eq!(running.stage_kind, Some(land));
+    let Some(api::flow_summary::Place::LandingPlace(place)) = running.place else {
+        panic!("a landing flow has its place: {:?}", running.place);
+    };
     let holds = api::FlowLandingTurn::Holds.into();
     assert_eq!(
         (place.line.as_str(), place.number, place.turn),
         ("owner/repo", 1, holds)
     );
     let waiting = flow_in(&owned.host, &second);
+    let first_to_start = api::flow_summary::Place::StartPlace(1);
     assert_eq!(
-        (waiting.stage_kind, waiting.start_place),
-        (Some(land), Some(1))
+        (waiting.stage_kind, waiting.place),
+        (Some(land), Some(first_to_start))
     );
-    assert_eq!(waiting.landing_place, None, "it has not started");
 
     said(&lune(&owned.host, &first, &["flow", "abort"]));
     ready(&second);

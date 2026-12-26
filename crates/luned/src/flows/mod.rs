@@ -25,11 +25,11 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome,
     DependencySummary, Effort, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
-    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
-    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff,
-    HarnessSwitch, LandHold, LandHoldChange, LandingPlace, LateView, MergeMethod, MergeOutcome,
-    MoveTo, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason,
-    PullNamed, RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
+    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPlace,
+    FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid,
+    Handoff, HarnessSwitch, LandHold, LandHoldChange, LateView, MergeMethod, MergeOutcome, MoveTo,
+    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed,
+    RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
     ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember,
     StartGate, StartTerms, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid,
     StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for,
@@ -6666,8 +6666,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         start_after: summary.start_after.as_ref().map(DependencySummary::to_api),
         land_after: summary.land_after.as_ref().map(DependencySummary::to_api),
         stage_kind: Some(summary.stage_kind.to_api().into()),
-        landing_place: summary.landing_place.as_ref().map(LandingPlace::to_api),
-        start_place: summary.start_place.map(NonZeroU32::get),
+        place: summary.place.as_ref().map(FlowPlace::to_api),
     }
 }
 

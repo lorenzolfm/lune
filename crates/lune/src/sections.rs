@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{DependencySummary, FlowStageKind, FlowStatus, FlowTitle, LandingPlace};
+use lune_domain::flows::{DependencySummary, FlowPlace, FlowStageKind, FlowStatus, FlowTitle};
 use lune_domain::projects::{Dir, PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::review_watch::{CycleStepReady, WatchedReviewRowState};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
@@ -1359,8 +1359,7 @@ pub struct FlowEntry {
     pub folder: Dir,
     pub stage_kind: Option<FlowStageKind>,
     pub reviews: bool,
-    pub start_place: Option<NonZeroU32>,
-    pub landing_place: Option<LandingPlace>,
+    pub place: Option<FlowPlace>,
     pub pull_request: Option<PullPage>,
     pub verdict: String,
     pub notes: Vec<String>,
@@ -2206,8 +2205,7 @@ mod tests {
             folder: Dir::parse(&format!("/w/{name}")).unwrap(),
             stage_kind: None,
             reviews: false,
-            start_place: None,
-            landing_place: None,
+            place: None,
             pull_request: None,
             verdict: "2/3 review".to_owned(),
             notes: Vec::new(),

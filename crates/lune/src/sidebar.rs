@@ -13,7 +13,7 @@ use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
 use lune_domain::flows::{
-    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FlowBadgeKind, FlowControl, FlowStatus, FlowTitle,
+    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FlowBadgeKind, FlowControl, FlowPlace, FlowStatus, FlowTitle,
     LandingPlace, LandingTurn, MoveTo,
 };
 #[cfg(test)]
@@ -7632,8 +7632,7 @@ impl SidebarState {
         let FlowOrders {
             heard,
             numbers,
-            starts,
-            mut landings,
+            mut places,
             waited_on,
         } = FlowOrders::of(machines(host, &self.shelves), &self.flow_moves);
         let many_machines = self.shelves.len() > 1;
@@ -7669,8 +7668,7 @@ impl SidebarState {
                         folder: worktree.folder.clone(),
                         stage_kind: flow.stage_kind,
                         reviews: flow.stage_skills.is_some(),
-                        start_place: starts.get(&key).copied(),
-                        landing_place: landings.remove(&key),
+                        place: places.remove(&key),
                         pull_request: pull.map(|pull| pull.page.clone()),
                         verdict: flow.badge.clone(),
                         notes: flow_notes(flow),
@@ -16024,8 +16022,7 @@ impl HeldFlow {
 struct FlowOrders {
     heard: Vec<(Machine, Vec<Vec<WorktreeId>>)>,
     numbers: HashMap<(Machine, WorktreeId), NonZeroU32>,
-    starts: HashMap<(Machine, WorktreeId), NonZeroU32>,
-    landings: HashMap<(Machine, WorktreeId), LandingPlace>,
+    places: HashMap<(Machine, WorktreeId), FlowPlace>,
     waited_on: HashMap<(Machine, WorktreeId), usize>,
 }
 
@@ -16044,11 +16041,14 @@ impl FlowOrders {
                     continue;
                 };
                 let own = worktree.place.worktree;
-                starting.extend(flow.start_place.or(flow.up_next).map(|place| (place, own)));
-                numbers.extend(flow.up_next.map(|number| (own, number)));
-                if let Some(place) = &flow.landing_place {
-                    lines.entry(&place.line).or_default().push((place, own));
+                match &flow.place {
+                    Some(FlowPlace::Start(place)) => starting.push((*place, own)),
+                    Some(FlowPlace::Landing(place)) => {
+                        lines.entry(&place.line).or_default().push((place, own));
+                    }
+                    None => starting.extend(flow.up_next.map(|place| (place, own))),
                 }
+                numbers.extend(flow.up_next.map(|number| (own, number)));
                 let awaited: BTreeSet<WorktreeId> = flow.waits_for().collect();
                 for awaited in awaited {
                     *orders
@@ -16064,7 +16064,8 @@ impl FlowOrders {
             in_turn.sort_unstable();
             let mut in_turn = in_turn.into_iter();
             for ((place, _), worktree) in starting.iter().zip(shown) {
-                orders.starts.insert((machine.clone(), worktree), *place);
+                let shown = FlowPlace::Start(*place);
+                orders.places.insert((machine.clone(), worktree), shown);
                 if numbers.contains_key(&worktree) {
                     let number = in_turn.next().expect("each numbered flow takes one number");
                     orders.numbers.insert((machine.clone(), worktree), number);
@@ -16079,12 +16080,12 @@ impl FlowOrders {
                 let mut shown = moves.order(&machine, &order);
                 shown.sort_by_key(|own| !turns[own].is_fixed());
                 for ((place, _), worktree) in line.iter().zip(shown) {
-                    let shown = LandingPlace {
+                    let shown = FlowPlace::Landing(LandingPlace {
                         line: place.line.clone(),
                         number: place.number,
                         turn: turns[&worktree],
-                    };
-                    orders.landings.insert((machine.clone(), worktree), shown);
+                    });
+                    orders.places.insert((machine.clone(), worktree), shown);
                 }
                 heard.push(order);
             }
@@ -23111,7 +23112,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 360);
+        let every = screen(&mut sidebar, true, 56, 400);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -24157,8 +24158,7 @@ mod tests {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -24370,8 +24370,7 @@ mod tests {
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -30133,7 +30132,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..360 {
+        for _ in 0..400 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         assert_eq!(sidebar.key(&char('k'), now), Asked::Nothing);
@@ -30249,7 +30248,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..300 {
+        for _ in 0..400 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         let note = "a long error note ".repeat(8);
@@ -31883,11 +31882,12 @@ mod tests {
                 flow.badge = "3/3 CI".to_owned();
                 flow.status = Some(api::flow_summary::Status::Running(()));
                 flow.landing = true;
-                flow.landing_place = Some(api::FlowLandingPlace {
+                let place = api::FlowLandingPlace {
                     line: "acme/s".to_owned(),
                     number,
                     turn: turn.into(),
-                });
+                };
+                flow.place = Some(api::flow_summary::Place::LandingPlace(place));
             }
             host
         };
@@ -31897,7 +31897,10 @@ mod tests {
                 .entries()
                 .iter()
                 .filter_map(sections::FlowItem::flow)
-                .filter_map(|flow| Some((flow.landing_place.clone()?, flow.at.worktree)))
+                .filter_map(|flow| {
+                    let place = flow.place.as_ref()?.landing()?;
+                    Some((place.clone(), flow.at.worktree))
+                })
                 .collect();
             placed.sort_by_key(|(place, _)| place.number);
             let holds = placed[0].0.turn == LandingTurn::Holds;
@@ -33631,8 +33634,7 @@ mod tests {
             start_after: None,
             land_after: None,
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
         }
     }
 

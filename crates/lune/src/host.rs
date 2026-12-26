@@ -9870,6 +9870,7 @@ impl App {
                 let hover_before = moved.then(|| self.hover());
                 let was_pressed = self.sidebar.pressed()
                     || matches!(self.held, Held::Edge { .. })
+                    || self.viewed().is_some_and(Viewed::drags_card)
                     || self.ask_pressed();
                 self.mouse(mouse, now);
                 !moved || was_pressed || Some(self.hover()) != hover_before
@@ -11209,10 +11210,15 @@ impl App {
                 self.queue_effect(Effect::BrowseLink(link));
             }
             BoardAction::Open(flow_board::Opens::Go { on, place }) => {
-                self.go_in(&on, &place, wall);
-                self.leave_flow_board();
+                match self.go_in(&on, &place, wall) {
+                    Navigated::Shown => self.leave_flow_board(),
+                    Navigated::Refused => {}
+                }
             }
-            BoardAction::Move(asks) => self.move_flow(asks.on, asks.asked, wall),
+            BoardAction::Move(asks) => {
+                self.move_flow(asks.on, asks.asked, wall);
+                self.show_flow_board(wall);
+            }
             BoardAction::Told(why) => self.sidebar.notify(Level::Info, why),
         }
         true
@@ -11236,8 +11242,9 @@ impl App {
         }
     }
 
-    fn go_in(&mut self, on: &Machine, place: &Place, wall: SystemTime) {
-        match self.go(on, place, wall) {
+    fn go_in(&mut self, on: &Machine, place: &Place, wall: SystemTime) -> Navigated {
+        let went = self.go(on, place, wall);
+        match went {
             Navigated::Shown => self.enter_insert(wall),
             Navigated::Refused => {
                 if self.pane.side().is_flash_peek() {
@@ -11250,6 +11257,7 @@ impl App {
                 }
             }
         }
+        went
     }
 
     fn move_flow(&mut self, on: Machine, asked: FlowMove, wall: SystemTime) {
@@ -12500,7 +12508,9 @@ impl App {
                     self.sidebar.light_place(&on, &place, wall);
                 }
             }
-            Asked::Go { on, place } => self.go_in(&on, &place, wall),
+            Asked::Go { on, place } => {
+                let _ = self.go_in(&on, &place, wall);
+            }
             Asked::Flash => self.open_flash(wall),
             Asked::FocusTile {
                 on,
@@ -22587,8 +22597,7 @@ mod tests {
         let summary =
             |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
                 stage_kind: None,
-                landing_place: None,
-                start_place: None,
+                place: None,
                 title: None,
                 worktree: 1,
                 flow_name: "default".to_owned(),
@@ -22812,8 +22821,7 @@ mod tests {
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -30506,9 +30514,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     fn flow_board_laid(worktree: u64) -> luned::Laid {
+        luned::Laid::heard(flow_board_said(worktree)).unwrap()
+    }
+
+    fn flow_board_said(worktree: u64) -> luned::api::show_response::Laid {
         use luned::api::{show_request, show_response};
 
-        luned::Laid::heard(show_response::Laid {
+        show_response::Laid {
             worktree,
             size: Some(show_request::Size {
                 columns: 170,
@@ -30529,8 +30541,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             version: None,
             owns_size: None,
             tabs: Vec::new(),
-        })
-        .unwrap()
+        }
     }
 
     fn shipping_in(id: u64, title: &str, folder: &str) -> luned::api::Worktree {
@@ -30568,7 +30579,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             flow.status = Some(api::flow_summary::Status::Queued(()));
             "queued".clone_into(&mut flow.badge);
             flow.up_next = Some(place);
-            flow.start_place = Some(place);
+            flow.place = Some(api::flow_summary::Place::StartPlace(place));
             flow.controls = vec![api::FlowControl::Abort.into()];
             worktree
         };
@@ -30699,6 +30710,109 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(move_asked(&mut app), None);
         let newest = app.sidebar.notices().newest().unwrap_or_default();
         assert!(newest.contains("Up next and Landing"), "{newest}");
+    }
+
+    #[test]
+    fn two_moves_typed_before_the_board_is_painted_again_both_count() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let _ = board_text(&mut app, now);
+        for key in ['J', 'K'] {
+            typed(&mut app, key, now);
+        }
+        let asked: Vec<_> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::MoveFlow { asked, .. } => Some(asked.to),
+                _ => None,
+            })
+            .collect();
+        let second = WorktreeId::of(302).unwrap();
+        assert_eq!(
+            asked,
+            [
+                lune_domain::flows::MoveTo::After(second),
+                lune_domain::flows::MoveTo::Before(second),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_whose_worktree_is_gone_says_so_and_keeps_the_board() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let _ = board_text(&mut app, now);
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let enter = KeyEvent::from(KeyCode::Enter);
+        app.handle_at(Event::Input(Input::Key(enter)), now);
+        let newest = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(newest.contains("no such worktree"), "{newest}");
+        assert!(app.viewed().is_some_and(Viewed::showing_board));
+    }
+
+    #[test]
+    fn a_pointer_that_moves_freely_ends_a_drag_and_paints_the_board_without_it() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let buffer = painted_buffer(&mut app, 200, 40, now);
+        let (column, row) = find_text(&buffer, "2 Second card");
+        let pointed = |kind, row| {
+            Input::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let left = MouseButton::Left;
+        assert!(app.input(pointed(MouseEventKind::Down(left), row), now));
+        assert!(app.input(pointed(MouseEventKind::Drag(left), row - 2), now));
+        assert!(app.viewed().is_some_and(Viewed::drags_card));
+        let _ = painted_buffer(&mut app, 200, 40, now);
+        assert!(
+            app.input(pointed(MouseEventKind::Moved, row - 2), now),
+            "the drop line leaves the screen"
+        );
+        assert!(!app.viewed().is_some_and(Viewed::drags_card));
+        let _ = app.input(pointed(MouseEventKind::Up(left), row - 2), now);
+        assert!(move_asked(&mut app).is_none(), "an old drag moves nothing");
+    }
+
+    #[test]
+    fn a_board_in_a_tab_behind_another_animates_nothing() {
+        use luned::api::show_response;
+
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let _ = board_text(&mut app, now);
+        assert!(app.viewed().unwrap().board_cadence().spinning());
+        let (number, worktree) = {
+            let shown = app.viewed().unwrap();
+            (shown.number(), shown.worktree().get())
+        };
+        let board = flow_board_said(worktree);
+        let welcome = show_response::View {
+            id: 8,
+            found: Some(show_response::view::Found::Welcome(())),
+            ..board.views[0].clone()
+        };
+        let tab = |view: u64| luned::api::LaidTab {
+            views: vec![view],
+            focus: view,
+            full: false,
+        };
+        let laid = show_response::Laid {
+            views: vec![welcome, board.views[0].clone()],
+            shown: Some(show_response::laid::Shown::Tiled(8)),
+            tabs: vec![tab(8), tab(9)],
+            ..board
+        };
+        let laid = luned::Heard::Laid {
+            laid: luned::Laid::heard(laid).unwrap(),
+            heard: luned::Echoed::Unnumbered,
+        };
+        app.handle_at(Event::Shown(number, laid), now);
+        let _ = board_text(&mut app, now);
+        let shown = app.viewed().unwrap();
+        assert!(shown.has_board() && !shown.showing_board());
+        assert!(!shown.board_cadence().spinning());
     }
 
     #[test]

@@ -9564,8 +9564,7 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -9617,8 +9616,7 @@ mod tests {
         let mut active_flowing = worktree_row_data();
         active_flowing.flow = Some(Box::new(FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12451,8 +12449,7 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12539,8 +12536,7 @@ mod tests {
         let mut settling_wt = worktree_row_data();
         settling_wt.flow = Some(Box::new(FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12615,8 +12611,7 @@ mod tests {
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
                 stage_kind: None,
-                landing_place: None,
-                start_place: None,
+                place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12678,8 +12673,7 @@ mod tests {
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
                 stage_kind: None,
-                landing_place: None,
-                start_place: None,
+                place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12767,8 +12761,7 @@ mod tests {
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
                 stage_kind: None,
-                landing_place: None,
-                start_place: None,
+                place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12887,8 +12880,7 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
             stage_kind: None,
-            landing_place: None,
-            start_place: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12974,8 +12966,7 @@ mod tests {
                            overnight: bool| {
             let flow = FlowRow {
                 stage_kind: None,
-                landing_place: None,
-                start_place: None,
+                place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next,
@@ -13082,8 +13073,7 @@ mod tests {
                                   controls: Vec<FlowControl>| {
             let flow = FlowRow {
                 stage_kind: None,
-                landing_place: None,
-                start_place: None,
+                place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,

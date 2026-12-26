@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{
-    DependencySummary, FlowStageKind, FlowStatus, FlowTitle, LandingPlace, LandingTurn, MoveTo,
-    PauseReason,
+    DependencySummary, FlowPlace, FlowStageKind, FlowStatus, FlowTitle, LandingPlace, LandingTurn,
+    MoveTo, PauseReason,
 };
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::github::{GitHubIssuePage, PullPage};
@@ -82,8 +82,7 @@ fn entry(id: u64, title: &str, status: FlowStatus, kind: FlowStageKind) -> FlowE
         folder: Dir::parse(&format!("/w/issue-{id}")).unwrap(),
         stage_kind: Some(kind),
         reviews: kind == FlowStageKind::Review,
-        start_place: None,
-        landing_place: None,
+        place: None,
         pull_request: None,
         verdict: format!("{step} {stage}"),
         notes: Vec::new(),
@@ -96,7 +95,7 @@ fn building(id: u64, title: &str) -> FlowEntry {
 
 fn queued(id: u64, title: &str, place: u32) -> FlowEntry {
     FlowEntry {
-        start_place: Some(number(place)),
+        place: Some(FlowPlace::Start(number(place))),
         up_next: Some(number(place)),
         verdict: "queued".to_owned(),
         detail: Some("starts next in lune".to_owned()),
@@ -106,11 +105,11 @@ fn queued(id: u64, title: &str, place: u32) -> FlowEntry {
 
 fn landing(id: u64, title: &str, line: &str, place: u32, turn: LandingTurn) -> FlowEntry {
     FlowEntry {
-        landing_place: Some(LandingPlace {
+        place: Some(FlowPlace::Landing(LandingPlace {
             line: line.to_owned(),
             number: number(place),
             turn,
-        }),
+        })),
         verdict: "4/4 CI".to_owned(),
         ..entry(id, title, FlowStatus::Running, FlowStageKind::Land)
     }
@@ -300,8 +299,7 @@ fn every_status_and_stage_kind_has_one_column_whatever_the_stage_is_called() {
 fn a_luned_that_sends_no_kind_and_no_places_still_fills_the_columns() {
     let old = |flow: FlowEntry| FlowEntry {
         stage_kind: None,
-        start_place: None,
-        landing_place: None,
+        place: None,
         ..flow
     };
     let flows = [
@@ -1260,4 +1258,126 @@ fn a_filtered_board_names_its_project() {
     let shown = lines(&drawn(&mut pane, 200, 40));
     assert!(shown[0].contains("Board  lune"), "{}", shown[0]);
     assert!(!shown[0].contains("all projects"), "{}", shown[0]);
+}
+
+#[test]
+fn an_update_leaves_the_scroll_alone_while_the_selected_card_is_still_in_view() {
+    let now = Instant::now();
+    let mut pane = pane_of(board(&many_building(12)));
+    for _ in 0..2 {
+        press(&mut pane, KeyCode::Char('j'));
+    }
+    let over = spot_of(&drawn(&mut pane, 200, 30), "card 02");
+    for _ in 0..3 {
+        mouse(&mut pane, MouseEventKind::ScrollDown, over, now);
+    }
+    let scrolled = lines(&drawn(&mut pane, 200, 30));
+    assert_eq!(selected(&pane), "card 03");
+    pane.show(Arc::new(board(&many_building(12))), SpinnerFrame::REST);
+    assert_eq!(lines(&drawn(&mut pane, 200, 30)), scrolled);
+
+    for _ in 0..3 {
+        mouse(&mut pane, MouseEventKind::ScrollDown, over, now);
+    }
+    let mut unpainted = pane.clone();
+    let away = lines(&drawn(&mut pane, 200, 30));
+    unpainted.show(Arc::new(board(&many_building(12))), SpinnerFrame::REST);
+    assert_eq!(
+        lines(&drawn(&mut unpainted, 200, 30)),
+        away,
+        "an update before the scroll is painted keeps it too"
+    );
+    for key in ['k', 'j'] {
+        press(&mut pane, KeyCode::Char(key));
+    }
+    let _ = drawn(&mut pane, 200, 30);
+
+    let mut grown = many_building(12);
+    grown[0].notes = vec!["a hold".to_owned(), "a note".to_owned()];
+    grown[1].notes = grown[0].notes.clone();
+    pane.show(Arc::new(board(&grown)), SpinnerFrame::REST);
+    let shown = text(&drawn(&mut pane, 200, 30));
+    assert!(shown.contains("card 03"), "it stays in view: {shown}");
+}
+
+#[test]
+fn a_click_that_slips_within_its_card_says_nothing() {
+    let now = Instant::now();
+    let mut pane = pane_of(busy_board());
+    let at = spot_of(&drawn(&mut pane, 200, 40), "Keep the tab bar");
+    mouse(&mut pane, DOWN, at, now);
+    let slipped = Position::new(at.x + 1, at.y);
+    mouse(&mut pane, DRAG, slipped, now);
+    assert_eq!(mouse(&mut pane, UP, slipped, now), BoardAction::Redraw);
+}
+
+#[test]
+fn a_drag_whose_release_was_never_heard_ends_once_the_pointer_moves_freely() {
+    let now = Instant::now();
+    let mut pane = pane_of(busy_board());
+    let buffer = drawn(&mut pane, 200, 40);
+    let first = spot_of(&buffer, "1 Copy sessions");
+    let second = spot_of(&buffer, "starts after Say why");
+    mouse(&mut pane, DOWN, first, now);
+    mouse(&mut pane, DRAG, second, now);
+    mouse(&mut pane, MouseEventKind::Moved, second, now);
+    assert!(!pane.is_dragging());
+    assert_eq!(mouse(&mut pane, UP, second, now), BoardAction::None);
+}
+
+#[test]
+fn an_unnumbered_landing_names_the_machine_of_its_own_card() {
+    let old = |id, on: &str| FlowEntry {
+        on: far(on),
+        place: None,
+        since: Some(before(100 - id)),
+        ..landing(id, on, "acme/lune", 1, LandingTurn::Waits)
+    };
+    let shown = board_with(&[old(1, "mac"), old(2, "nas")], &[], &[], true);
+    for (at, card) in shown.places_in(Column::Landing) {
+        let why = shown.step(at, 1).unwrap_err();
+        assert!(why.contains(&format!("luned on {}", card.title)), "{why}");
+    }
+}
+
+#[test]
+fn a_landed_flow_shows_what_it_landed_and_not_a_newer_pull_request_of_its_folder() {
+    let flow = FlowEntry {
+        pull_request: Some(pull("acme/lune", 13)),
+        verdict: "merged".to_owned(),
+        since: Some(before(60)),
+        ..entry(1, "second", FlowStatus::Merged, FlowStageKind::Land)
+    };
+    let landings = [
+        (
+            Machine::Local,
+            landed(11, Some("first"), "/w/issue-1", HOUR),
+        ),
+        (Machine::Local, landed(12, Some("second"), "/w/issue-1", 60)),
+    ];
+    let shown = board_with(&[flow], &[], &landings, false);
+    let cards: Vec<_> = shown
+        .places_in(Column::Done)
+        .map(|(_, card)| (card.title.as_str(), card.doing.as_deref()))
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            ("second", Some("!12 merged")),
+            ("first", Some("!11 merged"))
+        ]
+    );
+}
+
+#[test]
+fn a_flow_that_landed_as_the_day_began_is_shown_once_by_either_clock() {
+    let flow = FlowEntry {
+        pull_request: Some(pull("acme/lune", 12)),
+        since: Some(before(12 * HOUR + 1)),
+        ..entry(1, "at midnight", FlowStatus::Merged, FlowStageKind::Land)
+    };
+    let event = landed(12, Some("at midnight"), "/w/issue-1", 12 * HOUR);
+    let landings = [(Machine::Local, event)];
+    let shown = board_with(&[flow], &[], &landings, false);
+    assert_eq!(titles(&shown, Column::Done), ["at midnight"]);
 }

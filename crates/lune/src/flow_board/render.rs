@@ -93,7 +93,7 @@ pub fn fitted(board: &Board, width: u16, selected: Option<Column>, first: usize)
         before: Vec::new(),
         after: Vec::new(),
     };
-    let columns = Column::ALL.len() as u16;
+    let columns = u16::try_from(Column::ALL.len()).expect("a few columns");
     let gaps = GAP * (columns - 1);
     let equal = width.saturating_sub(gaps) / columns;
     if equal >= COMFORTABLE {
@@ -216,6 +216,12 @@ impl LaneRows {
             .take_while(|row| holds(row))
             .count();
         Some(start..start + count)
+    }
+
+    #[must_use]
+    pub fn starts_in(&self, at: At, rows: Range<usize>) -> bool {
+        self.span_of(at)
+            .is_some_and(|span| rows.contains(&span.start))
     }
 
     #[must_use]
@@ -529,45 +535,53 @@ pub fn draw_header(buffer: &mut Buffer, area: Rect, board: &Board) {
     put(buffer, at, right);
 }
 
-fn hidden_said(board: &Board, columns: &[Column], room: usize) -> Option<String> {
-    if columns.is_empty() {
-        return None;
-    }
+fn hidden_said(board: &Board, columns: &[Column], room: usize) -> String {
     let named: Vec<String> = columns
         .iter()
         .map(|column| format!("{} {}", column.name(), board.lane(*column).count()))
         .collect();
     let named = named.join(DOT);
     if cells(&named) <= room {
-        return Some(named);
+        return named;
     }
     let cards: usize = columns.iter().map(|it| board.lane(*it).count()).sum();
-    Some(sidebar::cut(&format!("{cards} more"), room))
+    sidebar::cut(&format!("{cards} more"), room)
 }
 
-pub fn draw_hidden(buffer: &mut Buffer, area: Rect, board: &Board, fitted: &Fitted) -> Rect {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub at: Rect,
+    pub column: Column,
+}
+
+pub fn draw_hidden(buffer: &mut Buffer, area: Rect, board: &Board, fitted: &Fitted) -> Vec<Edge> {
     let style = Style::new().fg(moonlight::ACCENT);
     let both = !fitted.before.is_empty() && !fitted.after.is_empty();
     let half = usize::from(area.width) / if both { 2 } else { 1 };
     let room = half.saturating_sub(3);
-    let mut split = area;
-    if let Some(said) = hidden_said(board, &fitted.before, room) {
+    let width_of = |line: &Line<'_>| {
+        let width = u16::try_from(line.width()).unwrap_or(u16::MAX);
+        width.min(area.width)
+    };
+    let mut edges = Vec::new();
+    if let Some(&column) = fitted.before.last() {
+        let said = hidden_said(board, &fitted.before, room);
         let line = Line::styled(format!("‹ {said}"), style);
-        put(buffer, area, &line);
+        let width = width_of(&line);
+        let at = Rect { width, ..area };
+        put(buffer, at, &line);
+        edges.push(Edge { at, column });
     }
-    if let Some(said) = hidden_said(board, &fitted.after, room) {
+    if let Some(&column) = fitted.after.first() {
+        let said = hidden_said(board, &fitted.after, room);
         let line = Line::styled(format!("{said} ›"), style);
-        let width = u16::try_from(line.width())
-            .unwrap_or(u16::MAX)
-            .min(area.width);
-        split = Rect {
-            x: area.right() - width,
-            width,
-            ..area
-        };
-        put(buffer, split, &line);
+        let width = width_of(&line);
+        let x = area.right() - width;
+        let at = Rect { x, width, ..area };
+        put(buffer, at, &line);
+        edges.push(Edge { at, column });
     }
-    split
+    edges
 }
 
 pub fn draw_heading(buffer: &mut Buffer, area: Rect, board: &Board, column: Column, lit: bool) {

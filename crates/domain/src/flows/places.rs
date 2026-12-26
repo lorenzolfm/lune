@@ -121,6 +121,49 @@ impl LandingPlace {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowPlace {
+    Start(NonZeroU32),
+    Landing(LandingPlace),
+}
+
+impl FlowPlace {
+    #[must_use]
+    pub const fn start(&self) -> Option<NonZeroU32> {
+        match self {
+            FlowPlace::Start(number) => Some(*number),
+            FlowPlace::Landing(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn landing(&self) -> Option<&LandingPlace> {
+        match self {
+            FlowPlace::Landing(place) => Some(place),
+            FlowPlace::Start(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> api::flow_summary::Place {
+        match self {
+            FlowPlace::Start(number) => api::flow_summary::Place::StartPlace(number.get()),
+            FlowPlace::Landing(place) => api::flow_summary::Place::LandingPlace(place.to_api()),
+        }
+    }
+
+    pub fn of_api(said: &api::flow_summary::Place) -> Result<FlowPlace, String> {
+        match said {
+            api::flow_summary::Place::StartPlace(number) => NonZeroU32::new(*number)
+                .map(FlowPlace::Start)
+                .ok_or_else(|| "a flow starts at place 0".to_owned()),
+            api::flow_summary::Place::LandingPlace(place) => {
+                LandingPlace::of_api(place).map(FlowPlace::Landing)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LineKey {
     Repository(String),
@@ -128,21 +171,7 @@ enum LineKey {
     Alone(WorktreeId),
 }
 
-#[derive(Debug, Default)]
-pub(super) struct FlowPlaces {
-    start: BTreeMap<WorktreeId, NonZeroU32>,
-    landing: BTreeMap<WorktreeId, LandingPlace>,
-}
-
-impl FlowPlaces {
-    pub(super) fn start(&self, worktree: WorktreeId) -> Option<NonZeroU32> {
-        self.start.get(&worktree).copied()
-    }
-
-    pub(super) fn landing(&self, worktree: WorktreeId) -> Option<&LandingPlace> {
-        self.landing.get(&worktree)
-    }
-}
+pub(super) type FlowPlaces = BTreeMap<WorktreeId, FlowPlace>;
 
 fn number_of(index: usize) -> NonZeroU32 {
     let number = u32::try_from(index + 1).expect("FLOWS_MAX fits a u32");
@@ -167,11 +196,10 @@ impl FlowRun {
 
 impl FlowRegistry {
     pub(super) fn places(&self) -> FlowPlaces {
-        let start = self.in_order(FlowRun::waits_to_start);
-        let start = start
-            .into_iter()
+        let starting = self.in_order(FlowRun::waits_to_start).into_iter();
+        let mut places: FlowPlaces = starting
             .enumerate()
-            .map(|(index, worktree)| (worktree, number_of(index)))
+            .map(|(index, worktree)| (worktree, FlowPlace::Start(number_of(index))))
             .collect();
         let repositories = self.repositories_of_projects();
         let mut lines: BTreeMap<LineKey, Vec<WorktreeId>> = BTreeMap::new();
@@ -179,7 +207,6 @@ impl FlowRegistry {
             let key = self.line_key(worktree, &repositories);
             lines.entry(key).or_default().push(worktree);
         }
-        let mut landing = BTreeMap::new();
         for mut line in lines.into_values() {
             let turn_of = |worktree: &WorktreeId| self.flows[worktree].landing_turn();
             line.sort_by_key(turn_of);
@@ -190,11 +217,11 @@ impl FlowRegistry {
                     number: number_of(index),
                     turn: turn_of(&worktree),
                 };
-                let before = landing.insert(worktree, place);
-                assert_eq!(before, None, "a flow lands in one line");
+                let before = places.insert(worktree, FlowPlace::Landing(place));
+                assert_eq!(before, None, "a flow has one place in one line");
             }
         }
-        FlowPlaces { start, landing }
+        places
     }
 
     fn repositories_of_projects(&self) -> BTreeMap<ProjectId, String> {
@@ -226,7 +253,13 @@ impl FlowRegistry {
         let repository = line
             .iter()
             .find_map(|worktree| Self::known_pr(&self.flows[worktree]))
-            .map(|page| page.repository().to_string());
+            .map(|page| {
+                if page.is_on_github() {
+                    page.repository().to_string()
+                } else {
+                    format!("{}/{}", page.host(), page.repository())
+                }
+            });
         let project = || {
             let named = line.iter().find_map(|it| self.project_name_of(*it));
             named.map(ToOwned::to_owned)

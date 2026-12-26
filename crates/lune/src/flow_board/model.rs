@@ -6,12 +6,14 @@ use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    FlowBadgeKind, FlowStageKind, FlowStatus, LandingTurn, MoveTo, PauseReason,
+    FlowBadgeKind, FlowPlace, FlowStageKind, FlowStatus, LandingPlace, LandingTurn, MoveTo,
+    PauseReason,
 };
 use lune_domain::projects::WorktreeId;
 use lune_protocol::github::{GitHubIssuePage, PullPage};
 use lune_protocol::moonlight::Hue;
 use luned::api::JournalEvent;
+use luned::journal::Kind;
 use luned::links::PageLink;
 
 use crate::flow_moves::FlowMove;
@@ -21,7 +23,7 @@ use crate::menu;
 use crate::sections::{FlowEntry, OvernightOrderEntry, OvernightOrderState, Relation, one_line};
 use crate::sidebar::Place;
 
-pub const LANDED_KIND: &str = "flow_landed";
+pub const LANDED_KIND: &str = Kind::FlowLanded.name();
 
 pub const LANDED_MAX: usize = 1024;
 
@@ -72,7 +74,7 @@ impl Column {
 
     #[must_use]
     pub fn of(flow: &FlowEntry) -> Column {
-        if flow.start_place.is_some() {
+        if let Some(FlowPlace::Start(_)) = flow.place {
             return Column::UpNext;
         }
         match flow.status {
@@ -269,9 +271,10 @@ impl Card {
         let attention = Attention::of(flow.status);
         let done = column == Column::Done;
         let (glyph, _) = indicators::flow_status_glyph(flow.status.kind());
+        let lands = landing_place(flow).filter(|_| column == Column::Landing);
         let number = match column {
             Column::UpNext => flow.up_next,
-            Column::Landing => flow.landing_place.as_ref().map(|place| place.number),
+            Column::Landing => lands.map(|place| place.number),
             Column::Building | Column::Review | Column::Done => None,
         };
         let pull = landed
@@ -324,11 +327,7 @@ impl Card {
             doing,
             since: flow.since,
             waits,
-            turn: flow
-                .landing_place
-                .as_ref()
-                .filter(|_| column == Column::Landing)
-                .map(|place| place.turn),
+            turn: lands.map(|place| place.turn),
             folder: Some(flow.folder.as_str().to_owned()),
             opens: match browse {
                 Some(link) => Opens::Browse(link),
@@ -341,7 +340,7 @@ impl Card {
         }
     }
 
-    fn of_order(order: &OvernightOrderEntry, machine: Option<String>) -> Card {
+    fn of_order(order: &OvernightOrderEntry) -> Card {
         let (glyph, hue, attention, why) = match &order.state {
             OvernightOrderState::Queued => ("◦", Hue::Mute, Attention::Quiet, None),
             OvernightOrderState::Starting => ("●", Hue::Accent, Attention::Quiet, None),
@@ -365,7 +364,7 @@ impl Card {
             hue,
             attention,
             project: None,
-            machine,
+            machine: None,
             harness: None,
             harness_next: None,
             doing: Some(format!("{doing} for {}", order.night)),
@@ -404,6 +403,10 @@ impl Card {
             after: BTreeSet::new(),
         })
     }
+}
+
+fn landing_place(flow: &FlowEntry) -> Option<&LandingPlace> {
+    flow.place.as_ref().and_then(FlowPlace::landing)
 }
 
 fn waited_on_said(count: usize) -> Option<String> {
@@ -500,13 +503,12 @@ impl Board {
         }
         let mut finished = Vec::new();
         for flow in &by_column[Column::Done.index()] {
+            if flow.since.is_some_and(|since| since < source.day_from) {
+                continue;
+            }
             let event = landing_of(flow, &landed);
-            if let Some(event) = event {
-                shown_landed.insert(landed_key(&event.pr));
-            }
-            if flow.since.is_none_or(|since| since >= source.day_from) {
-                finished.push(source.card(flow, event));
-            }
+            shown_landed.extend(event.map(|event| landed_key(&event.pr)));
+            finished.push(source.card(flow, event));
         }
         let gone = landed
             .iter()
@@ -611,8 +613,7 @@ impl Board {
             Line::Overnight(_) => Err(OVERNIGHT_ORDER.to_owned()),
             Line::Unordered => Err(ONLY_ORDERED.to_owned()),
             Line::Unnumbered => {
-                let on = group.cards.first().map(|card| &card.on);
-                let on = on.and_then(Machine::destination);
+                let on = group.cards[at.index].on.destination();
                 let on = on.map_or_else(|| "this machine".to_owned(), ToString::to_string);
                 Err(format!(
                     "luned on {on} is too old to number its landing line: update it to move cards"
@@ -647,7 +648,17 @@ impl Board {
         Ok(asks(&cards[at.index], beside, to))
     }
 
+    fn stays(&self, from: At, to: At) -> bool {
+        let beside = (to.column, to.group) == (from.column, from.group);
+        let count = self.lane(from.column).groups[from.group].cards.len();
+        let index = to.index.min(count);
+        beside && (index == from.index || index == from.index + 1)
+    }
+
     pub fn drop_at(&self, from: At, to: At) -> Result<Option<Asks>, String> {
+        if self.stays(from, to) {
+            return Ok(None);
+        }
         let (line, cards) = self.line_of(from)?;
         let card = &cards[from.index];
         if to.column != from.column {
@@ -669,9 +680,7 @@ impl Board {
             return Err(holds_said(card));
         }
         let index = to.index.min(cards.len());
-        if index == from.index || index == from.index + 1 {
-            return Ok(None);
-        }
+        assert_ne!(index, from.index, "a card that stays was let be");
         let fixed = cards.iter().take_while(|card| card.is_fixed()).count();
         if index < fixed {
             return Err(NEVER_PASSES.to_owned());
@@ -780,7 +789,8 @@ impl Source<'_> {
         let mut groups = Vec::new();
         for (on, mut flows) in by_machine {
             flows.sort_by_key(|flow| {
-                let place = flow.start_place.or(flow.up_next);
+                let place = flow.place.as_ref().and_then(FlowPlace::start);
+                let place = place.or(flow.up_next);
                 (place.is_none(), place, flow.since)
             });
             groups.push(Group {
@@ -800,10 +810,7 @@ impl Source<'_> {
                     Some(machine) => format!("Overnight on {machine}"),
                     None => "Overnight".to_owned(),
                 }),
-                cards: orders
-                    .iter()
-                    .map(|order| Card::of_order(order, None))
-                    .collect(),
+                cards: orders.into_iter().map(Card::of_order).collect(),
             });
         }
         Lane { groups }
@@ -819,7 +826,7 @@ impl Source<'_> {
     fn landing(&self, flows: &[&FlowEntry]) -> Lane {
         let mut lines: BTreeMap<Line, Vec<&FlowEntry>> = BTreeMap::new();
         for flow in flows {
-            let line = match &flow.landing_place {
+            let line = match landing_place(flow) {
                 Some(place) => Line::Landing(flow.on.clone(), place.line.clone()),
                 None => Line::Unnumbered,
             };
@@ -869,7 +876,7 @@ impl Source<'_> {
                 .into_iter()
                 .map(|((line, mut flows), label)| {
                     flows.sort_by_key(|flow| {
-                        let number = flow.landing_place.as_ref().map(|place| place.number);
+                        let number = landing_place(flow).map(|place| place.number);
                         (number, flow.since)
                     });
                     Group {

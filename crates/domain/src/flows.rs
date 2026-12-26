@@ -263,7 +263,7 @@ pub use lune_protocol::git::GitOid;
 mod places;
 
 use places::FlowPlaces;
-pub use places::{FlowStageKind, LANDING_LINE_BYTES_MAX, LandingPlace, LandingTurn};
+pub use places::{FlowPlace, FlowStageKind, LANDING_LINE_BYTES_MAX, LandingPlace, LandingTurn};
 
 mod ship_log;
 
@@ -6874,8 +6874,7 @@ pub struct FlowSummary {
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
     pub stage_kind: FlowStageKind,
-    pub landing_place: Option<LandingPlace>,
-    pub start_place: Option<NonZeroU32>,
+    pub place: Option<FlowPlace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9327,8 +9326,7 @@ impl FlowRun {
                 start_after: None,
                 land_after: None,
                 stage_kind: stage.kind.stage_kind(),
-                landing_place: None,
-                start_place: None,
+                place: None,
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -9488,8 +9486,7 @@ impl FlowRun {
             start_after: None,
             land_after: None,
             stage_kind: stage.kind.stage_kind(),
-            landing_place: None,
-            start_place: None,
+            place: None,
         }
     }
 
@@ -13692,8 +13689,7 @@ impl FlowRegistry {
     fn summary_for(&self, worktree: WorktreeId, run: &FlowRun, places: &FlowPlaces) -> FlowSummary {
         assert_eq!(run.worktree, worktree);
         let mut summary = run.summary();
-        summary.start_place = places.start(worktree);
-        summary.landing_place = places.landing(worktree).cloned();
+        summary.place = places.get(&worktree).cloned();
         if let Some(detail) = self.line_detail(worktree, run) {
             summary.detail = Some(detail);
         }
@@ -29162,7 +29158,7 @@ mod tests {
             .summaries()
             .into_iter()
             .filter_map(|(worktree, summary)| {
-                let place = summary.landing_place?;
+                let place = summary.place?.landing()?.clone();
                 Some((worktree.get(), place.line, place.number.get(), place.turn))
             })
             .collect();
@@ -29173,7 +29169,7 @@ mod tests {
     fn start_places(registry: &FlowRegistry) -> Vec<(u64, u32)> {
         let summaries = registry.summaries().into_iter();
         let mut places: Vec<_> = summaries
-            .filter_map(|(worktree, it)| Some((worktree.get(), it.start_place?.get())))
+            .filter_map(|(worktree, it)| Some((worktree.get(), it.place?.start()?.get())))
             .collect();
         places.sort_by_key(|&(_, place)| place);
         places
@@ -29302,6 +29298,25 @@ mod tests {
                 widget(1, 3, waits),
             ],
             "the holder stays first and the other repository keeps its numbers"
+        );
+    }
+
+    #[test]
+    fn repositories_of_one_name_on_two_hosts_land_in_two_lines() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head, host) in [(1, 'a', "github.com"), (2, 'b', "git.acme.dev")] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://{host}/acme/widget/pull/{worktree}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        }
+        let waits = LandingTurn::Waits;
+        assert_eq!(
+            landing_places(&registry),
+            [
+                (1, "acme/widget".to_owned(), 1, waits),
+                (2, "git.acme.dev/acme/widget".to_owned(), 1, waits),
+            ]
         );
     }
 

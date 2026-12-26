@@ -22,7 +22,7 @@ use crate::sidebar::SpinnerFrame;
 pub use model::{Asks, Board, Card, CardKey, LANDED_KIND, LANDED_MAX, Landed, Opens, Source};
 
 use model::{At, Column};
-use render::{Fitted, Frame, Hinted, LaneLook, LaneRows, Lit, Row};
+use render::{Edge, Fitted, Frame, Hinted, LaneLook, LaneRows, Lit, Row};
 
 pub const TAB: &str = "Board";
 
@@ -56,6 +56,12 @@ impl Selected {
             left: card.folder.clone().map(|folder| (card.on.clone(), folder)),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Left,
+    Right,
 }
 
 #[derive(Clone, Debug)]
@@ -118,10 +124,15 @@ impl LaidLane {
 #[derive(Clone, Debug, Default)]
 struct LaidBoard {
     lanes: Vec<LaidLane>,
-    hidden: Option<Rect>,
-    before: Option<Column>,
-    after: Option<Column>,
-    after_from: u16,
+    edges: Vec<Edge>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Reveals {
+    #[default]
+    Nothing,
+    CardThatLeft,
+    Card,
 }
 
 impl LaidBoard {
@@ -144,7 +155,7 @@ pub struct BoardPane {
     wish: Option<(Machine, String)>,
     tops: [usize; 5],
     first: usize,
-    reveals: bool,
+    reveals: Reveals,
     spinner: SpinnerFrame,
     dragging: Option<Dragging>,
     clicked: Option<Click>,
@@ -203,7 +214,14 @@ impl BoardPane {
             (None, Some(_)) => true,
             (_, None) => false,
         };
-        self.reveals |= moved || was_shown;
+        let reveals = if moved {
+            Reveals::Card
+        } else if was_shown {
+            Reveals::CardThatLeft
+        } else {
+            Reveals::Nothing
+        };
+        self.reveals = self.reveals.max(reveals);
         self.board = Some(board);
         self.assert_selection();
     }
@@ -216,8 +234,9 @@ impl BoardPane {
     }
 
     fn is_in_view(&self, at: At) -> bool {
-        self.laid.lanes.iter().any(|lane| {
-            let shown = lane.rows.iter().skip(lane.top);
+        let mut lanes = self.laid.lanes.iter();
+        lanes.any(|lane| {
+            let shown = lane.rows.iter().skip(self.tops[lane.column.index()]);
             shown
                 .take(usize::from(lane.body.height))
                 .any(|row| matches!(row, Row::Card { at: held, line: 0, .. } if *held == at))
@@ -262,7 +281,7 @@ impl BoardPane {
         let same = self.selected.as_ref() == Some(&selected);
         self.selected = Some(selected);
         self.wish = None;
-        self.reveals = true;
+        self.reveals = Reveals::Card;
         if same {
             BoardAction::None
         } else {
@@ -283,24 +302,17 @@ impl BoardPane {
         self.select(places[to])
     }
 
-    fn cross(&mut self, by: isize) -> BoardAction {
+    fn cross(&mut self, way: Way) -> BoardAction {
         let (Some(board), Some(selected)) = (&self.board, &self.selected) else {
             return BoardAction::None;
         };
-        let mut column = selected.at.column.index();
-        let to = loop {
-            let Some(next) = column.checked_add_signed(by.signum()) else {
-                return BoardAction::None;
-            };
-            let Some(beside) = Column::ALL.get(next) else {
-                return BoardAction::None;
-            };
-            if board.lane(*beside).count() > 0 {
-                break *beside;
-            }
-            column = next;
+        let from = selected.at.column.index();
+        let filled = |column: &&Column| board.lane(**column).count() > 0;
+        let to = match way {
+            Way::Left => Column::ALL[..from].iter().rev().find(filled),
+            Way::Right => Column::ALL[from + 1..].iter().find(filled),
         };
-        self.enter(to)
+        to.map_or(BoardAction::None, |to| self.enter(*to))
     }
 
     fn enter(&mut self, column: Column) -> BoardAction {
@@ -366,8 +378,8 @@ impl BoardPane {
             }
         }
         match PaneKey::of(key, shortcuts) {
-            PaneKey::Shortcut('h') | PaneKey::Bare(KeyCode::Left) => self.cross(-1),
-            PaneKey::Shortcut('l') | PaneKey::Bare(KeyCode::Right) => self.cross(1),
+            PaneKey::Shortcut('h') | PaneKey::Bare(KeyCode::Left) => self.cross(Way::Left),
+            PaneKey::Shortcut('l') | PaneKey::Bare(KeyCode::Right) => self.cross(Way::Right),
             PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => self.step(1),
             PaneKey::Shortcut('k') | PaneKey::Bare(KeyCode::Up) => self.step(-1),
             PaneKey::Shortcut('g') | PaneKey::Bare(KeyCode::Home) => self.step(isize::MIN),
@@ -391,6 +403,7 @@ impl BoardPane {
             MouseEventKind::Down(MouseButton::Left) => self.press(local, now),
             MouseEventKind::Drag(MouseButton::Left) => self.drag(local),
             MouseEventKind::Up(MouseButton::Left) => self.release(),
+            MouseEventKind::Moved => self.forget_drag(),
             _ => BoardAction::None,
         }
     }
@@ -405,7 +418,7 @@ impl BoardPane {
             .saturating_sub(usize::from(lane.body.height));
         let top = &mut self.tops[lane.column.index()];
         let scrolled = top.saturating_add_signed(by).min(most);
-        self.reveals = false;
+        self.reveals = Reveals::Nothing;
         if *top == scrolled {
             return BoardAction::None;
         }
@@ -415,14 +428,9 @@ impl BoardPane {
 
     fn press(&mut self, at: Position, now: Instant) -> BoardAction {
         self.dragging = None;
-        if let Some(hidden) = self.laid.hidden
-            && hidden.contains(at)
-        {
-            let after = self.laid.after.filter(|_| at.x >= self.laid.after_from);
-            return match after.or(self.laid.before) {
-                Some(column) => self.enter(column),
-                None => BoardAction::None,
-            };
+        let mut edges = self.laid.edges.iter();
+        if let Some(edge) = edges.find(|edge| edge.at.contains(at)) {
+            return self.enter(edge.column);
         }
         let Some(lane) = self.laid.lane_at(at.x) else {
             return BoardAction::None;
@@ -481,6 +489,13 @@ impl BoardPane {
         BoardAction::Redraw
     }
 
+    fn forget_drag(&mut self) -> BoardAction {
+        match self.dragging.take() {
+            Some(_) => BoardAction::Redraw,
+            None => BoardAction::None,
+        }
+    }
+
     fn release(&mut self) -> BoardAction {
         let Some(dragging) = self.dragging.take() else {
             return BoardAction::None;
@@ -511,11 +526,15 @@ impl BoardPane {
             let room = usize::from(body.height);
             let top = &mut self.tops[shown.column.index()];
             *top = (*top).min(lane.rows.len().saturating_sub(room));
-            if self.reveals
-                && let Some(selected) = &self.selected
-                && selected.at.column == shown.column
-            {
-                *top = lane.top_revealing(selected.at, *top, room);
+            let selected = self.selected.as_ref().map(|it| it.at);
+            let selected = selected.filter(|at| at.column == shown.column);
+            let revealed = selected.filter(|at| match self.reveals {
+                Reveals::Nothing => false,
+                Reveals::CardThatLeft => !lane.starts_in(*at, *top..*top + room),
+                Reveals::Card => true,
+            });
+            if let Some(at) = revealed {
+                *top = lane.top_revealing(at, *top, room);
             }
             lanes.push(lane);
         }
@@ -552,15 +571,16 @@ impl BoardPane {
             y: at.y - area.y,
             ..at
         };
-        self.laid.before = fitted.before.last().copied();
-        self.laid.after = fitted.after.first().copied();
         if let Some(hidden) = frame.hidden {
-            let after = render::draw_hidden(buffer, hidden, &board, &fitted);
-            self.laid.hidden = Some(local(hidden));
-            self.laid.after_from = local(after).x;
+            let edges = render::draw_hidden(buffer, hidden, &board, &fitted);
+            let edges = edges.into_iter().map(|edge| Edge {
+                at: local(edge.at),
+                ..edge
+            });
+            self.laid.edges.extend(edges);
         }
         let lanes = self.laid_rows(&board, 0..fitted.shown.len(), &fitted, frame);
-        self.reveals = false;
+        self.reveals = Reveals::Nothing;
         let lit = if focused { Lit::Focused } else { Lit::Resting };
         let mut cursor = None;
         for (shown, lane) in fitted.shown.iter().zip(lanes) {

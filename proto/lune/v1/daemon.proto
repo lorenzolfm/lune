@@ -1953,8 +1953,10 @@ message FlowSummary {
   optional FlowDependency start_after = 41;
   optional FlowDependency land_after = 42;
   optional FlowStageKind stage_kind = 43;
-  optional FlowLandingPlace landing_place = 44;
-  optional uint32 start_place = 45;
+  oneof place {
+    FlowLandingPlace landing_place = 44;
+    uint32 start_place = 45;
+  }
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
