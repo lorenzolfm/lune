@@ -1866,7 +1866,6 @@ impl Daemon for Host {
             dir,
             kind,
             harness,
-            amend,
         } = request.into_inner();
         let dir = directory(&dir)?;
         let kind = DraftKind::of_api(kind).map_err(InvalidRequest::new)?;
@@ -1874,15 +1873,13 @@ impl Daemon for Host {
             Harness::said(harness).map_err(|why| InvalidRequest::new(format!("harness: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let answer = daemon
-                .draft_source_control(source_control::draft_request(
-                    None, &dir, kind, harness, amend,
-                ))
+                .draft_source_control(source_control::draft_request(None, &dir, kind, harness))
                 .await?
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
         let answer = late_cancellable(move |wanted| {
-            let drafted = source_control::draft_while(&dir, kind, amend, harness, wanted)?;
+            let drafted = source_control::draft_while(&dir, kind, harness, wanted)?;
             Some(
                 drafted
                     .map(|text| text.to_api())

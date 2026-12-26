@@ -824,10 +824,9 @@ impl Luned {
         &mut self,
         dir: &Dir,
         kind: DraftKind,
-        amend: bool,
         harness: Harness,
     ) -> Result<DraftedText, String> {
-        let request = source_control::draft_request(self.asked_on(), dir, kind, harness, amend);
+        let request = source_control::draft_request(self.asked_on(), dir, kind, harness);
         self.answer_of(source_control::DRAFTING, |daemon, patience| async move {
             daemon.draft_source_control(patience, request).await
         })

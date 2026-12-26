@@ -18,13 +18,13 @@ use ratatui::text::{Line, Span};
 
 use crate::agents::Harness;
 use crate::brief::{self, BoxRoom};
-use crate::cursor::{self, CursorPlacement};
+use crate::cursor::{self, CursorPlacement, Field};
 use crate::menu::{self, Hint, PaneKey, SourceControlIntent};
 use crate::moonlight;
 use crate::notices::Level;
 use crate::reach::Luned;
 use crate::review_findings::{
-    TextBuffer, sanitize_display, sanitize_draft_input, short_sha, wrap_editable_lines,
+    sanitize_display, sanitize_draft_input, short_sha, wrap_editable_lines,
 };
 use crate::sidebar::ACCENT;
 
@@ -58,10 +58,7 @@ pub enum SourceControlAsk {
     },
     Push(ManualPush),
     CreatePull(NewPull),
-    Draft {
-        kind: DraftKind,
-        amend: bool,
-    },
+    Draft(DraftKind),
 }
 
 #[derive(Debug)]
@@ -98,7 +95,7 @@ impl SourceControlAsk {
                 "pushing with --force-with-lease…"
             }
             SourceControlAsk::CreatePull(_) => "creating the PR…",
-            SourceControlAsk::Draft { .. } => "drafting…",
+            SourceControlAsk::Draft(_) => "drafting…",
         }
     }
 
@@ -121,7 +118,7 @@ impl SourceControlAsk {
             SourceControlAsk::CreatePull(_) => {
                 SourceControlAnswer::PullCreated(Err(uncreated(why)))
             }
-            SourceControlAsk::Draft { kind, .. } => SourceControlAnswer::Drafted(*kind, Err(why)),
+            SourceControlAsk::Draft(kind) => SourceControlAnswer::Drafted(*kind, Err(why)),
         }
     }
 
@@ -167,10 +164,9 @@ impl SourceControlAsk {
             }) => SourceControlAnswer::PullCreated(
                 luned.create_pull_request(dir, title, body, base, draft),
             ),
-            SourceControlAsk::Draft { kind, amend } => SourceControlAnswer::Drafted(
-                kind,
-                luned.draft_source_control(dir, kind, amend, harness),
-            ),
+            SourceControlAsk::Draft(kind) => {
+                SourceControlAnswer::Drafted(kind, luned.draft_source_control(dir, kind, harness))
+            }
         }
     }
 }
@@ -306,15 +302,15 @@ impl Trouble {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Modal {
     Commit {
-        message: TextBuffer,
+        message: Field<String>,
         amend: bool,
         scroll: usize,
         trouble: Option<Trouble>,
     },
     CreatePull {
-        title: TextBuffer,
-        body: TextBuffer,
-        base: TextBuffer,
+        title: Field<String>,
+        body: Field<String>,
+        base: Field<String>,
         draft: bool,
         focus: PullField,
         scroll: usize,
@@ -328,7 +324,7 @@ enum Modal {
 }
 
 impl Modal {
-    fn edited(&mut self) -> Option<(&mut TextBuffer, bool)> {
+    fn edited(&mut self) -> Option<(&mut Field<String>, bool)> {
         match self {
             Modal::Commit { message, .. } => Some((message, true)),
             Modal::CreatePull {
@@ -365,9 +361,15 @@ impl Modal {
         let Some((slot, multiline)) = self.edited() else {
             return false;
         };
-        let (_, cut) = slot.insert_str(text, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX, multiline);
+        let room = TEXT_BYTES_MAX.saturating_sub(slot.as_str().len());
+        let (clean, cut) = sanitize_draft_input(text, room, PASTE_SCAN_BYTES_MAX);
+        if multiline {
+            slot.insert_str(&clean);
+        } else {
+            slot.insert_str(&clean.replace('\n', " "));
+        }
         assert!(
-            slot.len() <= TEXT_BYTES_MAX,
+            slot.as_str().len() <= TEXT_BYTES_MAX,
             "typed text stays within its bound"
         );
         if cut {
@@ -375,6 +377,41 @@ impl Modal {
         }
         true
     }
+}
+
+fn field_edit(key: &KeyEvent) -> Option<fn(&mut Field<String>)> {
+    Some(match (key.modifiers, key.code) {
+        (KeyModifiers::NONE, KeyCode::Left) => Field::move_left,
+        (KeyModifiers::NONE, KeyCode::Right) => Field::move_right,
+        (KeyModifiers::NONE, KeyCode::Up) => Field::move_up,
+        (KeyModifiers::NONE, KeyCode::Down) => Field::move_down,
+        (KeyModifiers::NONE, KeyCode::Home) => Field::move_home,
+        (KeyModifiers::NONE, KeyCode::End) | (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
+            Field::move_end
+        }
+        (KeyModifiers::NONE | KeyModifiers::CONTROL, KeyCode::Backspace) => |field| {
+            field.backspace();
+        },
+        (KeyModifiers::NONE, KeyCode::Delete) => |field| {
+            field.delete();
+        },
+        (KeyModifiers::CONTROL, KeyCode::Char('u')) => |field| {
+            field.delete_to_line_start();
+        },
+        (KeyModifiers::CONTROL, KeyCode::Char('w')) => |field| {
+            field.delete_prev_word();
+        },
+        _ => return None,
+    })
+}
+
+fn first_message(status: Option<&WorktreeStatus>, amend: bool) -> String {
+    let head = status
+        .filter(|_| amend)
+        .and_then(|status| status.head_message.as_deref())
+        .unwrap_or_default();
+    let (message, cut) = sanitize_draft_input(head, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
+    if cut { String::new() } else { message }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -409,7 +446,7 @@ pub struct SourceControlDrawer {
     selected: usize,
     modal: Option<Modal>,
     unsent_message: String,
-    unsent_pull: Option<PullDraft>,
+    unsent_pull: PullDraft,
 }
 
 impl SourceControlDrawer {
@@ -443,27 +480,30 @@ impl SourceControlDrawer {
             self.in_flight,
             Some(SourceControlAsk::Commit { .. } | SourceControlAsk::CreatePull(_))
         );
-        if !submitting {
-            match closed {
-                Some(Modal::Commit { message, .. }) if !message.is_empty() => {
-                    self.unsent_message = message.into_string();
-                }
-                Some(Modal::CreatePull {
-                    title,
-                    body,
-                    base,
-                    draft,
-                    ..
-                }) if !title.is_empty() || !body.is_empty() || !base.is_empty() || draft => {
-                    self.unsent_pull = Some(PullDraft {
-                        title: title.into_string(),
-                        body: body.into_string(),
-                        base: base.into_string(),
-                        draft,
-                    });
-                }
-                _ => {}
+        if submitting {
+            return;
+        }
+        match closed {
+            Some(Modal::Commit { message, amend, .. })
+                if message.as_str() != first_message(self.status.as_ref(), amend) =>
+            {
+                self.unsent_message = message.into_buffer();
             }
+            Some(Modal::CreatePull {
+                title,
+                body,
+                base,
+                draft,
+                ..
+            }) => {
+                self.unsent_pull = PullDraft {
+                    title: title.into_buffer(),
+                    body: body.into_buffer(),
+                    base: base.into_buffer(),
+                    draft,
+                };
+            }
+            Some(Modal::Commit { .. } | Modal::ConfirmForcePush { .. }) | None => {}
         }
     }
 
@@ -494,7 +534,7 @@ impl SourceControlDrawer {
         }
         match intent {
             SourceControlIntent::Inspect => {}
-            SourceControlIntent::Commit => self.compose_commit(false),
+            SourceControlIntent::Commit => return self.compose_commit(false),
             SourceControlIntent::CreatePull => self.compose_pull(),
             SourceControlIntent::Push => {
                 return self.begin(SourceControlAsk::Push(ManualPush::FastForward));
@@ -511,55 +551,70 @@ impl SourceControlDrawer {
         DrawerAction::Ask(ask)
     }
 
-    fn compose_commit(&mut self, amend: bool) {
-        if self.in_flight.is_none() {
-            let mut message = std::mem::take(&mut self.unsent_message);
-            if amend
-                && message.is_empty()
-                && let Some(head) = self.status.as_ref().and_then(|s| s.head_message.as_deref())
-            {
-                let (clean, _) = sanitize_draft_input(head, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
-                message = clean;
-            }
-            self.modal = Some(Modal::Commit {
-                message: TextBuffer::new(message),
-                amend,
-                scroll: 0,
-                trouble: None,
-            });
+    fn compose_commit(&mut self, amend: bool) -> DrawerAction {
+        if self.in_flight.is_some() {
+            return DrawerAction::None;
+        }
+        let mut message = std::mem::take(&mut self.unsent_message);
+        if message.is_empty() {
+            message = first_message(self.status.as_ref(), amend);
+        }
+        self.modal = Some(Modal::Commit {
+            message: Field::new(message),
+            amend,
+            scroll: 0,
+            trouble: None,
+        });
+        if amend {
+            self.read_status()
+        } else {
+            DrawerAction::None
+        }
+    }
+
+    fn toggle_amend(&mut self) -> DrawerAction {
+        let Some(Modal::Commit { message, amend, .. }) = &mut self.modal else {
+            return DrawerAction::None;
+        };
+        let status = self.status.as_ref();
+        let untouched = message.as_str() == first_message(status, *amend);
+        *amend = !*amend;
+        if untouched {
+            *message = Field::new(first_message(status, *amend));
+        }
+        if *amend {
+            self.read_status()
+        } else {
+            DrawerAction::None
         }
     }
 
     fn compose_pull(&mut self) {
-        if self.in_flight.is_none() {
-            let default_base = self
+        if self.in_flight.is_some() {
+            return;
+        }
+        let PullDraft {
+            title,
+            body,
+            mut base,
+            draft,
+        } = std::mem::take(&mut self.unsent_pull);
+        if base.is_empty() {
+            base = self
                 .status
                 .as_ref()
-                .and_then(|s| s.base_branch.clone())
+                .and_then(|status| status.base_branch.clone())
                 .unwrap_or_default();
-            let (title, body, base, draft) = match self.unsent_pull.take() {
-                Some(saved) => (
-                    saved.title,
-                    saved.body,
-                    if saved.base.is_empty() {
-                        default_base
-                    } else {
-                        saved.base
-                    },
-                    saved.draft,
-                ),
-                None => (String::new(), String::new(), default_base, false),
-            };
-            self.modal = Some(Modal::CreatePull {
-                title: TextBuffer::new(title),
-                body: TextBuffer::new(body),
-                base: TextBuffer::new(base),
-                draft,
-                focus: PullField::Title,
-                scroll: 0,
-                trouble: None,
-            });
         }
+        self.modal = Some(Modal::CreatePull {
+            title: Field::new(title),
+            body: Field::new(body),
+            base: Field::new(base),
+            draft,
+            focus: PullField::Title,
+            scroll: 0,
+            trouble: None,
+        });
     }
 
     fn keep_selected_in(&mut self, files: usize) {
@@ -575,20 +630,16 @@ impl SourceControlDrawer {
                         if base.is_empty()
                             && let Some(default) = &status.base_branch =>
                     {
-                        base.set(default.clone());
+                        *base = Field::new(default.clone());
                     }
-                    Some(Modal::Commit {
-                        message,
-                        amend: true,
-                        ..
-                    }) if message.is_empty()
-                        && let Some(head) = &status.head_message =>
-                    {
-                        let (clean, _) =
-                            sanitize_draft_input(head, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
-                        message.set(clean);
+                    Some(Modal::Commit { message, amend, .. }) => {
+                        let before = first_message(self.status.as_ref(), *amend);
+                        let now = first_message(Some(&status), *amend);
+                        if message.as_str() == before && before != now {
+                            *message = Field::new(now);
+                        }
                     }
-                    _ => {}
+                    Some(Modal::CreatePull { .. } | Modal::ConfirmForcePush { .. }) | None => {}
                 }
                 self.keep_selected_in(status.files.len());
                 self.status = Some(status);
@@ -621,11 +672,13 @@ impl SourceControlDrawer {
                 let Some(SourceControlAsk::Commit { message, amend }) = asked else {
                     return false;
                 };
-                if committed.is_ok() {
-                    self.unsent_message.clear();
+                if committed.is_ok()
+                    && let Some(status) = &mut self.status
+                {
+                    status.head_message = None;
                 }
                 let failed = committed.err().map(|uncommitted| Modal::Commit {
-                    message: TextBuffer::new(message),
+                    message: Field::new(message),
                     amend,
                     scroll: 0,
                     trouble: Some(match uncommitted {
@@ -668,13 +721,10 @@ impl SourceControlDrawer {
                 let Some(SourceControlAsk::CreatePull(asked)) = asked else {
                     return false;
                 };
-                if created.is_ok() {
-                    self.unsent_pull = None;
-                }
                 let failed = created.err().map(|uncreated| Modal::CreatePull {
-                    title: TextBuffer::new(asked.title),
-                    body: TextBuffer::new(asked.body),
-                    base: TextBuffer::new(asked.base.unwrap_or_default()),
+                    title: Field::new(asked.title),
+                    body: Field::new(asked.body),
+                    base: Field::new(asked.base.unwrap_or_default()),
                     draft: asked.draft,
                     focus: PullField::Title,
                     scroll: 0,
@@ -683,9 +733,9 @@ impl SourceControlDrawer {
                 self.show_failure(failed)
             }
             SourceControlAnswer::Drafted(kind, drafted) => {
-                let asked = self.in_flight.take_if(|ask| {
-                    matches!(ask, SourceControlAsk::Draft { kind: asked_kind, .. } if *asked_kind == kind)
-                });
+                let asked = self
+                    .in_flight
+                    .take_if(|ask| *ask == SourceControlAsk::Draft(kind));
                 if asked.is_some() {
                     self.drafted(kind, drafted);
                 }
@@ -710,7 +760,7 @@ impl SourceControlDrawer {
         };
         match (kind, modal) {
             (
-                DraftKind::Commit,
+                DraftKind::Commit | DraftKind::Amend,
                 Modal::Commit {
                     message, trouble, ..
                 },
@@ -722,7 +772,7 @@ impl SourceControlDrawer {
                 };
                 let (clean, _) =
                     sanitize_draft_input(&combined, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
-                message.set(clean);
+                *message = Field::new(clean);
                 *trouble = None;
             }
             (
@@ -738,12 +788,12 @@ impl SourceControlDrawer {
                     sanitize_draft_input(&title, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
                 let (clean_body, _) =
                     sanitize_draft_input(&body, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
-                shown_title.set(clean_title.replace('\n', " "));
-                shown_body.set(clean_body);
+                *shown_title = Field::new(clean_title.replace('\n', " "));
+                *shown_body = Field::new(clean_body);
                 *trouble = None;
             }
             (
-                DraftKind::Commit | DraftKind::PullRequest,
+                DraftKind::Commit | DraftKind::Amend | DraftKind::PullRequest,
                 Modal::Commit { .. } | Modal::CreatePull { .. } | Modal::ConfirmForcePush { .. },
             ) => {}
         }
@@ -794,8 +844,8 @@ impl SourceControlDrawer {
                     change: StageChange::Unstage,
                 });
             }
-            PaneKey::Shortcut('c') => self.compose_commit(false),
-            PaneKey::Shortcut('A') => self.compose_commit(true),
+            PaneKey::Shortcut('c') => return self.compose_commit(false),
+            PaneKey::Shortcut('A') => return self.compose_commit(true),
             PaneKey::Shortcut('p') => {
                 return self.begin(SourceControlAsk::Push(ManualPush::FastForward));
             }
@@ -834,7 +884,7 @@ impl SourceControlDrawer {
         if bare && key.code == KeyCode::Esc {
             self.close_modal();
             self.in_flight
-                .take_if(|ask| matches!(ask, SourceControlAsk::Draft { .. }));
+                .take_if(|ask| matches!(ask, SourceControlAsk::Draft(_)));
             return DrawerAction::None;
         }
         if self.in_flight.is_some() {
@@ -843,32 +893,14 @@ impl SourceControlDrawer {
         let Some(modal) = self.modal.as_mut() else {
             return DrawerAction::None;
         };
+        if let Some(edit) = field_edit(key) {
+            if let Some((field, _)) = modal.edited() {
+                edit(field);
+            }
+            return DrawerAction::None;
+        }
         if key.modifiers == KeyModifiers::CONTROL {
             return match key.code {
-                KeyCode::Backspace => {
-                    if let Some((slot, _)) = modal.edited() {
-                        slot.backspace();
-                    }
-                    DrawerAction::None
-                }
-                KeyCode::Char('e') => {
-                    if let Some((slot, _)) = modal.edited() {
-                        slot.move_line_end();
-                    }
-                    DrawerAction::None
-                }
-                KeyCode::Char('u') => {
-                    if let Some((slot, _)) = modal.edited() {
-                        slot.delete_to_line_start();
-                    }
-                    DrawerAction::None
-                }
-                KeyCode::Char('w') => {
-                    if let Some((slot, _)) = modal.edited() {
-                        slot.delete_word_backward();
-                    }
-                    DrawerAction::None
-                }
                 KeyCode::Char(ch) if pressed => self.modal_ctrl(ch),
                 _ => DrawerAction::None,
             };
@@ -904,49 +936,7 @@ impl SourceControlDrawer {
             (KeyCode::Enter, _) if bare => {
                 modal.insert("\n");
             }
-            (KeyCode::Backspace, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.backspace();
-                }
-            }
-            (KeyCode::Delete, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.delete();
-                }
-            }
-            (KeyCode::Left, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_left();
-                }
-            }
-            (KeyCode::Right, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_right();
-                }
-            }
-            (KeyCode::Up, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_up();
-                }
-            }
-            (KeyCode::Down, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_down();
-                }
-            }
-            (KeyCode::Home, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_line_start();
-                }
-            }
-            (KeyCode::End, _) if bare => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_line_end();
-                }
-            }
-            (KeyCode::Char(ch), _)
-                if (bare || key.modifiers == KeyModifiers::SHIFT) && !ch.is_control() =>
-            {
+            (KeyCode::Char(ch), _) if bare || key.modifiers == KeyModifiers::SHIFT => {
                 modal.insert(ch.encode_utf8(&mut [0; 4]));
             }
             _ => {}
@@ -955,27 +945,11 @@ impl SourceControlDrawer {
     }
 
     fn modal_ctrl(&mut self, ch: char) -> DrawerAction {
-        let head_message = self
-            .status
-            .as_ref()
-            .and_then(|s| s.head_message.as_deref())
-            .map(str::to_owned);
         let ask = match (ch, self.modal.as_mut()) {
-            ('a', Some(Modal::Commit { message, amend, .. })) => {
-                *amend = !*amend;
-                if *amend
-                    && message.is_empty()
-                    && let Some(head) = head_message.as_deref()
-                {
-                    let (clean, _) =
-                        sanitize_draft_input(head, TEXT_BYTES_MAX, PASTE_SCAN_BYTES_MAX);
-                    message.set(clean);
-                }
-                return DrawerAction::None;
-            }
+            ('a', Some(Modal::Commit { .. })) => return self.toggle_amend(),
             ('a', Some(modal @ Modal::CreatePull { .. })) => {
-                if let Some((slot, _)) = modal.edited() {
-                    slot.move_line_start();
+                if let Some((field, _)) = modal.edited() {
+                    field.move_home();
                 }
                 return DrawerAction::None;
             }
@@ -983,14 +957,15 @@ impl SourceControlDrawer {
                 *draft = !*draft;
                 return DrawerAction::None;
             }
-            ('g', Some(Modal::Commit { amend, .. })) => SourceControlAsk::Draft {
-                kind: DraftKind::Commit,
-                amend: *amend,
-            },
-            ('g', Some(Modal::CreatePull { .. })) => SourceControlAsk::Draft {
-                kind: DraftKind::PullRequest,
-                amend: false,
-            },
+            ('g', Some(Modal::Commit { amend: false, .. })) => {
+                SourceControlAsk::Draft(DraftKind::Commit)
+            }
+            ('g', Some(Modal::Commit { amend: true, .. })) => {
+                SourceControlAsk::Draft(DraftKind::Amend)
+            }
+            ('g', Some(Modal::CreatePull { .. })) => {
+                SourceControlAsk::Draft(DraftKind::PullRequest)
+            }
             (
                 'f',
                 Some(Modal::Commit {
@@ -1009,13 +984,13 @@ impl SourceControlDrawer {
                     ..
                 }),
             ) => {
-                if message.text().trim().is_empty() {
+                if message.as_str().trim().is_empty() {
                     *trouble = Some(Trouble::Other("the commit message is empty".to_owned()));
                     return DrawerAction::None;
                 }
                 *trouble = None;
                 SourceControlAsk::Commit {
-                    message: message.text().to_owned(),
+                    message: message.as_str().to_owned(),
                     amend: *amend,
                 }
             }
@@ -1030,15 +1005,15 @@ impl SourceControlDrawer {
                     ..
                 }),
             ) => {
-                if title.text().trim().is_empty() {
+                if title.as_str().trim().is_empty() {
                     *trouble = Some("the PR title is empty".to_owned());
                     return DrawerAction::None;
                 }
                 *trouble = None;
-                let base = base.text().trim();
+                let base = base.as_str().trim();
                 SourceControlAsk::CreatePull(NewPull {
-                    title: title.text().trim().to_owned(),
-                    body: body.text().to_owned(),
+                    title: title.as_str().trim().to_owned(),
+                    body: body.as_str().to_owned(),
                     base: (!base.is_empty()).then(|| base.to_owned()),
                     draft: *draft,
                 })
@@ -1171,11 +1146,16 @@ impl SourceControlDrawer {
         if inner < 4 || room < 4 {
             return None;
         }
-        let (title, content, text_cursor) = match modal {
+        let (title, content, caret) = match modal {
             Modal::Commit { message, amend, .. } => {
                 let title = if *amend { "Amend commit" } else { "Commit" };
                 let (lines, row, column) = editor(message, inner);
-                (title, lines, Some((row, column)))
+                let caret = ModalCaret {
+                    row,
+                    column,
+                    shown_from: row,
+                };
+                (title, lines, Some(caret))
             }
             Modal::CreatePull {
                 title,
@@ -1195,8 +1175,8 @@ impl SourceControlDrawer {
                     (PullField::Body, "Body", &*body),
                     (PullField::Base, "Base", &*base),
                 ];
-                let (lines, at) = pull_fields(&fields, *focus, inner);
-                (heading, lines, Some(at))
+                let (lines, caret) = pull_fields(&fields, *focus, inner);
+                (heading, lines, Some(caret))
             }
             Modal::ConfirmForcePush {
                 branch,
@@ -1210,19 +1190,12 @@ impl SourceControlDrawer {
         };
         let footer = modal_footer(modal, inner, room, has_free_agent);
         let content_room = room.saturating_sub(footer.len()).max(1);
-        let total_lines = content.len();
-        let start = match (modal.scroll_mut(), text_cursor) {
-            (Some(scroll), Some((cursor_row, _))) => {
-                if cursor_row < *scroll {
-                    *scroll = cursor_row;
-                } else if cursor_row >= *scroll + content_room {
-                    *scroll = cursor_row + 1 - content_room;
-                }
-                let max_scroll = total_lines.saturating_sub(content_room);
-                *scroll = (*scroll).min(max_scroll);
+        let start = match (modal.scroll_mut(), caret) {
+            (Some(scroll), Some(caret)) => {
+                *scroll = caret.scrolled(*scroll, content_room, content.len());
                 *scroll
             }
-            _ => 0,
+            (None, _) | (_, None) => 0,
         };
         let mut lines: Vec<Line<'static>> =
             content.into_iter().skip(start).take(content_room).collect();
@@ -1240,8 +1213,10 @@ impl SourceControlDrawer {
         };
         let drawn = box_room.draw(buffer, title, &right, &lines);
         let shown = cursor::box_content(drawn);
-        match text_cursor {
-            Some((row, column)) => CursorPlacement::text_input_at(shown, row - start, column),
+        match caret {
+            Some(ModalCaret { row, column, .. }) => {
+                CursorPlacement::text_input_at(shown, row - start, column)
+            }
             None => cursor::navigation_on_row(buffer, shown, shown.y),
         }
     }
@@ -1268,21 +1243,41 @@ fn counts(status: &WorktreeStatus) -> String {
     parts.join(" ")
 }
 
-fn editor(buffer: &TextBuffer, inner: usize) -> (Vec<Line<'static>>, usize, u16) {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModalCaret {
+    row: usize,
+    column: u16,
+    shown_from: usize,
+}
+
+impl ModalCaret {
+    fn scrolled(self, scroll: usize, room: usize, rows: usize) -> usize {
+        assert!(room > 0, "the caret has a row to stand on");
+        assert!(self.shown_from <= self.row && self.row < rows);
+        let start = scroll
+            .min(self.shown_from)
+            .max((self.row + 1).saturating_sub(room))
+            .min(rows.saturating_sub(room));
+        assert!((start..start + room).contains(&self.row));
+        start
+    }
+}
+
+fn editor(field: &Field<String>, inner: usize) -> (Vec<Line<'static>>, usize, u16) {
     wrap_editable_lines(
-        buffer.text(),
-        buffer.cursor(),
+        field.as_str(),
+        field.cursor(),
         inner.saturating_sub(2).max(1),
     )
 }
 
 fn pull_fields(
-    fields: &[(PullField, &str, &TextBuffer); 3],
+    fields: &[(PullField, &str, &Field<String>); 3],
     focus: PullField,
     inner: usize,
-) -> (Vec<Line<'static>>, (usize, u16)) {
+) -> (Vec<Line<'static>>, ModalCaret) {
     let mut lines = Vec::new();
-    let mut at = (0, 0);
+    let mut caret = ModalCaret::default();
     for (field, label, text) in fields {
         let focused = *field == focus;
         let (mark, style) = if focused {
@@ -1290,18 +1285,24 @@ fn pull_fields(
         } else {
             (" ", Style::new().fg(moonlight::MUTE))
         };
+        let label_row = lines.len();
         lines.push(Line::styled(format!("{mark}{label}"), style));
         if focused {
-            let (written, row, column) = editor(text, inner);
-            at = (lines.len() + row, column);
+            let (written, row_in_field, column) = editor(text, inner);
+            let row = lines.len() + row_in_field;
+            caret = ModalCaret {
+                row,
+                column,
+                shown_from: if row_in_field == 0 { label_row } else { row },
+            };
             lines.extend(written);
         } else if text.is_empty() {
             lines.push(Line::styled(" (empty)", style));
         } else {
-            lines.extend(brief::paragraphs(text.text(), inner, Style::new()));
+            lines.extend(brief::paragraphs(text.as_str(), inner, Style::new()));
         }
     }
-    (lines, at)
+    (lines, caret)
 }
 
 fn modal_footer(
@@ -1641,10 +1642,7 @@ mod tests {
         );
         assert_eq!(
             drawer.key(&ctrl('g'), ON),
-            DrawerAction::Ask(SourceControlAsk::Draft {
-                kind: DraftKind::PullRequest,
-                amend: false,
-            })
+            DrawerAction::Ask(SourceControlAsk::Draft(DraftKind::PullRequest))
         );
         let drafted = DraftedText {
             title: "Add source control".to_owned(),
@@ -1924,90 +1922,198 @@ mod tests {
         );
     }
 
-    #[test]
-    fn amend_prefills_head_message_without_overwriting_typed_text_and_drafts_with_amend() {
-        let mut with_head = status(FileState::Staged);
-        with_head.head_message = Some("Original subject\n\nOriginal body".to_owned());
+    fn status_of_head(message: &str) -> WorktreeStatus {
+        WorktreeStatus {
+            head_message: Some(message.to_owned()),
+            ..status(FileState::Staged)
+        }
+    }
 
+    fn opened_at(head_message: &str) -> SourceControlDrawer {
         let mut drawer = SourceControlDrawer::new();
         let _ = drawer.open();
-        assert!(!drawer.answered(SourceControlAnswer::Status(Ok(with_head.clone()))));
+        reads(&mut drawer, head_message);
+        drawer
+    }
 
-        drawer.key(&press(KeyCode::Char('A')), ON);
-        assert_eq!(
-            drawer.key(&ctrl('g'), ON),
-            DrawerAction::Ask(SourceControlAsk::Draft {
-                kind: DraftKind::Commit,
-                amend: true,
-            })
-        );
-        drawer.key(&press(KeyCode::Esc), ON);
-        drawer.unsent_message.clear();
+    fn reads(drawer: &mut SourceControlDrawer, head_message: &str) {
+        let status = status_of_head(head_message);
+        assert!(!drawer.answered(SourceControlAnswer::Status(Ok(status))));
+    }
 
-        drawer.key(&press(KeyCode::Char('A')), ON);
-        assert_eq!(
-            drawer.key(&ctrl('s'), ON),
-            DrawerAction::Ask(SourceControlAsk::Commit {
-                message: "Original subject\n\nOriginal body".to_owned(),
-                amend: true,
-            })
-        );
-        let committed = Committed {
-            oid: oid(),
-            summary: "Original subject".to_owned(),
-        };
-        assert!(!drawer.answered(SourceControlAnswer::Committed(Ok(committed))));
+    fn amend_of(message: &str) -> DrawerAction {
+        DrawerAction::Ask(SourceControlAsk::Commit {
+            message: message.to_owned(),
+            amend: true,
+        })
+    }
 
-        drawer.key(&press(KeyCode::Char('c')), ON);
-        drawer.key(&ctrl('a'), ON);
-        assert_eq!(
-            drawer.key(&ctrl('s'), ON),
-            DrawerAction::Ask(SourceControlAsk::Commit {
-                message: "Original subject\n\nOriginal body".to_owned(),
-                amend: true,
-            })
-        );
-        let committed = Committed {
-            oid: oid(),
-            summary: "Original subject".to_owned(),
-        };
-        assert!(!drawer.answered(SourceControlAnswer::Committed(Ok(committed))));
+    fn message_of(drawer: &SourceControlDrawer) -> &str {
+        match &drawer.modal {
+            Some(Modal::Commit { message, .. }) => message.as_str(),
+            modal => panic!("a commit is composed, not {modal:?}"),
+        }
+    }
 
-        drawer.key(&press(KeyCode::Char('c')), ON);
-        typed(&mut drawer, "Custom");
-        drawer.key(&ctrl('a'), ON);
-        assert_eq!(
-            drawer.key(&ctrl('s'), ON),
-            DrawerAction::Ask(SourceControlAsk::Commit {
-                message: "Custom".to_owned(),
-                amend: true,
-            })
-        );
+    const HEAD: &str = "Original subject\n\nOriginal body";
+    const READS: DrawerAction = DrawerAction::Ask(SourceControlAsk::Status);
+
+    #[test]
+    fn an_amend_starts_from_the_message_of_head() {
+        let mut drawer = opened_at(HEAD);
+        assert_eq!(drawer.key(&press(KeyCode::Char('A')), ON), READS);
+        assert_eq!(drawer.key(&ctrl('s'), ON), amend_of(HEAD));
 
         let mut late = SourceControlDrawer::new();
         let _ = late.open();
         late.key(&press(KeyCode::Char('A')), ON);
-        assert!(!late.answered(SourceControlAnswer::Status(Ok(with_head.clone()))));
-        assert_eq!(
-            late.key(&ctrl('s'), ON),
-            DrawerAction::Ask(SourceControlAsk::Commit {
-                message: "Original subject\n\nOriginal body".to_owned(),
-                amend: true,
-            })
-        );
+        assert_eq!(message_of(&late), "");
+        reads(&mut late, HEAD);
+        assert_eq!(late.key(&ctrl('s'), ON), amend_of(HEAD));
+    }
 
-        let mut late_typed = SourceControlDrawer::new();
-        let _ = late_typed.open();
-        late_typed.key(&press(KeyCode::Char('A')), ON);
-        typed(&mut late_typed, "Mine");
-        assert!(!late_typed.answered(SourceControlAnswer::Status(Ok(with_head))));
-        assert_eq!(
-            late_typed.key(&ctrl('s'), ON),
-            DrawerAction::Ask(SourceControlAsk::Commit {
-                message: "Mine".to_owned(),
-                amend: true,
-            })
-        );
+    #[test]
+    fn a_message_of_head_that_was_not_edited_never_reaches_a_new_commit() {
+        let mut drawer = opened_at(HEAD);
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        drawer.key(&press(KeyCode::Esc), ON);
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        assert_eq!(message_of(&drawer), "");
+
+        assert_eq!(drawer.key(&ctrl('a'), ON), READS);
+        assert_eq!(message_of(&drawer), HEAD);
+        assert_eq!(drawer.key(&ctrl('a'), ON), DrawerAction::None);
+        assert_eq!(message_of(&drawer), "");
+    }
+
+    #[test]
+    fn an_amend_that_was_not_edited_follows_head() {
+        let mut drawer = opened_at(HEAD);
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        drawer.key(&press(KeyCode::Home), ON);
+        reads(&mut drawer, HEAD);
+        typed(&mut drawer, "* ");
+        assert_eq!(message_of(&drawer), "Original subject\n\n* Original body");
+        for _ in 0..2 {
+            drawer.key(&press(KeyCode::Backspace), ON);
+        }
+
+        reads(&mut drawer, "Pushed by an agent");
+        assert_eq!(message_of(&drawer), "Pushed by an agent");
+        drawer.key(&press(KeyCode::Esc), ON);
+        reads(&mut drawer, "Pushed again");
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        assert_eq!(drawer.key(&ctrl('s'), ON), amend_of("Pushed again"));
+
+        let committed = Committed {
+            oid: oid(),
+            summary: "Pushed again".to_owned(),
+        };
+        assert!(!drawer.answered(SourceControlAnswer::Committed(Ok(committed))));
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        assert_eq!(message_of(&drawer), "", "HEAD is not read since the commit");
+        reads(&mut drawer, "Rewritten by a hook");
+        assert_eq!(message_of(&drawer), "Rewritten by a hook");
+    }
+
+    #[test]
+    fn an_edited_message_is_kept_from_head() {
+        let mut drawer = opened_at(HEAD);
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Mine");
+        drawer.key(&ctrl('a'), ON);
+        reads(&mut drawer, "Another");
+        assert_eq!(message_of(&drawer), "Mine");
+        drawer.key(&press(KeyCode::Esc), ON);
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        assert_eq!(drawer.key(&ctrl('s'), ON), amend_of("Mine"));
+
+        let mut emptied = opened_at("Subject");
+        emptied.key(&press(KeyCode::Char('A')), ON);
+        emptied.key(&ctrl('u'), ON);
+        reads(&mut emptied, "Subject");
+        assert_eq!(message_of(&emptied), "", "an emptied message stays empty");
+    }
+
+    #[test]
+    fn a_message_of_head_too_long_to_edit_whole_is_left_out() {
+        let mut drawer = opened_at(&"x".repeat(TEXT_BYTES_MAX + 1));
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        assert_eq!(message_of(&drawer), "");
+    }
+
+    #[test]
+    fn a_draft_of_an_amend_never_lands_in_a_new_commit() {
+        let mut drawer = opened_at(HEAD);
+        let drafts = |kind| DrawerAction::Ask(SourceControlAsk::Draft(kind));
+        let drafted = |kind, title: &str| {
+            let text = DraftedText {
+                title: title.to_owned(),
+                body: String::new(),
+            };
+            SourceControlAnswer::Drafted(kind, Ok(text))
+        };
+        drawer.key(&press(KeyCode::Char('A')), ON);
+        assert_eq!(drawer.key(&ctrl('g'), ON), drafts(DraftKind::Amend));
+        drawer.key(&press(KeyCode::Esc), ON);
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        assert_eq!(drawer.key(&ctrl('g'), ON), drafts(DraftKind::Commit));
+        assert!(drawer.answered(drafted(DraftKind::Amend, "Late")));
+        assert_eq!(message_of(&drawer), "");
+        assert!(drawer.answered(drafted(DraftKind::Commit, "Wanted")));
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Wanted"));
+    }
+
+    #[test]
+    fn an_edit_takes_a_whole_grapheme_and_shows_it_under_the_cursor() {
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        assert!(drawer.paste("a👩\u{200d}💻b"));
+        drawer.key(&press(KeyCode::Left), ON);
+        drawer.key(&press(KeyCode::Left), ON);
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buffer = Buffer::empty(area);
+        let cursor = drawer.draw_modal(&mut buffer, area, true).unwrap();
+        assert_eq!(buffer[cursor.position].symbol(), "👩\u{200d}💻");
+        drawer.key(&press(KeyCode::Delete), ON);
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("ab"));
+    }
+
+    #[test]
+    fn the_first_line_of_a_field_scrolls_back_with_its_label() {
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('P')), ON);
+        typed(&mut drawer, "My PR");
+        drawer.key(&press(KeyCode::Tab), ON);
+        assert!(drawer.paste(&"line\n".repeat(40)));
+        let area = Rect::new(0, 0, 60, 12);
+        let at_end = shown(&mut drawer, area);
+        assert!(!at_end.contains("Title"), "{at_end}");
+        drawer.key(&press(KeyCode::BackTab), ON);
+        let at_title = shown(&mut drawer, area);
+        assert!(at_title.contains("▸Title"), "{at_title}");
+        assert!(at_title.contains("My PR"), "{at_title}");
+    }
+
+    #[test]
+    fn the_caret_stays_on_a_drawn_row() {
+        for rows in 1..8usize {
+            for room in 1..8 {
+                for scroll in 0..10 {
+                    for row in 0..rows {
+                        for shown_from in [row, row.saturating_sub(1)] {
+                            let caret = ModalCaret {
+                                row,
+                                column: 1,
+                                shown_from,
+                            };
+                            let start = caret.scrolled(scroll, room, rows);
+                            assert!(start + room <= rows.max(room), "no row past the end");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -3179,12 +3179,12 @@ message DraftSourceControlRequest {
   string dir = 2;
   DraftKind kind = 3;
   optional Harness harness = 4;
-  bool amend = 5;
 
   enum DraftKind {
     DRAFT_KIND_UNSPECIFIED = 0;
     DRAFT_KIND_COMMIT = 1;
     DRAFT_KIND_PULL_REQUEST = 2;
+    DRAFT_KIND_AMEND = 3;
   }
 }
 

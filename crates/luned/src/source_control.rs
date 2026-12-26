@@ -339,6 +339,7 @@ impl CreatedPullRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftKind {
     Commit,
+    Amend,
     PullRequest,
 }
 
@@ -347,6 +348,7 @@ impl DraftKind {
     pub const fn to_api(self) -> i32 {
         match self {
             DraftKind::Commit => ApiDraftKind::Commit as i32,
+            DraftKind::Amend => ApiDraftKind::Amend as i32,
             DraftKind::PullRequest => ApiDraftKind::PullRequest as i32,
         }
     }
@@ -354,9 +356,10 @@ impl DraftKind {
     pub fn of_api(raw: i32) -> Result<Self, String> {
         match ApiDraftKind::try_from(raw) {
             Ok(ApiDraftKind::Commit) => Ok(DraftKind::Commit),
+            Ok(ApiDraftKind::Amend) => Ok(DraftKind::Amend),
             Ok(ApiDraftKind::PullRequest) => Ok(DraftKind::PullRequest),
             Ok(ApiDraftKind::Unspecified) | Err(_) => {
-                Err("kind: must be commit or pull_request".to_owned())
+                Err("kind: must be commit, amend or pull_request".to_owned())
             }
         }
     }
@@ -483,14 +486,12 @@ pub fn draft_request(
     dir: &Dir,
     kind: DraftKind,
     harness: Harness,
-    amend: bool,
 ) -> DraftSourceControlRequest {
     DraftSourceControlRequest {
         on,
         dir: dir.to_string(),
         kind: kind.to_api(),
         harness: Some(harness.to_api().into()),
-        amend,
     }
 }
 
@@ -664,35 +665,31 @@ fn parse_draft_output(raw: &str) -> Result<DraftedText, String> {
 pub fn draft_while(
     dir: &Dir,
     kind: DraftKind,
-    amend: bool,
     harness: Harness,
     wanted: &Wanted,
 ) -> Option<Result<DraftedText, String>> {
+    let (read, nothing) = match kind {
+        DraftKind::Commit => (
+            git::diff_for_commit_draft(dir, DRAFT_DIFF_BYTES_MAX),
+            "no staged or modified diff found to draft a commit message",
+        ),
+        DraftKind::Amend => (
+            git::diff_for_amend_draft(dir, DRAFT_DIFF_BYTES_MAX),
+            "no diff found to draft the message of the amended commit",
+        ),
+        DraftKind::PullRequest => (
+            git::diff_for_pr_draft(dir, DRAFT_DIFF_BYTES_MAX),
+            "no branch commits or diff found to draft a pull request",
+        ),
+    };
+    let content = match read {
+        Ok(content) if !content.trim().is_empty() => content,
+        Ok(_) => return Some(Err(nothing.to_owned())),
+        Err(why) => return Some(Err(why)),
+    };
     let (system, prompt) = match kind {
-        DraftKind::Commit => {
-            let diff = match git::diff_for_commit_draft(dir, amend, DRAFT_DIFF_BYTES_MAX) {
-                Ok(diff) if !diff.trim().is_empty() => diff,
-                Ok(_) => {
-                    return Some(Err(
-                        "no staged or modified diff found to draft a commit message".to_owned(),
-                    ));
-                }
-                Err(why) => return Some(Err(why)),
-            };
-            (COMMIT_SYSTEM, format!("Diff:\n{diff}"))
-        }
-        DraftKind::PullRequest => {
-            let content = match git::diff_for_pr_draft(dir, DRAFT_DIFF_BYTES_MAX) {
-                Ok(content) if !content.trim().is_empty() => content,
-                Ok(_) => {
-                    return Some(Err(
-                        "no branch commits or diff found to draft a pull request".to_owned(),
-                    ));
-                }
-                Err(why) => return Some(Err(why)),
-            };
-            (PR_SYSTEM, content)
-        }
+        DraftKind::Commit | DraftKind::Amend => (COMMIT_SYSTEM, format!("Diff:\n{content}")),
+        DraftKind::PullRequest => (PR_SYSTEM, content),
     };
     let ask = OneAnswer {
         target: AnswerWith::of(harness, CLAUDE_MODEL),
@@ -1151,15 +1148,14 @@ mod tests {
         let work = dir.as_path();
 
         std::fs::write(work.join("README.md"), "init\nunstaged line\n").expect("write unstaged");
-        let unstaged_diff =
-            git::diff_for_commit_draft(&dir, false, 64 * 1024).expect("unstaged diff");
+        let unstaged_diff = git::diff_for_commit_draft(&dir, 64 * 1024).expect("unstaged diff");
         assert!(
             unstaged_diff.contains("+unstaged line"),
             "expected unstaged diff, got: {unstaged_diff}"
         );
 
         staging(&dir, "README.md", StageChange::Stage);
-        let staged_diff = git::diff_for_commit_draft(&dir, false, 64 * 1024).expect("staged diff");
+        let staged_diff = git::diff_for_commit_draft(&dir, 64 * 1024).expect("staged diff");
         assert!(
             staged_diff.contains("+unstaged line"),
             "expected staged diff, got: {staged_diff}"
@@ -1268,14 +1264,15 @@ mod tests {
     }
 
     #[test]
-    fn draft_request_carries_amend_flag() {
-        let dir = Dir::parse("/w/lune").unwrap();
-        assert!(!draft_request(None, &dir, DraftKind::Commit, Harness::ClaudeCode, false).amend);
-        assert!(draft_request(None, &dir, DraftKind::Commit, Harness::ClaudeCode, true).amend);
+    fn each_draft_kind_is_read_back_from_its_wire_value() {
+        for kind in [DraftKind::Commit, DraftKind::Amend, DraftKind::PullRequest] {
+            assert_eq!(DraftKind::of_api(kind.to_api()), Ok(kind));
+        }
+        assert!(DraftKind::of_api(0).is_err());
+        assert!(DraftKind::of_api(4).is_err());
     }
 
-    #[test]
-    fn worktree_status_reads_head_message_and_amend_diffs_parent_or_root() {
+    fn init_repo() -> (tempfile::TempDir, Dir) {
         let root = tempfile::tempdir().expect("tempdir");
         run_git(root.path(), "init", &["-q", "-b", "main"], &[]);
         for (k, v) in [
@@ -1287,40 +1284,88 @@ mod tests {
         }
         let canonical = std::fs::canonicalize(root.path()).expect("canonicalize");
         let dir = Dir::parse(canonical.to_str().expect("utf8")).expect("dir");
+        (root, dir)
+    }
 
-        let unborn = git::worktree_status(&dir).expect("unborn status");
-        assert_eq!(unborn.head_message, None);
-        let unborn_err =
-            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect_err("unborn amend fails");
-        assert!(unborn_err.contains("HEAD has no commit"), "{unborn_err}");
+    fn head_message(dir: &Dir) -> Option<String> {
+        git::worktree_status(dir).expect("status").head_message
+    }
+
+    #[test]
+    fn an_amend_draft_reads_the_diff_from_the_parent_of_head() {
+        const MOST: u64 = 64 * 1024;
+        let (root, dir) = init_repo();
+        let unborn = git::diff_for_amend_draft(&dir, MOST).expect_err("nothing to amend");
+        assert!(unborn.contains("no commit to amend"), "{unborn}");
 
         std::fs::write(root.path().join("root.txt"), "root content\n").expect("write root");
         stage_all(&dir);
-        let _ = git::commit_changes(&dir, "Root subject\n\nRoot body", false).expect("root commit");
-
-        let root_status = git::worktree_status(&dir).expect("root status");
-        assert_eq!(
-            root_status.head_message.as_deref(),
-            Some("Root subject\n\nRoot body")
-        );
-        let root_amend =
-            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect("root amend diff");
-        assert!(root_amend.contains("+root content"), "{root_amend}");
+        let _ = git::commit_changes(&dir, "Add root", false).expect("root commit");
+        let of_root = git::diff_for_amend_draft(&dir, MOST).expect("diff of the root commit");
+        assert!(of_root.contains("+root content"), "{of_root}");
 
         std::fs::write(root.path().join("second.txt"), "second v1\n").expect("write second");
         stage_all(&dir);
         let _ = git::commit_changes(&dir, "Add second", false).expect("second commit");
-
-        let clean_amend =
-            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect("clean amend diff");
-        assert!(clean_amend.contains("+second v1"), "{clean_amend}");
-        assert!(!clean_amend.contains("+root content"), "{clean_amend}");
+        let of_head = git::diff_for_amend_draft(&dir, MOST).expect("diff of HEAD");
+        assert!(of_head.contains("+second v1"), "{of_head}");
+        assert!(!of_head.contains("+root content"), "{of_head}");
 
         std::fs::write(root.path().join("second.txt"), "second v2\n").expect("write second v2");
         stage_all(&dir);
-        let staged_amend =
-            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect("staged amend diff");
-        assert!(staged_amend.contains("+second v2"), "{staged_amend}");
-        assert!(!staged_amend.contains("+root content"), "{staged_amend}");
+        let with_staged = git::diff_for_amend_draft(&dir, MOST).expect("diff with the index");
+        assert!(with_staged.contains("+second v2"), "{with_staged}");
+        assert!(!with_staged.contains("+root content"), "{with_staged}");
+    }
+
+    #[test]
+    fn a_status_holds_the_message_of_head_whole_or_not_at_all() {
+        let (root, dir) = init_repo();
+        assert_eq!(head_message(&dir), None);
+
+        std::fs::write(root.path().join("a.txt"), "a\n").expect("write a");
+        stage_all(&dir);
+        let written = "Subject\n\nBody caf\u{e9}\n# kept";
+        let _ = git::commit_changes(&dir, written, false).expect("commit");
+        assert_eq!(head_message(&dir).as_deref(), Some(written));
+
+        run_git(
+            root.path(),
+            "config",
+            &["i18n.logOutputEncoding", "latin1"],
+            &[],
+        );
+        assert_eq!(head_message(&dir).as_deref(), Some(written));
+
+        let long = format!("Subject\n\n{}", "x".repeat(64 * 1024));
+        let _ = git::commit_changes(&dir, &long, true).expect("amend with a long message");
+        assert_eq!(head_message(&dir), None);
+    }
+
+    #[test]
+    fn a_status_holds_the_message_of_a_signed_head_without_its_signature() {
+        let (root, dir) = init_repo();
+        let key = root.path().join("key");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .expect("ssh-keygen runs");
+        assert!(made.success(), "ssh-keygen made a key");
+        let public = key.with_extension("pub");
+        for (k, v) in [
+            ("gpg.format", "ssh"),
+            ("user.signingkey", public.to_str().expect("utf8")),
+            ("log.showSignature", "true"),
+        ] {
+            run_git(root.path(), "config", &[], &[k, v]);
+        }
+        run_git(
+            root.path(),
+            "commit",
+            &["-q", "-S", "--allow-empty", "-m", "Signed"],
+            &[],
+        );
+        assert_eq!(head_message(&dir).as_deref(), Some("Signed"));
     }
 }

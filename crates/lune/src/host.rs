@@ -10452,9 +10452,11 @@ impl App {
             self.open_holder(no_box),
             OpenHolder::Sidebar(Holding::Search | Holding::Flash | Holding::Menu | Holding::Press)
         );
+        let panel_typing =
+            matches!(self.open_holder(no_box), OpenHolder::DiffPanel(_)) && self.panel_typing();
         if !sidebar_typing {
             match normal_nav_chord(chord) {
-                Some(NormalNavChord::Window) => {
+                Some(NormalNavChord::Window) if !panel_typing => {
                     if press_kind == PressKind::Repeat {
                         return dirty;
                     }
@@ -10474,7 +10476,7 @@ impl App {
                     self.resize_view(change, now.system);
                     return true;
                 }
-                None => {}
+                Some(NormalNavChord::Window) | None => {}
             }
         }
         match self.open_holder(no_box) {
@@ -10500,11 +10502,7 @@ impl App {
                 true
             }
             OpenHolder::DiffPanel(_) => {
-                let capturing = self
-                    .diff_panel
-                    .as_ref()
-                    .is_some_and(|open| open.panel.is_capturing_keys());
-                if !capturing && chord == LEADER {
+                if !panel_typing && chord == LEADER {
                     self.open_floating_menu();
                     return true;
                 }
@@ -16950,6 +16948,12 @@ impl App {
 
     fn no_box(&self) -> Option<NoBox> {
         self.over.is_none().then_some(NoBox(()))
+    }
+
+    fn panel_typing(&self) -> bool {
+        self.diff_panel
+            .as_ref()
+            .is_some_and(|open| open.panel.is_capturing_keys())
     }
 
     fn open_holder(&self, _no_box: NoBox) -> OpenHolder {
@@ -25714,9 +25718,32 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 now,
             );
         }
-        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        app.handle_at(Event::Input(Input::Key(ctrl_s)), now);
-        let _ = app.take_effects();
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        for key in [
+            ctrl('w'),
+            ctrl('w'),
+            ctrl('u'),
+            KeyEvent::from(KeyCode::Char('K')),
+            KeyEvent::from(KeyCode::Char('x')),
+            KeyEvent::from(KeyCode::Char(' ')),
+            KeyEvent::from(KeyCode::Char('y')),
+            ctrl('w'),
+            KeyEvent::from(KeyCode::Char('v')),
+            ctrl('s'),
+        ] {
+            app.handle_at(Event::Input(Input::Key(key)), now);
+        }
+        let committed = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SourceControl {
+                    ask: SourceControlAsk::Commit { message, .. },
+                    ..
+                } => Some(message),
+                _ => None,
+            });
+        assert_eq!(committed.as_deref(), Some("Kx v"));
 
         assert!(app.source_control_answered(
             &Machine::Local,

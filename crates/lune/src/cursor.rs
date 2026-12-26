@@ -149,7 +149,7 @@ pub struct Caret {
     pub rows: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Field<B> {
     buffer: B,
     cursor: usize,
@@ -175,6 +175,11 @@ impl<B: EditBuffer> Field<B> {
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.buffer.as_str()
+    }
+
+    #[must_use]
+    pub fn cursor(&self) -> usize {
+        self.cursor
     }
 
     #[must_use]

@@ -6238,6 +6238,7 @@ new mode 100755\n";
                 })
                 .to_vec(),
             in_progress: None,
+            head_message: None,
         };
         let mut panel = DiffPanel::loading(said("feat"));
         panel.resize(Rect::new(0, 0, 72, 24));
