@@ -129,6 +129,17 @@ struct AnnouncementBusTests {
         #expect(posted == [Spoken.markingNeedDone, Spoken.closedView("shell")])
     }
 
+    @Test func listingRetryAnnouncementsUseLowPriorityProgressCopy() {
+        #expect(
+            Spoken.retryingProjects(on: "mac")
+                == Spoken("Retrying project list on mac…", .low)
+        )
+        #expect(
+            Spoken.retryingWorktrees(in: "lune")
+                == Spoken("Retrying worktrees in lune…", .low)
+        )
+    }
+
     @Test func busScopedCancelDoesNotCancelNewerPendingAnnouncement() async {
         var posted: [Spoken] = []
         let sleeps = PendingSleeps()

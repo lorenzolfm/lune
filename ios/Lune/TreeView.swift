@@ -20,10 +20,27 @@ struct TreeView: View {
     }
 }
 
+extension Machine {
+    var hasTreeCachedContent: Bool {
+        if mainOrchestrator != nil {
+            return true
+        }
+        if case .kept(let projects) = held {
+            return !projects.isEmpty
+        }
+        return false
+    }
+}
+
 private struct MachineSection: View {
     let machine: Machine
     @Binding var failed: ActionFailure?
-    @Environment(Luned.self) private var luned
+
+    private var staleFooter: String? {
+        machine.reached.isReached
+            ? nil
+            : MachineReachability.treeStaleFooter(hasCachedContent: machine.hasTreeCachedContent)
+    }
 
     var body: some View {
         Section {
@@ -74,7 +91,8 @@ private struct MachineSection: View {
                     }
                 }
             case .unkept(let why):
-                ErrorNotice(why, retry: { luned.refresh(via: machine.at.via) })
+                ListingRetryNotice(
+                    why: why, machine: machine, spoken: .retryingProjects(on: machine.name))
             case .untold:
                 if machine.reached.isReached {
                     ContentUnavailableView(
@@ -93,7 +111,14 @@ private struct MachineSection: View {
                 }
             }
         } footer: {
-            if machine.at.on != nil {
+            if let staleFooter, machine.at.on != nil {
+                VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
+                    Text(staleFooter)
+                    Text("Through \(machine.at.via)")
+                }
+            } else if let staleFooter {
+                Text(staleFooter)
+            } else if machine.at.on != nil {
                 Text("Through \(machine.at.via)")
             }
         }

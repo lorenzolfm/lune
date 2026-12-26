@@ -65,3 +65,26 @@ final class RefreshGate {
         current.completion.resume()
     }
 }
+
+final class HostRefreshGates {
+    private var gates: [RefreshGate] = []
+
+    func wait(for id: UInt64, timeout: Duration) async {
+        let gate = RefreshGate()
+        gates.append(gate)
+        defer { gates.removeAll { $0 === gate } }
+        await gate.wait(for: [id], timeout: timeout)
+    }
+
+    func complete(_ id: UInt64) {
+        for gate in gates {
+            gate.complete(id)
+        }
+    }
+
+    func finish() {
+        for gate in gates {
+            gate.finish()
+        }
+    }
+}

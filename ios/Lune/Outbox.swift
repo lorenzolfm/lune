@@ -111,22 +111,9 @@ struct OutboxNote: View {
             }
             .accessibilityElement(children: .combine)
         case .failed(_, let why):
-            ErrorNotice(why, retry: retry, retryEnabled: enabled && outbox.ready)
+            ErrorNotice(why, retry: retry, retryStatus: enabled && outbox.ready ? .ready : .blocked)
         case .typing, .sending:
             EmptyView()
-        }
-    }
-}
-
-private struct OutboxAnnouncementModifier: ViewModifier {
-    let outbox: Outbox
-    @Environment(AnnouncementBus.self) private var announcements
-
-    func body(content: Content) -> some View {
-        content.onChange(of: outbox.outgoing) { _, now in
-            if let spoken = now.spoken {
-                announcements.post(spoken)
-            }
         }
     }
 }
@@ -138,7 +125,21 @@ private struct OutboxTypingModifier: ViewModifier {
         content
             .disabled(outbox.locked)
             .opacity(outbox.locked ? 0.5 : 1)
-            .announceOutbox(outbox)
+            .outboxFeedback(outbox)
+    }
+}
+
+private struct OutboxFeedbackModifier: ViewModifier {
+    let outbox: Outbox
+    @Environment(AnnouncementBus.self) private var announcements
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: outbox.outgoing) { _, now in
+                if let spoken = now.spoken {
+                    announcements.post(spoken)
+                }
+            }
             .sensoryFeedback(trigger: outbox.outgoing) { _, now in
                 switch now {
                 case .sent: .impact(weight: .light)
@@ -150,12 +151,12 @@ private struct OutboxTypingModifier: ViewModifier {
 }
 
 extension View {
-    func announceOutbox(_ outbox: Outbox) -> some View {
-        modifier(OutboxAnnouncementModifier(outbox: outbox))
-    }
-
     func typed(into outbox: Outbox) -> some View {
         modifier(OutboxTypingModifier(outbox: outbox))
+    }
+
+    func outboxFeedback(_ outbox: Outbox) -> some View {
+        modifier(OutboxFeedbackModifier(outbox: outbox))
     }
 
     func draftReplaceAlert(

@@ -19,6 +19,7 @@ struct NewAgentView: View {
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
+    @State private var confirmation: DestructiveConfirmation?
     @State private var refreshTask: Task<Void, Never>?
     @State private var surface = UUID()
     @FocusState private var focusedField: Field?
@@ -33,7 +34,15 @@ struct NewAgentView: View {
                 OfflineMachinesSection(reaches: [targetReach])
             }
             if let landed {
-                confirmationSections(for: landed, reach: reach)
+                NewAgentConfirmationSections(
+                    landed: landed,
+                    branch: trimmedBranch,
+                    harnessTitle: launchChoices.harness.title,
+                    sentPrompt: sentPrompt,
+                    handoff: handoffStatus(for: landed, reach: reach),
+                    isRefreshing: refreshTask != nil,
+                    onRefresh: refreshHandoff
+                )
             } else {
                 formSections(launchState: launchState)
             }
@@ -47,9 +56,11 @@ struct NewAgentView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(dismissTitle) { dismiss() }
+                Button(dismissTitle, action: requestDismiss)
             }
         }
+        .interactiveDismissDisabled(dismissGuard(for: launchState).blocksInteractiveDismiss)
+        .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
             bottomBar(launchState: launchState, reach: reach)
         }
@@ -67,6 +78,8 @@ struct NewAgentView: View {
         .onChange(of: outbox.locked) { _, locked in
             if locked {
                 dictation.stop()
+            } else {
+                confirmation = nil
             }
         }
         .onChange(of: reach) { _, now in
@@ -88,14 +101,7 @@ struct NewAgentView: View {
                 dictation.stop()
             }
         }
-        .announceOutbox(outbox)
-        .sensoryFeedback(trigger: outbox.outgoing) { _, now in
-            switch now {
-            case .sent: .impact(weight: .light)
-            case .failed: .error
-            case .typing, .sending: nil
-            }
-        }
+        .outboxFeedback(outbox)
     }
 
     @ViewBuilder
@@ -158,49 +164,6 @@ struct NewAgentView: View {
             }
         }
     }
-
-    @ViewBuilder
-    private func confirmationSections(for landed: Landed, reach: NewAgentReach) -> some View {
-        Section {
-            Label {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(landed.words)
-                        .foregroundStyle(Palette.text)
-                    if !trimmedBranch.isEmpty {
-                        Text(trimmedBranch)
-                            .font(.subheadline.monospaced())
-                            .foregroundStyle(Palette.mute)
-                    }
-                }
-            } icon: {
-                Image(
-                    systemName: landed.startedAgent
-                        ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(landed.startedAgent ? Palette.green : Palette.yellow)
-                .accessibilityHidden(true)
-            }
-        }
-        Section("Details") {
-            if landed.startedAgent {
-                LabeledContent("Agent", value: launchChoices.harness.title)
-            }
-            if let prompt = sentPrompt {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(landed.startedAgent ? "Prompt" : "Prompt not sent")
-                        .font(.caption)
-                        .foregroundStyle(Palette.mute)
-                    Text(prompt)
-                        .textSelection(.enabled)
-                }
-            }
-        }
-        NewAgentHandoffSection(
-            handoff: handoffStatus(for: landed, reach: reach),
-            isRefreshing: refreshTask != nil,
-            onRefresh: refreshHandoff
-        )
-    }
 }
 
 extension NewAgentView {
@@ -208,37 +171,17 @@ extension NewAgentView {
     private func bottomBar(launchState: NewAgentLaunchState, reach: NewAgentReach) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let landed {
-                confirmationBottomBar(for: landed, reach: reach)
+                NewAgentConfirmationBottomBar(
+                    destination: handoffStatus(for: landed, reach: reach).destination,
+                    onOpen: onOpen,
+                    onDone: { dismiss() }
+                )
             } else {
                 formBottomBar(launchState: launchState)
             }
         }
         .padding()
         .background(Palette.surface)
-    }
-
-    @ViewBuilder
-    private func confirmationBottomBar(for landed: Landed, reach: NewAgentReach) -> some View {
-        if let destination = handoffStatus(for: landed, reach: reach).destination {
-            Button {
-                onOpen(destination)
-            } label: {
-                Label(destination.buttonTitle, systemImage: destination.systemImage)
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .touchTarget()
-            }
-            .prominentAction()
-        }
-        Button {
-            dismiss()
-        } label: {
-            Text("Done")
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .touchTarget()
-        }
-        .buttonStyle(.bordered)
     }
 
     @ViewBuilder
@@ -300,6 +243,17 @@ extension NewAgentView {
         )
     }
 
+    private func dismissGuard(for launchState: NewAgentLaunchState) -> NewAgentDismissGuard {
+        NewAgentDismissGuard(
+            launchState, choices: launchChoices, isDictating: dictation.isActive)
+    }
+
+    private func requestDismiss() {
+        let launchState = self.launchState(for: NewAgentReach(targetReach))
+        confirmation = DestructiveConfirmation.closingNewAgent(
+            dismissGuard(for: launchState), dismiss: { dismiss() })
+    }
+
     private var trimmedBranch: String {
         branch.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -350,28 +304,13 @@ extension NewAgentView {
         dictation.toggle(into: outbox)
     }
 
-    private var selectedLaunchOptions: LaunchOptions? {
-        let trimmedModel = launchChoices.model.trimmingCharacters(in: .whitespaces)
-        let selectedModel = trimmedModel.isEmpty ? nil : trimmedModel
-        let selectedEffort = launchChoices.effort.isEmpty ? nil : launchChoices.effort
-        let permissionMode = launchChoices.permissionMode
-        if selectedModel == nil && selectedEffort == nil && permissionMode == nil {
-            return nil
-        }
-        return LaunchOptions(
-            model: selectedModel,
-            effort: selectedEffort,
-            permissionMode: permissionMode
-        )
-    }
-
     private func start() {
         guard launchState(for: NewAgentReach(targetReach)).canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
         let branch = trimmedBranch
-        let options = selectedLaunchOptions
+        let options = launchChoices.launchOptions
         let going: (String) async throws -> Void = { words in
             let made = try await luned.newAgent(
                 on: machine, project: project.tag.id, branch: branch,
