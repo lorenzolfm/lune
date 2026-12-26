@@ -2411,6 +2411,7 @@ pub fn snapshot_of_pulled(location: CheckoutLocation, pulled: Pulled) -> PrSnaps
     PrSnapshot {
         location,
         url: pulled.pull_request.page,
+        title: pulled.title,
         state,
         head_oid: pulled.head,
         base_name: pulled.base_name,
