@@ -43,7 +43,7 @@ let
     toolchain
   ];
 
-  checks = {
+  sourceChecks = {
     advisories = {
       src = denySrc;
       tools = denyTools;
@@ -185,8 +185,9 @@ let
         lune-workflows
       '';
     };
-  }
-  // lib.mapAttrs (name: failures: {
+  };
+
+  evaluatedChecks = lib.mapAttrs (name: failures: {
     tools = [ pkgs.coreutils ];
     text =
       if failures == [ ] then
@@ -197,6 +198,8 @@ let
           exit 1
         '';
   }) evaluated;
+
+  checks = lib.attrsets.unionOfDisjoint sourceChecks evaluatedChecks;
 
   program =
     name: check:

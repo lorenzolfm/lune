@@ -621,13 +621,11 @@
                   echo "lune-tests: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
                   exit 1
                   ;;
-                [1-${toString ((testThreadsMax - 1) / perCore)}])
-                  test_threads=$((NIX_BUILD_CORES * ${toString perCore}))
-                  ;;
-                *)
-                  test_threads=${toString testThreadsMax}
-                  ;;
               esac
+              test_threads=$((NIX_BUILD_CORES * ${toString perCore}))
+              if (( test_threads > ${toString testThreadsMax} )); then
+                test_threads=${toString testThreadsMax}
+              fi
             '';
 
           testBuild = craneLib.mkCargoDerivation (
