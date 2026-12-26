@@ -480,9 +480,20 @@ impl Owned {
     }
 }
 
+const A_LINK_HAS_THE_SYSTEM_CHECK_EACH_START_ANEW: bool = cfg!(target_os = "macos");
+
+fn put_beside(program: &Path, beside: &Path) {
+    let put = if A_LINK_HAS_THE_SYSTEM_CHECK_EACH_START_ANEW {
+        fs::copy(program, beside).map(drop)
+    } else {
+        fs::hard_link(program, beside)
+    };
+    put.unwrap();
+}
+
 pub fn beside_a_stand_in_mux(says: &str) -> TempDir {
     let beside = tempfile::tempdir_in(scratch()).unwrap();
-    fs::hard_link(&*LUNED, beside.path().join("luned")).unwrap();
+    put_beside(Path::new(&*LUNED), &beside.path().join("luned"));
     let test = env::current_exe().unwrap();
     let test = test.display();
     let runs = format!(
