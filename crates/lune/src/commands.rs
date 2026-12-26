@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use lune_domain::mux::TerminalKey;
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::PullPage;
@@ -40,11 +40,112 @@ use crate::rebase;
 use crate::resume;
 use crate::review_cli;
 use crate::review_post_cli;
+use crate::run_cli;
 use crate::search_cli;
 use crate::source_control_cli;
 use crate::start;
 use crate::term_cli;
 use crate::terminate;
+
+#[derive(Args)]
+pub struct StartArgs {
+    #[arg(
+        value_name = "WHAT",
+        help = "A folder, a branch, an issue as `#<number>` or by its GitHub or Linear link, \
+                or the link of a pull request on GitHub, with or without its `https://`. A \
+                folder of the name goes before a branch of it"
+    )]
+    what: String,
+    #[arg(
+        long,
+        help = "Start a worktree flow on the opened worktree without taking focus (unattended \
+                by default). Pass `--hold` or `--land-after` to hold before the land stage \
+                instead of starting a separate flow without land, and `--start-after` to \
+                wait for another flow before the first step"
+    )]
+    ship: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "ship",
+        help = "Flow name from config.toml to start with `--ship`"
+    )]
+    flow: Option<String>,
+    #[arg(
+        long,
+        requires = "ship",
+        help = "Run the started flow in interactive mode instead of unattended"
+    )]
+    interactive: bool,
+    #[arg(
+        long,
+        value_enum,
+        help = "Choose the harness for this ship flow or issue agent. Applies to this run only"
+    )]
+    harness: Option<start::StartHarness>,
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        help = "Override reasoning effort for this ship run or interactive agent"
+    )]
+    effort: Option<lune_domain::agent::Effort>,
+    #[arg(
+        long,
+        value_name = "MODEL",
+        help = "Override model for this interactive agent"
+    )]
+    model: Option<lune_domain::agent::ModelName>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        help = "Override permission mode for this interactive agent"
+    )]
+    permission_mode: Option<start::StartPermissionMode>,
+    #[arg(
+        long,
+        value_name = "SKILLS",
+        requires = "ship",
+        help = "Comma-separated review skills for `--ship` (replaces the review stage's \
+                skills for this run only; pass an empty string to skip review)"
+    )]
+    skills: Option<String>,
+    #[arg(
+        long,
+        value_name = "WHY",
+        num_args = 0..=1,
+        default_missing_value = "",
+        requires = "ship",
+        conflicts_with = "land_after",
+        help = "Stop before the land stage as `held` (with an optional reason) until \
+                `lune flow advance`"
+    )]
+    hold: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        requires = "ship",
+        conflicts_with = "hold",
+        help = "Stop before the land stage until `<PR URL>`, `#N`, or `<worktree dir>` \
+                merges or lands; pauses if it closes unmerged or aborts"
+    )]
+    land_after: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        requires = "ship",
+        help = "Wait to start, taking no slot, until `<PR URL>`, `#N`, or `<worktree dir>` \
+                merges or lands, then bring a branch with no commits of its own up to its \
+                base; pauses if the target closes unmerged or aborts"
+    )]
+    start_after: Option<String>,
+    #[arg(
+        long,
+        requires = "ship",
+        help = "Put the flow before every other flow in the order instead of last"
+    )]
+    first: bool,
+}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -139,104 +240,7 @@ pub enum Command {
                  a terminal of lune's, it takes the lune on that terminal to the worktree \
                  unless `--ship` is passed"
     )]
-    Start {
-        #[arg(
-            value_name = "WHAT",
-            help = "A folder, a branch, an issue as `#<number>` or by its GitHub or Linear link, \
-                    or the link of a pull request on GitHub, with or without its `https://`. A \
-                    folder of the name goes before a branch of it"
-        )]
-        what: String,
-        #[arg(
-            long,
-            help = "Start a worktree flow on the opened worktree without taking focus (unattended \
-                    by default). Pass `--hold` or `--land-after` to hold before the land stage \
-                    instead of starting a separate flow without land, and `--start-after` to \
-                    wait for another flow before the first step"
-        )]
-        ship: bool,
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "ship",
-            help = "Flow name from config.toml to start with `--ship`"
-        )]
-        flow: Option<String>,
-        #[arg(
-            long,
-            requires = "ship",
-            help = "Run the started flow in interactive mode instead of unattended"
-        )]
-        interactive: bool,
-        #[arg(
-            long,
-            value_enum,
-            help = "Choose the harness for this ship flow or issue agent. Applies to this run only"
-        )]
-        harness: Option<start::StartHarness>,
-        #[arg(
-            long,
-            value_name = "LEVEL",
-            help = "Override reasoning effort for this ship run or interactive agent"
-        )]
-        effort: Option<lune_domain::agent::Effort>,
-        #[arg(
-            long,
-            value_name = "MODEL",
-            help = "Override model for this interactive agent"
-        )]
-        model: Option<lune_domain::agent::ModelName>,
-        #[arg(
-            long,
-            value_enum,
-            value_name = "MODE",
-            help = "Override permission mode for this interactive agent"
-        )]
-        permission_mode: Option<start::StartPermissionMode>,
-        #[arg(
-            long,
-            value_name = "SKILLS",
-            requires = "ship",
-            help = "Comma-separated review skills for `--ship` (replaces the review stage's \
-                    skills for this run only; pass an empty string to skip review)"
-        )]
-        skills: Option<String>,
-        #[arg(
-            long,
-            value_name = "WHY",
-            num_args = 0..=1,
-            default_missing_value = "",
-            requires = "ship",
-            conflicts_with = "land_after",
-            help = "Stop before the land stage as `held` (with an optional reason) until \
-                    `lune flow advance`"
-        )]
-        hold: Option<String>,
-        #[arg(
-            long,
-            value_name = "TARGET",
-            requires = "ship",
-            conflicts_with = "hold",
-            help = "Stop before the land stage until `<PR URL>`, `#N`, or `<worktree dir>` \
-                    merges or lands; pauses if it closes unmerged or aborts"
-        )]
-        land_after: Option<String>,
-        #[arg(
-            long,
-            value_name = "TARGET",
-            requires = "ship",
-            help = "Wait to start, taking no slot, until `<PR URL>`, `#N`, or `<worktree dir>` \
-                    merges or lands, then bring a branch with no commits of its own up to its \
-                    base; pauses if the target closes unmerged or aborts"
-        )]
-        start_after: Option<String>,
-        #[arg(
-            long,
-            requires = "ship",
-            help = "Put the flow before every other flow in the order instead of last"
-        )]
-        first: bool,
-    },
+    Start(StartArgs),
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
                  run the built-in review prompts (`correctness-review` and \
@@ -914,6 +918,11 @@ pub enum Command {
         action: term_cli::Action,
     },
     #[command(
+        about = "List or run saved global, repository, and local quick commands via luned, \
+                 locally or on a remote machine with `--on`. Exits 5 where no luned runs"
+    )]
+    Run(run_cli::RunArgs),
+    #[command(
         about = "List, add, remove, toggle, or import centralized MCP servers in config.toml"
     )]
     Mcp {
@@ -1078,7 +1087,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             resume::run(action, folder)
         }
         Command::Terminate { yes, here, ending } => terminate::run(*yes, *here, *ending, folder),
-        Command::Start {
+        Command::Start(StartArgs {
             what,
             ship,
             flow,
@@ -1092,7 +1101,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             land_after,
             start_after,
             first,
-        } => {
+        }) => {
             let terms = flow::TermFlags {
                 hold: hold.as_deref(),
                 land_after: land_after.as_deref(),
@@ -1225,6 +1234,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Forward { action } => forward_cli::run(action, folder),
         Command::Automations { action } => automations_cli::run(action, folder),
         Command::Term { action } => term_cli::run(action, folder),
+        Command::Run(args) => run_cli::run(args, folder),
         Command::Search {
             query,
             scope,

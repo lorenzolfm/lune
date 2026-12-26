@@ -894,6 +894,17 @@ impl Shared {
         .await
     }
 
+    pub async fn list_quick_commands(
+        &self,
+        answer: Answer,
+        request: api::ListQuickCommandsRequest,
+    ) -> Result<api::ListQuickCommandsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_quick_commands(request).await
+        })
+        .await
+    }
+
     pub async fn transcript_ends(
         &self,
         answer: Answer,
@@ -2873,6 +2884,13 @@ mod tests {
             &self,
             _: GrpcRequest<ListSkillsRequest>,
         ) -> Result<GrpcResponse<ListSkillsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_quick_commands(
+            &self,
+            _: GrpcRequest<api::ListQuickCommandsRequest>,
+        ) -> Result<GrpcResponse<api::ListQuickCommandsResponse>, Status> {
             Err(unserved())
         }
 

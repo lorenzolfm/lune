@@ -1034,6 +1034,15 @@ fn a_daemon_hands_on_what_is_asked_of_another_machine() {
         "---\ndescription: Near pi.\n---\n",
     )
     .unwrap();
+    let far_config_dir = far.home.path().join(".config/lune");
+    fs::create_dir_all(&far_config_dir).unwrap();
+    let far_config_path = far_config_dir.join("config.toml");
+    fs::write(
+        &far_config_path,
+        "[[quick_commands]]\nid = \"far-test\"\nlabel = \"Far Test\"\nargv = [\"echo\", \"far\"]\nmode = \"split_right\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&far_config_path, fs::Permissions::from_mode(0o600)).unwrap();
     let _far = start(far.vars()).unwrap();
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
@@ -1098,6 +1107,42 @@ fn a_daemon_hands_on_what_is_asked_of_another_machine() {
         };
         let unreached = daemon.list_skills(unreached).await.unwrap_err();
         assert_eq!(unreached.code(), Code::Unavailable, "{unreached:?}");
+
+        let far_quick = daemon
+            .list_quick_commands(api::ListQuickCommandsRequest {
+                on: on("far"),
+                dir: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let far_quick = luned::quick_commands::LoadedQuickCommands::of_api(far_quick).unwrap();
+        assert_eq!(far_quick.warnings, Vec::<String>::new());
+        let [far_test] = far_quick.commands.as_slice() else {
+            panic!("the far machine lists its one command, not {far_quick:?}");
+        };
+        assert_eq!(far_test.id.as_str(), "far-test");
+        assert_eq!(far_test.label.as_str(), "Far Test");
+        assert_eq!(
+            far_test.source,
+            luned::quick_commands::QuickCommandSource::Global
+        );
+        assert_eq!(
+            far_test.mode,
+            luned::quick_commands::QuickCommandMode::SPLIT_RIGHT
+        );
+        let unreached_quick = daemon
+            .list_quick_commands(api::ListQuickCommandsRequest {
+                on: on("nowhere"),
+                dir: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unreached_quick.code(),
+            Code::Unavailable,
+            "{unreached_quick:?}"
+        );
 
         let checks = |url: &str| KeepChecksRequest {
             on: on("far"),

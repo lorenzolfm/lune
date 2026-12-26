@@ -31,7 +31,9 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::FlowMode;
 use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{
+    self, Argv, Arranged, Dir, Name, Opens, ProjectId, ViewId, WorktreeId,
+};
 use lune_domain::rows;
 use lune_protocol::copy::{
     ActionKind, CatalogEntry, ReviewPostState, ServiceState, format as copy_format,
@@ -53,6 +55,9 @@ use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::orchestrators::Target;
 use luned::prunes::{self, Unpruned};
+use luned::quick_commands::{
+    CheckoutConfig, QuickCommandKind, QuickCommandMode, QuickCommandTrustStore,
+};
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::NewFolder;
 use luned::review_post::{
@@ -122,7 +127,7 @@ use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
 use crate::peers;
-use crate::picker::{self, List, Palette, Picked, Picker};
+use crate::picker::{self, List, Palette, Picked, Picker, QuickCommandAction, QuickCommandPick};
 use crate::printed::{self, Printed};
 use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
 use crate::prune;
@@ -138,6 +143,7 @@ use crate::review_findings::{
     load_review_dir, wrap_box_text,
 };
 use crate::review_post::{self, ReviewPost, ReviewPostId};
+use crate::run_cli;
 use crate::sections::{self, Showing};
 use crate::sidebar::{
     self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
@@ -346,6 +352,7 @@ pub enum Event {
         why: String,
     },
     Copy(Clip),
+    QuickCommandDone(Result<String, String>),
     Image(Went),
     ImageSlow(Destination),
     Named(Made),
@@ -3092,9 +3099,42 @@ impl TerminalWrite {
 }
 
 #[derive(Debug)]
+enum QuickCommandCall {
+    Open(luned::api::OpenTerminalRequest),
+    Insert(luned::api::SendInputRequest),
+}
+
+#[derive(Debug)]
+struct QuickCommandJob {
+    on: Machine,
+    label: Name,
+    trusts: Option<CheckoutConfig>,
+    call: QuickCommandCall,
+}
+
+impl QuickCommandJob {
+    fn run(self, luned: &Path) -> Result<String, String> {
+        if let Some(config) = &self.trusts {
+            QuickCommandTrustStore::of_user()?.trust(self.on.destination(), config)?;
+        }
+        let mut client = reach::Luned::at(luned, &self.on, reach::ANSWER)?;
+        let label = self.label.as_str();
+        match self.call {
+            QuickCommandCall::Open(request) => client
+                .open_terminal(request)
+                .map(|_| format!("started quick command {label:?}")),
+            QuickCommandCall::Insert(request) => client
+                .send_input(request)
+                .map(|()| format!("inserted quick command {label:?}")),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum Effect {
     WriteTerminal(TerminalWrite),
     CopyClipboard(String),
+    QuickCommand(QuickCommandJob),
     Pull {
         menu: MenuId,
         asking: pull::Asking,
@@ -4399,6 +4439,20 @@ impl Runner {
                             log::say(&format!("clipboard: skipped native copy: {busy}"));
                         }
                     }
+                }
+            }
+            Effect::QuickCommand(job) => {
+                let ready = self.luned().map(Path::to_owned).and_then(|luned| {
+                    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
+                    Ok((luned, slot))
+                });
+                match ready {
+                    Ok((luned, slot)) => {
+                        slot.run_due(&self.events, Event::QuickCommandDone, move |due| {
+                            due.pay(job.run(&luned));
+                        });
+                    }
+                    Err(why) => app.apply_at(Event::QuickCommandDone(Err(why)), now),
                 }
             }
             Effect::Pull { menu, asking } => {
@@ -7025,6 +7079,9 @@ impl App {
             Effect::WriteTerminal(_) | Effect::CopyClipboard(_) | Effect::RaiseWindow(_) => {
                 log::say(&format!("lune dropped a queued effect: {why}"));
             }
+            Effect::QuickCommand(_) => {
+                self.apply_at(Event::QuickCommandDone(Err(why)), now);
+            }
             Effect::ReadAlert(due) => {
                 let read = alerts::unread(&due, &why, self.alerts.config());
                 self.apply_at(Event::Alerted(read), now);
@@ -7412,6 +7469,33 @@ fn unstarted(why: &str) -> String {
 fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
     let in_doubt = format!("the {} may be renamed", rename.noun());
     format!("menu: {}", unchanged.said("not renamed", &in_doubt))
+}
+
+fn quick_command_call(
+    pick: &QuickCommandPick,
+    mode: QuickCommandMode,
+) -> Result<QuickCommandCall, String> {
+    let view = pick.context.view_row().map(|view| view.key);
+    match mode {
+        QuickCommandMode::Insert => {
+            let view = view.ok_or("focus a terminal to insert a quick command")?;
+            run_cli::insert_request(&pick.command, view).map(QuickCommandCall::Insert)
+        }
+        QuickCommandMode::Open(place) => {
+            let worktree = pick
+                .context
+                .worktree_id()
+                .ok_or("focus a worktree to run a quick command")?;
+            let opens = match &pick.command.kind {
+                QuickCommandKind::Shell(shell) => Opens::Command(shell.argv().clone()),
+                QuickCommandKind::Prompt(prompt) => {
+                    prompt.opens_in(prompt.harness.unwrap_or(pick.agent.harness()))?
+                }
+            };
+            let request = run_cli::open_request(&pick.command, &opens, place, worktree, view);
+            Ok(QuickCommandCall::Open(request))
+        }
+    }
 }
 
 fn lost_layout(why: &str) -> String {
@@ -8923,6 +9007,13 @@ impl App {
                 } else {
                     false
                 }
+            }
+            Event::QuickCommandDone(outcome) => {
+                match outcome {
+                    Ok(message) => self.notice_at(Level::Info, message, now),
+                    Err(why) => self.notice_at(Level::Error, why, now),
+                }
+                true
             }
             Event::Spoken { number, spoken } if self.hears_hands_free(number) => {
                 self.hands_free_spoken(spoken, now)
@@ -15432,6 +15523,7 @@ impl App {
                 self.make_worktree(MakeWorktree::ToResume { on, folder, argv });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
+            Picked::QuickCommand(pick) => self.run_quick_command(*pick, now),
             Picked::OpenFile { on, worktree, path } => {
                 self.go_worktree(&on, worktree, None, wall);
                 self.with_shown(|right| right.open_file(path));
@@ -15439,6 +15531,33 @@ impl App {
                 self.give(self.pane.side().session(ViewMode::Normal), None, wall);
             }
         }
+    }
+
+    fn run_quick_command(&mut self, pick: QuickCommandPick, now: Moment) {
+        self.give(self.pane.side(), None, now.system);
+        let QuickCommandAction::Run(mode) = pick.action else {
+            self.yank(Some(pick.command.insert_text()));
+            return;
+        };
+        let call = match quick_command_call(&pick, mode) {
+            Ok(call) => call,
+            Err(why) => {
+                self.notice_at(Level::Error, why, now);
+                return;
+            }
+        };
+        if let Some(worktree) = pick.context.worktree_id() {
+            let row = pick.context.view_row();
+            let view = row.and_then(|row| row.shelved.as_ref()).map(|it| it.id);
+            self.go_worktree(pick.context.machine(), worktree, view, now.system);
+        }
+        self.give(self.pane.side().session(ViewMode::Insert), None, now.system);
+        self.queue_effect(Effect::QuickCommand(QuickCommandJob {
+            on: pick.context.machine().clone(),
+            label: pick.command.label.clone(),
+            trusts: pick.trusts,
+            call,
+        }));
     }
 
     fn read_unread_files(&mut self) {
@@ -23300,6 +23419,148 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    fn quick_command_pick(context: menu::Context, action: QuickCommandAction) -> Picked {
+        let source = luned::api::quick_command::Source::Global(());
+        let runs = luned::api::quick_shell_command::Runs::Script("npm run dev".to_owned());
+        let shell = luned::api::QuickShellCommand { runs: Some(runs) };
+        let listed = luned::api::ListQuickCommandsResponse {
+            commands: vec![luned::api::QuickCommand {
+                id: "dev".to_owned(),
+                label: "Dev Server".to_owned(),
+                mode: luned::api::QuickCommandMode::Tab.into(),
+                scope_tag: None,
+                source: Some(source),
+                kind: Some(luned::api::quick_command::Kind::Shell(shell)),
+            }],
+            warnings: Vec::new(),
+        };
+        let loaded = luned::quick_commands::LoadedQuickCommands::of_api(listed).unwrap();
+        let command = loaded.commands.into_iter().next().unwrap();
+        Picked::QuickCommand(Box::new(QuickCommandPick {
+            context,
+            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+            command: Arc::new(command),
+            action,
+            trusts: None,
+        }))
+    }
+
+    fn worktree_context(worktree: u64) -> menu::Context {
+        let row = menu::WorktreeRow {
+            place: crate::sidebar::WorktreePlace {
+                project: crate::sidebar::ProjectRow::new("mux", 1),
+                worktree: WorktreeId::of(worktree).unwrap(),
+            },
+            name: "main".to_owned(),
+            folder: Dir::parse("/w/mux").unwrap(),
+            branch: None,
+            repository: None,
+            pull_request: None,
+            issue: None,
+            arranged: None,
+            flow: None,
+        };
+        let project_dir = Dir::parse("/w").unwrap();
+        menu::Context::of_worktree(Machine::Local, project_dir, row, menu::Origin::Views)
+    }
+
+    #[test]
+    fn a_quick_command_opens_in_the_worktree_it_was_picked_for_and_lune_goes_there() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+        let split = QuickCommandAction::Run(QuickCommandMode::SPLIT_DOWN);
+
+        app.picked(quick_command_pick(worktree_context(200), split), now);
+
+        assert_eq!(app.viewed().map(Viewed::worktree), WorktreeId::of(200));
+        let effects = app.take_effects();
+        let jobs: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::QuickCommand(job) => Some(job),
+                _ => None,
+            })
+            .collect();
+        let [
+            QuickCommandJob {
+                on: Machine::Local,
+                label,
+                trusts: None,
+                call: QuickCommandCall::Open(request),
+            },
+        ] = jobs.as_slice()
+        else {
+            panic!("one quick command opens, not {effects:?}");
+        };
+        assert_eq!(label.as_str(), "Dev Server");
+        assert_eq!(request.name.as_deref(), Some("Dev Server"));
+        assert_eq!(request.worktree, 200);
+        assert_eq!(
+            request.placement(),
+            luned::api::open_terminal_request::Placement::SplitDown
+        );
+    }
+
+    #[test]
+    fn a_quick_command_with_nowhere_to_go_says_so_and_runs_nothing() {
+        for (mode, says) in [
+            (QuickCommandMode::TAB, "focus a worktree"),
+            (QuickCommandMode::Insert, "focus a terminal"),
+        ] {
+            let (mut app, _inbox, _state) = test_app(80, 24);
+            let now = Moment::now();
+            app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+            let _ = app.take_effects();
+            let context = menu::Context::of_machine(Machine::Local, menu::Origin::Views);
+
+            app.picked(
+                quick_command_pick(context, QuickCommandAction::Run(mode)),
+                now,
+            );
+
+            let effects = app.take_effects();
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::QuickCommand(_))),
+                "{effects:?}"
+            );
+            let newest = app.sidebar.notices().newest();
+            assert!(newest.is_some_and(|why| why.contains(says)), "{newest:?}");
+        }
+    }
+
+    #[test]
+    fn copying_a_quick_command_reaches_the_clipboard_through_the_terminal_too() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        app.picked(
+            quick_command_pick(worktree_context(200), QuickCommandAction::Copy),
+            now,
+        );
+        app.handle(Event::Notice(
+            Level::Info,
+            Said::new("flush".to_owned()).unwrap(),
+        ));
+
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    Effect::WriteTerminal(TerminalWrite::Osc52(_)),
+                    Effect::CopyClipboard(text)
+                ] if text == "npm run dev"
+            ),
+            "{effects:?}"
+        );
     }
 
     #[test]

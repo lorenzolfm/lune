@@ -685,6 +685,13 @@ impl Daemon for OverTailnet {
         Err(unserved("ListSkills").into())
     }
 
+    async fn list_quick_commands(
+        &self,
+        _: Request<api::ListQuickCommandsRequest>,
+    ) -> Result<Response<api::ListQuickCommandsResponse>, Status> {
+        Err(unserved("ListQuickCommands").into())
+    }
+
     async fn keep_checks(
         &self,
         _: Request<KeepChecksRequest>,
@@ -1299,6 +1306,13 @@ mod tests {
                         "ListSkills",
                         device
                             .list_skills(api::ListSkillsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ListQuickCommands",
+                        device
+                            .list_quick_commands(api::ListQuickCommandsRequest::default())
                             .await
                             .map(drop),
                     ),
@@ -2276,6 +2290,12 @@ mod tests {
                 &self,
                 _: Request<ListSkillsRequest>,
             ) -> Result<Response<ListSkillsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_quick_commands(
+                &self,
+                _: Request<api::ListQuickCommandsRequest>,
+            ) -> Result<Response<api::ListQuickCommandsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn keep_checks(

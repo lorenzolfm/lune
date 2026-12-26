@@ -81,6 +81,7 @@ mod review_findings;
 pub mod review_guard;
 mod review_post;
 mod review_post_cli;
+mod run_cli;
 mod scopes;
 mod screen;
 mod search_cli;

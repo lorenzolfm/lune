@@ -25,13 +25,14 @@ use luned::api::{
     ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest, IssueRepositoriesRequest,
     KeepChecksRequest, ListContentsRequest, ListFlowsRequest, ListFlowsResponse,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest,
-    ListSkillsResponse, ListWorktreeFilesRequest, NeedDoneRequest, On, ReadWorktreeFileRequest,
-    RunAutomationNowRequest, SearchSessionsRequest, SetReviewHiddenRequest, ShowAutomationRequest,
-    ShowAutomationResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    ListQuickCommandsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListSessionsRequest, ListSkillsRequest, ListSkillsResponse, ListWorktreeFilesRequest,
+    NeedDoneRequest, On, OpenTerminalRequest, OpenTerminalResponse, ReadWorktreeFileRequest,
+    RunAutomationNowRequest, SearchSessionsRequest, SendInputRequest, SetReviewHiddenRequest,
+    ShowAutomationRequest, ShowAutomationResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsResponse, UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest,
+    UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -47,6 +48,7 @@ use luned::ports::ListeningPort;
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
+use luned::quick_commands::LoadedQuickCommands;
 use luned::rebases::{self, Rebased, Unrebased};
 use luned::repositories::{
     CloneFolder, Found, FoundGitHub, GITHUB_LIST_PATIENCE, GITHUB_REPOSITORIES_MAX,
@@ -374,6 +376,30 @@ impl Luned {
             log::say(&told_by(self.on.destination(), &why));
         }
         Ok(skills)
+    }
+
+    pub fn quick_commands(&mut self, dir: Option<&Dir>) -> Result<LoadedQuickCommands, String> {
+        let request = ListQuickCommandsRequest {
+            on: self.asked_on(),
+            dir: dir.map(|dir| dir.as_str().to_owned()),
+        };
+        let listed = self.ask(|daemon, patience| async move {
+            daemon.list_quick_commands(patience, request).await
+        })?;
+        LoadedQuickCommands::of_api(listed).map_err(|why| told_by(self.on.destination(), &why))
+    }
+
+    pub fn open_terminal(
+        &mut self,
+        mut request: OpenTerminalRequest,
+    ) -> Result<OpenTerminalResponse, String> {
+        request.on = self.asked_on();
+        self.ask(|daemon, patience| async move { daemon.open_terminal(patience, request).await })
+    }
+
+    pub fn send_input(&mut self, mut request: SendInputRequest) -> Result<(), String> {
+        request.on = self.asked_on();
+        self.ask(|daemon, patience| async move { daemon.send_input(patience, request).await })
     }
 
     pub fn checks(&mut self, page: &PullPage) -> Result<Failing, String> {

@@ -560,6 +560,53 @@ palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
 `Forward`, `Update`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j`, `Super o` and
 `Super p` jump directly to worktrees, projects and files, and `Space c s` switches agents.
 
+### Quick commands
+
+Save shell commands and agent prompts you repeat as `[[quick_commands]]`, and run
+them from the command palette (`Super k`) or with `lune run <id>`. `lune run
+--list` prints them all, with a warning for each entry lune cannot use.
+
+```toml
+[[quick_commands]]
+label = "Dev server"
+shell = "npm run dev"
+mode = "split_right"
+
+[[quick_commands]]
+id = "test"
+argv = ["cargo", "test", "--workspace"]
+
+[[quick_commands]]
+label = "Review the diff"
+prompt = "Review the current diff for bugs"
+harness = "codex"
+scope = "ai"
+```
+
+- Set `shell` (run by `sh -lc`), `argv`, or `prompt`. `command` takes either a
+  shell string or an array of words. A `prompt` starts the agent in `harness`
+  (`claude`, `pi`, `agy` or `codex`), or the one you picked last.
+- `mode` is `tab` (the default), `split_right`, `split_down`, or `insert`, which
+  types the text into the focused terminal without pressing Enter.
+- `label` has at most 64 characters and names the terminal. Without an `id`, lune
+  makes one from the label. `scope` is a tag to search for.
+- A command that opens a terminal has at most 1024 bytes, quoted. A longer
+  `prompt` works only with `mode = "insert"`.
+
+Lune reads three files, and an `id` in an earlier one hides the same `id` in a
+later one: `.lune.local.toml` and `lune.toml` at the root of the worktree, then
+`~/.config/lune/config.toml`. Each holds at most 50 commands. Lune skips a file
+that your group or others can write to, so run `chmod go-w lune.toml` if your
+`umask` lets them.
+
+A command of either file in the worktree runs only once you trust that file, as
+anyone who can push to the repository can write to both. Lune asks again when the
+file changes. On a machine reached over SSH, lune uses that machine's files.
+
+In the palette, `Enter` runs the command in its own mode, `Ctrl t` opens it in a
+tab, `Ctrl r` and `Ctrl d` split right and down, `Ctrl e` inserts it, and
+`Ctrl y` copies it.
+
 ### Tabs, panes, and notices
 
 A worktree's views sit in tabs, and each tab holds its own split of panes.
