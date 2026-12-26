@@ -259,17 +259,15 @@ fn told_within<T>(
     let deadline = Instant::now() + patience;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
         let window = untold.map_or(left, |Span(untold)| untold.min(left));
         if let Some(found) = seen_within(Span(window), &mut check) {
             return Some(found);
         }
-        if untold.is_some() {
-            eprintln!("the system told of no change in {window:?}, so it is made again: {what}");
-            change_again();
+        if window == left {
+            return None;
         }
+        eprintln!("the system told of no change in {window:?}, so it is made again: {what}");
+        change_again();
     }
 }
 
