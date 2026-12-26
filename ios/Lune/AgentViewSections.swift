@@ -63,9 +63,12 @@ struct AgentScreenCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Spacer()
-                    Toggle("Wrap", isOn: $wrapScreen)
-                        .toggleStyle(.button)
-                        .controlSize(.small)
+                    Toggle(isOn: $wrapScreen) {
+                        Text("Wrap")
+                            .touchTarget()
+                    }
+                    .toggleStyle(.button)
+                    .buttonStyle(.borderless)
                 }
                 if wrapScreen {
                     Text(screen)

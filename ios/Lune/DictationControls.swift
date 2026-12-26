@@ -106,8 +106,12 @@ private struct DictationNoticeRow: View {
     }
 }
 
-private struct DictationStatusStrip: View {
+struct DictationStatusStrip: View {
+    static let listeningDotBaseSize: CGFloat = 8
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption) private var listeningDotSize =
+        DictationStatusStrip.listeningDotBaseSize
     let state: DictationState
 
     var body: some View {
@@ -124,7 +128,9 @@ private struct DictationStatusStrip: View {
                     .foregroundStyle(Palette.mute)
             case .listening:
                 Image(systemName: "circle.fill")
-                    .font(.system(size: 8))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: listeningDotSize, height: listeningDotSize)
                     .foregroundStyle(Palette.red)
                     .symbolEffect(.pulse, isActive: !reduceMotion)
                     .accessibilityHidden(true)
