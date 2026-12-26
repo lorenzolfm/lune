@@ -153,32 +153,17 @@ let
     "skills/state-invariants-review/SKILL.md"
   ];
 
-  expectedPaths =
+in
+{
+  paths =
     files
     ++ builtins.concatMap (dir: [
       "${dir}/**"
       "!${dir}/**/*.md"
     ]) dirs;
 
-  ci = builtins.fromTOML (builtins.readFile (root + "/ci.toml"));
-  iosSteps = builtins.filter (step: step.name == "ios") (ci.steps or [ ]);
-  actualPaths = (builtins.head iosSteps).when.paths or [ ];
-  without = excluded: builtins.filter (path: !(builtins.elem path excluded));
-  ciErrors =
-    if builtins.length iosSteps != 1 then
-      [ "ci.toml: expected one step named ios, found ${toString (builtins.length iosSteps)}" ]
-    else
-      map (path: "ci.toml: add \"${path}\" to when.paths of the ios step") (
-        without actualPaths expectedPaths
-      )
-      ++ map (path: "ci.toml: remove \"${path}\" from when.paths of the ios step") (
-        without expectedPaths actualPaths
-      );
-in
-{
   errors =
     closure.errors
-    ++ ciErrors
     ++ map (dir: "nix/ios-inputs.nix: ${dir} is not a canonical relative path to a directory") (
       builtins.filter (dir: !(isCanonicalDir dir && entryKind dir == "directory")) dirs
     )

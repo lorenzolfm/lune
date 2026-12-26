@@ -1491,10 +1491,10 @@ mod tests {
     #[test]
     fn single_keys_follow_the_shortcuts_setting() {
         let p = press(KeyCode::Char('p'));
-        let alt_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT);
+        let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
         for (mode, pushes, leaves) in [
-            (SingleKeyShortcuts::Enabled, Some(&p), &alt_p),
-            (SingleKeyShortcuts::Alt, Some(&alt_p), &p),
+            (SingleKeyShortcuts::Enabled, Some(&p), &alt_o),
+            (SingleKeyShortcuts::Alt, Some(&alt_o), &p),
             (SingleKeyShortcuts::Disabled, None, &p),
         ] {
             let mut drawer = opened();

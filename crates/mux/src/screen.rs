@@ -6,6 +6,7 @@ mod input;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -25,6 +26,7 @@ use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::Grapheme;
+pub use lune_protocol::row_shift::RowShift;
 use lune_protocol::{CLIPBOARD_BYTES_MAX, ReadRowsCount};
 
 pub use libghostty_vt::color::Rgb as RgbColor;
@@ -67,8 +69,14 @@ pub const READ_ROWS_MAX: usize = lune_protocol::MUX_READ_ROWS_MAX as usize;
 
 const GRAPHEME_CHARS_MAX: usize = 4096;
 
+const SHIFT_HISTORY_MAX: usize = 32;
+
+const SHIFT_SEARCH_MAX: usize = 64;
+
 const _: () = assert!(READ_ROWS_MAX > 0);
 const _: () = assert!(GRAPHEME_CHARS_MAX >= 16);
+const _: () = assert!(SHIFT_HISTORY_MAX > 0);
+const _: () = assert!(SHIFT_SEARCH_MAX > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glyph {
@@ -151,22 +159,42 @@ impl View {
 
     #[must_use]
     pub fn since(&self, before: &View) -> Since {
+        self.since_with(before, true)
+    }
+
+    #[must_use]
+    pub fn since_changed(&self, before: &View) -> Since {
+        self.since_with(before, false)
+    }
+
+    fn since_with(&self, before: &View, allow_scroll: bool) -> Since {
         if before.size != self.size {
             return Since::Whole;
         }
         assert_eq!(self.lines.len(), before.lines.len());
         assert_eq!(self.lines.len(), usize::from(self.size.get().1));
-        Since::Changed(
-            self.lines
-                .iter()
-                .zip(&before.lines)
-                .enumerate()
-                .filter(|(_, (line, before))| line != before)
-                .map(|(index, _)| {
-                    u16::try_from(index).expect("a terminal's rows are counted in a u16")
-                })
-                .collect(),
-        )
+        let changed: Vec<u16> = self
+            .lines
+            .iter()
+            .zip(&before.lines)
+            .enumerate()
+            .filter(|(_, (line, before))| line != before)
+            .map(|(index, _)| row_index(index))
+            .collect();
+        if !allow_scroll || changed.len() <= 1 || self.lines.len() <= 1 {
+            return Since::Changed(changed);
+        }
+        let before_hashes: Vec<u64> = before.lines.iter().map(line_hash).collect();
+        let after_hashes: Vec<u64> = self.lines.iter().map(line_hash).collect();
+        if let Some((by, rows)) = detect_scroll_shift(
+            &before_hashes,
+            &after_hashes,
+            changed.len(),
+            |new_y, old_y| self.lines[new_y] == before.lines[old_y],
+        ) {
+            return Since::Scrolled { by, rows };
+        }
+        Since::Changed(changed)
     }
 }
 
@@ -187,14 +215,34 @@ impl Draw {
 pub enum Since {
     Whole,
     Changed(Vec<u16>),
+    Scrolled { by: RowShift, rows: Vec<u16> },
+}
+
+struct DrawDelta {
+    draw: Draw,
+    shift: Option<RowShift>,
+    rows: Vec<u16>,
 }
 
 struct Kept {
     view: View,
+    line_hashes: Vec<u64>,
     changed_draws: Vec<Draw>,
     draw_whole: Draw,
     draw: Draw,
     reread: Reread,
+    deltas: VecDeque<DrawDelta>,
+    delta_base: Draw,
+}
+
+impl Kept {
+    fn push_delta(&mut self, delta: DrawDelta) {
+        if self.deltas.len() == SHIFT_HISTORY_MAX {
+            let evicted = self.deltas.pop_front().expect("full history has an entry");
+            self.delta_base = evicted.draw;
+        }
+        self.deltas.push_back(delta);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +268,15 @@ impl Drawn<'_> {
 
     #[must_use]
     pub fn since(&self, before: Draw) -> Since {
+        self.since_with(before, true)
+    }
+
+    #[must_use]
+    pub fn since_changed(&self, before: Draw) -> Since {
+        self.since_with(before, false)
+    }
+
+    fn since_with(&self, before: Draw, allow_scroll: bool) -> Since {
         assert!(
             before <= self.kept.draw,
             "{before:?} is after {:?}",
@@ -229,18 +286,172 @@ impl Drawn<'_> {
         if before < self.kept.draw_whole {
             return Since::Whole;
         }
-        Since::Changed(
-            self.kept
-                .changed_draws
-                .iter()
-                .enumerate()
-                .filter(|(_, changed)| **changed > before)
-                .map(|(index, _)| {
-                    u16::try_from(index).expect("a terminal's rows are counted in a u16")
-                })
-                .collect(),
-        )
+        let changed: Vec<u16> = self
+            .kept
+            .changed_draws
+            .iter()
+            .enumerate()
+            .filter(|(_, changed)| **changed > before)
+            .map(|(index, _)| row_index(index))
+            .collect();
+        if !allow_scroll || changed.len() <= 1 || before < self.kept.delta_base {
+            return Since::Changed(changed);
+        }
+        if let Some((by, rows)) = self.compose_scroll(before, changed.len()) {
+            return Since::Scrolled { by, rows };
+        }
+        Since::Changed(changed)
     }
+
+    fn compose_scroll(&self, before: Draw, changed_count: usize) -> Option<(RowShift, Vec<u16>)> {
+        let mut by = 0;
+        let mut dirty = vec![false; self.kept.view.lines.len()];
+        for delta in self.kept.deltas.iter().filter(|delta| delta.draw > before) {
+            if let Some(shift) = delta.shift {
+                by += shift.by();
+                shift.rotate(&mut dirty);
+            }
+            for &index in &delta.rows {
+                dirty[usize::from(index)] = true;
+            }
+        }
+        let shift = RowShift::within(by, self.kept.view.size.rows()).ok()?;
+        let rows: Vec<u16> = dirty
+            .iter()
+            .enumerate()
+            .filter(|(_, is_dirty)| **is_dirty)
+            .map(|(index, _)| row_index(index))
+            .collect();
+        (rows.len() < changed_count).then_some((shift, rows))
+    }
+}
+
+fn row_index(index: usize) -> u16 {
+    u16::try_from(index).expect("a terminal's rows are counted in a u16")
+}
+
+fn hash_style_color(color: StyleColor, hasher: &mut DefaultHasher) {
+    match color {
+        StyleColor::None => 0u8.hash(hasher),
+        StyleColor::Palette(index) => {
+            1u8.hash(hasher);
+            index.0.hash(hasher);
+        }
+        StyleColor::Rgb(rgb) => {
+            2u8.hash(hasher);
+            rgb.r.hash(hasher);
+            rgb.g.hash(hasher);
+            rgb.b.hash(hasher);
+        }
+    }
+}
+
+fn line_hash(line: &Line) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match line.ending {
+        Ending::Here => 0u8.hash(&mut hasher),
+        Ending::Wraps => 1u8.hash(&mut hasher),
+        Ending::WrapsWide => 2u8.hash(&mut hasher),
+    }
+    line.cells.len().hash(&mut hasher);
+    for cell in &line.cells {
+        match &cell.glyph {
+            Glyph::Blank => 0u8.hash(&mut hasher),
+            Glyph::Narrow(grapheme) => {
+                1u8.hash(&mut hasher);
+                grapheme.as_str().hash(&mut hasher);
+            }
+            Glyph::Wide(grapheme) => {
+                2u8.hash(&mut hasher);
+                grapheme.as_str().hash(&mut hasher);
+            }
+        }
+        if cell.style == Style::default() {
+            0u8.hash(&mut hasher);
+        } else {
+            1u8.hash(&mut hasher);
+            hash_style_color(cell.style.fg_color, &mut hasher);
+            hash_style_color(cell.style.bg_color, &mut hasher);
+            hash_style_color(cell.style.underline_color, &mut hasher);
+            cell.style.bold.hash(&mut hasher);
+            cell.style.italic.hash(&mut hasher);
+            cell.style.faint.hash(&mut hasher);
+            cell.style.blink.hash(&mut hasher);
+            cell.style.inverse.hash(&mut hasher);
+            cell.style.invisible.hash(&mut hasher);
+            cell.style.strikethrough.hash(&mut hasher);
+            cell.style.overline.hash(&mut hasher);
+            let underline: u8 = match cell.style.underline {
+                Underline::Single => 1,
+                Underline::Double => 2,
+                Underline::Curly => 3,
+                Underline::Dotted => 4,
+                Underline::Dashed => 5,
+                _ => 0,
+            };
+            underline.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn shift_mismatch_estimate(
+    before_hashes: &[u64],
+    after_hashes: &[u64],
+    shift: RowShift,
+    limit: usize,
+) -> usize {
+    let row_count = before_hashes.len();
+    let mut count = shift.count();
+    for (row, after) in after_hashes.iter().enumerate() {
+        let Some(source) = shift.source(row, row_count) else {
+            continue;
+        };
+        if before_hashes[source] != *after {
+            count += 1;
+            if count >= limit {
+                return limit;
+            }
+        }
+    }
+    count
+}
+
+fn detect_scroll_shift(
+    before_hashes: &[u64],
+    after_hashes: &[u64],
+    changed_count: usize,
+    lines_equal: impl Fn(usize, usize) -> bool,
+) -> Option<(RowShift, Vec<u16>)> {
+    let row_count = before_hashes.len();
+    assert_eq!(after_hashes.len(), row_count);
+    assert!(changed_count <= row_count);
+    let mut best_shift: Option<RowShift> = None;
+    let mut best_estimate = changed_count;
+    for count in (1..changed_count).take(SHIFT_SEARCH_MAX) {
+        if count >= best_estimate {
+            break;
+        }
+        let count = NonZeroU16::new(row_index(count)).expect("the search starts at 1 row");
+        for shift in [RowShift::Up(count), RowShift::Down(count)] {
+            let estimate =
+                shift_mismatch_estimate(before_hashes, after_hashes, shift, best_estimate);
+            if estimate < best_estimate {
+                best_estimate = estimate;
+                best_shift = Some(shift);
+            }
+        }
+    }
+    let shift = best_shift?;
+    let rows: Vec<u16> = (0..row_count)
+        .filter(|&row| {
+            shift
+                .source(row, row_count)
+                .is_none_or(|source| !lines_equal(row, source))
+        })
+        .map(row_index)
+        .collect();
+    (rows.len() < changed_count).then_some((shift, rows))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -518,68 +729,103 @@ impl Screen {
         let mut iteration = self.rows.update(&snapshot)?;
         let draw = self.draw_last.next();
         self.draw_last = draw;
-        let kept = match self.kept.take() {
-            Some(mut kept) => {
-                assert_eq!(kept.view.size, self.size);
-                assert_eq!(kept.view.lines.len(), row_count);
-                let mut changed = kept.view.cursor != cursor;
-                kept.view.cursor = cursor;
-                let mut y_min = 0;
-                loop {
-                    let next = match kept.reread {
-                        Reread::EveryRow => iteration.next().map(|row| (y_min, row)),
-                        Reread::DirtyRows => {
-                            iteration.next_dirty().map(|(y, row)| (usize::from(y), row))
-                        }
-                    };
-                    let Some((y, row)) = next else {
-                        break;
-                    };
-                    assert!(y >= y_min, "rows ascend, but {y} came after {}", y_min - 1);
-                    assert!(y < row_count, "row {y} of the screen's {row_count}");
-                    y_min = y + 1;
-                    let wraps = row.raw_row()?.is_wrapped()?;
-                    let ending = line(
-                        &mut self.cells.update(row)?,
-                        column_count,
-                        wraps,
-                        &mut self.scratch_text,
-                        &mut self.scratch_cells,
-                    )?;
-                    let existing = &mut kept.view.lines[y];
-                    if existing.ending != ending || existing.cells != self.scratch_cells {
-                        std::mem::swap(&mut existing.cells, &mut self.scratch_cells);
-                        existing.ending = ending;
-                        kept.changed_draws[y] = draw;
-                        changed = true;
+        let kept = if let Some(mut kept) = self.kept.take() {
+            assert_eq!(kept.view.size, self.size);
+            assert_eq!(kept.view.lines.len(), row_count);
+            assert_eq!(kept.line_hashes.len(), row_count);
+            let mut changed = kept.view.cursor != cursor;
+            kept.view.cursor = cursor;
+            let mut updates: Vec<(usize, Line)> = Vec::new();
+            let mut y_min = 0;
+            loop {
+                let next = match kept.reread {
+                    Reread::EveryRow => iteration.next().map(|row| (y_min, row)),
+                    Reread::DirtyRows => {
+                        iteration.next_dirty().map(|(y, row)| (usize::from(y), row))
                     }
+                };
+                let Some((y, row)) = next else {
+                    break;
+                };
+                assert!(y >= y_min, "rows ascend, but {y} came after {}", y_min - 1);
+                assert!(y < row_count, "row {y} of the screen's {row_count}");
+                y_min = y + 1;
+                let wraps = row.raw_row()?.is_wrapped()?;
+                let ending = line(
+                    &mut self.cells.update(row)?,
+                    column_count,
+                    wraps,
+                    &mut self.scratch_text,
+                    &mut self.scratch_cells,
+                )?;
+                let existing = &kept.view.lines[y];
+                if existing.ending != ending || existing.cells != self.scratch_cells {
+                    let cells = std::mem::take(&mut self.scratch_cells);
+                    updates.push((y, Line { cells, ending }));
+                    changed = true;
                 }
-                if kept.reread == Reread::EveryRow {
-                    assert_eq!(y_min, row_count, "a look back reads every row");
-                }
-                kept.reread = Reread::DirtyRows;
-                if changed {
-                    kept.draw = draw;
-                }
-                kept
             }
-            None => Kept {
+            if kept.reread == Reread::EveryRow {
+                assert_eq!(y_min, row_count, "a look back reads every row");
+            }
+            kept.reread = Reread::DirtyRows;
+            if !updates.is_empty() {
+                let mut after_hashes = kept.line_hashes.clone();
+                let mut update_index = vec![None; row_count];
+                for (slot, (y, updated_line)) in updates.iter().enumerate() {
+                    after_hashes[*y] = line_hash(updated_line);
+                    update_index[*y] = Some(slot);
+                }
+                let scrolled = detect_scroll_shift(
+                    &kept.line_hashes,
+                    &after_hashes,
+                    updates.len(),
+                    |new_y, old_y| {
+                        let new_line = update_index[new_y]
+                            .map_or(&kept.view.lines[new_y], |slot| &updates[slot].1);
+                        new_line == &kept.view.lines[old_y]
+                    },
+                );
+                let mut changed_rows = Vec::with_capacity(updates.len());
+                for (y, updated_line) in updates {
+                    kept.view.lines[y] = updated_line;
+                    kept.changed_draws[y] = draw;
+                    changed_rows.push(row_index(y));
+                }
+                kept.line_hashes = after_hashes;
+                let (shift, rows) = match scrolled {
+                    Some((shift, rows)) => (Some(shift), rows),
+                    None => (None, changed_rows),
+                };
+                kept.push_delta(DrawDelta { draw, shift, rows });
+            }
+            if changed {
+                kept.draw = draw;
+            }
+            kept
+        } else {
+            let initial_lines = lines(
+                &mut iteration,
+                &mut self.cells,
+                &mut self.scratch_text,
+                column_count,
+                row_count,
+            )?;
+            let line_hashes = initial_lines.iter().map(line_hash).collect();
+            Kept {
                 view: View {
                     size: self.size,
-                    lines: lines(
-                        &mut iteration,
-                        &mut self.cells,
-                        &mut self.scratch_text,
-                        column_count,
-                        row_count,
-                    )?,
+                    lines: initial_lines,
                     cursor,
                 },
+                line_hashes,
                 changed_draws: vec![draw; row_count],
                 draw_whole: draw,
                 draw,
                 reread: Reread::DirtyRows,
-            },
+                deltas: VecDeque::new(),
+                delta_base: draw,
+            }
         };
         self.scratch_text.clear();
         self.scratch_cells.clear();
@@ -1105,6 +1351,10 @@ mod tests {
 
     fn scrolling(columns: u16, rows: u16) -> Screen {
         Screen::new(size(columns, rows), 10_000).unwrap()
+    }
+
+    fn shifted(by: i32, rows: u16) -> RowShift {
+        RowShift::within(by, NonZeroU16::new(rows).unwrap()).unwrap()
     }
 
     fn answered(screen: &mut Screen, bytes: &[u8]) -> Vec<u8> {
@@ -2151,5 +2401,154 @@ mod tests {
             wide(long_cluster)
         );
         assert_eq!(updated.view().lines()[2].ending(), Ending::WrapsWide);
+    }
+
+    #[test]
+    fn scrolling_by_one_line_emits_a_single_row_shift_and_legacy_keeps_changed() {
+        let mut screen = scrolling(20, 6);
+        assert_eq!(
+            answered(&mut screen, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5"),
+            b""
+        );
+        let first_draw = screen.drawn().unwrap().draw();
+
+        assert_eq!(answered(&mut screen, b"\r\nl6"), b"");
+        let drawn = screen.drawn().unwrap();
+        assert_eq!(
+            drawn.since(first_draw),
+            Since::Scrolled {
+                by: shifted(1, 6),
+                rows: vec![5],
+            }
+        );
+        assert_eq!(
+            drawn.since_changed(first_draw),
+            Since::Changed(vec![0, 1, 2, 3, 4, 5])
+        );
+    }
+
+    #[test]
+    fn multi_draw_scroll_history_composes_shifts_and_falls_back_when_evicted_or_reversed() {
+        let mut screen = scrolling(20, 6);
+        assert_eq!(
+            answered(&mut screen, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5"),
+            b""
+        );
+        let draw0 = screen.drawn().unwrap().draw();
+
+        assert_eq!(answered(&mut screen, b"\r\nl6"), b"");
+        let draw1 = screen.drawn().unwrap().draw();
+
+        assert_eq!(answered(&mut screen, b"\r\nl7"), b"");
+        let drawn2 = screen.drawn().unwrap();
+        let second_draw = drawn2.draw();
+        assert_eq!(
+            drawn2.since(draw1),
+            Since::Scrolled {
+                by: shifted(1, 6),
+                rows: vec![5],
+            }
+        );
+        assert_eq!(
+            drawn2.since(draw0),
+            Since::Scrolled {
+                by: shifted(2, 6),
+                rows: vec![4, 5],
+            }
+        );
+
+        assert_eq!(answered(&mut screen, b"\x1b[1;1HEDIT"), b"");
+        let drawn3 = screen.drawn().unwrap();
+        assert_eq!(
+            drawn3.since(draw0),
+            Since::Scrolled {
+                by: shifted(2, 6),
+                rows: vec![0, 4, 5],
+            }
+        );
+        assert_eq!(drawn3.since(second_draw), Since::Changed(vec![0]));
+
+        for step in 0..=SHIFT_HISTORY_MAX {
+            let line = format!("\x1b[1;1Htick{step:02}");
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+            let _ = screen.drawn().unwrap();
+        }
+        let evicted = screen.drawn().unwrap();
+        assert!(matches!(evicted.since(draw0), Since::Changed(_)));
+
+        let mut reverse = scrolling(20, 6);
+        assert_eq!(
+            answered(&mut reverse, b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5"),
+            b""
+        );
+        let rev0 = reverse.drawn().unwrap().draw();
+        assert_eq!(answered(&mut reverse, b"\r\nr6"), b"");
+        let _ = reverse.drawn().unwrap();
+        assert_eq!(answered(&mut reverse, b"\x1b[1;1H\x1bMtop"), b"");
+        let rev2 = reverse.drawn().unwrap();
+        assert!(matches!(rev2.since(rev0), Since::Changed(_)));
+    }
+
+    #[test]
+    fn a_viewer_behind_the_shift_history_gets_changed_rows_not_a_shift_that_lacks_an_edit() {
+        let kept = 8;
+        let shifts = u16::try_from(SHIFT_HISTORY_MAX).unwrap();
+        let rows = shifts + kept;
+        let mut screen = scrolling(20, rows);
+        for index in 1..rows {
+            let line = format!("old{index:02}\r\n");
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+        }
+        let unedited = screen.drawn().unwrap().draw();
+        assert_eq!(answered(&mut screen, b"edit"), b"");
+        let edited = screen.drawn().unwrap().draw();
+        for index in 0..shifts {
+            let line = format!("\r\nnew{index:02}");
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+            assert!(screen.drawn().unwrap().draw() > edited);
+        }
+
+        let drawn = screen.drawn().unwrap();
+        assert_eq!(
+            drawn.since(edited),
+            Since::Scrolled {
+                by: shifted(shifts.into(), rows),
+                rows: (kept..rows).collect(),
+            }
+        );
+        assert_eq!(drawn.since(unedited), Since::Changed((0..rows).collect()));
+    }
+
+    #[test]
+    fn scrollback_navigation_emits_upward_and_downward_scroll_shifts() {
+        let mut screen = scrolling(20, 6);
+        for index in 0..16 {
+            let line = if index == 0 {
+                format!("line-{index:02}")
+            } else {
+                format!("\r\nline-{index:02}")
+            };
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+        }
+        let at_back_4 = screen.scrolled(4).unwrap();
+        let at_back_6 = screen.scrolled(6).unwrap();
+        assert_eq!(
+            at_back_6.since(&at_back_4),
+            Since::Scrolled {
+                by: shifted(-2, 6),
+                rows: vec![0, 1],
+            }
+        );
+        assert_eq!(
+            at_back_4.since(&at_back_6),
+            Since::Scrolled {
+                by: shifted(2, 6),
+                rows: vec![4, 5],
+            }
+        );
+        assert!(matches!(
+            at_back_6.since_changed(&at_back_4),
+            Since::Changed(_)
+        ));
     }
 }

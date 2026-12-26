@@ -23,6 +23,7 @@ pub mod program_resume;
 pub mod program_status;
 pub mod project_colour;
 pub mod release;
+pub mod row_shift;
 pub mod said;
 pub mod sha256;
 pub mod shell;
@@ -179,8 +180,6 @@ pub const UNTRACKED_TOTAL_BYTES_MAX: usize = 1024 * 1024;
 pub const CLIPBOARD_BYTES_MAX: usize = 1024 * 1024;
 
 pub const PROGRAM_STATUS_RECORDS_MAX: usize = program_status::RECORDS_MAX;
-
-pub const PROGRAM_STATUS_PROGRESS_PERCENT_MAX: u8 = program_status::PROGRESS_PERCENT_MAX;
 
 const _: () = assert!(MUX_TERMINALS_MAX >= 64);
 const _: () =

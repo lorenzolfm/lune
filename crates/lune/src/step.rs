@@ -720,7 +720,9 @@ fn started<'a>(
     let target = if args.review_only {
         let worktree = std::env::current_dir()
             .map_err(|error| format!("review-only step could not read cwd: {error}"))?;
-        StepTarget::ReviewOnly(ReviewGuard::prepare(args.harness, &worktree)?)
+        StepTarget::ReviewOnly(
+            ReviewGuard::prepare(args.harness, &worktree).map_err(|why| why.to_string())?,
+        )
     } else {
         StepTarget::Standard(args.harness)
     };
@@ -967,7 +969,7 @@ fn execute(
     if let StepTarget::ReviewOnly(guard) = &step.target {
         guard
             .verify_worktree_unchanged()
-            .map_err(Unfinished::Said)?;
+            .map_err(|why| Unfinished::Said(why.to_string()))?;
     }
     match read_reported(step.report_file) {
         Ok(Some(reported)) => return Err(Unfinished::Reported(reported)),
@@ -1641,7 +1643,7 @@ fn read_line_bounded(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn printable(text: &str) -> Cow<'_, str> {
+pub(crate) fn printable(text: &str) -> Cow<'_, str> {
     let unprintable = |c: char| c.is_control() && c != '\n' && c != '\t';
     if !text.chars().any(unprintable) {
         return Cow::Borrowed(text);

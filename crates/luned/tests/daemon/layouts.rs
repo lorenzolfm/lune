@@ -393,6 +393,7 @@ fn key(view: &View) -> Option<TerminalKey> {
             | Found::Findings(())
             | Found::Dashboard(())
             | Found::File(_)
+            | Found::Board(())
             | Found::Sleeping(_),
         )
         | None => None,
@@ -1546,6 +1547,70 @@ fn a_file_view_opens_once_per_path_and_keeps_its_path_when_revived() {
 }
 
 #[test]
+fn the_board_opens_once_in_its_own_tab_is_kept_listed_and_closed() {
+    use luned::api::listed_view::Kind;
+
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::new(&owned, worktree, 120, 30);
+    let terminal = shown.open();
+    shown.ask(Event::Board(()));
+    let boards = |view: &View| matches!(view.found, Some(Found::Board(())));
+    let laid = shown.until("a board view", |laid| laid.views.len() == 2);
+    let board = laid
+        .views
+        .iter()
+        .find(|view| boards(view))
+        .expect("a board")
+        .id;
+    assert_eq!(focused_of(&laid), Some(board));
+    assert_eq!(tabs_of(&laid), [vec![terminal], vec![board]]);
+    assert_eq!(owned.listing().terminals.len(), 1, "the mux holds no board");
+    eventually("the board is kept within a sweep", || {
+        fs::read_to_string(kept(&owned.host))
+            .unwrap()
+            .contains(r#""board": {"#)
+            .then_some(())
+    });
+    eventually("watch lists the board as a view", || {
+        let listed = projects_of(&owned)
+            .into_iter()
+            .flat_map(|project| project.worktrees().unwrap_or_default().to_vec())
+            .find(|wt| wt.id == worktree)
+            .map(|wt| wt.listed_views.into_iter().map(|lv| (lv.id, lv.kind)))
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        (listed
+            == [
+                (terminal, Some(Kind::Terminal(()))),
+                (board, Some(Kind::Board(()))),
+            ])
+        .then_some(())
+    });
+
+    shown.ask(Event::Focus(show_request::Focus {
+        to: Some(focus::To::View(terminal)),
+        step: 0,
+    }));
+    shown.until("the terminal focused", |laid| {
+        focused_of(laid) == Some(terminal)
+    });
+    shown.ask(Event::Board(()));
+    let laid = shown.until("the board focused again", |laid| {
+        focused_of(laid) == Some(board)
+    });
+    assert_eq!(laid.views.len(), 2, "a second ask focuses the board it has");
+
+    shown.ask(Event::Close(board));
+    let laid = shown.until("the board closed", |laid| laid.views.len() == 1);
+    assert_eq!(
+        (laid.views[0].id, focused_of(&laid)),
+        (terminal, Some(terminal))
+    );
+}
+
+#[test]
 fn a_review_view_is_listed_reordered_and_closed_through_change_projects() {
     use luned::api::listed_view::Kind;
 
@@ -1690,7 +1755,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 22,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 23,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();
@@ -3783,6 +3848,7 @@ fn a_bridge_holds_its_most_shows_and_layouts_open_and_keeps_room_for_questions()
         let greeting = Some(mux_api::Greeting {
             colours: None,
             runs_in: None,
+            scroll_frames: false,
         });
         let hello = frames_request::Hello { on: on(), greeting };
         let words = vec![FramesRequest {
@@ -3920,6 +3986,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
     let greeted = Some(mux_api::Greeting {
         colours: None,
         runs_in: None,
+        scroll_frames: false,
     });
     let hello = |on: Option<&str>, greeting: Option<mux_api::Greeting>| {
         let on = on.map(|destination| On {
@@ -3997,6 +4064,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
     let greeted_here = Some(mux_api::Greeting {
         colours: None,
         runs_in,
+        scroll_frames: false,
     });
     let runs_in_on = invalid("runs_in names a terminal of this machine, and on names another");
     assert_eq!(refused(vec![hello(Some("far"), greeted_here)]), runs_in_on);
@@ -4155,6 +4223,12 @@ fn seen_and_typed_into(folder: Folder, at: Where, reach: Reach, worktree: Worktr
             match rows {
                 Rows::Whole(whole) => lines = whole,
                 Rows::Changed(rows) => {
+                    for (row, line) in rows {
+                        lines[usize::from(row)] = line;
+                    }
+                }
+                Rows::Scrolled { by, rows } => {
+                    by.rotate(&mut lines);
                     for (row, line) in rows {
                         lines[usize::from(row)] = line;
                     }

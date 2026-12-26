@@ -478,6 +478,7 @@ pub fn tag_heard(field: &str, tag: Vec<u8>) -> Result<Tag, Status> {
 pub struct Greeting {
     pub colours: Colours,
     pub runs_in: Option<TerminalKey>,
+    pub scroll_frames: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -522,6 +523,7 @@ pub fn greeting(api::FromViewer { event }: api::FromViewer) -> Result<Greeting, 
     Ok(Greeting {
         colours: Colours::parse("hello.colours", hello.colours)?,
         runs_in: runs_in.transpose()?,
+        scroll_frames: hello.scroll_frames,
     })
 }
 
@@ -1130,6 +1132,7 @@ mod tests {
         let hello = api::Greeting {
             colours: None,
             runs_in,
+            scroll_frames: false,
         };
         let hello_said = api::FromViewer {
             event: Some(api::from_viewer::Event::Hello(hello)),

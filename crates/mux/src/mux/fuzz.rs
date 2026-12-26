@@ -250,6 +250,7 @@ enum OracleSlot {
 
 struct OracleViewer {
     colours: Colours,
+    scroll_frames: bool,
     runs_in: Option<TerminalKey>,
     shows: BTreeMap<TerminalKey, Arrival>,
     going: ViewerGoing,
@@ -868,7 +869,12 @@ impl Harness {
         } else {
             Some(self.pick_terminal_key(rng))
         };
-        let greeting = Greeting { colours, runs_in };
+        let scroll_frames = rng.next_usize(2) == 1;
+        let greeting = Greeting {
+            colours,
+            runs_in,
+            scroll_frames,
+        };
         let (out, going) = viewer_channel();
         let (gone, let_go) = oneshot::channel();
         let result = self.mux.view(greeting, out, gone);
@@ -895,6 +901,7 @@ impl Harness {
             client,
             OracleViewer {
                 colours,
+                scroll_frames,
                 runs_in,
                 shows: BTreeMap::new(),
                 going,
@@ -1145,8 +1152,10 @@ impl Harness {
         assert_eq!(actual_listed, expected_listed);
         self.last_listed = actual_listed;
 
-        let mut expected_by_terminal: BTreeMap<TerminalKey, Vec<(ClientId, Colours, Arrival)>> =
-            BTreeMap::new();
+        let mut expected_by_terminal: BTreeMap<
+            TerminalKey,
+            Vec<(ClientId, Colours, bool, Arrival)>,
+        > = BTreeMap::new();
         let mut seen_came = BTreeSet::new();
         for (&client, viewer) in &mut self.viewers {
             assert!(
@@ -1189,10 +1198,12 @@ impl Harness {
                     seen_came.insert(came),
                     "viewer arrival numbers are globally unique"
                 );
-                expected_by_terminal
-                    .entry(key)
-                    .or_default()
-                    .push((client, viewer.colours, came));
+                expected_by_terminal.entry(key).or_default().push((
+                    client,
+                    viewer.colours,
+                    viewer.scroll_frames,
+                    came,
+                ));
             }
         }
 
@@ -1203,10 +1214,17 @@ impl Harness {
             assert!(!placed.stand_in.is_closed());
             let wanted = placed.stand_in.wanted();
             assert_eq!(wanted.size, placed.size);
-            let actual_viewers: Vec<(ClientId, Colours, Arrival)> = wanted
+            let actual_viewers: Vec<(ClientId, Colours, bool, Arrival)> = wanted
                 .viewers
                 .iter()
-                .map(|viewer| (viewer.client, viewer.colours, viewer.came))
+                .map(|viewer| {
+                    (
+                        viewer.client,
+                        viewer.colours,
+                        viewer.scroll_frames,
+                        viewer.came,
+                    )
+                })
                 .collect();
             let expected_viewers = expected_by_terminal.remove(&placed.key).unwrap_or_default();
             assert_eq!(actual_viewers, expected_viewers);

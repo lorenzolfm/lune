@@ -417,6 +417,37 @@ if [ "$1 $2" = "pr merge" ]; then
     fi
     exit 0
 fi
+if [ "$1 $2 $4" = "api --hostname graphql" ]; then
+    owner=
+    name=
+    named=
+    for arg; do
+        case "$arg" in
+        owner=*) owner=${arg#owner=} ;;
+        name=*) name=${arg#name=} ;;
+        b[0-9]*=*) named="$named ${arg#*=}" ;;
+        esac
+    done
+    batches="$pulls/batches/$owner/$name"
+    if [ ! -d "$batches" ]; then
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
+    fi
+    echo "$owner/$name$named" >> "$pulls/batched"
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"data":{"rateLimit":null'
+    for arg; do
+        case "$arg" in
+        b[0-9]*=*)
+            printf ',"%s":' "${arg%%=*}"
+            said="$batches/${arg#*=}.json"
+            [ -f "$said" ] || said="$batches/none"
+            cat "$said"
+            ;;
+        esac
+    done
+    printf '}}'
+    exit 0
+fi
 if [ "$1" = api ]; then
     [ -f "$pulls/api" ] && exec cat "$pulls/api"
     echo "gh: Not Found (HTTP 404)" >&2
@@ -821,6 +852,56 @@ finish_pr_view "$?"
         fs::write(self.pulls.join(format!("based-{branch}")), said.to_string()).unwrap();
     }
 
+    pub fn repository(&self, owner: &str, name: &str, parent: Option<(&str, &str)>) {
+        let parent = parent
+            .map(|(owner, name)| serde_json::json!({ "name": name, "owner": { "login": owner } }));
+        let said = serde_json::json!({
+            "defaultBranchRef": { "name": "main" },
+            "parent": parent,
+            "url": format!("https://github.com/{owner}/{name}"),
+        });
+        fs::write(self.pulls.join("repository"), said.to_string()).unwrap();
+        self.batches(owner, name);
+    }
+
+    pub fn batches(&self, owner: &str, name: &str) {
+        let folder = self.pulls.join(format!("batches/{owner}/{name}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("none"), said_of_branch(&[], [None, None])).unwrap();
+    }
+
+    pub fn batch(
+        &self,
+        repository: &str,
+        branch: &str,
+        heads: &[serde_json::Value],
+        based: [Option<u32>; 2],
+    ) {
+        let heads: Vec<_> = heads.iter().map(|head| with_head(branch, head)).collect();
+        let path = self
+            .pulls
+            .join(format!("batches/{repository}/{branch}.json"));
+        let writing = path.with_extension("writing");
+        fs::write(&writing, said_of_branch(&heads, based)).unwrap();
+        fs::rename(writing, path).unwrap();
+    }
+
+    pub fn batched(&self) -> Vec<String> {
+        self.lines_of("batched")
+    }
+
+    pub fn based_asked(&self) -> Vec<String> {
+        self.lines_of("based")
+    }
+
+    fn lines_of(&self, noted: &str) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join(noted)) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
     pub fn fork_of(&self, owner: &str, name: &str) {
         self.fork_of_defaulting_to(owner, name, "main");
     }
@@ -841,6 +922,19 @@ finish_pr_view "$?"
             Err(error) => panic!("what gh was asked does not read: {error}"),
         }
     }
+}
+
+fn said_of_branch(heads: &[serde_json::Value], [open, merged]: [Option<u32>; 2]) -> String {
+    let numbers = |number: Option<u32>| -> Vec<serde_json::Value> {
+        let node = |number| serde_json::json!({ "number": number });
+        number.into_iter().map(node).collect()
+    };
+    serde_json::json!({
+        "heads": { "nodes": heads },
+        "open": { "nodes": numbers(open) },
+        "merged": { "nodes": numbers(merged) },
+    })
+    .to_string()
 }
 
 fn with_head(branch: &str, said: &serde_json::Value) -> serde_json::Value {

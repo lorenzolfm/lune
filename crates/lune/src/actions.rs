@@ -522,6 +522,8 @@ actions! {
     NarrowSidebar,
     Dashboard,
     DashboardResolveNeed,
+    Board,
+    Dependencies,
     WorkSection,
     FlowsSection,
     ReviewsSection,
@@ -541,6 +543,7 @@ actions! {
     LogYank,
     Dismiss,
     PauseToasts,
+    ToggleMute,
     PastedWorktree,
     PastedReview,
     PastedTackle,
@@ -1654,6 +1657,24 @@ impl Action {
                 "Resolve need",
                 &["dashboard", "ask", "clear", "done", "open"],
             ),
+            Action::Board => sub(
+                Domain::Layout,
+                'b',
+                "Board",
+                &[
+                    "kanban", "flows", "ship", "columns", "cards", "queue", "landing", "order",
+                    "priority", "overview",
+                ],
+            ),
+            Action::Dependencies => sub(
+                Domain::Layout,
+                'g',
+                "Dependencies",
+                &[
+                    "chart", "graph", "board", "flows", "ship", "chain", "waits", "after",
+                    "blocks", "depend", "order",
+                ],
+            ),
             Action::WorkSection => sub(
                 Domain::Layout,
                 'w',
@@ -1779,6 +1800,14 @@ impl Action {
                     "timer",
                     "accessibility",
                     "toggle",
+                ],
+            ),
+            Action::ToggleMute => sub(
+                Domain::Log,
+                'm',
+                "Mute notifications",
+                &[
+                    "unmute", "alerts", "silent", "quiet", "machine", "project", "worktree",
                 ],
             ),
             Action::LogOpen => sub(

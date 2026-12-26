@@ -38,12 +38,44 @@ enum NewAgentReach: Equatable {
     case reaching
     case offline
 
-    init(_ machine: Machine?) {
-        switch machine?.reached {
+    init(_ reach: MachineReach?) {
+        switch reach?.reached {
         case .reached: self = .reached
         case .reaching: self = .reaching
         case .unreached, nil: self = .offline
         }
+    }
+}
+
+struct NewAgentLaunchChoices {
+    var harness = Harness.claudeCode {
+        didSet {
+            guard harness != oldValue else { return }
+            effortLevels = LunePhone.effortLevels(harness: harness)
+            permissionNotice = notice()
+            model = ""
+            if !effortLevels.contains(effort) {
+                effort = ""
+            }
+        }
+    }
+    var permissionMode: PermissionMode? {
+        didSet {
+            guard permissionMode != oldValue else { return }
+            permissionNotice = notice()
+        }
+    }
+    var model = ""
+    var effort = ""
+    private(set) var effortLevels: [String]
+    private(set) var permissionNotice: String?
+
+    init() {
+        effortLevels = LunePhone.effortLevels(harness: harness)
+    }
+
+    private func notice() -> String? {
+        permissionMode.flatMap { LunePhone.permissionNotice(harness: harness, mode: $0) }
     }
 }
 

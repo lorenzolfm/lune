@@ -80,16 +80,6 @@ impl CustomAgentSpec {
     pub fn osc_7501_app(&self) -> Option<&str> {
         self.osc_7501_app.as_deref()
     }
-
-    #[must_use]
-    pub fn resume_args(&self) -> &[String] {
-        &self.resume_args
-    }
-
-    #[must_use]
-    pub fn skip_permissions_args(&self) -> &[String] {
-        &self.skip_permissions_args
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,16 +97,6 @@ impl CustomAgentRegistry {
     #[must_use]
     pub fn len(&self) -> usize {
         self.agents.len()
-    }
-
-    #[must_use]
-    pub fn by_id(&self, id: &str) -> Option<&CustomAgentSpec> {
-        self.agents.get(id)
-    }
-
-    #[must_use]
-    pub fn by_program(&self, program: &str) -> Option<&CustomAgentSpec> {
-        self.agents.values().find(|spec| spec.program == program)
     }
 
     #[must_use]
@@ -489,21 +469,20 @@ program = "OpenCode"
 "#;
         let registry = parse_agents_toml(toml);
         assert_eq!(registry.len(), 2);
-        let opencode = registry.by_id("opencode").unwrap();
+        let opencode = registry.agents.get("opencode").unwrap();
         assert_eq!(opencode.id(), "opencode");
         assert_eq!(opencode.program(), "opencode");
         assert_eq!(opencode.osc_7501_app(), Some("opencode"));
-        assert_eq!(opencode.resume_args(), ["--continue"]);
-        assert_eq!(opencode.skip_permissions_args(), ["--yolo"]);
-        assert_eq!(registry.by_program("opencode"), Some(opencode));
+        assert_eq!(opencode.resume_args, ["--continue"]);
+        assert_eq!(opencode.skip_permissions_args, ["--yolo"]);
         assert_eq!(registry.by_osc_7501_app("opencode"), Some(opencode));
-        let aider = registry.by_id("aider").unwrap();
+        let aider = registry.agents.get("aider").unwrap();
         assert_eq!(aider.program(), "aider");
         assert_eq!(aider.osc_7501_app(), None);
-        assert!(registry.by_id("claude").is_none());
-        assert!(registry.by_id("shadow-prog").is_none());
-        assert!(registry.by_id("shadow-app").is_none());
-        assert!(registry.by_id("z-dup-prog").is_none());
+        assert!(!registry.agents.contains_key("claude"));
+        assert!(!registry.agents.contains_key("shadow-prog"));
+        assert!(!registry.agents.contains_key("shadow-app"));
+        assert!(!registry.agents.contains_key("z-dup-prog"));
         assert_eq!(registry.warnings.len(), 4);
     }
 

@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use clap::{Subcommand, ValueEnum};
 use lune_domain::agent::{Effort, Harness, LaunchOptions, ModelName};
@@ -13,11 +14,16 @@ use luned::api::{
 use luned::automations::schedule::{
     CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
 };
-use luned::{Destination, tz};
+use luned::{Destination, log, tz};
+use serde::Serialize;
 
 use crate::agreed;
 use crate::daemon;
 use crate::start::{StartHarness, StartPermissionMode};
+use crate::step::printable;
+
+const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const EVERY_KEPT_RUN: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CliPreset {
@@ -160,6 +166,14 @@ pub enum Action {
     Show {
         #[arg(value_name = "TARGET", help = "Automation name or ID")]
         target: String,
+        #[arg(
+            long,
+            conflicts_with = "json",
+            help = "Show full multi-line run summaries and errors"
+        )]
+        full: bool,
+        #[arg(long, help = "Print automation details and recent runs as JSON")]
+        json: bool,
         #[arg(
             long,
             value_name = "MACHINE",
@@ -310,6 +324,13 @@ pub enum Action {
         target: String,
         #[arg(
             long,
+            help = "Wait for the triggered run to finish and print its full output"
+        )]
+        wait: bool,
+        #[arg(long, help = "Print run result as JSON")]
+        json: bool,
+        #[arg(
+            long,
             value_name = "MACHINE",
             help = "Trigger on a remote watched host"
         )]
@@ -326,6 +347,30 @@ pub enum Action {
             help = "Maximum runs to display"
         )]
         limit: u32,
+        #[arg(
+            long,
+            conflicts_with = "json",
+            help = "Show full multi-line run summaries and errors"
+        )]
+        full: bool,
+        #[arg(long, help = "Print runs as JSON")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Inspect on a remote watched host"
+        )]
+        on: Option<Destination>,
+    },
+    #[command(
+        name = "run-show",
+        about = "Show full details and output for a single automation run"
+    )]
+    RunShow {
+        #[arg(value_name = "RUN_ID", help = "Automation run ID")]
+        run_id: String,
+        #[arg(long, help = "Print run details as JSON")]
+        json: bool,
         #[arg(
             long,
             value_name = "MACHINE",
@@ -458,7 +503,12 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             }
         }
-        Action::Show { target, on } => {
+        Action::Show {
+            target,
+            full,
+            json,
+            on,
+        } => {
             let tasks = luned::tasks::shared();
             let daemon = match tasks.block_on(daemon::running(folder)) {
                 Ok(daemon) => daemon,
@@ -474,7 +524,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             match tasks.block_on(daemon.show_automation(daemon::ASKING, request)) {
                 Ok(response) => {
                     if let Some(job) = response.job {
-                        print_job_details(&job, &response.recent_runs);
+                        if json {
+                            println!("{}", format_show_json(&job, &response.recent_runs));
+                        } else {
+                            print!("{}", format_job_details(&job, &response.recent_runs, full));
+                        }
                     }
                     ExitCode::SUCCESS
                 }
@@ -591,7 +645,12 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             },
             folder,
         ),
-        Action::Run { target, on } => {
+        Action::Run {
+            target,
+            wait,
+            json,
+            on,
+        } => {
             let tasks = luned::tasks::shared();
             let daemon = match tasks.block_on(daemon::current(folder)) {
                 Ok(current) => current.daemon,
@@ -601,23 +660,54 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             };
             let request = RunAutomationNowRequest {
-                on: on_of(on),
+                on: on_of(on.clone()),
                 target,
             };
-            match tasks.block_on(daemon.run_automation_now(daemon::ASKING, request)) {
-                Ok(response) => {
-                    if let Some(run) = response.run {
-                        println!("{}", format_run_line(&run));
-                    }
-                    ExitCode::SUCCESS
-                }
+            let started = match tasks.block_on(daemon.run_automation_now(daemon::ASKING, request)) {
+                Ok(response) => response.run,
                 Err(unasked) => {
                     eprintln!("lune: automations run: {}", unasked.said(None));
-                    ExitCode::FAILURE
+                    return ExitCode::FAILURE;
                 }
+            };
+            let Some(run) = started else {
+                eprintln!("lune: automations run: the answer names no run");
+                return ExitCode::FAILURE;
+            };
+            if !wait {
+                if json {
+                    println!("{}", format_run_json(&run));
+                } else {
+                    println!("{}", format_run_started(&run, on.as_ref()));
+                }
+                return ExitCode::SUCCESS;
+            }
+            let run_id = run.id.clone();
+            let finished = match tasks.block_on(wait_for_run(&daemon, run, on.as_ref())) {
+                Ok(run) => run,
+                Err(why) => {
+                    eprintln!("lune: automations run --wait: run {run_id}: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if json {
+                println!("{}", format_run_json(&finished));
+            } else {
+                println!("{}", format_run_full(&finished));
+            }
+            if finished.status == AutomationRunStatus::Failed as i32 {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
             }
         }
-        Action::Runs { target, limit, on } => {
+        Action::Runs {
+            target,
+            limit,
+            full,
+            json,
+            on,
+        } => {
             let tasks = luned::tasks::shared();
             let daemon = match tasks.block_on(daemon::running(folder)) {
                 Ok(daemon) => daemon,
@@ -633,8 +723,17 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             };
             match tasks.block_on(daemon.list_automation_runs(daemon::ASKING, request)) {
                 Ok(response) => {
-                    if response.runs.is_empty() {
+                    if json {
+                        println!("{}", format_runs_json(&response.runs));
+                    } else if response.runs.is_empty() {
                         println!("no automation runs");
+                    } else if full {
+                        for (idx, run) in response.runs.iter().enumerate() {
+                            if idx > 0 {
+                                println!();
+                            }
+                            println!("{}", format_run_full(run));
+                        }
                     } else {
                         for run in &response.runs {
                             println!("{}", format_run_line(run));
@@ -644,6 +743,34 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
                 Err(unasked) => {
                     eprintln!("lune: automations runs: {}", unasked.said(None));
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Action::RunShow { run_id, json, on } => {
+            let tasks = luned::tasks::shared();
+            let daemon = match tasks.block_on(daemon::running(folder)) {
+                Ok(daemon) => daemon,
+                Err(unreached) => {
+                    eprintln!("lune: {unreached}");
+                    return unreached.exit_code();
+                }
+            };
+            match find_run_by_id(&tasks, &daemon, &run_id, on.as_ref()) {
+                Ok(Some(run)) => {
+                    if json {
+                        println!("{}", format_run_json(&run));
+                    } else {
+                        println!("{}", format_run_full(&run));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    eprintln!("lune: automations run-show: run `{run_id}` not found");
+                    ExitCode::FAILURE
+                }
+                Err(why) => {
+                    eprintln!("lune: automations run-show: {why}");
                     ExitCode::FAILURE
                 }
             }
@@ -856,7 +983,7 @@ fn format_run_line_in_zone(run: &AutomationRun, zone: &str) -> String {
         .or(run.summary.as_deref())
         .map(|s| s.lines().next().unwrap_or_default().trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("-");
+        .map_or(Cow::Borrowed("-"), printable);
     format!(
         "{}  {}  {}  {}  {}",
         started, run.job_name, run.trigger, status, detail
@@ -879,8 +1006,147 @@ fn format_remove_preview(job: &AutomationJob, stored_runs: &str) -> String {
     )
 }
 
+async fn wait_for_run(
+    daemon: &luned::Shared,
+    initial: AutomationRun,
+    on: Option<&Destination>,
+) -> Result<AutomationRun, String> {
+    if initial.status != AutomationRunStatus::Running as i32 {
+        return Ok(initial);
+    }
+    loop {
+        tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        let request = ShowAutomationRequest {
+            on: on_of(on.cloned()),
+            target: initial.job_id.clone(),
+        };
+        let shown = daemon
+            .show_automation(daemon::ASKING, request)
+            .await
+            .map_err(|unasked| unasked.said(None))?;
+        match progress_of(&initial.id, shown) {
+            RunProgress::Running => {}
+            RunProgress::Ended(run) => return Ok(*run),
+            RunProgress::Lost => {
+                return Err(
+                    "it ended without a result, as the background service may have restarted"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RunProgress {
+    Running,
+    Ended(Box<AutomationRun>),
+    Lost,
+}
+
+fn progress_of(run_id: &str, shown: ShowAutomationResponse) -> RunProgress {
+    let running = AutomationRunStatus::Running as i32;
+    match shown.recent_runs.into_iter().find(|run| run.id == run_id) {
+        Some(run) if run.status == running => RunProgress::Running,
+        Some(run) => RunProgress::Ended(Box::new(run)),
+        None if shown.job.is_some_and(|job| job.last_run_status == running) => RunProgress::Running,
+        None => RunProgress::Lost,
+    }
+}
+
+fn find_run_by_id(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    run_id: &str,
+    on: Option<&Destination>,
+) -> Result<Option<AutomationRun>, String> {
+    let request = ListAutomationRunsRequest {
+        on: on_of(on.cloned()),
+        target: None,
+        limit: EVERY_KEPT_RUN,
+    };
+    let response = tasks
+        .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+        .map_err(|unasked| unasked.said(None))?;
+    if let Some(found) = response.runs.into_iter().find(|run| run.id == run_id) {
+        return Ok(Some(found));
+    }
+    let jobs = tasks
+        .block_on(daemon.list_automations(
+            daemon::ASKING,
+            ListAutomationsRequest {
+                on: on_of(on.cloned()),
+            },
+        ))
+        .map_err(|unasked| unasked.said(None))?
+        .jobs;
+    for job in jobs {
+        let request = ListAutomationRunsRequest {
+            on: on_of(on.cloned()),
+            target: Some(job.id),
+            limit: EVERY_KEPT_RUN,
+        };
+        let runs = tasks
+            .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+            .map_err(|unasked| unasked.said(None))?
+            .runs;
+        if let Some(found) = runs.into_iter().find(|run| run.id == run_id) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 #[must_use]
-fn format_job_details(job: &AutomationJob, runs: &[AutomationRun]) -> String {
+pub fn format_run_started(run: &AutomationRun, on: Option<&Destination>) -> String {
+    let status = run_status_label(run.status);
+    let on_flag = on.map_or_else(String::new, |dest| format!(" --on {dest}"));
+    format!(
+        "started run {} for {} ({status})\ninspect with: lune automations run-show {}{on_flag}",
+        run.id, run.job_name, run.id
+    )
+}
+
+#[must_use]
+pub fn format_run_full(run: &AutomationRun) -> String {
+    format_run_full_in_zone(run, run.timezone.as_deref().unwrap_or("local"))
+}
+
+#[must_use]
+fn format_run_full_in_zone(run: &AutomationRun, zone: &str) -> String {
+    use std::fmt::Write as _;
+
+    let started = run
+        .started_at
+        .and_then(|ts| SystemTime::try_from(ts).ok())
+        .map_or_else(|| "-".to_owned(), |at| tz::format_in_zone(at, zone));
+    let status = run_status_label(run.status);
+    let mut out = String::new();
+    let _ = writeln!(out, "id: {}", run.id);
+    let _ = writeln!(out, "job: {} ({})", run.job_name, run.job_id);
+    let _ = writeln!(out, "trigger: {}", run.trigger);
+    let _ = writeln!(out, "status: {status}");
+    let _ = writeln!(out, "started: {started}");
+    if let Some(finished) = run.finished_at.and_then(|ts| SystemTime::try_from(ts).ok()) {
+        let _ = writeln!(out, "finished: {}", tz::format_in_zone(finished, zone));
+    }
+    if let Some(code) = run.precheck_exit_code {
+        let _ = writeln!(out, "precheck exit: {code}");
+    }
+    for (label, text) in [("error", &run.error), ("summary", &run.summary)] {
+        let Some(text) = text.as_deref().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let _ = writeln!(out, "{label}:");
+        for line in text.lines() {
+            let _ = writeln!(out, "{}", printable(line));
+        }
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+#[must_use]
+fn format_job_details(job: &AutomationJob, runs: &[AutomationRun], full: bool) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
@@ -953,15 +1219,137 @@ fn format_job_details(job: &AutomationJob, runs: &[AutomationRun]) -> String {
     let _ = writeln!(out, "prompt: {}", job.prompt);
     if !runs.is_empty() {
         let _ = writeln!(out, "recent runs:");
-        for run in runs {
-            let _ = writeln!(out, "  {}", format_run_line_in_zone(run, &job.timezone));
+        for (idx, run) in runs.iter().enumerate() {
+            if full {
+                if idx > 0 {
+                    let _ = writeln!(out);
+                }
+                for line in format_run_full_in_zone(run, &job.timezone).split('\n') {
+                    let _ = writeln!(out, "  {line}");
+                }
+            } else {
+                let _ = writeln!(out, "  {}", format_run_line_in_zone(run, &job.timezone));
+            }
         }
     }
     out
 }
 
-fn print_job_details(job: &AutomationJob, runs: &[AutomationRun]) {
-    print!("{}", format_job_details(job, runs));
+#[derive(Serialize)]
+struct JsonJob {
+    id: String,
+    name: String,
+    state: &'static str,
+    paused: bool,
+    project: String,
+    prompt: String,
+    schedule: String,
+    timezone: String,
+    next_run_at: Option<String>,
+    last_run_at: Option<String>,
+    last_run_status: &'static str,
+    session_mode: &'static str,
+    missed_run_grace_minutes: u32,
+    quiet: bool,
+    precheck: Option<String>,
+    precheck_timeout_secs: u32,
+}
+
+impl JsonJob {
+    fn of(job: &AutomationJob) -> JsonJob {
+        let schedule =
+            Schedule::of_api(job.schedule.clone()).map_or_else(|_| "-".to_owned(), |s| s.label());
+        JsonJob {
+            id: job.id.clone(),
+            name: job.name.clone(),
+            state: if job.paused { "paused" } else { "active" },
+            paused: job.paused,
+            project: job.project.clone(),
+            prompt: job.prompt.clone(),
+            schedule,
+            timezone: job.timezone.clone(),
+            next_run_at: job
+                .next_run_at
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                .map(log::utc),
+            last_run_at: job
+                .last_run_at
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                .map(log::utc),
+            last_run_status: run_status_label(job.last_run_status),
+            session_mode: match AutomationSessionMode::try_from(job.session_mode) {
+                Ok(AutomationSessionMode::Reuse) => "reuse",
+                _ => "fresh",
+            },
+            missed_run_grace_minutes: job.missed_run_grace_minutes,
+            quiet: job.quiet,
+            precheck: job.precheck.clone(),
+            precheck_timeout_secs: job.precheck_timeout_secs,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct JsonRun {
+    id: String,
+    job_id: String,
+    job_name: String,
+    trigger: String,
+    status: &'static str,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    summary: Option<String>,
+    error: Option<String>,
+    precheck_exit_code: Option<i32>,
+}
+
+impl JsonRun {
+    fn of(run: &AutomationRun) -> JsonRun {
+        JsonRun {
+            id: run.id.clone(),
+            job_id: run.job_id.clone(),
+            job_name: run.job_name.clone(),
+            trigger: run.trigger.clone(),
+            status: run_status_label(run.status),
+            started_at: run
+                .started_at
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                .map(log::utc),
+            finished_at: run
+                .finished_at
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                .map(log::utc),
+            summary: run.summary.clone(),
+            error: run.error.clone(),
+            precheck_exit_code: run.precheck_exit_code,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct JsonShow {
+    job: JsonJob,
+    recent_runs: Vec<JsonRun>,
+}
+
+#[must_use]
+pub fn format_show_json(job: &AutomationJob, runs: &[AutomationRun]) -> String {
+    let payload = JsonShow {
+        job: JsonJob::of(job),
+        recent_runs: runs.iter().map(JsonRun::of).collect(),
+    };
+    serde_json::to_string_pretty(&payload).expect("JsonShow serializes")
+}
+
+#[must_use]
+pub fn format_runs_json(runs: &[AutomationRun]) -> String {
+    let payload: Vec<JsonRun> = runs.iter().map(JsonRun::of).collect();
+    serde_json::to_string_pretty(&payload).expect("JsonRun list serializes")
+}
+
+#[must_use]
+pub fn format_run_json(run: &AutomationRun) -> String {
+    serde_json::to_string_pretty(&JsonRun::of(run)).expect("JsonRun serializes")
 }
 
 #[must_use]
@@ -980,6 +1368,7 @@ pub fn run_status_label(raw: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use luned::api;
 
     #[test]
@@ -1067,7 +1456,18 @@ mod tests {
         assert!(run_line.contains(&expected_local));
         assert!(!run_line.contains("14:00:00"));
 
-        let details = format_job_details(&job, &[run]);
+        let run_full = format_run_full(&run);
+        assert!(run_full.contains("started: 2026-01-15T09:00:00-05:00"));
+        assert!(run_full.contains("finished: 2026-01-15T09:00:00-05:00"));
+
+        let zoneless = AutomationRun {
+            timezone: None,
+            ..run.clone()
+        };
+        let details_full = format_job_details(&job, &[zoneless], true);
+        assert!(details_full.contains("  started: 2026-01-15T09:00:00-05:00"));
+
+        let details = format_job_details(&job, &[run], false);
         assert!(details.contains("next run: 2026-01-15T09:00:00-05:00"));
         assert!(details.contains("last run: 2026-01-15T09:00:00-05:00 (succeeded)"));
         assert!(details.contains("model: gpt-5.4"));
@@ -1114,8 +1514,6 @@ mod tests {
 
     #[test]
     fn edit_clear_flags_conflict_with_set_flags_and_remove_accepts_yes() {
-        use clap::Parser;
-
         #[derive(Parser)]
         struct TestCli {
             #[command(subcommand)]
@@ -1184,5 +1582,227 @@ mod tests {
         let confirmed =
             TestCli::try_parse_from(["automations", "remove", "daily", "--yes"]).unwrap();
         assert!(matches!(confirmed.action, Action::Remove { yes: true, .. }));
+    }
+
+    #[test]
+    fn parses_full_json_wait_and_run_show_cli_flags() {
+        lune_protocol::stamp!();
+
+        let show_full =
+            crate::Cli::try_parse_from(["lune", "automations", "show", "daily", "--full"]).unwrap();
+        assert!(matches!(
+            show_full.command,
+            Some(crate::Command::Asked(crate::commands::Command::Automations {
+                action: Action::Show {
+                    ref target,
+                    full: true,
+                    json: false,
+                    ..
+                }
+            })) if target == "daily"
+        ));
+
+        let runs_json =
+            crate::Cli::try_parse_from(["lune", "automations", "runs", "daily", "--json"]).unwrap();
+        assert!(matches!(
+            runs_json.command,
+            Some(crate::Command::Asked(crate::commands::Command::Automations {
+                action: Action::Runs {
+                    target: Some(ref target),
+                    full: false,
+                    json: true,
+                    ..
+                }
+            })) if target == "daily"
+        ));
+
+        let run_show =
+            crate::Cli::try_parse_from(["lune", "automations", "run-show", "run-42", "--json"])
+                .unwrap();
+        assert!(matches!(
+            run_show.command,
+            Some(crate::Command::Asked(crate::commands::Command::Automations {
+                action: Action::RunShow {
+                    ref run_id,
+                    json: true,
+                    ..
+                }
+            })) if run_id == "run-42"
+        ));
+
+        let run_wait =
+            crate::Cli::try_parse_from(["lune", "automations", "run", "daily", "--wait"]).unwrap();
+        assert!(matches!(
+            run_wait.command,
+            Some(crate::Command::Asked(crate::commands::Command::Automations {
+                action: Action::Run {
+                    ref target,
+                    wait: true,
+                    json: false,
+                    ..
+                }
+            })) if target == "daily"
+        ));
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "lune",
+                "automations",
+                "show",
+                "daily",
+                "--full",
+                "--json"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn full_and_json_formatters_preserve_multiline_summary_and_error() {
+        let mut summary = String::from("line 1: triage summary\nline 2: details\n");
+        while summary.len() < 3800 {
+            summary.push_str("line N: extended report item for full output check\n");
+        }
+        summary.push_str("FINAL_SUMMARY_MARKER");
+
+        let mut error = String::from("err line 1: command failed\n");
+        while error.len() < 900 {
+            error.push_str("err line N: stack frame detail\n");
+        }
+        error.push_str("FINAL_ERROR_MARKER");
+
+        let run = AutomationRun {
+            id: "run-99".to_owned(),
+            job_id: "job-1".to_owned(),
+            job_name: "daily-triage".to_owned(),
+            trigger: "manual".to_owned(),
+            status: AutomationRunStatus::Failed as i32,
+            started_at: Some(SystemTime::UNIX_EPOCH.into()),
+            finished_at: Some(SystemTime::UNIX_EPOCH.into()),
+            summary: Some(summary.clone()),
+            error: Some(error.clone()),
+            precheck_exit_code: Some(0),
+            timezone: None,
+        };
+
+        let compact = format_run_line(&run);
+        assert!(compact.contains("err line 1: command failed"));
+        assert!(!compact.contains("FINAL_ERROR_MARKER"));
+        assert!(!compact.contains("FINAL_SUMMARY_MARKER"));
+
+        let full = format_run_full(&run);
+        assert!(full.contains("id: run-99"));
+        assert!(full.contains("FINAL_ERROR_MARKER"));
+        assert!(full.contains("FINAL_SUMMARY_MARKER"));
+
+        let job = AutomationJob {
+            id: "job-1".to_owned(),
+            name: "daily-triage".to_owned(),
+            project: "/repo".to_owned(),
+            prompt: "check everything".to_owned(),
+            timezone: "UTC".to_owned(),
+            ..AutomationJob::default()
+        };
+
+        let show_compact = format_job_details(&job, std::slice::from_ref(&run), false);
+        assert!(!show_compact.contains("FINAL_SUMMARY_MARKER"));
+
+        let show_full = format_job_details(&job, std::slice::from_ref(&run), true);
+        assert!(show_full.contains("FINAL_SUMMARY_MARKER"));
+        assert!(show_full.contains("FINAL_ERROR_MARKER"));
+
+        let json_show: serde_json::Value =
+            serde_json::from_str(&format_show_json(&job, std::slice::from_ref(&run))).unwrap();
+        assert_eq!(json_show["recent_runs"][0]["summary"], summary);
+        assert_eq!(json_show["recent_runs"][0]["error"], error);
+
+        let json_runs: serde_json::Value =
+            serde_json::from_str(&format_runs_json(std::slice::from_ref(&run))).unwrap();
+        assert_eq!(json_runs[0]["id"], "run-99");
+        assert_eq!(json_runs[0]["summary"], summary);
+
+        let json_run: serde_json::Value = serde_json::from_str(&format_run_json(&run)).unwrap();
+        assert_eq!(json_run["error"], error);
+    }
+
+    #[test]
+    fn a_waited_run_ends_with_its_result_or_as_lost_and_never_waits_for_nothing() {
+        let run = |id: &str, status: AutomationRunStatus| AutomationRun {
+            id: id.to_owned(),
+            status: status.into(),
+            ..AutomationRun::default()
+        };
+        let shown = |job: AutomationRunStatus, recent_runs: Vec<AutomationRun>| {
+            let job = AutomationJob {
+                last_run_status: job.into(),
+                ..AutomationJob::default()
+            };
+            let response = ShowAutomationResponse {
+                job: Some(job),
+                recent_runs,
+                total_runs: None,
+            };
+            progress_of("run-1", response)
+        };
+        let failed = run("run-1", AutomationRunStatus::Failed);
+        let other = run("run-0", AutomationRunStatus::Succeeded);
+
+        assert_eq!(
+            shown(
+                AutomationRunStatus::Running,
+                vec![run("run-1", AutomationRunStatus::Running), other.clone()]
+            ),
+            RunProgress::Running
+        );
+        assert_eq!(
+            shown(AutomationRunStatus::Running, vec![other.clone()]),
+            RunProgress::Running,
+            "an older service lists a run only once it ends"
+        );
+        assert_eq!(
+            shown(
+                AutomationRunStatus::Failed,
+                vec![failed.clone(), other.clone()]
+            ),
+            RunProgress::Ended(Box::new(failed))
+        );
+        assert_eq!(
+            shown(AutomationRunStatus::Succeeded, vec![other]),
+            RunProgress::Lost
+        );
+    }
+
+    #[test]
+    fn printed_runs_carry_no_terminal_control_codes() {
+        let run = AutomationRun {
+            summary: Some("first \u{1b}]52;c;cHduZWQ=\u{7} line\r\n\tsecond line\r\n".to_owned()),
+            ..AutomationRun::default()
+        };
+        let full = format_run_full(&run);
+        assert!(full.ends_with("line\n\tsecond line"), "{full:?}");
+        for printed in [full, format_run_line(&run)] {
+            let code = |ch: char| ch.is_control() && ch != '\n' && ch != '\t';
+            assert!(!printed.contains(code), "{printed:?}");
+        }
+    }
+
+    #[test]
+    fn format_run_started_prints_run_id_and_run_show_hint() {
+        let running = AutomationRun {
+            id: "run-async-7".to_owned(),
+            job_id: "job-1".to_owned(),
+            job_name: "daily-triage".to_owned(),
+            trigger: "manual".to_owned(),
+            status: AutomationRunStatus::Running as i32,
+            ..AutomationRun::default()
+        };
+        let local = format_run_started(&running, None);
+        assert!(local.contains("run-async-7"));
+        assert!(local.contains("lune automations run-show run-async-7"));
+        assert!(!local.ends_with("  -"));
+
+        let remote_dest: Destination = "build-box".parse().unwrap();
+        let remote = format_run_started(&running, Some(&remote_dest));
+        assert!(remote.contains("lune automations run-show run-async-7 --on build-box"));
     }
 }

@@ -260,6 +260,11 @@ const ELLIPSIS: &str = "…";
 
 pub use lune_protocol::git::GitOid;
 
+mod places;
+
+use places::FlowPlaces;
+pub use places::{FlowPlace, FlowStageKind, LANDING_LINE_BYTES_MAX, LandingPlace, LandingTurn};
+
 mod ship_log;
 
 pub use ship_log::{LOG_LINE_BYTES_MAX, LogLine, LogTone};
@@ -2198,7 +2203,7 @@ impl MoveTo {
 }
 
 #[must_use]
-fn same_pull(left: &PullPage, right: &PullPage) -> bool {
+pub fn same_pull(left: &PullPage, right: &PullPage) -> bool {
     left.same_repository(right) && left.number() == right.number()
 }
 
@@ -2701,14 +2706,6 @@ impl StepFailure {
     }
 
     #[must_use]
-    pub const fn is_timeout(&self) -> bool {
-        matches!(
-            self,
-            StepFailure::TimedOut { .. } | StepFailure::Idle { .. }
-        )
-    }
-
-    #[must_use]
     pub const fn is_auth(&self) -> bool {
         matches!(self, StepFailure::Auth(_))
     }
@@ -3048,6 +3045,7 @@ pub enum Blocker {
 pub struct PrSnapshot {
     pub location: CheckoutLocation,
     pub url: PullPage,
+    pub title: Option<FlowTitle>,
     pub state: PrState,
     pub head_oid: GitOid,
     pub base_name: String,
@@ -3059,6 +3057,13 @@ pub struct PrSnapshot {
 impl PrSnapshot {
     fn matches_checkout(&self, checkout: &LandingCheckout) -> bool {
         self.location == checkout.location && self.head_oid == checkout.head
+    }
+
+    fn named(&self) -> Option<PullNamed> {
+        Some(PullNamed {
+            title: PullTitle::new(self.url.clone(), self.title.clone()?),
+            open: matches!(self.state, PrState::Open | PrState::Draft),
+        })
     }
 }
 
@@ -6868,12 +6873,16 @@ pub struct FlowSummary {
     pub up_next: Option<NonZeroU32>,
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
+    pub stage_kind: FlowStageKind,
+    pub place: Option<FlowPlace>,
+    pub label: Option<FlowLabel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DependencySummary {
     pub target: String,
     pub worktree: Option<WorktreeId>,
+    pub pull: Option<PullPage>,
 }
 
 impl DependencySummary {
@@ -6882,6 +6891,7 @@ impl DependencySummary {
         api::FlowDependency {
             target: self.target.clone(),
             worktree: self.worktree.map(WorktreeId::get),
+            pr_url: self.pull.as_ref().map(|pull| pull.url().to_owned()),
         }
     }
 
@@ -6898,10 +6908,17 @@ impl DependencySummary {
             .worktree
             .map(|raw| WorktreeId::of(raw).ok_or_else(|| "a flow waits for worktree 0".to_owned()))
             .transpose()?;
+        let pull = said.pr_url.as_deref().map(PullPage::parse).transpose()?;
         Ok(DependencySummary {
             target: said.target.clone(),
             worktree,
+            pull,
         })
+    }
+
+    #[must_use]
+    pub fn start_detail(&self) -> String {
+        clamp_reason(&format!("starts after {} lands", self.target))
     }
 }
 
@@ -8707,8 +8724,13 @@ impl FlowRun {
 
     #[must_use]
     pub fn has_not_started(&self) -> bool {
+        matches!(self.phase, FlowPhase::CatchingUp) || self.waits_to_start()
+    }
+
+    #[must_use]
+    pub fn waits_to_start(&self) -> bool {
         match &self.phase {
-            FlowPhase::Queued { .. } | FlowPhase::CatchingUp => true,
+            FlowPhase::Queued { .. } => true,
             FlowPhase::Paused(paused) => paused.returns_to_queue(),
             _ => false,
         }
@@ -8876,6 +8898,14 @@ impl FlowRun {
         self.asked_issue()
             .map(|issue| issue.label())
             .or_else(|| self.own_pull().map(|pr| other.names_pull(pr)))
+    }
+
+    fn label(&self) -> Option<FlowLabel> {
+        let said = match self.asked_issue() {
+            Some(issue) => issue.label(),
+            None => self.own_pull()?.number().to_string(),
+        };
+        FlowLabel::parse("label", &said).ok()
     }
 
     fn pull_title(&self) -> Option<&PullTitle> {
@@ -9313,6 +9343,9 @@ impl FlowRun {
                 up_next: None,
                 start_after: None,
                 land_after: None,
+                stage_kind: stage.kind.stage_kind(),
+                place: None,
+                label: self.label(),
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -9471,6 +9504,9 @@ impl FlowRun {
             up_next: None,
             start_after: None,
             land_after: None,
+            stage_kind: stage.kind.stage_kind(),
+            place: None,
+            label: self.label(),
         }
     }
 
@@ -13196,57 +13232,37 @@ impl FlowRegistry {
             }
             match &run.phase {
                 FlowPhase::Landing(LandState::StackingBatch { turn, riders }) => {
-                    let mut seen_worktrees = BTreeSet::new();
-                    let mut seen_prs = BTreeSet::new();
-                    seen_prs.insert(turn.pr.number());
-                    for member in riders {
-                        if !seen_worktrees.insert(member.worktree) {
-                            return Err(format!(
-                                "batch leader {worktree} lists rider {} more than once",
-                                member.worktree
-                            ));
-                        }
-                        if let Some(ticket) = &member.turn
-                            && !seen_prs.insert(ticket.pr.number())
-                        {
-                            return Err(format!(
-                                "batch leader {worktree} lists duplicate pull request {}",
-                                ticket.pr.number()
-                            ));
-                        }
-                        let Some(rider) = self.flows.get(&member.worktree) else {
-                            return Err(format!(
-                                "batch leader {worktree} references missing rider {}",
-                                member.worktree
-                            ));
-                        };
-                        if rider.phase.batch_leader() != Some(worktree) {
-                            return Err(format!(
-                                "batch rider {} does not point to leader {worktree}",
-                                member.worktree
-                            ));
-                        }
-                        if expected_riders.insert(member.worktree, worktree).is_some() {
-                            return Err(format!(
-                                "batch rider {} belongs to multiple batches",
-                                member.worktree
-                            ));
-                        }
-                    }
-                }
-                FlowPhase::Landing(LandState::WaitingBatchPr { turn, riders, .. }) => {
-                    self.validate_stacked_turn_riders(
+                    self.validate_batch_turn_riders(
                         worktree,
                         turn,
-                        riders.as_slice(),
+                        riders.iter().map(|member| {
+                            (
+                                member.worktree,
+                                member.turn.as_ref().map(|ticket| ticket.pr.number()),
+                            )
+                        }),
+                        &mut expected_riders,
+                    )?;
+                }
+                FlowPhase::Landing(LandState::WaitingBatchPr { turn, riders, .. }) => {
+                    self.validate_batch_turn_riders(
+                        worktree,
+                        turn,
+                        riders
+                            .as_slice()
+                            .iter()
+                            .map(|member| (member.worktree, Some(member.pr.number()))),
                         &mut expected_riders,
                     )?;
                 }
                 FlowPhase::Landing(LandState::MergingBatch { turn, riders, .. }) => {
-                    self.validate_stacked_turn_riders(
+                    self.validate_batch_turn_riders(
                         worktree,
                         turn,
-                        riders.as_slice(),
+                        riders
+                            .as_slice()
+                            .iter()
+                            .map(|member| (member.worktree, Some(member.pr.number()))),
                         &mut expected_riders,
                     )?;
                 }
@@ -13265,45 +13281,42 @@ impl FlowRegistry {
         Ok(())
     }
 
-    fn validate_stacked_turn_riders(
+    fn validate_batch_turn_riders(
         &self,
         worktree: WorktreeId,
         turn: &TurnTicket,
-        riders: &[StackedMember],
+        riders: impl IntoIterator<Item = (WorktreeId, Option<lune_protocol::github::PullNumber>)>,
         expected_riders: &mut BTreeMap<WorktreeId, WorktreeId>,
     ) -> Result<(), String> {
         let mut seen_worktrees = BTreeSet::new();
         let mut seen_prs = BTreeSet::new();
         seen_prs.insert(turn.pr.number());
-        for member in riders {
-            if !seen_worktrees.insert(member.worktree) {
+        for (rider_worktree, pr_number) in riders {
+            if !seen_worktrees.insert(rider_worktree) {
                 return Err(format!(
-                    "batch leader {worktree} lists rider {} more than once",
-                    member.worktree
+                    "batch leader {worktree} lists rider {rider_worktree} more than once"
                 ));
             }
-            if !seen_prs.insert(member.pr.number()) {
+            if let Some(pr_number) = pr_number
+                && !seen_prs.insert(pr_number)
+            {
                 return Err(format!(
-                    "batch leader {worktree} lists duplicate pull request {}",
-                    member.pr.number()
+                    "batch leader {worktree} lists duplicate pull request {pr_number}"
                 ));
             }
-            let Some(rider) = self.flows.get(&member.worktree) else {
+            let Some(rider) = self.flows.get(&rider_worktree) else {
                 return Err(format!(
-                    "batch leader {worktree} references missing rider {}",
-                    member.worktree
+                    "batch leader {worktree} references missing rider {rider_worktree}"
                 ));
             };
             if rider.phase.batch_leader() != Some(worktree) {
                 return Err(format!(
-                    "batch rider {} does not point to leader {worktree}",
-                    member.worktree
+                    "batch rider {rider_worktree} does not point to leader {worktree}"
                 ));
             }
-            if expected_riders.insert(member.worktree, worktree).is_some() {
+            if expected_riders.insert(rider_worktree, worktree).is_some() {
                 return Err(format!(
-                    "batch rider {} belongs to multiple batches",
-                    member.worktree
+                    "batch rider {rider_worktree} belongs to multiple batches"
                 ));
             }
         }
@@ -13670,9 +13683,10 @@ impl FlowRegistry {
         Some(Self::describe_ahead(holder, ahead_count))
     }
 
-    fn summary_for(&self, worktree: WorktreeId, run: &FlowRun) -> FlowSummary {
+    fn summary_for(&self, worktree: WorktreeId, run: &FlowRun, places: &FlowPlaces) -> FlowSummary {
         assert_eq!(run.worktree, worktree);
         let mut summary = run.summary();
+        summary.place = places.get(&worktree).cloned();
         if let Some(detail) = self.line_detail(worktree, run) {
             summary.detail = Some(detail);
         }
@@ -13706,7 +13720,11 @@ impl FlowRegistry {
                 .and_then(|awaited| awaited.number_seen_from(run))
                 .unwrap_or_else(|| label.as_str().to_owned()),
         };
-        DependencySummary { target, worktree }
+        DependencySummary {
+            target,
+            worktree,
+            pull: dependency.pr().cloned(),
+        }
     }
 
     fn up_next(&self, worktree: WorktreeId) -> Option<NonZeroU32> {
@@ -13769,8 +13787,7 @@ impl FlowRegistry {
             return None;
         }
         if let Some(after) = run.start_after() {
-            let target = self.dependency_summary(run, after).target;
-            return Some(clamp_reason(&format!("starts after {target} lands")));
+            return Some(self.dependency_summary(run, after).start_detail());
         }
         let project = self.project_name_of(worktree);
         let waits = match self.full_for(&self.running(), worktree) {
@@ -13902,7 +13919,7 @@ impl FlowRegistry {
     #[must_use]
     pub fn summary(&self, worktree: WorktreeId) -> Option<FlowSummary> {
         let run = self.flows.get(&worktree)?;
-        Some(self.summary_for(worktree, run))
+        Some(self.summary_for(worktree, run, &self.places()))
     }
 
     pub fn start(
@@ -15600,6 +15617,26 @@ impl FlowRegistry {
         event: FlowEvent,
         now_secs: u64,
     ) -> Vec<FlowEffect> {
+        let named = match &event {
+            FlowEvent::PrSnapshot { snapshot, .. } => snapshot.named(),
+            _ => None,
+        };
+        let effects = self.handle_event(worktree, event, now_secs);
+        if let Some(named) = named
+            && let Some(run) = self.flows.get_mut(&worktree)
+            && run.pull_title().is_none()
+        {
+            run.name_pull(&named);
+        }
+        effects
+    }
+
+    fn handle_event(
+        &mut self,
+        worktree: WorktreeId,
+        event: FlowEvent,
+        now_secs: u64,
+    ) -> Vec<FlowEffect> {
         let Some(phase_before) = self.flows.get(&worktree).map(|run| run.phase.clone()) else {
             return Vec::new();
         };
@@ -15970,26 +16007,18 @@ impl FlowRegistry {
         self.on_daemon_restarted_detailed().effects
     }
 
-    pub fn on_daemon_restarted_detailed(&mut self) -> DaemonRestartOutcome {
+    fn apply_daemon_restart(
+        &mut self,
+        should_restart: impl Fn(&FlowRun) -> bool,
+    ) -> DaemonRestartOutcome {
         assert!(self.flows.len() <= FLOWS_MAX);
-        let waiting_batch_leaders: BTreeSet<WorktreeId> = self
-            .flows
-            .iter()
-            .filter_map(|(&id, run)| {
-                (run.is_waiting_for_network()
-                    && !Self::batch_riders_of_phase(&run.phase).is_empty())
-                .then_some(id)
-            })
-            .collect();
         let mut effects = Vec::new();
         let mut to_resume = Vec::new();
         let mut limit_reached = Vec::new();
         let mut interrupted = Vec::new();
         let mut changed = false;
         for (&id, run) in &mut self.flows {
-            if let Some(leader) = run.phase.batch_leader()
-                && waiting_batch_leaders.contains(&leader)
-            {
+            if !should_restart(run) {
                 continue;
             }
             let was_paused_for_restart = run.paused_for_daemon_restart();
@@ -16021,47 +16050,33 @@ impl FlowRegistry {
         }
     }
 
+    pub fn on_daemon_restarted_detailed(&mut self) -> DaemonRestartOutcome {
+        assert!(self.flows.len() <= FLOWS_MAX);
+        let waiting_batch_leaders: BTreeSet<WorktreeId> = self
+            .flows
+            .iter()
+            .filter_map(|(&id, run)| {
+                (run.is_waiting_for_network()
+                    && !Self::batch_riders_of_phase(&run.phase).is_empty())
+                .then_some(id)
+            })
+            .collect();
+        self.apply_daemon_restart(|run| {
+            run.phase
+                .batch_leader()
+                .is_none_or(|leader| !waiting_batch_leaders.contains(&leader))
+        })
+    }
+
     pub fn on_mux_replaced(&mut self, lost_views: &BTreeSet<ViewId>) -> DaemonRestartOutcome {
         assert!(self.flows.len() <= FLOWS_MAX);
         if lost_views.is_empty() {
             return DaemonRestartOutcome::default();
         }
-        let mut effects = Vec::new();
-        let mut to_resume = Vec::new();
-        let mut limit_reached = Vec::new();
-        let mut interrupted = Vec::new();
-        let mut changed = false;
-        for (&id, run) in &mut self.flows {
-            let Some(view) = run.running_unattended_view() else {
-                continue;
-            };
-            if !lost_views.contains(&view) {
-                continue;
-            }
-            let was_limit_reached = run.paused_for_daemon_restart_limit();
-            let before = run.phase.clone();
-            effects.extend(run.handle(FlowEvent::DaemonRestarted));
-            if run.phase != before {
-                changed = true;
-                interrupted.push(id);
-            }
-            if run.paused_for_daemon_restart() {
-                to_resume.push(id);
-            } else if !was_limit_reached && run.paused_for_daemon_restart_limit() {
-                limit_reached.push(id);
-            }
-        }
-        self.assert_turns();
-        assert!(to_resume.len() <= FLOWS_MAX);
-        assert!(limit_reached.len() <= FLOWS_MAX);
-        assert!(interrupted.len() <= FLOWS_MAX);
-        DaemonRestartOutcome {
-            effects,
-            to_resume,
-            limit_reached,
-            interrupted,
-            changed,
-        }
+        self.apply_daemon_restart(|run| {
+            run.running_unattended_view()
+                .is_some_and(|view| lost_views.contains(&view))
+        })
     }
 
     pub fn retain_worktrees(&mut self, keep: impl Fn(WorktreeId) -> bool) -> Vec<FlowEffect> {
@@ -16092,9 +16107,10 @@ impl FlowRegistry {
     #[must_use]
     pub fn summaries(&self) -> BTreeMap<WorktreeId, FlowSummary> {
         assert!(self.flows.len() <= FLOWS_MAX);
+        let places = self.places();
         self.flows
             .iter()
-            .map(|(&id, run)| (id, self.summary_for(id, run)))
+            .map(|(&id, run)| (id, self.summary_for(id, run, &places)))
             .collect()
     }
 
@@ -16431,6 +16447,7 @@ mod tests {
         PrSnapshot {
             location: location("feature"),
             url: page(),
+            title: None,
             state,
             head_oid: oid(head),
             base_name: "main".to_owned(),
@@ -19924,7 +19941,7 @@ mod tests {
                 "In line to push · !7 lands first".to_owned()
             )
         );
-        let row = registry.summary_for(wt(2), &registry.flows[&wt(2)]);
+        let row = registry.summary(wt(2)).unwrap();
         let waits = "waiting its turn to land: 1 flow is ahead";
         assert_eq!(row.detail.as_deref(), Some(waits));
     }
@@ -24029,6 +24046,7 @@ mod tests {
             snapshot: PrSnapshot {
                 location: location("feature"),
                 url: page(),
+                title: None,
                 state: PrState::Open,
                 head_oid: oid('a'),
                 base_name: "main".to_owned(),
@@ -24650,6 +24668,7 @@ mod tests {
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -24819,6 +24838,7 @@ mod tests {
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus, failed: u32| PrSnapshot {
             location: location("feature"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -25117,6 +25137,7 @@ mod tests {
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -25213,6 +25234,7 @@ mod tests {
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url,
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -25320,6 +25342,14 @@ mod tests {
             merge_eff.as_slice(),
             [FlowEffect::MergeBatch { .. }]
         ));
+        assert_eq!(
+            landing_places(&merge_reg),
+            [
+                (1, "acme/widget".to_owned(), 1, LandingTurn::Holds),
+                (2, "acme/widget".to_owned(), 2, LandingTurn::WithHolder),
+                (3, "acme/widget".to_owned(), 3, LandingTurn::WithHolder),
+            ]
+        );
         merge_reg.control(wt(2), FlowControl::Abort, 1270).unwrap();
         let saved = serde_json::to_value(&merge_reg).unwrap();
         let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
@@ -25430,6 +25460,7 @@ mod tests {
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url,
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -29127,6 +29158,173 @@ mod tests {
         );
     }
 
+    fn landing_places(registry: &FlowRegistry) -> Vec<(u64, String, u32, LandingTurn)> {
+        let mut places: Vec<_> = registry
+            .summaries()
+            .into_iter()
+            .filter_map(|(worktree, summary)| {
+                let place = summary.place?.landing()?.clone();
+                Some((worktree.get(), place.line, place.number.get(), place.turn))
+            })
+            .collect();
+        places.sort_by(|a, b| (&a.1, a.2).cmp(&(&b.1, b.2)));
+        places
+    }
+
+    fn start_places(registry: &FlowRegistry) -> Vec<(u64, u32)> {
+        let summaries = registry.summaries().into_iter();
+        let mut places: Vec<_> = summaries
+            .filter_map(|(worktree, it)| Some((worktree.get(), it.place?.start()?.get())))
+            .collect();
+        places.sort_by_key(|&(_, place)| place);
+        places
+    }
+
+    #[test]
+    fn a_stage_says_its_kind_whatever_its_label_is() {
+        let skill = ReviewSkills::single(SkillName::parse("tigerstyle").unwrap());
+        let stage = |label: &str, kind| StageSpec {
+            effort: None,
+            label: label.to_owned(),
+            kind,
+        };
+        for (first, said) in [
+            (
+                stage("land", StageKind::Implement),
+                FlowStageKind::Implement,
+            ),
+            (
+                stage("implement", StageKind::ReviewSkill(skill)),
+                FlowStageKind::Review,
+            ),
+            (stage("review", StageKind::Land), FlowStageKind::Land),
+        ] {
+            let mut spec = FlowSpec::default_spec();
+            let entry = if first.kind == StageKind::Implement {
+                FlowEntry::Implement {
+                    prompt: "Tackle #1647".to_owned(),
+                    pr: PrOpening::Ready,
+                }
+            } else {
+                FlowEntry::PullRequest
+            };
+            spec.stages = vec![first];
+            let mut registry = FlowRegistry::default();
+            registry
+                .start(
+                    wt(1),
+                    spec,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    entry,
+                )
+                .unwrap();
+            assert_eq!(registry.summary(wt(1)).unwrap().stage_kind, said);
+        }
+        assert_eq!(
+            RunStageKind::Review(ReviewStage::Triage).stage_kind(),
+            FlowStageKind::Review
+        );
+        assert_eq!(RunStageKind::ReviewFix.stage_kind(), FlowStageKind::Review);
+    }
+
+    #[test]
+    fn a_queued_flow_says_its_place_in_the_order_and_a_started_one_says_none() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        registry.place(BTreeMap::new());
+        for worktree in 1..=3 {
+            started(&mut registry, worktree, true);
+        }
+        assert_eq!(start_places(&registry), [(2, 1), (3, 2)]);
+        let landing = landing_places(&registry);
+        assert_eq!(
+            landing.len(),
+            1,
+            "a queued flow has no place in a landing line"
+        );
+        assert_eq!((landing[0].0, landing[0].2), (1, 1));
+
+        registry.move_flow(wt(3), MoveTo::First).unwrap();
+        assert_eq!(start_places(&registry), [(3, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn each_repository_numbers_its_own_landing_line_and_a_move_never_passes_the_holder() {
+        let in_repo = |registry: &mut FlowRegistry, worktree: u64, head, repository: &str| {
+            landing_in(registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://github.com/acme/{repository}/pull/{worktree}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        };
+        let mut registry = FlowRegistry::default();
+        for (worktree, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
+            in_repo(&mut registry, worktree, head, "widget");
+        }
+        for (worktree, head) in [(4, 'd'), (5, 'e')] {
+            in_repo(&mut registry, worktree, head, "gadget");
+        }
+        let widget =
+            |worktree: u64, number: u32, turn| (worktree, "acme/widget".to_owned(), number, turn);
+        let gadget =
+            |worktree: u64, number: u32, turn| (worktree, "acme/gadget".to_owned(), number, turn);
+        let waits = LandingTurn::Waits;
+        assert_eq!(
+            landing_places(&registry),
+            [
+                gadget(4, 1, waits),
+                gadget(5, 2, waits),
+                widget(1, 1, waits),
+                widget(2, 2, waits),
+                widget(3, 3, waits),
+            ]
+        );
+
+        let pull = |worktree: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{worktree}")).unwrap()
+        };
+        let mut behind = green('b', MergeStateStatus::Behind);
+        behind.url = pull(2);
+        assert_eq!(polled(&mut registry, 2, behind, 1100), rebases(2));
+        let holder = widget(2, 1, LandingTurn::Holds);
+        assert_eq!(
+            landing_places(&registry)[2..],
+            [holder.clone(), widget(1, 2, waits), widget(3, 3, waits)]
+        );
+
+        registry.move_flow(wt(3), MoveTo::First).unwrap();
+        assert_eq!(
+            landing_places(&registry),
+            [
+                gadget(4, 1, waits),
+                gadget(5, 2, waits),
+                holder,
+                widget(3, 2, waits),
+                widget(1, 3, waits),
+            ],
+            "the holder stays first and the other repository keeps its numbers"
+        );
+    }
+
+    #[test]
+    fn repositories_of_one_name_on_two_hosts_land_in_two_lines() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head, host) in [(1, 'a', "github.com"), (2, 'b', "git.acme.dev")] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://{host}/acme/widget/pull/{worktree}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        }
+        let waits = LandingTurn::Waits;
+        assert_eq!(
+            landing_places(&registry),
+            [
+                (1, "acme/widget".to_owned(), 1, waits),
+                (2, "git.acme.dev/acme/widget".to_owned(), 1, waits),
+            ]
+        );
+    }
+
     #[test]
     fn a_file_kept_before_flows_had_places_loads_in_the_order_it_had() {
         let mut registry = FlowRegistry::default();
@@ -29223,8 +29421,127 @@ mod tests {
             Some(DependencySummary {
                 target: "#1602".to_owned(),
                 worktree: Some(wt(1)),
+                pull: None,
             })
         );
         assert_eq!(summary.up_next, None);
+        let awaited = registry.summary(wt(1)).unwrap();
+        assert_eq!(awaited.label.as_ref().unwrap().as_str(), "!1602");
+        assert_eq!(summary.label, None, "it has no issue and no pull request");
+    }
+
+    #[test]
+    fn stacking_batch_turn_validation_rejects_duplicate_worktree_duplicate_pr_and_missing_rider() {
+        let mut base = FlowRegistry::default();
+        landing_in(&mut base, 1, FlowMode::Unattended, 'a');
+        landing_in(&mut base, 2, FlowMode::Unattended, 'b');
+        landing_in(&mut base, 3, FlowMode::Unattended, 'c');
+
+        let leader_turn = TurnTicket {
+            pr: pull_url(10),
+            since_secs: 100,
+        };
+        let rider_turn = |pr| TurnTicket {
+            pr: pull_url(pr),
+            since_secs: 105,
+        };
+        let in_batch = |leader| {
+            FlowPhase::Landing(LandState::InBatch {
+                leader,
+                place: BatchPlace::WaitingPush {
+                    place: PushPlace::Unplaced {
+                        since_secs: Some(105),
+                    },
+                },
+            })
+        };
+
+        let mut dup_worktree = base.clone();
+        dup_worktree.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn.clone(),
+                riders: vec![
+                    BatchMember {
+                        worktree: wt(2),
+                        turn: Some(rider_turn(11)),
+                    },
+                    BatchMember {
+                        worktree: wt(2),
+                        turn: Some(rider_turn(12)),
+                    },
+                ],
+            });
+        dup_worktree.flows.get_mut(&wt(2)).unwrap().phase = in_batch(wt(1));
+        assert_eq!(
+            dup_worktree.validate_turns(),
+            Err(format!(
+                "batch leader {} lists rider {} more than once",
+                wt(1),
+                wt(2)
+            ))
+        );
+
+        let mut dup_pr = base.clone();
+        dup_pr.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn.clone(),
+                riders: vec![BatchMember {
+                    worktree: wt(2),
+                    turn: Some(rider_turn(10)),
+                }],
+            });
+        dup_pr.flows.get_mut(&wt(2)).unwrap().phase = in_batch(wt(1));
+        assert_eq!(
+            dup_pr.validate_turns(),
+            Err(format!(
+                "batch leader {} lists duplicate pull request {}",
+                wt(1),
+                leader_turn.pr.number()
+            ))
+        );
+
+        let mut dup_rider_pr = base.clone();
+        dup_rider_pr.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn.clone(),
+                riders: vec![
+                    BatchMember {
+                        worktree: wt(2),
+                        turn: Some(rider_turn(11)),
+                    },
+                    BatchMember {
+                        worktree: wt(3),
+                        turn: Some(rider_turn(11)),
+                    },
+                ],
+            });
+        dup_rider_pr.flows.get_mut(&wt(2)).unwrap().phase = in_batch(wt(1));
+        dup_rider_pr.flows.get_mut(&wt(3)).unwrap().phase = in_batch(wt(1));
+        assert_eq!(
+            dup_rider_pr.validate_turns(),
+            Err(format!(
+                "batch leader {} lists duplicate pull request {}",
+                wt(1),
+                rider_turn(11).pr.number()
+            ))
+        );
+
+        let mut missing_rider = base;
+        missing_rider.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn,
+                riders: vec![BatchMember {
+                    worktree: wt(99),
+                    turn: None,
+                }],
+            });
+        assert_eq!(
+            missing_rider.validate_turns(),
+            Err(format!(
+                "batch leader {} references missing rider {}",
+                wt(1),
+                wt(99)
+            ))
+        );
     }
 }

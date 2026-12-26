@@ -19,13 +19,16 @@ use crate::machines::Machine;
 use crate::moonlight;
 
 use super::model::{
-    AgentLine, AskLine, Checks, Cost, FlowLine, Gauges, MachineWork, NeedTarget, Place, PullLine,
-    Reach, ReviewLine, Spot,
+    AgentLine, AskLine, AutomationLine, AutomationRunDetail, Checks, Cost, FlowLine, Gauges,
+    MachineWork, NeedTarget, Place, PullLine, Reach, ReviewLine, Spot,
 };
 use super::plots::{
     Pace, meter_colour, pace_of, parse_window_duration, quota_colour, quota_meter, spark, spark_3m,
 };
-use super::{Board, DashboardAction, DashboardPane, Jump, Section, State, Work};
+use super::{
+    AutomationDetail, AutomationTarget, Board, DashboardAction, DashboardPane, Jump, Section,
+    State, Work,
+};
 
 fn wall() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_hours(500_000)
@@ -2999,4 +3002,429 @@ fn dashboard_resolve_need_command_works_in_disabled_mode() {
     let mut empty_pane = DashboardPane::default();
     empty_pane.show(Arc::new(empty));
     assert_eq!(empty_pane.chosen_need(), None);
+}
+
+fn sample_automation(id: &str, name: &str, paused: bool) -> AutomationLine {
+    AutomationLine {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        project: "/repo".to_owned(),
+        schedule_label: "daily 09:00".to_owned(),
+        timezone: "UTC".to_owned(),
+        paused,
+        next_run_at: if paused {
+            None
+        } else {
+            Some(wall() + Duration::from_mins(45))
+        },
+        last_run_at: Some(wall() - Duration::from_hours(1)),
+        last_run_status: luned::api::AutomationRunStatus::Failed,
+        recent_statuses: vec![luned::api::AutomationRunStatus::Failed],
+    }
+}
+
+#[test]
+fn collapsed_flows_summary_shows_scheduled_automation_count_instead_of_no_flows() {
+    let mut work = Work {
+        machines: vec![MachineWork {
+            on: Machine::Local,
+            name: "here".to_owned(),
+            reach: Reach::Here,
+            agents: Vec::new(),
+            flows: Vec::new(),
+            pulls: Vec::new(),
+            reviews: Vec::new(),
+            asks: Vec::new(),
+            automations: vec![
+                sample_automation("auto-1", "daily-triage", false),
+                sample_automation("auto-2", "nightly-audit", true),
+            ],
+        }],
+        github_budget: None,
+    };
+    let board = Board::new(work.clone(), &hardware::Poll::default(), wall());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+
+    let tight = screen(&mut pane, 70, 9).join("\n");
+    assert!(
+        tight.contains("2 scheduled automations"),
+        "expected scheduled automation count in collapsed Flows:\n{tight}"
+    );
+    assert!(
+        !tight.contains("no flows"),
+        "collapsed Flows should not say no flows when automations exist:\n{tight}"
+    );
+
+    work.machines[0].automations.truncate(1);
+    pane.show(Arc::new(Board::new(
+        work,
+        &hardware::Poll::default(),
+        wall(),
+    )));
+    let single = screen(&mut pane, 70, 9).join("\n");
+    assert!(
+        single.contains("1 scheduled automation"),
+        "expected singular scheduled automation count:\n{single}"
+    );
+    assert!(!single.contains("no flows"), "{single}");
+}
+
+#[test]
+fn automation_row_controls_shortcuts_footer_hints_and_remote_target() {
+    let remote_host = remote("build-box");
+    let work = Work {
+        machines: vec![MachineWork {
+            on: remote_host.clone(),
+            name: "build-box".to_owned(),
+            reach: Reach::Reached,
+            agents: Vec::new(),
+            flows: Vec::new(),
+            pulls: Vec::new(),
+            reviews: Vec::new(),
+            asks: Vec::new(),
+            automations: vec![
+                sample_automation("auto-1", "daily-triage", false),
+                sample_automation("auto-2", "nightly-audit", true),
+            ],
+        }],
+        github_budget: None,
+    };
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(Board::new(
+        work.clone(),
+        &hardware::Poll::default(),
+        wall(),
+    )));
+    let _ = screen(&mut pane, 120, 40);
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.focused_section(), Section::Flows);
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::Redraw
+    );
+
+    let frame = screen(&mut pane, 120, 40).join("\n");
+    let footer = frame.lines().last().unwrap_or_default();
+    assert!(footer.contains("details"), "missing details hint: {footer}");
+    assert!(footer.contains("pause"), "missing pause hint: {footer}");
+    assert!(footer.contains("run"), "missing run hint: {footer}");
+    for width in [66, 89, 90, 105, 106] {
+        let frame = screen(&mut pane, width, 40).join("\n");
+        let footer = frame.lines().last().unwrap_or_default().trim_end();
+        assert!(footer.ends_with("? keys"), "cut at {width}: {footer}");
+    }
+    let _ = screen(&mut pane, 120, 40);
+
+    let expected_first = AutomationTarget {
+        on: remote_host.clone(),
+        id: "auto-1".to_owned(),
+        name: "daily-triage".to_owned(),
+        paused: false,
+    };
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            SingleKeyShortcuts::Disabled
+        ),
+        DashboardAction::None
+    );
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            SingleKeyShortcuts::Disabled
+        ),
+        DashboardAction::None
+    );
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::ToggleAutomationPause(expected_first.clone())
+    );
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::RunAutomationNow(expected_first.clone())
+    );
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
+            SingleKeyShortcuts::Alt
+        ),
+        DashboardAction::ToggleAutomationPause(expected_first)
+    );
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::Redraw
+    );
+    let paused_frame = screen(&mut pane, 120, 40).join("\n");
+    let paused_footer = paused_frame.lines().last().unwrap_or_default();
+    assert!(
+        paused_footer.contains("resume"),
+        "expected resume hint on paused automation: {paused_footer}"
+    );
+
+    let mut refreshed = work;
+    refreshed.machines[0].automations[1].paused = false;
+    pane.show(Arc::new(Board::new(
+        refreshed,
+        &hardware::Poll::default(),
+        wall(),
+    )));
+    for paused in [true, false] {
+        assert_eq!(
+            pane.key(
+                &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            DashboardAction::ToggleAutomationPause(AutomationTarget {
+                on: remote_host.clone(),
+                id: "auto-2".to_owned(),
+                name: "nightly-audit".to_owned(),
+                paused,
+            }),
+            "p does what the footer on screen says"
+        );
+        let _ = screen(&mut pane, 120, 40);
+    }
+}
+
+#[test]
+fn automation_keys_only_act_on_the_automation_drawn_as_selected() {
+    let board = |ids: std::ops::Range<usize>| {
+        let line =
+            |at: usize| sample_automation(&format!("auto-{at}"), &format!("job-{at}"), false);
+        let machine = MachineWork {
+            on: Machine::Local,
+            name: "here".to_owned(),
+            reach: Reach::Here,
+            agents: Vec::new(),
+            flows: Vec::new(),
+            pulls: Vec::new(),
+            reviews: Vec::new(),
+            asks: Vec::new(),
+            automations: ids.map(line).collect(),
+        };
+        let work = Work {
+            machines: vec![machine],
+            github_budget: None,
+        };
+        Arc::new(Board::new(work, &hardware::Poll::default(), wall()))
+    };
+    let press = |pane: &mut DashboardPane, code| {
+        pane.key(
+            &KeyEvent::new(code, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        )
+    };
+    let keys = [KeyCode::Char('p'), KeyCode::Char('x')];
+    let mut pane = DashboardPane::default();
+    pane.show(board(0..3));
+    let _ = screen(&mut pane, 100, 24);
+    let _ = press(&mut pane, KeyCode::Tab);
+    let _ = press(&mut pane, KeyCode::Down);
+    for key in keys {
+        assert_eq!(press(&mut pane, key), DashboardAction::None, "{key:?}");
+    }
+    let _ = screen(&mut pane, 100, 24);
+    for key in keys {
+        assert_ne!(press(&mut pane, key), DashboardAction::None, "{key:?}");
+    }
+
+    pane.show(board(1..3));
+    for key in keys {
+        assert_eq!(
+            press(&mut pane, key),
+            DashboardAction::None,
+            "{key:?} ran on the automation that took the place of the one drawn"
+        );
+    }
+    let _ = screen(&mut pane, 100, 24);
+    for key in keys {
+        assert_ne!(press(&mut pane, key), DashboardAction::None, "{key:?}");
+    }
+}
+
+#[test]
+fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() {
+    let work = Work {
+        machines: vec![MachineWork {
+            on: Machine::Local,
+            name: "here".to_owned(),
+            reach: Reach::Here,
+            agents: Vec::new(),
+            flows: Vec::new(),
+            pulls: Vec::new(),
+            reviews: Vec::new(),
+            asks: Vec::new(),
+            automations: vec![sample_automation("auto-1", "daily-triage", false)],
+        }],
+        github_budget: None,
+    };
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(Board::new(
+        work,
+        &hardware::Poll::default(),
+        wall(),
+    )));
+    let _ = screen(&mut pane, 100, 24);
+
+    let _ = pane.key(
+        &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        SingleKeyShortcuts::Enabled,
+    );
+    let _ = pane.key(
+        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        SingleKeyShortcuts::Enabled,
+    );
+
+    let target = AutomationTarget {
+        on: Machine::Local,
+        id: "auto-1".to_owned(),
+        name: "daily-triage".to_owned(),
+        paused: false,
+    };
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::InspectAutomation(target.clone())
+    );
+    assert!(pane.is_capturing_keys());
+
+    let loading = screen(&mut pane, 100, 24).join("\n");
+    assert!(loading.contains("Loading automation details"), "{loading}");
+    assert_eq!(
+        loading.lines().last().map(str::trim),
+        Some("j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc close"),
+        "the overlay's keys replace the dashboard's"
+    );
+
+    let stale_target = AutomationTarget {
+        on: Machine::Local,
+        id: "other-auto".to_owned(),
+        name: "other".to_owned(),
+        paused: false,
+    };
+    assert!(!pane.automation_detail_loaded(&stale_target, &Err("stale".to_owned())));
+
+    let mut summary = String::from("SUMMARY_TOP_LINE\n\tindented\tline\n");
+    while summary.len() < 3800 {
+        summary.push_str("report line with detailed findings from scheduled run\n");
+    }
+    summary.push_str("SUMMARY_BOTTOM_MARKER");
+
+    let mut error = String::from("ERROR_TOP_LINE\n");
+    while error.len() < 900 {
+        error.push_str("trace line explaining failure context\n");
+    }
+    error.push_str("ERROR_BOTTOM_MARKER");
+
+    let detail = AutomationDetail {
+        id: "auto-1".to_owned(),
+        name: "daily-triage".to_owned(),
+        project: "/repo".to_owned(),
+        prompt: "Inspect failures and report".to_owned(),
+        schedule_label: "daily 09:00".to_owned(),
+        timezone: "UTC".to_owned(),
+        paused: false,
+        quiet: false,
+        session_mode: luned::api::AutomationSessionMode::Fresh,
+        missed_run_grace_minutes: 15,
+        precheck: Some("git status".to_owned()),
+        precheck_timeout_secs: 30,
+        next_run_at: Some(wall() + Duration::from_mins(45)),
+        last_run_at: Some(wall() - Duration::from_hours(1)),
+        last_run_status: luned::api::AutomationRunStatus::Failed,
+        recent_runs: vec![AutomationRunDetail {
+            id: "run-77".to_owned(),
+            trigger: "scheduled".to_owned(),
+            status: luned::api::AutomationRunStatus::Failed,
+            started_at: Some(wall() - Duration::from_hours(1)),
+            finished_at: Some(wall() - Duration::from_mins(58)),
+            summary: Some(summary),
+            error: Some(error),
+            precheck_exit_code: Some(0),
+        }],
+    };
+    assert!(pane.automation_detail_loaded(&target, &Ok(detail)));
+
+    let top = screen(&mut pane, 100, 24).join("\n");
+    assert!(top.contains("Automation · daily-triage"), "{top}");
+    assert!(top.contains("Inspect failures and report"), "{top}");
+    assert!(top.contains("Esc close"), "{top}");
+    assert!(!top.contains("SUMMARY_BOTTOM_MARKER"), "{top}");
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::Redraw
+    );
+    let bottom = screen(&mut pane, 100, 24).join("\n");
+    assert!(
+        bottom.contains("SUMMARY_BOTTOM_MARKER"),
+        "expected bottom of 4 KiB summary after scrolling:\n{bottom}"
+    );
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::Redraw
+    );
+    pane.mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        Position::new(10, 10),
+    );
+    let scrolled = screen(&mut pane, 100, 24).join("\n");
+    assert!(scrolled.contains("ERROR_TOP_LINE"), "{scrolled}");
+    let mut shown = scrolled;
+    while !shown.contains("    indented    line") {
+        assert!(!shown.contains("SUMMARY_BOTTOM_MARKER"), "{shown}");
+        let _ = pane.key(
+            &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        );
+        shown = screen(&mut pane, 100, 24).join("\n");
+    }
+
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled
+        ),
+        DashboardAction::Redraw
+    );
+    assert!(!pane.is_capturing_keys());
+    let closed = screen(&mut pane, 100, 24).join("\n");
+    assert!(!closed.contains("Automation · daily-triage"), "{closed}");
 }

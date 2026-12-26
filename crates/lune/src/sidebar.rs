@@ -13,7 +13,8 @@ use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
 use lune_domain::flows::{
-    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FlowBadgeKind, FlowControl, FlowStatus, FlowTitle, MoveTo,
+    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FlowBadgeKind, FlowControl, FlowPlace, FlowStatus, FlowTitle,
+    LandingPlace, LandingTurn, MoveTo,
 };
 #[cfg(test)]
 use lune_domain::flows::{FlowLabel, PauseReason};
@@ -79,8 +80,10 @@ use crate::copied::{Copied, Excerpt};
 use crate::diff_panel::DiffPanelCommand;
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_board::{self, Board, BoardTab, Landed};
 use crate::flow_moves::{self, FlowMove, FlowMoves};
 use crate::flow_pick::{ActiveFlow, HoldChange};
+use crate::flow_waits::{FlowWaits, WaitChange};
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
@@ -89,6 +92,7 @@ use crate::indicators::LINEAR_ISSUE_COLOUR;
 use crate::indicators::{self, PullRequestState};
 use crate::ledger::{self, Key};
 use crate::live::Lists;
+use crate::local_time;
 use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
@@ -100,6 +104,7 @@ use crate::menu::{
     SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
+use crate::mutes::Within;
 use crate::news::{Dwell, Forgot, News};
 use crate::notices::{Fading, Level, NOTHING_TO_DISMISS, Notices, Standing};
 use crate::peers::Goes;
@@ -111,8 +116,8 @@ use crate::pull::{
 };
 use crate::review::{ReviewCommand, ReviewDiffCommand};
 use crate::sections::{
-    self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
-    ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
+    self, Entry, FlowEntry, FlowItem, LandHoldEdit, OrchestratorEntry, OrchestratorView,
+    OvernightQueueView, ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
 };
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
@@ -543,6 +548,11 @@ impl TerminalPlace {
     }
 
     #[must_use]
+    pub fn worktree(&self) -> WorktreeId {
+        self.worktree.worktree
+    }
+
+    #[must_use]
     pub fn into_parts(self) -> (WorktreePlace, TerminalKey) {
         (self.worktree, self.terminal)
     }
@@ -837,8 +847,9 @@ pub fn with_reduced_motion<R>(reduced: bool, run: impl FnOnce() -> R) -> R {
     run()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpinnerFrame {
+    #[default]
     F0,
     F1,
     F2,
@@ -3150,7 +3161,16 @@ pub enum Asked {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    Board {
+        on: Machine,
+        worktree: Option<WorktreeId>,
+        tab: BoardTab,
+    },
     ToggleMotion,
+    ToggleMute {
+        on: Machine,
+        within: Within,
+    },
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -4376,6 +4396,7 @@ pub struct SidebarState {
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
     flow_moves: FlowMoves,
+    flow_waits: FlowWaits,
     tickets: u64,
     here_key: Option<(Machine, Key)>,
     finished: HashMap<(Machine, Key), SystemTime>,
@@ -4407,6 +4428,7 @@ pub struct SidebarState {
     hidden_reviews_count: usize,
     overnight_queues: BTreeMap<Machine, OvernightQueueView>,
     flows: Sheet<FlowItem>,
+    flows_revision: u64,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
     single_key_shortcuts: SingleKeyShortcuts,
@@ -5202,6 +5224,24 @@ impl Sidebar {
         self.edit(|state| state.flow_moved(ticket, now));
     }
 
+    #[must_use]
+    pub fn set_flow_wait(
+        &mut self,
+        on: &Machine,
+        change: WaitChange,
+        wall: SystemTime,
+    ) -> Option<u64> {
+        self.edit(|state| state.set_flow_wait(on, change, wall))
+    }
+
+    pub fn flow_wait_set(&mut self, ticket: u64, now: Moment) {
+        self.edit(|state| state.flow_wait_set(ticket, now));
+    }
+
+    pub fn flow_wait_refused(&mut self, ticket: u64, note: String, wall: SystemTime) {
+        self.edit(|state| state.flow_wait_refused(ticket, note, wall));
+    }
+
     pub fn flow_unmoved(&mut self, ticket: u64, note: String, wall: SystemTime) {
         self.edit(|state| state.flow_unmoved(ticket, note, wall));
     }
@@ -5397,6 +5437,11 @@ impl Sidebar {
         self.state().whereabouts()
     }
 
+    #[must_use]
+    pub fn named_within(&self, on: &Machine, within: Within) -> String {
+        self.state().named_within(on, within)
+    }
+
     pub fn far_agent(&self) -> Option<&Destination> {
         self.state().far_agent()
     }
@@ -5560,6 +5605,21 @@ impl Sidebar {
     #[must_use]
     pub fn active_flows(&self, on: &Machine) -> Vec<ActiveFlow> {
         self.state().active_flows(on)
+    }
+
+    #[must_use]
+    pub fn flow_context(&self, on: &Machine, worktree: WorktreeId) -> Option<Context> {
+        self.state().flow_context(on, worktree)
+    }
+
+    #[must_use]
+    pub fn flows_revision(&self) -> u64 {
+        self.state().flows_revision
+    }
+
+    #[must_use]
+    pub fn flow_board(&self, landed: &BTreeMap<Machine, Vec<Landed>>, wall: SystemTime) -> Board {
+        self.state().flow_board(landed, wall)
     }
 
     #[must_use]
@@ -5826,6 +5886,7 @@ impl SidebarState {
             shelves: Vec::new(),
             unheard: Vec::new(),
             flow_moves: FlowMoves::default(),
+            flow_waits: FlowWaits::default(),
             tickets: 0,
             here_key: None,
             finished: HashMap::new(),
@@ -5860,6 +5921,7 @@ impl SidebarState {
             hidden_reviews_count: 0,
             overnight_queues: BTreeMap::new(),
             flows: Sheet::default(),
+            flows_revision: 0,
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
             single_key_shortcuts: SingleKeyShortcuts::Enabled,
@@ -6082,6 +6144,33 @@ impl SidebarState {
         Some(ticket)
     }
 
+    fn set_flow_wait(&mut self, on: &Machine, change: WaitChange, wall: SystemTime) -> Option<u64> {
+        if self.flow_waits.is_full() {
+            let most = flow_moves::MOVES_MAX;
+            self.notify(
+                Level::Error,
+                format!("not changed: luned has not answered the last {most} changes"),
+            );
+            return None;
+        }
+        let ticket = self.ticket();
+        self.flow_waits.ask(on.clone(), ticket, change);
+        self.reflow(wall);
+        Some(ticket)
+    }
+
+    fn flow_wait_set(&mut self, ticket: u64, now: Moment) {
+        self.flow_waits.answered(ticket, now.steady);
+        self.reflow(now.system);
+    }
+
+    fn flow_wait_refused(&mut self, ticket: u64, note: String, wall: SystemTime) {
+        self.notify(Level::Error, note);
+        if self.flow_waits.refused(ticket) {
+            self.reflow(wall);
+        }
+    }
+
     fn hold_flow(&mut self) {
         let Some(at) = self.flows.lit_index() else {
             return;
@@ -6168,7 +6257,8 @@ impl SidebarState {
         let mut changed = self.hold(now.steady);
         changed |= self.advance_timers(now.steady);
         changed |= self.notices.fade();
-        if self.flow_moves.expire(now.steady) {
+        let moves_expired = self.flow_moves.expire(now.steady);
+        if self.flow_waits.expire(now.steady) || moves_expired {
             self.reflow(now.system);
             changed = true;
         }
@@ -7545,7 +7635,50 @@ impl SidebarState {
         self.reflow(wall);
     }
 
+    fn flow_board(&self, landed: &BTreeMap<Machine, Vec<Landed>>, wall: SystemTime) -> Board {
+        let filter = self.project_filter.as_ref();
+        let known = filter.and_then(|(on, project)| {
+            let held = self.shelves.iter().find(|held| held.machine == *on)?;
+            Some((on, held.known(*project)?))
+        });
+        let includes = |on: &Machine, landed: &Landed| {
+            filter.is_none()
+                || known.is_some_and(|(of, known)| {
+                    on == of && landed.is_of(known.listed().name().as_str(), known.dir.as_path())
+                })
+        };
+        let items = self.flows.entries();
+        Board::of(&flow_board::Source {
+            flows: items.iter().filter_map(FlowItem::flow).collect(),
+            orders: items.iter().filter_map(FlowItem::overnight).collect(),
+            landed: landed
+                .iter()
+                .flat_map(|(on, landed)| landed.iter().map(move |landed| (on, landed)))
+                .filter(|(on, landed)| includes(on, landed))
+                .collect(),
+            project: filter.map(|(on, _)| {
+                let name = known.map_or("unavailable", |(_, known)| known.listed().name().as_str());
+                match on {
+                    Machine::Local => name.to_owned(),
+                    Machine::Remote(destination) => format!("{name} on {destination}"),
+                }
+            }),
+            this: &self.this,
+            many_machines: self.shelves.len() > 1,
+            day_from: local_time::day_start(wall),
+            wall,
+        })
+    }
+
+    fn flow_context(&self, on: &Machine, worktree: WorktreeId) -> Option<Context> {
+        let (_, known) = self.find_worktree(on, worktree)?;
+        let place = Place::Worktree(known.place.clone());
+        let context = self.context_at(on, place, Origin::Views)?;
+        Some(context.with_active_flows(self.active_flows(on)))
+    }
+
     fn reflow(&mut self, wall: SystemTime) {
+        self.flows_revision += 1;
         let overnight = self.overnight_shown();
         self.flows.set_header(sections::overnight_headers(
             &overnight,
@@ -7561,11 +7694,25 @@ impl SidebarState {
             self.orchestrators.set(Vec::new());
             return;
         };
+        for (machine, seen) in machines(host, &self.shelves).each() {
+            let projects = seen.map(|seen| seen.projects).unwrap_or_default();
+            for worktree in projects.iter().flat_map(Known::worktrees) {
+                if let Some(flow) = worktree.flow.as_deref() {
+                    let own = worktree.place.worktree;
+                    self.flow_waits.heard(&machine, own, flow);
+                }
+            }
+        }
         let FlowOrders {
             heard,
             numbers,
+            mut places,
             waited_on,
-        } = FlowOrders::of(machines(host, &self.shelves), &self.flow_moves);
+        } = FlowOrders::of(
+            machines(host, &self.shelves),
+            &self.flow_moves,
+            &self.flow_waits,
+        );
         let many_machines = self.shelves.len() > 1;
         let mut flows = Vec::new();
         let mut orchestrators = Vec::new();
@@ -7575,6 +7722,7 @@ impl SidebarState {
             };
             let named = machine.destination().map(ToString::to_string);
             let agents = seen.seated();
+            let pulls = pull_requests(seen.pull_requests);
             for known in seen.projects {
                 if !self.includes_project(&machine, known.project.id()) {
                     continue;
@@ -7585,20 +7733,32 @@ impl SidebarState {
                     orchestrators.push(entry);
                 }
                 for worktree in known.worktrees() {
-                    let Some(flow) = worktree.flow.as_deref() else {
+                    let Some(heard) = worktree.flow.as_deref() else {
                         continue;
                     };
+                    let own = worktree.place.worktree;
+                    let flow = &*self.flow_waits.shown(&machine, own, heard);
                     let go = flow
                         .active_view
                         .and_then(|view| worktree.place_of_view(view))
                         .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
                     let key = (machine.clone(), worktree.place.worktree);
+                    let pull = pulls.get(worktree.folder.as_str());
                     flows.push(FlowEntry {
+                        folder: worktree.folder.clone(),
+                        stage_kind: flow.stage_kind,
+                        reviews: flow.stage_skills.is_some(),
+                        place: places.remove(&key),
+                        pull_request: pull.map(|pull| pull.page.clone()),
+                        verdict: flow.badge.clone(),
+                        notes: flow_notes(flow),
                         up_next: numbers.get(&key).copied(),
                         order_of: many_machines
                             .then(|| named.clone().unwrap_or_else(|| self.this.clone())),
                         start_after: flow.start_after.clone(),
                         land_after: flow.land_after.clone(),
+                        label: flow.label.clone(),
+                        land_hold: LandHoldEdit::of(flow),
                         waited_on_by: waited_on.get(&key).copied().unwrap_or(0),
                         harness: flow.harness,
                         harness_next: flow.harness_next,
@@ -9584,6 +9744,29 @@ impl SidebarState {
         }
     }
 
+    fn named_within(&self, on: &Machine, within: Within) -> String {
+        let machine = || {
+            on.destination()
+                .map_or_else(|| self.this.clone(), ToString::to_string)
+        };
+        let known = |id: ProjectId| {
+            shelf(&self.shelves, on)
+                .iter()
+                .find(|known| known.project.id() == id)
+        };
+        match within {
+            Within::Machine => machine(),
+            Within::Project(id) => known(id).map_or_else(
+                || format!("a closed project on {}", machine()),
+                |known| known.listed().name().to_string(),
+            ),
+            Within::Worktree(_, id) => self.find_worktree(on, id).map_or_else(
+                || format!("a closed worktree on {}", machine()),
+                |(_, worktree)| worktree.name.as_str().to_owned(),
+            ),
+        }
+    }
+
     fn toggle(&mut self, now: SystemTime) {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
@@ -10042,8 +10225,9 @@ impl SidebarState {
                 .checked_add(at.duration_since(now.system).unwrap_or(Duration::ZERO))
         });
         let fades = self.notices.due();
-        let moves = self.flow_moves.due();
-        [shows, shell, fades, moves].into_iter().flatten().min()
+        let changes = [self.flow_moves.due(), self.flow_waits.due()];
+        let changes = changes.into_iter().flatten().min();
+        [shows, shell, fades, changes].into_iter().flatten().min()
     }
 
     fn all_keys_key(&mut self, bare: BareKey, wall: SystemTime, wait: ChordWait) -> Asked {
@@ -10579,8 +10763,7 @@ impl SidebarState {
             .flat_map(|known| known.worktrees().iter().map(move |it| (known, it)))
             .filter_map(|(project, worktree)| {
                 let flow = worktree.flow.as_deref()?;
-                let lands = ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow.flow_name.as_str());
-                (lands && !flow.is_finished()).then(|| ActiveFlow {
+                (lands(flow) && !flow.is_finished()).then(|| ActiveFlow {
                     worktree: worktree.place.worktree,
                     title: match &flow.title {
                         Some(title) => title.as_str().to_owned(),
@@ -11728,7 +11911,9 @@ impl SidebarState {
                 intent,
             },
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
+            Done::Board { on, worktree, tab } => Asked::Board { on, worktree, tab },
             Done::ToggleMotion => Asked::ToggleMotion,
+            Done::ToggleMute { on, within } => Asked::ToggleMute { on, within },
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
@@ -14436,6 +14621,10 @@ fn build_view_status(
             Some(non_terminal_icon(NonTerminalKind::Dashboard)),
             crate::dashboard::TAB.to_owned(),
         )),
+        FocusedView::Board => Some(statusbar::ViewInfo::labeled(
+            Some(non_terminal_icon(NonTerminalKind::Board)),
+            crate::flow_board::TAB.to_owned(),
+        )),
         FocusedView::Review { title } => Some(statusbar::ViewInfo::labeled(
             Some(non_terminal_icon(NonTerminalKind::Review)),
             title.clone(),
@@ -15075,6 +15264,7 @@ const fn non_terminal_icon(kind: NonTerminalKind) -> &'static str {
         NonTerminalKind::Findings => icons::FINDINGS,
         NonTerminalKind::Dashboard => icons::DASHBOARD,
         NonTerminalKind::File => icons::FILE,
+        NonTerminalKind::Board => icons::BOARD,
     }
 }
 
@@ -15936,26 +16126,37 @@ impl HeldFlow {
 
 #[derive(Default)]
 struct FlowOrders {
-    heard: Vec<(Machine, Vec<WorktreeId>)>,
+    heard: Vec<(Machine, Vec<Vec<WorktreeId>>)>,
     numbers: HashMap<(Machine, WorktreeId), NonZeroU32>,
+    places: HashMap<(Machine, WorktreeId), FlowPlace>,
     waited_on: HashMap<(Machine, WorktreeId), usize>,
 }
 
 impl FlowOrders {
-    fn of(machines: Machines<'_>, moves: &FlowMoves) -> FlowOrders {
+    fn of(machines: Machines<'_>, moves: &FlowMoves, waits: &FlowWaits) -> FlowOrders {
         let mut orders = FlowOrders::default();
         for (machine, seen) in machines.each() {
             let Ok(seen) = seen else {
                 continue;
             };
-            let mut numbered: Vec<(NonZeroU32, WorktreeId)> = Vec::new();
+            let mut starting: Vec<(NonZeroU32, WorktreeId)> = Vec::new();
+            let mut numbers: BTreeMap<WorktreeId, NonZeroU32> = BTreeMap::new();
+            let mut lines: BTreeMap<&str, Vec<(&LandingPlace, WorktreeId)>> = BTreeMap::new();
             for worktree in seen.projects.iter().flat_map(Known::worktrees) {
                 let Some(flow) = worktree.flow.as_deref() else {
                     continue;
                 };
                 let own = worktree.place.worktree;
-                numbered.extend(flow.up_next.map(|number| (number, own)));
-                let awaited: BTreeSet<WorktreeId> = flow.waits_for().collect();
+                match &flow.place {
+                    Some(FlowPlace::Start(place)) => starting.push((*place, own)),
+                    Some(FlowPlace::Landing(place)) => {
+                        lines.entry(&place.line).or_default().push((place, own));
+                    }
+                    None => starting.extend(flow.up_next.map(|place| (place, own))),
+                }
+                numbers.extend(flow.up_next.map(|number| (own, number)));
+                let shown = waits.shown(&machine, own, flow);
+                let awaited: BTreeSet<WorktreeId> = shown.waits_for().collect();
                 for awaited in awaited {
                     *orders
                         .waited_on
@@ -15963,16 +16164,62 @@ impl FlowOrders {
                         .or_default() += 1;
                 }
             }
-            numbered.sort_unstable();
-            let heard: Vec<WorktreeId> = numbered.iter().map(|(_, own)| *own).collect();
-            let shown = moves.order(&machine, &heard);
-            for ((number, _), worktree) in numbered.iter().zip(shown) {
-                orders.numbers.insert((machine.clone(), worktree), *number);
+            starting.sort_unstable();
+            let line: Vec<WorktreeId> = starting.iter().map(|(_, own)| *own).collect();
+            let shown = moves.order(&machine, &line);
+            let mut in_turn: Vec<NonZeroU32> = numbers.values().copied().collect();
+            in_turn.sort_unstable();
+            let mut in_turn = in_turn.into_iter();
+            for ((place, _), worktree) in starting.iter().zip(shown) {
+                let shown = FlowPlace::Start(*place);
+                orders.places.insert((machine.clone(), worktree), shown);
+                if numbers.contains_key(&worktree) {
+                    let number = in_turn.next().expect("each numbered flow takes one number");
+                    orders.numbers.insert((machine.clone(), worktree), number);
+                }
+            }
+            let mut heard = vec![line];
+            for mut line in lines.into_values() {
+                line.sort_unstable_by_key(|(place, own)| (place.number, *own));
+                let turns: BTreeMap<WorktreeId, LandingTurn> =
+                    line.iter().map(|(place, own)| (*own, place.turn)).collect();
+                let order: Vec<WorktreeId> = line.iter().map(|(_, own)| *own).collect();
+                let mut shown = moves.order(&machine, &order);
+                shown.sort_by_key(|own| !turns[own].is_fixed());
+                for ((place, _), worktree) in line.iter().zip(shown) {
+                    let shown = FlowPlace::Landing(LandingPlace {
+                        line: place.line.clone(),
+                        number: place.number,
+                        turn: turns[&worktree],
+                    });
+                    orders.places.insert((machine.clone(), worktree), shown);
+                }
+                heard.push(order);
             }
             orders.heard.push((machine, heard));
         }
         orders
     }
+}
+
+pub(crate) fn lands(flow: &FlowRow) -> bool {
+    ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow.flow_name.as_str())
+}
+
+fn flow_notes(flow: &FlowRow) -> Vec<String> {
+    let lands = flow.pending_land_hold.as_deref();
+    let lands = lands.filter(|_| !flow.is_held()).map(|hold| {
+        if flow.land_after.is_some() {
+            hold.to_owned()
+        } else {
+            format!("hold: {hold}")
+        }
+    });
+    flow.awaiting_idle
+        .clone()
+        .into_iter()
+        .chain(lands)
+        .collect()
 }
 
 fn flow_line_text(flow: &FlowRow) -> String {
@@ -22976,7 +23223,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 360);
+        let every = screen(&mut sidebar, true, 56, 400);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -23001,6 +23248,7 @@ mod tests {
                 " Review",
                 " File",
                 " Dashboard",
+                " Board",
                 " Commands",
                 " Pasted link",
                 " Anywhere"
@@ -24020,6 +24268,9 @@ mod tests {
     fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            stage_kind: None,
+            place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -24230,6 +24481,9 @@ mod tests {
         let single_skill =
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
+            stage_kind: None,
+            place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -25445,6 +25699,25 @@ mod tests {
             "a box over the sidebar closes the menu"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn a_mute_from_a_view_s_menu_is_of_that_view_and_not_of_the_lit_row() {
+        let mut sidebar = two_sessions();
+        sit(&mut sidebar, &view_of("older", 10, 1));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(view_of("newer", 20, 1)));
+        let now = moment(160_000);
+        let muted = |project: u64| Asked::ToggleMute {
+            on: Machine::Local,
+            within: Within::Worktree(ProjectId::of(project).unwrap(), tab_of(project, 0)),
+        };
+
+        type_in(&mut sidebar, " n");
+        assert_eq!(sidebar.key(&char('m'), now), muted(20));
+        float_a_menu(&mut sidebar);
+        type_in(&mut sidebar, "n");
+        assert_eq!(sidebar.key(&char('m'), now), muted(10));
     }
 
     #[test]
@@ -29991,7 +30264,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..360 {
+        for _ in 0..400 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         assert_eq!(sidebar.key(&char('k'), now), Asked::Nothing);
@@ -30107,7 +30380,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..300 {
+        for _ in 0..400 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         let note = "a long error note ".repeat(8);
@@ -31726,6 +31999,72 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_moves_at_once_in_its_own_line_and_never_before_the_holder() {
+        let lands_in_order = |tabs: [u32; 3], seq: u64| {
+            let mut host = host(vec![own_session("s", 1, flow_views())], Vec::new());
+            host.version = Some(version(seq));
+            for (number, tab) in (1..).zip(tabs) {
+                waits_in(&mut host, 0, tab, None);
+                let turn = if number == 1 {
+                    api::FlowLandingTurn::Holds
+                } else {
+                    api::FlowLandingTurn::Waits
+                };
+                let flow = flow_told_in(&mut host, 0, tab);
+                flow.badge = "3/3 CI".to_owned();
+                flow.status = Some(api::flow_summary::Status::Running(()));
+                flow.landing = true;
+                let place = api::FlowLandingPlace {
+                    line: "acme/s".to_owned(),
+                    number,
+                    turn: turn.into(),
+                };
+                flow.place = Some(api::flow_summary::Place::LandingPlace(place));
+            }
+            host
+        };
+        let shown = |sidebar: &Sidebar| {
+            let mut placed: Vec<_> = sidebar
+                .flows
+                .entries()
+                .iter()
+                .filter_map(sections::FlowItem::flow)
+                .filter_map(|flow| {
+                    let place = flow.place.as_ref()?.landing()?;
+                    Some((place.clone(), flow.at.worktree))
+                })
+                .collect();
+            placed.sort_by_key(|(place, _)| place.number);
+            let holds = placed[0].0.turn == LandingTurn::Holds;
+            assert!(holds, "the holder stays first: {placed:?}");
+            placed.into_iter().map(|(_, own)| own).collect::<Vec<_>>()
+        };
+        let tabs = |tabs: [u32; 3]| tabs.map(|tab| tab_of(1, tab)).to_vec();
+        let mut sidebar = fresh();
+        sidebar.hear(lands_in_order([0, 1, 2], 1));
+        assert_eq!(shown(&sidebar), tabs([0, 1, 2]));
+
+        let before = |worktree: u32, beside: u32| FlowMove {
+            worktree: tab_of(1, worktree),
+            to: MoveTo::Before(tab_of(1, beside)),
+        };
+        let ticket = sidebar.move_flow(&Machine::Local, before(2, 1), test_wall());
+        assert_eq!(shown(&sidebar), tabs([0, 2, 1]), "it moves at once");
+        sidebar.flow_moved(ticket.unwrap(), moment(160_000));
+        sidebar.hear(lands_in_order([0, 2, 1], 2));
+        assert_eq!(shown(&sidebar), tabs([0, 2, 1]));
+
+        let ticket = sidebar.move_flow(&Machine::Local, before(1, 0), test_wall());
+        assert_eq!(
+            shown(&sidebar),
+            tabs([0, 1, 2]),
+            "but not before the holder"
+        );
+        sidebar.flow_unmoved(ticket.unwrap(), "refused".to_owned(), test_wall());
+        assert_eq!(shown(&sidebar), tabs([0, 2, 1]), "a refusal puts it back");
+    }
+
+    #[test]
     fn a_move_luned_refuses_puts_the_flow_back_and_says_why_in_a_toast() {
         let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
         pressed(&mut sidebar, KeyCode::Char('v'));
@@ -31743,6 +32082,52 @@ mod tests {
             ["1 Flow 0", "2 Flow 1", "3 Flow 2"]
         );
         assert_eq!(sidebar.notices.newest(), Some(why));
+    }
+
+    #[test]
+    fn a_wait_is_told_in_luned_s_words_as_soon_as_luned_has_it() {
+        use lune_protocol::github::PullPage;
+
+        const LINK: &str = "https://github.com/acme/widget/pull/12";
+        let waits_on_link = |seq: u64| {
+            let mut told = waiting_in_order([0, 1, 2], seq);
+            let flow = flow_told_in(&mut told, 0, 0);
+            flow.detail = Some("starts after acme/widget#12 lands".to_owned());
+            flow.start_after = Some(api::FlowDependency {
+                target: "acme/widget#12".to_owned(),
+                worktree: None,
+                pr_url: Some(LINK.to_owned()),
+            });
+            told
+        };
+        let first = |sidebar: &Sidebar| {
+            let entries = sidebar.flows.entries().iter();
+            let mut flows = entries.filter_map(sections::FlowItem::flow);
+            let flow = flows.find(|flow| flow.at.worktree == tab_of(1, 0)).unwrap();
+            let after = flow.start_after.as_ref().map(|after| after.target.clone());
+            (after, flow.detail.clone())
+        };
+        let said = |target: &str| {
+            (
+                Some(target.to_owned()),
+                Some(format!("starts after {target} lands")),
+            )
+        };
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        let change = WaitChange {
+            worktree: tab_of(1, 0),
+            waits: crate::flow_pick::Waits::ToStart,
+            after: Some(crate::flow_waits::Awaited::Pull(
+                PullPage::parse(LINK).unwrap(),
+            )),
+        };
+        let ticket = sidebar
+            .set_flow_wait(&Machine::Local, change, test_wall())
+            .unwrap();
+        assert_eq!(first(&sidebar), said("#12"), "it shows at once");
+        sidebar.flow_wait_set(ticket, moment(160_000));
+        sidebar.hear(waits_on_link(2));
+        assert_eq!(first(&sidebar), said("acme/widget#12"));
     }
 
     #[test]
@@ -31838,6 +32223,7 @@ mod tests {
         waiting.start_after = Some(api::FlowDependency {
             target: "#7".to_owned(),
             worktree: Some(tab_of(1, 0).get()),
+            pr_url: None,
         });
         let mut sidebar = flows_open(told);
         pressed(&mut sidebar, KeyCode::Char('g'));
@@ -33426,6 +33812,9 @@ mod tests {
             up_next: None,
             start_after: None,
             land_after: None,
+            stage_kind: None,
+            place: None,
+            label: None,
         }
     }
 
@@ -33783,6 +34172,7 @@ mod tests {
             (NonTerminalKind::Findings, icons::FINDINGS),
             (NonTerminalKind::Dashboard, icons::DASHBOARD),
             (NonTerminalKind::File, icons::FILE),
+            (NonTerminalKind::Board, icons::BOARD),
         ] {
             let row = Row::NonTerminal {
                 machine: Machine::Local,

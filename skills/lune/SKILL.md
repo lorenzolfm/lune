@@ -89,12 +89,13 @@ lune orchestrate --list
 lune orchestrate --stop <project>|--main
 lune automations create --name <name> --project <project> --prompt <prompt> (--preset <hourly|daily|weekdays|weekly> [--at <HH:MM>] | --cron <expr> | --once <rfc3339>) [--timezone <iana>] [--precheck <cmd>] [--precheck-timeout <secs>] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <mins>] [--quiet] [--paused] [--harness <claude|pi|agy|codex>] [--model <model>] [--effort <level>] [--permission-mode <mode>] [--extra-agent-arg <arg>] [--on <machine>]
 lune automations list [--on <machine>]
-lune automations show <target> [--on <machine>]
+lune automations show <target> [--full|--json] [--on <machine>]
 lune automations edit <target> [--name <name>] [--project <project>] [--prompt <prompt>] [--preset <hourly|daily|weekdays|weekly>] [--cron <expr>] [--once <rfc3339>] [--at <HH:MM>] [--timezone <iana>] [--precheck <cmd>|--clear-precheck] [--precheck-timeout <secs>] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <mins>] [--quiet <bool>] [--harness <claude|pi|agy|codex>|--clear-harness] [--model <model>|--clear-model] [--effort <level>|--clear-effort] [--permission-mode <mode>|--clear-permission-mode] [--extra-agent-arg <arg>|--clear-extra-agent-args] [--on <machine>]
 lune automations pause <target> [--on <machine>]
 lune automations resume <target> [--on <machine>]
-lune automations run <target> [--on <machine>]
-lune automations runs [<target>] [--limit <n>] [--on <machine>]
+lune automations run <target> [--wait] [--json] [--on <machine>]
+lune automations runs [<target>] [--limit <n>] [--full|--json] [--on <machine>]
+lune automations run-show <run-id> [--json] [--on <machine>]
 lune automations remove <target> [--yes] [--on <machine>]
 lune resume [--rules] [--reload] [--terminal <id>]
 lune mcp list [--project <name>] [--harness <claude|pi|agy|codex>] [--json]
@@ -102,6 +103,7 @@ lune mcp add <name> [--command <cmd>] [--arg <arg>...] [--env <KEY=VAL>...] [--u
 lune mcp remove <name>
 lune mcp toggle <name> [--project <name>] [--enable|--disable]
 lune mcp import [--from <claude|codex|all>] [--dry-run] [--overwrite]
+lune mcp check [--project <name>] [--json]
 lune terminate [--yes <plan>]
 lune info
 lune doctor
@@ -367,9 +369,12 @@ lune update [--mux]
   shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `doctor` checks external tools (`git`, `gh`, `gh auth status`, `zoxide`, `eza`,
   and agent harnesses) and reports `luned` and `lune-mux` socket readiness
-  read-only without starting either daemon, exiting 1 only when `git` fails or
-  a socket does: one that does not answer, or whose program is too new for this
-  lune. A daemon that does not run, or an older one, is a warning.
+  read-only without starting either daemon. It also checks the MCP servers in
+  `config.toml`. It exits 1 only when `git` fails, an enabled MCP server cannot
+  be launched, or a socket fails: one that does not answer, or whose program is
+  too new for this lune. A daemon that does not run, or an older one, is a
+  warning, and so is an entry of `config.toml` that lune cannot use, on which
+  `lune mcp check` exits 1.
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
@@ -477,6 +482,11 @@ and `Space l d`. When they ask you for one, tell them which:
   every terminal, asks first and can wait until no agent works. The status bar
   shows `⇡ update <count>` while anything is behind, red when two builds
   cannot work together, and a toast says each new build found.
+- **Layout** => "Board" (`Space l b`) opens the Board in a tab of its own: every
+  ship flow as a card in Up next, Building, Review, Landing or Done today.
+  `h/l` and `j/k` or the arrows move, `J/K` or a drag reorders Up next and
+  Landing (the order is the priority), `Enter` goes to the flow's worktree or
+  opens a done card's pull request, and the Ship menu acts on the selected card.
 - **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with six
   urgency-ranked sections (Needs you, Flows, Agents, Pull requests, Usage with
   quota pace markers and project spend bars, and Machines) showing each item in

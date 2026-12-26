@@ -12,6 +12,7 @@ struct FlowHoldTests {
         pendingLandHold: String? = nil,
         landHoldEditable: Bool = false,
         upNext: UInt32? = nil,
+        startAfter: String? = nil,
         landAfter: String? = nil
     ) -> Flow {
         Flow(
@@ -33,6 +34,7 @@ struct FlowHoldTests {
             pendingLandHold: pendingLandHold,
             landHoldEditable: landHoldEditable,
             upNext: upNext,
+            startAfter: startAfter,
             landAfter: landAfter)
     }
 
@@ -132,6 +134,26 @@ struct FlowHoldTests {
         #expect(
             paused.holdEditMessage(worktree: "feat")
                 == "Pause feat before landing until released.")
+    }
+
+    @Test func onlyNumberedFlowsOfferQueueActionsAndBlockedOnesSayWhatTheyStartAfter() {
+        let blocked = flow(state: .queued, upNext: 2, startAfter: "#42")
+        #expect(blocked.startAfterLine == "Starts after #42")
+        #expect(blocked.canManageQueue)
+        #expect(blocked.hasMenuActions)
+
+        let unblocked = flow(state: .queued, upNext: 1)
+        #expect(unblocked.startAfterLine == nil)
+        #expect(unblocked.canManageQueue)
+
+        let queuedByAnOlderLuned = flow(state: .queued)
+        #expect(!queuedByAnOlderLuned.canManageQueue)
+
+        #expect(!flow(state: .running).canManageQueue)
+
+        let done = flow(state: .merged)
+        #expect(!done.canManageQueue)
+        #expect(!done.hasMenuActions)
     }
 
     @Test func confirmingReleaseOfAFlowThatIsGoneReportsTheChangeOnce() async throws {

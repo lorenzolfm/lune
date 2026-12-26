@@ -293,6 +293,10 @@ pub enum ReviewAction {
     SendComments(CommentBatch),
     Jump(crate::dashboard::Jump),
     ResolveNeed(crate::dashboard::NeedTarget),
+    ToggleAutomationPause(crate::dashboard::AutomationTarget),
+    RunAutomationNow(crate::dashboard::AutomationTarget),
+    InspectAutomation(crate::dashboard::AutomationTarget),
+    Board(crate::flow_board::BoardAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

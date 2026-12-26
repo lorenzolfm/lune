@@ -7,11 +7,14 @@ enum ProjectFlowAction {
     case control(FlowControl, harness: Harness?, flow: Flow)
     case editHold(flow: Flow)
     case clearHold(flow: Flow)
+    case moveFlow(target: MoveFlowTarget, flow: Flow)
+    case clearStartAfter(flow: Flow)
 
     var failureTitle: String {
         switch self {
         case .start, .startHeld: "Couldn’t start flow"
-        case .control, .editHold, .clearHold: FlowControlFeedback.updateFailureTitle
+        case .control, .editHold, .clearHold, .moveFlow, .clearStartAfter:
+            FlowControlFeedback.updateFailureTitle
         }
     }
 }
@@ -87,6 +90,13 @@ struct WorktreeHeader: View {
                         .font(Palette.Typography.metadata)
                         .textCase(nil)
                 }
+                if let flow = worktree.flow.active, let startLine = flow.startAfterLine {
+                    Label(startLine, systemImage: "clock")
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(Palette.flow(.queued))
+                        .textCase(nil)
+                        .adaptiveLineLimit(2)
+                }
                 if let flow = worktree.flow.active, let holdLine = flow.pendingLandHoldLine {
                     Label(holdLine, systemImage: "hand.raised")
                         .font(Palette.Typography.metadata)
@@ -135,6 +145,12 @@ struct WorktreeHeader: View {
                             },
                             onClearHold: {
                                 performFlow(.clearHold(flow: flow))
+                            },
+                            onMoveFlow: { target in
+                                performFlow(.moveFlow(target: target, flow: flow))
+                            },
+                            onClearStartAfter: {
+                                performFlow(.clearStartAfter(flow: flow))
                             }
                         )
                     }

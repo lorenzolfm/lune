@@ -407,10 +407,6 @@ impl TrustStore {
         }
     }
 
-    pub fn untrust_worktree(&self, root: &Dir) -> io::Result<()> {
-        self.untrust_worktrees(std::slice::from_ref(root))
-    }
-
     pub fn untrust_worktrees(&self, roots: &[Dir]) -> io::Result<()> {
         if roots.is_empty() {
             return Ok(());
@@ -2091,7 +2087,9 @@ github.com:
                 .unwrap();
         }
 
-        store.untrust_worktree(&wt_dir).unwrap();
+        store
+            .untrust_worktrees(std::slice::from_ref(&wt_dir))
+            .unwrap();
 
         let agy_after: Value =
             serde_json::from_str(&fs::read_to_string(&agy_settings).unwrap()).unwrap();
@@ -2234,7 +2232,9 @@ github.com:
         assert_eq!(projects[known[1].as_str()]["hasTrustDialogAccepted"], true);
         assert!(!projects.contains_key(known[2].as_str()));
 
-        store.untrust_worktree(&known[0]).unwrap();
+        store
+            .untrust_worktrees(std::slice::from_ref(&known[0]))
+            .unwrap();
         store.backfill_once(&known).unwrap();
         let agy_again: Value =
             serde_json::from_str(&fs::read_to_string(&agy_settings).unwrap()).unwrap();

@@ -1447,6 +1447,7 @@ impl Terminals {
         let hello = api::Greeting {
             colours: Some(colours(None, None)),
             runs_in: None,
+            scroll_frames: false,
         };
         let terminals = pastes.iter().map(|(key, _)| key.said()).collect();
         let mut words = vec![

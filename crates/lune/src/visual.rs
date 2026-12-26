@@ -1291,7 +1291,13 @@ impl VisualCursor {
         source: &dyn RowSource,
     ) -> Result<Option<MoveOutcome>, RowError> {
         self.assert_invariants();
-        let found = find_forward(query, self.pos(), self.viewport.total_rows(), source)?;
+        let found = find_in_direction(
+            query,
+            self.pos(),
+            self.viewport.total_rows(),
+            SearchDirection::Forward,
+            source,
+        )?;
         self.search = Some(query.clone());
         Ok(found.map(|target| self.commit_move(self.viewport, target)))
     }
@@ -1301,7 +1307,13 @@ impl VisualCursor {
         let Some(query) = self.search.as_ref() else {
             return Ok(None);
         };
-        let Some(found) = find_forward(query, self.pos(), self.viewport.total_rows(), source)?
+        let Some(found) = find_in_direction(
+            query,
+            self.pos(),
+            self.viewport.total_rows(),
+            SearchDirection::Forward,
+            source,
+        )?
         else {
             return Ok(None);
         };
@@ -1313,7 +1325,13 @@ impl VisualCursor {
         let Some(query) = self.search.as_ref() else {
             return Ok(None);
         };
-        let Some(found) = find_backward(query, self.pos(), self.viewport.total_rows(), source)?
+        let Some(found) = find_in_direction(
+            query,
+            self.pos(),
+            self.viewport.total_rows(),
+            SearchDirection::Backward,
+            source,
+        )?
         else {
             return Ok(None);
         };
@@ -1729,49 +1747,17 @@ fn step_row_backward(start_row: u32, step: u32, total_rows: u32) -> u32 {
     row
 }
 
-fn find_forward(
-    query: &SearchQuery,
-    start: Pos,
-    total_rows: u32,
-    source: &dyn RowSource,
-) -> Result<Option<Pos>, RowError> {
-    if total_rows == 0 {
-        return Ok(None);
-    }
-    let query = query.as_str();
-    assert!(start.row < total_rows);
-    let case_sensitive = query.chars().any(char::is_uppercase);
-    let needle: Vec<char> = query.chars().collect();
-    let steps_max = if total_rows <= SCAN_ROWS_MAX {
-        total_rows
-    } else {
-        SCAN_ROWS_MAX - 1
-    };
-    assert!(steps_max <= SCAN_ROWS_MAX);
-    for step in 0..=steps_max {
-        let row = step_row_forward(start.row, step, total_rows);
-        let Some(glyphs) = source.row(row)? else {
-            continue;
-        };
-        let matches = row_matches_at(&glyphs, &needle, case_sensitive);
-        let found_column = if step == 0 {
-            matches.into_iter().find(|&column| column > start.column)
-        } else if step == total_rows {
-            matches.into_iter().find(|&column| column <= start.column)
-        } else {
-            matches.into_iter().next()
-        };
-        if let Some(column) = found_column {
-            return Ok(Some(Pos::new(row, column)));
-        }
-    }
-    Ok(None)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchDirection {
+    Forward,
+    Backward,
 }
 
-fn find_backward(
+fn find_in_direction(
     query: &SearchQuery,
     start: Pos,
     total_rows: u32,
+    direction: SearchDirection,
     source: &dyn RowSource,
 ) -> Result<Option<Pos>, RowError> {
     if total_rows == 0 {
@@ -1788,23 +1774,39 @@ fn find_backward(
     };
     assert!(steps_max <= SCAN_ROWS_MAX);
     for step in 0..=steps_max {
-        let row = step_row_backward(start.row, step, total_rows);
+        let row = match direction {
+            SearchDirection::Forward => step_row_forward(start.row, step, total_rows),
+            SearchDirection::Backward => step_row_backward(start.row, step, total_rows),
+        };
         let Some(glyphs) = source.row(row)? else {
             continue;
         };
         let matches = row_matches_at(&glyphs, &needle, case_sensitive);
-        let found_column = if step == 0 {
-            matches
-                .into_iter()
-                .rev()
-                .find(|&column| column < start.column)
-        } else if step == total_rows {
-            matches
-                .into_iter()
-                .rev()
-                .find(|&column| column >= start.column)
-        } else {
-            matches.into_iter().next_back()
+        let found_column = match direction {
+            SearchDirection::Forward => {
+                if step == 0 {
+                    matches.into_iter().find(|&column| column > start.column)
+                } else if step == total_rows {
+                    matches.into_iter().find(|&column| column <= start.column)
+                } else {
+                    matches.into_iter().next()
+                }
+            }
+            SearchDirection::Backward => {
+                if step == 0 {
+                    matches
+                        .into_iter()
+                        .rev()
+                        .find(|&column| column < start.column)
+                } else if step == total_rows {
+                    matches
+                        .into_iter()
+                        .rev()
+                        .find(|&column| column >= start.column)
+                } else {
+                    matches.into_iter().next_back()
+                }
+            }
         };
         if let Some(column) = found_column {
             return Ok(Some(Pos::new(row, column)));
@@ -2968,6 +2970,12 @@ mod tests {
         let prev2 = cursor.search_prev(&buffer).unwrap().unwrap();
         assert_eq!(prev2.pos(), Pos::new(2, 7));
 
+        let prev3 = cursor.search_prev(&buffer).unwrap().unwrap();
+        assert_eq!(prev3.pos(), Pos::new(0, 14));
+
+        let prev4 = cursor.search_prev(&buffer).unwrap().unwrap();
+        assert_eq!(prev4.pos(), Pos::new(0, 6));
+
         let exact_query = SearchQuery::parse("Foo").unwrap();
         let exact = cursor
             .search_forward(&exact_query, &buffer)
@@ -2976,6 +2984,8 @@ mod tests {
         assert_eq!(exact.pos(), Pos::new(0, 14));
         let exact_wrap = cursor.search_next(&buffer).unwrap().unwrap();
         assert_eq!(exact_wrap.pos(), Pos::new(0, 14));
+        let exact_prev_wrap = cursor.search_prev(&buffer).unwrap().unwrap();
+        assert_eq!(exact_prev_wrap.pos(), Pos::new(0, 14));
     }
 
     #[test]

@@ -54,7 +54,51 @@ and on the others you watch, and what the agent in each terminal is doing.
   pace markers and spend by project) and Machines (CPU/memory meters and 3m
   sparkline) — with each item shown once, `Tab` / `Shift Tab` between sections,
   `j`/`k` and `PgUp`/`PgDn` to move and scroll, and `Enter` to open an item or
-  unfold `+ N` rows.
+  unfold `+ N` rows. On an automation, `Enter` shows its details and recent
+  runs, `p` pauses or resumes it and `x` runs it now.
+- **Board**: `Layout` › `Board` (`Space l b`) shows every ship flow as a card in
+  the column it is in, in a tab of its own at full size: Up next, Building,
+  Review, Landing and Done today. Up next numbers the queued flows, with the
+  overnight queue after them; Landing numbers each repository's own line and
+  says which card holds the landing turn; Done today keeps what landed today
+  after its worktree is gone. A card says its title, its project and agent, what
+  it is doing and for how long, and what it waits for. One that needs you or is
+  paused stays where it stopped, stands out with its reason, and the header
+  counts how many need you. `h`/`l` and `j`/`k` or the arrows move between
+  columns and cards, the wheel scrolls the column under the pointer, and the
+  selected card marks what goes before it (`↑`) and what waits on it (`↓`).
+  `J`/`K`, `Shift ↓`/`Shift ↑` or a drag moves a card in Up next and Landing,
+  where the order is the priority: a move never takes the landing turn from the
+  card that holds it, and each machine orders its own flows. `Enter` or a double
+  click goes to the flow's worktree, or opens the pull request of a done card,
+  and `Space s` acts on the selected card. The board follows the sidebar's
+  project filter, shrinks empty columns first, and scrolls sideways where the
+  columns still don't fit. Opening it again goes to the one that is open. Asked
+  for in a worktree that ships, it opens in one beside it that doesn't, so it is
+  still there once the ship lands.
+- **Dependencies**: `Tab` on the Board, or `Layout` › `Dependencies`
+  (`Space l g`), charts which ship flows wait on which, with the same flow
+  selected. It reads from left to right: a solid line (`━━▶`) leads to a flow
+  that starts after another, and a dashed one (`╌╌▶`) to a flow that lands after
+  it. Each node says the flow's number, column, title, project and what it is
+  doing. A pull request that no flow here owns has a node of its own, which
+  every flow that waits on it shares, on any machine. A flow that needs you
+  stands out, and everything behind it says which one holds it up. Those chains
+  come first, then the longest, and the flows that wait on nothing are listed
+  below. The selected node lights the whole path before and after it and dims
+  the rest. `h`/`l` go along a chain, `j`/`k` between branches, chains and the
+  list, and `Enter`, a double click and `Space s` do what they do on the Board.
+  A chain with more steps than fit scrolls sideways, and a pane with no room for
+  three steps side by side draws an indented tree with the same two lines.
+- **Setting what waits on what**: on the Board and on Dependencies, press `a` on
+  a queued flow, move to another one, and press `Enter`: the first starts once
+  the second lands. `A` does the same for landing, until the flow is landing.
+  A flow that leaves its pull request open is waited on by that pull request.
+  The bottom line says in words what `Enter` will do, or why it can't, and `Esc`
+  sets nothing. `x` ends a wait, and asks which one when a flow has both. A wait
+  that would close a circle is refused, and one that luned refuses goes back
+  with a toast. `Space s A` and `Space s L` still take a typed `#N` or a pull
+  request link.
 - **Status bar**: the bottom line tells you about the view you are on (its
   project, worktree, branch, pull request and agent), the machine's hardware,
   and how much of each AI subscription you have used: the focused agent's
@@ -101,9 +145,11 @@ and on the others you watch, and what the agent in each terminal is doing.
   queued flows and says what each waits for; `v`, then `J`/`K`, moves one, and
   `Space s f` moves it to the top. `lune flow move --first`, `--last` or
   `--before <worktree dir>` does the same, and `--first` on a start puts the new
-  flow on top. A move never stops a running step.
+  flow on top. On the Board, `J`/`K` or a drag moves queued and landing flows.
+  A move never stops a running step.
   Pass `--start-after <PR URL | #N | worktree dir>` on a start, or `lune flow
-  hold --start-after` on a queued flow (`Space s A`), to keep it queued until
+  hold --start-after` on a queued flow (`Space s A`, or `a` on the Board and
+  Dependencies), to keep it queued until
   that pull request merges or that flow lands. It takes no slot while it waits,
   starts on the new base branch, and pauses if the target closes unmerged or
   aborts.
@@ -349,14 +395,15 @@ single_key_shortcuts = "alt"
 
 - `"enabled"` is the default. The keys below work as written.
 - `"disabled"` turns off character shortcuts in the sidebar, scrollback, reviews,
-  findings, file views, the diff panel and the dashboard, along with flash jump,
+  findings, file views, the diff panel, the dashboard and the board, along with flash jump,
   `d d` and `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`, `Esc`, the `Space`
   menu or the command palette. Click **Keys** in the sidebar or press `Space ?`
   there to see the available bindings.
 - `"alt"` requires Alt for these shortcuts. Press `Alt d` then `d` for a close
   chord. Use `Alt f` to filter projects and `Alt m` to toggle unread so that
   `Alt p` and `Alt u` remain available for reading aloud. On views, use `Alt R`
-  for what `r` does and `Alt z` for what `u` does, so that `Alt r` still dictates.
+  for what `r` does, `Alt z` for what `u` does and `Alt o` for what `p` does, so
+  that `Alt r` still dictates.
 
 Text entry, menu choices, dialogs, the notice log and `Ctrl` keys keep their
 usual bindings. An invalid setting shows a warning and leaves single-key
@@ -390,6 +437,41 @@ on or off, and `Log` › `Pause toasts` (`Space n p`) pauses or resumes fading.
 Both last until lune restarts. Notices already past their time fade as soon as
 you resume. An invalid setting shows a warning, and lune then uses the defaults
 for the whole table.
+
+### Notifications
+
+lune posts a desktop notification when an agent waits on you, fails or ends its
+turn. To choose which ones you get and how they sound, add a `[notifications]`
+table to the same `config.toml` and restart lune.
+
+```toml
+[notifications]
+enabled = true
+permission = "silent"
+done = "off"
+muted_machines = ["local", "me@vps"]
+question_sound = "~/sounds/ask.wav"
+bell_sound = "Submarine"
+volume = 0.5
+```
+
+- `enabled = false` turns off every notification lune's window posts, those of
+  flows, reviews and filed issues too. The default is `true`.
+- `asked`, `plan`, `permission`, `auth`, `wants`, `done` and `error` are each
+  `"system"`, `"silent"` or `"off"`. `done` is `"silent"` unless you set it, and
+  the others are `"system"`.
+- `muted_machines` lists the machines that post nothing: `"local"` for this one
+  and the ssh destination lune knows each other one by.
+- `question_sound` and `bell_sound` are each a sound's name, an absolute path or
+  a path in `~/`. A name is one of the Mac's sounds, such as `Submarine`, or on
+  Linux one of the freedesktop sound theme's, such as `message`.
+- `volume` goes from 0 to 1. The default is 1.
+
+An invalid setting shows a warning and keeps its default.
+
+`Log` › `Mute worktree` (`Space n m`) mutes or unmutes the worktree, project or
+machine that you opened the menu on. A mute lasts across restarts and holds in
+every open lune, and the sidebar still marks what waits on you.
 
 ### Reading aloud
 

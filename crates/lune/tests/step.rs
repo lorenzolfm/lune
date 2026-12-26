@@ -1739,6 +1739,56 @@ fn review_guard_shim_rejects_missing_empty_relative_and_symlinked_shim_dirs() {
 }
 
 #[test]
+fn review_guard_shim_exit_code_and_message_tell_a_refusal_from_a_missing_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard_dir = dir.path().join("guard");
+    fs::create_dir_all(&guard_dir).unwrap();
+    let missing_entry = dir.path().join("missing");
+    let long_path = std::env::join_paths(vec![&missing_entry; 257]).unwrap();
+
+    for (path, words, code, message) in [
+        (
+            Some(guard_dir.as_os_str()),
+            &["gh", "pr", "merge", "42"][..],
+            126,
+            "review-only step: gh pr merge is not allowed",
+        ),
+        (
+            Some(guard_dir.as_os_str()),
+            &["gh", "version"],
+            127,
+            "review-only guard: could not find real `gh` on PATH",
+        ),
+        (
+            None,
+            &["git", "status"],
+            127,
+            "review-only guard: PATH is unset; could not find real `git`",
+        ),
+        (
+            Some(long_path.as_os_str()),
+            &["git", "status"],
+            127,
+            "review-only guard: PATH exceeds 256 entries while locating `git`",
+        ),
+    ] {
+        let mut command = Command::new(built::program("lune"));
+        match path {
+            Some(path) => command.env("PATH", path),
+            None => command.env_remove("PATH"),
+        };
+        let output = command
+            .args(["_review-guard", "--shim-dir"])
+            .arg(&guard_dir)
+            .args(words)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{words:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), message);
+    }
+}
+
+#[test]
 fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirectory() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

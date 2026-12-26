@@ -315,6 +315,7 @@ fn a_flow_whose_pull_request_merges_is_journaled_as_landed() {
             "state": state,
             "isDraft": false,
             "url": url,
+            "title": "Put the first thing first",
             "baseRefName": "main",
             "headRefName": "first",
             "headRefOid": head,
@@ -349,6 +350,7 @@ fn a_flow_whose_pull_request_merges_is_journaled_as_landed() {
     let landed = of_kind(&events, "flow_landed")[0];
     assert_eq!(landed["pr"], url, "{landed}");
     assert_eq!(landed["flow"], "land", "{landed}");
+    assert_eq!(landed["title"], "Put the first thing first", "{landed}");
     assert_eq!(landed["worktree"], first.display().to_string(), "{landed}");
     assert_eq!(of_kind(&events, "flow_done"), Vec::<&Value>::new());
     eventually("the externally merged worktree is removed", || {

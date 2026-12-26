@@ -117,6 +117,7 @@ nonisolated func sampleFlowEntry(
             pendingLandHold: nil,
             landHoldEditable: false,
             upNext: nil,
+            startAfter: nil,
             landAfter: nil),
         terminal: terminal.map { FlowTerminal(key: $0, title: terminalTitle) })
 }

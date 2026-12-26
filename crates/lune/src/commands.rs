@@ -986,7 +986,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ask(folder, current, |daemon| watch(daemon, *after, output))
         }
         Command::Bridge => bridge::run(folder),
-        Command::Mcp { action } => mcp_cli::run(action),
+        Command::Mcp { action } => mcp_cli::run(action, folder),
         Command::Tray => crate::tray::run(folder),
         Command::Ssh { destination } => ssh(destination, folder),
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),

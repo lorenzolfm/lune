@@ -59,6 +59,10 @@ extension Flow {
         isHeld || pendingLandHold != nil
     }
 
+    var startAfterLine: String? {
+        startAfter.map { "Starts after \($0)" }
+    }
+
     var pendingLandHoldLine: String? {
         guard !isHeld, let hold = pendingLandHold else { return nil }
         if let landAfter {

@@ -217,6 +217,7 @@ fn corpus() -> Vec<Vec<u8>> {
                 }),
             }),
             runs_in: Some(valid_key()),
+            scroll_frames: true,
         })),
     }
     .encode_to_vec();

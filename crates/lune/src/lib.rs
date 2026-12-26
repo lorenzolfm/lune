@@ -30,8 +30,10 @@ mod due;
 mod file_view;
 mod flash;
 mod flow;
+mod flow_board;
 mod flow_moves;
 mod flow_pick;
+mod flow_waits;
 mod folder_watch;
 mod folds;
 mod forward_cli;
@@ -59,6 +61,7 @@ mod mcp_cli;
 mod menu;
 mod models;
 mod moonlight;
+mod mutes;
 mod named;
 mod news;
 mod notices;
@@ -78,6 +81,7 @@ mod review_findings;
 pub mod review_guard;
 mod review_post;
 mod review_post_cli;
+mod scopes;
 mod screen;
 mod search_cli;
 mod sections;
@@ -554,6 +558,7 @@ mod tests {
             .chain(&menu::VISUAL_KEYS)
             .chain(&menu::FILE_KEYS)
             .chain(&menu::DASHBOARD_KEYS)
+            .chain(&menu::BOARD_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled
             .chain(domains)

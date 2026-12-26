@@ -494,6 +494,7 @@ pub enum View {
     Findings(ViewId),
     Dashboard(ViewId),
     File { id: ViewId, path: RelativePath },
+    Board(ViewId),
 }
 
 impl View {
@@ -505,7 +506,8 @@ impl View {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File { .. } => None,
+            | View::File { .. }
+            | View::Board(_) => None,
         }
     }
 }
@@ -518,7 +520,8 @@ impl Leaf for View {
             | View::Review(id)
             | View::Findings(id)
             | View::Dashboard(id)
-            | View::File { id, .. } => *id,
+            | View::File { id, .. }
+            | View::Board(id) => *id,
         }
     }
 }
@@ -732,22 +735,6 @@ impl Argv {
             command.push(words);
         }
         Argv::parse(command)
-    }
-
-    pub fn with_harness_args(
-        &self,
-        harness: Harness,
-        extra_args: &[String],
-    ) -> Result<Argv, String> {
-        if extra_args.is_empty() {
-            return Ok(self.clone());
-        }
-        let mut args = self.args().to_vec();
-        insert_harness_args(harness, &mut args, extra_args);
-        let mut words = Vec::with_capacity(1 + args.len());
-        words.push(self.program().to_owned());
-        words.extend(args);
-        Argv::parse(words)
     }
 
     pub fn of_api(argv: api::Argv) -> Result<Argv, String> {
@@ -1319,7 +1306,8 @@ impl Laid {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File { .. } => {
+            | View::File { .. }
+            | View::Board(_) => {
                 unreachable!("terminal {terminal} is made only as a terminal")
             }
         }
@@ -2179,16 +2167,11 @@ mod tests {
             Some("hello".to_owned()),
         )
         .unwrap();
-        let injected = base.with_harness_args(Harness::ClaudeCode, &mcp).unwrap();
+        let mut injected = base.args().to_vec();
+        insert_harness_args(Harness::ClaudeCode, &mut injected, &mcp);
         assert_eq!(
-            injected.words(),
-            &[
-                "claude",
-                "--mcp-config",
-                "/run/lune/mcp/c.json",
-                "--",
-                "hello"
-            ]
+            injected,
+            &["--mcp-config", "/run/lune/mcp/c.json", "--", "hello"]
         );
     }
 

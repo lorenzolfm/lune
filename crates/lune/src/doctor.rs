@@ -6,6 +6,10 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
+use luned::mcp::{
+    EnvLookup, PreflightSeverity, default_config_path, load_from, preflight_registry,
+    read_process_env,
+};
 use luned::mux::own::server::{self, Probed};
 use luned::program::{self, Ran};
 use luned::release::{self, Side};
@@ -108,8 +112,10 @@ fn collect(folder: &Path) -> Vec<Check> {
             "not found in PATH (optional agent harness)",
         ));
     }
-    checks.push(check_luned(folder));
+    let (luned_check, daemon_pid) = check_luned(folder);
+    checks.push(luned_check);
     checks.push(check_mux(folder));
+    checks.push(check_mcp(daemon_pid));
     checks
 }
 
@@ -170,32 +176,113 @@ fn probe_gh_auth(timeout: Duration) -> Check {
     }
 }
 
-fn check_luned(folder: &Path) -> Check {
+fn check_luned(folder: &Path) -> (Check, Option<u32>) {
     let tasks = luned::tasks::shared();
     match tasks.block_on(daemon::info(folder)) {
         Ok(info) => {
             let pid = PeerPid::new(info.pid);
-            match release::of(&info.version, info.built, info.protocol, info.protocol_min) {
-                release::Of::Compatible(peer) => {
-                    let pid = pid.map_or_default(|pid| format!(", pid {pid}"));
-                    Check::new("luned", Status::Pass, format!("running ({peer}{pid})"))
-                }
-                release::Of::Incompatible(build) => {
-                    let status = incompatible(build.side());
-                    Check::new("luned", status, Incompatible::of(build, pid).to_string())
-                }
-            }
+            let daemon_pid = pid.map(|_| info.pid);
+            let check =
+                match release::of(&info.version, info.built, info.protocol, info.protocol_min) {
+                    release::Of::Compatible(peer) => {
+                        let pid = pid.map_or_default(|pid| format!(", pid {pid}"));
+                        Check::new("luned", Status::Pass, format!("running ({peer}{pid})"))
+                    }
+                    release::Of::Incompatible(build) => {
+                        let status = incompatible(build.side());
+                        Check::new("luned", status, Incompatible::of(build, pid).to_string())
+                    }
+                };
+            (check, daemon_pid)
         }
-        Err(Unreached::NoneRuns(path)) => Check::new(
-            "luned",
-            Status::Warn,
-            format!(
-                "not running in {} (starts when lune launches)",
-                path.display()
+        Err(Unreached::NoneRuns(path)) => (
+            Check::new(
+                "luned",
+                Status::Warn,
+                format!(
+                    "not running in {} (starts when lune launches)",
+                    path.display()
+                ),
             ),
+            None,
         ),
-        Err(Unreached::Failed(why)) => Check::new("luned", Status::Fail, why),
+        Err(Unreached::Failed(why)) => (Check::new("luned", Status::Fail, why), None),
     }
+}
+
+fn check_mcp(daemon_pid: Option<u32>) -> Check {
+    let config_path = default_config_path();
+    let daemon_env = daemon_pid.and_then(read_process_env);
+    let current_env = |name: &str| std::env::var(name).ok();
+    let daemon_lookup = daemon_env
+        .as_ref()
+        .map(|env| move |name: &str| env.lookup(name));
+    check_mcp_with(
+        config_path.as_deref(),
+        &current_env,
+        daemon_lookup
+            .as_ref()
+            .map(|lookup| lookup as &EnvLookup<'_>),
+    )
+}
+
+fn check_mcp_with(
+    config_path: Option<&Path>,
+    current_env: &impl Fn(&str) -> Option<String>,
+    daemon_env: Option<&EnvLookup<'_>>,
+) -> Check {
+    let Some(path) = config_path else {
+        return Check::new(
+            "mcp",
+            Status::Warn,
+            "could not resolve ~/.config/lune/config.toml (HOME/XDG_CONFIG_HOME unset)",
+        );
+    };
+    let loaded = load_from(path);
+    let report = preflight_registry(&loaded.registry, None, current_env, daemon_env);
+    let of_severity = |severity: PreflightSeverity| {
+        report
+            .issues
+            .iter()
+            .filter(move |issue| issue.severity == severity)
+            .map(|issue| format!("{}: {} ({})", issue.server, issue.message, issue.hint))
+    };
+    let unapplied = loaded
+        .warnings
+        .iter()
+        .map(|warning| format!("config.toml: {warning}"));
+    if report.has_errors() {
+        let details: Vec<String> = of_severity(PreflightSeverity::Error)
+            .chain(unapplied)
+            .collect();
+        return Check::new(
+            "mcp",
+            Status::Fail,
+            format!(
+                "{} error(s) across {} enabled server(s): {}",
+                report.error_count(),
+                report.enabled_count,
+                details.join("; ")
+            ),
+        );
+    }
+    let details: Vec<String> = unapplied
+        .chain(of_severity(PreflightSeverity::Warning))
+        .collect();
+    if !details.is_empty() {
+        return Check::new("mcp", Status::Warn, details.join("; "));
+    }
+    if report.server_count == 0 {
+        return Check::new("mcp", Status::Pass, "no MCP servers configured");
+    }
+    Check::new(
+        "mcp",
+        Status::Pass,
+        format!(
+            "{} enabled of {} server(s) ready",
+            report.enabled_count, report.server_count
+        ),
+    )
 }
 
 fn check_mux(folder: &Path) -> Check {
@@ -371,7 +458,7 @@ mod tests {
     fn read_only_socket_checks_report_stopped_without_spawning() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("lune");
-        let luned_check = check_luned(&missing);
+        let (luned_check, _) = check_luned(&missing);
         assert_eq!(luned_check.status, Status::Warn, "{luned_check:?}");
         assert!(
             luned_check.detail.contains("not running"),
@@ -448,5 +535,57 @@ mod tests {
         let eza = b"eza - A modern, maintained replacement for ls\nv0.23.5 [+git]\n";
         assert_eq!(version_line(eza).as_deref(), Some("v0.23.5 [+git]"));
         assert_eq!(version_line(b"nightly\n").as_deref(), Some("nightly"));
+    }
+
+    #[test]
+    fn mcp_check_reports_pass_warn_and_fail_without_leaking_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("absent.toml");
+        let empty_env = |_: &str| None;
+
+        let none = check_mcp_with(Some(&missing), &empty_env, None);
+        assert_eq!(none.name, "mcp");
+        assert_eq!(none.status, Status::Pass);
+
+        let config_path = dir.path().join("config.toml");
+        fs::write(
+            &config_path,
+            "[mcp.servers.github]\ncommand = \"npx\"\nenv = { GITHUB_TOKEN = \"${GITHUB_TOKEN}\" }\n",
+        )
+        .expect("write config");
+        let ok_env = |name: &str| (name == "GITHUB_TOKEN").then(|| "ghp_secret_value".to_owned());
+
+        let healthy = check_mcp_with(Some(&config_path), &ok_env, Some(&ok_env));
+        assert_eq!(healthy.status, Status::Pass, "{healthy:?}");
+        assert!(!healthy.detail.contains("ghp_secret_value"));
+
+        let failed = check_mcp_with(Some(&config_path), &empty_env, None);
+        assert_eq!(failed.status, Status::Fail, "{failed:?}");
+        assert!(failed.detail.contains("GITHUB_TOKEN"), "{failed:?}");
+        assert!(failed.detail.contains("export GITHUB_TOKEN"), "{failed:?}");
+
+        let dropped_path = dir.path().join("dropped.toml");
+        fs::write(
+            &dropped_path,
+            "[mcp.servers.github]\ncommand = \"npx\"\nargs = [\"${GITHUB_TOKEN}\"]\n\
+             [mcp.servers.dropped]\nargs = [\"alone\"]\n",
+        )
+        .expect("write config");
+        let both = check_mcp_with(Some(&dropped_path), &empty_env, None);
+        assert_eq!(both.status, Status::Fail, "{both:?}");
+        assert!(both.detail.contains("GITHUB_TOKEN"), "{both:?}");
+        assert!(both.detail.contains("mcp.servers.dropped"), "{both:?}");
+
+        let daemon_drift = check_mcp_with(Some(&config_path), &ok_env, Some(&empty_env));
+        assert_eq!(daemon_drift.status, Status::Fail, "{daemon_drift:?}");
+        assert!(
+            daemon_drift.detail.contains("missing in running luned"),
+            "{daemon_drift:?}"
+        );
+        assert!(!daemon_drift.detail.contains("ghp_secret_value"));
+
+        let warn_only = check_mcp_with(Some(&config_path), &empty_env, Some(&ok_env));
+        assert_eq!(warn_only.status, Status::Warn, "{warn_only:?}");
+        assert!(!warn_only.detail.contains("ghp_secret_value"));
     }
 }

@@ -83,23 +83,27 @@ struct ErrorBanner: View {
 }
 
 struct OfflineMachinesSection: View {
-    let machines: [Machine]
+    let reaches: [MachineReach]
     let staleFooter: String?
 
-    init(machines: [Machine], staleFooter: String? = nil) {
-        self.machines = machines
+    init(reaches: [MachineReach], staleFooter: String? = nil) {
+        self.reaches = reaches
         self.staleFooter = staleFooter
     }
 
+    init(machines: [Machine], staleFooter: String? = nil) {
+        self.init(reaches: machines.map(MachineReach.init), staleFooter: staleFooter)
+    }
+
     var body: some View {
-        let away = machines.filter { !$0.reached.isReached }
+        let away = reaches.filter { !$0.isReached }
         if !away.isEmpty {
             Section {
-                ForEach(away, id: \.name) { machine in
+                ForEach(away, id: \.name) { reach in
                     VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                        Label(machine.name, systemImage: "wifi.exclamationmark")
+                        Label(reach.name, systemImage: "wifi.exclamationmark")
                             .font(Palette.Typography.rowTitle)
-                        ReachWords(reached: machine.reached, via: machine.at.via)
+                        ReachWords(reached: reach.reached, via: reach.via)
                             .font(Palette.Typography.rowSubtitle)
                     }
                 }

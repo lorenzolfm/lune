@@ -63,20 +63,21 @@
     const r = 96, b = r * (1 - 2 * f);
     phase.setAttribute("d", `M0 ${-r}A${r} ${r} 0 0 1 0 ${r}A${Math.abs(b).toFixed(1)} ${r} 0 0 ${b > 0 ? 0 : 1} 0 ${-r}Z`);
   };
-  lights(1384); lit(.2);
+  const rest = () => { lights(1384); lit(.2); };
+  rest();
 
   const still = matchMedia("(prefers-reduced-motion: reduce), (orientation: landscape) and (max-height: 559px)");
-  still.addEventListener("change", () => location.reload());
-  if (!still.matches) {
-    root.classList.add("live");
+  const play = () => {
     const sections = $$("[data-from]").map((el) => ({ el, from: +el.dataset.from, to: +el.dataset.to }));
     const [tree, term, crop, pan] = ["#tree", "#term", "#rows b", "#pan"].map($);
     const panImage = pan.querySelector("img"), typed = $("#typed"), command = typed.textContent;
     const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install");
-    let points = [], veils = [], bar = 0, floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, narrow = false, home = null, queued = false, tint = -1, veil = "";
+    const evening = clock.textContent;
+    const session = new AbortController(), { signal } = session;
+    let points = [], veils = [], bar = 0, floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, width = 0, termWidth = 0, panImageWidth = 0, panImageHeight = 0, panWidth = 0, panHeight = 0, narrow = false, home = null, frame = 0, tint = -1, veil = "";
 
     const measure = () => {
-      view = innerHeight; narrow = innerWidth <= 800; bar = header.offsetHeight;
+      view = innerHeight; width = innerWidth; narrow = width <= 800; bar = header.offsetHeight;
       points = []; veils = [];
       for (const s of sections) {
         s.top = s.el.getBoundingClientRect().top + scrollY;
@@ -95,6 +96,11 @@
       tall = base.height; disc = moon.clientHeight * 96 / 260;
       arrival = install.getBoundingClientRect().top + scrollY - 60;
       home = { x: p.left - base.left, y: p.top - base.top, w: p.width };
+      termWidth = term.offsetWidth;
+      panImageWidth = panImage.offsetWidth;
+      panImageHeight = panImage.offsetHeight;
+      panWidth = pan.clientWidth;
+      panHeight = pan.clientHeight;
       tint = -1; draw();
     };
     const timeAt = (y) => {
@@ -104,7 +110,6 @@
     const only = (list, index) => list.forEach((el, i) => el.classList.toggle("on", i === index));
 
     const draw = () => {
-      queued = false;
       const y = scrollY, t = timeAt(y), at = (i) => span(y, sections[i].top, sections[i].end);
       const [k, part] = between(t);
       skies.forEach((el, i) => { el.style.opacity = i <= k ? 1 : i === k + 1 ? part : 0; });
@@ -138,10 +143,14 @@
       tree.style.clipPath = `inset(0 0 ${100 - 100 * Math.ceil(span(a, .44, .8) * 9) / 9}% 0)`;
 
       const b = at(2), go = ease(span(b, .22, .56));
-      const full = term.offsetWidth, x0 = innerWidth / 2 - full / 2, y0 = view / 2 - full / 1.842 / 2;
-      const size = Math.exp(mix(0, Math.log(home.w / full), go));
-      const travel = (1 - size) / (1 - home.w / full);
-      term.style.transform = `translate(${mix(x0, home.x, travel) - innerWidth / 2}px,${mix(y0, home.y, travel) - view / 2}px) scale(${size})`;
+      const full = termWidth;
+      if (full > 0 && home.w > 0) {
+        const x0 = width / 2 - full / 2, y0 = view / 2 - full / 1.842 / 2;
+        const ratio = home.w / full;
+        const size = Math.exp(mix(0, Math.log(ratio), go));
+        const travel = ratio === 1 ? go : (1 - size) / (1 - ratio);
+        term.style.transform = `translate(${mix(x0, home.x, travel) - width / 2}px,${mix(y0, home.y, travel) - view / 2}px) scale(${size})`;
+      }
       term.style.opacity = 1 - span(b, .55, .57);
       root.classList.toggle("dark", b > .62 && t < 1785);
       const c = ease(span(b, .58, .7));
@@ -153,19 +162,42 @@
 
       const d = at(4), stop = d < .24 ? 0 : d < .47 ? 1 : d < .7 ? 2 : 3;
       only(caps, stop);
-      const W = panImage.offsetWidth, H = panImage.offsetHeight, bw = pan.clientWidth, bh = pan.clientHeight;
-      const fit = Math.min(bw / W, 1), zoom = narrow ? 1.05 : 1.75;
-      const spots = [[0, 0, zoom], [0, .15, zoom], [.58, .345, narrow ? 1.05 : 2.35], [0, 0, narrow ? zoom : fit]];
-      const marks = [[.16, .3], [.4, .53], [.62, .78]];
-      let v = spots[0]; marks.forEach(([from, to], n) => { const e = ease(span(d, from, to)); v = v.map((value, j) => mix(value, spots[n + 1][j], e)); });
-      const px = Math.min(v[0] * W * v[2], Math.max(0, W * v[2] - bw)), py = Math.min(v[1] * H * v[2], Math.max(0, H * v[2] - bh));
-      panImage.style.transform = `translate(${-px}px,${-py}px) scale(${v[2]})`;
+      const W = panImageWidth, H = panImageHeight, bw = panWidth, bh = panHeight;
+      if (W > 0 && H > 0) {
+        const fit = Math.min(bw / W, 1), zoom = narrow ? 1.05 : 1.75;
+        const spots = [[0, 0, zoom], [0, .15, zoom], [.58, .345, narrow ? 1.05 : 2.35], [0, 0, narrow ? zoom : fit]];
+        const marks = [[.16, .3], [.4, .53], [.62, .78]];
+        let v = spots[0]; marks.forEach(([from, to], n) => { const e = ease(span(d, from, to)); v = v.map((value, j) => mix(value, spots[n + 1][j], e)); });
+        const px = Math.min(v[0] * W * v[2], Math.max(0, W * v[2] - bw)), py = Math.min(v[1] * H * v[2], Math.max(0, H * v[2] - bh));
+        panImage.style.transform = `translate(${-px}px,${-py}px) scale(${v[2]})`;
+      }
     };
-    const ask = () => { if (!queued) { queued = true; requestAnimationFrame(draw); } };
-    addEventListener("scroll", ask, { passive: true });
-    addEventListener("resize", measure);
-    addEventListener("load", measure);
-    document.fonts?.ready.then(measure);
+    const ask = () => { frame ||= requestAnimationFrame(() => { frame = 0; draw(); }); };
+
+    root.classList.add("live");
+    addEventListener("scroll", ask, { passive: true, signal });
+    addEventListener("resize", measure, { signal });
+    addEventListener("load", measure, { signal });
+    panImage.addEventListener("load", measure, { signal });
+    document.fonts?.ready.then(() => { if (!signal.aborted) measure(); });
     measure();
-  }
+
+    return () => {
+      session.abort();
+      cancelAnimationFrame(frame);
+      root.classList.remove("live", "lightsky", "under", "dark");
+      for (const el of [...skies, scene, stars, sun, moon, header, tree, term, leave, crop, panImage]) el.removeAttribute("style");
+      for (const el of [...steps, ...caps]) el.classList.remove("on");
+      clock.textContent = evening; typed.textContent = command;
+      rest();
+    };
+  };
+
+  let halt = null;
+  const sync = () => {
+    if (!still.matches) halt ??= play();
+    else if (halt) { halt(); halt = null; }
+  };
+  still.addEventListener("change", sync);
+  sync();
 }

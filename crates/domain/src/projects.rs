@@ -3234,6 +3234,12 @@ impl Projects {
     }
 
     #[must_use]
+    pub fn project_holding(&self, spot: &Spot) -> Option<&Project> {
+        let (project, _) = self.inside(spot)?;
+        self.project_of(project)
+    }
+
+    #[must_use]
     pub fn orchestrator_in(&self, project: ProjectId) -> Option<(WorktreeId, &Terminal)> {
         let project = self.project_of(project)?;
         project.worktrees().find_map(|worktree| {
@@ -3430,7 +3436,8 @@ impl Projects {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File { .. } => {
+            | View::File { .. }
+            | View::Board(_) => {
                 return Err(format!("view {view} cannot show a ship's log"));
             }
         };
@@ -3949,6 +3956,20 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_s_project_is_the_one_that_holds_it_whatever_either_is_named() {
+        let mut projects = Projects::default();
+        let vault = project(&mut projects, "/home/me/Vault");
+        let lune = added(&mut projects, clone_of("/w/lune", &["main"]));
+        let to = project_name("notes");
+        (projects, _) = change(&projects, Change::RenameProject { project: vault, to }).unwrap();
+        let holding = |spot: Spot| projects.project_holding(&spot).map(Project::id);
+        assert_eq!(holding(folder("/home/me/Vault/2026")), Some(vault));
+        assert_eq!(holding(spot_at("/w/lune", "main")), Some(lune));
+        assert_eq!(holding(spot_at("/w/lune", "unopened")), Some(lune));
+        assert_eq!(holding(folder("/w/other")), None);
+    }
+
+    #[test]
     fn projects_never_nest() {
         let mut projects = Projects::default();
         project(&mut projects, "/w/lune");
@@ -4310,7 +4331,7 @@ mod tests {
         assert_eq!(log.id().view(), held);
         assert_eq!(log.folder(), &dir("/w/lune/topic"));
         assert_eq!(parse(&written(&logged)).unwrap(), logged);
-        let earlier = written(&logged).replace("\"version\": 22", "\"version\": 19");
+        let earlier = written(&logged).replace("\"version\": 23", "\"version\": 19");
         assert!(parse(&earlier).unwrap_err().contains("no ship's log"));
         for refused in [held, terminal_view(101).view(), terminal_view(999).view()] {
             assert!(change(&logged, turn(refused)).is_err());
