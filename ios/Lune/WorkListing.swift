@@ -3,6 +3,12 @@ import LunePhone
 
 private let workSearchTermsMax = 64
 
+enum WorkUnavailableState: Equatable {
+    case reaching
+    case offline
+    case removed
+}
+
 struct WorkReachability: Equatable {
     let reach: MachineReach?
 
@@ -21,6 +27,15 @@ struct WorkReachability: Equatable {
 
     var away: AwayMachine? {
         reach?.away
+    }
+
+    var unavailableState: WorkUnavailableState? {
+        switch reach?.reached {
+        case .reached: nil
+        case .reaching: .reaching
+        case .unreached: .offline
+        case nil: .removed
+        }
     }
 
     func visibleError(_ failure: String?) -> String? {

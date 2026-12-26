@@ -108,4 +108,44 @@ struct WorkReachabilityTests {
         let marked = try #require(reloaded.marked)
         #expect(marked.asked == "Tackle #12, !88")
     }
+
+    @Test func mapsReachabilityToUnavailablePlaceholderState() {
+        let machines = [
+            MachineReach(name: "mac", via: "mac", reached: .reached),
+            MachineReach(name: "mini", via: "mini", reached: .reaching),
+            MachineReach(name: "nixos", via: "nixos", reached: offline),
+        ]
+        #expect(reachability(.reached).unavailableState == nil)
+        #expect(reachability(.reaching).unavailableState == .reaching)
+        #expect(reachability(offline).unavailableState == .offline)
+        #expect(WorkReachability(reach: nil).unavailableState == .removed)
+        #expect(WorkReachability(machine: "mac", in: machines).unavailableState == nil)
+        #expect(WorkReachability(machine: "mini", in: machines).unavailableState == .reaching)
+        #expect(WorkReachability(machine: "nixos", in: machines).unavailableState == .offline)
+        #expect(WorkReachability(machine: "gone", in: machines).unavailableState == .removed)
+    }
+
+    @Test func disconnectAfterFailedInitialLoadLeavesPlaceholderEligible() {
+        let afterDisconnect = WorkRequest.failed("GitHub rate limited").disconnected
+        #expect(afterDisconnect == .due)
+        #expect(!afterDisconnect.isLoading)
+        #expect(afterDisconnect.failure == nil)
+
+        let offlineHost = reachability(offline)
+        #expect(offlineHost.visibleError(afterDisconnect.failure) == nil)
+        #expect(offlineHost.unavailableState == .offline)
+
+        let reachingHost = reachability(.reaching)
+        #expect(reachingHost.visibleError(afterDisconnect.failure) == nil)
+        #expect(reachingHost.unavailableState == .reaching)
+
+        let removedHost = WorkReachability(reach: nil)
+        #expect(removedHost.away == nil)
+        #expect(removedHost.visibleError(afterDisconnect.failure) == nil)
+        #expect(removedHost.unavailableState == .removed)
+
+        let onlineHost = reachability(.reached)
+        #expect(onlineHost.visibleError(afterDisconnect.failure) == nil)
+        #expect(onlineHost.unavailableState == nil)
+    }
 }
