@@ -9451,6 +9451,47 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_is_journaled_under_the_title_of_the_poll_that_first_sees_the_pull_request() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let head = "1".repeat(40);
+        let pushed = worker_done(
+            &h,
+            FlowEvent::PushFinished {
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
+                now_secs: 10,
+            },
+        );
+        h.actor.handle_worker_done(pushed, &h.worker_tx);
+        assert_eq!(title_said(&h), None);
+        let viewed = serde_json::json!({
+            "state": "MERGED",
+            "isDraft": false,
+            "url": "https://github.com/lorenzolfm/lune/pull/994",
+            "title": "Put the first thing first",
+            "baseRefName": "main",
+            "headRefName": "feat",
+            "headRefOid": head,
+        });
+        let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
+        let effects = h.actor.registry.change().handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: ops::snapshot_of_pulled(location("feat"), pulled),
+                now_secs: 20,
+            },
+            20,
+        );
+        assert_eq!(
+            alerts_said(effects)[0].about,
+            Alerted::Done(lune_domain::flows::FlowDone::Merged)
+        );
+        let landed = h.actor.noted_landing(wt(1));
+        assert_eq!(landed.title.as_deref(), Some("Put the first thing first"));
+    }
+
+    #[test]
     fn a_flow_waits_while_github_has_a_suite_it_has_not_run_yet() {
         let spec = land_spec();
         let mut h = harnessed(spec.clone());
@@ -9841,6 +9882,7 @@ mod tests {
         let snapshot_at = |head_oid: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feat"),
             url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
+            title: None,
             state: PrState::Open,
             head_oid,
             base_name: "main".to_owned(),
@@ -10046,6 +10088,7 @@ mod tests {
                 snapshot: PrSnapshot {
                     location: location("feat"),
                     url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
+                    title: None,
                     state: PrState::Open,
                     head_oid: peers.remote_feat(),
                     base_name: "main".to_owned(),
@@ -10750,6 +10793,7 @@ mod tests {
         let snap = |id: u64, head: GitOid| PrSnapshot {
             location: location("feat"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),

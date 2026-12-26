@@ -103,6 +103,7 @@ use crate::menu::{
     SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
+use crate::mutes::Within;
 use crate::news::{Dwell, Forgot, News};
 use crate::notices::{Fading, Level, NOTHING_TO_DISMISS, Notices, Standing};
 use crate::peers::Goes;
@@ -543,6 +544,11 @@ impl TerminalPlace {
     #[must_use]
     pub fn listed(&self) -> &Listed {
         self.worktree.project.listed()
+    }
+
+    #[must_use]
+    pub fn worktree(&self) -> WorktreeId {
+        self.worktree.worktree
     }
 
     #[must_use]
@@ -3159,6 +3165,10 @@ pub enum Asked {
         worktree: Option<WorktreeId>,
     },
     ToggleMotion,
+    ToggleMute {
+        on: Machine,
+        within: Within,
+    },
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -5404,6 +5414,11 @@ impl Sidebar {
 
     pub fn whereabouts(&self) -> Option<Here> {
         self.state().whereabouts()
+    }
+
+    #[must_use]
+    pub fn named_within(&self, on: &Machine, within: Within) -> String {
+        self.state().named_within(on, within)
     }
 
     pub fn far_agent(&self) -> Option<&Destination> {
@@ -9662,6 +9677,29 @@ impl SidebarState {
         }
     }
 
+    fn named_within(&self, on: &Machine, within: Within) -> String {
+        let machine = || {
+            on.destination()
+                .map_or_else(|| self.this.clone(), ToString::to_string)
+        };
+        let known = |id: ProjectId| {
+            shelf(&self.shelves, on)
+                .iter()
+                .find(|known| known.project.id() == id)
+        };
+        match within {
+            Within::Machine => machine(),
+            Within::Project(id) => known(id).map_or_else(
+                || format!("a closed project on {}", machine()),
+                |known| known.listed().name().to_string(),
+            ),
+            Within::Worktree(_, id) => self.find_worktree(on, id).map_or_else(
+                || format!("a closed worktree on {}", machine()),
+                |(_, worktree)| worktree.name.as_str().to_owned(),
+            ),
+        }
+    }
+
     fn toggle(&mut self, now: SystemTime) {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
@@ -11808,6 +11846,7 @@ impl SidebarState {
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
             Done::Board { on, worktree } => Asked::Board { on, worktree },
             Done::ToggleMotion => Asked::ToggleMotion,
+            Done::ToggleMute { on, within } => Asked::ToggleMute { on, within },
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
@@ -25586,6 +25625,25 @@ mod tests {
             "a box over the sidebar closes the menu"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn a_mute_from_a_view_s_menu_is_of_that_view_and_not_of_the_lit_row() {
+        let mut sidebar = two_sessions();
+        sit(&mut sidebar, &view_of("older", 10, 1));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(view_of("newer", 20, 1)));
+        let now = moment(160_000);
+        let muted = |project: u64| Asked::ToggleMute {
+            on: Machine::Local,
+            within: Within::Worktree(ProjectId::of(project).unwrap(), tab_of(project, 0)),
+        };
+
+        type_in(&mut sidebar, " n");
+        assert_eq!(sidebar.key(&char('m'), now), muted(20));
+        float_a_menu(&mut sidebar);
+        type_in(&mut sidebar, "n");
+        assert_eq!(sidebar.key(&char('m'), now), muted(10));
     }
 
     #[test]

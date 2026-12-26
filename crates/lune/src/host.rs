@@ -75,7 +75,7 @@ use crate::actions::{
     UP, WINDOW, revives,
 };
 use crate::agents::{self, Kept};
-use crate::alerts::{self, Alerts};
+use crate::alerts::{self, Alerts, MuteNow, MuteToggled};
 use crate::aloud::{self, Aloud, Control};
 use crate::answers::{self, Answer, Colours, DisableThemeChange, EnableThemeChange};
 use crate::ask::{self, Ask, AskId, Keyed};
@@ -116,6 +116,7 @@ use crate::making::Shown;
 use crate::menu::{self, ActivePane, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
 use crate::models::Fetched;
 use crate::moonlight;
+use crate::mutes::{self, Mutes, Within};
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
@@ -514,6 +515,7 @@ pub enum Event {
         control: Control,
     },
     Folds(folds::Update),
+    Mutes(crate::scopes::Update),
     News(Box<news::Update>),
     Agent,
     Work {
@@ -3805,6 +3807,8 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
                 | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
             execute!(io::stdout(), PushKeyboardEnhancementFlags(flags))?;
         }
+        let notifications = luned::notifications::load();
+        let desktop = Desktop::start(&events, luned.clone(), notifications.config.clone());
         let arriving = Arriving {
             start,
             runs_in,
@@ -3814,9 +3818,10 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             theme: luned::theme::load(),
             accessibility: luned::accessibility::load(),
             keys: luned::keys::load(),
+            notifications,
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
-            desktop: Desktop::start(&events, luned.clone()),
+            desktop,
         };
         run_in(
             &mut terminal,
@@ -4019,6 +4024,7 @@ struct Arriving {
     theme: luned::theme::Setting,
     accessibility: luned::accessibility::Setting,
     keys: luned::keys::Setting,
+    notifications: luned::notifications::LoadedNotificationsConfig,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -5576,7 +5582,7 @@ impl Runner {
             }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
-                if let Some(read) = alerts::read(due, luned, &self.events) {
+                if let Some(read) = alerts::read(due, luned, &self.events, app.alerts.config()) {
                     app.apply_at(Event::Alerted(read), now);
                 }
             }
@@ -6717,6 +6723,7 @@ impl App {
             theme,
             accessibility,
             keys,
+            notifications,
             releases,
             graphics,
             desktop,
@@ -6725,6 +6732,10 @@ impl App {
         let folds = Folds::shared(state_folder);
         let folds_watched = (!folds.dirs().is_empty())
             .then(|| folds::watch(&folds, events.to_loop()))
+            .transpose();
+        let mutes = Mutes::shared(state_folder);
+        let mutes_watched = (!mutes.dirs().is_empty())
+            .then(|| mutes::watch(&mutes, events.to_loop()))
             .transpose();
         let news_watched = news::watch(&news, events.to_loop());
         let (agent, agent_unread) = Kept::shared(state_folder);
@@ -6773,11 +6784,26 @@ impl App {
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
+        let mutes_lost = mutes.lost().map(str::to_owned);
+        app.alerts = Alerts::with_config(app.focused, notifications.config, mutes);
+        for why in notifications.warnings {
+            app.sidebar.notify(Level::Warn, why);
+        }
+        if let Some(why) = mutes_lost {
+            app.sidebar.notify(Level::Warn, mutes_unkept(&why));
+        }
         let mut watching = Vec::new();
         match folds_watched {
             Ok(watcher) => watching.extend(watcher),
             Err(error) => {
                 let why = format!("folds made elsewhere show from lune's next start: {error}");
+                app.sidebar.notify(Level::Warn, why);
+            }
+        }
+        match mutes_watched {
+            Ok(watcher) => watching.extend(watcher),
+            Err(error) => {
+                let why = format!("mutes made elsewhere apply from lune's next start: {error}");
                 app.sidebar.notify(Level::Warn, why);
             }
         }
@@ -6938,7 +6964,8 @@ impl App {
                 log::say(&format!("lune dropped a queued effect: {why}"));
             }
             Effect::ReadAlert(due) => {
-                self.apply_at(Event::Alerted(alerts::unread(&due, &why)), now);
+                let read = alerts::unread(&due, &why, self.alerts.config());
+                self.apply_at(Event::Alerted(read), now);
             }
             Effect::Pull { menu, .. } => self.apply_at(
                 Event::Pulled {
@@ -7324,6 +7351,10 @@ fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
 
 fn lost_layout(why: &str) -> String {
     format!("Layout: {why}")
+}
+
+fn mutes_unkept(why: &str) -> String {
+    format!("notification mutes stay only for this run: {why}")
 }
 
 fn gone(projected: &Projected, home: &Home) -> bool {
@@ -8241,6 +8272,11 @@ impl App {
             Event::Folds(update) => {
                 self.sidebar.refold(update, now.system) && self.sidebar_changed()
             }
+            Event::Mutes(update) => {
+                let acts = self.alerts.apply_mutes(update);
+                self.alert(acts);
+                false
+            }
             Event::Alerted(read) => {
                 if self.alerts.read(&read) {
                     self.desktop.post(read.alert);
@@ -8607,11 +8643,9 @@ impl App {
                             &target.finding_id,
                             &filed_result,
                         );
-                        self.desktop.tell(Told::followup_issue(
-                            &repo_label,
-                            &target.finding_id,
-                            &filed_result,
-                        ));
+                        let told =
+                            Told::followup_issue(&repo_label, &target.finding_id, &filed_result);
+                        self.tell_desktop(&Machine::Local, None, told);
                         if let Ok(issue::FiledFollowUp { filed, recorded }) = filed {
                             match recorded {
                                 Ok(()) => {
@@ -8635,7 +8669,7 @@ impl App {
                     }
                     issue::FilingOutcome::Issue(filed) => {
                         self.sidebar.filed(number.get(), &repo_label, &filed);
-                        self.desktop.tell(Told::issue(&repo_label, &filed));
+                        self.tell_desktop(&Machine::Local, None, Told::issue(&repo_label, &filed));
                         match filed {
                             Ok(filed) => {
                                 let _ = self.clip(Clip::Filed(filed));
@@ -9372,6 +9406,39 @@ impl App {
             .alerts
             .focus(self.focused || self.desktop.other_focus() == desktop::OtherFocus::Focused);
         self.alert(acts);
+    }
+
+    fn toggle_mute(&mut self, on: &Machine, within: Within) {
+        let named = self.sidebar.named_within(on, within);
+        let MuteToggled { now, lost, acts } = self.alerts.toggle_mute(on, within);
+        self.alert(acts);
+        let (level, text) = match now {
+            MuteNow::Muted => (Level::Info, format!("muted notifications: {named}")),
+            MuteNow::Unmuted => (Level::Info, format!("unmuted notifications: {named}")),
+            MuteNow::StillSilent(why) => (
+                Level::Warn,
+                format!("unmuted {named}, but it stays silent: {why}"),
+            ),
+        };
+        self.sidebar.notify(level, text);
+        if let Some(why) = lost {
+            self.sidebar.notify(Level::Warn, mutes_unkept(&why));
+        }
+    }
+
+    fn tells_of(&self, on: &Machine, worktree: Option<WorktreeId>) -> bool {
+        let within = worktree
+            .and_then(|worktree| self.projected.holding(on, worktree))
+            .map_or(Within::Machine, |(project, worktree)| {
+                Within::Worktree(project.id, worktree.id)
+            });
+        self.alerts.silenced(on, within).is_none()
+    }
+
+    fn tell_desktop(&self, on: &Machine, worktree: Option<WorktreeId>, told: Told) {
+        if self.tells_of(on, worktree) {
+            self.desktop.tell(told);
+        }
     }
 
     fn alert(&mut self, acts: Vec<alerts::Act>) {
@@ -12626,6 +12693,7 @@ impl App {
                 };
                 self.sidebar.notify(Level::Info, text.to_owned());
             }
+            Asked::ToggleMute { on, within } => self.toggle_mute(&on, within),
             Asked::Talk(asked) => self.open_talk(asked, wall),
             Asked::TalkHandsFree => self.toggle_hands_free(now),
             Asked::TalkInterrupt => match self.sidebar.talk() {
@@ -13128,30 +13196,29 @@ impl App {
         self.flow_states = Some(current);
         let mut reviewed = Vec::new();
         for (key, transition) in transitions {
+            let (on, worktree) = (&key.0, Some(key.1));
             match transition {
                 FlowTransition::Paused {
                     name,
                     badge,
                     detail,
                 } => {
-                    self.desktop
-                        .tell(Told::flow(format!("Flow paused — {name}: {badge}"), detail));
+                    let told = Told::flow(format!("Flow paused — {name}: {badge}"), detail);
+                    self.tell_desktop(on, worktree, told);
                 }
                 FlowTransition::ConfirmMerge { name, detail } => {
                     self.sidebar.notify(
                         Level::Warn,
                         format!("flow {name}: ready to merge, advance to land it"),
                     );
-                    self.desktop
-                        .tell(Told::flow(format!("Flow ready to merge — {name}"), detail));
+                    let told = Told::flow(format!("Flow ready to merge — {name}"), detail);
+                    self.tell_desktop(on, worktree, told);
                 }
                 FlowTransition::Held { name, detail } => {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: held — {detail}"));
-                    self.desktop.tell(Told::flow(
-                        format!("Flow held before land — {name}"),
-                        detail,
-                    ));
+                    let told = Told::flow(format!("Flow held before land — {name}"), detail);
+                    self.tell_desktop(on, worktree, told);
                 }
                 FlowTransition::Merged { name } => {
                     self.sidebar
@@ -13191,10 +13258,8 @@ impl App {
                 any_newly_ready = true;
                 let notice = next.1.notice_text(&row.pr);
                 self.sidebar.notify(Level::Info, notice.clone());
-                self.desktop.tell(Told::flow(
-                    notice,
-                    format!("Open {} to edit and post", row.pr.url()),
-                ));
+                let told = Told::flow(notice, format!("Open {} to edit and post", row.pr.url()));
+                self.tell_desktop(&machine, worktree_id, told);
                 if let Some(worktree_id) = worktree_id {
                     self.last_reviewed_worktree = Some((machine.clone(), worktree_id));
                     newly_ready.push((machine, worktree_id));
@@ -18391,6 +18456,7 @@ mod tests {
                 luned::accessibility::AccessibilityConfig::default(),
             ),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
+            notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -22932,6 +22998,41 @@ mod tests {
     }
 
     #[test]
+    fn a_mute_keeps_every_notification_it_reaches_off_the_desktop_and_an_unmute_says_what_is_left()
+    {
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let on = Machine::Local;
+        let mute = |app: &mut App, within: Within| {
+            let on = Machine::Local;
+            app.follow(Asked::ToggleMute { on, within }, now);
+            let newest = app.sidebar.notices().toasts().next();
+            newest.map(|notice| notice.text().to_owned()).unwrap()
+        };
+        let in_worktree = Within::Worktree(ProjectId::of(1).unwrap(), worktree);
+        assert!(app.tells_of(&on, Some(worktree)) && app.tells_of(&on, None));
+
+        assert_eq!(
+            mute(&mut app, in_worktree),
+            "muted notifications: main",
+            "a toast names the worktree"
+        );
+        assert!(!app.tells_of(&on, Some(worktree)));
+        assert!(app.tells_of(&on, None));
+
+        let _ = mute(&mut app, Within::Machine);
+        assert!(!app.tells_of(&on, None));
+        assert_eq!(
+            mute(&mut app, in_worktree),
+            "unmuted main, but it stays silent: its machine is muted"
+        );
+        let _ = mute(&mut app, Within::Machine);
+        assert!(app.tells_of(&on, Some(worktree)) && app.tells_of(&on, None));
+    }
+
+    #[test]
     fn unfocused_app_or_non_terminal_holder_drops_pane_copies() {
         let (mut app, _inbox, _state) = test_app(80, 24);
         let now = Moment::now();
@@ -25028,7 +25129,7 @@ mod tests {
             ),
             again: false,
         };
-        let fallback = alerts::read(due, None, &runtime.events);
+        let fallback = alerts::read(due, None, &runtime.events, app.alerts.config());
         assert!(
             matches!(fallback, Some(read) if read.number == 1),
             "alerts::read falls back to an unread alert when luned is absent"
@@ -31435,7 +31536,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.handle_at(
             Event::Folds(folds::Update::Delta {
                 observed: crate::state::Observed::LATEST,
-                changes: vec![folds::FoldChange::Sessions {
+                changes: vec![crate::scopes::Change::Sessions {
                     name: folded_name,
                     present: true,
                 }],
@@ -38736,6 +38837,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 luned::accessibility::AccessibilityConfig::default(),
             ),
             keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
+            notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -38795,6 +38897,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 luned::accessibility::AccessibilityConfig::default(),
             ),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
+            notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),

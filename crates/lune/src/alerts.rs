@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -8,14 +9,84 @@ use lune_protocol::program_status::Message;
 use lune_protocol::said::Said;
 use luned::api::Agent;
 use luned::log;
+use luned::notifications::{CategoryMode, NotificationCategory, NotificationsConfig};
 use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, one_line};
 
 use crate::brief;
 use crate::host::{Event, Events, no_service};
 use crate::jobs;
 use crate::machines::Machine;
+use crate::mutes::{Mutes, Toggled, Within};
 use crate::picker::{Here, Seated};
+use crate::scopes;
 use crate::sidebar::{TerminalPlace, ViewPlace};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Silenced {
+    Off,
+    MachineInConfig,
+    Muted(Within),
+}
+
+impl fmt::Display for Silenced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Silenced::Off => "config.toml turns notifications off",
+            Silenced::MachineInConfig => "config.toml mutes the machine",
+            Silenced::Muted(Within::Machine) => "its machine is muted",
+            Silenced::Muted(Within::Project(_)) => "its project is muted",
+            Silenced::Muted(Within::Worktree(..)) => "its worktree is muted",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteNow {
+    Muted,
+    Unmuted,
+    StillSilent(Silenced),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub struct MuteToggled {
+    pub now: MuteNow,
+    pub lost: Option<String>,
+    pub acts: Vec<Act>,
+}
+
+fn silenced(
+    config: &NotificationsConfig,
+    mutes: &Mutes,
+    on: &Machine,
+    within: Within,
+) -> Option<Silenced> {
+    if !config.enabled {
+        return Some(Silenced::Off);
+    }
+    let in_config = match on {
+        Machine::Local => config.muted_machines.here,
+        Machine::Remote(destination) => config.muted_machines.remotes.contains(destination),
+    };
+    if in_config {
+        return Some(Silenced::MachineInConfig);
+    }
+    mutes.silencing(on, within).map(Silenced::Muted)
+}
+
+fn posts(config: &NotificationsConfig, want: &Want, has_message: bool) -> bool {
+    let on = |category| config.mode_for(category) != CategoryMode::Off;
+    match want {
+        Want::Done => on(NotificationCategory::Done),
+        Want::Error => on(NotificationCategory::Error),
+        Want::Wait(Wait::Input) => on(NotificationCategory::Asked),
+        Want::Wait(Wait::Auth) => on(NotificationCategory::Auth),
+        Want::Wait(Wait::Other(_) | Wait::Unsaid) => on(NotificationCategory::Wants),
+        Want::Wait(Wait::Permission) => {
+            on(NotificationCategory::Permission) || (!has_message && on(NotificationCategory::Plan))
+        }
+    }
+}
 
 pub const HELD: Duration = Duration::from_secs(6);
 
@@ -285,13 +356,18 @@ struct Followed {
 }
 
 impl Followed {
+    fn within(&self) -> Within {
+        Within::Worktree(self.place.listed().project(), self.place.worktree())
+    }
+
     fn does(
         &mut self,
         key: &Key,
         doing: Doing,
         now: Instant,
         numbered: &mut u64,
-        focused: bool,
+        quiet: bool,
+        config: &NotificationsConfig,
     ) -> Vec<Act> {
         if self.state.is(&doing) {
             return Vec::new();
@@ -301,12 +377,14 @@ impl Followed {
             acts.push(Act::Close(key.clone()));
         }
         self.state = match (&self.state, doing) {
-            (State::Busy, Doing::Idle) if !focused => {
+            (State::Busy, Doing::Idle) if !quiet && posts(config, &Want::Done, false) => {
                 *numbered += 1;
                 acts.push(Act::Read(self.due(key, *numbered, Want::Done, None, false)));
                 State::Idle(Told::Reading(*numbered))
             }
-            (State::Busy, Doing::Done { message }) if !focused => {
+            (State::Busy, Doing::Done { message })
+                if !quiet && posts(config, &Want::Done, message.is_some()) =>
+            {
                 *numbered += 1;
                 acts.push(Act::Read(self.due(
                     key,
@@ -320,7 +398,9 @@ impl Followed {
                     told: Told::Reading(*numbered),
                 }
             }
-            (_, Doing::Error { message }) if !focused => {
+            (_, Doing::Error { message })
+                if !quiet && posts(config, &Want::Error, message.is_some()) =>
+            {
                 *numbered += 1;
                 acts.push(Act::Read(self.due(
                     key,
@@ -360,12 +440,14 @@ impl Followed {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Alerts {
     followed: HashMap<Key, Followed>,
     listed: HashMap<Machine, HashSet<ProjectId>>,
     numbered: u64,
     focused: bool,
+    config: NotificationsConfig,
+    mutes: Mutes,
 }
 
 impl Alerts {
@@ -374,6 +456,68 @@ impl Alerts {
             focused,
             ..Alerts::default()
         }
+    }
+
+    pub fn with_config(focused: bool, config: NotificationsConfig, mutes: Mutes) -> Alerts {
+        Alerts {
+            focused,
+            config,
+            mutes,
+            ..Alerts::default()
+        }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &NotificationsConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn silenced(&self, on: &Machine, within: Within) -> Option<Silenced> {
+        silenced(&self.config, &self.mutes, on, within)
+    }
+
+    pub fn toggle_mute(&mut self, on: &Machine, within: Within) -> MuteToggled {
+        let Toggled {
+            muted,
+            sharing_lost,
+        } = self.mutes.toggle(on, within);
+        let lost = if sharing_lost {
+            self.mutes.lost().map(str::to_owned)
+        } else {
+            None
+        };
+        let now = match (muted, self.silenced(on, within)) {
+            (true, _) => MuteNow::Muted,
+            (false, None) => MuteNow::Unmuted,
+            (false, Some(still)) => MuteNow::StillSilent(still),
+        };
+        MuteToggled {
+            now,
+            lost,
+            acts: self.close_silenced(),
+        }
+    }
+
+    pub fn apply_mutes(&mut self, update: scopes::Update) -> Vec<Act> {
+        if !self.mutes.apply(update) {
+            return Vec::new();
+        }
+        self.close_silenced()
+    }
+
+    fn close_silenced(&mut self) -> Vec<Act> {
+        let mut acts = Vec::new();
+        for (key, followed) in &mut self.followed {
+            if silenced(&self.config, &self.mutes, &key.on, followed.within()).is_none() {
+                continue;
+            }
+            if followed.state.is_up() {
+                acts.push(Act::Close(key.clone()));
+            }
+            followed.state.down();
+        }
+        acts
     }
 
     pub fn focus(&mut self, focused: bool) -> Vec<Act> {
@@ -434,8 +578,17 @@ impl Alerts {
                     followed.place = place;
                     followed.label = label;
                     followed.transcript = transcript;
-                    let focused = self.focused;
-                    acts.extend(followed.does(&key, doing, now, &mut self.numbered, focused));
+                    let quiet = self.focused
+                        || silenced(&self.config, &self.mutes, &key.on, followed.within())
+                            .is_some();
+                    acts.extend(followed.does(
+                        &key,
+                        doing,
+                        now,
+                        &mut self.numbered,
+                        quiet,
+                        &self.config,
+                    ));
                 } else {
                     let placed = before
                         .as_ref()
@@ -518,6 +671,7 @@ impl Alerts {
     pub fn ticked(&mut self, now: Instant) -> Vec<Act> {
         let mut acts = Vec::new();
         for (key, followed) in &mut self.followed {
+            let within = followed.within();
             let State::Waiting {
                 wait,
                 message,
@@ -533,9 +687,16 @@ impl Alerts {
             if now < at + HELD {
                 continue;
             }
+            let want = Want::Wait(wait.clone());
+            if silenced(&self.config, &self.mutes, &key.on, within).is_some()
+                || !posts(&self.config, &want, message.is_some())
+            {
+                *hold = Hold::Told(Told::Not);
+                continue;
+            }
             self.numbered += 1;
             *hold = Hold::Told(Told::Reading(self.numbered));
-            let (want, message) = (Want::Wait(wait.clone()), message.clone());
+            let message = message.clone();
             acts.push(Act::Read(followed.due(
                 key,
                 self.numbered,
@@ -550,6 +711,7 @@ impl Alerts {
     pub fn again(&mut self) -> Vec<Act> {
         let mut acts = Vec::new();
         for (key, followed) in &mut self.followed {
+            let within = followed.within();
             let (wait, message) = match &mut followed.state {
                 State::Idle(told) | State::Done { told, .. } | State::Error { told, .. } => {
                     *told = Told::Not;
@@ -561,6 +723,13 @@ impl Alerts {
                     hold: Hold::Told(told),
                     ..
                 } if *told == Told::Shown => {
+                    let want = Want::Wait(wait.clone());
+                    if silenced(&self.config, &self.mutes, &key.on, within).is_some()
+                        || !posts(&self.config, &want, message.is_some())
+                    {
+                        *told = Told::Not;
+                        continue;
+                    }
                     self.numbered += 1;
                     *told = Told::Reading(self.numbered);
                     (wait.clone(), message.clone())
@@ -582,10 +751,18 @@ impl Alerts {
         let Some(followed) = self.followed.get_mut(&read.alert.key) else {
             return false;
         };
+        let on = &read.alert.key.on;
+        let blocked = silenced(&self.config, &self.mutes, on, followed.within()).is_some()
+            || self.config.mode_for(read.alert.kind.category()) == CategoryMode::Off;
         match followed.state.told() {
             Some(told) if *told == Told::Reading(read.number) => {
-                *told = Told::Shown;
-                true
+                if blocked {
+                    *told = Told::Not;
+                    false
+                } else {
+                    *told = Told::Shown;
+                    true
+                }
             }
             Some(_) | None => false,
         }
@@ -609,7 +786,22 @@ pub enum Kind {
     Error,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Kind {
+    #[must_use]
+    pub const fn category(self) -> NotificationCategory {
+        match self {
+            Kind::Asked => NotificationCategory::Asked,
+            Kind::Plan => NotificationCategory::Plan,
+            Kind::Permission => NotificationCategory::Permission,
+            Kind::Auth => NotificationCategory::Auth,
+            Kind::Wants => NotificationCategory::Wants,
+            Kind::Done => NotificationCategory::Done,
+            Kind::Error => NotificationCategory::Error,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sound {
     Question,
     Bell,
@@ -625,7 +817,7 @@ pub struct Alert {
 }
 
 impl Alert {
-    pub fn of(due: &Due, end: Option<&TranscriptEnd>) -> Alert {
+    pub fn of(due: &Due, end: Option<&TranscriptEnd>, config: &NotificationsConfig) -> Alert {
         let turn = end.map_or_default(Turn::of);
         let tool = turn.tool.as_ref();
         let message = due.message.as_ref().map(Message::as_str);
@@ -696,10 +888,14 @@ impl Alert {
             Machine::Local => format!("{} — {headline}", due.label),
             Machine::Remote(destination) => format!("{} on {destination} — {headline}", due.label),
         };
-        let sound = match kind {
-            Kind::Asked | Kind::Plan => Some(Sound::Question),
-            Kind::Permission | Kind::Auth | Kind::Wants | Kind::Error => Some(Sound::Bell),
-            Kind::Done => None,
+        let sound = match config.mode_for(kind.category()) {
+            CategoryMode::System => match kind {
+                Kind::Asked | Kind::Plan => Some(Sound::Question),
+                Kind::Permission | Kind::Auth | Kind::Wants | Kind::Error | Kind::Done => {
+                    Some(Sound::Bell)
+                }
+            },
+            CategoryMode::Silent | CategoryMode::Off => None,
         };
         let (key, body) = (due.key.clone(), one_line(&body, BODY_CHARS));
         assert_ne!(title, "");
@@ -721,24 +917,30 @@ pub struct Read {
 }
 
 #[must_use]
-pub fn unread(due: &Due, why: &str) -> Read {
+pub fn unread(due: &Due, why: &str, config: &NotificationsConfig) -> Read {
     log::say(&format!("an alert's transcript was not read: {why}"));
     Read {
         number: due.number,
-        alert: Alert::of(due, None),
+        alert: Alert::of(due, None, config),
     }
 }
 
-pub fn read(due: Due, luned: Option<&Path>, events: &Events) -> Option<Read> {
+pub fn read(
+    due: Due,
+    luned: Option<&Path>,
+    events: &Events,
+    config: &NotificationsConfig,
+) -> Option<Read> {
     if due.transcript.is_some() && luned.is_none() {
-        return Some(unread(&due, &no_service()));
+        return Some(unread(&due, &no_service(), config));
     }
     let slot = match jobs::try_slot() {
         Ok(slot) => slot,
-        Err(busy) => return Some(unread(&due, &busy.to_string())),
+        Err(busy) => return Some(unread(&due, &busy.to_string(), config)),
     };
     let luned = luned.map(Path::to_owned);
-    let fallback = Alert::of(&due, None);
+    let config = config.clone();
+    let fallback = Alert::of(&due, None, &config);
     let number = due.number;
     slot.run_due(
         events,
@@ -766,7 +968,7 @@ pub fn read(due: Due, luned: Option<&Path>, events: &Events) -> Option<Read> {
                     Err(why) => unread(why),
                 }
             });
-            reply.pay(Ok(Alert::of(&due, end.as_ref())));
+            reply.pay(Ok(Alert::of(&due, end.as_ref(), &config)));
         },
     );
     None
@@ -778,6 +980,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use lune_domain::projects::WorktreeId;
     use luned::Destination;
     use luned::api::agent::ReportedStatus;
     use luned::api::blocked_status::Reason as ApiBlockedReason;
@@ -855,10 +1058,14 @@ mod tests {
         acts.iter().filter_map(closed).collect()
     }
 
+    fn alert_of(due: &Due, end: Option<&TranscriptEnd>) -> Alert {
+        Alert::of(due, end, &NotificationsConfig::default())
+    }
+
     fn read(due: &Due) -> Read {
         Read {
             number: due.number,
-            alert: Alert::of(due, None),
+            alert: alert_of(due, None),
         }
     }
 
@@ -1204,7 +1411,7 @@ mod tests {
     #[test]
     fn only_a_wait_sounds() {
         let sound = |want, again| {
-            Alert::of(
+            alert_of(
                 &Due {
                     again,
                     ..due(want, Machine::Local)
@@ -1250,7 +1457,7 @@ mod tests {
             let Act::Read(due) = act else {
                 unreachable!("it only reads")
             };
-            assert!(due.again && Alert::of(due, None).sound.is_none(), "{due:?}");
+            assert!(due.again && alert_of(due, None).sound.is_none(), "{due:?}");
             assert!(alerts.read(&read(due)), "{due:?} goes up");
         }
         assert!(
@@ -1261,7 +1468,7 @@ mod tests {
             alerts.read(&read(&three)),
             "what was on its way up goes up as it was"
         );
-        assert_eq!(Alert::of(&three, None).sound, Some(Sound::Bell));
+        assert_eq!(alert_of(&three, None).sound, Some(Sound::Bell));
         let acts = alerts.again();
         assert_eq!(reads(&acts).len(), 2, "each wait up goes up again");
         shown(&mut alerts, &acts);
@@ -1367,7 +1574,7 @@ mod tests {
             subagent,
         ]);
         let said = |wait, end: Option<&TranscriptEnd>| {
-            let alert = Alert::of(&due(Want::Wait(wait), Machine::Local), end);
+            let alert = alert_of(&due(Want::Wait(wait), Machine::Local), end);
             (alert.kind, alert.title, alert.body)
         };
         let title = |headline| format!("fix the sidebar — {headline}");
@@ -1429,13 +1636,13 @@ mod tests {
             assistant(&json!([{"type": "text", "text": format!("Done:\n\n{long}")}])),
             json!({"type": "system", "subtype": "turn_duration"}),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Remote(nixos())), Some(&said));
+        let alert = alert_of(&due(Want::Done, Machine::Remote(nixos())), Some(&said));
         assert_eq!(alert.title, "fix the sidebar on nixos — done");
         assert!(alert.body.starts_with("Done: word word"), "{}", alert.body);
         assert_eq!(alert.body.chars().count(), BODY_CHARS);
         assert!(alert.body.ends_with('…'));
         assert_eq!(
-            Alert::of(&due(Want::Done, Machine::Local), None).body,
+            alert_of(&due(Want::Done, Machine::Local), None).body,
             "Its turn is over"
         );
     }
@@ -1449,7 +1656,7 @@ mod tests {
                 "args": {"CommandLine": "\"cargo test\"", "toolSummary": "\"Run tests\""}
             }]
         })]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&perm),
         );
@@ -1465,7 +1672,7 @@ mod tests {
                 "args": {"questions": "[{\"question\":\"Which harness?\"}]"}
             }]
         })]);
-        let alert = Alert::of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&ask));
+        let alert = alert_of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&ask));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Asked, "Which harness?")
@@ -1475,7 +1682,7 @@ mod tests {
             json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}),
             json!({"type": "PLANNER_RESPONSE", "content": "All tests pass."}),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&done));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
@@ -1506,7 +1713,7 @@ mod tests {
             result("c1"),
             pi_message(&json!({"role": "assistant", "content": [call("c2", "cargo test")]})),
         ]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&perm),
         );
@@ -1524,7 +1731,7 @@ mod tests {
                 {"type": "text", "text": "All tests pass."}
             ]})),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&done));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
@@ -1568,7 +1775,7 @@ mod tests {
             output("c1"),
             call("c2", "exec_command", r#"{"cmd":"cargo test"}"#),
         ]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&perm),
         );
@@ -1582,7 +1789,7 @@ mod tests {
             "request_user_input",
             r#"{"questions":[{"question":"Keep or drop?"}]}"#,
         )]);
-        let alert = Alert::of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&asked));
+        let alert = alert_of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&asked));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Asked, "Keep or drop?")
@@ -1601,7 +1808,7 @@ mod tests {
                 }
             }),
         ]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&done));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
@@ -1614,14 +1821,14 @@ mod tests {
                 "last_agent_message": "Finished the rollout reader.",
             }
         })]);
-        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&complete));
+        let alert = alert_of(&due(Want::Done, Machine::Local), Some(&complete));
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "Finished the rollout reader.")
         );
 
         let blank_tool = codex_end(&[call("c5", "   ", "{}")]);
-        let alert = Alert::of(
+        let alert = alert_of(
             &due(Want::Wait(Wait::Permission), Machine::Local),
             Some(&blank_tool),
         );
@@ -1643,7 +1850,7 @@ mod tests {
             "tool_calls": [{"name": "   ", "args": {}}]
         })]);
         for blank in [&blank_claude, &blank_pi, &blank_agy] {
-            let alert = Alert::of(
+            let alert = alert_of(
                 &due(Want::Wait(Wait::Permission), Machine::Local),
                 Some(blank),
             );
@@ -1684,7 +1891,7 @@ mod tests {
         let Act::Read(due_done) = &acts[0] else {
             unreachable!()
         };
-        let alert = Alert::of(due_done, None);
+        let alert = alert_of(due_done, None);
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "Fixed the bug.")
@@ -1698,7 +1905,7 @@ mod tests {
         let [Act::Close(_), Act::Read(due_err)] = acts.as_slice() else {
             unreachable!()
         };
-        let alert = Alert::of(due_err, None);
+        let alert = alert_of(due_err, None);
         assert_eq!(
             (
                 alert.kind,
@@ -1724,7 +1931,7 @@ mod tests {
         let Act::Read(due_auth) = &acts[0] else {
             unreachable!()
         };
-        let alert = Alert::of(due_auth, None);
+        let alert = alert_of(due_auth, None);
         assert_eq!(
             (
                 alert.kind,
@@ -1739,5 +1946,158 @@ mod tests {
                 Some(Sound::Bell)
             )
         );
+    }
+
+    fn seated_in(worktree: u64, pid: u32, doing: Doing) -> Seated {
+        Seated {
+            place: TerminalPlace::new_in("work", 10, worktree, pid),
+            ..seated(pid, doing)
+        }
+    }
+
+    fn in_worktree(worktree: u64) -> Within {
+        Within::Worktree(
+            work(),
+            WorktreeId::of(worktree).expect("non-zero worktree id"),
+        )
+    }
+
+    #[test]
+    fn a_mute_closes_what_is_up_and_holds_back_what_comes_only_where_it_reaches() {
+        let now = Instant::now();
+        let mut alerts = Alerts::default();
+        let both = |doing: fn() -> Doing| here(vec![seated(1, doing()), seated_in(2, 2, doing())]);
+        let failed = || Doing::Error { message: None };
+        let ended = || Doing::Done { message: None };
+        assert_eq!(alerts.heard(both(|| Doing::Busy), now), []);
+        let acts = alerts.heard(both(ended), now);
+        assert_eq!(reads(&acts).len(), 2);
+        shown(&mut alerts, &acts);
+
+        let toggled = alerts.toggle_mute(&Machine::Local, in_worktree(1));
+        assert_eq!((toggled.now, &toggled.lost), (MuteNow::Muted, &None));
+        assert_eq!(toggled.acts, [Act::Close(key(1))]);
+
+        let acts = alerts.heard(both(failed), now);
+        assert_eq!(reads(&acts), [(2, Want::Error)]);
+        shown(&mut alerts, &acts);
+
+        let project = Within::Project(work());
+        let toggled = alerts.toggle_mute(&Machine::Local, project);
+        assert_eq!(toggled.now, MuteNow::Muted);
+        assert_eq!(toggled.acts, [Act::Close(key(2))]);
+    }
+
+    #[test]
+    fn an_unmute_says_what_silences_it_still() {
+        let mut alerts = Alerts::default();
+        let (on, one) = (Machine::Local, in_worktree(1));
+        let mut toggled = |within| alerts.toggle_mute(&on, within).now;
+        assert_eq!(toggled(one), MuteNow::Muted);
+        assert_eq!(toggled(one), MuteNow::Unmuted);
+        assert_eq!(toggled(Within::Machine), MuteNow::Muted);
+        assert_eq!(toggled(one), MuteNow::Muted);
+        assert_eq!(
+            toggled(one),
+            MuteNow::StillSilent(Silenced::Muted(Within::Machine))
+        );
+
+        let mut in_config = NotificationsConfig::default();
+        in_config.muted_machines.here = true;
+        let mut alerts = Alerts::with_config(false, in_config, Mutes::default());
+        assert_eq!(alerts.toggle_mute(&on, one).now, MuteNow::Muted);
+        assert_eq!(
+            alerts.toggle_mute(&on, one).now,
+            MuteNow::StillSilent(Silenced::MachineInConfig)
+        );
+    }
+
+    #[test]
+    fn an_alert_whose_transcript_is_read_as_its_worktree_is_muted_stays_down() {
+        let now = Instant::now();
+        let mut alerts = Alerts::default();
+        let _ = alerts.heard(here(vec![seated(1, Doing::Busy)]), now);
+        let acts = alerts.heard(here(vec![seated(1, Doing::Done { message: None })]), now);
+        let [Act::Read(due)] = acts.as_slice() else {
+            panic!("one alert is due: {acts:?}");
+        };
+        let _ = alerts.toggle_mute(&Machine::Local, in_worktree(1));
+        assert!(!alerts.read(&read(due)));
+    }
+
+    #[test]
+    fn config_enabled_muted_machines_and_category_modes_filter_and_override_sounds() {
+        let now = Instant::now();
+        let disabled = NotificationsConfig {
+            enabled: false,
+            ..NotificationsConfig::default()
+        };
+        let mut alerts = Alerts::with_config(false, disabled, Mutes::default());
+        assert_eq!(alerts.heard(here(vec![seated(1, Doing::Busy)]), now), []);
+        assert_eq!(
+            alerts.heard(here(vec![seated(1, Doing::Error { message: None })]), now),
+            []
+        );
+
+        let mut muted_remote = NotificationsConfig::default();
+        muted_remote.muted_machines.remotes.insert(nixos());
+        let mut remote_alerts = Alerts::with_config(false, muted_remote, Mutes::default());
+        let remote = Machine::Remote(nixos());
+        assert_eq!(
+            remote_alerts.heard(
+                vec![(remote.clone(), heard(vec![seated(1, Doing::Busy)]))],
+                now
+            ),
+            []
+        );
+        assert_eq!(
+            remote_alerts.heard(
+                vec![(
+                    remote,
+                    heard(vec![seated(1, Doing::Error { message: None })])
+                )],
+                now
+            ),
+            []
+        );
+
+        let custom = NotificationsConfig {
+            done: CategoryMode::System,
+            permission: CategoryMode::Silent,
+            error: CategoryMode::Off,
+            ..NotificationsConfig::default()
+        };
+        let mut cat_alerts = Alerts::with_config(false, custom.clone(), Mutes::default());
+        assert_eq!(
+            cat_alerts.heard(here(vec![seated(1, Doing::Busy)]), now),
+            []
+        );
+        assert_eq!(
+            cat_alerts.heard(here(vec![seated(1, Doing::Error { message: None })]), now),
+            []
+        );
+        assert_eq!(
+            cat_alerts.heard(here(vec![seated(1, Doing::Busy)]), now),
+            []
+        );
+        let done_acts = cat_alerts.heard(here(vec![seated(1, Doing::Done { message: None })]), now);
+        assert_eq!(reads(&done_acts), [(1, Want::Done)]);
+        let Act::Read(due_done) = &done_acts[0] else {
+            unreachable!()
+        };
+        let done_alert = Alert::of(due_done, None, &custom);
+        assert_eq!(done_alert.sound, Some(Sound::Bell));
+
+        let perm_heard = cat_alerts.heard(here(vec![seated(1, waits(Wait::Permission, 10))]), now);
+        assert_eq!(closes(&perm_heard), [key(1)]);
+        assert_eq!(reads(&perm_heard), []);
+        let perm_acts = cat_alerts.ticked(now + HELD);
+        assert_eq!(reads(&perm_acts), [(1, Want::Wait(Wait::Permission))]);
+        let Act::Read(due_perm) = &perm_acts[0] else {
+            unreachable!()
+        };
+        let perm_alert = Alert::of(due_perm, None, &custom);
+        assert_eq!(perm_alert.kind, Kind::Permission);
+        assert_eq!(perm_alert.sound, None);
     }
 }

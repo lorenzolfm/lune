@@ -3053,6 +3053,7 @@ pub enum Blocker {
 pub struct PrSnapshot {
     pub location: CheckoutLocation,
     pub url: PullPage,
+    pub title: Option<FlowTitle>,
     pub state: PrState,
     pub head_oid: GitOid,
     pub base_name: String,
@@ -3064,6 +3065,13 @@ pub struct PrSnapshot {
 impl PrSnapshot {
     fn matches_checkout(&self, checkout: &LandingCheckout) -> bool {
         self.location == checkout.location && self.head_oid == checkout.head
+    }
+
+    fn named(&self) -> Option<PullNamed> {
+        Some(PullNamed {
+            title: PullTitle::new(self.url.clone(), self.title.clone()?),
+            open: matches!(self.state, PrState::Open | PrState::Draft),
+        })
     }
 }
 
@@ -15594,6 +15602,26 @@ impl FlowRegistry {
         event: FlowEvent,
         now_secs: u64,
     ) -> Vec<FlowEffect> {
+        let named = match &event {
+            FlowEvent::PrSnapshot { snapshot, .. } => snapshot.named(),
+            _ => None,
+        };
+        let effects = self.handle_event(worktree, event, now_secs);
+        if let Some(named) = named
+            && let Some(run) = self.flows.get_mut(&worktree)
+            && run.pull_title().is_none()
+        {
+            run.name_pull(&named);
+        }
+        effects
+    }
+
+    fn handle_event(
+        &mut self,
+        worktree: WorktreeId,
+        event: FlowEvent,
+        now_secs: u64,
+    ) -> Vec<FlowEffect> {
         let Some(phase_before) = self.flows.get(&worktree).map(|run| run.phase.clone()) else {
             return Vec::new();
         };
@@ -16404,6 +16432,7 @@ mod tests {
         PrSnapshot {
             location: location("feature"),
             url: page(),
+            title: None,
             state,
             head_oid: oid(head),
             base_name: "main".to_owned(),
@@ -24002,6 +24031,7 @@ mod tests {
             snapshot: PrSnapshot {
                 location: location("feature"),
                 url: page(),
+                title: None,
                 state: PrState::Open,
                 head_oid: oid('a'),
                 base_name: "main".to_owned(),
@@ -24623,6 +24653,7 @@ mod tests {
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -24792,6 +24823,7 @@ mod tests {
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus, failed: u32| PrSnapshot {
             location: location("feature"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -25090,6 +25122,7 @@ mod tests {
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url: pr_url(id),
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -25186,6 +25219,7 @@ mod tests {
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url,
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),
@@ -25411,6 +25445,7 @@ mod tests {
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
             location: location("feature"),
             url,
+            title: None,
             state: PrState::Open,
             head_oid: head,
             base_name: "main".to_owned(),

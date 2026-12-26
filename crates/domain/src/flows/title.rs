@@ -150,8 +150,12 @@ pub struct PullNamed {
 mod tests {
     use super::*;
     use crate::agent::FlowHarness;
-    use crate::flows::{FlowEntry, FlowMode, FlowRegistry, FlowRun, FlowSpec, PrOpening};
-    use crate::projects::WorktreeId;
+    use crate::flows::{
+        CheckoutLocation, FlowEntry, FlowEvent, FlowMode, FlowRegistry, FlowRun, FlowSpec, GitOid,
+        MergeStateStatus, Mergeable, PrOpening, PrSnapshot, PrState,
+    };
+    use crate::git::{OsDir, ShortBranch};
+    use crate::projects::{Dir, WorktreeId};
 
     const PULL: &str = "https://github.com/o/r/pull/42";
 
@@ -281,6 +285,40 @@ mod tests {
         assert_eq!(
             shown(&registry).as_deref(),
             Some("Cache proofs between runs")
+        );
+    }
+
+    #[test]
+    fn a_poll_names_a_flow_that_goes_by_no_pull_request_and_renames_none() {
+        let mut registry = prompted("Tackle https://github.com/o/r/issues/7");
+        let polled = |registry: &mut FlowRegistry, raw: &str| {
+            let snapshot = PrSnapshot {
+                location: CheckoutLocation {
+                    folder: Dir::parse("/repo/first").unwrap(),
+                    common_dir: OsDir::parse("/repo/.git").unwrap(),
+                    branch: ShortBranch::parse("first").unwrap(),
+                },
+                url: PullPage::parse(PULL).unwrap(),
+                title: Some(title(raw)),
+                state: PrState::Open,
+                head_oid: GitOid::parse(&"1".repeat(40)).unwrap(),
+                base_name: "main".to_owned(),
+                mergeable: Mergeable::Mergeable,
+                merge_state: MergeStateStatus::Clean,
+                checks: None,
+            };
+            let now_secs = 1;
+            let event = FlowEvent::PrSnapshot { snapshot, now_secs };
+            let _ = registry.handle(worktree(), event, now_secs);
+            shown(registry)
+        };
+        let first = Some("Lead with the work".to_owned());
+        assert_eq!(polled(&mut registry, "Lead with the work"), first);
+        assert_eq!(polled(&mut registry, "An older title"), first);
+        assert!(registry.name_pull(worktree(), &pull(PULL, "Lead with the title", true)));
+        assert_eq!(
+            polled(&mut registry, "Lead with the work").as_deref(),
+            Some("Lead with the title")
         );
     }
 
