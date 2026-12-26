@@ -6,11 +6,15 @@ import Testing
 
 @MainActor
 struct MarksTests {
-    @Test func statusDotPreservesTintAndStatus() {
+    @Test func statusDotDefaultsToDecorativeAndKeepsSpokenStatus() {
         let tint = Palette.accent
-        let dot = StatusDot(tint: tint, status: "waiting")
-        #expect(dot.tint == tint)
-        #expect(dot.status == "waiting")
+        let decorative = StatusDot(tint: tint)
+        #expect(decorative.tint == tint)
+        #expect(decorative.status == nil)
+
+        let spoken = StatusDot(tint: tint, status: "waiting")
+        #expect(spoken.tint == tint)
+        #expect(spoken.status == "waiting")
     }
 
     @Test func newBadgeUsesAccentPill() {
