@@ -532,6 +532,8 @@ pub enum Holds {
         worktrees: Vec<Worktree>,
         unopened: Unopened,
     },
+    Scratch(Worktree),
+    Visit(Worktree),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -589,9 +591,26 @@ impl Project {
     #[must_use]
     pub fn worktrees(&self) -> &[Worktree] {
         match &self.holds {
-            Holds::Folder(own) => std::slice::from_ref(own),
+            Holds::Folder(own) | Holds::Scratch(own) | Holds::Visit(own) => {
+                std::slice::from_ref(own)
+            }
             Holds::Clone { worktrees, .. } => worktrees,
         }
+    }
+
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        matches!(self.holds, Holds::Folder(_) | Holds::Clone { .. })
+    }
+
+    #[must_use]
+    pub fn is_scratch(&self) -> bool {
+        matches!(self.holds, Holds::Scratch(_))
+    }
+
+    #[must_use]
+    pub fn is_visit(&self) -> bool {
+        matches!(self.holds, Holds::Visit(_))
     }
 
     pub fn uses(&self) -> impl Iterator<Item = (WorktreeId, Option<Used>)> + '_ {
@@ -1027,6 +1046,8 @@ fn project(project: &api::Project) -> Result<Project, String> {
     let dir = Dir::parse(&project.dir).map_err(|why| format!("project {named}'s folder: {why}"))?;
     let holds = match project.holds.as_ref() {
         Some(api::project::Holds::Folder(own)) => Holds::Folder(worktree(own, 0, named)?),
+        Some(api::project::Holds::Scratch(own)) => Holds::Scratch(worktree(own, 0, named)?),
+        Some(api::project::Holds::Visit(own)) => Holds::Visit(worktree(own, 0, named)?),
         Some(api::project::Holds::Clone(clone)) => {
             let rows = clone
                 .worktrees

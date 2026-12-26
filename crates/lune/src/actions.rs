@@ -392,6 +392,7 @@ actions! {
     Projects,
     FilterProject,
     RenameProject,
+    PromoteScratch,
     CloseProject,
     ShipFromLink,
     FlowStartPrAuto,
@@ -925,6 +926,12 @@ impl Action {
             Action::RenameProject => {
                 sub(Domain::Project, 'r', "Rename…", &["name", "title", "label"])
             }
+            Action::PromoteScratch => sub(
+                Domain::Project,
+                'p',
+                "Make it a project…",
+                &["scratch", "promote", "keep", "save", "project"],
+            ),
             Action::CloseProject => sub(
                 Domain::Project,
                 'd',

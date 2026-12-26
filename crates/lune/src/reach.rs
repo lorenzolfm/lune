@@ -26,13 +26,14 @@ use luned::api::{
     KeepChecksRequest, ListContentsRequest, ListFlowsRequest, ListFlowsResponse,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListQuickCommandsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListSessionsRequest, ListSkillsRequest, ListSkillsResponse, ListWorktreeFilesRequest,
-    NeedDoneRequest, On, OpenTerminalRequest, OpenTerminalResponse, ReadWorktreeFileRequest,
-    RunAutomationNowRequest, SearchSessionsRequest, SendInputRequest, SetReviewHiddenRequest,
-    ShowAutomationRequest, ShowAutomationResponse, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsResponse, UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    ListScratchRequest, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
+    ListWorktreeFilesRequest, NeedDoneRequest, On, OpenTerminalRequest, OpenTerminalResponse,
+    ReadWorktreeFileRequest, RunAutomationNowRequest, SearchSessionsRequest, SendInputRequest,
+    SetReviewHiddenRequest, ShowAutomationRequest, ShowAutomationResponse, StartFlowRequest,
+    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, UpdateAutomationRequest,
+    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request,
+    waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -50,6 +51,7 @@ use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
 use luned::quick_commands::LoadedQuickCommands;
 use luned::rebases::{self, Rebased, Unrebased};
+use luned::repositories::scratch::ScratchFolder;
 use luned::repositories::{
     CloneFolder, Found, FoundGitHub, GITHUB_LIST_PATIENCE, GITHUB_REPOSITORIES_MAX,
     GitHubRepository, REPOSITORIES_MAX, Repository,
@@ -230,6 +232,28 @@ impl Luned {
         })?;
         let on = self.on.destination();
         Ok(github_repositories_of(listed).map_unread(|note| told_by(on, &note)))
+    }
+
+    pub fn scratch_folders(&mut self) -> Result<Vec<ScratchFolder>, String> {
+        let request = ListScratchRequest {
+            on: self.asked_on(),
+        };
+        let listed = self
+            .ask(|daemon, patience| async move { daemon.list_scratch(patience, request).await })?;
+        let mut folders = Vec::with_capacity(listed.folders.len());
+        for folder in listed.folders {
+            if let Ok(path) = Dir::parse(&folder.path) {
+                let modified_at = folder
+                    .modified_at
+                    .and_then(|ts| SystemTime::try_from(ts).ok());
+                folders.push(ScratchFolder {
+                    path,
+                    name: folder.name,
+                    modified_at,
+                });
+            }
+        }
+        Ok(folders)
     }
 
     pub fn contents(&mut self, dir: &Dir) -> Result<String, String> {

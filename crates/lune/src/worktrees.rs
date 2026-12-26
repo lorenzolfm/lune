@@ -19,7 +19,9 @@ use luned::api::change_projects_request::{AddProject, AddWorktree, Change, Close
 use luned::api::change_projects_request::{
     Bring, Join, RenameTerminal, ReviveView, SleepView, WakeView,
 };
-use luned::api::change_projects_request::{CloseView, CloseWorktree, Pull, Start};
+use luned::api::change_projects_request::{
+    CloseView, CloseWorktree, OpenScratch, OpenVisit, Pull, Start,
+};
 use luned::api::change_projects_request::{ReorderProjects, ReorderTerminals, ReorderWorktrees};
 use luned::api::change_projects_response::Made;
 use luned::api::clone_repository_response::Landed as ClonedAnswered;
@@ -27,7 +29,7 @@ use luned::api::make_worktree_response::Landed as Answered;
 use luned::api::projects::Held;
 use luned::api::{
     self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest,
-    NewProjectRequest, On, ReadDiffRequest, Version,
+    NewProjectRequest, On, PromoteScratchRequest, ReadDiffRequest, StartScratchRequest, Version,
 };
 use luned::changes::{Unadded, Unchanged};
 use luned::links::{self, Branch, Unready};
@@ -618,7 +620,7 @@ fn branched_in(path: &Path, holding: &Project, name: &str) -> Result<Landing, Tr
     );
     match holding.holds {
         Holds::Clone { .. } => {}
-        Holds::Folder(_) => {
+        Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => {
             let one = projects::folder_has_one_worktree(&holding.name);
             return Err(Tried::Failed(format!("{name} names no project, and {one}")));
         }
@@ -707,6 +709,23 @@ pub fn made_at(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landin
         name: None,
     });
     landing(path, machine, start)
+}
+
+pub fn open_visit(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landing, String> {
+    let open = Change::OpenVisit(OpenVisit {
+        dir: folder.to_string(),
+        opens: None,
+    });
+    landing(path, machine, open)
+}
+
+pub fn open_scratch(path: &Path, machine: &Machine, dir: &Dir) -> Result<Landing, String> {
+    let open = Change::OpenScratch(OpenScratch {
+        dir: dir.to_string(),
+        name: None,
+        opens: None,
+    });
+    landing(path, machine, open)
 }
 
 pub fn ship_at(path: &Path, folder: &Dir) -> Result<Landing, String> {
@@ -847,6 +866,89 @@ pub fn made_new(
     made.map_err(|unready| match unready {
         Unready::Nowhere(why) | Unready::Failed(why) => {
             format!("no project made at {named}: {why}")
+        }
+        Unready::InDoubt(why) => why,
+    })
+}
+
+pub fn start_scratch(
+    path: &Path,
+    machine: &Machine,
+    prompt: &str,
+    opens: &Opens,
+) -> Result<Landing, String> {
+    let request = StartScratchRequest {
+        on: on(machine),
+        prompt: prompt.to_owned(),
+        opens: Some(opens.to_api()),
+    };
+    let late = |late: String| Unready::InDoubt(format!("{late}, so scratch run may have started"));
+    let asking = async |daemon: &Shared| {
+        let answered = answered_within(
+            daemon::ASKING.waits(),
+            async {
+                daemon
+                    .start_scratch(daemon::ASKING, request)
+                    .await
+                    .map_err(|unasked| unbranched_asked(&unasked))
+            },
+            late,
+        )
+        .await?;
+        WorktreeId::of(answered.worktree)
+            .ok_or_else(|| late(zero("worktree")))
+            .map(Landed::Made)
+            .map(Landing::Worktree)
+    };
+    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
+    made.map_err(|unready| match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => {
+            format!("no scratch run started: {why}")
+        }
+        Unready::InDoubt(why) => why,
+    })
+}
+
+pub fn promote_scratch(
+    path: &Path,
+    machine: &Machine,
+    scratch_dir: &Dir,
+    folder: &NewFolder,
+    opens: &Opens,
+) -> Result<Landing, String> {
+    let request = PromoteScratchRequest {
+        on: on(machine),
+        dir: scratch_dir.to_string(),
+        name: folder.as_str().to_owned(),
+        opens: Some(opens.to_api()),
+    };
+    let named = folder.target();
+    let late = |late: String| Unready::InDoubt(format!("{late}, so {named} may be made"));
+    let asking = async |daemon: &Shared| {
+        let mut answer = daemon
+            .promote_scratch(daemon::ASKING, request)
+            .await
+            .map_err(|unasked| unbranched_asked(&unasked))?;
+        let answered = answered_within(
+            CLONE_PATIENCE,
+            async { answer.message().await.map_err(|status| unbranched(&status)) },
+            late,
+        )
+        .await?;
+        let unsaid = || {
+            luned::log::say("promote_scratch RPC ended with no promoted project");
+            late(plain(WorktreeOp::MissingResult))
+        };
+        let worktree = answered.ok_or_else(unsaid)?.worktree;
+        WorktreeId::of(worktree)
+            .ok_or_else(|| late(zero("worktree")))
+            .map(Landed::Made)
+            .map(Landing::Worktree)
+    };
+    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
+    made.map_err(|unready| match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => {
+            format!("no project promoted to {named}: {why}")
         }
         Unready::InDoubt(why) => why,
     })

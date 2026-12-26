@@ -1027,6 +1027,29 @@ impl Daemon for StandIn {
         ))
     }
 
+    async fn list_scratch(
+        &self,
+        _: Request<api::ListScratchRequest>,
+    ) -> Result<Response<api::ListScratchResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not list scratch"))
+    }
+
+    async fn start_scratch(
+        &self,
+        _: Request<api::StartScratchRequest>,
+    ) -> Result<Response<api::StartScratchResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not start scratch"))
+    }
+
+    type PromoteScratchStream = tokio_stream::Empty<Result<api::PromoteScratchResponse, Status>>;
+
+    async fn promote_scratch(
+        &self,
+        _: Request<api::PromoteScratchRequest>,
+    ) -> Result<Response<Self::PromoteScratchStream>, Status> {
+        Err(Status::unimplemented("StandIn does not promote scratch"))
+    }
+
     async fn watch(&self, _: Request<WatchRequest>) -> Result<Response<api::Host>, Status> {
         Err(Status::unimplemented("Watch is retired"))
     }

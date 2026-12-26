@@ -11,6 +11,7 @@ use crate::zoxide;
 
 mod github;
 mod made;
+pub mod scratch;
 
 pub use github::{
     CLONE_PATIENCE, CloneFolder, DESCRIPTION_CHARS_MAX, FoundGitHub, GITHUB_LIST_PATIENCE,
@@ -20,7 +21,8 @@ pub(crate) use github::{
     CloneError, clone_github, found_github, is_cloning_folder, is_reserved_owned_entry,
 };
 pub use made::NewFolder;
-pub(crate) use made::{Unmade, make_project, new_project};
+pub(crate) use made::{Unmade, make_project, make_promoted_scratch, new_project, promote_scratch};
+pub use scratch::{SCRATCH_FOLDER, ScratchFolder};
 
 pub const OWNED_FOLDER: &str = "lune";
 
@@ -165,7 +167,7 @@ fn owned() -> Result<Owned, String> {
             continue;
         };
         if let Some(name) = entry.file_name().to_str() {
-            if is_cloning_folder(name) {
+            if is_cloning_folder(name) || scratch::is_scratch_folder(name) {
                 continue;
             }
             if is_reserved_owned_entry(name) {

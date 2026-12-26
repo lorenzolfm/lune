@@ -1310,6 +1310,7 @@ enum Typing {
     Machine,
     Branch(WorktreeTarget),
     Rename(Renames),
+    PromoteScratch(Dir),
     FlowPrompt {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -1365,6 +1366,7 @@ impl Typing {
             Typing::Machine => SSH_TITLE,
             Typing::Branch(_) => WORKTREE_TITLE,
             Typing::Rename(_) => RENAME_TITLE,
+            Typing::PromoteScratch(_) => "Make it a project",
             Typing::FlowPrompt { .. } => SHIP_PROMPT_TITLE,
             Typing::FlowStartPrHeld { .. } => "Ship PR (held)",
             Typing::FlowHold { .. } => "Hold before land",
@@ -1379,6 +1381,7 @@ impl Typing {
             Typing::Branch(_) => BRANCH_HINT,
             Typing::Rename(Renames::Terminal(_) | Renames::Worktree(_)) => UNRENAME_HINT,
             Typing::Rename(Renames::Project(_)) => RENAME_HINT,
+            Typing::PromoteScratch(_) => "new project name under ~/lune/",
             Typing::FlowPrompt { .. } => SHIP_PROMPT_HINT,
             Typing::FlowHold { replaces: true, .. } => {
                 "optional reason; a manual hold replaces the current one"
@@ -1395,7 +1398,7 @@ impl Typing {
     fn enter(&self) -> &'static str {
         match self {
             Typing::Machine => "Add",
-            Typing::Branch(_) => "Make",
+            Typing::Branch(_) | Typing::PromoteScratch(_) => "Make",
             Typing::Rename(_) => "Rename",
             Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld { .. } => "Ship",
             Typing::FlowHold { .. } => "Hold",
@@ -1411,6 +1414,7 @@ impl Typing {
             Typing::Machine
             | Typing::Branch(_)
             | Typing::Rename(_)
+            | Typing::PromoteScratch(_)
             | Typing::FlowHold { .. }
             | Typing::FlowAfter(_) => false,
         }
@@ -1425,6 +1429,7 @@ impl Typing {
             Typing::Machine
             | Typing::Branch(_)
             | Typing::Rename(_)
+            | Typing::PromoteScratch(_)
             | Typing::FlowHold { .. }
             | Typing::FlowAfter(_) => None,
         }
@@ -1466,6 +1471,14 @@ impl Typing {
                     Err(why) => Entered::Wrong(why),
                 }
             }
+            Typing::PromoteScratch(dir) => match luned::repositories::NewFolder::parse(typed) {
+                Ok(folder) => Entered::Done(Done::PromoteScratch {
+                    on: on.clone(),
+                    dir,
+                    folder,
+                }),
+                Err(why) => Entered::Wrong(why),
+            },
             Typing::FlowPrompt { worktree, mode } => {
                 let prompt = typed.trim();
                 if prompt.is_empty() {
@@ -1554,6 +1567,22 @@ fn named<N>(typed: &str, parse: fn(&str) -> Result<N, String>) -> Result<Option<
         .filter(|name| !name.is_empty())
         .map(parse)
         .transpose()
+}
+
+fn is_scratch_dir(dir: &Dir) -> bool {
+    let path = std::path::Path::new(dir.as_str());
+    let parent_is_scratch = path
+        .parent()
+        .and_then(std::path::Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        == Some(luned::repositories::scratch::SCRATCH_FOLDER);
+    let grandparent_is_owned = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        == Some(luned::repositories::OWNED_FOLDER);
+    parent_is_scratch && grandparent_is_owned
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2005,6 +2034,11 @@ impl Prompt {
     }
 
     #[must_use]
+    pub fn promote_scratch(dir: Dir) -> Prompt {
+        Prompt::new(Typing::PromoteScratch(dir))
+    }
+
+    #[must_use]
     pub fn launches_agent(&self) -> bool {
         self.typing.launches_agent()
     }
@@ -2291,6 +2325,11 @@ impl Chain {
             }
             Offer::RenameProject(project) => ChainOffer::Chain(Box::new(Chain::Prompt {
                 prompt: Prompt::rename(Renames::Project(project.id())),
+                on: on.clone(),
+                aimed: ChainTarget::Project((*project).clone()),
+            })),
+            Offer::PromoteScratch(project, dir) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::promote_scratch((*dir).clone()),
                 on: on.clone(),
                 aimed: ChainTarget::Project((*project).clone()),
             })),
@@ -2796,6 +2835,7 @@ enum Offer<'t> {
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
     RenameProject(&'t ProjectRow),
+    PromoteScratch(&'t ProjectRow, &'t Dir),
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
@@ -3488,6 +3528,11 @@ impl Context {
             Action::Projects => Offer::Shortcut(Shortcut::Projects),
             Action::FilterProject => Offer::Shortcut(Shortcut::FilterProject),
             Action::RenameProject => Offer::RenameProject(self.project_row()?),
+            Action::PromoteScratch => {
+                let project = self.project_row()?;
+                let dir = self.project_dir()?;
+                is_scratch_dir(dir).then_some(Offer::PromoteScratch(project, dir))?
+            }
             Action::CloseProject => Offer::CloseProject(self.project_row()?.listed()),
             Action::ShipFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Ship,
@@ -4566,6 +4611,11 @@ pub enum Done {
     },
     Ssh(Destination),
     Forget(Destination),
+    PromoteScratch {
+        on: Machine,
+        dir: Dir,
+        folder: luned::repositories::NewFolder,
+    },
     Worktree(Machine, ProjectId, Branch),
     WorktreeAt(Machine, crate::worktrees::Folder, Branch),
     NewWorktreeIn(Machine),
@@ -5831,6 +5881,14 @@ impl InteractiveMenu {
                 InteractiveStage::Typing {
                     keys,
                     prompt: Prompt::rename(Renames::Project(project.id())),
+                },
+                InteractiveWants::Nothing,
+                skills_asked,
+            ),
+            Offer::PromoteScratch(_, dir) => stays(
+                InteractiveStage::Typing {
+                    keys,
+                    prompt: Prompt::promote_scratch(dir.clone()),
                 },
                 InteractiveWants::Nothing,
                 skills_asked,

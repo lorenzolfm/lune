@@ -1230,7 +1230,11 @@ fn project_of(
         worktree.views = kept;
     };
     let holds = match &project.holds {
-        Some(project::Holds::Folder(worktree)) => {
+        Some(
+            project::Holds::Folder(worktree)
+            | project::Holds::Scratch(worktree)
+            | project::Holds::Visit(worktree),
+        ) => {
             let mut worktree = worktree_of(machine, worktree, checkouts, conflicts, noting);
             take_pinned(&mut worktree);
             if project_orchestrator.is_none()

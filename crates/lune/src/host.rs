@@ -253,8 +253,9 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
+#[cfg(test)]
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
-
+#[cfg(test)]
 const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
@@ -320,6 +321,11 @@ pub enum Event {
     OrchestratorStarted {
         on: Machine,
         started: Result<(WorktreeId, ViewId), String>,
+    },
+    WelcomeLoaded {
+        on: Machine,
+        repositories: Vec<luned::repositories::Repository>,
+        scratch: Vec<luned::repositories::scratch::ScratchFolder>,
     },
     Unclosed {
         on: Machine,
@@ -3022,6 +3028,25 @@ enum MakeWorktree {
         on: Machine,
         folder: worktrees::Folder,
     },
+    Visit {
+        on: Machine,
+        folder: worktrees::Folder,
+    },
+    StartScratch {
+        on: Machine,
+        prompt: String,
+        opens: Opens,
+    },
+    OpenScratch {
+        on: Machine,
+        dir: Dir,
+    },
+    PromoteScratch {
+        on: Machine,
+        dir: Dir,
+        folder: NewFolder,
+        opens: Opens,
+    },
     ToResume {
         on: Machine,
         folder: Dir,
@@ -3071,6 +3096,10 @@ impl MakeWorktree {
             MakeWorktree::Branch { .. }
             | MakeWorktree::Add { .. }
             | MakeWorktree::At { .. }
+            | MakeWorktree::Visit { .. }
+            | MakeWorktree::StartScratch { .. }
+            | MakeWorktree::OpenScratch { .. }
+            | MakeWorktree::PromoteScratch { .. }
             | MakeWorktree::ToResume { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
@@ -3134,6 +3163,9 @@ impl QuickCommandJob {
 enum Effect {
     WriteTerminal(TerminalWrite),
     CopyClipboard(String),
+    LoadWelcome {
+        on: Machine,
+    },
     QuickCommand(QuickCommandJob),
     Pull {
         menu: MenuId,
@@ -3689,6 +3721,7 @@ fn wall_secs(wall: SystemTime) -> i128 {
 
 pub struct App {
     pane: Pane,
+    welcome: crate::welcome::Launcher,
     window_move: WindowMove,
     locked: LockedViews,
     homes: home::Homes,
@@ -5319,6 +5352,7 @@ impl Runner {
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
+            Effect::LoadWelcome { on } => self.perform_load_welcome(on),
             Effect::StartOrchestrator { on, target } => {
                 self.perform_start_orchestrator(app, on, target, now);
             }
@@ -6130,6 +6164,39 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
+                MakeWorktree::Visit { on, folder } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::open_visit(&luned, &on, &folder)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::StartScratch { on, prompt, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "scratch");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::start_scratch(&luned, &on, &prompt, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::OpenScratch { on, dir } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "scratch");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::open_scratch(&luned, &on, &dir)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::PromoteScratch {
+                    on,
+                    dir,
+                    folder,
+                    opens,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::promote_scratch(&luned, &on, &dir, &folder, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
                 MakeWorktree::ToResume { on, folder, argv } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
@@ -6518,6 +6585,33 @@ impl Runner {
         }));
     }
 
+    fn perform_load_welcome(&mut self, on: Machine) {
+        let Ok(luned) = self.luned().map(Path::to_owned) else {
+            return;
+        };
+        let Ok(slot) = jobs::try_slot() else {
+            return;
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let mut repositories = Vec::new();
+            let mut scratch = Vec::new();
+            if let Ok(mut client) = Luned::at(&luned, &on, reach::ANSWER) {
+                if let Ok(found) = client.repositories() {
+                    repositories = found.repositories;
+                }
+                if let Ok(folders) = client.scratch_folders() {
+                    scratch = folders;
+                }
+            }
+            events.deliver(Event::WelcomeLoaded {
+                on,
+                repositories,
+                scratch,
+            });
+        }));
+    }
+
     fn perform_wake_view(&mut self, app: &mut App, on: Machine, view: ViewId, now: Moment) {
         let luned = match self.luned() {
             Ok(luned) => luned.to_owned(),
@@ -6708,6 +6802,7 @@ impl App {
         let echo = voiced::Echo::default();
         App {
             pane,
+            welcome: crate::welcome::Launcher::new(),
             window_move: WindowMove::Idle,
             locked: LockedViews::default(),
             homes: home::Homes::default(),
@@ -7293,6 +7388,9 @@ impl App {
             }
             Effect::WakeView { .. } => {
                 self.notice_at(Level::Error, format!("wake: {why}"), now);
+            }
+            Effect::LoadWelcome { .. } => {
+                self.welcome.invalidate();
             }
             Effect::StartOrchestrator { .. } => {
                 self.notice_at(Level::Error, unstarted(&why), now);
@@ -8458,6 +8556,15 @@ impl App {
             Event::Goes(going) => self.goes(going, now.system),
             Event::OrchestratorStarted { on, started } => {
                 self.orchestrator_started(on, started, now);
+                true
+            }
+            Event::WelcomeLoaded {
+                on,
+                repositories,
+                scratch,
+            } => {
+                self.welcome.set_repositories(&on, repositories);
+                self.welcome.set_scratch(&on, scratch);
                 true
             }
             #[cfg(not(target_os = "macos"))]
@@ -10660,6 +10767,7 @@ impl App {
                         || right.showing_board()
                         || right.focused_sleeping().is_some()
                 }) || matches!(self.pane.right(), Some(Right::Making(_)))
+                    || self.pane.right().is_none()
                 {
                     if self.single_key_matches(key.modifiers, false)
                         && key.code == KeyCode::Char(flash::KEY)
@@ -11178,10 +11286,46 @@ impl App {
         Palette { context, agent }
     }
 
+    fn handle_welcome_action(
+        &mut self,
+        action: crate::welcome::WelcomeAction,
+        now: SystemTime,
+    ) -> bool {
+        match action {
+            crate::welcome::WelcomeAction::None => false,
+            crate::welcome::WelcomeAction::Changed => true,
+            crate::welcome::WelcomeAction::StartScratch { on, prompt } => {
+                let opens = self.first_agent();
+                self.make_worktree(MakeWorktree::StartScratch { on, prompt, opens });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenProject { on, place } => {
+                let _ = self.go(&on, &place, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenRepository { on, folder } => {
+                self.make_worktree(MakeWorktree::At { on, folder });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenScratch { on, dir } => {
+                self.make_worktree(MakeWorktree::OpenScratch { on, dir });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+        }
+    }
+
     #[must_use]
     fn key_to_session(&mut self, key: &PressedKey, now: SystemTime) -> bool {
         if self.in_talk() {
             self.hush();
+        }
+        if self.pane.right().is_none() {
+            let listing = self.sidebar.listing();
+            let action = self.welcome.key(key.event(), &listing);
+            return self.handle_welcome_action(action, now);
         }
         if key.code() == KeyCode::Enter
             && key.modifiers().is_empty()
@@ -12522,7 +12666,12 @@ impl App {
                     self.session_mouse(mouse, now);
                     return;
                 }
-                None => return,
+                None => {
+                    let listing = self.sidebar.listing();
+                    let action = self.welcome.mouse(mouse, &listing);
+                    let _ = self.handle_welcome_action(action, now.system);
+                    return;
+                }
             }
         }
         if self.pane.collapsed() {
@@ -12960,6 +13109,25 @@ impl App {
             }
             Asked::NewWorktreeAt { on, folder, branch } => {
                 self.make_worktree(MakeWorktree::BranchedAt { on, folder, branch });
+                self.enter_insert(wall);
+            }
+            Asked::PromoteScratch { on, dir, folder } => {
+                let target = folder.target();
+                let opens = self.first_agent();
+                if self.make_worktree(MakeWorktree::PromoteScratch {
+                    on: on.clone(),
+                    dir,
+                    folder,
+                    opens,
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("promoting scratch to {target}"),
+                        Machine::Remote(destination) => {
+                            format!("promoting scratch to {target} on {destination}")
+                        }
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
                 self.enter_insert(wall);
             }
             Asked::Rename { on, rename } => {
@@ -15404,6 +15572,10 @@ impl App {
                 self.make_worktree(MakeWorktree::At { on, folder });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
+            Picked::Visit { on, folder } => {
+                self.make_worktree(MakeWorktree::Visit { on, folder });
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
             Picked::Clone { on, repository } => {
                 let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::Clone {
@@ -17785,9 +17957,11 @@ impl App {
                 let views_clean = views_clean.take().expect("draw uses views_clean once");
                 match right {
                     Right::Worktree(shown) => {
+                        self.welcome.invalidate();
                         shown.draw(views_clean, hover, kitty_cell_px, shortcuts)
                     }
                     Right::Home(shown) => {
+                        self.welcome.invalidate();
                         let (buffer, views) = views_clean.into_buffer();
                         let home = self.homes.shown_mut(shown);
                         let (home_cadence, home_cursor) =
@@ -17797,14 +17971,12 @@ impl App {
                     }
                     Right::Making(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
-                        match self.sidebar.making(shown.menu) {
-                            Some(making) => {
-                                let frame = SpinnerFrame::at(now.system);
-                                cadence.merge(making.draw(buffer, views, frame));
-                            }
-                            None => {
-                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
-                            }
+                        if let Some(making) = self.sidebar.making(shown.menu) {
+                            let frame = SpinnerFrame::at(now.system);
+                            cadence.merge(making.draw(buffer, views, frame));
+                        } else {
+                            let listing = self.sidebar.listing();
+                            self.welcome.draw(buffer, views, &listing);
                         }
                         let making_cursor =
                             crate::cursor::navigation_on_row(buffer, views, views.y);
@@ -17817,7 +17989,17 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
+                if self.welcome.needs_load() {
+                    self.welcome.mark_loading();
+                    self.queue_effect(Effect::LoadWelcome { on: Machine::Local });
+                    for remote in self.configured_remotes.iter().cloned().collect::<Vec<_>>() {
+                        self.queue_effect(Effect::LoadWelcome {
+                            on: Machine::Remote(remote),
+                        });
+                    }
+                }
+                let listing = self.sidebar.listing();
+                self.welcome.draw(buffer, views, &listing);
                 let empty_cursor = crate::cursor::navigation_on_row(buffer, views, views.y);
                 (empty_cursor, Vec::new())
             });
@@ -18043,6 +18225,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
+#[cfg(test)]
 fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
