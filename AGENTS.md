@@ -72,7 +72,7 @@ No pull request check builds the daemon for macOS or runs the iOS tests, and no 
 - Run `dev ios` on macOS to verify the iOS simulator build locally.
 - Run `dev ci` to inspect `garimpo / all`, and on `main` the release build too.
 - `when.paths` of the `ios` step in `ci.toml` lists what the app is built from. `nix/ios-inputs.nix` takes the crates from the Cargo manifests and holds the other inputs. `dev lint` and the `ci-paths` lint name each path to add to or remove from `ci.toml`. Add a new input that isn't a crate to both files by hand.
-- `ci-paths` checks the paths of the `breaking` step the same way, against `nix/ci-paths.nix`.
+- `ci-paths` checks the paths of the `breaking` step the same way, against `nix/ci-paths.nix`. `dev lint` reads that file from the checkout it runs in, so the hook that all worktrees share holds each one to its own `ci.toml`.
 - A pull request runs `clippy-release` and `clippy-cross-release` only if it changes one of their paths under `[nix.when]` in `ci.toml`: a manifest, a build file, or a file that mentions `debug_assertions`. No other code differs in a release build. `ci-paths` names a file that is missing there. A push to `main` always runs both, and `dev clippy` runs them locally.
 
 ## `lune-comments` Guardrails

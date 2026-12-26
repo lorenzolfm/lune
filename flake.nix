@@ -1042,10 +1042,7 @@
             nextestCheck = nextest.check;
             evaluated = {
               cached = map (check: check.message) (builtins.filter (check: !check.ok) cachedChecksList);
-              ci-paths = import ./nix/ci-paths.nix {
-                root = ./.;
-                iosInputs = import ./nix/ios-inputs.nix { root = ./.; };
-              };
+              ci-paths = import ./nix/ci-paths.nix { root = ./.; };
               code-markdown = codeMarkdownFailures;
               profiles = profileFailuresOfBuilds;
               release-eval = releaseEvalFailures;

@@ -1,5 +1,6 @@
-{ root, iosInputs }:
+{ root }:
 let
+  iosInputs = import ./ios-inputs.nix { inherit root; };
   ci = builtins.fromTOML (builtins.readFile (root + "/ci.toml"));
 
   buildInputs = [

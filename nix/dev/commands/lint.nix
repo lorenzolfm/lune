@@ -56,9 +56,13 @@ in
 
     ci_paths() {
       local failures
+      if [ ! -f nix/ci-paths.nix ]; then
+        echo "dev lint: this checkout has no nix/ci-paths.nix, so the paths in its ci.toml go unchecked" >&2
+        return 0
+      fi
       failures="$(
         nix eval --impure --raw --expr \
-          'let root = /. + builtins.getEnv "PWD"; in builtins.concatStringsSep "\n" (import ${../../ci-paths.nix} { inherit root; iosInputs = import ${../../ios-inputs.nix} { inherit root; }; })'
+          'let root = /. + builtins.getEnv "PWD"; in builtins.concatStringsSep "\n" (import (root + "/nix/ci-paths.nix") { inherit root; })'
       )" || return 1
       [ -z "$failures" ] || {
         printf '%s\n' "$failures" >&2
