@@ -1090,19 +1090,14 @@ impl GitHubClient {
     fn wait_ready<'a>(
         &self,
         state: MutexGuard<'a, BudgetState>,
-        requested: Duration,
-        now: Instant,
-        deadline: Instant,
-        cancellable: bool,
+        wait: Duration,
+        wanted: Option<&Wanted>,
     ) -> MutexGuard<'a, BudgetState> {
         let cancel_slice = Duration::from_millis(50);
-        let mut wait = requested.min(deadline.saturating_duration_since(now));
-        if cancellable {
-            wait = wait.min(cancel_slice);
-        }
+        let slice = wanted.map_or(wait, |_| wait.min(cancel_slice));
         let (next, _) = self
             .ready
-            .wait_timeout(state, wait)
+            .wait_timeout(state, slice)
             .unwrap_or_else(PoisonError::into_inner);
         next
     }
@@ -1141,7 +1136,7 @@ impl GitHubClient {
                         why: format!("waiting out {resource} rate limit backoff"),
                     });
                 }
-                state = self.wait_ready(state, remaining, now, deadline, wanted.is_some());
+                state = self.wait_ready(state, remaining, wanted);
                 continue;
             }
             if state.in_flight >= self.config.concurrent_max {
@@ -1157,13 +1152,10 @@ impl GitHubClient {
                         ),
                     });
                 }
-                state = self.wait_ready(
-                    state,
-                    Duration::from_millis(200),
-                    now,
-                    deadline,
-                    wanted.is_some(),
-                );
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(200));
+                state = self.wait_ready(state, wait, wanted);
                 continue;
             }
             match state.bucket_mut(resource).try_take(cost, now) {
@@ -1185,7 +1177,7 @@ impl GitHubClient {
                             why: format!("local {resource} token bucket empty"),
                         });
                     }
-                    state = self.wait_ready(state, wait_needed, now, deadline, wanted.is_some());
+                    state = self.wait_ready(state, wait_needed, wanted);
                 }
             }
         }
@@ -1256,23 +1248,15 @@ impl GitHubClient {
         }
     }
 
-    fn rest_get_inner(
+    fn rest_get_response(
         &self,
         host: &str,
         path: &str,
+        if_none_match: Option<&str>,
         accept: Option<&str>,
         caller: &str,
         limit: Duration,
-    ) -> Result<Vec<u8>, GitHubError> {
-        let cached = if accept.is_none() {
-            locked(&self.etags)
-                .get(host, path)
-                .map(|(etag, body)| (etag.to_owned(), body.to_vec()))
-        } else {
-            None
-        };
-        let if_none_match = cached.as_ref().map(|(etag, _)| etag.as_str());
-
+    ) -> Result<RawResponse, GitHubError> {
         let _permit = self
             .acquire(Resource::Rest, 1, caller, self.config.acquire_wait_max)
             .map_err(GitHubError::RateLimited)?;
@@ -1287,44 +1271,26 @@ impl GitHubClient {
             .execute(&req, limit)
             .map_err(GitHubError::Failed)?;
 
-        if accept.is_none()
-            && response.status == Some(304)
-            && let Some((_, cached_body)) = cached
-        {
-            self.record_success(Resource::Rest, &response.headers);
-            {
-                let mut state = locked(&self.budget);
-                state.etag_304s = state.etag_304s.saturating_add(1);
+        let not_modified = if_none_match.is_some() && response.status == Some(304);
+        if !not_modified {
+            if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
+                return Err(GitHubError::RateLimited(self.record_rate_limit(
+                    Resource::Rest,
+                    caller,
+                    &response.headers,
+                    why,
+                )));
             }
-            locked(&self.etags).touch(host, path, response.headers.etag);
-            return Ok(cached_body);
-        }
-
-        if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
-            return Err(GitHubError::RateLimited(self.record_rate_limit(
-                Resource::Rest,
-                caller,
-                &response.headers,
-                why,
-            )));
-        }
-
-        if !response.success {
-            let why = response_error_line(&response);
-            return Err(GitHubError::Failed(format!(
-                "gh api --hostname {host} {path}: {why}"
-            )));
+            if !response.success {
+                let why = response_error_line(&response);
+                return Err(GitHubError::Failed(format!(
+                    "gh api --hostname {host} {path}: {why}"
+                )));
+            }
         }
 
         self.record_success(Resource::Rest, &response.headers);
-        if accept.is_none() {
-            if let Some(etag) = response.headers.etag {
-                locked(&self.etags).insert(host, path, etag, response.body.clone());
-            } else if cached.is_some() {
-                locked(&self.etags).remove(host, path);
-            }
-        }
-        Ok(response.body)
+        Ok(response)
     }
 
     pub fn rest_get(
@@ -1334,7 +1300,29 @@ impl GitHubClient {
         caller: &str,
         limit: Duration,
     ) -> Result<Vec<u8>, GitHubError> {
-        self.rest_get_inner(host, path, None, caller, limit)
+        let cached = locked(&self.etags)
+            .get(host, path)
+            .map(|(etag, body)| (etag.to_owned(), body.to_vec()));
+        let if_none_match = cached.as_ref().map(|(etag, _)| etag.as_str());
+        let response = self.rest_get_response(host, path, if_none_match, None, caller, limit)?;
+
+        if response.status == Some(304)
+            && let Some((_, cached_body)) = cached
+        {
+            {
+                let mut state = locked(&self.budget);
+                state.etag_304s = state.etag_304s.saturating_add(1);
+            }
+            locked(&self.etags).touch(host, path, response.headers.etag);
+            return Ok(cached_body);
+        }
+
+        if let Some(etag) = response.headers.etag {
+            locked(&self.etags).insert(host, path, etag, response.body.clone());
+        } else if cached.is_some() {
+            locked(&self.etags).remove(host, path);
+        }
+        Ok(response.body)
     }
 
     pub fn rest_get_with_accept(
@@ -1345,7 +1333,8 @@ impl GitHubClient {
         caller: &str,
         limit: Duration,
     ) -> Result<Vec<u8>, GitHubError> {
-        self.rest_get_inner(host, path, Some(accept), caller, limit)
+        self.rest_get_response(host, path, None, Some(accept), caller, limit)
+            .map(|response| response.body)
     }
 
     fn fetch_batch(
