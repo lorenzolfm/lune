@@ -46,18 +46,34 @@ private enum Resolution {
     case done
 }
 
+enum AgentRowDestination: Hashable {
+    case summary(TerminalKey)
+    case terminal(TerminalPlace)
+
+    init?(_ agent: Agent) {
+        if let terminal = agent.seatedTerminal {
+            self = .summary(terminal)
+        } else if let terminal = agent.terminal {
+            self = .terminal(TerminalPlace(terminal: terminal, title: agent.headline))
+        } else {
+            return nil
+        }
+    }
+
+    var terminalDestination: InboxTerminalDestination {
+        switch self {
+        case .summary(let terminal): .session(terminal)
+        case .terminal(let place): .terminal(place)
+        }
+    }
+}
+
 enum InboxTerminalDestination: Hashable {
     case session(TerminalKey)
     case terminal(TerminalPlace)
 
     static func forAgent(_ agent: Agent) -> Self? {
-        if let terminal = agent.seatedTerminal {
-            return .session(terminal)
-        }
-        if let terminal = agent.terminal {
-            return .terminal(TerminalPlace(terminal: terminal, title: agent.headline))
-        }
-        return nil
+        AgentRowDestination(agent)?.terminalDestination
     }
 
     static func forNeed(_ need: Need, title: String, in index: IndexedModel?) -> Self? {
@@ -66,6 +82,32 @@ enum InboxTerminalDestination: Hashable {
             return .session(terminal)
         }
         return .terminal(TerminalPlace(terminal: terminal, title: title))
+    }
+}
+
+struct AgentRowLink<Label: View>: View {
+    let destination: AgentRowDestination?
+    let label: () -> Label
+
+    init(agent: Agent, @ViewBuilder label: @escaping () -> Label) {
+        destination = AgentRowDestination(agent)
+        self.label = label
+    }
+
+    init(destination: AgentRowDestination?, @ViewBuilder label: @escaping () -> Label) {
+        self.destination = destination
+        self.label = label
+    }
+
+    var body: some View {
+        switch destination {
+        case .summary(let terminal):
+            NavigationLink(value: terminal, label: label)
+        case .terminal(let place):
+            NavigationLink(value: place, label: label)
+        case nil:
+            label()
+        }
     }
 }
 
@@ -223,13 +265,10 @@ struct AgentRow: View {
     let onAsk: (AskPlace) -> Void
 
     var body: some View {
-        let terminalDestination = InboxTerminalDestination.forAgent(agent)
-        Group {
-            if let terminal = agent.seatedTerminal {
-                NavigationLink(value: terminal) { row }
-            } else {
-                row
-            }
+        let destination = AgentRowDestination(agent)
+        let terminalDestination = destination?.terminalDestination
+        AgentRowLink(destination: destination) {
+            row
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if let terminalDestination {
