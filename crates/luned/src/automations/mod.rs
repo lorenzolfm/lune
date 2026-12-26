@@ -189,18 +189,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-enum PendingTick {
-    RunNow {
-        id: String,
-        next_run: Option<SystemTime>,
-    },
-    Missed {
-        id: String,
-        scheduled_for: SystemTime,
-        next_run: Option<SystemTime>,
-    },
-}
-
 struct Actor {
     core: SyncSender<core::Command>,
     self_tx: SyncSender<Command>,
@@ -603,7 +591,7 @@ impl Actor {
         let job = self.store.jobs().get(&id).cloned().ok_or_else(|| {
             AutomationError::Precondition(format!("automation `{target}` not found"))
         })?;
-        let run_id = self.next_run_id(time_to_millis(now));
+        let run_id = next_run_id(&mut self.next_seq, time_to_millis(now));
         if spawn_async {
             let running = running(&job, RunTrigger::Manual, run_id.clone(), now);
             let run = running.to_api(&job.timezone);
@@ -691,8 +679,11 @@ impl Actor {
             self.push_summaries();
         }
         assert!(self.store.jobs().len() <= JOBS_MAX);
-        let mut due = Vec::new();
-        for (id, job) in self.store.jobs() {
+        let mut to_spawn = Vec::new();
+        let mut missed_runs = Vec::new();
+        let now_millis = time_to_millis(now);
+
+        for (id, job) in self.store.jobs_mut() {
             if job.paused || self.in_flight.contains_key(id) {
                 continue;
             }
@@ -705,93 +696,58 @@ impl Actor {
             ) {
                 DueDecision::NotDue => {}
                 DueDecision::RunNow { next_run, .. } => {
-                    due.push(PendingTick::RunNow {
-                        id: id.clone(),
-                        next_run,
-                    });
+                    let run_id = next_run_id(&mut self.next_seq, now_millis);
+                    to_spawn.push((job.clone(), run_id));
+                    job.next_run_at_millis = next_run.map(time_to_millis);
+                    job.updated_at_millis = now_millis.max(job.updated_at_millis);
                 }
                 DueDecision::Missed {
                     scheduled_for,
                     next_run,
                 } => {
-                    due.push(PendingTick::Missed {
-                        id: id.clone(),
-                        scheduled_for,
-                        next_run,
-                    });
-                }
-            }
-        }
-
-        let mut jobs_dirty = false;
-        let mut runs_dirty = false;
-        let mut to_spawn = Vec::new();
-        let now_millis = time_to_millis(now);
-
-        for pending in due {
-            match pending {
-                PendingTick::RunNow { id, next_run } => {
-                    let run_id = self.next_run_id(now_millis);
-                    if let Some(stored) = self.store.jobs_mut().get_mut(&id) {
-                        let job = stored.clone();
-                        stored.next_run_at_millis = next_run.map(time_to_millis);
-                        stored.updated_at_millis = now_millis.max(stored.updated_at_millis);
-                        to_spawn.push((job, run_id));
-                        jobs_dirty = true;
-                    }
-                }
-                PendingTick::Missed {
-                    id,
-                    scheduled_for,
-                    next_run,
-                } => {
-                    let run_id = self.next_run_id(now_millis);
                     let started_millis = time_to_millis(scheduled_for);
                     let finished_millis = now_millis.max(started_millis);
-                    if let Some(stored) = self.store.jobs_mut().get_mut(&id) {
-                        let missed_run = StoredRun {
-                            id: run_id,
-                            job_id: stored.id.clone(),
-                            job_name: stored.name.clone(),
-                            trigger: RunTrigger::Scheduled,
-                            status: RunStatus::SkippedMissed,
-                            started_at_millis: started_millis,
-                            finished_at_millis: Some(finished_millis),
-                            summary: None,
-                            error: Some(format!(
-                                "missed scheduled slot outside {}m grace window",
-                                stored.missed_run_grace_minutes
-                            )),
-                            precheck_exit_code: None,
-                        };
-                        stored.next_run_at_millis = next_run.map(time_to_millis);
-                        stored.last_run_at_millis = Some(finished_millis);
-                        stored.last_run_status = RunStatus::SkippedMissed;
-                        stored.updated_at_millis = finished_millis.max(stored.updated_at_millis);
-                        let project = stored.project.clone();
-                        let name = stored.name.clone();
-                        self.store.push_run(missed_run);
-                        jobs_dirty = true;
-                        runs_dirty = true;
-                        note_event(
-                            Kind::AutomationRunFinished,
-                            &project,
-                            &name,
-                            RunStatus::SkippedMissed.as_str(),
-                        );
-                    }
+                    missed_runs.push(StoredRun {
+                        id: next_run_id(&mut self.next_seq, now_millis),
+                        job_id: job.id.clone(),
+                        job_name: job.name.clone(),
+                        trigger: RunTrigger::Scheduled,
+                        status: RunStatus::SkippedMissed,
+                        started_at_millis: started_millis,
+                        finished_at_millis: Some(finished_millis),
+                        summary: None,
+                        error: Some(format!(
+                            "missed scheduled slot outside {}m grace window",
+                            job.missed_run_grace_minutes
+                        )),
+                        precheck_exit_code: None,
+                    });
+                    job.next_run_at_millis = next_run.map(time_to_millis);
+                    job.last_run_at_millis = Some(finished_millis);
+                    job.last_run_status = RunStatus::SkippedMissed;
+                    job.updated_at_millis = finished_millis.max(job.updated_at_millis);
+                    note_event(
+                        Kind::AutomationRunFinished,
+                        &job.project,
+                        &job.name,
+                        RunStatus::SkippedMissed.as_str(),
+                    );
                 }
             }
         }
 
-        if jobs_dirty {
+        let any_missed = !missed_runs.is_empty();
+        let any_due = any_missed || !to_spawn.is_empty();
+        for run in missed_runs {
+            self.store.push_run(run);
+        }
+        if any_due {
             self.persist_jobs();
         }
-        if runs_dirty {
+        if any_missed {
             self.persist_runs();
         }
 
-        let spawned_any = !to_spawn.is_empty();
         for (job, run_id) in to_spawn {
             note_event(
                 Kind::AutomationRunStarted,
@@ -809,7 +765,7 @@ impl Actor {
                 self.finish_run(outcome);
             }
         }
-        if jobs_dirty || runs_dirty || (spawned_any && spawn_async) {
+        if any_due {
             self.push_summaries();
         }
         self.troubles.done();
@@ -903,12 +859,6 @@ impl Actor {
         unreachable!("job count is strictly less than JOBS_MAX before creating a job");
     }
 
-    fn next_run_id(&mut self, now_millis: u64) -> String {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        format!("run-{now_millis:x}-{seq}")
-    }
-
     fn persist_jobs(&mut self) {
         if let Err(why) = self.store.save_jobs() {
             self.troubles
@@ -971,6 +921,12 @@ impl Actor {
             }
         }
     }
+}
+
+fn next_run_id(next_seq: &mut u64, now_millis: u64) -> String {
+    let seq = *next_seq;
+    *next_seq = seq.saturating_add(1);
+    format!("run-{now_millis:x}-{seq}")
 }
 
 fn running(job: &StoredJob, trigger: RunTrigger, id: String, started_at: SystemTime) -> StoredRun {
@@ -1638,7 +1594,7 @@ mod tests {
         let (mut actor, _core_rx) = test_actor();
         let dir = tempfile::tempdir().unwrap();
         let created_at = utc_time(2026, 3, 10, 8, 0, 0);
-        let created = actor
+        let _ = actor
             .create(
                 CreateSpec {
                     name: "idle-job".to_owned(),
@@ -1661,36 +1617,17 @@ mod tests {
                 },
                 created_at,
             )
-            .unwrap()
-            .job
             .unwrap();
 
         let seq_before = actor.next_seq;
-        let stored_before = actor.store.jobs().get(&created.id).unwrap().clone();
+        let jobs_before = actor.store.jobs().clone();
 
         actor.tick_at(utc_time(2026, 3, 10, 8, 59, 59), false);
 
         assert_eq!(actor.next_seq, seq_before);
         assert!(actor.in_flight.is_empty());
         assert!(actor.store.all_runs().is_empty());
-        assert_eq!(
-            actor
-                .store
-                .jobs()
-                .get(&created.id)
-                .unwrap()
-                .next_run_at_millis,
-            stored_before.next_run_at_millis
-        );
-        assert_eq!(
-            actor
-                .store
-                .jobs()
-                .get(&created.id)
-                .unwrap()
-                .updated_at_millis,
-            stored_before.updated_at_millis
-        );
+        assert_eq!(actor.store.jobs(), &jobs_before);
     }
 
     #[test]
@@ -1699,7 +1636,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let created_at = utc_time(2026, 3, 10, 8, 0, 0);
 
-        let paused_job = actor
+        let _ = actor
             .create(
                 CreateSpec {
                     name: "paused-job".to_owned(),
@@ -1722,8 +1659,6 @@ mod tests {
                 },
                 created_at,
             )
-            .unwrap()
-            .job
             .unwrap();
 
         let in_flight_job = actor
@@ -1764,41 +1699,13 @@ mod tests {
             .in_flight
             .insert(in_flight_job.id.clone(), in_flight_run);
         let seq_before = actor.next_seq;
-        let paused_next_before = actor
-            .store
-            .jobs()
-            .get(&paused_job.id)
-            .unwrap()
-            .next_run_at_millis;
-        let in_flight_next_before = actor
-            .store
-            .jobs()
-            .get(&in_flight_job.id)
-            .unwrap()
-            .next_run_at_millis;
+        let jobs_before = actor.store.jobs().clone();
 
         actor.tick_at(utc_time(2026, 3, 10, 9, 30, 0), false);
 
         assert_eq!(actor.next_seq, seq_before);
         assert!(actor.store.all_runs().is_empty());
-        assert_eq!(
-            actor
-                .store
-                .jobs()
-                .get(&paused_job.id)
-                .unwrap()
-                .next_run_at_millis,
-            paused_next_before
-        );
-        assert_eq!(
-            actor
-                .store
-                .jobs()
-                .get(&in_flight_job.id)
-                .unwrap()
-                .next_run_at_millis,
-            in_flight_next_before
-        );
+        assert_eq!(actor.store.jobs(), &jobs_before);
     }
 
     #[test]
