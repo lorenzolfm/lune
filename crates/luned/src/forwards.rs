@@ -16,7 +16,7 @@ use lune_protocol::forwards::{
     TUNNEL_CONNECTIONS_MAX, TUNNEL_PENDING_FRAMES_MAX, TUNNEL_WINDOW_REFILL_FRAMES,
 };
 use lune_protocol::said::Said;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc, oneshot};
@@ -657,7 +657,7 @@ enum RemoteClose {
 }
 
 struct ActiveClientHandles {
-    from_remote: mpsc::Receiver<ClientInput>,
+    from_remote: mpsc::Receiver<TcpWriterInput>,
     remote_close: oneshot::Receiver<RemoteClose>,
     send_window: Arc<SendWindow>,
 }
@@ -667,7 +667,7 @@ enum ClientConnection {
         opened: oneshot::Sender<Result<ActiveClientHandles, String>>,
     },
     Open {
-        input: mpsc::Sender<ClientInput>,
+        input: mpsc::Sender<TcpWriterInput>,
         remote_close: oneshot::Sender<RemoteClose>,
         send_window: Arc<SendWindow>,
     },
@@ -706,25 +706,25 @@ impl ClientConnection {
     }
 }
 
-enum ClientInput {
+enum TcpWriterInput {
     Data(TunnelChunk),
     HalfClose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ClientWriterEnd {
-    RemoteHalfClosed,
-    RemoteClosed,
-    LocalWriteFailed(String),
+enum TcpWriterEnd {
+    PeerHalfClosed,
+    PeerClosed,
+    WriteFailed(String),
 }
 
-enum ClientWriterTask {
-    Running(AbortOnDrop<ClientWriterEnd>),
+enum TcpWriterTask {
+    Running(AbortOnDrop<TcpWriterEnd>),
     Finished,
 }
 
-impl ClientWriterTask {
-    async fn finished(&mut self) -> Result<ClientWriterEnd, JoinError> {
+impl TcpWriterTask {
+    async fn finished(&mut self) -> Result<TcpWriterEnd, JoinError> {
         match self {
             Self::Running(handle) => {
                 let result = handle.await;
@@ -735,11 +735,82 @@ impl ClientWriterTask {
         }
     }
 
-    async fn drain(self) -> Option<Result<ClientWriterEnd, JoinError>> {
+    async fn drain(self) -> Option<Result<TcpWriterEnd, JoinError>> {
         match self {
             Self::Running(handle) => Some(handle.await),
             Self::Finished => None,
         }
+    }
+
+    fn abort(&mut self) {
+        *self = Self::Finished;
+    }
+}
+
+struct TcpWriterPipeline<W, T, F> {
+    tcp_write: W,
+    from_peer: mpsc::Receiver<TcpWriterInput>,
+    to_peer: TunnelSender<T>,
+    window_update: F,
+    shutdown_context: String,
+}
+
+impl<W, T, F> TcpWriterPipeline<W, T, F>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+    T: Send + 'static,
+    F: Fn(WindowCredit) -> T + Send + 'static,
+{
+    fn start(self) -> TcpWriterTask {
+        TcpWriterTask::Running(AbortOnDrop::new(tokio::spawn(self.run())))
+    }
+
+    async fn run(self) -> TcpWriterEnd {
+        let Self {
+            mut tcp_write,
+            mut from_peer,
+            to_peer,
+            window_update,
+            shutdown_context,
+        } = self;
+        let mut consumed_frames: usize = 0;
+        let end = loop {
+            assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
+            let Some(input) = from_peer.recv().await else {
+                break TcpWriterEnd::PeerClosed;
+            };
+            match input {
+                TcpWriterInput::Data(chunk) => {
+                    if let Err(error) = tcp_write.write_all(&chunk.into_bytes()).await {
+                        break TcpWriterEnd::WriteFailed(format!("write failed: {error}"));
+                    }
+                    consumed_frames += 1;
+                    if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
+                        let credit = WindowCredit::from_consumed(consumed_frames);
+                        if !to_peer.send_data(window_update(credit)).await {
+                            break TcpWriterEnd::PeerClosed;
+                        }
+                        consumed_frames = 0;
+                    }
+                }
+                TcpWriterInput::HalfClose => {
+                    if let Err(error) = tcp_write.shutdown().await {
+                        break TcpWriterEnd::WriteFailed(format!("shutdown failed: {error}"));
+                    }
+                    break TcpWriterEnd::PeerHalfClosed;
+                }
+            }
+        };
+        if matches!(end, TcpWriterEnd::PeerClosed)
+            && let Err(error) = tcp_write.shutdown().await
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotConnected | ErrorKind::BrokenPipe
+            )
+        {
+            log::say(&format!("{shutdown_context}: shutdown: {error}"));
+        }
+        end
     }
 }
 
@@ -1827,7 +1898,7 @@ async fn proxy_local_connection(
         return Err("tunnel stream closed before open".to_owned());
     }
     let ActiveClientHandles {
-        mut from_remote,
+        from_remote,
         mut remote_close,
         send_window,
     } = match timeout(TUNNEL_OPEN_TIMEOUT, opened_rx).await {
@@ -1849,58 +1920,17 @@ async fn proxy_local_connection(
             "{destination}:{remote_port}: set_nodelay: {error}"
         ));
     }
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let (mut tcp_read, tcp_write) = stream.into_split();
     let to_remote = tunnel.to_remote.clone();
-    let to_remote_for_writer = tunnel.to_remote.clone();
     let writer_context = format!("{destination}:{remote_port} writer");
-    let writer_shutdown_context = writer_context.clone();
-    let mut write_task = ClientWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move {
-        let mut consumed_frames: usize = 0;
-        let end = loop {
-            assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
-            let Some(input) = from_remote.recv().await else {
-                break ClientWriterEnd::RemoteClosed;
-            };
-            match input {
-                ClientInput::Data(chunk) => {
-                    if let Err(error) = tcp_write.write_all(&chunk.into_bytes()).await {
-                        break ClientWriterEnd::LocalWriteFailed(format!(
-                            "local write failed: {error}"
-                        ));
-                    }
-                    consumed_frames += 1;
-                    if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
-                        let credit = WindowCredit::from_consumed(consumed_frames);
-                        if !to_remote_for_writer
-                            .send_data(client_window_update(connection_id, credit))
-                            .await
-                        {
-                            break ClientWriterEnd::RemoteClosed;
-                        }
-                        consumed_frames = 0;
-                    }
-                }
-                ClientInput::HalfClose => {
-                    if let Err(error) = tcp_write.shutdown().await {
-                        break ClientWriterEnd::LocalWriteFailed(format!(
-                            "local shutdown failed: {error}"
-                        ));
-                    }
-                    break ClientWriterEnd::RemoteHalfClosed;
-                }
-            }
-        };
-        if matches!(end, ClientWriterEnd::RemoteClosed)
-            && let Err(error) = tcp_write.shutdown().await
-            && !matches!(
-                error.kind(),
-                ErrorKind::NotConnected | ErrorKind::BrokenPipe
-            )
-        {
-            log::say(&format!("{writer_shutdown_context}: shutdown: {error}"));
-        }
-        end
-    })));
+    let mut write_task = TcpWriterPipeline {
+        tcp_write,
+        from_peer: from_remote,
+        to_peer: to_remote.clone(),
+        window_update: move |credit| client_window_update(connection_id, credit),
+        shutdown_context: writer_context.clone(),
+    }
+    .start();
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     let loop_end = loop {
@@ -2015,7 +2045,7 @@ async fn proxy_local_connection(
             drain_after_remote_close(&writer_context, write_task).await
         }
         ClientReadLoopEnd::LocalHalfClosed => {
-            if matches!(write_task, ClientWriterTask::Finished) {
+            if matches!(write_task, TcpWriterTask::Finished) {
                 guard.mark_closed();
                 return Ok(());
             }
@@ -2051,16 +2081,13 @@ async fn proxy_local_connection(
     }
 }
 
-async fn drain_after_remote_close(
-    context: &str,
-    write_task: ClientWriterTask,
-) -> Result<(), String> {
+async fn drain_after_remote_close(context: &str, write_task: TcpWriterTask) -> Result<(), String> {
     let Some(joined) = write_task.drain().await else {
         return Ok(());
     };
-    match check_client_writer_join(context, joined) {
-        ClientWriterEnd::RemoteHalfClosed | ClientWriterEnd::RemoteClosed => Ok(()),
-        ClientWriterEnd::LocalWriteFailed(why) => Err(why),
+    match check_writer_join(context, joined) {
+        TcpWriterEnd::PeerHalfClosed | TcpWriterEnd::PeerClosed => Ok(()),
+        TcpWriterEnd::WriteFailed(why) => Err(format!("local {why}")),
     }
 }
 
@@ -2073,26 +2100,26 @@ enum ClientWriterOutcome {
 
 async fn finish_client_writer(
     context: &str,
-    joined: Result<ClientWriterEnd, JoinError>,
+    joined: Result<TcpWriterEnd, JoinError>,
     to_remote: &TunnelSender<TunnelFromClient>,
     connection_id: ConnectionId,
 ) -> ClientWriterOutcome {
-    match check_client_writer_join(context, joined) {
-        ClientWriterEnd::RemoteHalfClosed => ClientWriterOutcome::KeepReading,
-        ClientWriterEnd::RemoteClosed => ClientWriterOutcome::Done,
-        ClientWriterEnd::LocalWriteFailed(why) => {
+    match check_writer_join(context, joined) {
+        TcpWriterEnd::PeerHalfClosed => ClientWriterOutcome::KeepReading,
+        TcpWriterEnd::PeerClosed => ClientWriterOutcome::Done,
+        TcpWriterEnd::WriteFailed(why) => {
             if !to_remote.send_control(client_close(connection_id)).await {
                 log::say(&format!(
                     "{context}: tunnel closed before reporting write failure"
                 ));
             }
-            ClientWriterOutcome::Failed(why)
+            ClientWriterOutcome::Failed(format!("local {why}"))
         }
     }
 }
 
 enum ClientDataTarget {
-    Send(mpsc::Sender<ClientInput>),
+    Send(mpsc::Sender<TcpWriterInput>),
     Invalid(&'static str),
     Missing,
 }
@@ -2251,7 +2278,7 @@ where
                         }
                     }
                     ClientDataTarget::Send(sender) => {
-                        match sender.try_send(ClientInput::Data(payload)) {
+                        match sender.try_send(TcpWriterInput::Data(payload)) {
                             Ok(()) => {}
                             Err(TrySendError::Full(_)) => {
                                 log::say(&format!(
@@ -2291,7 +2318,7 @@ where
                             remote_close,
                             send_window,
                         }) => {
-                            if input.try_send(ClientInput::HalfClose).is_ok() {
+                            if input.try_send(TcpWriterInput::HalfClose).is_ok() {
                                 guard.insert(
                                     connection_id,
                                     ClientConnection::RemoteHalfClosed {
@@ -2460,7 +2487,7 @@ enum ServerConnection {
     },
     Open {
         generation: ConnGen,
-        to_tcp: mpsc::Sender<ServerConnectionInput>,
+        to_tcp: mpsc::Sender<TcpWriterInput>,
         send_window: Arc<SendWindow>,
         _task: AbortOnDrop<()>,
     },
@@ -2498,47 +2525,6 @@ struct DialOutcome {
     host: RemoteHost,
     port: Port,
     result: Result<TcpStream, Said>,
-}
-
-enum ServerConnectionInput {
-    Data(TunnelChunk),
-    HalfClose,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ServerWriterEnd {
-    ClientHalfClosed,
-    ClientClosed,
-    TcpWriteFailed(String),
-}
-
-enum ServerWriterTask {
-    Running(AbortOnDrop<ServerWriterEnd>),
-    Finished,
-}
-
-impl ServerWriterTask {
-    async fn finished(&mut self) -> Result<ServerWriterEnd, JoinError> {
-        match self {
-            Self::Running(handle) => {
-                let result = handle.await;
-                *self = Self::Finished;
-                result
-            }
-            Self::Finished => std::future::pending().await,
-        }
-    }
-
-    async fn drain(self) -> Option<Result<ServerWriterEnd, JoinError>> {
-        match self {
-            Self::Running(handle) => Some(handle.await),
-            Self::Finished => None,
-        }
-    }
-
-    fn abort(&mut self) {
-        *self = Self::Finished;
-    }
 }
 
 async fn connect_remote(host: &RemoteHost, port: Port) -> std::io::Result<TcpStream> {
@@ -2798,7 +2784,7 @@ fn handle_client_item(
             payload,
         } => match connections.get(&connection_id) {
             Some(ServerConnection::Open { to_tcp, .. }) => {
-                match to_tcp.try_send(ServerConnectionInput::Data(payload)) {
+                match to_tcp.try_send(TcpWriterInput::Data(payload)) {
                     Ok(()) | Err(TrySendError::Closed(_)) => {}
                     Err(TrySendError::Full(_)) => {
                         connections.remove(&connection_id);
@@ -2835,7 +2821,7 @@ fn handle_client_item(
                 send_window,
                 _task: task,
             }) => {
-                let _ = to_tcp.try_send(ServerConnectionInput::HalfClose);
+                let _ = to_tcp.try_send(TcpWriterInput::HalfClose);
                 connections.insert(
                     connection_id,
                     ServerConnection::ClientHalfClosed {
@@ -2921,57 +2907,20 @@ async fn run_server_open_connection(
     host: RemoteHost,
     port: Port,
     stream: TcpStream,
-    mut from_client: mpsc::Receiver<ServerConnectionInput>,
+    from_client: mpsc::Receiver<TcpWriterInput>,
     to_client: TunnelSender<Result<TunnelFromServer, Status>>,
     send_window: Arc<SendWindow>,
 ) -> ServerConnExit {
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
-    let to_client_for_writer = to_client.clone();
+    let (mut tcp_read, tcp_write) = stream.into_split();
     let writer_context = format!("tunnel server {} writer", host.format_endpoint(port));
-    let writer_shutdown_context = writer_context.clone();
-    let mut writer = ServerWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move {
-        let mut consumed_frames: usize = 0;
-        let end = loop {
-            assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
-            let Some(input) = from_client.recv().await else {
-                break ServerWriterEnd::ClientClosed;
-            };
-            match input {
-                ServerConnectionInput::Data(chunk) => {
-                    if let Err(error) = tcp_write.write_all(&chunk.into_bytes()).await {
-                        break ServerWriterEnd::TcpWriteFailed(format!("write failed: {error}"));
-                    }
-                    consumed_frames += 1;
-                    if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
-                        let credit = WindowCredit::from_consumed(consumed_frames);
-                        if !to_client_for_writer
-                            .send_data(Ok(server_window_update(connection_id, credit)))
-                            .await
-                        {
-                            break ServerWriterEnd::ClientClosed;
-                        }
-                        consumed_frames = 0;
-                    }
-                }
-                ServerConnectionInput::HalfClose => {
-                    if let Err(error) = tcp_write.shutdown().await {
-                        break ServerWriterEnd::TcpWriteFailed(format!("shutdown failed: {error}"));
-                    }
-                    break ServerWriterEnd::ClientHalfClosed;
-                }
-            }
-        };
-        if matches!(end, ServerWriterEnd::ClientClosed)
-            && let Err(error) = tcp_write.shutdown().await
-            && !matches!(
-                error.kind(),
-                ErrorKind::NotConnected | ErrorKind::BrokenPipe
-            )
-        {
-            log::say(&format!("{writer_shutdown_context}: shutdown: {error}"));
-        }
-        end
-    })));
+    let mut writer = TcpWriterPipeline {
+        tcp_write,
+        from_peer: from_client,
+        to_peer: to_client.clone(),
+        window_update: move |credit| Ok(server_window_update(connection_id, credit)),
+        shutdown_context: writer_context.clone(),
+    }
+    .start();
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     loop {
@@ -3057,14 +3006,14 @@ enum ServerWriterOutcome {
 
 fn classify_server_writer(
     context: &str,
-    joined: Result<ServerWriterEnd, JoinError>,
+    joined: Result<TcpWriterEnd, JoinError>,
     host: &RemoteHost,
     port: Port,
 ) -> ServerWriterOutcome {
-    match check_server_writer_join(context, joined) {
-        ServerWriterEnd::ClientHalfClosed => ServerWriterOutcome::KeepReading,
-        ServerWriterEnd::ClientClosed => ServerWriterOutcome::Stop(ServerConnExit::AlreadyClosed),
-        ServerWriterEnd::TcpWriteFailed(why) => ServerWriterOutcome::Stop(ServerConnExit::Failed(
+    match check_writer_join(context, joined) {
+        TcpWriterEnd::PeerHalfClosed => ServerWriterOutcome::KeepReading,
+        TcpWriterEnd::PeerClosed => ServerWriterOutcome::Stop(ServerConnExit::AlreadyClosed),
+        TcpWriterEnd::WriteFailed(why) => ServerWriterOutcome::Stop(ServerConnExit::Failed(
             said_reason(format!("{}: {why}", host.format_endpoint(port))),
         )),
     }
@@ -3076,28 +3025,12 @@ fn check_task_join(context: &str, joined: Result<(), JoinError>) {
     }
 }
 
-fn check_client_writer_join(
-    context: &str,
-    joined: Result<ClientWriterEnd, JoinError>,
-) -> ClientWriterEnd {
+fn check_writer_join(context: &str, joined: Result<TcpWriterEnd, JoinError>) -> TcpWriterEnd {
     match joined {
         Ok(end) => end,
         Err(error) => {
             assert!(!error.is_panic(), "{context}: task panicked: {error}");
-            ClientWriterEnd::RemoteClosed
-        }
-    }
-}
-
-fn check_server_writer_join(
-    context: &str,
-    joined: Result<ServerWriterEnd, JoinError>,
-) -> ServerWriterEnd {
-    match joined {
-        Ok(end) => end,
-        Err(error) => {
-            assert!(!error.is_panic(), "{context}: task panicked: {error}");
-            ServerWriterEnd::ClientClosed
+            TcpWriterEnd::PeerClosed
         }
     }
 }
@@ -4619,5 +4552,176 @@ mod tests {
         update(&current, Err("tunnel disconnected"));
         assert!(core_rx.try_recv().is_err());
         assert_eq!(forwards.list(None), recovered_forwards);
+    }
+
+    #[derive(Clone, Default)]
+    struct MockTcpWriter {
+        written: Arc<Mutex<Vec<u8>>>,
+        shutdown_calls: Arc<AtomicUsize>,
+        write_error: Option<ErrorKind>,
+        shutdown_error: Option<ErrorKind>,
+    }
+
+    impl AsyncWrite for MockTcpWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(kind) = self.write_error {
+                return Poll::Ready(Err(std::io::Error::new(kind, "mock write error")));
+            }
+            locked(&self.written).extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(kind) = self.shutdown_error {
+                return Poll::Ready(Err(std::io::Error::new(kind, "mock shutdown error")));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn run_mock_writer(
+        tcp_write: &MockTcpWriter,
+        inputs: Vec<TcpWriterInput>,
+    ) -> (TcpWriterEnd, PrioritizedStream<TunnelFromClient>) {
+        let (input_tx, from_peer) = mpsc::channel(TUNNEL_PENDING_FRAMES_MAX);
+        let (to_peer, outgoing) = TunnelSender::channel();
+        let connection_id = ConnectionId::of_api(7).unwrap();
+        let task = TcpWriterPipeline {
+            tcp_write: tcp_write.clone(),
+            from_peer,
+            to_peer,
+            window_update: move |credit| client_window_update(connection_id, credit),
+            shutdown_context: "mock writer".to_owned(),
+        }
+        .start();
+        for input in inputs {
+            input_tx.try_send(input).expect("inputs fit the queue");
+        }
+        drop(input_tx);
+        let end = task.drain().await.expect("writer task was running");
+        (end.unwrap(), outgoing)
+    }
+
+    fn data(byte: u8) -> TcpWriterInput {
+        TcpWriterInput::Data(TunnelChunk::parse(vec![byte]).unwrap())
+    }
+
+    #[tokio::test]
+    async fn tcp_writer_refills_the_window_once_per_batch_and_half_closes() {
+        let tcp = MockTcpWriter::default();
+        let sent: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(TUNNEL_WINDOW_REFILL_FRAMES + 1)
+            .collect();
+        let mut inputs: Vec<TcpWriterInput> = sent.iter().copied().map(data).collect();
+        inputs.push(TcpWriterInput::HalfClose);
+
+        let (end, mut outgoing) = run_mock_writer(&tcp, inputs).await;
+
+        assert_eq!(end, TcpWriterEnd::PeerHalfClosed);
+        assert_eq!(*locked(&tcp.written), sent);
+        assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            outgoing.next().await.expect("one refill").frame,
+            Some(ClientFrame::WindowUpdate(
+                tunnel_from_client::WindowUpdate {
+                    conn_id: 7,
+                    frames: u32::try_from(TUNNEL_WINDOW_REFILL_FRAMES).unwrap(),
+                }
+            ))
+        );
+        assert!(outgoing.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tcp_writer_shuts_the_socket_down_when_the_peer_closes() {
+        for shutdown_error in [
+            None,
+            Some(ErrorKind::NotConnected),
+            Some(ErrorKind::BrokenPipe),
+        ] {
+            let tcp = MockTcpWriter {
+                shutdown_error,
+                ..MockTcpWriter::default()
+            };
+            let (end, _outgoing) = run_mock_writer(&tcp, vec![data(1)]).await;
+            assert_eq!(end, TcpWriterEnd::PeerClosed);
+            assert_eq!(*locked(&tcp.written), [1]);
+            assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_writer_says_whether_the_write_or_the_shutdown_failed() {
+        let tcp = MockTcpWriter {
+            write_error: Some(ErrorKind::BrokenPipe),
+            ..MockTcpWriter::default()
+        };
+        let (end, _outgoing) = run_mock_writer(&tcp, vec![data(1)]).await;
+        assert_eq!(
+            end,
+            TcpWriterEnd::WriteFailed("write failed: mock write error".to_owned())
+        );
+        assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 0);
+
+        let tcp = MockTcpWriter {
+            shutdown_error: Some(ErrorKind::NotConnected),
+            ..MockTcpWriter::default()
+        };
+        let (end, _outgoing) = run_mock_writer(&tcp, vec![TcpWriterInput::HalfClose]).await;
+        assert_eq!(
+            end,
+            TcpWriterEnd::WriteFailed("shutdown failed: mock shutdown error".to_owned())
+        );
+        assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn client_says_a_failed_writer_is_local() {
+        let failed = || TcpWriterEnd::WriteFailed("write failed: gone".to_owned());
+        let connection_id = ConnectionId::of_api(7).unwrap();
+        let (to_remote, mut outgoing) = TunnelSender::channel();
+
+        let outcome = finish_client_writer("writer", Ok(failed()), &to_remote, connection_id).await;
+        assert_eq!(
+            outcome,
+            ClientWriterOutcome::Failed("local write failed: gone".to_owned())
+        );
+        assert_eq!(outgoing.next().await, Some(client_close(connection_id)));
+
+        let task = TcpWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move { failed() })));
+        assert_eq!(
+            drain_after_remote_close("writer", task).await,
+            Err("local write failed: gone".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn check_writer_join_reads_a_cancelled_writer_as_a_closed_peer() {
+        let handle = tokio::spawn(std::future::pending::<TcpWriterEnd>());
+        handle.abort();
+        assert_eq!(
+            check_writer_join("cancelled writer", handle.await),
+            TcpWriterEnd::PeerClosed
+        );
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "panicking writer: task panicked:")]
+    async fn check_writer_join_panics_when_writer_task_panics() {
+        let handle: tokio::task::JoinHandle<TcpWriterEnd> = tokio::spawn(async {
+            panic!("boom");
+        });
+        let panicked = handle.await;
+        let _ = check_writer_join("panicking writer", panicked);
     }
 }
