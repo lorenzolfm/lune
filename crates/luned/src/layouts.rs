@@ -3690,7 +3690,7 @@ impl Layouts {
             .collect();
         match project.holds() {
             Holds::Clone(_) | Holds::Git(_) => self.close_worktree(worktree, &seen),
-            Holds::Folder(_) => {
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => {
                 self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
             }
         }
@@ -3994,7 +3994,7 @@ impl Layouts {
         Ok(match held.holds() {
             Holds::Clone(_) => Root::Clone(dir),
             Holds::Git(_) => Root::Git(dir),
-            Holds::Folder(_) => Root::Folder {
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => Root::Folder {
                 dir,
                 name: held.name().clone(),
             },
@@ -4911,6 +4911,7 @@ impl Layouts {
             .ok_or_else(|| format!("no project has the id {project_id}"))?;
         match project.holds() {
             Holds::Folder(own) => Ok(MainWorktree::Open(own.id())),
+            Holds::Scratch(own) | Holds::Visit(own) => Ok(MainWorktree::Open(own.id())),
             Holds::Clone(rows) => {
                 let mut candidates = vec!["main".to_owned()];
                 if let Some(branch) = default_branch_subfolder(project.dir())
@@ -7092,7 +7093,7 @@ impl Layouts {
             worktree.id()
         );
         let place = match project.holds() {
-            Holds::Folder(_) => ClosedPlace::Folder {
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => ClosedPlace::Folder {
                 project: project.id(),
                 worktree: worktree.id(),
             },
@@ -7403,7 +7404,8 @@ impl Layouts {
                     }
                     (Holds::Folder(_), ClosedPlace::Clone { .. } | ClosedPlace::Git { .. })
                     | (Holds::Clone(_), ClosedPlace::Folder { .. } | ClosedPlace::Git { .. })
-                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. }) => {
+                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. })
+                    | (Holds::Scratch(_) | Holds::Visit(_), _) => {
                         return Ok(TargetResolution::Gone);
                     }
                 }

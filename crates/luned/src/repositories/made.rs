@@ -122,6 +122,72 @@ pub(crate) fn make_project(folder: &NewFolder) -> ExitCode {
     }
 }
 
+pub(crate) fn promote_scratch(scratch: &Dir, folder: &NewFolder) -> Result<Dir, Unmade> {
+    let mut helper = Command::new(program::luned().map_err(Unmade::Failed)?);
+    helper.args(["promote-scratch", "--", scratch.as_str(), folder.as_str()]);
+    let uncertain = |why: String| {
+        Unmade::InDoubt(format!(
+            "promote scratch to {}: {why}, check the folder before retrying",
+            folder.target()
+        ))
+    };
+    let ran =
+        program::run_alone(&mut helper, MAKING).map_err(|error| uncertain(error.to_string()))?;
+    let Ran::Ended {
+        status,
+        stdout,
+        stderr,
+    } = ran
+    else {
+        return Err(uncertain(format!("timed out after {MAKING:?}")));
+    };
+    if !status.success() {
+        let why =
+            links::failure(&String::from_utf8_lossy(&stderr)).unwrap_or_else(|| status.to_string());
+        return Err(match status.code() {
+            Some(code) if code == i32::from(PRESENT) => Unmade::Present(why),
+            Some(code) if code == i32::from(FAILED) => Unmade::Failed(why),
+            _ => uncertain(why),
+        });
+    }
+    let path = std::str::from_utf8(&stdout).map_err(|error| uncertain(error.to_string()))?;
+    let path = path
+        .strip_suffix('\n')
+        .ok_or_else(|| uncertain("missing worktree".to_owned()))?;
+    Dir::parse(path).map_err(uncertain)
+}
+
+pub(crate) fn make_promoted_scratch(scratch: &Dir, folder: &NewFolder) -> ExitCode {
+    match promote(scratch, folder) {
+        Ok(worktree) => {
+            println!("{worktree}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}{error}", links::WHY);
+            match error {
+                Unmade::Present(_) => ExitCode::from(PRESENT),
+                Unmade::Failed(_) => ExitCode::from(FAILED),
+                Unmade::InDoubt(_) => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
+fn promote(scratch: &Dir, folder: &NewFolder) -> Result<Dir, Unmade> {
+    let scratch_dir = super::scratch::validate_scratch_dir(scratch).map_err(Unmade::Failed)?;
+    let worktree = make(folder)?;
+    if let Err(why) =
+        super::scratch::move_scratch_contents_to_worktree(scratch_dir.as_path(), worktree.as_path())
+    {
+        if let Some(container) = worktree.as_path().parent() {
+            let _ = fs::remove_dir_all(container);
+        }
+        return Err(Unmade::Failed(why));
+    }
+    Ok(worktree)
+}
+
 fn make(folder: &NewFolder) -> Result<Dir, Unmade> {
     let named = folder.target();
     if let Some(var) = repository_var_set() {

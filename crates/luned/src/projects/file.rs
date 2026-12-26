@@ -515,8 +515,23 @@ impl Store {
         else {
             unreachable!("projects changed are kept");
         };
+        let removed_scratches: Vec<lune_domain::projects::Dir> = projects
+            .all()
+            .iter()
+            .filter(|old| {
+                old.is_scratch()
+                    && !changed
+                        .all()
+                        .iter()
+                        .any(|new| new.is_scratch() && new.dir() == old.dir())
+            })
+            .map(|old| old.dir().clone())
+            .collect();
         *projects = changed;
         index_terminals(projects, terminal_worktrees);
+        for dir in removed_scratches {
+            let _ = repositories::scratch::cleanup_if_empty(&dir);
+        }
         self.revision = self.revision.next();
         self.tell()
     }

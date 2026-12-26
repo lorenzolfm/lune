@@ -94,6 +94,7 @@ pub(crate) fn is_reserved_owned_entry(name: &str) -> bool {
     name.eq_ignore_ascii_case(BARE)
         || name.eq_ignore_ascii_case(GIT_FOLDER)
         || is_cloning_folder(name)
+        || super::scratch::is_scratch_folder(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
