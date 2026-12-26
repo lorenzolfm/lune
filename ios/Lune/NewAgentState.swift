@@ -74,6 +74,20 @@ struct NewAgentLaunchChoices {
         effortLevels = LunePhone.effortLevels(harness: harness)
     }
 
+    var launchOptions: LaunchOptions? {
+        let trimmedModel = model.trimmingCharacters(in: .whitespaces)
+        let selectedModel = trimmedModel.isEmpty ? nil : trimmedModel
+        let selectedEffort = effort.isEmpty ? nil : effort
+        if selectedModel == nil && selectedEffort == nil && permissionMode == nil {
+            return nil
+        }
+        return LaunchOptions(
+            model: selectedModel,
+            effort: selectedEffort,
+            permissionMode: permissionMode
+        )
+    }
+
     private func notice() -> String? {
         permissionMode.flatMap { LunePhone.permissionNotice(harness: harness, mode: $0) }
     }
@@ -146,27 +160,23 @@ enum NewAgentDismissGuard: Equatable {
     case landed
 
     init(
-        branch: String,
-        prompt: String,
-        model: String,
-        effort: String,
-        permissionMode: PermissionMode?,
-        isDictating: Bool,
-        isLocked: Bool,
-        isLanded: Bool
+        branch: String = "",
+        prompt: String = "",
+        model: String = "",
+        effort: String = "",
+        permissionMode: PermissionMode? = nil,
+        isDictating: Bool = false,
+        isLocked: Bool = false,
+        isLanded: Bool = false
     ) {
+        let hasText = [branch, prompt, model, effort].contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         if isLanded {
             self = .landed
         } else if isLocked {
             self = .launching
-        } else if Self.hasUnsavedDraft(
-            branch: branch,
-            prompt: prompt,
-            model: model,
-            effort: effort,
-            permissionMode: permissionMode,
-            isDictating: isDictating
-        ) {
+        } else if isDictating || permissionMode != nil || hasText {
             self = .draft
         } else {
             self = .clean
@@ -177,22 +187,6 @@ enum NewAgentDismissGuard: Equatable {
         switch self {
         case .clean, .landed: false
         case .draft, .launching: true
-        }
-    }
-
-    private static func hasUnsavedDraft(
-        branch: String,
-        prompt: String,
-        model: String,
-        effort: String,
-        permissionMode: PermissionMode?,
-        isDictating: Bool
-    ) -> Bool {
-        if isDictating || permissionMode != nil {
-            return true
-        }
-        return [branch, prompt, model, effort].contains {
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
 }
