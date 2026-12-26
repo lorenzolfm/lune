@@ -150,6 +150,40 @@ struct DestructiveConfirmation {
         }
     }
 
+    static func discardNewAgentDraft(action: @escaping () -> Void) -> Self {
+        Self(
+            title: "Discard new agent draft?",
+            actionTitle: "Discard draft",
+            message: "Closing now will discard your unsaved agent settings and prompt.",
+            action: action
+        )
+    }
+
+    static func closeLaunchingAgent(action: @escaping () -> Void) -> Self {
+        Self(
+            title: "Close while starting agent?",
+            actionTitle: "Close anyway",
+            message:
+                "Closing hides the handoff view; the machine may still finish starting the agent.",
+            action: action
+        )
+    }
+
+    static func closingNewAgent(
+        _ dismissGuard: NewAgentDismissGuard,
+        dismiss: @escaping () -> Void
+    ) -> Self? {
+        switch dismissGuard {
+        case .clean, .landed:
+            dismiss()
+            return nil
+        case .draft:
+            return discardNewAgentDraft(action: dismiss)
+        case .launching:
+            return closeLaunchingAgent(action: dismiss)
+        }
+    }
+
     static func removeOvernightOrder(
         _ label: String, on machine: String, action: @escaping () -> Void
     ) -> Self {
