@@ -13,8 +13,8 @@ use crate::api::{
     ListWorktreeFilesResponse, ReadWorktreeFileResponse, WorktreeFileEntry as ApiWorktreeFileEntry,
     read_worktree_file_response,
 };
-use crate::git::{self, FileState, Git};
-use crate::program::SAID_MAX;
+use crate::git::{self, FileState, Git, WorktreeListingStatus};
+use crate::program::{Ran, SAID_MAX};
 
 pub const WORKTREE_FILES_MAX: usize = 10_000;
 
@@ -170,16 +170,80 @@ fn in_skipped_directory(path: &RelativePath) -> bool {
         .is_some_and(|(folders, _)| folders.split('/').any(should_skip_dir))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListedKind {
+    Regular,
+    Submodule,
+    NeedsStat,
+}
+
+impl ListedKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Regular, Self::Regular) => Self::Regular,
+            (Self::Submodule, Self::Submodule) => Self::Submodule,
+            _ => Self::NeedsStat,
+        }
+    }
+}
+
+fn cached_entry_kind(header: &[u8]) -> Option<ListedKind> {
+    let mut parts = header.split(|&byte| byte == b' ');
+    let mode = parts.next()?;
+    let oid = parts.next()?;
+    let stage = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if mode.len() != 6 || !mode.iter().all(|byte| matches!(byte, b'0'..=b'7')) {
+        return None;
+    }
+    if oid.is_empty() || !oid.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    if !matches!(stage, [b'0'..=b'3']) {
+        return None;
+    }
+    Some(match mode {
+        b"160000" => ListedKind::Submodule,
+        b"100644" | b"100755" => ListedKind::Regular,
+        _ => ListedKind::NeedsStat,
+    })
+}
+
+fn parse_ls_files_record(raw: &[u8]) -> Option<(RelativePath, ListedKind)> {
+    let (path, kind) = match raw.iter().position(|&byte| byte == b'\t') {
+        Some(tab) => match cached_entry_kind(&raw[..tab]) {
+            Some(kind) => (&raw[tab + 1..], kind),
+            None => (raw, ListedKind::NeedsStat),
+        },
+        None => (raw, ListedKind::NeedsStat),
+    };
+    let path = RelativePath::parse(str::from_utf8(path).ok()?.to_owned()).ok()?;
+    Some((path, kind))
+}
+
+fn run_git_ls_files(root: &Dir) -> Result<(Ran, u64), String> {
+    let mut git = Git::at(root, "ls-files");
+    git.args(["--cached", "--others", "--exclude-standard", "-s", "-z"]);
+    git.named(std::iter::empty::<&str>())
+        .run_prefix(GIT_LS_FILES_LIMIT, SAID_MAX)
+        .map_err(|error| format!("git ls-files in {root} could not be run: {error}"))
+}
+
 pub fn list_worktree_files(root: &Dir) -> Result<ListedWorktreeFiles, String> {
     if !root.as_path().is_dir() {
         return Err(format!("worktree folder {root} does not exist"));
     }
-    let mut git = Git::at(root, "ls-files");
-    git.args(["--cached", "--others", "--exclude-standard", "-z"]);
-    let (ran, unread_bytes) = git
-        .named(std::iter::empty::<&str>())
-        .run_prefix(GIT_LS_FILES_LIMIT, SAID_MAX)
-        .map_err(|error| format!("git ls-files in {root} could not be run: {error}"))?;
+    let (listed, status) = std::thread::scope(|scope| {
+        let status = scope.spawn(|| git::worktree_listing_status(root));
+        let listed = run_git_ls_files(root);
+        let status = status
+            .join()
+            .unwrap_or_else(|_| Err(format!("git status in {root} panicked")));
+        (listed, status)
+    });
+    let (ran, unread_bytes) = listed?;
     match ran.answer() {
         Ok(mut listed) => {
             let cut = unread_bytes > 0;
@@ -187,34 +251,60 @@ pub fn list_worktree_files(root: &Dir) -> Result<ListedWorktreeFiles, String> {
                 let whole = listed.iter().rposition(|&byte| byte == 0);
                 listed.truncate(whole.map_or(0, |last| last + 1));
             }
-            Ok(git_files(root, &listed, cut))
+            Ok(git_files(root, &listed, cut, status.ok().as_ref()))
         }
         Err(why) if git::outside_place(why.as_bytes()) => Ok(list_folder_files(root.as_path())),
         Err(why) => Err(format!("git ls-files in {root}: {why}")),
     }
 }
 
-fn git_files(root: &Dir, listed: &[u8], cut: bool) -> ListedWorktreeFiles {
-    let states: HashMap<String, FileState> = git::worktree_files(root)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|file| (file.path, file.state))
-        .collect();
-    let mut paths: Vec<RelativePath> = listed
+fn git_files(
+    root: &Dir,
+    listed: &[u8],
+    cut: bool,
+    listing: Option<&WorktreeListingStatus>,
+) -> ListedWorktreeFiles {
+    let mut entries: Vec<(RelativePath, ListedKind)> = listed
         .split(|&byte| byte == 0)
-        .filter_map(|raw| RelativePath::parse(str::from_utf8(raw).ok()?.to_owned()).ok())
-        .filter(|path| !in_skipped_directory(path))
+        .filter_map(parse_ls_files_record)
+        .filter(|(path, _)| !in_skipped_directory(path))
         .collect();
-    paths.sort_unstable();
-    paths.dedup();
-    let mut found = paths
-        .into_iter()
-        .filter(|path| root.as_path().join(path).is_file());
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|later, kept| {
+        if later.0 == kept.0 {
+            kept.1 = kept.1.merge(later.1);
+            true
+        } else {
+            false
+        }
+    });
+    let mut found = entries.into_iter().filter_map(|(path, kind)| {
+        let keep = match listing {
+            Some(listing) => match kind {
+                ListedKind::Submodule => false,
+                ListedKind::Regular => {
+                    if listing.absent.contains(path.as_str()) {
+                        false
+                    } else if listing.needs_stat.contains(path.as_str()) {
+                        root.as_path().join(&path).is_file()
+                    } else {
+                        true
+                    }
+                }
+                ListedKind::NeedsStat => {
+                    !listing.absent.contains(path.as_str()) && root.as_path().join(&path).is_file()
+                }
+            },
+            None => root.as_path().join(&path).is_file(),
+        };
+        keep.then_some(path)
+    });
+    let states = listing.map(|listing| &listing.states);
     let files = found
         .by_ref()
         .take(WORKTREE_FILES_MAX)
         .map(|path| WorktreeFileEntry {
-            status: state_of(&states, &path),
+            status: states.and_then(|states| state_of(states, &path)),
             path,
         })
         .collect();
@@ -353,7 +443,7 @@ mod tests {
 
     use super::{
         FILE_READ_BYTES_MAX, FileBody, FileReadError, ListedWorktreeFiles, ReadFileContent,
-        WORKTREE_FILES_MAX, list_worktree_files, read_worktree_file,
+        WORKTREE_FILES_MAX, git_files, list_worktree_files, read_worktree_file,
     };
     use crate::git::{self, FileState};
 
@@ -473,6 +563,144 @@ mod tests {
         assert_eq!(
             (listed.files.len(), listed.truncated),
             (WORKTREE_FILES_MAX, false)
+        );
+    }
+
+    #[test]
+    fn list_worktree_files_handles_deletions_submodules_symlinks_and_typechanges() {
+        let sub_temp = TempDir::new().unwrap();
+        let sub_root = sub_temp.path();
+        git(sub_root, &["init", "-q", "-b", "main"]);
+        fs::write(sub_root.join("sub.txt"), "sub\n").unwrap();
+        git(sub_root, &["add", "sub.txt"]);
+        git(sub_root, &["commit", "-q", "-m", "sub init"]);
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/inside.txt"), "inside\n").unwrap();
+        fs::write(root.join("kept.rs"), "kept\n").unwrap();
+        fs::write(root.join("deleted.rs"), "deleted\n").unwrap();
+        fs::write(root.join("conflict_deleted.rs"), "base\n").unwrap();
+        fs::write(root.join("conflict_kept.rs"), "base\n").unwrap();
+        fs::write(root.join("typechange_to_file_link.rs"), "base\n").unwrap();
+        fs::write(root.join("typechange_to_broken_link.rs"), "base\n").unwrap();
+        fs::write(root.join("typechange_to_dir_link.rs"), "base\n").unwrap();
+        symlink("kept.rs", root.join("link_to_file.rs")).unwrap();
+        symlink("missing.rs", root.join("link_broken.rs")).unwrap();
+        symlink("dir", root.join("link_to_dir")).unwrap();
+        symlink("kept.rs", root.join("link_to_regular.rs")).unwrap();
+        git(
+            root,
+            &[
+                "add",
+                "dir/inside.txt",
+                "kept.rs",
+                "deleted.rs",
+                "conflict_deleted.rs",
+                "conflict_kept.rs",
+                "typechange_to_file_link.rs",
+                "typechange_to_broken_link.rs",
+                "typechange_to_dir_link.rs",
+                "link_to_file.rs",
+                "link_broken.rs",
+                "link_to_dir",
+                "link_to_regular.rs",
+            ],
+        );
+        git(
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_root.to_str().unwrap(),
+                "submod",
+            ],
+        );
+        git(root, &["commit", "-q", "-m", "init"]);
+
+        git(root, &["checkout", "-q", "-b", "side"]);
+        git(root, &["rm", "-q", "conflict_deleted.rs"]);
+        fs::write(root.join("conflict_kept.rs"), "side\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "side"]);
+
+        git(root, &["checkout", "-q", "main"]);
+        fs::write(root.join("conflict_deleted.rs"), "main\n").unwrap();
+        fs::write(root.join("conflict_kept.rs"), "main\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "main"]);
+        assert!(git::scratch(root, &["merge", "-q", "side"]).is_err());
+        fs::remove_file(root.join("conflict_deleted.rs")).unwrap();
+
+        fs::remove_file(root.join("deleted.rs")).unwrap();
+        fs::write(root.join("staged_then_deleted.rs"), "new\n").unwrap();
+        git(root, &["add", "staged_then_deleted.rs"]);
+        fs::remove_file(root.join("staged_then_deleted.rs")).unwrap();
+
+        fs::remove_file(root.join("typechange_to_file_link.rs")).unwrap();
+        symlink("kept.rs", root.join("typechange_to_file_link.rs")).unwrap();
+        fs::remove_file(root.join("typechange_to_broken_link.rs")).unwrap();
+        symlink("nowhere.rs", root.join("typechange_to_broken_link.rs")).unwrap();
+        fs::remove_file(root.join("typechange_to_dir_link.rs")).unwrap();
+        symlink("dir", root.join("typechange_to_dir_link.rs")).unwrap();
+        fs::remove_file(root.join("link_to_regular.rs")).unwrap();
+        fs::write(root.join("link_to_regular.rs"), "now regular\n").unwrap();
+
+        fs::write(root.join("untracked.rs"), "untracked\n").unwrap();
+        symlink("kept.rs", root.join("untracked_link_ok.rs")).unwrap();
+        symlink("missing.rs", root.join("untracked_link_broken.rs")).unwrap();
+        symlink("dir", root.join("untracked_link_dir")).unwrap();
+
+        let listed = list_worktree_files(&dir_of(&temp)).unwrap();
+        assert!(!listed.truncated);
+        assert_eq!(
+            listed_in(&listed),
+            [
+                (".gitmodules", None),
+                ("conflict_kept.rs", Some(FileState::PartlyStaged)),
+                ("dir/inside.txt", None),
+                ("kept.rs", None),
+                ("link_to_file.rs", None),
+                ("link_to_regular.rs", Some(FileState::Unstaged)),
+                ("typechange_to_file_link.rs", Some(FileState::Unstaged)),
+                ("untracked.rs", Some(FileState::Untracked)),
+                ("untracked_link_ok.rs", Some(FileState::Untracked)),
+            ]
+        );
+    }
+
+    #[test]
+    fn git_files_falls_back_to_is_file_when_status_is_unavailable() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::write(root.join("present.rs"), "ok\n").unwrap();
+        fs::write(root.join("untracked.rs"), "new\n").unwrap();
+        fs::create_dir(root.join("submod")).unwrap();
+        symlink("present.rs", root.join("good_link.rs")).unwrap();
+        symlink("missing.rs", root.join("bad_link.rs")).unwrap();
+
+        let raw = concat!(
+            "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tpresent.rs\0",
+            "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tdeleted.rs\0",
+            "160000 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tsubmod\0",
+            "120000 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tgood_link.rs\0",
+            "120000 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tbad_link.rs\0",
+            "untracked.rs\0",
+            "untracked\twith_tab.rs\0",
+        );
+
+        let listed = git_files(&dir_of(&temp), raw.as_bytes(), false, None);
+        assert!(!listed.truncated);
+        assert_eq!(
+            listed_in(&listed),
+            [
+                ("good_link.rs", None),
+                ("present.rs", None),
+                ("untracked.rs", None),
+            ]
         );
     }
 
