@@ -12,7 +12,6 @@ struct NewAgentView: View {
     let project: Project
     let onOpen: (NewAgentDestination) -> Void
     @Environment(Luned.self) private var luned
-    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var launchChoices = NewAgentLaunchChoices()
@@ -22,7 +21,6 @@ struct NewAgentView: View {
     @State private var landed: Landed?
     @State private var confirmation: DestructiveConfirmation?
     @State private var refreshTask: Task<Void, Never>?
-    @State private var launchTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
 
     var body: some View {
@@ -55,10 +53,10 @@ struct NewAgentView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(dismissTitle) { requestDismiss() }
+                Button(dismissTitle, action: requestDismiss)
             }
         }
-        .interactiveDismissDisabled(dismissGuard.blocksInteractiveDismiss)
+        .interactiveDismissDisabled(dismissGuard(for: launchState).blocksInteractiveDismiss)
         .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
             bottomBar(launchState: launchState, reach: reach)
@@ -68,8 +66,6 @@ struct NewAgentView: View {
             dictation.stop()
             refreshTask?.cancel()
             refreshTask = nil
-            launchTask?.cancel()
-            launchTask = nil
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -80,11 +76,6 @@ struct NewAgentView: View {
             if locked {
                 dictation.stop()
             } else {
-                confirmation = nil
-            }
-        }
-        .onChange(of: landed != nil) { _, isLanded in
-            if isLanded {
                 confirmation = nil
             }
         }
@@ -107,18 +98,7 @@ struct NewAgentView: View {
                 dictation.stop()
             }
         }
-        .onChange(of: outbox.outgoing) { _, now in
-            if let spoken = now.spoken {
-                announcements.post(spoken)
-            }
-        }
-        .sensoryFeedback(trigger: outbox.outgoing) { _, now in
-            switch now {
-            case .sent: .impact(weight: .light)
-            case .failed: .error
-            case .typing, .sending: nil
-            }
-        }
+        .outboxFeedback(outbox)
     }
 
     @ViewBuilder
@@ -260,32 +240,15 @@ extension NewAgentView {
         )
     }
 
-    private var dismissGuard: NewAgentDismissGuard {
+    private func dismissGuard(for launchState: NewAgentLaunchState) -> NewAgentDismissGuard {
         NewAgentDismissGuard(
-            branch: branch,
-            prompt: outbox.typed,
-            model: launchChoices.model,
-            effort: launchChoices.effort,
-            permissionMode: launchChoices.permissionMode,
-            isDictating: dictation.isActive,
-            isLocked: outbox.locked,
-            isLanded: landed != nil
-        )
+            launchState, choices: launchChoices, isDictating: dictation.isActive)
     }
 
     private func requestDismiss() {
+        let launchState = self.launchState(for: NewAgentReach(targetReach))
         confirmation = DestructiveConfirmation.closingNewAgent(
-            dismissGuard,
-            cancel: { cancelLaunchAndDictation() },
-            dismiss: { dismiss() }
-        )
-    }
-
-    private func cancelLaunchAndDictation() {
-        focusedField = nil
-        dictation.stop()
-        launchTask?.cancel()
-        launchTask = nil
+            dismissGuard(for: launchState), dismiss: { dismiss() })
     }
 
     private var trimmedBranch: String {
@@ -339,9 +302,7 @@ extension NewAgentView {
     }
 
     private func start() {
-        guard launchState(for: NewAgentReach(targetReach)).canStart, launchTask == nil else {
-            return
-        }
+        guard launchState(for: NewAgentReach(targetReach)).canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
@@ -357,15 +318,7 @@ extension NewAgentView {
                 throw Unanswered.Refused(why: Explained(made.words))
             }
             landed = made
-            confirmation = nil
         }
-        launchTask = Task {
-            defer {
-                if !Task.isCancelled {
-                    launchTask = nil
-                }
-            }
-            await outbox.send(going)
-        }
+        Task { await outbox.send(going) }
     }
 }

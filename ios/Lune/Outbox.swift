@@ -120,12 +120,21 @@ struct OutboxNote: View {
 
 private struct OutboxTypingModifier: ViewModifier {
     let outbox: Outbox
-    @Environment(AnnouncementBus.self) private var announcements
 
     func body(content: Content) -> some View {
         content
             .disabled(outbox.locked)
             .opacity(outbox.locked ? 0.5 : 1)
+            .outboxFeedback(outbox)
+    }
+}
+
+private struct OutboxFeedbackModifier: ViewModifier {
+    let outbox: Outbox
+    @Environment(AnnouncementBus.self) private var announcements
+
+    func body(content: Content) -> some View {
+        content
             .onChange(of: outbox.outgoing) { _, now in
                 if let spoken = now.spoken {
                     announcements.post(spoken)
@@ -144,6 +153,10 @@ private struct OutboxTypingModifier: ViewModifier {
 extension View {
     func typed(into outbox: Outbox) -> some View {
         modifier(OutboxTypingModifier(outbox: outbox))
+    }
+
+    func outboxFeedback(_ outbox: Outbox) -> some View {
+        modifier(OutboxFeedbackModifier(outbox: outbox))
     }
 
     func draftReplaceAlert(

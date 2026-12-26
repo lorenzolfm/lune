@@ -75,15 +75,13 @@ struct NewAgentLaunchChoices {
     }
 
     var launchOptions: LaunchOptions? {
-        let trimmedModel = model.trimmingCharacters(in: .whitespaces)
-        let selectedModel = trimmedModel.isEmpty ? nil : trimmedModel
-        let selectedEffort = effort.isEmpty ? nil : effort
-        if selectedModel == nil && selectedEffort == nil && permissionMode == nil {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedModel.isEmpty && effort.isEmpty && permissionMode == nil {
             return nil
         }
         return LaunchOptions(
-            model: selectedModel,
-            effort: selectedEffort,
+            model: trimmedModel.isEmpty ? nil : trimmedModel,
+            effort: effort.isEmpty ? nil : effort,
             permissionMode: permissionMode
         )
     }
@@ -159,24 +157,14 @@ enum NewAgentDismissGuard: Equatable {
     case launching
     case landed
 
-    init(
-        branch: String = "",
-        prompt: String = "",
-        model: String = "",
-        effort: String = "",
-        permissionMode: PermissionMode? = nil,
-        isDictating: Bool = false,
-        isLocked: Bool = false,
-        isLanded: Bool = false
-    ) {
-        let hasText = [branch, prompt, model, effort].contains {
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        if isLanded {
+    init(_ launch: NewAgentLaunchState, choices: NewAgentLaunchChoices, isDictating: Bool) {
+        if launch.isLanded {
             self = .landed
-        } else if isLocked {
+        } else if launch.isLocked {
             self = .launching
-        } else if isDictating || permissionMode != nil || hasText {
+        } else if launch.hasBranch || launch.hasPrompt || choices.launchOptions != nil
+            || isDictating
+        {
             self = .draft
         } else {
             self = .clean

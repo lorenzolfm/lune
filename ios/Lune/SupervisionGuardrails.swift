@@ -171,7 +171,6 @@ struct DestructiveConfirmation {
 
     static func closingNewAgent(
         _ dismissGuard: NewAgentDismissGuard,
-        cancel: @escaping () -> Void,
         dismiss: @escaping () -> Void
     ) -> Self? {
         switch dismissGuard {
@@ -179,15 +178,9 @@ struct DestructiveConfirmation {
             dismiss()
             return nil
         case .draft:
-            return discardNewAgentDraft {
-                cancel()
-                dismiss()
-            }
+            return discardNewAgentDraft(action: dismiss)
         case .launching:
-            return closeLaunchingAgent {
-                cancel()
-                dismiss()
-            }
+            return closeLaunchingAgent(action: dismiss)
         }
     }
 
