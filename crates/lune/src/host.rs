@@ -415,6 +415,10 @@ pub enum Event {
         on: Machine,
         landed: Result<Vec<Landed>, String>,
     },
+    InboxEnded {
+        on: Machine,
+        ended: Result<Vec<crate::inbox::EndedEvent>, String>,
+    },
     AutomationDetailLoaded {
         target: dashboard::AutomationTarget,
         result: Result<dashboard::AutomationDetail, String>,
@@ -3321,6 +3325,9 @@ enum Effect {
     ListLanded {
         on: Machine,
     },
+    ListInboxEnded {
+        on: Machine,
+    },
     RemoveOvernightOrder {
         on: Machine,
         issue: GitHubIssuePage,
@@ -3726,6 +3733,7 @@ pub struct App {
     cached_flow_board: Option<CachedFlowBoard>,
     board_tab: Option<BoardTab>,
     landed: LandedToday,
+    inbox_ended: BTreeMap<Machine, OvernightListing>,
     here_name: String,
     pointer: Option<Position>,
     clip_pending: Option<Clip>,
@@ -5585,6 +5593,47 @@ impl Runner {
                     },
                 );
             }
+            Effect::ListInboxEnded { on } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::InboxEnded {
+                                on,
+                                ended: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let since = now
+                    .system
+                    .checked_sub(sections::DONE_FOR)
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let wall = now.system;
+                match jobs::try_slot() {
+                    Ok(slot) => {
+                        let events = self.events.to_loop();
+                        slot.run(move || {
+                            let ended = caught(ActionKind::ListLanded, || {
+                                let kinds = vec![crate::inbox::ENDED_KIND.to_owned()];
+                                let response =
+                                    Luned::at(&luned, &on, reach::ANSWER)?.journal(since, kinds)?;
+                                Ok(crate::inbox::ended_of_api(&response, wall))
+                            });
+                            events.deliver(Event::InboxEnded { on, ended });
+                        });
+                    }
+                    Err(busy) => app.apply_at(
+                        Event::InboxEnded {
+                            on,
+                            ended: Err(busy.to_string()),
+                        },
+                        now,
+                    ),
+                }
+            }
             Effect::RemoveOvernightOrder { on, issue } => {
                 self.ask_overnight(
                     app,
@@ -6745,6 +6794,7 @@ impl App {
             cached_flow_board: None,
             board_tab: None,
             landed: LandedToday::default(),
+            inbox_ended: BTreeMap::new(),
             here_name: machines::local_name(),
             pointer: None,
             clip_pending: None,
@@ -7357,6 +7407,10 @@ impl App {
             Effect::ListLanded { on } => {
                 let landed = Err(why);
                 self.apply_at(Event::Landed { on, landed }, now);
+            }
+            Effect::ListInboxEnded { on } => {
+                let ended = Err(why);
+                self.apply_at(Event::InboxEnded { on, ended }, now);
             }
             Effect::ListOvernightQueue { on } => {
                 if let Some(listing) = self.overnight_listings.get_mut(&on)
@@ -8608,6 +8662,7 @@ impl App {
             Event::Reviews(listed) => self.heard_reviews(listed),
             Event::OvernightQueue { on, listed } => self.heard_overnight_queue(on, listed, now),
             Event::Landed { on, landed } => self.heard_landed(on, landed, now),
+            Event::InboxEnded { on, ended } => self.heard_inbox_ended(on, ended, now),
             Event::OvernightQueueChanged { on, changed } => {
                 match changed {
                     Ok(notice) => self.sidebar.notify(Level::Info, notice),
@@ -9705,6 +9760,9 @@ impl App {
         if self.has_flow_board() {
             self.ask_landed(now, false);
         }
+        if self.sidebar.showing() == Showing::Inbox {
+            self.ask_inbox_ended(now, false);
+        }
         dirty
     }
 
@@ -9806,6 +9864,56 @@ impl App {
         };
         if answer == OvernightAnswer::Outdated {
             self.ask_landed_on(on, now.steady, true);
+        }
+        changed
+    }
+
+    fn ask_inbox_ended(&mut self, now: Instant, at_once: bool) {
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.get().reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        for on in wanted {
+            self.ask_inbox_ended_on(on, now, at_once);
+        }
+    }
+
+    fn ask_inbox_ended_on(&mut self, on: Machine, now: Instant, at_once: bool) {
+        let listing = self.inbox_ended.entry(on.clone()).or_default();
+        if listing.answer != OvernightAnswer::Heard {
+            if at_once {
+                listing.answer = OvernightAnswer::Outdated;
+            }
+            return;
+        }
+        let recent = listing
+            .asked
+            .is_some_and(|asked| now.saturating_duration_since(asked) < LANDED_EVERY);
+        if recent && !at_once {
+            return;
+        }
+        listing.asked = Some(now);
+        listing.answer = OvernightAnswer::Awaited;
+        self.queue_effect(Effect::ListInboxEnded { on });
+    }
+
+    fn heard_inbox_ended(
+        &mut self,
+        on: Machine,
+        ended: Result<Vec<crate::inbox::EndedEvent>, String>,
+        now: Moment,
+    ) -> bool {
+        let listing = self.inbox_ended.entry(on.clone()).or_default();
+        let answer = mem::take(&mut listing.answer);
+        assert_ne!(
+            answer,
+            OvernightAnswer::Heard,
+            "only asked inbox journals are heard"
+        );
+        let changed = self
+            .sidebar
+            .inbox_ended_listed(on.clone(), ended, now.system);
+        if answer == OvernightAnswer::Outdated {
+            self.ask_inbox_ended_on(on, now.steady, true);
         }
         changed
     }
@@ -12868,6 +12976,12 @@ impl App {
                     let _ = self.handle_review_action(ReviewAction::ResolveNeed(need), wall);
                 }
             }
+            Asked::ResolveNeed(target) => {
+                self.queue_effect(Effect::ResolveNeed(target));
+            }
+            Asked::RefreshInbox => {
+                self.ask_inbox_ended(now.steady, true);
+            }
             Asked::ScrollbackCommand(command) => {
                 if matches!(self.holder(), Holder::Terminal(ViewMode::Normal))
                     && let Some(keyed) = self
@@ -13225,6 +13339,9 @@ impl App {
                 }
                 if showing == Showing::Flows {
                     self.ask_overnight_queue(now.steady, true);
+                }
+                if showing == Showing::Inbox {
+                    self.ask_inbox_ended(now.steady, true);
                 }
                 let keep = self.pane.side().sidebar_browsing();
                 self.give(SplitSide::Sidebar(keep), None, wall);

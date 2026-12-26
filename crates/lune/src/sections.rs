@@ -45,9 +45,9 @@ pub const TOGGLE_HIDDEN_REVIEWS: char = 'H';
 
 const NAME_INDENT: usize = 1;
 
-const DETAIL_INDENT: usize = 3;
+pub(crate) const DETAIL_INDENT: usize = 3;
 
-const DOT: &str = " · ";
+pub(crate) const DOT: &str = " · ";
 
 const TAB_GAP_WIDE: usize = 2;
 
@@ -63,15 +63,17 @@ pub enum Section {
     Reviews,
     Dashboard,
     Orchestrators,
+    Inbox,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Section::Work,
         Section::Flows,
         Section::Reviews,
         Section::Dashboard,
         Section::Orchestrators,
+        Section::Inbox,
     ];
 
     #[must_use]
@@ -82,6 +84,7 @@ impl Section {
             Section::Reviews => "Reviews",
             Section::Dashboard => "Dashboard",
             Section::Orchestrators => "Orchestrators",
+            Section::Inbox => "Inbox",
         }
     }
 
@@ -93,6 +96,7 @@ impl Section {
             Section::Reviews => icons::REVIEWS,
             Section::Dashboard => icons::DASHBOARD,
             Section::Orchestrators => icons::ORCHESTRATOR,
+            Section::Inbox => icons::INBOX,
         }
     }
 
@@ -104,6 +108,7 @@ impl Section {
             Section::Reviews => '3',
             Section::Dashboard => '4',
             Section::Orchestrators => '5',
+            Section::Inbox => '6',
         }
     }
 
@@ -127,6 +132,7 @@ impl Section {
             Section::Reviews => Some(Showing::Reviews),
             Section::Dashboard => None,
             Section::Orchestrators => Some(Showing::Orchestrators),
+            Section::Inbox => Some(Showing::Inbox),
         }
     }
 }
@@ -153,14 +159,16 @@ pub enum Showing {
     Flows,
     Reviews,
     Orchestrators,
+    Inbox,
 }
 
 impl Showing {
-    pub const ALL: [Showing; 4] = [
+    pub const ALL: [Showing; 5] = [
         Showing::Work,
         Showing::Flows,
         Showing::Reviews,
         Showing::Orchestrators,
+        Showing::Inbox,
     ];
 
     #[must_use]
@@ -170,6 +178,7 @@ impl Showing {
             Showing::Flows => Section::Flows,
             Showing::Reviews => Section::Reviews,
             Showing::Orchestrators => Section::Orchestrators,
+            Showing::Inbox => Section::Inbox,
         }
     }
 
@@ -197,6 +206,7 @@ impl Showing {
             Showing::Flows => "flows",
             Showing::Reviews => "reviews",
             Showing::Orchestrators => "orchestrators",
+            Showing::Inbox => "inbox",
         }
     }
 
@@ -278,6 +288,7 @@ pub struct Counts {
     pub flows: usize,
     pub reviews: usize,
     pub orchestrators: usize,
+    pub inbox: usize,
 }
 
 impl Counts {
@@ -289,6 +300,7 @@ impl Counts {
             Section::Reviews => self.reviews,
             Section::Dashboard => 0,
             Section::Orchestrators => self.orchestrators,
+            Section::Inbox => self.inbox,
         }
     }
 }
@@ -987,14 +999,14 @@ fn heading(name: &str, count: usize, width: usize) -> Vec<Line<'static>> {
 }
 
 #[derive(Clone)]
-struct Piece {
+pub(crate) struct Piece {
     text: String,
     style: Style,
     kept: bool,
 }
 
 impl Piece {
-    fn kept(text: String, style: Style) -> Piece {
+    pub(crate) fn kept(text: String, style: Style) -> Piece {
         Piece {
             text,
             style,
@@ -1002,7 +1014,7 @@ impl Piece {
         }
     }
 
-    fn shed(text: String, style: Style) -> Piece {
+    pub(crate) fn shed(text: String, style: Style) -> Piece {
         Piece {
             text,
             style,
@@ -1011,7 +1023,7 @@ impl Piece {
     }
 }
 
-fn pieced(
+pub(crate) fn pieced(
     mut pieces: Vec<Piece>,
     between: &str,
     indent: Line<'static>,
@@ -1092,7 +1104,7 @@ pub(crate) fn wrapped(text: &str, room: usize) -> Vec<String> {
     lines
 }
 
-fn named_lines(
+pub(crate) fn named_lines(
     glyph: &Span<'static>,
     name: &str,
     style: Style,
@@ -2632,13 +2644,15 @@ mod tests {
             flows: 2,
             reviews: 0,
             orchestrators: 0,
+            inbox: 3,
         };
-        let wide = strip(60, Showing::Work, counts, true);
+        let wide = strip(72, Showing::Work, counts, true);
         let shown = wide.line.to_string();
         for section in Section::ALL {
             assert!(shown.contains(section.name()), "{shown}");
         }
         assert!(shown.contains("Flows 2"), "{shown}");
+        assert!(shown.contains("Inbox 3"), "{shown}");
         assert_eq!(wide.tabs.len(), Section::ALL.len());
 
         let narrow = strip(31, Showing::Flows, counts, true);
@@ -2662,8 +2676,37 @@ mod tests {
     }
 
     #[test]
+    fn narrow_strip_with_six_tabs_never_overflows_or_drops_active_inbox() {
+        let counts = Counts {
+            work: 1,
+            flows: 2,
+            reviews: 3,
+            orchestrators: 1,
+            inbox: 12,
+        };
+        for width in 0..=80 {
+            let laid = strip(width, Showing::Inbox, counts, true);
+            let shown = laid.line.to_string();
+            assert!(
+                cells(&shown) <= width.max(1),
+                "width={width} rendered {shown:?} ({} cells)",
+                cells(&shown)
+            );
+            if width >= 5 {
+                assert!(
+                    laid.tabs.iter().any(|(_, it)| *it == Section::Inbox),
+                    "width={width} kept active Inbox tab in {shown:?}"
+                );
+            }
+            for pair in laid.tabs.windows(2) {
+                assert!(pair[0].0.end < pair[1].0.start, "tabs do not overlap");
+            }
+        }
+    }
+
+    #[test]
     fn a_tab_spans_the_columns_it_is_drawn_in() {
-        let laid = strip(60, Showing::Reviews, Counts::default(), true);
+        let laid = strip(72, Showing::Reviews, Counts::default(), true);
         let shown = laid.line.to_string();
         for (span, section) in &laid.tabs {
             let drawn: String = shown.chars().skip(span.start).take(span.len()).collect();
@@ -2957,10 +3000,12 @@ mod tests {
         for section in Section::ALL {
             assert_eq!(Section::keyed(section.key()), Some(section));
         }
-        assert_eq!(Section::keyed('6'), None);
+        assert_eq!(Section::keyed('7'), None);
         assert_eq!(Showing::Work.next(), Showing::Flows);
         assert_eq!(Showing::Reviews.next(), Showing::Orchestrators);
-        assert_eq!(Showing::Work.before(), Showing::Orchestrators);
+        assert_eq!(Showing::Orchestrators.next(), Showing::Inbox);
+        assert_eq!(Showing::Inbox.next(), Showing::Work);
+        assert_eq!(Showing::Work.before(), Showing::Inbox);
         assert_eq!(Section::Dashboard.showing(), None);
     }
 

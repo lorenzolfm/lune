@@ -213,10 +213,12 @@ const NO_PROJECTS: &str = "no projects";
 const NO_ORCHESTRATORS: &str = "Run lune orchestrate --main";
 const NO_FLOWS: &str = "no flow runs";
 const NO_REVIEWS: &str = "no reviews yet";
+const NO_INBOX: &str = "inbox clear";
 const ALL_REVIEWS_HIDDEN: &str = "all reviews hidden";
 const NO_FILTERED_ORCHESTRATORS: &str = "no orchestrators in filtered project";
 const NO_FILTERED_FLOWS: &str = "no flow runs in filtered project";
 const NO_FILTERED_REVIEWS: &str = "no reviews in filtered project";
+const NO_FILTERED_INBOX: &str = "no inbox items in filtered project";
 const COMPUTER: &str = "\u{f108}";
 const EDGE: &str = "│";
 const INDENT: &str = " ";
@@ -2927,6 +2929,7 @@ struct Seen<'a> {
     unread_files: &'a [UnreadFile],
     sayings: &'a [Saying],
     watched_reviews: &'a [api::WatchedReview],
+    needs: &'a [api::Need],
 }
 
 impl Seen<'_> {
@@ -2979,6 +2982,7 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
         unread_files: &host.unread_files,
         sayings: &host.sayings,
         watched_reviews: &host.watched_reviews,
+        needs: &host.needs,
     };
     let mut others = Vec::new();
     let mut named = HashSet::new();
@@ -3003,6 +3007,7 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
                 unread_files: &host.unread_files,
                 sayings: &host.sayings,
                 watched_reviews: &host.watched_reviews,
+                needs: &host.needs,
             }),
             Some(Reached::Reaching(())) => Err(Away::Reaching),
             Some(Reached::Here(())) => Err(Away::Here),
@@ -3147,6 +3152,8 @@ pub enum Asked {
     ReviewDiffCommand(ReviewDiffCommand),
     DiffPanelCommand(DiffPanelCommand),
     DashboardResolveNeed,
+    ResolveNeed(crate::dashboard::NeedTarget),
+    RefreshInbox,
     ScrollbackCommand(ScrollbackCommand),
     DiffPanel {
         on: Machine,
@@ -4431,6 +4438,9 @@ pub struct SidebarState {
     flows_revision: u64,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
+    inbox: Sheet<crate::inbox::InboxEntry>,
+    inbox_ended: BTreeMap<Machine, Vec<crate::inbox::EndedEvent>>,
+    inbox_ended_errors: BTreeMap<Machine, String>,
     single_key_shortcuts: SingleKeyShortcuts,
 }
 
@@ -5405,6 +5415,15 @@ impl Sidebar {
         self.edit(|state| state.listed_overnight_queue(on, queue, wall));
     }
 
+    pub fn inbox_ended_listed(
+        &mut self,
+        on: Machine,
+        ended: Result<Vec<crate::inbox::EndedEvent>, String>,
+        wall: SystemTime,
+    ) -> bool {
+        self.edit_if(|state| state.listed_inbox_ended(on, ended, wall))
+    }
+
     #[must_use]
     pub fn showing(&self) -> Showing {
         self.state().showing()
@@ -5924,6 +5943,9 @@ impl SidebarState {
             flows_revision: 0,
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
+            inbox: Sheet::default(),
+            inbox_ended: BTreeMap::new(),
+            inbox_ended_errors: BTreeMap::new(),
             single_key_shortcuts: SingleKeyShortcuts::Enabled,
         };
         state.place_rows(framed_rows(framed));
@@ -7115,6 +7137,7 @@ impl SidebarState {
             Showing::Orchestrators => self.orchestrators.lit().map(|entry| entry.on.clone()),
             Showing::Flows => self.flows.lit().map(|item| item.on().clone()),
             Showing::Reviews => None,
+            Showing::Inbox => self.inbox.lit().map(|entry| entry.on().clone()),
         }
     }
 
@@ -7692,6 +7715,8 @@ impl SidebarState {
             self.flows
                 .set(sections::sorted_flow_items(Vec::new(), overnight, wall));
             self.orchestrators.set(Vec::new());
+            self.inbox.set(Vec::new());
+            self.inbox.set_header(Vec::new());
             return;
         };
         for (machine, seen) in machines(host, &self.shelves).each() {
@@ -7796,6 +7821,197 @@ impl SidebarState {
         }
         orchestrators.sort_by_key(|entry| entry.orchestrator.role != Role::MainOrchestrator);
         self.orchestrators.set(orchestrators);
+        self.rebuild_inbox(wall);
+    }
+
+    fn listed_inbox_ended(
+        &mut self,
+        on: Machine,
+        ended: Result<Vec<crate::inbox::EndedEvent>, String>,
+        wall: SystemTime,
+    ) -> bool {
+        let changed = match ended {
+            Ok(events) => {
+                let err_removed = self.inbox_ended_errors.remove(&on).is_some();
+                let updated = self.inbox_ended.get(&on) != Some(&events);
+                if updated {
+                    self.inbox_ended.insert(on, events);
+                }
+                err_removed || updated
+            }
+            Err(why) => {
+                let updated = self.inbox_ended_errors.get(&on) != Some(&why);
+                if updated {
+                    self.inbox_ended_errors.insert(on, why);
+                }
+                updated
+            }
+        };
+        if changed {
+            self.rebuild_inbox(wall);
+        }
+        changed
+    }
+
+    fn rebuild_inbox(&mut self, wall: SystemTime) {
+        let Some(host) = self.host.as_ref() else {
+            self.inbox.set(Vec::new());
+            self.inbox.set_header(Vec::new());
+            return;
+        };
+        let many_machines = self.shelves.len() > 1 || !host.remotes.is_empty();
+        let mut needs_in = Vec::new();
+        let mut agents_in = Vec::new();
+        let mut ended_in = Vec::new();
+        let mut offline = Vec::new();
+        let mut journal_errors = Vec::new();
+
+        for (machine, seen) in machines(host, &self.shelves).each() {
+            let Ok(seen) = seen else {
+                if let Err(Away::Reaching | Away::Unreached { .. }) = seen
+                    && let Some(dest) = machine.destination()
+                {
+                    offline.push(dest.to_string());
+                }
+                continue;
+            };
+            let machine_name = machine
+                .destination()
+                .map_or_else(|| self.this.clone(), ToString::to_string);
+            let machine_label = many_machines.then(|| machine_name.clone());
+            if let Some(why) = self.inbox_ended_errors.get(&machine) {
+                journal_errors.push((machine_name, why.clone()));
+            }
+
+            let mut filtered_project_name: Option<&str> = None;
+            let mut terminal_places: HashMap<TerminalKey, (String, String, Place, bool)> =
+                HashMap::new();
+            let mut worktree_places: HashMap<(String, String), Place> = HashMap::new();
+            let mut project_orchestrators: HashMap<String, Place> = HashMap::new();
+            let mut main_orchestrator: Option<Place> = None;
+
+            for known in seen.projects {
+                let included = self.includes_project(&machine, known.project.id());
+                let project_name = known.project.listed().name().to_string();
+                if included && self.project_filter.is_some() {
+                    filtered_project_name = Some(known.project.listed().name().as_str());
+                }
+                for worktree in known.worktrees() {
+                    let wt_name = worktree.name.as_str().to_owned();
+                    let wt_place = Place::Worktree(worktree.place.clone());
+                    if included {
+                        worktree_places
+                            .entry((project_name.clone(), wt_name.clone()))
+                            .or_insert(wt_place);
+                    }
+                    for terminal in worktree.views.iter().filter_map(KnownView::terminal) {
+                        if let KnownTerminal::Found(found) = terminal {
+                            let view_place =
+                                Place::View(ViewPlace::of(&worktree.place, ViewKey::of(found.key)));
+                            if let Some(orch) = terminal.orchestrator() {
+                                if orch.role == Role::MainOrchestrator {
+                                    main_orchestrator.get_or_insert_with(|| view_place.clone());
+                                } else {
+                                    project_orchestrators
+                                        .entry(project_name.clone())
+                                        .or_insert_with(|| view_place.clone());
+                                }
+                            }
+                            terminal_places.insert(
+                                found.key,
+                                (project_name.clone(), wt_name.clone(), view_place, included),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let filter_active = self.project_filter.is_some();
+            for (id, need) in lune_protocol::needs::open(seen.needs) {
+                if filter_active
+                    && need.project != lune_protocol::needs::MAIN
+                    && filtered_project_name != Some(need.project.as_str())
+                {
+                    continue;
+                }
+                if filter_active
+                    && need.project == lune_protocol::needs::MAIN
+                    && self
+                        .project_filter
+                        .as_ref()
+                        .is_some_and(|(on, _)| *on != machine)
+                {
+                    continue;
+                }
+                let place = if need.project == lune_protocol::needs::MAIN {
+                    main_orchestrator.clone()
+                } else {
+                    project_orchestrators.get(need.project.as_str()).cloned()
+                };
+                needs_in.push(crate::inbox::NeedInput {
+                    on: machine.clone(),
+                    machine: machine_label.clone(),
+                    id,
+                    need,
+                    place,
+                });
+            }
+
+            for agent in seen.agents {
+                let key = agent
+                    .terminal
+                    .as_ref()
+                    .and_then(|raw| TerminalKey::of(raw).ok());
+                let resolved = key.and_then(|k| terminal_places.get(&k));
+                if let Some((_, _, _, false)) = resolved {
+                    continue;
+                }
+                if filter_active && resolved.is_none() {
+                    continue;
+                }
+                let (project, worktree, place) = match resolved {
+                    Some((project, worktree, place, _)) => (
+                        Some(project.clone()),
+                        Some(worktree.clone()),
+                        Some(place.clone()),
+                    ),
+                    None => (None, None, None),
+                };
+                agents_in.push(crate::inbox::AgentInput {
+                    on: machine.clone(),
+                    machine: machine_label.clone(),
+                    agent,
+                    project,
+                    worktree,
+                    place,
+                });
+            }
+
+            if let Some(ended) = self.inbox_ended.get(&machine) {
+                for event in ended {
+                    if filter_active && event.project.as_deref() != filtered_project_name {
+                        continue;
+                    }
+                    let place = match (event.project.as_ref(), event.worktree.as_ref()) {
+                        (Some(project), Some(worktree)) => worktree_places
+                            .get(&(project.clone(), worktree.clone()))
+                            .cloned(),
+                        _ => None,
+                    };
+                    ended_in.push(crate::inbox::EndedInput {
+                        on: machine.clone(),
+                        machine: machine_label.clone(),
+                        event,
+                        place,
+                    });
+                }
+            }
+        }
+
+        let entries = crate::inbox::assemble(needs_in, agents_in, ended_in, wall);
+        self.inbox.set(entries);
+        self.inbox
+            .set_header(crate::inbox::offline_headers(&offline, &journal_errors));
     }
 
     fn orchestrator_entry(
@@ -7868,6 +8084,9 @@ impl SidebarState {
                     .lit()
                     .map(|entry| (entry.on.clone(), entry.worktree.project.id())),
                 Showing::Reviews => None,
+                Showing::Inbox => self.inbox.lit().and_then(|entry| {
+                    Some((entry.on().clone(), entry.place()?.listed().project()))
+                }),
             };
             let Some(selected) = selected else {
                 return FilterToggled::NeedsProject;
@@ -8159,6 +8378,12 @@ impl SidebarState {
                 .iter()
                 .filter(|it| it.waits())
                 .count(),
+            inbox: self
+                .inbox
+                .entries()
+                .iter()
+                .filter(|it| it.counts_in_badge())
+                .count(),
         }
     }
 
@@ -8225,6 +8450,7 @@ impl SidebarState {
             Showing::Flows => self.flows.step(by),
             Showing::Reviews => self.reviews.step(by),
             Showing::Orchestrators => self.orchestrators.step(by),
+            Showing::Inbox => self.inbox.step(by),
         }
     }
 
@@ -8234,6 +8460,7 @@ impl SidebarState {
             Showing::Flows => self.flows.end(last),
             Showing::Reviews => self.reviews.end(last),
             Showing::Orchestrators => self.orchestrators.end(last),
+            Showing::Inbox => self.inbox.end(last),
         }
     }
 
@@ -8282,7 +8509,24 @@ impl SidebarState {
                 Some(review) => Asked::OpenReview(review.clone()),
                 None => Asked::Nothing,
             },
+            Showing::Inbox => match self.inbox.lit() {
+                Some(entry) => match entry.place() {
+                    Some(place) => Asked::Go {
+                        on: entry.on().clone(),
+                        place: place.clone(),
+                    },
+                    None => Asked::Nothing,
+                },
+                None => Asked::Nothing,
+            },
         }
+    }
+
+    fn resolve_lit_inbox_need(&self) -> Asked {
+        self.inbox
+            .lit()
+            .and_then(crate::inbox::InboxEntry::need_target)
+            .map_or(Asked::Nothing, Asked::ResolveNeed)
     }
 
     fn reveal_section(&mut self) {
@@ -8298,6 +8542,7 @@ impl SidebarState {
             Showing::Flows => self.flows.reveal(width, room, held),
             Showing::Reviews => self.reviews.reveal(width, room, held),
             Showing::Orchestrators => self.orchestrators.reveal(width, room, held),
+            Showing::Inbox => self.inbox.reveal(width, room, held),
         }
     }
 
@@ -8343,6 +8588,16 @@ impl SidebarState {
                     NO_REVIEWS
                 },
             )),
+            Showing::Inbox => Some(self.inbox.render_viewport(
+                width,
+                room,
+                wall,
+                if filtered {
+                    NO_FILTERED_INBOX
+                } else {
+                    NO_INBOX
+                },
+            )),
         }
     }
 
@@ -8363,6 +8618,7 @@ impl SidebarState {
                     Showing::Flows => self.flows.scroll(by, width, room, held),
                     Showing::Reviews => self.reviews.scroll(by, width, room, held),
                     Showing::Orchestrators => self.orchestrators.scroll(by, width, room, held),
+                    Showing::Inbox => self.inbox.scroll(by, width, room, held),
                 }
                 Asked::Nothing
             }
@@ -8398,6 +8654,16 @@ impl SidebarState {
                             Some(Asked::Show {
                                 on: entry.on.clone(),
                                 place: entry.place()?,
+                            })
+                        })
+                        .unwrap_or(Asked::Take),
+                    Showing::Inbox => self
+                        .inbox
+                        .pick(shown, width)
+                        .and_then(|entry| {
+                            Some(Asked::Show {
+                                on: entry.on().clone(),
+                                place: entry.place()?.clone(),
                             })
                         })
                         .unwrap_or(Asked::Take),
@@ -10132,6 +10398,16 @@ impl SidebarState {
                 self.toggle_hidden_reviews();
                 Asked::Nothing
             }
+            KeyCode::Char(crate::inbox::RESOLVE_NEED)
+                if self.showing == Showing::Inbox && !key.is_repeat() =>
+            {
+                self.resolve_lit_inbox_need()
+            }
+            KeyCode::Char(crate::inbox::REFRESH)
+                if self.showing == Showing::Inbox && !key.is_repeat() =>
+            {
+                Asked::RefreshInbox
+            }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::FilterProject) => return None,
                 Some(
@@ -10257,7 +10533,7 @@ impl SidebarState {
 
     fn yank_lit(&mut self) -> Asked {
         let link = match self.showing {
-            Showing::Work | Showing::Orchestrators => self.row_context().link(),
+            Showing::Work | Showing::Orchestrators | Showing::Inbox => self.row_context().link(),
             Showing::Flows => match self.flows.lit() {
                 Some(FlowItem::Overnight(order)) => Ok(menu::overnight_issue_link(&order.issue)),
                 _ => self.row_context().link(),
@@ -10678,7 +10954,7 @@ impl SidebarState {
                 );
                 Some((closable, context))
             }
-            Showing::Flows | Showing::Reviews => None,
+            Showing::Flows | Showing::Reviews | Showing::Inbox => None,
         }
     }
 
@@ -10828,6 +11104,9 @@ impl SidebarState {
                 context = context.with_hidden_reviews_toggle(toggle);
                 Some(context)
             }
+            Showing::Inbox => self.inbox.lit().and_then(|entry| {
+                self.context_at(entry.on(), entry.place()?.clone(), Origin::Sidebar)
+            }),
         };
         let mut context = context.unwrap_or_else(|| {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
@@ -18147,7 +18426,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 11),
             [
                 " ☾ lune  2 projects         ◈1",
-                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e} \u{f01c} Inbox 1",
                 "   ▾ \u{f108} MAC                  ◈1",
                 "",
                 "   \u{f07c} older                  ◈1",
@@ -19892,7 +20171,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 15),
             [
                 " ☾ lune  1 project  ◈1  •3  ⠋1",
-                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e} \u{f01c}",
                 "   ▾ \u{f108} MAC                  ◈1",
                 "",
                 "   \u{f07c} s                      ◈1",
@@ -19978,7 +20257,7 @@ mod tests {
             lines(&mut sidebar, moment(160_000)),
             [
                 " ☾ lune  1 project          •2",
-                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
+                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e} \u{f01c}",
                 "   ▾ \u{f108} MAC",
                 "",
                 "   \u{f07c} s",
@@ -20021,7 +20300,7 @@ mod tests {
             lines(&mut sidebar, moment(162_000))[..8],
             [
                 " ☾ lune  1 project          •1",
-                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
+                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e} \u{f01c}",
                 "   ▾ \u{f108} MAC",
                 "",
                 "   \u{f07c} s",
@@ -23243,6 +23522,7 @@ mod tests {
                 " Flows",
                 " Overnight queue",
                 " Reviews",
+                " Inbox",
                 " Sidebar",
                 " Visual",
                 " Review",
@@ -27188,7 +27468,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 17),
             [
                 " ☾ lune  2 projects         ◈1",
-                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e} \u{f01c} Inbox 1",
                 "   ▾ \u{f108} MAC",
                 "",
                 "   \u{f07c} main",
@@ -33235,9 +33515,16 @@ mod tests {
     #[test]
     fn number_keys_and_tab_switch_sections_and_the_strip_counts_what_needs_you() {
         let mut sidebar = flowing();
-        let shown = drawn_whole(&mut sidebar, 60, 24);
+        let shown = drawn_whole(&mut sidebar, 72, 24);
         let strip = shown.lines().nth(1).expect("a strip under the title");
-        for name in ["Work", "Flows 1", "Reviews", "Dashboard", "Orchestrators"] {
+        for name in [
+            "Work",
+            "Flows 1",
+            "Reviews",
+            "Dashboard",
+            "Orchestrators",
+            "Inbox",
+        ] {
             assert!(strip.contains(name), "{shown}");
         }
         let shown = drawn_whole(&mut sidebar, COLUMNS, 24);
@@ -34533,7 +34820,7 @@ mod tests {
             pressed(&mut sidebar, KeyCode::Char('5')),
             Asked::Section(Showing::Orchestrators)
         );
-        let rows = screen(&mut sidebar, true, COLUMNS, 24);
+        let rows = screen(&mut sidebar, true, 34, 24);
         assert!(rows[1].contains("Orchestrators 1"), "{rows:#?}");
         let listed: Vec<_> = rows[HEADER..]
             .iter()
@@ -35837,5 +36124,82 @@ mod tests {
             confirm.contains("Clear") || confirm.contains("overnight"),
             "{confirm}"
         );
+    }
+
+    #[test]
+    fn inbox_section_triages_needs_waiting_finished_and_offline_remotes() {
+        let mut sidebar = two_sessions();
+        let mut host = sidebar.state().host.clone().expect("two_sessions has host");
+        host.needs.push(api::Need {
+            id: 7,
+            project: "older".to_owned(),
+            what: "approve deploy".to_owned(),
+            action: "run deploy".to_owned(),
+            since: Some(prost_types::Timestamp::from(test_wall())),
+        });
+        host.remotes.push(api::Remote {
+            destination: "offline-box".to_owned(),
+            reached: Some(Reached::Unreached(remote::Unreached {
+                why: "connection refused".to_owned(),
+                ..remote::Unreached::default()
+            })),
+        });
+        sidebar.hear(host.clone());
+
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('6')),
+            Asked::Section(Showing::Inbox)
+        );
+        assert_eq!(sidebar.showing(), Showing::Inbox);
+
+        let ended = vec![crate::inbox::EndedEvent {
+            at: test_wall(),
+            project: Some("older".to_owned()),
+            worktree: Some("Tab #2".to_owned()),
+            agent: Some("claude".to_owned()),
+            preview: "All unit tests pass".to_owned(),
+        }];
+        assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(ended), test_wall()));
+
+        let shown = drawn_whole(&mut sidebar, 60, 24);
+        assert!(shown.contains("Inbox 2"), "{shown}");
+        assert!(shown.contains("offline: offline-box"), "{shown}");
+        assert!(shown.contains("Needs you 1"), "{shown}");
+        assert!(shown.contains("approve deploy"), "{shown}");
+        assert!(shown.contains("Waiting 1"), "{shown}");
+        assert!(shown.contains("Finished 1"), "{shown}");
+        assert!(shown.contains("All unit tests pass"), "{shown}");
+
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::RESOLVE_NEED)),
+            Asked::ResolveNeed(crate::dashboard::NeedTarget {
+                on: Machine::Local,
+                id: std::num::NonZeroU32::new(7).unwrap(),
+            })
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::REFRESH)),
+            Asked::RefreshInbox
+        );
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        let Asked::Go { on, place } = pressed(&mut sidebar, KeyCode::Enter) else {
+            panic!("Enter on a waiting agent goes to its view");
+        };
+        assert_eq!(on, Machine::Local);
+        assert!(matches!(place, Place::View(_)), "{place:?}");
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        let Asked::Go { on, place } = pressed(&mut sidebar, KeyCode::Enter) else {
+            panic!("Enter on a finished agent goes to its worktree");
+        };
+        assert_eq!(on, Machine::Local);
+        assert!(matches!(place, Place::Worktree(_)), "{place:?}");
+
+        host.needs.clear();
+        sidebar.hear(host);
+        let updated = drawn_whole(&mut sidebar, 60, 24);
+        assert!(updated.contains("Inbox 1"), "{updated}");
+        assert!(!updated.contains("approve deploy"), "{updated}");
     }
 }
