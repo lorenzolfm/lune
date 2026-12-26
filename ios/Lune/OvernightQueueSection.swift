@@ -280,8 +280,7 @@ private struct OvernightOrderRow: View {
                     .foregroundStyle(Palette.mute)
             }
             HStack(spacing: 7) {
-                StatusDot(tint: status.tint, status: status.label)
-                    .accessibilityHidden(true)
+                StatusDot(tint: status.tint)
                 Text(status.label).font(Palette.Typography.rowSubtitle)
             }
             if let detail = status.detail, !detail.isEmpty {

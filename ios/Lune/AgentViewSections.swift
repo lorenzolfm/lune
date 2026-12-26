@@ -22,8 +22,11 @@ struct AgentStatusHeader: View {
                 VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                     AdaptiveRowHeader {
                         HStack(spacing: Palette.Spacing.inline) {
-                            StatusDot(tint: agent.mark.tint, status: agent.mark.words)
-                                .accessibilityHidden(agent.mark.words == agent.status.words)
+                            StatusDot(
+                                tint: agent.mark.tint,
+                                status: agent.mark.words == agent.status.words
+                                    ? nil : agent.mark.words
+                            )
                             Text(agent.status.words)
                                 .font(Palette.Typography.rowSubtitle)
                                 .foregroundStyle(Palette.status(waits: agent.waits))

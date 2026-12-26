@@ -255,6 +255,28 @@ struct OfflineRecoveryTests {
         #expect(unreached.pickerTitle == "box · Offline")
         #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
     }
+}
+
+extension OfflineRecoveryTests {
+    @Test func offlineMachinesSectionKeepsOnlyAwayMachinesWithMatchingSymbols() {
+        let section = OfflineMachinesSection(reaches: [
+            reach("mac", reached: .reached),
+            reach("linux", via: "hub", reached: .reaching),
+            reach("box", via: "hub", reached: offline),
+        ])
+        #expect(
+            section.away == [
+                AwayMachine(name: "linux", via: "hub", status: .reaching),
+                AwayMachine(name: "box", via: "hub", status: offlineAway),
+            ]
+        )
+        #expect(
+            section.away.map(\.status.indicatorSymbol) == [
+                "arrow.clockwise",
+                "wifi.exclamationmark",
+            ]
+        )
+    }
 
     @Test func anIdleComposerOnlyDraftsUntilItsMachineIsReached() {
         for away in [reach("mac", reached: .reaching), reach("mac", reached: offline), nil] {

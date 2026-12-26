@@ -220,12 +220,20 @@ struct ReachWords: View {
                         .foregroundStyle(Palette.mute)
                 }
                 if let detail = explained.detail {
-                    DisclosureGroup("Technical details", isExpanded: $showingDetails) {
+                    DisclosureGroup(isExpanded: $showingDetails) {
                         Text(detail)
                             .font(Palette.Typography.monoLog)
                             .foregroundStyle(Palette.mute)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        Text("Technical details")
+                            .frame(
+                                minWidth: Palette.Spacing.touchTarget,
+                                minHeight: Palette.Spacing.touchTarget,
+                                alignment: .leading
+                            )
+                            .contentShape(Rectangle())
                     }
                     .font(Palette.Typography.metadata)
                     .foregroundStyle(Palette.mute)

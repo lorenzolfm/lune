@@ -104,12 +104,16 @@ struct ErrorBanner: View {
 }
 
 struct OfflineMachinesSection: View {
-    let reaches: [MachineReach]
+    let away: [AwayMachine]
     let staleFooter: String?
 
-    init(reaches: [MachineReach], staleFooter: String? = nil) {
-        self.reaches = reaches
+    init(away: [AwayMachine], staleFooter: String? = nil) {
+        self.away = away
         self.staleFooter = staleFooter
+    }
+
+    init(reaches: [MachineReach], staleFooter: String? = nil) {
+        self.init(away: reaches.compactMap(\.away), staleFooter: staleFooter)
     }
 
     init(machines: [Machine], staleFooter: String? = nil) {
@@ -117,14 +121,13 @@ struct OfflineMachinesSection: View {
     }
 
     var body: some View {
-        let away = reaches.filter { !$0.isReached }
         if !away.isEmpty {
             Section {
-                ForEach(away, id: \.name) { reach in
+                ForEach(away, id: \.name) { machine in
                     VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                        Label(reach.name, systemImage: "wifi.exclamationmark")
+                        Label(machine.name, systemImage: machine.status.indicatorSymbol)
                             .font(Palette.Typography.rowTitle)
-                        ReachWords(reached: reach.reached, via: reach.via)
+                        ReachWords(reached: machine.status.reached, via: machine.via)
                             .font(Palette.Typography.rowSubtitle)
                     }
                 }
