@@ -8332,31 +8332,17 @@ impl Layouts {
             topic,
             since,
         };
-        let call = self
-            .calls
-            .sleep(key)
-            .expect("calls.room() was checked before issuing sleep call");
         self.remove_known(terminal);
         self.resume_synth.remove(terminal);
         self.idle_tracker.remove(terminal);
         assert!(!self.known.contains_key(&terminal));
-        assert!(
-            self.awaiting
-                .sleeping
-                .insert(
-                    call,
-                    PuttingToSleep {
-                        terminal,
-                        key,
-                        asleep,
-                        then: AfterSleep::StayAsleep,
-                        asks_left: SLEEP_ASKS_MAX - 1,
-                    },
-                )
-                .is_none(),
-            "each sleep call is awaited once"
-        );
-        self.awaited();
+        self.ask_to_sleep(PuttingToSleep {
+            terminal,
+            key,
+            asleep,
+            then: AfterSleep::StayAsleep,
+            asks_left: SLEEP_ASKS_MAX - 1,
+        });
         log::say(&format!(
             "terminal {terminal}: putting {} agent to sleep",
             harness.program()
@@ -8364,33 +8350,27 @@ impl Layouts {
         Ok(())
     }
 
-    fn heard_slept(&mut self, putting: PuttingToSleep, slept: Slept) {
-        let slept = match slept {
-            Slept::Stopped => Ok(()),
-            Slept::Refused(why) => Err(why),
-            Slept::InDoubt(why) => match self.sleep_asked_again(&putting) {
-                Some(call) => {
-                    let asks_left = putting.asks_left - 1;
-                    let putting = PuttingToSleep {
-                        asks_left,
-                        ..putting
-                    };
-                    let awaited = self.awaiting.sleeping.insert(call, putting);
-                    assert!(awaited.is_none(), "each sleep call is awaited once");
-                    self.awaited();
-                    return;
-                }
-                None => Err(why),
-            },
-        };
-        self.slept_terminal(putting, slept);
+    fn ask_to_sleep(&mut self, putting: PuttingToSleep) {
+        let call = self.calls.sleep(putting.key);
+        let call = call.expect("a sleep has room for its call");
+        let awaited = self.awaiting.sleeping.insert(call, putting);
+        assert!(awaited.is_none(), "each sleep call is awaited once");
+        self.awaited();
     }
 
-    fn sleep_asked_again(&mut self, putting: &PuttingToSleep) -> Option<SleepCall> {
-        if putting.asks_left == 0 {
-            return None;
+    fn heard_slept(&mut self, putting: PuttingToSleep, slept: Slept) {
+        assert!(self.calls.room(), "an answer frees the room its sleep took");
+        match slept {
+            Slept::Stopped => self.slept_terminal(putting, Ok(())),
+            Slept::Refused(why) => self.slept_terminal(putting, Err(why)),
+            Slept::InDoubt(why) => match putting.asks_left.checked_sub(1) {
+                Some(asks_left) => self.ask_to_sleep(PuttingToSleep {
+                    asks_left,
+                    ..putting
+                }),
+                None => self.slept_terminal(putting, Err(why)),
+            },
         }
-        self.calls.sleep(putting.key)
     }
 
     fn slept_terminal(&mut self, putting: PuttingToSleep, slept: Result<(), String>) {

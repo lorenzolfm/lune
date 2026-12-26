@@ -142,6 +142,18 @@ pub enum Slept {
     InDoubt(String),
 }
 
+impl Slept {
+    fn of(stopped: Result<(), Failure>) -> Slept {
+        match stopped {
+            Ok(()) => Slept::Stopped,
+            Err(refused @ Failure::Called(_)) => Slept::Refused(refused.to_string()),
+            Err(unknown @ (Failure::Own(_) | Failure::Unread(_))) => {
+                Slept::InDoubt(unknown.to_string())
+            }
+        }
+    }
+}
+
 pub enum Unclosed {
     Unlooked(String),
     Unshut(String),
@@ -616,11 +628,7 @@ fn answer(id: CallId, call: Call, mcp_cache: &mut McpCache) -> Answer {
             Answer::Reaped(ReapCall(id), reaped)
         }
         Call::Sleep(key) => {
-            let slept = match Terminals.closed(key) {
-                Ok(()) => Slept::Stopped,
-                Err(Failure::InDoubt(why)) => Slept::InDoubt(why),
-                Err(failure) => Slept::Refused(failure.to_string()),
-            };
+            let slept = Slept::of(Terminals.stopped(key));
             Answer::Slept(SleepCall(id), slept)
         }
         Call::Tags => {
@@ -692,8 +700,10 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use lune_domain::projects::{Id, Projects};
+    use tonic::Status;
 
     use super::*;
+    use crate::mux::own::server::Reply;
 
     fn test_terminal(n: u64) -> TerminalViewId {
         let projects = Projects::default();
@@ -705,6 +715,19 @@ mod tests {
     fn write_private_config(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn only_what_lune_mux_refuses_is_known_to_leave_a_terminal_running() {
+        let refused = Failure::Called(Reply::of(&Status::permission_denied("not yours")));
+        assert!(matches!(Slept::of(Err(refused)), Slept::Refused(_)));
+        for unknown in [
+            Failure::Own("lune-mux did not answer in time".to_owned()),
+            Failure::Unread("lune-mux said no terminal".to_owned()),
+        ] {
+            assert!(matches!(Slept::of(Err(unknown)), Slept::InDoubt(_)));
+        }
+        assert!(matches!(Slept::of(Ok(())), Slept::Stopped));
     }
 
     const ALPHA: &str =

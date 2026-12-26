@@ -139,8 +139,7 @@ impl DaemonError {
                 Failed::Unclosed(_) | Failed::Unopened(_) | Failed::KeptUntold,
             )
             | DaemonError::Unanswered(
-                Unanswered::Unreached(Failure::Own(_) | Failure::InDoubt(_))
-                | Unanswered::LeftUnsent(_),
+                Unanswered::Unreached(Failure::Own(_)) | Unanswered::LeftUnsent(_),
             )
             | DaemonError::Flows(flows::Unreached::Stopped | flows::Unreached::TimedOut)
             | DaemonError::Hardware(
