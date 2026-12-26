@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::GitOid;
@@ -931,6 +931,19 @@ impl Luned {
         self.ask(
             |daemon, patience| async move { daemon.list_overnight_queue(patience, request).await },
         )
+    }
+
+    pub fn journal(
+        &mut self,
+        since: SystemTime,
+        kinds: Vec<String>,
+    ) -> Result<luned::api::JournalResponse, String> {
+        let request = luned::api::JournalRequest {
+            on: self.asked_on(),
+            since: Some(since.into()),
+            kinds,
+        };
+        self.ask(|daemon, patience| async move { daemon.journal(patience, request).await })
     }
 
     pub fn remove_overnight_queue(

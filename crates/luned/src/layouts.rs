@@ -629,6 +629,7 @@ pub enum Asked {
     Findings,
     Dashboard,
     File(RelativePath),
+    Board,
     Close(ViewId),
     Focus(Focus),
     Resize {
@@ -733,6 +734,7 @@ impl Asked {
             Event::File(show_request::File { path }) => {
                 Asked::File(RelativePath::parse(path).map_err(|why| format!("file: {why}"))?)
             }
+            Event::Board(()) => Asked::Board,
             Event::Close(view) => Asked::Close(id("close", view).map(ViewId::new)?),
             Event::Focus(show_request::Focus { to, step }) => {
                 use show_request::focus::To;
@@ -1169,6 +1171,28 @@ struct ClosedTerminal {
     resume: Option<PendingResume>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TabView {
+    Dashboard,
+    Board,
+}
+
+impl TabView {
+    fn is(self, view: &View) -> bool {
+        match self {
+            TabView::Dashboard => matches!(view, View::Dashboard(_)),
+            TabView::Board => matches!(view, View::Board(_)),
+        }
+    }
+
+    fn view(self, id: ViewId) -> View {
+        match self {
+            TabView::Dashboard => View::Dashboard(id),
+            TabView::Board => View::Board(id),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ClosedKind {
     Terminal(Box<ClosedTerminal>),
@@ -1176,6 +1200,7 @@ enum ClosedKind {
     Findings,
     Dashboard,
     File(RelativePath),
+    Board,
     Welcome,
 }
 
@@ -1217,6 +1242,7 @@ enum PreparedKind {
     Findings,
     Dashboard,
     File(RelativePath),
+    Board,
     Welcome,
 }
 
@@ -4127,7 +4153,8 @@ impl Layouts {
                 | View::Review(_)
                 | View::Findings(_)
                 | View::Dashboard(_)
-                | View::File { .. } => None,
+                | View::File { .. }
+                | View::Board(_) => None,
             });
             (
                 layout.ship_log().map(Terminal::id),
@@ -5315,7 +5342,8 @@ impl Layouts {
             Asked::Welcome => self.welcome(client)?,
             Asked::Review => self.review(client)?,
             Asked::Findings => self.findings(client)?,
-            Asked::Dashboard => self.dashboard(client)?,
+            Asked::Dashboard => self.open_in_a_tab(client, TabView::Dashboard)?,
+            Asked::Board => self.open_in_a_tab(client, TabView::Board)?,
             Asked::File(path) => self.file(client, path)?,
             Asked::Close(view) => {
                 if !self.layout(worktree)?.holds(view) {
@@ -5636,7 +5664,8 @@ impl Layouts {
                 | View::Welcome(_)
                 | View::Review(_)
                 | View::Dashboard(_)
-                | View::File { .. } => None,
+                | View::File { .. }
+                | View::Board(_) => None,
             })
         };
         if let Some(view) = existing {
@@ -5682,21 +5711,15 @@ impl Layouts {
         Ok(())
     }
 
-    fn dashboard(&mut self, client: ClientId) -> Result<(), String> {
+    fn open_in_a_tab(&mut self, client: ClientId, asked: TabView) -> Result<(), String> {
         let (worktree, _) = self.clients[&client]
             .showing()
-            .expect("a showing client opens the dashboard");
+            .expect("a showing client opens a view in a tab");
         let (existing, placed) = {
             let projects = self.kept()?;
             let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
-            let existing = shown.layout().views().find_map(|view| match view {
-                View::Dashboard(id) => Some(*id),
-                View::Terminal(_)
-                | View::Welcome(_)
-                | View::Review(_)
-                | View::Findings(_)
-                | View::File { .. } => None,
-            });
+            let existing = shown.layout().views().find(|view| asked.is(view));
+            let existing = existing.map(layout::Leaf::id);
             let placed = if shown.layout().laid().is_some() {
                 Placed::Tab
             } else {
@@ -5711,7 +5734,7 @@ impl Layouts {
         let view = self.store.fresh().map_err(Failed::said)?;
         self.changed(Change::Open {
             worktree,
-            view: View::Dashboard(view),
+            view: asked.view(view),
             placed,
             size,
         })?;
@@ -5720,11 +5743,11 @@ impl Layouts {
         assert_eq!(
             held_in,
             Some(worktree),
-            "dashboard view {view} opened in its worktree"
+            "{asked:?} view {view} opened in its worktree"
         );
         assert!(
             projects.holding_terminal(view).is_none(),
-            "dashboard view {view} runs no terminal"
+            "{asked:?} view {view} runs no terminal"
         );
         if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
             *focus = Some(view);
@@ -5733,7 +5756,7 @@ impl Layouts {
         assert_eq!(
             last_focus,
             Ok(Some(view)),
-            "dashboard view {view} opens focused"
+            "{asked:?} view {view} opens focused"
         );
         Ok(())
     }
@@ -5793,7 +5816,8 @@ impl Layouts {
                 | View::Welcome(_)
                 | View::Review(_)
                 | View::Dashboard(_)
-                | View::File { .. } => None,
+                | View::File { .. }
+                | View::Board(_) => None,
             });
             let previous_focus = shown.layout().last_focus();
             let placed = if shown.layout().laid().is_some() {
@@ -7136,6 +7160,7 @@ impl Layouts {
             View::Findings(_) => ClosedKind::Findings,
             View::Dashboard(_) => ClosedKind::Dashboard,
             View::File { path, .. } => ClosedKind::File(path.clone()),
+            View::Board(_) => ClosedKind::Board,
             View::Welcome(_) => ClosedKind::Welcome,
         };
         ClosedView { place, kind }
@@ -7410,6 +7435,7 @@ impl Layouts {
             ClosedKind::Findings => PreparedKind::Findings,
             ClosedKind::Dashboard => PreparedKind::Dashboard,
             ClosedKind::File(path) => PreparedKind::File(path.clone()),
+            ClosedKind::Board => PreparedKind::Board,
             ClosedKind::Welcome => PreparedKind::Welcome,
         };
 
@@ -7478,6 +7504,7 @@ impl Layouts {
                 id: self.store.fresh().map_err(ReviveFailure::Requeue)?,
                 path,
             },
+            PreparedKind::Board => View::Board(self.store.fresh().map_err(ReviveFailure::Requeue)?),
             PreparedKind::Welcome => {
                 View::Welcome(self.store.fresh().map_err(ReviveFailure::Requeue)?)
             }
@@ -10271,6 +10298,7 @@ fn laid(
                 }),
                 None,
             ),
+            View::Board(_) => (Found::Board(()), None),
             View::Terminal(terminal) => match known.get(&terminal.id()) {
                 Some(known) => {
                     assert!(

@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::flows::FlowStatus;
 
@@ -89,6 +89,27 @@ pub(crate) fn flow_reset_detail(
     };
     let when = format_local_clock(at_secs, wall_secs);
     Some(format!("waiting for {what} until {when}"))
+}
+
+#[must_use]
+pub(crate) fn day_start(wall: SystemTime) -> SystemTime {
+    day_start_with(wall, |secs| local_offset_secs(secs).unwrap_or(0))
+}
+
+fn day_start_with(wall: SystemTime, offset_at: impl Fn(i64) -> i64) -> SystemTime {
+    let Some(wall_secs) = wall
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+    else {
+        return wall;
+    };
+    let now_offset = offset_at(wall_secs);
+    let midnight = (wall_secs + now_offset).div_euclid(DAY_SECS) * DAY_SECS;
+    let start = midnight - now_offset;
+    let start = midnight - offset_at(start);
+    let start = u64::try_from(start.clamp(0, wall_secs)).expect("a clamped second is not negative");
+    UNIX_EPOCH + Duration::from_secs(start)
 }
 
 #[must_use]
@@ -639,8 +660,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use lune_domain::flows::PauseReason;
 
     use super::*;
@@ -653,6 +672,30 @@ mod tests {
         header[36..40].copy_from_slice(&typecnt.to_be_bytes());
         header[40..44].copy_from_slice(&charcnt.to_be_bytes());
         header
+    }
+
+    #[test]
+    fn a_day_starts_at_its_local_midnight_even_when_the_clock_changed_since() {
+        const HOUR: i64 = 3600;
+        let at = |secs: i64| UNIX_EPOCH + Duration::from_secs(u64::try_from(secs).unwrap());
+        let midnight = 20_000 * DAY_SECS;
+        for offset in [0, -3 * HOUR, 5 * HOUR + 1800, 14 * HOUR, -12 * HOUR] {
+            for into in [0, 1, 13 * HOUR, DAY_SECS - 1] {
+                assert_eq!(
+                    day_start_with(at(midnight + into - offset), |_| offset),
+                    at(midnight - offset),
+                    "{offset} {into}"
+                );
+            }
+        }
+        let forward = midnight - 2 * HOUR + 3 * HOUR;
+        let changes = |secs: i64| if secs < forward { 2 * HOUR } else { 3 * HOUR };
+        assert_eq!(
+            day_start_with(at(midnight + 9 * HOUR), changes),
+            at(midnight - 2 * HOUR),
+            "the day began before the clock went forward"
+        );
+        assert_eq!(day_start_with(at(5), |_| -HOUR), at(0));
     }
 
     #[test]

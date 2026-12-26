@@ -112,10 +112,11 @@ impl FlowMoves {
         order
     }
 
-    pub fn heard(&mut self, on: &Machine, heard: &[WorktreeId]) {
+    pub fn heard(&mut self, on: &Machine, heard: &[Vec<WorktreeId>]) {
         let mut of_machine = self.pending.iter().filter(|it| it.on == *on);
         let answered = of_machine.all(|it| it.lands != Lands::Unanswered);
-        if answered && self.order(on, heard) == heard {
+        let shown = |line: &Vec<WorktreeId>| self.order(on, line) == *line;
+        if answered && heard.iter().all(shown) {
             self.pending.retain(|it| it.on != *on);
         }
     }
@@ -196,12 +197,12 @@ mod tests {
 
         moves.answered(7, now);
         assert_eq!(moves.due(), Some(now + HEARD_WITHIN));
-        moves.heard(&on, &ids(&[1, 3, 2]));
+        moves.heard(&on, &[ids(&[4, 5]), ids(&[1, 3, 2])]);
         assert_eq!(moves.order(&on, &ids(&[1, 3, 2])), ids(&[3, 1, 2]));
         moves.answered(7, now);
         assert_eq!(moves.ticket_of(&on, wt(3)), None);
         assert_eq!(moves.order(&on, &ids(&[1, 2, 3])), ids(&[3, 1, 2]));
-        moves.heard(&on, &ids(&[3, 1, 2]));
+        moves.heard(&on, &[ids(&[4, 5]), ids(&[3, 1, 2])]);
         assert_eq!(moves.due(), None);
         assert_eq!(moves.order(&on, &ids(&[1, 2, 3])), ids(&[1, 2, 3]));
 

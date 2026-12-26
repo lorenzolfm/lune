@@ -154,6 +154,7 @@ pub enum Found {
     Findings,
     Dashboard,
     File(RelativePath),
+    Board,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,7 +176,8 @@ impl View {
             | Found::Review
             | Found::Findings
             | Found::Dashboard
-            | Found::File(_) => None,
+            | Found::File(_)
+            | Found::Board => None,
         }
     }
 
@@ -190,7 +192,8 @@ impl View {
             | Found::Review
             | Found::Findings
             | Found::Dashboard
-            | Found::File(_) => None,
+            | Found::File(_)
+            | Found::Board => None,
         }
     }
 }
@@ -503,6 +506,7 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
                 Said::File(file) => Found::File(
                     RelativePath::parse(file.path).map_err(|why| format!("view {id}: {why}"))?,
                 ),
+                Said::Board(()) => Found::Board,
                 Said::Key(_) => unreachable!("live terminal handled above"),
             }
         }
@@ -655,6 +659,7 @@ pub enum FocusAsked {
     Findings,
     Dashboard,
     File(RelativePath),
+    Board,
     Close(ViewId),
     Focus(ViewId),
     Step {
@@ -734,6 +739,7 @@ impl Outgoing {
                     FocusAsked::Findings => Event::Findings(()),
                     FocusAsked::Dashboard => Event::Dashboard(()),
                     FocusAsked::File(path) => Event::File(show_request::File { path: path.into() }),
+                    FocusAsked::Board => Event::Board(()),
                     FocusAsked::Close(view) => Event::Close(view.get()),
                     FocusAsked::Focus(view) => {
                         let to = show_request::focus::To::View(view.get());

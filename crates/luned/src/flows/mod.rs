@@ -25,9 +25,9 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome,
     DependencySummary, Effort, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
-    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
-    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff,
-    HarnessSwitch, LandHold, LandHoldChange, LateView, MergeMethod, MergeOutcome, MoveTo,
+    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPlace,
+    FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid,
+    Handoff, HarnessSwitch, LandHold, LandHoldChange, LateView, MergeMethod, MergeOutcome, MoveTo,
     PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed,
     RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
     ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember,
@@ -1510,6 +1510,15 @@ impl Actor {
         noted
     }
 
+    fn noted_landing(&self, worktree: WorktreeId) -> Noted {
+        let noted = self.noted(worktree, Kind::FlowLanded);
+        let title = self.registry.summary(worktree).and_then(|it| it.title);
+        match title {
+            Some(title) => noted.title(title.as_str()),
+            None => noted,
+        }
+    }
+
     fn say_noted(&self, worktree: WorktreeId, what: &str, noted: Noted) {
         journal::say(&format!("flow {}: {what}", self.named(worktree)), noted);
     }
@@ -1526,7 +1535,11 @@ impl Actor {
             self.say(worktree, &said);
             return;
         };
-        let mut noted = self.noted(worktree, kind).detail(&detail);
+        let noted = match kind {
+            Kind::FlowLanded => self.noted_landing(worktree),
+            _ => self.noted(worktree, kind),
+        };
+        let mut noted = noted.detail(&detail);
         if let Alerted::Paused(reason) = about {
             noted = noted.reason(reason.label());
         }
@@ -6652,6 +6665,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         up_next: summary.up_next.map(NonZeroU32::get),
         start_after: summary.start_after.as_ref().map(DependencySummary::to_api),
         land_after: summary.land_after.as_ref().map(DependencySummary::to_api),
+        stage_kind: Some(summary.stage_kind.to_api().into()),
+        place: summary.place.as_ref().map(FlowPlace::to_api),
     }
 }
 

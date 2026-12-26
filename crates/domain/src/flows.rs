@@ -260,6 +260,11 @@ const ELLIPSIS: &str = "…";
 
 pub use lune_protocol::git::GitOid;
 
+mod places;
+
+use places::FlowPlaces;
+pub use places::{FlowPlace, FlowStageKind, LANDING_LINE_BYTES_MAX, LandingPlace, LandingTurn};
+
 mod ship_log;
 
 pub use ship_log::{LOG_LINE_BYTES_MAX, LogLine, LogTone};
@@ -6868,6 +6873,8 @@ pub struct FlowSummary {
     pub up_next: Option<NonZeroU32>,
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
+    pub stage_kind: FlowStageKind,
+    pub place: Option<FlowPlace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8707,8 +8714,13 @@ impl FlowRun {
 
     #[must_use]
     pub fn has_not_started(&self) -> bool {
+        matches!(self.phase, FlowPhase::CatchingUp) || self.waits_to_start()
+    }
+
+    #[must_use]
+    pub fn waits_to_start(&self) -> bool {
         match &self.phase {
-            FlowPhase::Queued { .. } | FlowPhase::CatchingUp => true,
+            FlowPhase::Queued { .. } => true,
             FlowPhase::Paused(paused) => paused.returns_to_queue(),
             _ => false,
         }
@@ -9313,6 +9325,8 @@ impl FlowRun {
                 up_next: None,
                 start_after: None,
                 land_after: None,
+                stage_kind: stage.kind.stage_kind(),
+                place: None,
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -9471,6 +9485,8 @@ impl FlowRun {
             up_next: None,
             start_after: None,
             land_after: None,
+            stage_kind: stage.kind.stage_kind(),
+            place: None,
         }
     }
 
@@ -13670,9 +13686,10 @@ impl FlowRegistry {
         Some(Self::describe_ahead(holder, ahead_count))
     }
 
-    fn summary_for(&self, worktree: WorktreeId, run: &FlowRun) -> FlowSummary {
+    fn summary_for(&self, worktree: WorktreeId, run: &FlowRun, places: &FlowPlaces) -> FlowSummary {
         assert_eq!(run.worktree, worktree);
         let mut summary = run.summary();
+        summary.place = places.get(&worktree).cloned();
         if let Some(detail) = self.line_detail(worktree, run) {
             summary.detail = Some(detail);
         }
@@ -13902,7 +13919,7 @@ impl FlowRegistry {
     #[must_use]
     pub fn summary(&self, worktree: WorktreeId) -> Option<FlowSummary> {
         let run = self.flows.get(&worktree)?;
-        Some(self.summary_for(worktree, run))
+        Some(self.summary_for(worktree, run, &self.places()))
     }
 
     pub fn start(
@@ -16092,9 +16109,10 @@ impl FlowRegistry {
     #[must_use]
     pub fn summaries(&self) -> BTreeMap<WorktreeId, FlowSummary> {
         assert!(self.flows.len() <= FLOWS_MAX);
+        let places = self.places();
         self.flows
             .iter()
-            .map(|(&id, run)| (id, self.summary_for(id, run)))
+            .map(|(&id, run)| (id, self.summary_for(id, run, &places)))
             .collect()
     }
 
@@ -19924,7 +19942,7 @@ mod tests {
                 "In line to push · !7 lands first".to_owned()
             )
         );
-        let row = registry.summary_for(wt(2), &registry.flows[&wt(2)]);
+        let row = registry.summary(wt(2)).unwrap();
         let waits = "waiting its turn to land: 1 flow is ahead";
         assert_eq!(row.detail.as_deref(), Some(waits));
     }
@@ -25320,6 +25338,14 @@ mod tests {
             merge_eff.as_slice(),
             [FlowEffect::MergeBatch { .. }]
         ));
+        assert_eq!(
+            landing_places(&merge_reg),
+            [
+                (1, "acme/widget".to_owned(), 1, LandingTurn::Holds),
+                (2, "acme/widget".to_owned(), 2, LandingTurn::WithHolder),
+                (3, "acme/widget".to_owned(), 3, LandingTurn::WithHolder),
+            ]
+        );
         merge_reg.control(wt(2), FlowControl::Abort, 1270).unwrap();
         let saved = serde_json::to_value(&merge_reg).unwrap();
         let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
@@ -29124,6 +29150,173 @@ mod tests {
         assert_eq!(
             polled(&mut registry, 3, green('c', behind), 2210),
             rebases(3)
+        );
+    }
+
+    fn landing_places(registry: &FlowRegistry) -> Vec<(u64, String, u32, LandingTurn)> {
+        let mut places: Vec<_> = registry
+            .summaries()
+            .into_iter()
+            .filter_map(|(worktree, summary)| {
+                let place = summary.place?.landing()?.clone();
+                Some((worktree.get(), place.line, place.number.get(), place.turn))
+            })
+            .collect();
+        places.sort_by(|a, b| (&a.1, a.2).cmp(&(&b.1, b.2)));
+        places
+    }
+
+    fn start_places(registry: &FlowRegistry) -> Vec<(u64, u32)> {
+        let summaries = registry.summaries().into_iter();
+        let mut places: Vec<_> = summaries
+            .filter_map(|(worktree, it)| Some((worktree.get(), it.place?.start()?.get())))
+            .collect();
+        places.sort_by_key(|&(_, place)| place);
+        places
+    }
+
+    #[test]
+    fn a_stage_says_its_kind_whatever_its_label_is() {
+        let skill = ReviewSkills::single(SkillName::parse("tigerstyle").unwrap());
+        let stage = |label: &str, kind| StageSpec {
+            effort: None,
+            label: label.to_owned(),
+            kind,
+        };
+        for (first, said) in [
+            (
+                stage("land", StageKind::Implement),
+                FlowStageKind::Implement,
+            ),
+            (
+                stage("implement", StageKind::ReviewSkill(skill)),
+                FlowStageKind::Review,
+            ),
+            (stage("review", StageKind::Land), FlowStageKind::Land),
+        ] {
+            let mut spec = FlowSpec::default_spec();
+            let entry = if first.kind == StageKind::Implement {
+                FlowEntry::Implement {
+                    prompt: "Tackle #1647".to_owned(),
+                    pr: PrOpening::Ready,
+                }
+            } else {
+                FlowEntry::PullRequest
+            };
+            spec.stages = vec![first];
+            let mut registry = FlowRegistry::default();
+            registry
+                .start(
+                    wt(1),
+                    spec,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    entry,
+                )
+                .unwrap();
+            assert_eq!(registry.summary(wt(1)).unwrap().stage_kind, said);
+        }
+        assert_eq!(
+            RunStageKind::Review(ReviewStage::Triage).stage_kind(),
+            FlowStageKind::Review
+        );
+        assert_eq!(RunStageKind::ReviewFix.stage_kind(), FlowStageKind::Review);
+    }
+
+    #[test]
+    fn a_queued_flow_says_its_place_in_the_order_and_a_started_one_says_none() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        registry.place(BTreeMap::new());
+        for worktree in 1..=3 {
+            started(&mut registry, worktree, true);
+        }
+        assert_eq!(start_places(&registry), [(2, 1), (3, 2)]);
+        let landing = landing_places(&registry);
+        assert_eq!(
+            landing.len(),
+            1,
+            "a queued flow has no place in a landing line"
+        );
+        assert_eq!((landing[0].0, landing[0].2), (1, 1));
+
+        registry.move_flow(wt(3), MoveTo::First).unwrap();
+        assert_eq!(start_places(&registry), [(3, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn each_repository_numbers_its_own_landing_line_and_a_move_never_passes_the_holder() {
+        let in_repo = |registry: &mut FlowRegistry, worktree: u64, head, repository: &str| {
+            landing_in(registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://github.com/acme/{repository}/pull/{worktree}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        };
+        let mut registry = FlowRegistry::default();
+        for (worktree, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
+            in_repo(&mut registry, worktree, head, "widget");
+        }
+        for (worktree, head) in [(4, 'd'), (5, 'e')] {
+            in_repo(&mut registry, worktree, head, "gadget");
+        }
+        let widget =
+            |worktree: u64, number: u32, turn| (worktree, "acme/widget".to_owned(), number, turn);
+        let gadget =
+            |worktree: u64, number: u32, turn| (worktree, "acme/gadget".to_owned(), number, turn);
+        let waits = LandingTurn::Waits;
+        assert_eq!(
+            landing_places(&registry),
+            [
+                gadget(4, 1, waits),
+                gadget(5, 2, waits),
+                widget(1, 1, waits),
+                widget(2, 2, waits),
+                widget(3, 3, waits),
+            ]
+        );
+
+        let pull = |worktree: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{worktree}")).unwrap()
+        };
+        let mut behind = green('b', MergeStateStatus::Behind);
+        behind.url = pull(2);
+        assert_eq!(polled(&mut registry, 2, behind, 1100), rebases(2));
+        let holder = widget(2, 1, LandingTurn::Holds);
+        assert_eq!(
+            landing_places(&registry)[2..],
+            [holder.clone(), widget(1, 2, waits), widget(3, 3, waits)]
+        );
+
+        registry.move_flow(wt(3), MoveTo::First).unwrap();
+        assert_eq!(
+            landing_places(&registry),
+            [
+                gadget(4, 1, waits),
+                gadget(5, 2, waits),
+                holder,
+                widget(3, 2, waits),
+                widget(1, 3, waits),
+            ],
+            "the holder stays first and the other repository keeps its numbers"
+        );
+    }
+
+    #[test]
+    fn repositories_of_one_name_on_two_hosts_land_in_two_lines() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head, host) in [(1, 'a', "github.com"), (2, 'b', "git.acme.dev")] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://{host}/acme/widget/pull/{worktree}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        }
+        let waits = LandingTurn::Waits;
+        assert_eq!(
+            landing_places(&registry),
+            [
+                (1, "acme/widget".to_owned(), 1, waits),
+                (2, "git.acme.dev/acme/widget".to_owned(), 1, waits),
+            ]
         );
     }
 

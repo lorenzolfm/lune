@@ -14598,6 +14598,8 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let mut wt_row = fix_worktree_row();
         wt_row.flow = Some(Box::new(lune_domain::rows::FlowRow {
+            stage_kind: None,
+            place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,

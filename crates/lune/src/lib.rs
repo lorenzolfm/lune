@@ -30,6 +30,7 @@ mod due;
 mod file_view;
 mod flash;
 mod flow;
+mod flow_board;
 mod flow_moves;
 mod flow_pick;
 mod folder_watch;
@@ -554,6 +555,7 @@ mod tests {
             .chain(&menu::VISUAL_KEYS)
             .chain(&menu::FILE_KEYS)
             .chain(&menu::DASHBOARD_KEYS)
+            .chain(&menu::BOARD_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled
             .chain(domains)
