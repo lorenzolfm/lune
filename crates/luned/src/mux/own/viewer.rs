@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -22,12 +22,14 @@ use super::server::{
 use crate::api::{FramesRequest, On, frames_request};
 use crate::folder::Folder;
 use crate::remote::Destination;
-use crate::streams::{self, Dropped, Inbox, Next, Outbox};
+use crate::streams::{self, Dropped, Inbox, Outbox, Outgoing};
 use crate::tasks;
 
 pub const SHOWN_MAX: usize = 1024;
 
-pub const FRAMES_MAX: usize = 64;
+pub const FRAMES_MAX: usize = 4;
+
+const COALESCED_MAX: usize = FRAMES_MAX;
 
 pub const COPIES_MAX: usize = 4;
 
@@ -359,6 +361,37 @@ pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String
     }
 }
 
+#[derive(Default)]
+struct PendingFrames {
+    order: VecDeque<TerminalKey>,
+    frames: BTreeMap<TerminalKey, Frame>,
+}
+
+impl PendingFrames {
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn push(&mut self, frame: Frame) {
+        let key = frame.terminal();
+        if let Some(previous) = self.frames.remove(&key) {
+            self.frames.insert(key, previous.coalesce(frame));
+        } else {
+            self.order.push_back(key);
+            self.frames.insert(key, frame);
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Frame> {
+        let key = self.order.pop_front()?;
+        Some(
+            self.frames
+                .remove(&key)
+                .expect("a queued terminal has a pending frame"),
+        )
+    }
+}
+
 async fn stream(
     reach: &Reach,
     greeting: Greeting,
@@ -372,58 +405,101 @@ async fn stream(
         Ok(hearing) => hearing,
         Err(why) => return Ok(why),
     };
-    let mut next = pin!(inbox.merged(hearing));
+    pump(
+        reach,
+        inbox,
+        hearing,
+        sending,
+        frame_budget,
+        copy_budget,
+        told,
+    )
+    .await
+}
+
+async fn pump(
+    reach: &Reach,
+    inbox: Inbox<Saying>,
+    hearing: impl Stream<Item = Result<api::ToViewer, Status>>,
+    sending: mpsc::Sender<api::FromViewer>,
+    frame_budget: &Arc<Semaphore>,
+    copy_budget: &Arc<Semaphore>,
+    told: &mut impl FnMut(Seen),
+) -> Result<String, Dropped> {
+    let mut outgoing = pin!(inbox.outgoing());
+    let mut hearing = pin!(hearing);
     let mut pending_copy: Option<Copied> = None;
+    let mut pending_frames = PendingFrames::default();
+    let mut coalesced = 0usize;
     loop {
-        let item = if pending_copy.is_some() {
-            tokio::select! {
-                biased;
-                permit = Arc::clone(copy_budget).acquire_owned() => match permit {
-                    Ok(taken) => {
-                        let copied = pending_copy
-                            .take()
-                            .expect("a pending copy waits for a copy permit");
-                        told(Seen::Copied(HeldCopy { copied, taken }));
-                        continue;
+        let can_hear = pending_frames.is_empty() || coalesced < COALESCED_MAX;
+        tokio::select! {
+            biased;
+            item = outgoing.next() => match item {
+                Some(Outgoing::Said(saying)) => {
+                    if let Err(TrySendError::Full(_)) = sending.try_send(saying.said()) {
+                        return Ok(untaken());
                     }
-                    Err(_closed) => return Err(Dropped),
-                },
-                item = next.next() => item,
-            }
-        } else {
-            next.next().await
-        };
-        let said = match item {
-            Some(Next::Heard(Ok(said))) => said,
-            Some(Next::Heard(Err(status))) => return Ok(heard_from(reach, &status)),
-            Some(Next::LetGo) | None => return Ok("lune-mux let go of it".to_owned()),
-            Some(Next::Untaken) => return Ok(untaken()),
-            Some(Next::Dropped) => return Err(Dropped),
-            Some(Next::Said(saying)) => {
-                if let Err(TrySendError::Full(_)) = sending.try_send(saying.said()) {
-                    return Ok(untaken());
                 }
-                continue;
-            }
-        };
-        match to_viewer_heard(said) {
-            Ok(ViewerEvent::Frame(frame)) => match Arc::clone(frame_budget).acquire_owned().await {
-                Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
-                Err(_closed) => return Err(Dropped),
+                Some(Outgoing::Untaken) => return Ok(untaken()),
+                Some(Outgoing::Dropped) | None => return Err(Dropped),
             },
-            Ok(ViewerEvent::Copied(copied)) => match Arc::clone(copy_budget).try_acquire_owned() {
+            permit = Arc::clone(copy_budget).acquire_owned(), if pending_copy.is_some() => match permit {
                 Ok(taken) => {
-                    pending_copy = None;
+                    let copied = pending_copy
+                        .take()
+                        .expect("a pending copy waits for a copy permit");
                     told(Seen::Copied(HeldCopy { copied, taken }));
                 }
-                Err(TryAcquireError::NoPermits) => {
-                    pending_copy = Some(copied);
-                }
-                Err(TryAcquireError::Closed) => return Err(Dropped),
+                Err(_closed) => return Err(Dropped),
             },
-            Ok(ViewerEvent::Refused(reason)) => told(Seen::Refused(reason)),
-            Ok(ViewerEvent::Closed(_)) => {}
-            Err(why) => return Ok(why),
+            permit = Arc::clone(frame_budget).acquire_owned(), if !pending_frames.is_empty() => match permit {
+                Ok(taken) => {
+                    let frame = pending_frames
+                        .pop_front()
+                        .expect("a pending frame waits for a frame permit");
+                    coalesced = 0;
+                    told(Seen::Frame(Framed { frame, taken }));
+                }
+                Err(_closed) => return Err(Dropped),
+            },
+            heard = hearing.next(), if can_hear => {
+                let said = match heard {
+                    Some(Ok(said)) => said,
+                    Some(Err(status)) => return Ok(heard_from(reach, &status)),
+                    None => return Ok("lune-mux let go of it".to_owned()),
+                };
+                match to_viewer_heard(said) {
+                    Ok(ViewerEvent::Frame(frame)) => {
+                        if pending_frames.is_empty() {
+                            match Arc::clone(frame_budget).try_acquire_owned() {
+                                Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
+                                Err(TryAcquireError::NoPermits) => {
+                                    pending_frames.push(frame);
+                                    coalesced += 1;
+                                }
+                                Err(TryAcquireError::Closed) => return Err(Dropped),
+                            }
+                        } else {
+                            pending_frames.push(frame);
+                            coalesced += 1;
+                        }
+                    }
+                    Ok(ViewerEvent::Copied(copied)) => match Arc::clone(copy_budget).try_acquire_owned() {
+                        Ok(taken) => {
+                            pending_copy = None;
+                            told(Seen::Copied(HeldCopy { copied, taken }));
+                        }
+                        Err(TryAcquireError::NoPermits) => {
+                            pending_copy = Some(copied);
+                        }
+                        Err(TryAcquireError::Closed) => return Err(Dropped),
+                    },
+                    Ok(ViewerEvent::Refused(reason)) => told(Seen::Refused(reason)),
+                    Ok(ViewerEvent::Closed(_)) => {}
+                    Err(why) => return Ok(why),
+                }
+            }
         }
     }
 }
@@ -560,5 +636,349 @@ mod tests {
         let said = format!("at most {RELAYED_MAX} viewers");
         assert!(refused.message().contains(&said), "{}", refused.message());
         drop(held);
+    }
+
+    fn wire_line(text: &str) -> super::api::Line {
+        let glyphs = text
+            .chars()
+            .map(|ch| super::api::Glyph {
+                shows: Some(super::api::glyph::Shows::Narrow(super::api::Narrow {
+                    grapheme: ch.to_string(),
+                })),
+                style: None,
+            })
+            .collect();
+        super::api::Line {
+            glyphs,
+            ending: super::api::Ending::Here.into(),
+        }
+    }
+
+    fn wire_whole(key: TerminalKey, rows: &[&str]) -> super::api::ToViewer {
+        let columns = u32::try_from(rows[0].len()).unwrap();
+        let lines = rows.iter().map(|row| wire_line(row)).collect();
+        super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Frame(super::api::Frame {
+                terminal: Some(key.said()),
+                size: Some(super::api::Size {
+                    columns,
+                    rows: u32::try_from(rows.len()).unwrap(),
+                }),
+                rows: Some(super::api::frame::Rows::Whole(super::api::Whole { lines })),
+                ..super::api::Frame::default()
+            })),
+        }
+    }
+
+    fn wire_changed(
+        key: TerminalKey,
+        total_rows: u32,
+        rows: &[(u32, &str)],
+    ) -> super::api::ToViewer {
+        let columns = u32::try_from(rows[0].1.len()).unwrap();
+        let rows = rows
+            .iter()
+            .map(|(index, text)| super::api::Row {
+                index: *index,
+                line: Some(wire_line(text)),
+            })
+            .collect();
+        super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Frame(super::api::Frame {
+                terminal: Some(key.said()),
+                size: Some(super::api::Size {
+                    columns,
+                    rows: total_rows,
+                }),
+                rows: Some(super::api::frame::Rows::Changed(super::api::Changed {
+                    rows,
+                })),
+                ..super::api::Frame::default()
+            })),
+        }
+    }
+
+    #[test]
+    fn typed_input_forwards_immediately_while_frame_budget_is_exhausted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let key = TerminalKey {
+                id: NonZeroU32::MIN,
+                made: OwnMade::from_nanos(60),
+            };
+            let (outbox, inbox) = super::streams::boxes(super::SAID_MAX);
+            let (hearing_tx, hearing_rx) = super::mpsc::channel(64);
+            let (sending_tx, mut sending_rx) = super::mpsc::channel(super::SAID_MAX);
+            let frame_budget = Arc::new(Semaphore::new(super::FRAMES_MAX));
+            let copy_budget = Arc::new(Semaphore::new(super::COPIES_MAX));
+            let (seen_tx, mut seen_rx) = super::mpsc::unbounded_channel();
+            let reach = super::Reach::Mux {
+                socket: std::path::PathBuf::from("/tmp/unused.sock"),
+                runs_in: None,
+            };
+
+            let task_frames = Arc::clone(&frame_budget);
+            let task_copies = Arc::clone(&copy_budget);
+            let task = tokio::spawn(async move {
+                let mut told = |seen| {
+                    let _ = seen_tx.send(seen);
+                };
+                super::pump(
+                    &reach,
+                    inbox,
+                    super::ReceiverStream::new(hearing_rx),
+                    sending_tx,
+                    &task_frames,
+                    &task_copies,
+                    &mut told,
+                )
+                .await
+            });
+
+            let mut held = Vec::new();
+            for _ in 0..super::FRAMES_MAX {
+                hearing_tx
+                    .send(Ok(wire_whole(key, &["aa", "bb"])))
+                    .await
+                    .unwrap();
+                let seen = seen_rx.recv().await.unwrap();
+                let super::Seen::Frame(framed) = seen else {
+                    panic!("expected frame");
+                };
+                held.push(framed);
+            }
+            assert_eq!(frame_budget.available_permits(), 0);
+
+            hearing_tx
+                .send(Ok(wire_changed(key, 2, &[(0, "c0")])))
+                .await
+                .unwrap();
+            hearing_tx
+                .send(Ok(wire_changed(key, 2, &[(1, "c1")])))
+                .await
+                .unwrap();
+            hearing_tx
+                .send(Ok(super::api::ToViewer {
+                    event: Some(super::to_viewer::Event::Refused(super::api::Refused {
+                        reason: "still responsive".to_owned(),
+                    })),
+                }))
+                .await
+                .unwrap();
+
+            outbox.say(super::Saying::Typed(
+                key,
+                super::typed::Event::Paste(super::api::Paste {
+                    text: "x".to_owned(),
+                }),
+            ));
+            let mut showing = std::collections::BTreeSet::new();
+            showing.insert(key);
+            outbox.say(super::Saying::Showing(showing));
+
+            let first_sent =
+                tokio::time::timeout(std::time::Duration::from_millis(100), sending_rx.recv())
+                    .await
+                    .expect("typed input must not stall behind exhausted frame_budget")
+                    .unwrap();
+            assert!(matches!(
+                first_sent.event,
+                Some(super::from_viewer::Event::Typed(_))
+            ));
+            let second_sent =
+                tokio::time::timeout(std::time::Duration::from_millis(100), sending_rx.recv())
+                    .await
+                    .expect("showing update must not stall behind exhausted frame_budget")
+                    .unwrap();
+            assert!(matches!(
+                second_sent.event,
+                Some(super::from_viewer::Event::Showing(_))
+            ));
+
+            let refused =
+                tokio::time::timeout(std::time::Duration::from_millis(100), seen_rx.recv())
+                    .await
+                    .expect("refused event must not stall behind exhausted frame_budget")
+                    .unwrap();
+            assert!(matches!(
+                refused,
+                super::Seen::Refused(reason) if reason == "still responsive"
+            ));
+
+            drop(held.pop());
+            let coalesced =
+                tokio::time::timeout(std::time::Duration::from_millis(100), seen_rx.recv())
+                    .await
+                    .expect("coalesced frame delivers when a permit is released")
+                    .unwrap();
+            let super::Seen::Frame(framed) = coalesced else {
+                panic!("expected coalesced frame");
+            };
+            let Rows::Changed(rows) = framed.frame().rows() else {
+                panic!("expected coalesced changed rows");
+            };
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, 0);
+            assert_eq!(rows[1].0, 1);
+
+            drop(outbox);
+            frame_budget.close();
+            copy_budget.close();
+            let _ = task.await;
+        });
+    }
+
+    #[test]
+    fn pending_frames_coalesce_per_terminal_while_copied_and_closed_stay_functional() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let key_a = TerminalKey {
+                id: NonZeroU32::new(1).unwrap(),
+                made: OwnMade::from_nanos(60),
+            };
+            let key_b = TerminalKey {
+                id: NonZeroU32::new(2).unwrap(),
+                made: OwnMade::from_nanos(60),
+            };
+            let (outbox, inbox) = super::streams::boxes(super::SAID_MAX);
+            let (hearing_tx, hearing_rx) = super::mpsc::channel(64);
+            let (sending_tx, _sending_rx) = super::mpsc::channel(super::SAID_MAX);
+            let frame_budget = Arc::new(Semaphore::new(super::FRAMES_MAX));
+            let copy_budget = Arc::new(Semaphore::new(1));
+            let (seen_tx, mut seen_rx) = super::mpsc::unbounded_channel();
+            let reach = super::Reach::Mux {
+                socket: std::path::PathBuf::from("/tmp/unused.sock"),
+                runs_in: None,
+            };
+
+            let task_frames = Arc::clone(&frame_budget);
+            let task_copies = Arc::clone(&copy_budget);
+            let task = tokio::spawn(async move {
+                let mut told = |seen| {
+                    let _ = seen_tx.send(seen);
+                };
+                super::pump(
+                    &reach,
+                    inbox,
+                    super::ReceiverStream::new(hearing_rx),
+                    sending_tx,
+                    &task_frames,
+                    &task_copies,
+                    &mut told,
+                )
+                .await
+            });
+
+            let mut held_frames = Vec::new();
+            for _ in 0..super::FRAMES_MAX {
+                hearing_tx
+                    .send(Ok(wire_whole(key_a, &["aa", "bb"])))
+                    .await
+                    .unwrap();
+                let super::Seen::Frame(framed) = seen_rx.recv().await.unwrap() else {
+                    panic!("expected frame");
+                };
+                held_frames.push(framed);
+            }
+
+            hearing_tx
+                .send(Ok(wire_changed(key_a, 2, &[(0, "a0")])))
+                .await
+                .unwrap();
+            hearing_tx
+                .send(Ok(wire_changed(key_b, 2, &[(1, "b1")])))
+                .await
+                .unwrap();
+            hearing_tx
+                .send(Ok(wire_changed(key_a, 2, &[(1, "a1")])))
+                .await
+                .unwrap();
+            hearing_tx
+                .send(Ok(super::api::ToViewer {
+                    event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                        terminal: Some(key_b.said()),
+                    })),
+                }))
+                .await
+                .unwrap();
+            hearing_tx
+                .send(Ok(super::api::ToViewer {
+                    event: Some(super::to_viewer::Event::Copied(super::api::Copied {
+                        terminal: Some(key_a.said()),
+                        text: "first".to_owned(),
+                    })),
+                }))
+                .await
+                .unwrap();
+            let super::Seen::Copied(held_copy) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), seen_rx.recv())
+                    .await
+                    .expect("first copy delivers even while frame_budget is exhausted")
+                    .unwrap()
+            else {
+                panic!("expected copy");
+            };
+
+            hearing_tx
+                .send(Ok(super::api::ToViewer {
+                    event: Some(super::to_viewer::Event::Copied(super::api::Copied {
+                        terminal: Some(key_a.said()),
+                        text: "second".to_owned(),
+                    })),
+                }))
+                .await
+                .unwrap();
+            drop(held_copy);
+            let super::Seen::Copied(second_copy) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), seen_rx.recv())
+                    .await
+                    .expect("pending copy delivers once copy permit is released")
+                    .unwrap()
+            else {
+                panic!("expected pending copy");
+            };
+            assert_eq!(second_copy.take(|c| c.into_parts().1).as_str(), "second");
+
+            drop(held_frames.pop());
+            let super::Seen::Frame(first_pending) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), seen_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected first pending frame");
+            };
+            assert_eq!(first_pending.frame().terminal(), key_a);
+            let Rows::Changed(rows_a) = first_pending.frame().rows() else {
+                panic!("expected coalesced rows for key_a");
+            };
+            assert_eq!(rows_a.len(), 2);
+
+            drop(held_frames.pop());
+            let super::Seen::Frame(second_pending) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), seen_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected second pending frame");
+            };
+            assert_eq!(second_pending.frame().terminal(), key_b);
+            let Rows::Changed(rows_b) = second_pending.frame().rows() else {
+                panic!("expected rows for key_b");
+            };
+            assert_eq!(rows_b.len(), 1);
+
+            drop(outbox);
+            frame_budget.close();
+            copy_budget.close();
+            let _ = task.await;
+        });
     }
 }

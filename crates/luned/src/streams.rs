@@ -30,6 +30,12 @@ pub struct Inbox<T> {
     untaken: mpsc::Receiver<()>,
 }
 
+pub enum Outgoing<Said> {
+    Said(Said),
+    Untaken,
+    Dropped,
+}
+
 pub enum Next<Heard, Said> {
     Heard(Result<Heard, Status>),
     LetGo,
@@ -41,6 +47,15 @@ pub enum Next<Heard, Said> {
 pub struct Dropped;
 
 impl<T> Inbox<T> {
+    pub fn outgoing(self) -> impl Stream<Item = Outgoing<T>> {
+        let dropped = tokio_stream::once(Outgoing::Dropped);
+        let said = ReceiverStream::new(self.said)
+            .map(Outgoing::Said)
+            .chain(dropped);
+        let untaken = ReceiverStream::new(self.untaken).map(|()| Outgoing::Untaken);
+        said.merge(untaken)
+    }
+
     pub fn merged<Heard>(
         self,
         hearing: impl Stream<Item = Result<Heard, Status>>,
