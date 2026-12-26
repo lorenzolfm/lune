@@ -144,7 +144,9 @@ fn open_worktree(owned: &Owned, dir: &Path) -> u64 {
     };
     let project = kept.projects.iter().find(|p| p.id == project_id).unwrap();
     match project.holds.as_ref().unwrap() {
-        api::project::Holds::Folder(wt) => wt.id,
+        api::project::Holds::Folder(wt)
+        | api::project::Holds::Scratch(wt)
+        | api::project::Holds::Visit(wt) => wt.id,
         api::project::Holds::Clone(_) => panic!("expected folder project"),
     }
 }

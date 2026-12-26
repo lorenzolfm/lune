@@ -285,7 +285,9 @@ impl v1::project::Holds {
     #[must_use]
     pub fn worktrees(&self) -> &[v1::Worktree] {
         match self {
-            v1::project::Holds::Folder(own) => std::slice::from_ref(own),
+            v1::project::Holds::Folder(own)
+            | v1::project::Holds::Scratch(own)
+            | v1::project::Holds::Visit(own) => std::slice::from_ref(own),
             v1::project::Holds::Clone(clone) => &clone.worktrees,
         }
     }

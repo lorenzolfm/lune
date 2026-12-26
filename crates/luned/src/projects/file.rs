@@ -517,8 +517,23 @@ impl Store {
         else {
             unreachable!("projects changed are kept");
         };
+        let removed_scratches: Vec<lune_domain::projects::Dir> = projects
+            .all()
+            .iter()
+            .filter(|old| {
+                old.is_scratch()
+                    && !changed
+                        .all()
+                        .iter()
+                        .any(|new| new.is_scratch() && new.dir() == old.dir())
+            })
+            .map(|old| old.dir().clone())
+            .collect();
         *projects = changed;
         index_terminals(projects, terminal_worktrees);
+        for dir in removed_scratches {
+            let _ = repositories::scratch::cleanup_if_empty(&dir);
+        }
         self.revision = self.revision.next();
         self.tell()
     }
@@ -535,17 +550,21 @@ impl Store {
         else {
             return Ok(());
         };
-        if projects == written {
+        let persistent = projects.persistent();
+        if persistent == *written {
             return Ok(());
         }
-        let projects = projects.clone();
-        self.written_as(&projects)
+        self.written_as(&persistent)
     }
 
     fn written_as(&mut self, changed: &Projects) -> Result<(), Failed> {
+        let persistent = changed.persistent();
         let Keeping::Kept { file, written, .. } = &mut self.keeping else {
             unreachable!("only kept projects are written");
         };
+        if *written == persistent {
+            return Ok(());
+        }
         if let Err(why) = unchanged(file, written) {
             log::say(&why);
             self.keeping = Keeping::Unkept(why.clone());
@@ -554,8 +573,8 @@ impl Store {
         }
         let unwritten =
             |error: io::Error| Failed::Unwritten(format!("{}: {error}", file.display()));
-        write(file, changed).map_err(unwritten)?;
-        *written = changed.clone();
+        write(file, &persistent).map_err(unwritten)?;
+        *written = persistent;
         Ok(())
     }
 
@@ -1567,5 +1586,64 @@ pub(crate) mod tests {
             before.1.next(),
             "a swap is a revision of the projects"
         );
+    }
+
+    #[test]
+    fn ephemeral_projects_do_not_desync_written_store_across_subsequent_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("projects.json");
+        let (core, _heard) = mpsc::sync_channel(64);
+        let mut store = store_at(Ok(file.clone()), core);
+
+        let scratch_dir = Dir::parse("/tmp/lune/.scratch/2026-12-26-debug").unwrap();
+        let visit_dir = Dir::parse("/tmp/quick-visit").unwrap();
+        let Made::Worktree(scratch_wt) = store
+            .change(Change::OpenScratch {
+                dir: scratch_dir,
+                name: Some(ProjectName::parse("debug").unwrap()),
+                opens: Opens::Shell,
+            })
+            .unwrap()
+            .expect("OpenScratch returns worktree")
+        else {
+            panic!("OpenScratch returns worktree");
+        };
+
+        let Made::Worktree(visit_wt) = store
+            .change(Change::OpenVisit {
+                dir: visit_dir,
+                opens: Opens::Shell,
+            })
+            .unwrap()
+            .expect("OpenVisit returns worktree")
+        else {
+            panic!("OpenVisit returns worktree");
+        };
+
+        store
+            .change(Change::Went {
+                worktree: scratch_wt,
+                at: Used::of_millis(1000),
+            })
+            .unwrap();
+        let persistent_dir = Dir::parse("/w/lune").unwrap();
+        let Made::Project(persistent_id) = store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(persistent_dir, None),
+                name: None,
+            })
+            .unwrap()
+            .expect("AddProject returns project")
+        else {
+            panic!("AddProject returns project");
+        };
+        store.closed(Closing::Worktree(scratch_wt)).unwrap();
+        store.closed(Closing::Worktree(visit_wt)).unwrap();
+        store.flush().unwrap();
+
+        let on_disk = read(&file).unwrap();
+        assert_eq!(on_disk.all().len(), 1);
+        assert_eq!(on_disk.all()[0].id(), persistent_id);
+        assert_eq!(store.projects().unwrap().all().len(), 1);
     }
 }

@@ -70,6 +70,8 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
         Some(Change::RenameByKey(_)) => unserved_change("RenameByKey"),
         Some(Change::Bring(_)) => unserved_change("Bring"),
         Some(Change::ReviveView(_)) => unserved_change("ReviveView"),
+        Some(Change::OpenVisit(_)) => unserved_change("OpenVisit"),
+        Some(Change::OpenScratch(_)) => unserved_change("OpenScratch"),
     }
 }
 
@@ -92,7 +94,9 @@ fn project_dirs(projects: &[api::Project]) -> Option<Vec<Dir>> {
         }
         let root = Dir::parse(&project.dir).ok()?;
         let worktrees = match project.holds.as_ref()? {
-            api::project::Holds::Folder(own) => {
+            api::project::Holds::Folder(own)
+            | api::project::Holds::Scratch(own)
+            | api::project::Holds::Visit(own) => {
                 if own.folder != project.dir {
                     return None;
                 }
@@ -198,6 +202,7 @@ impl Daemon for OverTailnet {
     type AskStream = <Host as Daemon>::AskStream;
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
     type NewProjectStream = <Host as Daemon>::NewProjectStream;
+    type PromoteScratchStream = <Host as Daemon>::PromoteScratchStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
     type CreatePullRequestStream = <Host as Daemon>::CreatePullRequestStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
@@ -749,6 +754,27 @@ impl Daemon for OverTailnet {
         Err(unserved("NewProject").into())
     }
 
+    async fn list_scratch(
+        &self,
+        _: Request<api::ListScratchRequest>,
+    ) -> Result<Response<api::ListScratchResponse>, Status> {
+        Err(unserved("ListScratch").into())
+    }
+
+    async fn start_scratch(
+        &self,
+        _: Request<api::StartScratchRequest>,
+    ) -> Result<Response<api::StartScratchResponse>, Status> {
+        Err(unserved("StartScratch").into())
+    }
+
+    async fn promote_scratch(
+        &self,
+        _: Request<api::PromoteScratchRequest>,
+    ) -> Result<Response<Self::PromoteScratchStream>, Status> {
+        Err(unserved("PromoteScratch").into())
+    }
+
     async fn list_contents(
         &self,
         _: Request<ListContentsRequest>,
@@ -1266,6 +1292,7 @@ mod tests {
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
                 cloning: Arc::default(),
+                promoting: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
             };
@@ -1857,6 +1884,7 @@ mod tests {
             type AskStream = BoxStream<api::AskResponse>;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type NewProjectStream = <Host as Daemon>::NewProjectStream;
+            type PromoteScratchStream = <Host as Daemon>::PromoteScratchStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type CreatePullRequestStream = <Host as Daemon>::CreatePullRequestStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
@@ -2364,6 +2392,24 @@ mod tests {
             ) -> Result<Response<Self::NewProjectStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn list_scratch(
+                &self,
+                _: Request<api::ListScratchRequest>,
+            ) -> Result<Response<api::ListScratchResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn start_scratch(
+                &self,
+                _: Request<api::StartScratchRequest>,
+            ) -> Result<Response<api::StartScratchResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn promote_scratch(
+                &self,
+                _: Request<api::PromoteScratchRequest>,
+            ) -> Result<Response<Self::PromoteScratchStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_contents(
                 &self,
                 _: Request<ListContentsRequest>,
@@ -2621,6 +2667,7 @@ mod tests {
                     push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                     devices_file: None,
                     cloning: Arc::default(),
+                    promoting: Arc::default(),
                     ack_posts: Arc::default(),
                     forwards,
                 }
@@ -2802,6 +2849,7 @@ mod tests {
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
                 cloning: Arc::default(),
+                promoting: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
             };
@@ -3084,6 +3132,7 @@ mod tests {
                     push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                     devices_file: None,
                     cloning: Arc::default(),
+                    promoting: Arc::default(),
                     ack_posts: Arc::default(),
                     forwards,
                 }
@@ -3449,6 +3498,7 @@ mod tests {
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
                 cloning: Arc::default(),
+                promoting: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
             };
@@ -3698,6 +3748,7 @@ mod tests {
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
                 cloning: Arc::default(),
+                promoting: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
             };

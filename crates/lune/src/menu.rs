@@ -1325,6 +1325,7 @@ enum Typing {
     Machine,
     Branch(WorktreeTarget),
     Rename(Renames),
+    PromoteScratch(Dir),
     FlowPrompt {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -1378,6 +1379,7 @@ impl Typing {
             Typing::Machine => SSH_TITLE,
             Typing::Branch(_) => WORKTREE_TITLE,
             Typing::Rename(_) => RENAME_TITLE,
+            Typing::PromoteScratch(_) => "Make it a project",
             Typing::FlowPrompt { .. } => SHIP_PROMPT_TITLE,
             Typing::FlowStartPrHeld(_) => "Ship PR (held)",
             Typing::FlowHold { .. } => "Hold before land",
@@ -1392,6 +1394,7 @@ impl Typing {
             Typing::Branch(_) => BRANCH_HINT,
             Typing::Rename(Renames::Terminal(_) | Renames::Worktree(_)) => UNRENAME_HINT,
             Typing::Rename(Renames::Project(_)) => RENAME_HINT,
+            Typing::PromoteScratch(_) => "new project name under ~/lune/",
             Typing::FlowPrompt { .. } => SHIP_PROMPT_HINT,
             Typing::FlowHold { hint, .. } => hint,
             Typing::FlowStartPrHeld(_) => {
@@ -1405,7 +1408,7 @@ impl Typing {
     fn enter(&self) -> &'static str {
         match self {
             Typing::Machine => "Add",
-            Typing::Branch(_) => "Make",
+            Typing::Branch(_) | Typing::PromoteScratch(_) => "Make",
             Typing::Rename(_) => "Rename",
             Typing::FlowPrompt { .. } | Typing::FlowStartPrHeld(_) => "Ship",
             Typing::FlowHold { .. } => "Hold",
@@ -1421,6 +1424,7 @@ impl Typing {
             Typing::Machine
             | Typing::Branch(_)
             | Typing::Rename(_)
+            | Typing::PromoteScratch(_)
             | Typing::FlowHold { .. }
             | Typing::FlowAfter(_) => false,
         }
@@ -1435,6 +1439,7 @@ impl Typing {
             Typing::Machine
             | Typing::Branch(_)
             | Typing::Rename(_)
+            | Typing::PromoteScratch(_)
             | Typing::FlowHold { .. }
             | Typing::FlowAfter(_) => None,
         }
@@ -1476,6 +1481,14 @@ impl Typing {
                     Err(why) => Entered::Wrong(why),
                 }
             }
+            Typing::PromoteScratch(dir) => match luned::repositories::NewFolder::parse(typed) {
+                Ok(folder) => Entered::Done(Done::PromoteScratch {
+                    on: on.clone(),
+                    dir,
+                    folder,
+                }),
+                Err(why) => Entered::Wrong(why),
+            },
             Typing::FlowPrompt { worktree, mode } => {
                 let prompt = typed.trim();
                 if prompt.is_empty() {
@@ -1607,6 +1620,10 @@ pub enum ProjectPurpose {
     FileIssue,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Chain is always held behind Box in ChainOffer"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chain {
     Prompt {
@@ -2020,6 +2037,11 @@ impl Prompt {
     }
 
     #[must_use]
+    pub fn promote_scratch(dir: Dir) -> Prompt {
+        Prompt::new(Typing::PromoteScratch(dir))
+    }
+
+    #[must_use]
     pub fn launches_agent(&self) -> bool {
         self.typing.launches_agent()
     }
@@ -2310,6 +2332,11 @@ impl Chain {
             }
             Offer::RenameProject(project) => ChainOffer::Chain(Box::new(Chain::Prompt {
                 prompt: Prompt::rename(Renames::Project(project.id())),
+                on: on.clone(),
+                aimed: ChainTarget::Project((*project).clone()),
+            })),
+            Offer::PromoteScratch(project, dir) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::promote_scratch((*dir).clone()),
                 on: on.clone(),
                 aimed: ChainTarget::Project((*project).clone()),
             })),
@@ -2825,6 +2852,7 @@ enum Offer<'t> {
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
     RenameProject(&'t ProjectRow),
+    PromoteScratch(&'t ProjectRow, &'t Dir),
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
@@ -3520,6 +3548,13 @@ impl Context {
             Action::Projects => Offer::Shortcut(Shortcut::Projects),
             Action::FilterProject => Offer::Shortcut(Shortcut::FilterProject),
             Action::RenameProject => Offer::RenameProject(self.project_row()?),
+            Action::PromoteScratch => {
+                let project = self.project_row()?;
+                let dir = self.project_dir()?;
+                project
+                    .is_scratch()
+                    .then_some(Offer::PromoteScratch(project, dir))?
+            }
             Action::CloseProject => Offer::CloseProject(self.project_row()?.listed()),
             Action::ShipFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Ship,
@@ -4641,6 +4676,11 @@ pub enum Done {
     },
     Ssh(Destination),
     Forget(Destination),
+    PromoteScratch {
+        on: Machine,
+        dir: Dir,
+        folder: luned::repositories::NewFolder,
+    },
     Worktree(Machine, ProjectId, Branch),
     WorktreeAt(Machine, crate::worktrees::Folder, Branch),
     NewWorktreeIn(Machine),
@@ -5962,6 +6002,14 @@ impl InteractiveMenu {
                 InteractiveStage::Typing {
                     keys,
                     prompt: Prompt::rename(Renames::Project(project.id())),
+                },
+                InteractiveWants::Nothing,
+                skills_asked,
+            ),
+            Offer::PromoteScratch(_, dir) => stays(
+                InteractiveStage::Typing {
+                    keys,
+                    prompt: Prompt::promote_scratch(dir.clone()),
                 },
                 InteractiveWants::Nothing,
                 skills_asked,
@@ -10189,6 +10237,14 @@ mod tests {
             waiting_ctx,
             open_pr_ctx,
             project_on(Machine::Local),
+            Context::of_project(
+                Machine::Local,
+                ProjectTarget {
+                    project: ProjectRow::new_scratch("quick-note", 99),
+                    dir: Dir::parse("/home/u/lune/.scratch/2026-12-26-quick-note").unwrap(),
+                },
+                Origin::Sidebar,
+            ),
             Context::of_machine(vps, Origin::Sidebar),
             Context::of_machine(Machine::Local, Origin::Views).with_aloud_active(true),
             view_context_arranged(Machine::Local, row(), Some(Grouped::Panes)),
@@ -16832,6 +16888,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {expected_desc} in {group_name}"));
             assert_eq!(row.keys, "Space / palette", "{group_name}: {}", row.does);
         }
+    }
+
+    #[test]
+    fn promote_scratch_checks_project_kind_not_folder_path() {
+        let scratch_looking_dir = Dir::parse("/tmp/lune/.scratch/2026-12-26-fake").unwrap();
+        let plain = Context::of_project(
+            Machine::Local,
+            ProjectTarget {
+                project: ProjectRow::new("fake", 10),
+                dir: scratch_looking_dir.clone(),
+            },
+            Origin::Sidebar,
+        );
+        assert!(!plain.fits(Action::PromoteScratch));
+
+        let real_scratch = Context::of_project(
+            Machine::Local,
+            ProjectTarget {
+                project: ProjectRow::new_scratch("real", 11),
+                dir: scratch_looking_dir,
+            },
+            Origin::Sidebar,
+        );
+        assert!(real_scratch.fits(Action::PromoteScratch));
     }
 
     #[test]

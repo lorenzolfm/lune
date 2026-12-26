@@ -26,13 +26,13 @@ use crossterm::event::{
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
 use lune_diff::viewer::{CommentBatch, CommentBuffer};
-use lune_domain::agent::FlowHarness;
+use lune_domain::agent::{FlowHarness, LaunchOptions};
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
 use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    self, Argv, Arranged, Dir, Name, Opens, ProjectId, ViewId, WorktreeId,
+    self, Argv, Arranged, Dir, Name, Opens, ProjectId, Prompted, ViewId, WorktreeId,
 };
 use lune_domain::rows;
 use lune_protocol::copy::{
@@ -254,8 +254,9 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
+#[cfg(test)]
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
-
+#[cfg(test)]
 const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
@@ -321,6 +322,11 @@ pub enum Event {
     OrchestratorStarted {
         on: Machine,
         started: Result<(WorktreeId, ViewId), String>,
+    },
+    WelcomeLoaded {
+        on: Machine,
+        repositories: Option<Vec<luned::repositories::Repository>>,
+        scratch: Option<Vec<luned::repositories::scratch::ScratchFolder>>,
     },
     Unclosed {
         on: Machine,
@@ -985,6 +991,7 @@ enum InsertTarget {
     Terminal(LockedView),
     AwaitingOrUnlaid,
     Home(home::Key),
+    Welcome,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1209,12 +1216,19 @@ mod pane {
         Insert(InsertTarget),
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WelcomeSide {
+        Sidebar,
+        Normal,
+        Insert,
+    }
+
     #[expect(
         clippy::large_enum_variant,
         reason = "lune holds one right side, shown at a time"
     )]
     enum Inner {
-        SidebarOnly,
+        SidebarOnly(WelcomeSide),
         Split { right: Right, side: SplitSide },
     }
 
@@ -1222,16 +1236,18 @@ mod pane {
 
     impl Pane {
         pub(super) fn sidebar_only() -> Pane {
-            Pane(Inner::SidebarOnly)
+            Pane(Inner::SidebarOnly(WelcomeSide::Sidebar))
         }
 
         pub(super) fn is_sidebar_only(&self) -> bool {
-            matches!(self.0, Inner::SidebarOnly)
+            matches!(self.0, Inner::SidebarOnly(_))
         }
 
         pub(super) fn side(&self) -> SplitSide {
             match &self.0 {
-                Inner::SidebarOnly => SplitSide::Sidebar(SidebarSide::Pinned),
+                Inner::SidebarOnly(WelcomeSide::Sidebar) => SplitSide::Sidebar(SidebarSide::Pinned),
+                Inner::SidebarOnly(WelcomeSide::Normal) => SplitSide::Session(ViewMode::Normal),
+                Inner::SidebarOnly(WelcomeSide::Insert) => SplitSide::Session(ViewMode::Insert),
                 Inner::Split { side, .. } => *side,
             }
         }
@@ -1252,27 +1268,32 @@ mod pane {
 
         pub(super) fn right(&self) -> Option<&Right> {
             match &self.0 {
-                Inner::SidebarOnly => None,
+                Inner::SidebarOnly(_) => None,
                 Inner::Split { right, .. } => Some(right),
             }
         }
 
         pub(super) fn insert_target(&self) -> Option<InsertTarget> {
-            self.right().and_then(Right::insert_target)
+            match &self.0 {
+                Inner::SidebarOnly(_) => Some(InsertTarget::Welcome),
+                Inner::Split { right, .. } => right.insert_target(),
+            }
         }
 
         pub(super) fn focus_state(&self) -> PaneFocus {
             match &self.0 {
-                Inner::SidebarOnly
+                Inner::SidebarOnly(WelcomeSide::Sidebar)
                 | Inner::Split {
                     side: SplitSide::Sidebar(_),
                     ..
                 } => PaneFocus::Sidebar,
-                Inner::Split {
+                Inner::SidebarOnly(WelcomeSide::Normal)
+                | Inner::Split {
                     side:
                         SplitSide::Session(ViewMode::Normal) | SplitSide::Collapsed(ViewMode::Normal),
                     ..
                 } => PaneFocus::Normal,
+                Inner::SidebarOnly(WelcomeSide::Insert) => PaneFocus::Insert(InsertTarget::Welcome),
                 Inner::Split {
                     right,
                     side:
@@ -1287,7 +1308,22 @@ mod pane {
 
         pub(super) fn set_side(&mut self, next: SplitSide) -> SplitSide {
             match &mut self.0 {
-                Inner::SidebarOnly => SplitSide::Sidebar(SidebarSide::Pinned),
+                Inner::SidebarOnly(side) => match next {
+                    SplitSide::Sidebar(_) => {
+                        *side = WelcomeSide::Sidebar;
+                        SplitSide::Sidebar(SidebarSide::Pinned)
+                    }
+                    SplitSide::Session(ViewMode::Normal)
+                    | SplitSide::Collapsed(ViewMode::Normal) => {
+                        *side = WelcomeSide::Normal;
+                        SplitSide::Session(ViewMode::Normal)
+                    }
+                    SplitSide::Session(ViewMode::Insert)
+                    | SplitSide::Collapsed(ViewMode::Insert) => {
+                        *side = WelcomeSide::Insert;
+                        SplitSide::Session(ViewMode::Insert)
+                    }
+                },
                 Inner::Split { right, side } => {
                     *side = next.normalize_for_insert(right.insert_target().is_some());
                     *side
@@ -1300,14 +1336,14 @@ mod pane {
                 .side()
                 .normalize_for_insert(next.insert_target().is_some());
             match std::mem::replace(&mut self.0, Inner::Split { right: next, side }) {
-                Inner::SidebarOnly => None,
+                Inner::SidebarOnly(_) => None,
                 Inner::Split { right, .. } => Some(right),
             }
         }
 
         pub(super) fn drop_right(&mut self) -> Option<Right> {
-            match std::mem::replace(&mut self.0, Inner::SidebarOnly) {
-                Inner::SidebarOnly => None,
+            match std::mem::replace(&mut self.0, Inner::SidebarOnly(WelcomeSide::Sidebar)) {
+                Inner::SidebarOnly(_) => None,
                 Inner::Split { right, .. } => Some(right),
             }
         }
@@ -1348,7 +1384,7 @@ mod pane {
                     right: Right::Worktree(viewed),
                     ..
                 } => Some(viewed),
-                Inner::SidebarOnly
+                Inner::SidebarOnly(_)
                 | Inner::Split {
                     right: Right::Home(_) | Right::Making(_),
                     ..
@@ -3243,6 +3279,25 @@ enum MakeWorktree {
         on: Machine,
         folder: worktrees::Folder,
     },
+    Visit {
+        on: Machine,
+        folder: worktrees::Folder,
+    },
+    StartScratch {
+        on: Machine,
+        prompt: String,
+        opens: Opens,
+    },
+    OpenScratch {
+        on: Machine,
+        dir: Dir,
+    },
+    PromoteScratch {
+        on: Machine,
+        dir: Dir,
+        folder: NewFolder,
+        opens: Opens,
+    },
     ToResume {
         on: Machine,
         folder: Dir,
@@ -3292,6 +3347,10 @@ impl MakeWorktree {
             MakeWorktree::Branch { .. }
             | MakeWorktree::Add { .. }
             | MakeWorktree::At { .. }
+            | MakeWorktree::Visit { .. }
+            | MakeWorktree::StartScratch { .. }
+            | MakeWorktree::OpenScratch { .. }
+            | MakeWorktree::PromoteScratch { .. }
             | MakeWorktree::ToResume { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
@@ -3923,6 +3982,7 @@ fn wall_secs(wall: SystemTime) -> i128 {
 
 pub struct App {
     pane: Pane,
+    welcome: crate::welcome::Launcher,
     window_move: WindowMove,
     locked: LockedViews,
     homes: home::Homes,
@@ -4630,6 +4690,7 @@ impl Runner {
             let effects = app.take_effects();
             if effects.is_empty() {
                 self.drop_closed_search(app);
+                self.load_welcome_if_needed(app);
                 return Ok(());
             }
             for effect in effects {
@@ -4641,6 +4702,17 @@ impl Runner {
             "running app effects settles within {EFFECTS_PASSES_MAX} passes"
         );
         Ok(())
+    }
+
+    fn load_welcome_if_needed(&mut self, app: &mut App) {
+        if app.pane.right().is_some() || !app.welcome.needs_load() {
+            return;
+        }
+        app.welcome.mark_loading();
+        self.perform_load_welcome(app, Machine::Local);
+        for remote in app.configured_remotes.iter().cloned().collect::<Vec<_>>() {
+            self.perform_load_welcome(app, Machine::Remote(remote));
+        }
     }
 
     fn drop_closed_search(&mut self, app: &App) {
@@ -6435,6 +6507,39 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
+                MakeWorktree::Visit { on, folder } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::open_visit(&luned, &on, &folder)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::StartScratch { on, prompt, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "scratch");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::start_scratch(&luned, &on, &prompt, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::OpenScratch { on, dir } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "scratch");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::open_scratch(&luned, &on, &dir)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::PromoteScratch {
+                    on,
+                    dir,
+                    folder,
+                    opens,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::promote_scratch(&luned, &on, &dir, &folder, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
                 MakeWorktree::ToResume { on, folder, argv } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
@@ -6861,6 +6966,35 @@ impl Runner {
         }));
     }
 
+    fn perform_load_welcome(&mut self, app: &mut App, on: Machine) {
+        let Ok(luned) = self.luned().map(Path::to_owned) else {
+            app.welcome.invalidate();
+            return;
+        };
+        let Ok(slot) = jobs::try_slot() else {
+            app.welcome.invalidate();
+            return;
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let mut repositories = None;
+            let mut scratch = None;
+            if let Ok(mut client) = Luned::at(&luned, &on, reach::ANSWER) {
+                if let Ok(found) = client.repositories() {
+                    repositories = Some(found.repositories);
+                }
+                if let Ok(folders) = client.scratch_folders() {
+                    scratch = Some(folders);
+                }
+            }
+            events.deliver(Event::WelcomeLoaded {
+                on,
+                repositories,
+                scratch,
+            });
+        }));
+    }
+
     fn perform_wake_view(&mut self, app: &mut App, on: Machine, view: ViewId, now: Moment) {
         let luned = match self.luned() {
             Ok(luned) => luned.to_owned(),
@@ -7051,6 +7185,7 @@ impl App {
         let echo = voiced::Echo::default();
         App {
             pane,
+            welcome: crate::welcome::Launcher::new(),
             window_move: WindowMove::Idle,
             locked: LockedViews::default(),
             homes: home::Homes::default(),
@@ -8623,6 +8758,7 @@ impl App {
                     .into_iter()
                     .flatten()
                     .collect();
+                let remotes_changed = self.configured_remotes != configured;
                 let removed = self
                     .configured_remotes
                     .iter()
@@ -8631,6 +8767,9 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
+                if removed {
+                    self.welcome.retain_remotes(&self.configured_remotes);
+                }
                 let now_unreached: HashSet<Destination> = host
                     .remotes
                     .iter()
@@ -8647,6 +8786,9 @@ impl App {
                     })
                     .cloned()
                     .collect();
+                if remotes_changed || !reconnected_remotes.is_empty() {
+                    self.welcome.invalidate();
+                }
                 self.unreached_remotes = now_unreached;
                 let configured_remotes = &self.configured_remotes;
                 self.overnight_listings.retain(|on, listing| {
@@ -8832,6 +8974,14 @@ impl App {
             Event::Goes(going) => self.goes(going, now.system),
             Event::OrchestratorStarted { on, started } => {
                 self.orchestrator_started(on, started, now);
+                true
+            }
+            Event::WelcomeLoaded {
+                on,
+                repositories,
+                scratch,
+            } => {
+                self.welcome.apply_loaded(&on, repositories, scratch);
                 true
             }
             #[cfg(not(target_os = "macos"))]
@@ -9677,7 +9827,10 @@ impl App {
     fn focused_terminal_view(&self) -> Option<LockedView> {
         match self.right_insert_target() {
             Some(InsertTarget::Terminal(view)) => Some(view),
-            Some(InsertTarget::AwaitingOrUnlaid | InsertTarget::Home(_)) | None => None,
+            Some(
+                InsertTarget::AwaitingOrUnlaid | InsertTarget::Home(_) | InsertTarget::Welcome,
+            )
+            | None => None,
         }
     }
 
@@ -11259,6 +11412,9 @@ impl App {
                 self.effects.cancel_ask(turn);
                 return true;
             }
+            if matches!(route.target, InsertTarget::Welcome) && self.welcome.clear_if_active() {
+                return true;
+            }
             self.leave_insert_to_sidebar(route, moment);
             return true;
         }
@@ -11683,10 +11839,55 @@ impl App {
         Palette { context, agent }
     }
 
+    fn handle_welcome_action(
+        &mut self,
+        action: crate::welcome::WelcomeAction,
+        now: SystemTime,
+    ) -> bool {
+        match action {
+            crate::welcome::WelcomeAction::None => false,
+            crate::welcome::WelcomeAction::Changed => true,
+            crate::welcome::WelcomeAction::StartScratch { on, prompt } => {
+                let opens = if prompt.trim().is_empty() {
+                    self.first_agent()
+                } else {
+                    Prompted::new(
+                        self.sidebar.kept_harness(),
+                        prompt.clone(),
+                        LaunchOptions::default(),
+                    )
+                    .map_or_else(|_| self.first_agent(), Opens::Agent)
+                };
+                self.make_worktree(MakeWorktree::StartScratch { on, prompt, opens });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenProject { on, place } => {
+                let _ = self.go(&on, &place, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenRepository { on, folder } => {
+                self.make_worktree(MakeWorktree::At { on, folder });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenScratch { on, dir } => {
+                self.make_worktree(MakeWorktree::OpenScratch { on, dir });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+        }
+    }
+
     #[must_use]
     fn key_to_session(&mut self, key: &PressedKey, now: SystemTime) -> bool {
         if self.in_talk() {
             self.hush();
+        }
+        if self.pane.right().is_none() {
+            let listing = self.sidebar.listing();
+            let action = self.welcome.key(key.event(), &listing);
+            return self.handle_welcome_action(action, now);
         }
         if key.code() == KeyCode::Enter
             && key.modifiers().is_empty()
@@ -12144,6 +12345,9 @@ impl App {
 
     #[must_use]
     fn paste(&mut self, text: &str) -> bool {
+        if self.pane.right().is_none() {
+            return self.welcome.paste(text);
+        }
         self.pane
             .with_right_mut(|right| match right {
                 Right::Worktree(right) => right.paste(text),
@@ -12276,6 +12480,7 @@ impl App {
     }
 
     fn replace_right(&mut self, next: Right) {
+        self.welcome.invalidate();
         let old = self.pane.replace_right(next);
         self.finish_dropped(old);
     }
@@ -13028,7 +13233,14 @@ impl App {
                     self.session_mouse(mouse, now);
                     return;
                 }
-                None => return,
+                None => {
+                    if down {
+                        self.enter_insert(now.system);
+                    }
+                    let action = self.welcome.mouse(mouse);
+                    let _ = self.handle_welcome_action(action, now.system);
+                    return;
+                }
             }
         }
         if self.pane.collapsed() {
@@ -13506,6 +13718,25 @@ impl App {
             }
             Asked::NewWorktreeAt { on, folder, branch } => {
                 self.make_worktree(MakeWorktree::BranchedAt { on, folder, branch });
+                self.enter_insert(wall);
+            }
+            Asked::PromoteScratch { on, dir, folder } => {
+                let target = folder.target();
+                let opens = self.first_agent();
+                if self.make_worktree(MakeWorktree::PromoteScratch {
+                    on: on.clone(),
+                    dir,
+                    folder,
+                    opens,
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("promoting scratch to {target}"),
+                        Machine::Remote(destination) => {
+                            format!("promoting scratch to {target} on {destination}")
+                        }
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
                 self.enter_insert(wall);
             }
             Asked::Rename { on, rename } => {
@@ -15971,6 +16202,10 @@ impl App {
                 self.make_worktree(MakeWorktree::At { on, folder });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
+            Picked::Visit { on, folder } => {
+                self.make_worktree(MakeWorktree::Visit { on, folder });
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
             Picked::Clone { on, repository } => {
                 let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::Clone {
@@ -17111,10 +17346,16 @@ impl App {
         match (self.pane.side(), direction) {
             (SplitSide::Sidebar(_), Direction::Left) => {}
             (SplitSide::Sidebar(_), Direction::Right) => {
-                self.enter_normal(now);
+                if self.pane.right().is_none() {
+                    self.enter_insert(now);
+                } else {
+                    self.enter_normal(now);
+                }
             }
             (SplitSide::Session(_) | SplitSide::Collapsed(_), Direction::Left) => {
-                if self.home().is_some() || matches!(self.pane.right(), Some(Right::Making(_))) {
+                if self.home().is_some()
+                    || matches!(self.pane.right(), Some(Right::Making(_)) | None)
+                {
                     self.step_to_sidebar(no_box, now);
                 } else {
                     self.step_asked(direction, now);
@@ -17402,6 +17643,7 @@ impl App {
 
     fn unview(&mut self, now: SystemTime) {
         self.drop_shown();
+        self.welcome.invalidate();
         self.sidebar.unseat(now);
         self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now);
     }
@@ -18346,6 +18588,10 @@ impl App {
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
         let shortcuts = self.sidebar.single_key_shortcuts();
+        let welcome_focused = matches!(
+            self.pane.focus_state(),
+            PaneFocus::Insert(InsertTarget::Welcome)
+        );
         let mut views_clean = Some(views_clean);
         let (right_cursor, overlays) = self
             .pane
@@ -18365,14 +18611,12 @@ impl App {
                     }
                     Right::Making(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
-                        match self.sidebar.making(shown.menu) {
-                            Some(making) => {
-                                let frame = SpinnerFrame::at(now.system);
-                                cadence.merge(making.draw(buffer, views, frame));
-                            }
-                            None => {
-                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
-                            }
+                        if let Some(making) = self.sidebar.making(shown.menu) {
+                            let frame = SpinnerFrame::at(now.system);
+                            cadence.merge(making.draw(buffer, views, frame));
+                        } else {
+                            let listing = self.sidebar.listing();
+                            let _ = self.welcome.draw(buffer, views, &listing, false);
                         }
                         let making_cursor =
                             crate::cursor::navigation_on_row(buffer, views, views.y);
@@ -18385,8 +18629,10 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
-                let empty_cursor = crate::cursor::navigation_on_row(buffer, views, views.y);
+                let listing = self.sidebar.listing();
+                let prompt_cursor = self.welcome.draw(buffer, views, &listing, welcome_focused);
+                let empty_cursor = prompt_cursor
+                    .or_else(|| crate::cursor::navigation_on_row(buffer, views, views.y));
                 (empty_cursor, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -18617,6 +18863,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
+#[cfg(test)]
 fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
@@ -22218,8 +22465,8 @@ mod tests {
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar(SidebarSide::Pinned),
-            "an empty pane keeps focus on the sidebar"
+            SplitSide::Session(ViewMode::Insert),
+            "the welcome pane takes insert focus for typing"
         );
         assert_eq!(app.revive_machine(), Machine::Local);
 
@@ -40925,6 +41172,61 @@ diff --git a/src/lib.rs b/src/lib.rs
         updated.stage = lune_domain::reviews::ReviewStage::Posted;
         assert!(poll(&mut app, Ok(vec![updated.clone()])));
         assert!(!poll(&mut app, Ok(vec![updated])));
+    }
+
+    #[test]
+    fn welcome_launcher_accepts_focused_typing_paste_and_starts_prompted_scratch() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        for ch in "start server".chars() {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(ch)))),
+                now,
+            );
+        }
+        assert_eq!(app.welcome.prompt(), "start server");
+
+        app.handle_at(Event::Input(Input::Paste(" now".to_owned())), now);
+        assert_eq!(app.welcome.prompt(), "start server now");
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::StartScratch {
+                    on: Machine::Local,
+                    prompt,
+                    opens: Opens::Agent(_),
+                }) if prompt == "start server now"
+            )),
+            "Enter on Welcome starts a prompted scratch run: {effects:?}"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('a')))),
+            now,
+        );
+        assert_eq!(app.welcome.prompt(), "a");
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert_eq!(app.welcome.prompt(), "");
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
     }
 
     fn cmd(raw: &str) -> SuggestedCommand {

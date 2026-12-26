@@ -234,7 +234,9 @@ fn commands_of(held: &mut Held) -> Vec<Vec<Option<String>>> {
     for project in &mut kept.projects {
         let worktrees: &mut [api::Worktree] = match &mut project.holds {
             Some(Holds::Clone(clone)) => &mut clone.worktrees,
-            Some(Holds::Folder(own)) => std::slice::from_mut(own),
+            Some(Holds::Folder(own) | Holds::Scratch(own) | Holds::Visit(own)) => {
+                std::slice::from_mut(own)
+            }
             None => &mut [],
         };
         for worktree in worktrees {

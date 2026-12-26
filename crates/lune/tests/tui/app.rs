@@ -10,7 +10,7 @@ const COLUMNS: u16 = 120;
 
 const ROWS: u16 = 40;
 
-const UNSHOWN: &str = "No worktree to show yet.";
+const UNSHOWN: &str = "Welcome to Lune";
 
 const LOST: &str = "luned: none runs";
 
