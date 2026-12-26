@@ -187,6 +187,11 @@ impl<B: EditBuffer> Field<B> {
         self.as_str().is_empty()
     }
 
+    #[must_use]
+    pub fn split_at_cursor(&self) -> (&str, &str) {
+        self.as_str().split_at(self.cursor)
+    }
+
     pub fn move_left(&mut self) {
         self.cursor = prev_boundary(self.as_str(), self.cursor);
     }
@@ -231,6 +236,10 @@ impl<B: EditBuffer> Field<B> {
 
     pub fn delete_to_line_start(&mut self) -> bool {
         self.remove(line_start(self.as_str(), self.cursor)..self.cursor)
+    }
+
+    pub fn delete_to_line_end(&mut self) -> bool {
+        self.remove(self.cursor..line_end(self.as_str(), self.cursor))
     }
 
     pub fn delete_prev_word(&mut self) -> bool {
@@ -527,6 +536,14 @@ mod tests {
         assert!(edited.delete_to_line_start());
         assert!(!edited.delete_to_line_start());
         assert_eq!((edited.as_str(), edited.cursor), ("", 0));
+    }
+
+    #[test]
+    fn deleting_to_the_line_end_keeps_the_lines_below() {
+        let mut edited = field("café\nab", 1);
+        assert!(edited.delete_to_line_end());
+        assert!(!edited.delete_to_line_end());
+        assert_eq!((edited.as_str(), edited.cursor), ("c\nab", 1));
     }
 
     #[test]

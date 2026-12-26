@@ -1984,11 +1984,11 @@ impl CommandStage {
 enum ActiveList<'a> {
     PickWorktreeProject {
         rows: &'a Rows<WorktreeProjectKey>,
-        term: &'a str,
+        query: &'a ProjectQuery,
     },
     PickIssueProject {
         rows: &'a Rows<IssueProjectKey>,
-        term: &'a str,
+        query: &'a ProjectQuery,
     },
     Projects(&'a str),
     Commands {
@@ -2010,9 +2010,9 @@ enum ActiveList<'a> {
 impl<'a> ActiveList<'a> {
     fn term(self) -> &'a str {
         match self {
-            ActiveList::PickWorktreeProject { term, .. }
-            | ActiveList::PickIssueProject { term, .. }
-            | ActiveList::Projects(term)
+            ActiveList::PickWorktreeProject { query, .. }
+            | ActiveList::PickIssueProject { query, .. } => query.as_str(),
+            ActiveList::Projects(term)
             | ActiveList::Commands { term, .. }
             | ActiveList::Worktrees { term, .. }
             | ActiveList::Agents(term)
@@ -4503,10 +4503,7 @@ impl Picker {
                     query,
                     ..
                 } => DrawStage::List {
-                    active: ActiveList::PickWorktreeProject {
-                        rows,
-                        term: query.as_str(),
-                    },
+                    active: ActiveList::PickWorktreeProject { rows, query },
                     error: error.as_deref(),
                 },
                 CommandStage::PickProject {
@@ -4514,10 +4511,7 @@ impl Picker {
                     query,
                     ..
                 } => DrawStage::List {
-                    active: ActiveList::PickIssueProject {
-                        rows,
-                        term: query.as_str(),
-                    },
+                    active: ActiveList::PickIssueProject { rows, query },
                     error: None,
                 },
                 CommandStage::Search { error } => DrawStage::List {
@@ -4746,7 +4740,7 @@ impl Picker {
         }
         let width = usize::from(layout.input.width.saturating_sub(2));
         let (line, cursor_col) = typed(
-            prompt.typed(),
+            prompt.typed_row(width),
             PromptRight::Enter(Cow::Borrowed(prompt.enter())),
             width,
         );
@@ -4794,7 +4788,7 @@ impl Picker {
             | skills::Listing::NoMatch => PromptRight::None,
         };
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let (prompt, cursor_col) = typed(skills.typed(), right_hint, width);
+        let (prompt, cursor_col) = typed(sidebar::query(skills.typed(), width), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
         let cursor = draw_input(buffer, layout, aimed, right, prompt, cursor_col);
         spots.extend(self.draw_help(buffer, layout.help));
@@ -4853,7 +4847,7 @@ impl Picker {
             PromptRight::Enter(Cow::Borrowed(skills.enter_label()))
         };
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let (prompt, cursor_col) = typed(search.term(), right_hint, width);
+        let (prompt, cursor_col) = typed(sidebar::query(search.term(), width), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
         let cursor = draw_input(buffer, layout, aimed, right, prompt, cursor_col);
         spots.extend(self.draw_help(buffer, layout.help));
@@ -7797,7 +7791,7 @@ impl Picker {
 
     fn prompt(&self, active: ActiveList<'_>, width: usize) -> (Line<'static>, u16) {
         let action = match active {
-            ActiveList::PickWorktreeProject { rows, term } => {
+            ActiveList::PickWorktreeProject { rows, query } => {
                 let action = match rows.selected() {
                     Some(row) => match &row.key {
                         WorktreeProjectKey::Existing(IssueProjectKey::Housed {
@@ -7816,9 +7810,9 @@ impl Picker {
                     },
                     None => PromptRight::None,
                 };
-                return typed(term, action, width);
+                return typed(query.row(width), action, width);
             }
-            ActiveList::PickIssueProject { rows, term } => {
+            ActiveList::PickIssueProject { rows, query } => {
                 let action = match rows.selected() {
                     Some(row) => {
                         let on = match &row.key {
@@ -7830,7 +7824,7 @@ impl Picker {
                     }
                     None => PromptRight::None,
                 };
-                return typed(term, action, width);
+                return typed(query.row(width), action, width);
             }
             ActiveList::Projects(term) => {
                 let action = match self.projects.selected() {
@@ -7861,7 +7855,7 @@ impl Picker {
                     },
                     None => PromptRight::None,
                 };
-                return typed(term, action, width);
+                return typed(sidebar::query(term, width), action, width);
             }
             ActiveList::Commands { .. } => self.key_prompt(&self.actions),
             ActiveList::Worktrees { .. } => self.key_prompt(&self.worktrees),
@@ -7883,7 +7877,7 @@ impl Picker {
                 None => PromptRight::None,
             },
         };
-        typed(self.term.as_str(), action, width)
+        typed(sidebar::query(self.term.as_str(), width), action, width)
     }
 
     fn key_prompt(&self, rows: &Rows) -> PromptRight<'_> {
@@ -8696,8 +8690,11 @@ enum PromptRight<'a> {
     Error(Cow<'a, str>),
 }
 
-fn typed(input: &str, action: PromptRight<'_>, width: usize) -> (Line<'static>, u16) {
-    let (query_line, cursor_col) = sidebar::query(input, width);
+fn typed(
+    (query_line, cursor_col): (Line<'static>, u16),
+    action: PromptRight<'_>,
+    width: usize,
+) -> (Line<'static>, u16) {
     let mut spans = query_line.spans;
     let used: usize = spans.iter().map(|span| span.content.width()).sum();
     let reserved = used.max(usize::from(cursor_col) + 1);
@@ -13223,6 +13220,42 @@ mod tests {
             press(picker, KeyCode::Down);
         }
         panic!("no palette row {row}: {:?}", shown_actions(picker).0);
+    }
+
+    fn under_cursor(picker: &Picker) -> String {
+        let over = Rect::new(0, 0, 200, 50);
+        let mut buffer = Buffer::empty(over);
+        let (_, _, cursor) = picker.draw(&mut buffer, over, now());
+        let cursor = cursor.expect("a picker that takes text places its cursor");
+        buffer[cursor.position].symbol().to_owned()
+    }
+
+    #[test]
+    fn project_query_and_prompt_draw_the_cursor_where_they_edit() {
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "worktree");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "in");
+        press(&mut picker, KeyCode::Enter);
+
+        typed(&mut picker, "ntes");
+        for _ in 0..3 {
+            press(&mut picker, KeyCode::Left);
+        }
+        assert_eq!(under_cursor(&picker), "t");
+        typed(&mut picker, "o");
+        assert_eq!(under_cursor(&picker), "t");
+        assert_eq!(lit_in_palette(&picker), "notes");
+
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "fx");
+        press(&mut picker, KeyCode::Left);
+        assert_eq!(under_cursor(&picker), "x");
+        typed(&mut picker, "i");
+        assert_eq!(under_cursor(&picker), "x");
+        press(&mut picker, KeyCode::Home);
+        assert_eq!(under_cursor(&picker), "f");
+        assert!(said(&picker).contains(" fix "));
     }
 
     #[test]
