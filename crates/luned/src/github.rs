@@ -2660,7 +2660,7 @@ pub fn follow(
             let mut nudged: HashMap<Branch, Instant> = HashMap::new();
             let forks = Arc::new(Forks::default());
             let mut troubles = Troubles::default();
-            let mut locations = Locations::new(rests.pending());
+            let mut locations = Locations::new(rests);
             loop {
                 let Some(branches) = core::ask(&core, core::Command::Branches) else {
                     return;
@@ -3288,18 +3288,20 @@ fn ask_issues(
 }
 
 struct Locations {
-    retry_after: Duration,
+    rests: Rests,
     seen: BTreeMap<Dir, said::Said>,
     on: BTreeMap<Branch, Vec<Dir>>,
+    failed: BTreeMap<Dir, u32>,
     retry_at: Option<Instant>,
 }
 
 impl Locations {
-    fn new(retry_after: Duration) -> Self {
+    fn new(rests: Rests) -> Self {
         Self {
-            retry_after,
+            rests,
             seen: BTreeMap::new(),
             on: BTreeMap::new(),
+            failed: BTreeMap::new(),
             retry_at: None,
         }
     }
@@ -3354,7 +3356,7 @@ impl Locations {
             .flat_map(|(branch, dirs)| dirs.iter().map(move |dir| (dir, branch)))
             .collect();
         let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
-        let mut missing = false;
+        let mut failed: BTreeMap<Dir, u32> = BTreeMap::new();
         for (dir, name) in &branches {
             let branch = match cached.get(dir) {
                 Some(&branch) if &branch.1 == name => branch.clone(),
@@ -3364,14 +3366,17 @@ impl Locations {
                     | git::Common::BareUnread(_)
                     | git::Common::Gone
                     | git::Common::Unsaid(_) => {
-                        missing = true;
+                        let before = self.failed.get(dir).copied().unwrap_or(0);
+                        failed.insert(dir.clone(), before.saturating_add(1));
                         continue;
                     }
                 },
             };
             on.entry(branch).or_default().push(dir.clone());
         }
-        self.retry_at = missing.then(|| Instant::now() + self.retry_after);
+        let fewest = failed.values().min();
+        self.retry_at = fewest.map(|&failed| Instant::now() + self.rests.after_failures(failed));
+        self.failed = failed;
         self.on = on;
         self.seen = branches;
     }
@@ -4882,7 +4887,7 @@ mod tests {
             })
             .collect();
 
-        let mut locations = Locations::new(Duration::from_mins(2));
+        let mut locations = Locations::new(issue_rests());
         let now = Instant::now();
         let mut lookups = 0usize;
         locations.update(
@@ -4929,7 +4934,7 @@ mod tests {
 
         let initial =
             BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
-        let mut locations = Locations::new(Duration::from_mins(2));
+        let mut locations = Locations::new(issue_rests());
         let now = Instant::now();
         locations.update(
             initial,
@@ -5015,7 +5020,7 @@ mod tests {
 
         let branches =
             BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
-        let mut locations = Locations::new(Duration::from_mins(2));
+        let mut locations = Locations::new(issue_rests());
         let now = Instant::now();
         locations.update(
             branches.clone(),
@@ -5060,7 +5065,7 @@ mod tests {
         let main = said::Said::new("main".to_owned()).unwrap();
         let branches = BTreeMap::from([(dir.clone(), main.clone())]);
         let now = Instant::now();
-        let rest = Duration::from_secs(120);
+        let rests = issue_rests();
 
         for failure in [
             git::Common::NoRepository,
@@ -5068,7 +5073,7 @@ mod tests {
             git::Common::Gone,
             git::Common::Unsaid("failed".to_owned()),
         ] {
-            let mut locations = Locations::new(rest);
+            let mut locations = Locations::new(rests);
             locations.update(
                 branches.clone(),
                 |_| false,
@@ -5078,7 +5083,7 @@ mod tests {
             locations.update(branches.clone(), |_| true, now, |_| failure.clone());
             assert!(locations.on.is_empty());
             let retry_at = locations.retry_at.unwrap();
-            assert!(retry_at >= now + rest);
+            assert!(retry_at >= now + rests.pending());
 
             locations.update(
                 branches.clone(),
@@ -5104,6 +5109,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_whose_repository_stays_unread_is_looked_up_ever_less_often() {
+        let secs = Duration::from_secs;
+        let slow = Dir::parse("/tmp/slow").unwrap();
+        let added = Dir::parse("/tmp/added").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let mut branches = BTreeMap::from([(slow, main.clone())]);
+        let mut locations = Locations::new(issue_rests());
+        let mut rests_after = |branches: &BTreeMap<Dir, said::Said>| {
+            let began = Instant::now();
+            let due = locations.retry_at.unwrap_or(began);
+            let unread = |_: &Dir| git::Common::Unsaid("no answer".to_owned());
+            locations.update(branches.clone(), |_| false, due, unread);
+            let ended = Instant::now();
+            let retry_at = locations.retry_at.unwrap();
+            move |rest| retry_at >= began + rest && retry_at <= ended + rest
+        };
+        for rest in [15, 30, 60, 120, 120] {
+            assert!(rests_after(&branches)(secs(rest)), "{rest}");
+        }
+        branches.insert(added, main);
+        for rest in [15, 30, 60, 120, 120] {
+            assert!(rests_after(&branches)(secs(rest)), "{rest} once added");
+        }
+    }
+
+    #[test]
     fn a_lookup_retry_probes_only_missing_worktrees() {
         let repo = OsDir::parse("/tmp/repo/.git").unwrap();
         let first = Dir::parse("/tmp/a").unwrap();
@@ -5113,7 +5144,7 @@ mod tests {
             (first.clone(), main.clone()),
             (second.clone(), main.clone()),
         ]);
-        let mut locations = Locations::new(Duration::from_mins(2));
+        let mut locations = Locations::new(issue_rests());
         locations.update(
             branches.clone(),
             |_| false,
@@ -5155,7 +5186,7 @@ mod tests {
         let new_repo = OsDir::parse("/tmp/new/.git").unwrap();
         let mut branches = BTreeMap::from([(dir.clone(), main.clone())]);
         let now = Instant::now();
-        let mut locations = Locations::new(Duration::from_mins(2));
+        let mut locations = Locations::new(issue_rests());
         locations.update(
             branches.clone(),
             |_| false,
