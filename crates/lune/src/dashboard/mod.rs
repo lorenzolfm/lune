@@ -425,19 +425,22 @@ impl Nav {
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
-            PaneKey::Shortcut('r') if kind == KeyEventKind::Press => {
-                let Some(target) = &self.visible_need else {
-                    return DashboardAction::None;
-                };
-                match &self.chosen {
-                    Some(Chosen {
-                        selection: Selection::Need(chosen),
-                        ..
-                    }) if chosen == target => DashboardAction::ResolveNeed(target.clone()),
-                    _ => DashboardAction::None,
-                }
-            }
+            PaneKey::Shortcut('r') if kind == KeyEventKind::Press => self
+                .chosen_need()
+                .cloned()
+                .map_or(DashboardAction::None, DashboardAction::ResolveNeed),
             _ => DashboardAction::None,
+        }
+    }
+
+    fn chosen_need(&self) -> Option<&NeedTarget> {
+        let visible = self.visible_need.as_ref()?;
+        match &self.chosen {
+            Some(Chosen {
+                selection: Selection::Need(chosen),
+                ..
+            }) if chosen == visible => Some(visible),
+            _ => None,
         }
     }
 }
@@ -535,6 +538,12 @@ impl DashboardPane {
         let at = Position::new(area.x + local.x, area.y + local.y);
         let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
         self.nav.wheeled(plan, area, notch, at);
+    }
+
+    #[must_use]
+    pub fn chosen_need(&self) -> Option<&NeedTarget> {
+        self.loaded.as_ref()?;
+        self.nav.chosen_need()
     }
 
     #[must_use]

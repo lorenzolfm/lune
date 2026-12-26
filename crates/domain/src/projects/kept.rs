@@ -1,3 +1,4 @@
+use lune_protocol::diff::RelativePath;
 use serde::{Deserialize, Serialize};
 
 use super::layout::{NODES_MAX, Preordered, Towards};
@@ -10,7 +11,7 @@ use super::{Runs, Subfolder, Terminal, TerminalViewId, Used, View};
 
 const VERSION_FIRST: u32 = SchemaVersion::V15 as u32;
 
-const VERSION: u32 = SchemaVersion::V21 as u32;
+const VERSION: u32 = SchemaVersion::V22 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -22,6 +23,7 @@ enum SchemaVersion {
     V19 = 19,
     V20 = 20,
     V21 = 21,
+    V22 = 22,
 }
 
 impl SchemaVersion {
@@ -34,6 +36,7 @@ impl SchemaVersion {
             19 => Ok(SchemaVersion::V19),
             20 => Ok(SchemaVersion::V20),
             21 => Ok(SchemaVersion::V21),
+            22 => Ok(SchemaVersion::V22),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -67,6 +70,10 @@ impl SchemaVersion {
 
     fn allows_asks(self) -> bool {
         self.number() >= SchemaVersion::V21.number()
+    }
+
+    fn allows_files(self) -> bool {
+        self.number() >= SchemaVersion::V22.number()
     }
 }
 
@@ -198,6 +205,7 @@ enum KeptNode {
     Review(KeptReview),
     Findings(KeptFindings),
     Dashboard(KeptDashboard),
+    File(KeptFile),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,6 +230,13 @@ struct KeptFindings {
 #[serde(deny_unknown_fields)]
 struct KeptDashboard {
     id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptFile {
+    id: String,
+    path: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -321,6 +336,9 @@ fn bounded(version: SchemaVersion, kept: &[KeptProject]) -> Result<(), String> {
         return Err(format!(
             "it is of version {number}, which holds no dashboard"
         ));
+    }
+    if !version.allows_files() && nodes().any(|it| matches!(it, KeptNode::File(_))) {
+        return Err(format!("it is of version {number}, which holds no file"));
     }
     if !version.allows_findings() && nodes().any(|it| matches!(it, KeptNode::Findings(_))) {
         return Err(format!(
@@ -549,6 +567,11 @@ fn read_tree(tree: Vec<KeptNode>) -> Result<Vec<Preordered<View>>, String> {
         KeptNode::Dashboard(KeptDashboard { id }) => {
             id.parse().map(|id| Preordered::View(View::Dashboard(id)))
         }
+        KeptNode::File(KeptFile { id, path }) => {
+            let path = RelativePath::parse(path).map_err(|why| format!("file view {id}: {why}"))?;
+            id.parse()
+                .map(|id| Preordered::View(View::File { id, path }))
+        }
     });
     tree.collect()
 }
@@ -595,6 +618,10 @@ impl KeptLayout {
                     Preordered::View(View::Dashboard(id)) => {
                         KeptNode::Dashboard(KeptDashboard { id: id.to_string() })
                     }
+                    Preordered::View(View::File { id, path }) => KeptNode::File(KeptFile {
+                        id: id.to_string(),
+                        path: path.as_str().to_owned(),
+                    }),
                 })
                 .collect(),
         });
@@ -811,17 +838,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_layout_family_versions_15_to_21_are_read() {
-        for version in [0, 1, 14, 22] {
+    fn only_the_active_layout_family_versions_15_to_22_are_read() {
+        for version in [0, 1, 14, 23] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(
                 parse(&text).err(),
                 Some(format!(
-                    "it is of version {version}, and this luned reads only 15 to 21"
+                    "it is of version {version}, and this luned reads only 15 to 22"
                 ))
             );
         }
-        for version in [15, 16, 17, 18, 19, 20, 21] {
+        for version in [15, 16, 17, 18, 19, 20, 21, 22] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(parse(&text), Ok(Projects::default()));
         }
@@ -850,7 +877,7 @@ mod tests {
         };
         (projects, _) = projects.changed(change, None, &mut draw).unwrap();
         let want = r#"{
-  "version": 21,
+  "version": 22,
   "projects": [
     {
       "id": "0000000000000001",
@@ -920,8 +947,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18, 19, 20, 21] {
-            let text = want.replace(r#""version": 21"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19, 20, 21, 22] {
+            let text = want.replace(r#""version": 22"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let unopened = r#""clone": [
@@ -929,9 +956,9 @@ mod tests {
             "id": "0000000000000008",
             "worktree": "old"
           },"#;
-        for version in [15, 16, 17, 18, 19, 20, 21] {
+        for version in [15, 16, 17, 18, 19, 20, 21, 22] {
             let missing = want
-                .replace(r#""version": 21"#, &format!(r#""version": {version}"#))
+                .replace(r#""version": 22"#, &format!(r#""version": {version}"#))
                 .replace(r#""clone": ["#, unopened);
             let refused = parse(&missing).unwrap_err();
             assert!(
@@ -1009,7 +1036,7 @@ mod tests {
             })
             .unwrap();
         let want = r#"{
-  "version": 21,
+  "version": 22,
   "projects": [
     {
       "id": "0000000000000001",
@@ -1076,8 +1103,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18, 19, 20, 21] {
-            let text = want.replace(r#""version": 21"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19, 20, 21, 22] {
+            let text = want.replace(r#""version": 22"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let (_, top) = projects.find(worktree).unwrap();
@@ -1185,6 +1212,33 @@ mod tests {
         assert_eq!(parse(&text(16)), Err(refused.to_owned()));
         let refused = "it is of version 15, which holds no dashboard";
         assert_eq!(parse(&text(15)), Err(refused.to_owned()));
+    }
+
+    #[test]
+    fn a_file_view_is_kept_with_its_path_and_only_from_version_22() {
+        let text = |version: u32, path: &str| {
+            format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "b",
+                "layout": {{"tabs": [{{"focus": {{"last": "0000000000000004"}},
+                "tree": [{{"file": {{"id": "0000000000000004", "path": "{path}"}}}}]}}]}}}}]}}}}]}}"#
+            )
+        };
+        let projects = parse(&text(22, "src/main.rs")).unwrap();
+        let (_, worktree) = projects.find(WorktreeId::of(2).unwrap()).unwrap();
+        let views: Vec<&View> = worktree.layout().views().collect();
+        let [View::File { id, path }] = views[..] else {
+            panic!("the layout holds its file view alone: {views:?}");
+        };
+        assert_eq!((id.get(), path.as_str()), (4, "src/main.rs"));
+        assert_eq!(parse(&written(&projects)), Ok(projects.clone()));
+        let refused = "it is of version 21, which holds no file";
+        assert_eq!(parse(&text(21, "src/main.rs")), Err(refused.to_owned()));
+        for refused in ["", "../b", "/b"] {
+            assert!(parse(&text(22, refused)).is_err(), "{refused:?}");
+        }
+        let unnamed = text(22, "b").replace(r#", "path": "b""#, "");
+        assert!(parse(&unnamed).is_err(), "a file view names its file");
     }
 
     #[test]

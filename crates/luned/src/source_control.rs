@@ -60,7 +60,7 @@ const PR_SYSTEM: NonEmpty<'static> = match NonEmpty::try_new(
 };
 
 impl FileState {
-    const fn to_api(self) -> GitFileState {
+    pub(crate) const fn to_api(self) -> GitFileState {
         match self {
             FileState::Untracked => GitFileState::Untracked,
             FileState::Unstaged => GitFileState::Unstaged,
@@ -69,7 +69,7 @@ impl FileState {
         }
     }
 
-    fn of_api(raw: i32) -> Result<Self, String> {
+    pub(crate) fn of_api(raw: i32) -> Result<Self, String> {
         match GitFileState::try_from(raw) {
             Ok(GitFileState::Untracked) => Ok(FileState::Untracked),
             Ok(GitFileState::Unstaged) => Ok(FileState::Unstaged),

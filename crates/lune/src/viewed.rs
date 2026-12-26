@@ -19,6 +19,8 @@ use lune_domain::projects::{
 };
 use lune_protocol::ReadRowsCount;
 use lune_protocol::copy::{CatalogEntry, PaneState, ServiceState, format as copy_format};
+use lune_protocol::diff::RelativePath;
+use luned::files::ReadFileContent;
 use luned::folder;
 use luned::keys::SingleKeyShortcuts;
 use luned::log;
@@ -46,15 +48,16 @@ use crate::attached::{
     tab_spans_capped, text, within,
 };
 use crate::copied::Excerpt;
-use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
+use crate::dashboard::{self, Board, DashboardAction, DashboardPane, NeedTarget};
+use crate::file_view::{self, FileAction, FilePane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
 use crate::icons;
 use crate::machines::Machine;
-use crate::menu::{self, PaneKey};
+use crate::menu::{self, ActivePane, PaneKey};
 use crate::moonlight;
 use crate::review::{
-    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewFindingsContext, ReviewPane,
+    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewDiffCommand, ReviewPane,
     RibbonOverlay,
 };
 use crate::review_findings::{
@@ -175,6 +178,9 @@ pub enum FocusedView {
         title: String,
     },
     Dashboard,
+    File {
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,6 +250,45 @@ pub enum VisualSync {
     Active,
     ActiveUnderOverlay,
     Inactive(VisualExit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbackCommand {
+    Search,
+    NextMatch,
+    PrevMatch,
+    SelectChar,
+    SelectLine,
+    Yank,
+    Top,
+    Bottom,
+    NextWord,
+    PrevWord,
+    TextFlash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollbackContext {
+    pub selecting: bool,
+    pub has_search: bool,
+}
+
+impl ScrollbackContext {
+    #[must_use]
+    pub const fn fits(self, command: ScrollbackCommand) -> bool {
+        match command {
+            ScrollbackCommand::Search
+            | ScrollbackCommand::SelectChar
+            | ScrollbackCommand::SelectLine
+            | ScrollbackCommand::Top
+            | ScrollbackCommand::Bottom
+            | ScrollbackCommand::NextWord
+            | ScrollbackCommand::PrevWord
+            | ScrollbackCommand::TextFlash => true,
+            ScrollbackCommand::NextMatch | ScrollbackCommand::PrevMatch => self.has_search,
+            ScrollbackCommand::Yank => self.selecting,
+        }
+    }
 }
 
 pub enum VisualKeyed {
@@ -848,6 +893,7 @@ struct Layout {
     reviews: BTreeMap<ViewId, ReviewPane>,
     findings: BTreeMap<ViewId, FindingsPane>,
     dashboards: BTreeMap<ViewId, DashboardPane>,
+    files: BTreeMap<ViewId, FilePane>,
     pointer: Pointer,
     visual: Option<VisualSession>,
     go_prefix: GoPrefix,
@@ -866,6 +912,7 @@ pub enum FocusedKind {
     Review { searching: bool },
     Findings { capturing: bool },
     Dashboard,
+    File { capturing: bool },
     Sleeping,
     Unlaid,
 }
@@ -1083,6 +1130,7 @@ impl Layout {
             reviews: BTreeMap::new(),
             findings: BTreeMap::new(),
             dashboards: BTreeMap::new(),
+            files: BTreeMap::new(),
             pointer: Pointer::Free,
             visual: None,
             go_prefix: GoPrefix::Idle,
@@ -1232,6 +1280,14 @@ impl Layout {
                 .is_some_and(|view| view.found == Found::Dashboard)
     }
 
+    fn showing_file(&self) -> bool {
+        self.awaiting.is_none()
+            && self
+                .laid()
+                .and_then(Laid::focused)
+                .is_some_and(|view| matches!(view.found, Found::File(_)))
+    }
+
     fn has_review(&self) -> bool {
         !self.reviews.is_empty()
     }
@@ -1247,7 +1303,9 @@ impl Layout {
     fn review_searching(&self) -> bool {
         matches!(
             self.focused_kind(),
-            FocusedKind::Review { searching: true } | FocusedKind::Findings { capturing: true }
+            FocusedKind::Review { searching: true }
+                | FocusedKind::Findings { capturing: true }
+                | FocusedKind::File { capturing: true }
         )
     }
 
@@ -1279,6 +1337,12 @@ impl Layout {
                     .is_some_and(FindingsPane::is_capturing_keys),
             },
             Found::Dashboard => FocusedKind::Dashboard,
+            Found::File(_) => FocusedKind::File {
+                capturing: self
+                    .files
+                    .get(&view.id)
+                    .is_some_and(FilePane::is_capturing_keys),
+            },
         }
     }
 
@@ -1295,6 +1359,7 @@ impl Layout {
                     | FocusedKind::Review { .. }
                     | FocusedKind::Findings { .. }
                     | FocusedKind::Dashboard
+                    | FocusedKind::File { .. }
                     | FocusedKind::Sleeping
             ),
             "only a focused view without a running terminal handles d d"
@@ -1361,7 +1426,8 @@ impl Layout {
             | Found::Welcome
             | Found::Review
             | Found::Findings
-            | Found::Dashboard => None,
+            | Found::Dashboard
+            | Found::File(_) => None,
         }
     }
 
@@ -1392,7 +1458,8 @@ impl Layout {
             | Found::Welcome
             | Found::Review
             | Found::Findings
-            | Found::Dashboard => Typing::Never,
+            | Found::Dashboard
+            | Found::File(_) => Typing::Never,
         }
     }
 
@@ -1641,6 +1708,17 @@ impl Layout {
         self.dashboards.retain(|id, _| dashboard_ids.contains(id));
         for id in dashboard_ids {
             self.dashboards.entry(id).or_default();
+        }
+        let file_paths: BTreeMap<ViewId, RelativePath> = laid
+            .views()
+            .filter_map(|view| match &view.found {
+                Found::File(path) => Some((view.id, path.clone())),
+                _ => None,
+            })
+            .collect();
+        self.files.retain(|id, _| file_paths.contains_key(id));
+        for (id, path) in file_paths {
+            self.files.entry(id).or_insert_with(|| FilePane::new(path));
         }
         self.laid = Some(laid);
         let wanted = self.wanted();
@@ -2044,6 +2122,12 @@ impl Layout {
                         .get(&view.id)
                         .map_or_else(|| review_findings::TAB.to_owned(), FindingsPane::tab_label)
                 }),
+            Found::File(path) => self
+                .titles
+                .get(&view.id)
+                .filter(|it| !it.is_empty())
+                .cloned()
+                .unwrap_or_else(|| file_view::tab_label(path).to_owned()),
             Found::Key { .. } | Found::Lost | Found::Looking => self
                 .titles
                 .get(&view.id)
@@ -2124,7 +2208,10 @@ impl Layout {
             return Moused::Nothing;
         }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
-            && matches!(view.found, Found::Review | Found::Dashboard)
+            && matches!(
+                view.found,
+                Found::Review | Found::Dashboard | Found::File(_)
+            )
         {
             let inner_layout = screen_rect(placed_rect(placed));
             if let Some((seen, _, _)) = crop.clip_rect(inner_layout)
@@ -2132,13 +2219,23 @@ impl Layout {
             {
                 let local = Position::new(spot.x - seen.x, spot.y - seen.y);
                 let id = view.id;
-                let review = view.found == Found::Review;
-                if review {
-                    if let Some(pane) = self.reviews.get_mut(&id) {
-                        pane.mouse(mouse, local);
+                match view.found {
+                    Found::Review => {
+                        if let Some(pane) = self.reviews.get_mut(&id) {
+                            pane.mouse(mouse, local);
+                        }
                     }
-                } else if let Some(pane) = self.dashboards.get_mut(&id) {
-                    pane.mouse(mouse, local);
+                    Found::Dashboard => {
+                        if let Some(pane) = self.dashboards.get_mut(&id) {
+                            pane.mouse(mouse, local);
+                        }
+                    }
+                    Found::File(_) => {
+                        if let Some(pane) = self.files.get_mut(&id) {
+                            pane.mouse(mouse, local);
+                        }
+                    }
+                    _ => {}
                 }
             }
             return Moused::Nothing;
@@ -2381,6 +2478,12 @@ impl Layout {
                             FindingsPane::tab_label,
                         )
                     }),
+                Found::File(path) => self
+                    .titles
+                    .get(&view_id)
+                    .filter(|t| !t.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| file_view::tab_label(path).to_owned()),
                 _ => self.titles.get(&view_id).cloned().unwrap_or_default(),
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
@@ -2549,6 +2652,15 @@ impl Layout {
                         let dash_cursor = pane.draw(buffer, seen, mine, shortcuts);
                         if mine {
                             cursor = dash_cursor;
+                        }
+                    }
+                    continue;
+                }
+                Found::File(_) => {
+                    if let Some(pane) = self.files.get_mut(&view_id) {
+                        let file_cursor = pane.draw(buffer, seen, mine, shortcuts);
+                        if mine {
+                            cursor = file_cursor;
                         }
                     }
                     continue;
@@ -3259,6 +3371,10 @@ impl Viewed {
         self.layout.showing_dashboard()
     }
 
+    pub fn showing_file(&self) -> bool {
+        self.layout.showing_file()
+    }
+
     pub fn has_review(&self) -> bool {
         self.layout.has_review()
     }
@@ -3602,17 +3718,79 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn review_findings_context(&self) -> ReviewFindingsContext {
+    pub fn active_pane(&self) -> ActivePane {
         let Some(view) = self.layout.focused() else {
-            return ReviewFindingsContext::None;
+            return ActivePane::Plain;
         };
+        if self.layout.awaiting.is_some() {
+            return ActivePane::Plain;
+        }
         if let Some(pane) = self.layout.reviews.get(&view) {
-            return pane.findings_context();
+            return if pane.is_capturing_keys() {
+                ActivePane::Plain
+            } else {
+                ActivePane::Review {
+                    findings: pane.findings_context(),
+                    diff: pane.diff_context(),
+                }
+            };
         }
         if let Some(pane) = self.layout.findings.get(&view) {
-            return pane.findings_context();
+            return ActivePane::Findings(pane.findings_context());
         }
-        ReviewFindingsContext::None
+        if self.dashboard_need().is_some() {
+            return ActivePane::DashboardNeed;
+        }
+        self.scrollback_context()
+            .map_or(ActivePane::Plain, ActivePane::Scrollback)
+    }
+
+    #[must_use]
+    pub fn dashboard_need(&self) -> Option<&NeedTarget> {
+        let view = self.layout.focused()?;
+        self.layout.dashboards.get(&view)?.chosen_need()
+    }
+
+    fn scrollback_context(&self) -> Option<ScrollbackContext> {
+        let key = self.layout.focused_key()?;
+        if !self.layout.screens.contains_key(&key) || self.layout.visual_typing() {
+            return None;
+        }
+        let (selecting, has_search) = match self.layout.active_visual() {
+            Some(session) => (
+                session.is_selecting(),
+                session.cursor.search_query().is_some(),
+            ),
+            None => (false, false),
+        };
+        Some(ScrollbackContext {
+            selecting,
+            has_search,
+        })
+    }
+
+    #[must_use]
+    pub fn scrollback_command(&mut self, command: ScrollbackCommand) -> VisualKeyed {
+        self.layout.go_prefix = GoPrefix::Idle;
+        let mux_socket = self
+            .watcher
+            .as_ref()
+            .and_then(|watcher| watcher.mux_socket.as_deref());
+        let Some((session, screen)) = self.layout.ensure_active_visual() else {
+            return VisualKeyed::Ignored;
+        };
+        let mut active = ActiveVisual {
+            number: self.number,
+            events: &self.events,
+            session,
+            screen,
+            mux_socket,
+        };
+        let (keyed, scroll) = active.run_command(command);
+        if let Some((terminal, scroll)) = scroll {
+            self.type_in(terminal, typed::Event::Scroll(scroll));
+        }
+        keyed
     }
 
     #[must_use]
@@ -3672,6 +3850,21 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn review_diff_command(
+        &mut self,
+        command: ReviewDiffCommand,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
+        self.layout
+            .focused()
+            .and_then(|view| self.layout.reviews.get_mut(&view))
+            .map_or(ReviewAction::None, |pane| {
+                pane.run_diff_command(command, has_capacity, shortcuts)
+            })
+    }
+
+    #[must_use]
     pub fn focused_sleeping(&self) -> Option<ViewId> {
         let view = self.layout.laid()?.focused()?;
         matches!(view.found, Found::Sleeping { .. }).then_some(view.id)
@@ -3709,6 +3902,9 @@ impl Viewed {
                 ),
             },
             Found::Dashboard => FocusedView::Dashboard,
+            Found::File(path) => FocusedView::File {
+                title: path.to_string(),
+            },
         })
     }
 
@@ -3978,7 +4174,8 @@ impl Viewed {
             FocusAsked::Welcome
             | FocusAsked::Review
             | FocusAsked::Findings
-            | FocusAsked::Dashboard => WaitKind::NonTerminal,
+            | FocusAsked::Dashboard
+            | FocusAsked::File(_) => WaitKind::NonTerminal,
             FocusAsked::Go(_)
             | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
@@ -4208,6 +4405,49 @@ impl Viewed {
         self.ask_focus(FocusAsked::Dashboard);
     }
 
+    pub fn open_file(&mut self, path: RelativePath) {
+        for pane in self.layout.files.values_mut() {
+            if *pane.path() == path {
+                pane.mark_unread();
+            }
+        }
+        self.mark_opening();
+        self.ask_focus(FocusAsked::File(path));
+    }
+
+    #[must_use]
+    pub fn start_file_reads(&mut self) -> Vec<RelativePath> {
+        let drawn: Vec<ViewId> = self
+            .layout
+            .drawn()
+            .into_iter()
+            .map(|(view, _)| view.id)
+            .collect();
+        drawn
+            .into_iter()
+            .filter_map(|id| self.layout.files.get_mut(&id)?.start_read())
+            .collect()
+    }
+
+    pub fn file_loaded(
+        &mut self,
+        worktree: WorktreeId,
+        path: &RelativePath,
+        read: &Result<ReadFileContent, String>,
+    ) -> bool {
+        if self.layout.worktree != worktree {
+            return false;
+        }
+        let mut changed = false;
+        for pane in self.layout.files.values_mut() {
+            if pane.path() == path {
+                pane.loaded(read.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     #[must_use]
     pub fn has_dashboard(&self) -> bool {
         !self.layout.dashboards.is_empty()
@@ -4398,6 +4638,34 @@ impl Viewed {
                 }
             };
         }
+        if self.layout.showing_file() {
+            let Some(view) = self.layout.focused() else {
+                return (plain, ReviewAction::None);
+            };
+            let capturing = self
+                .layout
+                .files
+                .get(&view)
+                .is_some_and(FilePane::is_capturing_keys);
+            if capturing {
+                self.layout.disarm_close();
+            } else if let Some(closed) = self.layout.closes(key, input, shortcuts) {
+                self.ask_focus(FocusAsked::Close(closed));
+                return (plain, ReviewAction::None);
+            }
+            let action = self
+                .layout
+                .files
+                .get_mut(&view)
+                .map_or(FileAction::None, |pane| pane.key(key, shortcuts));
+            return match action {
+                FileAction::None => (plain, ReviewAction::None),
+                FileAction::Redraw => (Heeded::Changed, ReviewAction::None),
+                FileAction::Edit { path, line } => {
+                    (Heeded::Changed, ReviewAction::EditFile { path, line })
+                }
+            };
+        }
         if self.layout.showing_findings() {
             let Some(view) = self.layout.focused() else {
                 return (plain, ReviewAction::None);
@@ -4527,6 +4795,14 @@ impl Viewed {
                 .layout
                 .focused()
                 .and_then(|view| self.layout.reviews.get_mut(&view))
+                .is_some_and(|pane| pane.paste(text));
+            return pasted | unselected;
+        }
+        if self.layout.showing_file() {
+            let pasted = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.files.get_mut(&view))
                 .is_some_and(|pane| pane.paste(text));
             return pasted | unselected;
         }
@@ -4762,23 +5038,11 @@ impl Viewed {
             return match key.code {
                 KeyCode::Char('t') if bare => VisualKeyed::Tab(Order::Next),
                 KeyCode::Char('T') if bare_or_shift => VisualKeyed::Tab(Order::Previous),
-                KeyCode::Char('g') if bare => {
-                    let Some((session, screen)) = self.layout.ensure_active_visual() else {
-                        return VisualKeyed::Changed;
-                    };
-                    let mut active = ActiveVisual {
-                        number: self.number,
-                        events: &self.events,
-                        session,
-                        screen,
-                        mux_socket,
-                    };
-                    let (keyed, scroll) = active.motion(Motion::Top);
-                    if let Some((terminal, scroll)) = scroll {
-                        self.type_in(terminal, typed::Event::Scroll(scroll));
-                    }
-                    keyed
-                }
+                KeyCode::Char('g') if bare => match self.scrollback_command(ScrollbackCommand::Top)
+                {
+                    VisualKeyed::Ignored => VisualKeyed::Changed,
+                    keyed => keyed,
+                },
                 _ => VisualKeyed::Changed,
             };
         }
@@ -4920,6 +5184,42 @@ impl<'a> ActiveVisual<'a> {
         }
     }
 
+    fn run_command(
+        &mut self,
+        command: ScrollbackCommand,
+    ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
+        match command {
+            ScrollbackCommand::Search => {
+                let _ = self.session.cancel_pending_read();
+                self.session.input = VisualInput::Searching(SingleLine::new());
+                (VisualKeyed::Changed, None)
+            }
+            ScrollbackCommand::NextMatch => self.search_step(true),
+            ScrollbackCommand::PrevMatch => self.search_step(false),
+            ScrollbackCommand::SelectChar => {
+                let _ = self.session.cancel_pending_read();
+                self.session.cursor.toggle_selection(SelectionKind::Char);
+                (VisualKeyed::Changed, None)
+            }
+            ScrollbackCommand::SelectLine => {
+                let _ = self.session.cancel_pending_read();
+                self.session.cursor.toggle_selection(SelectionKind::Line);
+                (VisualKeyed::Changed, None)
+            }
+            ScrollbackCommand::Yank => self.yank(),
+            ScrollbackCommand::Top => self.motion(Motion::Top),
+            ScrollbackCommand::Bottom => self.motion(Motion::Bottom),
+            ScrollbackCommand::NextWord => self.motion(Motion::WordNext),
+            ScrollbackCommand::PrevWord => self.motion(Motion::WordPrev),
+            ScrollbackCommand::TextFlash => {
+                let _ = self.session.cancel_pending_read();
+                let flash = TextFlash::from_screen(self.screen, self.session.cursor.screen_pos());
+                self.session.input = VisualInput::Flashing(flash);
+                (VisualKeyed::Changed, None)
+            }
+        }
+    }
+
     fn idle_key(
         &mut self,
         key: &KeyEvent,
@@ -4932,34 +5232,19 @@ impl<'a> ActiveVisual<'a> {
             PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => self.motion(Motion::Down),
             PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => self.motion(Motion::Up),
             PaneKey::Bare(KeyCode::Right) | PaneKey::Shortcut('l') => self.motion(Motion::Right),
-            PaneKey::Shortcut('w') => self.motion(Motion::WordNext),
-            PaneKey::Shortcut('b') => self.motion(Motion::WordPrev),
+            PaneKey::Shortcut('w') => self.run_command(ScrollbackCommand::NextWord),
+            PaneKey::Shortcut('b') => self.run_command(ScrollbackCommand::PrevWord),
             PaneKey::Ctrl('u') => self.motion(Motion::HalfPageUp),
             PaneKey::Ctrl('d') => self.motion(Motion::HalfPageDown),
-            PaneKey::Shortcut('G') if pressed => self.motion(Motion::Bottom),
-            PaneKey::Shortcut('n') => self.search_step(true),
-            PaneKey::Shortcut('N') => self.search_step(false),
-            PaneKey::Shortcut('/') if pressed => {
-                let _ = self.session.cancel_pending_read();
-                self.session.input = VisualInput::Searching(SingleLine::new());
-                (VisualKeyed::Changed, None)
-            }
-            PaneKey::Shortcut('v') if pressed => {
-                let _ = self.session.cancel_pending_read();
-                self.session.cursor.toggle_selection(SelectionKind::Char);
-                (VisualKeyed::Changed, None)
-            }
-            PaneKey::Shortcut('V') if pressed => {
-                let _ = self.session.cancel_pending_read();
-                self.session.cursor.toggle_selection(SelectionKind::Line);
-                (VisualKeyed::Changed, None)
-            }
-            PaneKey::Shortcut('y') if pressed => self.yank(),
+            PaneKey::Shortcut('G') if pressed => self.run_command(ScrollbackCommand::Bottom),
+            PaneKey::Shortcut('n') => self.run_command(ScrollbackCommand::NextMatch),
+            PaneKey::Shortcut('N') => self.run_command(ScrollbackCommand::PrevMatch),
+            PaneKey::Shortcut('/') if pressed => self.run_command(ScrollbackCommand::Search),
+            PaneKey::Shortcut('v') if pressed => self.run_command(ScrollbackCommand::SelectChar),
+            PaneKey::Shortcut('V') if pressed => self.run_command(ScrollbackCommand::SelectLine),
+            PaneKey::Shortcut('y') if pressed => self.run_command(ScrollbackCommand::Yank),
             PaneKey::Shortcut(TEXT_FLASH_KEY) if pressed => {
-                let _ = self.session.cancel_pending_read();
-                let flash = TextFlash::from_screen(self.screen, self.session.cursor.screen_pos());
-                self.session.input = VisualInput::Flashing(flash);
-                (VisualKeyed::Changed, None)
+                self.run_command(ScrollbackCommand::TextFlash)
             }
             PaneKey::Bare(KeyCode::Esc) if pressed => {
                 let cancelled_read = self.session.cancel_pending_read();
@@ -10409,5 +10694,112 @@ diff --git a/src/lib.rs b/src/lib.rs
             tabbed.tab_under(tab_crop.to_layout(Position::new(0, 0))),
             Some(ViewId::of(21).unwrap())
         );
+    }
+
+    #[test]
+    fn disabled_mode_scrollback_commands_drive_visual_workflows() {
+        use luned::mux::own::frames::Scrollback;
+
+        let scrollback = 0u32;
+        let screen_rows = ["alpha beta gamma", "delta alpha end ", "omega line three"];
+        let mock =
+            DelayedMockMux::start(None, 16, 3, scrollback, true, Arc::new(|_| String::new()));
+        let (mut viewed, _inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &screen_rows,
+            Scrollback::new(scrollback, 0).unwrap(),
+        );
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        let initial = viewed
+            .scrollback_context()
+            .expect("terminal has scrollback context");
+        assert!(!initial.selecting);
+        assert!(!initial.has_search);
+
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('v'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled,
+            ),
+            VisualKeyed::Ignored
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::SelectChar),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.scrollback_context().expect("selecting").selecting);
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::NextWord),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::PrevWord),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Yank),
+            VisualKeyed::Copied(_)
+        ));
+        assert!(!viewed.scrollback_context().expect("after yank").selecting);
+
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::SelectLine),
+            VisualKeyed::Changed
+        ));
+        assert!(
+            viewed
+                .scrollback_context()
+                .expect("line selecting")
+                .selecting
+        );
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Top),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Bottom),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Yank),
+            VisualKeyed::Copied(_)
+        ));
+
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Search),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.scrollback_context().is_none());
+        for ch in "alpha".chars() {
+            let _ = viewed.visual_key(
+                &press(KeyCode::Char(ch), KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled,
+            );
+        }
+        let _ = viewed.visual_key(
+            &press(KeyCode::Enter, KeyModifiers::NONE),
+            SingleKeyShortcuts::Disabled,
+        );
+        assert!(
+            viewed
+                .scrollback_context()
+                .expect("after search")
+                .has_search
+        );
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::NextMatch),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::PrevMatch),
+            VisualKeyed::Changed
+        ));
+
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::TextFlash),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.scrollback_context().is_none());
     }
 }

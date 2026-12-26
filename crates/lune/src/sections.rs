@@ -1740,20 +1740,18 @@ pub fn overnight_headers(
     }
     if any_waits {
         assert!(any_orders);
-        match shortcuts {
-            SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
-                let clear = crate::menu::single_key_label(
-                    crate::menu::Label::char(CLEAR_LEFT_ORDERS),
-                    shortcuts,
-                );
-                lines.push(format!(
-                    "Enter open · Space menu · Del remove · {clear} clear orders that need you"
-                ));
-            }
+        let clear = match shortcuts {
+            SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => crate::menu::single_key_label(
+                crate::menu::Label::char(CLEAR_LEFT_ORDERS),
+                shortcuts,
+            ),
             SingleKeyShortcuts::Disabled => {
-                lines.push("Enter open · Space menu · Del remove order".to_owned());
+                crate::menu::space_keys(crate::actions::Action::ClearOvernightOrders)
             }
-        }
+        };
+        lines.push(format!(
+            "Enter open · Space menu · Del remove · {clear} clear orders that need you"
+        ));
     } else if any_orders {
         lines.push("Enter open · Space menu · Del remove order".to_owned());
     }
@@ -3051,7 +3049,7 @@ mod tests {
             overnight_headers(&queues, SingleKeyShortcuts::Disabled)
                 .last()
                 .map(String::as_str),
-            Some("Enter open · Space menu · Del remove order")
+            Some("Enter open · Space menu · Del remove · Space s P clear orders that need you")
         );
     }
 

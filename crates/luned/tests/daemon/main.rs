@@ -7,11 +7,15 @@ mod answers;
 #[cfg(test)]
 mod attach;
 #[cfg(test)]
+mod automations;
+#[cfg(test)]
 mod bridge;
 #[cfg(test)]
 mod codex;
 #[cfg(test)]
 mod demand;
+#[cfg(test)]
+mod files;
 #[cfg(test)]
 mod flows;
 #[cfg(test)]

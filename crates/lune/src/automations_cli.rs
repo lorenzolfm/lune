@@ -3,18 +3,19 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Subcommand, ValueEnum};
-use lune_domain::agent::{Effort, LaunchOptions, ModelName};
+use lune_domain::agent::{Effort, Harness, LaunchOptions, ModelName};
 use luned::api::{
     AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationSessionMode,
     CreateAutomationRequest, ListAutomationRunsRequest, ListAutomationsRequest, On,
     RemoveAutomationRequest, RunAutomationNowRequest, ShowAutomationRequest,
-    UpdateAutomationRequest,
+    ShowAutomationResponse, UpdateAutomationRequest,
 };
 use luned::automations::schedule::{
     CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
 };
-use luned::{Destination, log, tz};
+use luned::{Destination, tz};
 
+use crate::agreed;
 use crate::daemon;
 use crate::start::{StartHarness, StartPermissionMode};
 
@@ -44,7 +45,11 @@ pub enum Action {
     Create {
         #[arg(long, value_name = "NAME", help = "Unique automation name")]
         name: String,
-        #[arg(long, value_name = "DIR", help = "Target project directory or label")]
+        #[arg(
+            long,
+            value_name = "PROJECT",
+            help = "Registered Lune project name or existing directory path"
+        )]
         project: String,
         #[arg(long, value_name = "PROMPT", help = "Prompt to send to the agent")]
         prompt: String,
@@ -168,7 +173,11 @@ pub enum Action {
         target: String,
         #[arg(long, value_name = "NAME", help = "New automation name")]
         name: Option<String>,
-        #[arg(long, value_name = "DIR", help = "New target project directory")]
+        #[arg(
+            long,
+            value_name = "PROJECT",
+            help = "New registered Lune project name or existing directory path"
+        )]
         project: Option<String>,
         #[arg(long, value_name = "PROMPT", help = "New prompt")]
         prompt: Option<String>,
@@ -241,17 +250,34 @@ pub enum Action {
         harness: Option<StartHarness>,
         #[arg(long, help = "Reset agent harness to default")]
         clear_harness: bool,
-        #[arg(long, value_name = "MODEL", help = "New model override")]
+        #[arg(
+            long,
+            value_name = "MODEL",
+            conflicts_with = "clear_model",
+            help = "New model override"
+        )]
         model: Option<ModelName>,
-        #[arg(long, value_name = "LEVEL", help = "New reasoning effort override")]
+        #[arg(long, help = "Reset model override to harness default")]
+        clear_model: bool,
+        #[arg(
+            long,
+            value_name = "LEVEL",
+            conflicts_with = "clear_effort",
+            help = "New reasoning effort override"
+        )]
         effort: Option<Effort>,
+        #[arg(long, help = "Reset reasoning effort override to harness default")]
+        clear_effort: bool,
         #[arg(
             long,
             value_enum,
             value_name = "MODE",
+            conflicts_with = "clear_permission_mode",
             help = "New permission mode override"
         )]
         permission_mode: Option<StartPermissionMode>,
+        #[arg(long, help = "Reset permission mode override to harness default")]
+        clear_permission_mode: bool,
         #[arg(
             long = "extra-agent-arg",
             value_name = "ARG",
@@ -311,6 +337,8 @@ pub enum Action {
     Remove {
         #[arg(value_name = "TARGET", help = "Automation name or ID")]
         target: String,
+        #[arg(long, help = "Confirm removing the automation and its run history")]
+        yes: bool,
         #[arg(long, value_name = "MACHINE", help = "Remove on a remote watched host")]
         on: Option<Destination>,
     },
@@ -476,8 +504,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             harness,
             clear_harness,
             model,
+            clear_model,
             effort,
+            clear_effort,
             permission_mode,
+            clear_permission_mode,
             extra_agent_args,
             clear_extra_agent_args,
             on,
@@ -534,6 +565,9 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                     extra_agent_args
                 },
                 replace_extra_agent_args,
+                clear_model,
+                clear_effort,
+                clear_permission_mode,
             };
             run_update("edit", request, folder)
         }
@@ -614,7 +648,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             }
         }
-        Action::Remove { target, on } => {
+        Action::Remove { target, yes, on } => {
             let tasks = luned::tasks::shared();
             let daemon = match tasks.block_on(daemon::running(folder)) {
                 Ok(daemon) => daemon,
@@ -623,6 +657,27 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                     return unreached.exit_code();
                 }
             };
+            if !yes {
+                let show_request = ShowAutomationRequest {
+                    on: on_of(on),
+                    target,
+                };
+                return match tasks.block_on(daemon.show_automation(daemon::ASKING, show_request)) {
+                    Ok(response) => {
+                        if let Some(job) = &response.job {
+                            print!("{}", format_remove_preview(job, &stored_runs(&response)));
+                        }
+                        eprintln!(
+                            "lune: automations remove: deleted nothing; run it again with --yes to remove this automation and its run history"
+                        );
+                        ExitCode::from(agreed::PLANNED)
+                    }
+                    Err(unasked) => {
+                        eprintln!("lune: automations remove: {}", unasked.said(None));
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             let request = RemoveAutomationRequest {
                 on: on_of(on),
                 target,
@@ -652,17 +707,60 @@ fn run_update(verb: &str, request: UpdateAutomationRequest, folder: &Path) -> Ex
             return unreached.exit_code();
         }
     };
+    let clears = Clears::of(&request);
     match tasks.block_on(daemon.update_automation(daemon::ASKING, request)) {
         Ok(response) => {
-            if let Some(job) = response.job {
-                println!("{}", format_job_line(&job));
+            let Some(job) = response.job else {
+                return ExitCode::SUCCESS;
+            };
+            println!("{}", format_job_line(&job));
+            let kept = clears.kept_by(&job);
+            if kept.is_empty() {
+                return ExitCode::SUCCESS;
             }
-            ExitCode::SUCCESS
+            eprintln!(
+                "lune: automations {verb}: the luned that holds it is older and can't clear {} yet: update it",
+                kept.join(", ")
+            );
+            ExitCode::FAILURE
         }
         Err(unasked) => {
             eprintln!("lune: automations {verb}: {}", unasked.said(None));
             ExitCode::FAILURE
         }
+    }
+}
+
+struct Clears {
+    model: bool,
+    effort: bool,
+    permission_mode: bool,
+}
+
+impl Clears {
+    fn of(request: &UpdateAutomationRequest) -> Clears {
+        Clears {
+            model: request.clear_model,
+            effort: request.clear_effort,
+            permission_mode: request.clear_permission_mode,
+        }
+    }
+
+    fn kept_by(&self, job: &AutomationJob) -> Vec<&'static str> {
+        let Some(launch) = &job.launch_options else {
+            return Vec::new();
+        };
+        [
+            ("model", self.model && launch.model.is_some()),
+            ("effort", self.effort && launch.effort.is_some()),
+            (
+                "permission mode",
+                self.permission_mode && launch.permission_mode.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, kept)| kept.then_some(field))
+        .collect()
     }
 }
 
@@ -729,20 +827,28 @@ pub fn format_job_line(job: &AutomationJob) -> String {
     let next = job
         .next_run_at
         .and_then(|ts| SystemTime::try_from(ts).ok())
-        .map_or_else(|| "-".to_owned(), log::utc);
+        .map_or_else(
+            || "-".to_owned(),
+            |at| tz::format_in_zone(at, &job.timezone),
+        );
     let last_status = run_status_label(job.last_run_status);
     format!(
-        "{}  {}  {} ({})  next: {}  last: {}",
-        job.name, state, schedule, job.timezone, next, last_status
+        "{}  {}  {}  {} ({})  next: {}  last: {}",
+        job.name, state, job.project, schedule, job.timezone, next, last_status
     )
 }
 
 #[must_use]
 pub fn format_run_line(run: &AutomationRun) -> String {
+    format_run_line_in_zone(run, run.timezone.as_deref().unwrap_or("local"))
+}
+
+#[must_use]
+fn format_run_line_in_zone(run: &AutomationRun, zone: &str) -> String {
     let started = run
         .started_at
         .and_then(|ts| SystemTime::try_from(ts).ok())
-        .map_or_else(|| "-".to_owned(), log::utc);
+        .map_or_else(|| "-".to_owned(), |at| tz::format_in_zone(at, zone));
     let status = run_status_label(run.status);
     let detail = run
         .error
@@ -757,49 +863,105 @@ pub fn format_run_line(run: &AutomationRun) -> String {
     )
 }
 
-fn print_job_details(job: &AutomationJob, runs: &[AutomationRun]) {
-    println!("id: {}", job.id);
-    println!("name: {}", job.name);
-    println!("state: {}", if job.paused { "paused" } else { "active" });
-    println!("project: {}", job.project);
+#[must_use]
+fn stored_runs(shown: &ShowAutomationResponse) -> String {
+    shown.total_runs.map_or_else(
+        || format!("at least {}", shown.recent_runs.len()),
+        |total| total.to_string(),
+    )
+}
+
+#[must_use]
+fn format_remove_preview(job: &AutomationJob, stored_runs: &str) -> String {
+    format!(
+        "automation: {} ({})\nproject: {}\nstored runs: {}\n",
+        job.name, job.id, job.project, stored_runs
+    )
+}
+
+#[must_use]
+fn format_job_details(job: &AutomationJob, runs: &[AutomationRun]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "id: {}", job.id);
+    let _ = writeln!(out, "name: {}", job.name);
+    let _ = writeln!(
+        out,
+        "state: {}",
+        if job.paused { "paused" } else { "active" }
+    );
+    let _ = writeln!(out, "project: {}", job.project);
     let schedule =
         Schedule::of_api(job.schedule.clone()).map_or_else(|_| "-".to_owned(), |s| s.label());
-    println!("schedule: {} ({})", schedule, job.timezone);
-    println!(
+    let _ = writeln!(out, "schedule: {} ({})", schedule, job.timezone);
+    let _ = writeln!(
+        out,
         "next run: {}",
         job.next_run_at
             .and_then(|ts| SystemTime::try_from(ts).ok())
-            .map_or_else(|| "-".to_owned(), log::utc)
+            .map_or_else(
+                || "-".to_owned(),
+                |at| tz::format_in_zone(at, &job.timezone)
+            )
     );
-    println!(
+    let _ = writeln!(
+        out,
         "last run: {} ({})",
         job.last_run_at
             .and_then(|ts| SystemTime::try_from(ts).ok())
-            .map_or_else(|| "never".to_owned(), log::utc),
+            .map_or_else(
+                || "never".to_owned(),
+                |at| tz::format_in_zone(at, &job.timezone),
+            ),
         run_status_label(job.last_run_status)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "session mode: {}",
         match AutomationSessionMode::try_from(job.session_mode) {
             Ok(AutomationSessionMode::Reuse) => "reuse",
             _ => "fresh",
         }
     );
-    println!("missed-run grace: {}m", job.missed_run_grace_minutes);
-    println!("quiet: {}", job.quiet);
+    let _ = writeln!(out, "missed-run grace: {}m", job.missed_run_grace_minutes);
+    let _ = writeln!(out, "quiet: {}", job.quiet);
+    if let Some(harness) = job.harness.and_then(|raw| Harness::said(Some(raw)).ok()) {
+        let _ = writeln!(out, "harness: {}", harness.program());
+    }
+    if let Ok(launch) = LaunchOptions::of_api(job.launch_options.clone()) {
+        if let Some(model) = launch.model {
+            let _ = writeln!(out, "model: {model}");
+        }
+        if let Some(effort) = launch.effort {
+            let _ = writeln!(out, "effort: {effort}");
+        }
+        if let Some(mode) = launch.permission_mode {
+            let _ = writeln!(out, "permission mode: {mode}");
+        }
+    }
+    if !job.extra_agent_args.is_empty() {
+        let _ = writeln!(out, "extra agent args: {}", job.extra_agent_args.join(" "));
+    }
     if let Some(precheck) = &job.precheck {
-        println!(
+        let _ = writeln!(
+            out,
             "precheck: {} (timeout {}s)",
             precheck, job.precheck_timeout_secs
         );
     }
-    println!("prompt: {}", job.prompt);
+    let _ = writeln!(out, "prompt: {}", job.prompt);
     if !runs.is_empty() {
-        println!("recent runs:");
+        let _ = writeln!(out, "recent runs:");
         for run in runs {
-            println!("  {}", format_run_line(run));
+            let _ = writeln!(out, "  {}", format_run_line_in_zone(run, &job.timezone));
         }
     }
+    out
+}
+
+fn print_job_details(job: &AutomationJob, runs: &[AutomationRun]) {
+    print!("{}", format_job_details(job, runs));
 }
 
 #[must_use]
@@ -844,5 +1006,183 @@ mod tests {
         ));
 
         assert!(build_schedule(None, None, None, Some("09:00")).is_err());
+    }
+
+    #[test]
+    fn formats_job_and_run_timestamps_in_job_timezone_with_explicit_offset() {
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
+        let at = tz::unix_secs_to_system_time(1_768_485_600);
+        let ts = prost_types::Timestamp::from(at);
+        let job = AutomationJob {
+            id: "auto-1".to_owned(),
+            name: "morning-check".to_owned(),
+            project: "/repos/lune".to_owned(),
+            prompt: "check".to_owned(),
+            schedule: build_schedule(Some(CliPreset::Daily), None, None, Some("09:00")).unwrap(),
+            timezone: ny.to_owned(),
+            precheck: None,
+            precheck_timeout_secs: 30,
+            session_mode: AutomationSessionMode::Fresh.into(),
+            missed_run_grace_minutes: 15,
+            paused: false,
+            quiet: false,
+            harness: Some(Harness::Codex.to_api().into()),
+            launch_options: LaunchOptions {
+                model: Some("gpt-5.4".parse::<ModelName>().unwrap()),
+                effort: Some("high".parse::<Effort>().unwrap()),
+                permission_mode: Some(lune_domain::agent::PermissionMode::Auto),
+            }
+            .to_api(),
+            extra_agent_args: Vec::new(),
+            created_at: Some(ts),
+            updated_at: Some(ts),
+            next_run_at: Some(ts),
+            last_run_at: Some(ts),
+            last_run_status: AutomationRunStatus::Succeeded.into(),
+            session_id: None,
+        };
+        let run = AutomationRun {
+            id: "run-1".to_owned(),
+            job_id: "auto-1".to_owned(),
+            job_name: "morning-check".to_owned(),
+            trigger: "scheduled".to_owned(),
+            status: AutomationRunStatus::Succeeded.into(),
+            started_at: Some(ts),
+            finished_at: Some(ts),
+            summary: Some("all green".to_owned()),
+            error: None,
+            precheck_exit_code: None,
+            timezone: Some(ny.to_owned()),
+        };
+
+        let expected_local = tz::format_in_zone(at, ny);
+        assert_eq!(expected_local, "2026-01-15T09:00:00-05:00");
+
+        let job_line = format_job_line(&job);
+        assert!(job_line.contains("/repos/lune"));
+        assert!(job_line.contains(&expected_local));
+        assert!(!job_line.contains("14:00:00"));
+
+        let run_line = format_run_line(&run);
+        assert!(run_line.contains(&expected_local));
+        assert!(!run_line.contains("14:00:00"));
+
+        let details = format_job_details(&job, &[run]);
+        assert!(details.contains("next run: 2026-01-15T09:00:00-05:00"));
+        assert!(details.contains("last run: 2026-01-15T09:00:00-05:00 (succeeded)"));
+        assert!(details.contains("model: gpt-5.4"));
+        assert!(details.contains("effort: high"));
+        assert!(details.contains("permission mode: auto"));
+
+        let preview = format_remove_preview(&job, "42");
+        assert!(preview.contains("automation: morning-check (auto-1)"));
+        assert!(preview.contains("project: /repos/lune"));
+        assert!(preview.contains("stored runs: 42"));
+
+        let clears = Clears::of(&UpdateAutomationRequest {
+            clear_model: true,
+            clear_permission_mode: true,
+            ..UpdateAutomationRequest::default()
+        });
+        assert_eq!(clears.kept_by(&job), ["model", "permission mode"]);
+        let cleared = AutomationJob {
+            launch_options: LaunchOptions {
+                effort: Some("high".parse::<Effort>().unwrap()),
+                ..LaunchOptions::default()
+            }
+            .to_api(),
+            ..job
+        };
+        assert_eq!(clears.kept_by(&cleared), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn an_older_luned_that_counts_no_runs_gets_a_lower_bound() {
+        let shown = ShowAutomationResponse {
+            job: None,
+            recent_runs: vec![AutomationRun::default(); 20],
+            total_runs: None,
+        };
+        assert_eq!(stored_runs(&shown), "at least 20");
+        let counted = ShowAutomationResponse {
+            total_runs: Some(0),
+            recent_runs: Vec::new(),
+            ..shown
+        };
+        assert_eq!(stored_runs(&counted), "0");
+    }
+
+    #[test]
+    fn edit_clear_flags_conflict_with_set_flags_and_remove_accepts_yes() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: Action,
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "automations",
+            "edit",
+            "daily",
+            "--clear-model",
+            "--clear-effort",
+            "--clear-permission-mode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.action,
+            Action::Edit {
+                clear_model: true,
+                clear_effort: true,
+                clear_permission_mode: true,
+                ..
+            }
+        ));
+
+        assert!(
+            TestCli::try_parse_from([
+                "automations",
+                "edit",
+                "daily",
+                "--model",
+                "gpt-5.4",
+                "--clear-model",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "automations",
+                "edit",
+                "daily",
+                "--effort",
+                "high",
+                "--clear-effort",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "automations",
+                "edit",
+                "daily",
+                "--permission-mode",
+                "auto",
+                "--clear-permission-mode",
+            ])
+            .is_err()
+        );
+
+        let unconfirmed = TestCli::try_parse_from(["automations", "remove", "daily"]).unwrap();
+        assert!(matches!(
+            unconfirmed.action,
+            Action::Remove { yes: false, .. }
+        ));
+
+        let confirmed =
+            TestCli::try_parse_from(["automations", "remove", "daily", "--yes"]).unwrap();
+        assert!(matches!(confirmed.action, Action::Remove { yes: true, .. }));
     }
 }

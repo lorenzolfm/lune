@@ -349,8 +349,8 @@ single_key_shortcuts = "alt"
 
 - `"enabled"` is the default. The keys below work as written.
 - `"disabled"` turns off character shortcuts in the sidebar, scrollback, reviews,
-  findings, the diff panel and the dashboard, along with flash jump, `d d` and
-  `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`, `Esc`, the `Space`
+  findings, file views, the diff panel and the dashboard, along with flash jump,
+  `d d` and `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`, `Esc`, the `Space`
   menu or the command palette. Click **Keys** in the sidebar or press `Space ?`
   there to see the available bindings.
 - `"alt"` requires Alt for these shortcuts. Press `Alt d` then `d` for a close
@@ -462,14 +462,21 @@ selection and returns to Normal, and `Esc` leaves Visual. Every copy goes over
 OSC52 and, unless lune runs over ssh, to the system clipboard too (`pbcopy`, or
 the first of `wl-copy`, `xclip` and `xsel` that works).
 
+`Super p` (`Space w f`) opens Quick Open, which finds a file of the current
+worktree by name, previews it, and opens it in a read-only view. There,
+`j`/`k`, `Ctrl u`/`Ctrl d` and `g`/`G` move, `/` (`n`/`N`) searches, and `e`
+opens the file at that line in `$VISUAL` or `$EDITOR` in a split. A listing
+stops at 10,000 files, and a view shows the first 512 KiB of a file. To read a
+file again after it changed, pick it in Quick Open once more.
+
 ### Commands
 
 `Space` opens the which-key command menu from the sidebar, a view, the review
 view, the diff panel or the log window, and `Super k` opens the two-step command
 palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
 `Project`, `Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`,
-`Forward`, `Update`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j` and `Super o`
-jump directly to worktrees and projects, and `Space c s` switches agents.
+`Forward`, `Update`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j`, `Super o` and
+`Super p` jump directly to worktrees, projects and files, and `Space c s` switches agents.
 
 ### Tabs, panes, and notices
 

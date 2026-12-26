@@ -8,13 +8,15 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::agent::{Harness, LaunchOptions};
+use lune_domain::agent::{Effort, Harness, LaunchOptions, ModelName, PermissionMode};
+use lune_domain::projects::Dir;
 use tokio::sync::oneshot;
 
 use crate::api;
 use crate::core;
 use crate::journal::{self, Kind, Noted};
 use crate::log;
+use crate::projects;
 use crate::tasks;
 use crate::tz;
 use crate::watch::Troubles;
@@ -48,6 +50,16 @@ pub enum FieldPatch<T> {
     Clear,
 }
 
+impl<T> FieldPatch<T> {
+    fn apply(self, field: &mut Option<T>) {
+        match self {
+            FieldPatch::Keep => {}
+            FieldPatch::Set(value) => *field = Some(value),
+            FieldPatch::Clear => *field = None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutomationError {
     Invalid(String),
@@ -57,7 +69,7 @@ pub enum AutomationError {
 #[derive(Clone, Debug)]
 pub struct CreateSpec {
     pub name: String,
-    pub project: String,
+    pub project: Dir,
     pub prompt: String,
     pub schedule: Schedule,
     pub timezone: String,
@@ -76,7 +88,7 @@ pub struct CreateSpec {
 pub struct UpdateSpec {
     pub target: String,
     pub name: Option<String>,
-    pub project: Option<String>,
+    pub project: Option<Dir>,
     pub prompt: Option<String>,
     pub schedule: Option<Schedule>,
     pub timezone: Option<String>,
@@ -87,7 +99,9 @@ pub struct UpdateSpec {
     pub paused: Option<bool>,
     pub quiet: Option<bool>,
     pub harness: FieldPatch<Harness>,
-    pub launch_options: Option<LaunchOptions>,
+    pub model: FieldPatch<ModelName>,
+    pub effort: FieldPatch<Effort>,
+    pub permission_mode: FieldPatch<PermissionMode>,
     pub extra_agent_args: Option<Vec<String>>,
 }
 
@@ -288,8 +302,7 @@ impl Actor {
                 "an automation named `{name}` already exists"
             )));
         }
-        let project = validate_non_empty("project", &spec.project, PROJECT_BYTES_MAX)
-            .map_err(AutomationError::Invalid)?;
+        let project = project_text(spec.project)?;
         let prompt = validate_non_empty("prompt", &spec.prompt, PROMPT_BYTES_MAX)
             .map_err(AutomationError::Invalid)?;
         let timezone = normalize_timezone(&spec.timezone).map_err(AutomationError::Invalid)?;
@@ -389,19 +402,22 @@ impl Actor {
         let job = self.store.jobs().get(&id).ok_or_else(|| {
             AutomationError::Precondition(format!("automation `{target}` not found"))
         })?;
-        let recent_runs = self
-            .store
-            .runs_for(&id)
-            .map(|runs| {
-                runs.iter()
+        let (recent_runs, total_runs) = self.store.runs_for(&id).map_or_else(
+            || (Vec::new(), 0),
+            |runs| {
+                let total = u32::try_from(runs.len()).unwrap_or(u32::MAX);
+                let recent = runs
+                    .iter()
                     .take(SHOW_RECENT_RUNS_MAX)
-                    .map(StoredRun::to_api)
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .map(|run| run.to_api(&job.timezone))
+                    .collect();
+                (recent, total)
+            },
+        );
         Ok(api::ShowAutomationResponse {
             job: Some(job.to_api_with_running(self.in_flight.contains(&id))),
             recent_runs,
+            total_runs: Some(total_runs),
         })
     }
 
@@ -430,9 +446,8 @@ impl Actor {
             }
             job.name = name;
         }
-        if let Some(raw_project) = spec.project {
-            job.project = validate_non_empty("project", &raw_project, PROJECT_BYTES_MAX)
-                .map_err(AutomationError::Invalid)?;
+        if let Some(dir) = spec.project {
+            job.project = project_text(dir)?;
         }
         if let Some(raw_prompt) = spec.prompt {
             job.prompt = validate_non_empty("prompt", &raw_prompt, PROMPT_BYTES_MAX)
@@ -497,17 +512,10 @@ impl Actor {
         if job.effective_harness() != previous_harness {
             job.session_id = None;
         }
-        if let Some(launch) = spec.launch_options {
-            if launch.model.is_some() {
-                job.launch_options.model = launch.model;
-            }
-            if launch.effort.is_some() {
-                job.launch_options.effort = launch.effort;
-            }
-            if launch.permission_mode.is_some() {
-                job.launch_options.permission_mode = launch.permission_mode;
-            }
-        }
+        spec.model.apply(&mut job.launch_options.model);
+        spec.effort.apply(&mut job.launch_options.effort);
+        spec.permission_mode
+            .apply(&mut job.launch_options.permission_mode);
         job.launch_options
             .validate(job.effective_harness())
             .map_err(|why| AutomationError::Invalid(format!("launch_options: {why}")))?;
@@ -613,7 +621,7 @@ impl Actor {
             self.spawn_execution(job.clone(), RunTrigger::Manual, run_id, now);
             Ok(api::RunAutomationNowResponse {
                 job: Some(job.to_api_with_running(true)),
-                run: Some(running.to_api()),
+                run: Some(running.to_api(&job.timezone)),
             })
         } else {
             note_event(
@@ -623,7 +631,7 @@ impl Actor {
                 RunTrigger::Manual.as_str(),
             );
             let outcome = runner::execute_job(&job, RunTrigger::Manual, run_id, now);
-            let run_api = outcome.run.to_api();
+            let run_api = outcome.run.to_api(&job.timezone);
             self.finish_run(outcome);
             let updated = self
                 .store
@@ -649,26 +657,33 @@ impl Actor {
                 .unwrap_or(RUNS_PER_JOB_MAX)
                 .min(RUNS_PER_JOB_MAX)
         };
-        let runs: Vec<StoredRun> = if let Some(target) = target {
+        let runs = if let Some(target) = target {
             let id = self.resolve_job_id(target)?;
-            self.store
-                .runs_for(&id)
-                .map(|q| q.iter().take(cap).cloned().collect())
-                .unwrap_or_default()
+            let mut runs = self.runs_of(self.store.jobs().get(&id));
+            runs.truncate(cap);
+            runs
         } else {
-            let mut all: Vec<StoredRun> = self
-                .store
-                .all_runs()
-                .values()
-                .flat_map(|q| q.iter().cloned())
-                .collect();
-            all.sort_by_key(|run| std::cmp::Reverse(run.started_at_millis));
+            let mut all = self.runs_of(self.store.jobs().values());
+            all.sort_by_key(|(_, run)| std::cmp::Reverse(run.started_at_millis));
             all.truncate(cap);
             all
         };
         Ok(api::ListAutomationRunsResponse {
-            runs: runs.iter().map(StoredRun::to_api).collect(),
+            runs: runs
+                .into_iter()
+                .map(|(job, run)| run.to_api(&job.timezone))
+                .collect(),
         })
+    }
+
+    fn runs_of<'a>(
+        &'a self,
+        jobs: impl IntoIterator<Item = &'a StoredJob>,
+    ) -> Vec<(&'a StoredJob, &'a StoredRun)> {
+        jobs.into_iter()
+            .filter_map(|job| Some((job, self.store.runs_for(&job.id)?)))
+            .flat_map(|(job, runs)| runs.iter().map(move |run| (job, run)))
+            .collect()
     }
 
     fn tick_at(&mut self, now: SystemTime, spawn_async: bool) {
@@ -962,6 +977,43 @@ fn validate_non_empty(field: &str, raw: &str, max_bytes: usize) -> Result<String
     Ok(trimmed.to_owned())
 }
 
+pub fn find_project(
+    asked: &str,
+    registered: Result<Option<Dir>, String>,
+) -> Result<Dir, AutomationError> {
+    let asked = validate_non_empty("project", asked, PROJECT_BYTES_MAX)
+        .map_err(AutomationError::Invalid)?;
+    match registered {
+        Ok(Some(dir)) => projects::found(dir.as_str()).map_err(|why| {
+            AutomationError::Precondition(format!(
+                "the directory of registered project `{asked}` cannot be used: {why}"
+            ))
+        }),
+        Ok(None) => projects::found(&asked).map_err(|why| {
+            AutomationError::Invalid(format!(
+                "project `{asked}` is neither a registered Lune project nor an existing \
+                 directory: {why}"
+            ))
+        }),
+        Err(unread) => projects::found(&asked).map_err(|why| {
+            AutomationError::Precondition(format!(
+                "project `{asked}` is not an existing directory ({why}), and the registered \
+                 projects cannot be read: {unread}"
+            ))
+        }),
+    }
+}
+
+fn project_text(dir: Dir) -> Result<String, AutomationError> {
+    let text = String::from(dir);
+    if text.len() > PROJECT_BYTES_MAX {
+        return Err(AutomationError::Invalid(format!(
+            "project exceeds {PROJECT_BYTES_MAX} bytes"
+        )));
+    }
+    Ok(text)
+}
+
 fn normalize_timezone(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1012,6 +1064,10 @@ mod tests {
         (actor, core_rx)
     }
 
+    fn found(folder: &std::path::Path) -> Dir {
+        projects::found(folder.to_str().unwrap()).unwrap()
+    }
+
     fn empty_update(target: &str) -> UpdateSpec {
         UpdateSpec {
             target: target.to_owned(),
@@ -1027,7 +1083,9 @@ mod tests {
             paused: None,
             quiet: None,
             harness: FieldPatch::Keep,
-            launch_options: None,
+            model: FieldPatch::Keep,
+            effort: FieldPatch::Keep,
+            permission_mode: FieldPatch::Keep,
             extra_agent_args: None,
         }
     }
@@ -1040,7 +1098,7 @@ mod tests {
             .create(
                 CreateSpec {
                     name: "pr-triage".to_owned(),
-                    project: dir.path().display().to_string(),
+                    project: found(dir.path()),
                     prompt: "triage open prs".to_owned(),
                     schedule: Schedule::Preset {
                         preset: Preset::Weekdays,
@@ -1101,7 +1159,7 @@ mod tests {
             .create(
                 CreateSpec {
                     name: "daily-brief".to_owned(),
-                    project: dir.path().display().to_string(),
+                    project: found(dir.path()),
                     prompt: "summarize".to_owned(),
                     schedule: Schedule::Preset {
                         preset: Preset::Daily,
@@ -1145,7 +1203,7 @@ mod tests {
         let invalid = actor.create(
             CreateSpec {
                 name: "bad-default".to_owned(),
-                project: dir.path().display().to_string(),
+                project: found(dir.path()),
                 prompt: "check".to_owned(),
                 schedule: Schedule::Preset {
                     preset: Preset::Daily,
@@ -1174,7 +1232,7 @@ mod tests {
             .create(
                 CreateSpec {
                     name: "codex-job".to_owned(),
-                    project: dir.path().display().to_string(),
+                    project: found(dir.path()),
                     prompt: "check".to_owned(),
                     schedule: Schedule::Preset {
                         preset: Preset::Daily,
@@ -1200,11 +1258,7 @@ mod tests {
             .unwrap();
 
         let mut edit_perm = empty_update("codex-job");
-        edit_perm.launch_options = Some(LaunchOptions {
-            model: None,
-            effort: None,
-            permission_mode: Some(PermissionMode::Auto),
-        });
+        edit_perm.permission_mode = FieldPatch::Set(PermissionMode::Auto);
         let updated = actor.update(edit_perm, now).unwrap().job.unwrap();
         let launch = LaunchOptions::of_api(updated.launch_options).unwrap();
         assert_eq!(
@@ -1220,6 +1274,132 @@ mod tests {
             actor.update(switch_to_claude, now),
             Err(AutomationError::Invalid(_))
         ));
+
+        let mut clear_effort_and_switch = empty_update("codex-job");
+        clear_effort_and_switch.harness = FieldPatch::Set(Harness::ClaudeCode);
+        clear_effort_and_switch.effort = FieldPatch::Clear;
+        let cleared_effort = actor
+            .update(clear_effort_and_switch, now)
+            .unwrap()
+            .job
+            .unwrap();
+        let launch = LaunchOptions::of_api(cleared_effort.launch_options).unwrap();
+        assert_eq!(
+            launch.model.as_ref().map(ModelName::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(launch.effort, None);
+        assert_eq!(launch.permission_mode, Some(PermissionMode::Auto));
+
+        let mut clear_model_only = empty_update("codex-job");
+        clear_model_only.model = FieldPatch::Clear;
+        let cleared_model = actor.update(clear_model_only, now).unwrap().job.unwrap();
+        let launch = LaunchOptions::of_api(cleared_model.launch_options).unwrap();
+        assert_eq!(launch.model, None);
+        assert_eq!(launch.permission_mode, Some(PermissionMode::Auto));
+
+        let mut clear_perm_only = empty_update("codex-job");
+        clear_perm_only.permission_mode = FieldPatch::Clear;
+        let cleared_perm = actor.update(clear_perm_only, now).unwrap().job.unwrap();
+        let launch = LaunchOptions::of_api(cleared_perm.launch_options).unwrap();
+        assert_eq!(launch.model, None);
+        assert_eq!(launch.effort, None);
+        assert_eq!(launch.permission_mode, None);
+    }
+
+    #[test]
+    fn a_project_is_found_by_its_registered_name_or_as_a_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let registered = scratch.path().join("registered ");
+        std::fs::create_dir(&registered).unwrap();
+        let registered = found(&registered);
+        let other = found(scratch.path());
+
+        assert_eq!(
+            find_project(" work ", Ok(Some(registered.clone()))),
+            Ok(registered)
+        );
+        assert_eq!(find_project(other.as_str(), Ok(None)), Ok(other.clone()));
+        assert_eq!(
+            find_project(other.as_str(), Err("torn".to_owned())),
+            Ok(other.clone())
+        );
+
+        assert!(matches!(
+            find_project(" ", Ok(None)),
+            Err(AutomationError::Invalid(why)) if why == "project is blank"
+        ));
+        assert!(matches!(
+            find_project(&"a".repeat(PROJECT_BYTES_MAX + 1), Ok(None)),
+            Err(AutomationError::Invalid(why)) if why.contains("project exceeds")
+        ));
+        assert!(matches!(
+            find_project("work", Ok(None)),
+            Err(AutomationError::Invalid(why))
+                if why.contains("`work` is neither a registered Lune project")
+        ));
+        assert!(matches!(
+            find_project("work", Err("torn".to_owned())),
+            Err(AutomationError::Precondition(why)) if why.contains("cannot be read: torn")
+        ));
+        let gone = Dir::parse(&format!("{other}/gone")).unwrap();
+        assert!(matches!(
+            find_project("work", Ok(Some(gone))),
+            Err(AutomationError::Precondition(why))
+                if why.contains("registered project `work`") && why.contains("/gone")
+        ));
+    }
+
+    #[test]
+    fn a_project_past_the_stored_limit_is_refused_and_runs_carry_their_zone() {
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
+        let (mut actor, _core_rx) = test_actor();
+        let dir = tempfile::tempdir().unwrap();
+        let now = utc_time(2026, 3, 10, 8, 0, 0);
+
+        let _ = actor
+            .create(
+                CreateSpec {
+                    name: "valid-job".to_owned(),
+                    project: found(dir.path()),
+                    prompt: "check".to_owned(),
+                    schedule: Schedule::Preset {
+                        preset: Preset::Daily,
+                        at_time: Some(TimeOfDay::new(9, 0).unwrap()),
+                    },
+                    timezone: ny.to_owned(),
+                    precheck: Some("exit 1".to_owned()),
+                    precheck_timeout_secs: Some(5),
+                    session_mode: SessionMode::Fresh,
+                    missed_run_grace_minutes: None,
+                    paused: false,
+                    quiet: false,
+                    harness: None,
+                    launch_options: LaunchOptions::default(),
+                    extra_agent_args: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+
+        let mut long_edit = empty_update("valid-job");
+        long_edit.project =
+            Some(Dir::parse(&format!("/{}", "a".repeat(PROJECT_BYTES_MAX))).unwrap());
+        assert!(matches!(
+            actor.update(long_edit, now),
+            Err(AutomationError::Invalid(why)) if why.contains("project exceeds")
+        ));
+
+        let ran = actor.run_now("valid-job", now, false).unwrap();
+        assert_eq!(ran.run.unwrap().timezone.as_deref(), Some(ny));
+
+        let shown = actor.show("valid-job").unwrap();
+        assert_eq!(shown.total_runs, Some(1));
+        assert_eq!(shown.recent_runs[0].timezone.as_deref(), Some(ny));
+
+        let listed = actor.list_runs(Some("valid-job"), 10).unwrap();
+        assert_eq!(listed.runs[0].timezone.as_deref(), Some(ny));
+        assert_eq!(actor.list_runs(None, 10).unwrap(), listed);
     }
 
     #[test]
@@ -1231,7 +1411,7 @@ mod tests {
             .create(
                 CreateSpec {
                     name: "ephemeral".to_owned(),
-                    project: dir.path().display().to_string(),
+                    project: found(dir.path()),
                     prompt: "check".to_owned(),
                     schedule: Schedule::Preset {
                         preset: Preset::Daily,
@@ -1310,7 +1490,7 @@ mod tests {
         let past_once = actor.create(
             CreateSpec {
                 name: "past".to_owned(),
-                project: dir.path().display().to_string(),
+                project: found(dir.path()),
                 prompt: "check".to_owned(),
                 schedule: Schedule::Once {
                     at_unix_secs: PositiveUnixSecs::new(1_000_000).unwrap(),
@@ -1333,7 +1513,7 @@ mod tests {
         let feb31 = actor.create(
             CreateSpec {
                 name: "feb31".to_owned(),
-                project: dir.path().display().to_string(),
+                project: found(dir.path()),
                 prompt: "check".to_owned(),
                 schedule: Schedule::Cron {
                     expression: CronExpr::parse("0 9 31 2 *").unwrap(),

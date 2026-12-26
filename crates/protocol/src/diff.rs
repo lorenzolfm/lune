@@ -8,10 +8,10 @@ use crate::{PATCH_BYTES_MAX, UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED
 
 pub const REF_LABEL_BYTES_MAX: usize = 1024;
 
-pub const UNTRACKED_PATH_BYTES_MAX: usize = 4096;
+pub const RELATIVE_PATH_BYTES_MAX: usize = 4096;
 
 const _: () = assert!(REF_LABEL_BYTES_MAX > 0);
-const _: () = assert!(UNTRACKED_PATH_BYTES_MAX > 0);
+const _: () = assert!(RELATIVE_PATH_BYTES_MAX > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelativePath(String);
@@ -19,18 +19,16 @@ pub struct RelativePath(String);
 impl RelativePath {
     pub fn parse(raw: String) -> Result<Self, String> {
         if raw.is_empty() {
-            return Err("untracked path is empty".to_owned());
+            return Err("path is empty".to_owned());
         }
-        if raw.len() > UNTRACKED_PATH_BYTES_MAX {
-            return Err(format!(
-                "untracked path exceeds {UNTRACKED_PATH_BYTES_MAX} bytes"
-            ));
+        if raw.len() > RELATIVE_PATH_BYTES_MAX {
+            return Err(format!("path exceeds {RELATIVE_PATH_BYTES_MAX} bytes"));
         }
         if raw.chars().any(char::is_control) {
-            return Err("untracked path contains a control character".to_owned());
+            return Err("path contains a control character".to_owned());
         }
         if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
-            return Err("untracked path has an empty segment".to_owned());
+            return Err("path has an empty segment".to_owned());
         }
         let mut has_normal = false;
         for component in Path::new(&raw).components() {
@@ -40,12 +38,12 @@ impl RelativePath {
                 | Component::ParentDir
                 | Component::RootDir
                 | Component::Prefix(_) => {
-                    return Err("untracked path is not a safe relative path".to_owned());
+                    return Err("path is not a safe relative path".to_owned());
                 }
             }
         }
         if !has_normal {
-            return Err("untracked path has no normal component".to_owned());
+            return Err("path has no normal component".to_owned());
         }
         Ok(RelativePath(raw))
     }

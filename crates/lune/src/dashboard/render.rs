@@ -796,12 +796,14 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool, shortcuts: Si
     let width = usize::from(area.width);
     let y = area.y + area.height - 1;
     let wide = width >= 90;
+    let resolve_fallback = (shortcuts == SingleKeyShortcuts::Disabled && can_resolve)
+        .then(|| menu::space_keys(crate::actions::Action::DashboardResolveNeed));
     let items = [
         ("Tab", if wide { " next section" } else { " section" }, true),
         ("Shift-Tab", " back", wide),
         ("j/k", " move", true),
         ("Enter", " open", true),
-        ("r", " resolve", can_resolve),
+        ("r", " resolve", can_resolve && resolve_fallback.is_none()),
         ("g/G", " first/last", wide),
         ("?", " keys", true),
     ];
@@ -818,6 +820,13 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool, shortcuts: Si
         }
         spans.push(Span::styled(keys, text()));
         spans.push(Span::styled(desc, mute()));
+    }
+    if let Some(resolve_keys) = resolve_fallback {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", mute()));
+        }
+        spans.push(Span::styled(resolve_keys, text()));
+        spans.push(Span::styled(" resolve", mute()));
     }
     let line = Line::from(spans);
     buffer.set_line(area.x, y, &line, area.width);

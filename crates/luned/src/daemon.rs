@@ -22,6 +22,7 @@ use lune_domain::projects::{
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_protocol::diff::RelativePath;
 use lune_protocol::folder::Claimant;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
@@ -70,25 +71,28 @@ use crate::api::{
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
     ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
-    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest, ListWorktreeFilesResponse,
+    MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest, MoveFlowResponse,
+    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
     OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
     PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
     PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
-    SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest, SetFlowHoldResponse,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse,
-    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
-    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    ReadWorktreeFileRequest, ReadWorktreeFileResponse, RebaseRequest, RebaseResponse,
+    ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
+    SayRequest, SearchSessionsRequest, SearchSessionsResponse, SendInputRequest,
+    SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse,
+    SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest, ShowResponse, StartFlowRequest,
+    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest,
+    UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
+use crate::files::{self, FileReadError};
 use crate::folder::{self, Refusal};
 use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
@@ -1254,6 +1258,75 @@ impl Daemon for Host {
             .await?
             .map_err(PreconditionFailed::new)?;
         Ok(Response::new(ListContentsResponse { listed }))
+    }
+
+    async fn list_worktree_files(
+        &self,
+        request: Request<ListWorktreeFilesRequest>,
+    ) -> Result<Response<ListWorktreeFilesResponse>, Status> {
+        let ListWorktreeFilesRequest { on, worktree } = request.into_inner();
+        let worktree =
+            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id(IdField::Worktree))?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_worktree_files(ListWorktreeFilesRequest {
+                    on: None,
+                    worktree: worktree.get(),
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let listed = blocking(move || -> Result<_, DaemonError> {
+            let Rooted { dir, .. } = worktree_folder(&layouts, worktree)?;
+            let out = files::list_worktree_files(&dir).map_err(PreconditionFailed::new)?;
+            Ok(out.into_api())
+        })
+        .await??;
+        Ok(Response::new(listed))
+    }
+
+    async fn read_worktree_file(
+        &self,
+        request: Request<ReadWorktreeFileRequest>,
+    ) -> Result<Response<ReadWorktreeFileResponse>, Status> {
+        let ReadWorktreeFileRequest {
+            on,
+            worktree,
+            path,
+            max_bytes,
+        } = request.into_inner();
+        let worktree =
+            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id(IdField::Worktree))?;
+        let path = RelativePath::parse(path)
+            .map_err(|why| InvalidRequest::field(RequestField::Path, why))?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .read_worktree_file(ReadWorktreeFileRequest {
+                    on: None,
+                    worktree: worktree.get(),
+                    path: path.into(),
+                    max_bytes,
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let read = blocking(move || -> Result<ReadWorktreeFileResponse, Status> {
+            let Rooted { dir, .. } = worktree_folder(&layouts, worktree).map_err(Status::from)?;
+            files::read_worktree_file(&dir, &path, max_bytes)
+                .map(files::ReadFileContent::into_api)
+                .map_err(|error| match error {
+                    FileReadError::OutsideRoot(why) | FileReadError::Denied(why) => {
+                        Status::permission_denied(why)
+                    }
+                    FileReadError::NotFound(why) => Status::not_found(why),
+                    FileReadError::NotAFile(why) | FileReadError::Io(why) => {
+                        Status::failed_precondition(why)
+                    }
+                })
+        })
+        .await
+        .map_err(Status::from)??;
+        Ok(Response::new(read))
     }
 
     async fn waiting(
@@ -2792,9 +2865,10 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.create_automation(forwarded).await;
         }
+        let project = self.automation_project(req.project).await?;
         let spec = crate::automations::CreateSpec {
             name: req.name,
-            project: req.project,
+            project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2864,32 +2938,21 @@ impl Daemon for Host {
             .map(|harness| Harness::said(Some(harness)))
             .transpose()
             .map_err(InvalidRequest::new)?;
-        let parsed_launch = req
-            .launch_options
-            .as_ref()
-            .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
-            .transpose()
+        let LaunchOptions {
+            model,
+            effort,
+            permission_mode,
+        } = LaunchOptions::of_api(req.launch_options.clone())
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("precheck and clear_precheck cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(cmd)) => crate::automations::FieldPatch::Set(cmd.clone()),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
-        let harness_patch = match (req.clear_harness, parsed_harness) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("harness and clear_harness cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(harness)) => crate::automations::FieldPatch::Set(harness),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
+        let model_patch = field_patch("model", model, req.clear_model)?;
+        let effort_patch = field_patch("effort", effort, req.clear_effort)?;
+        let permission_mode_patch = field_patch(
+            "permission_mode",
+            permission_mode,
+            req.clear_permission_mode,
+        )?;
+        let precheck_patch = field_patch("precheck", req.precheck.clone(), req.clear_precheck)?;
+        let harness_patch = field_patch("harness", parsed_harness, req.clear_harness)?;
         let extra_agent_args_patch = if req.replace_extra_agent_args {
             Some(req.extra_agent_args.clone())
         } else if !req.extra_agent_args.is_empty() {
@@ -2905,10 +2968,14 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.update_automation(forwarded).await;
         }
+        let project = match req.project {
+            Some(asked) => Some(self.automation_project(asked).await?),
+            None => None,
+        };
         let spec = crate::automations::UpdateSpec {
             target: req.target,
             name: req.name,
-            project: req.project,
+            project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2919,7 +2986,9 @@ impl Daemon for Host {
             paused: req.paused,
             quiet: req.quiet,
             harness: harness_patch,
-            launch_options: parsed_launch,
+            model: model_patch,
+            effort: effort_patch,
+            permission_mode: permission_mode_patch,
             extra_agent_args: extra_agent_args_patch,
         };
         self.ask_automations(move |answer| crate::automations::Command::Update {
@@ -5148,6 +5217,18 @@ impl Host {
         answered.await.map_err(|_| CoreError::Stopped)
     }
 
+    async fn automation_project(&self, asked: String) -> Result<Dir, Status> {
+        let name = asked.trim().to_owned();
+        let registered = self
+            .ask(|answer| Command::ProjectDirByName { name, answer })
+            .await?;
+        let found = blocking(move || {
+            crate::automations::find_project(&asked, registered).map_err(automation_daemon_error)
+        })
+        .await??;
+        Ok(found)
+    }
+
     async fn ask_automations<T: Send + 'static>(
         &self,
         question: impl FnOnce(
@@ -5360,6 +5441,21 @@ fn overnight_queue_to_api(
         orders,
         admission: Some(admission),
         notices: snapshot.notices,
+    }
+}
+
+fn field_patch<T>(
+    field: &str,
+    set: Option<T>,
+    clear: bool,
+) -> Result<crate::automations::FieldPatch<T>, InvalidRequest> {
+    match (set, clear) {
+        (Some(_), true) => Err(InvalidRequest::new(format!(
+            "{field} and clear_{field} cannot both be set"
+        ))),
+        (Some(value), false) => Ok(crate::automations::FieldPatch::Set(value)),
+        (None, true) => Ok(crate::automations::FieldPatch::Clear),
+        (None, false) => Ok(crate::automations::FieldPatch::Keep),
     }
 }
 

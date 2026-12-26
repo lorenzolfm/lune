@@ -734,6 +734,20 @@ impl Daemon for OverTailnet {
         Err(unserved("ListContents").into())
     }
 
+    async fn list_worktree_files(
+        &self,
+        _: Request<api::ListWorktreeFilesRequest>,
+    ) -> Result<Response<api::ListWorktreeFilesResponse>, Status> {
+        Err(unserved("ListWorktreeFiles").into())
+    }
+
+    async fn read_worktree_file(
+        &self,
+        _: Request<api::ReadWorktreeFileRequest>,
+    ) -> Result<Response<api::ReadWorktreeFileResponse>, Status> {
+        Err(unserved("ReadWorktreeFile").into())
+    }
+
     async fn transcript_ends(
         &self,
         _: Request<TranscriptEndsRequest>,
@@ -2304,6 +2318,18 @@ mod tests {
                 &self,
                 _: Request<ListContentsRequest>,
             ) -> Result<Response<ListContentsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_worktree_files(
+                &self,
+                _: Request<api::ListWorktreeFilesRequest>,
+            ) -> Result<Response<api::ListWorktreeFilesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn read_worktree_file(
+                &self,
+                _: Request<api::ReadWorktreeFileRequest>,
+            ) -> Result<Response<api::ReadWorktreeFileResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn transcript_ends(

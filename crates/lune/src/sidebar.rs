@@ -76,6 +76,7 @@ use crate::checks;
 use crate::clock::Moment;
 use crate::close::{self, Act, Plan, Scope, Untold};
 use crate::copied::{Copied, Excerpt};
+use crate::diff_panel::DiffPanelCommand;
 use crate::flash;
 use crate::flow::FlowStart;
 use crate::flow_moves::{self, FlowMove, FlowMoves};
@@ -92,7 +93,7 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
+    self, ActivePane, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
     HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
     MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
     PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
@@ -108,7 +109,7 @@ use crate::prune;
 use crate::pull::{
     Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, WorkFrom, Worked,
 };
-use crate::review::ReviewCommand;
+use crate::review::{ReviewCommand, ReviewDiffCommand};
 use crate::sections::{
     self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
     ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
@@ -120,7 +121,7 @@ use crate::subscriptions::{self, Subscription};
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
 use crate::told;
 use crate::tray;
-use crate::viewed::{FocusedView, Placing};
+use crate::viewed::{FocusedView, Placing, ScrollbackCommand};
 
 pub const COLUMNS: u16 = 32;
 
@@ -3132,6 +3133,10 @@ pub enum Asked {
         view: Option<ViewKey>,
     },
     ReviewCommand(ReviewCommand),
+    ReviewDiffCommand(ReviewDiffCommand),
+    DiffPanelCommand(DiffPanelCommand),
+    DashboardResolveNeed,
+    ScrollbackCommand(ScrollbackCommand),
     DiffPanel {
         on: Machine,
         worktree: WorktreeId,
@@ -5347,8 +5352,8 @@ impl Sidebar {
         self.state().tray(wall)
     }
 
-    pub fn reviews_listed(&mut self, saved: Vec<SavedReview>) {
-        self.edit(|state| state.listed_reviews(saved));
+    pub fn reviews_listed(&mut self, saved: Vec<SavedReview>) -> bool {
+        self.edit_if(|state| state.listed_reviews(saved))
     }
 
     pub fn overnight_queue_listed(
@@ -7713,9 +7718,14 @@ impl SidebarState {
         FilterToggled::Changed
     }
 
-    fn listed_reviews(&mut self, saved: Vec<SavedReview>) {
-        self.all_reviews = sections::sorted_reviews(saved);
+    fn listed_reviews(&mut self, saved: Vec<SavedReview>) -> bool {
+        let sorted = sections::sorted_reviews(saved);
+        if self.all_reviews == sorted {
+            return false;
+        }
+        self.all_reviews = sorted;
         self.refresh_reviews();
+        true
     }
 
     fn listed_overnight_queue(&mut self, on: Machine, queue: OvernightQueueView, wall: SystemTime) {
@@ -7772,6 +7782,15 @@ impl SidebarState {
             InteractiveMenu::overnight_confirm(number, context, confirm)
         });
         Asked::Nothing
+    }
+
+    fn has_waiting_overnight_orders(&self) -> bool {
+        self.showing == Showing::Flows
+            && self
+                .overnight_shown()
+                .iter()
+                .flat_map(|(_, queue)| &queue.orders)
+                .any(crate::sections::OvernightOrderEntry::waits)
     }
 
     fn clear_left_orders(&mut self) -> Asked {
@@ -10627,9 +10646,12 @@ impl SidebarState {
                 Some(context)
             }
         };
-        let context = context.unwrap_or_else(|| {
+        let mut context = context.unwrap_or_else(|| {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
         });
+        if self.has_waiting_overnight_orders() {
+            context = context.with_pane(ActivePane::WaitingOrders);
+        }
         assert_eq!(
             context.origin(),
             Origin::Sidebar,
@@ -11632,6 +11654,7 @@ impl SidebarState {
                 self.toggle_hidden_reviews();
                 Asked::Nothing
             }
+            InteractiveDid::ClearOvernightOrders => self.clear_left_orders(),
             InteractiveDid::Closed(done) => self.menu_closed(slot.taken(), done),
         }
     }
@@ -11690,6 +11713,10 @@ impl SidebarState {
             Done::OpenFindings { on, worktree } => Asked::OpenFindings { on, worktree },
             Done::PastReviews => Asked::PastReviews,
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
+            Done::ReviewDiffCommand(command) => Asked::ReviewDiffCommand(command),
+            Done::DiffPanelCommand(command) => Asked::DiffPanelCommand(command),
+            Done::DashboardResolveNeed => Asked::DashboardResolveNeed,
+            Done::ScrollbackCommand(command) => Asked::ScrollbackCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::SourceControl {
                 on,
@@ -14417,6 +14444,10 @@ fn build_view_status(
             Some(non_terminal_icon(NonTerminalKind::Findings)),
             title.clone(),
         )),
+        FocusedView::File { title } => Some(statusbar::ViewInfo::labeled(
+            Some(non_terminal_icon(NonTerminalKind::File)),
+            title.clone(),
+        )),
         FocusedView::Sleeping { id, harness } => {
             let worktree = worktree?;
             let icon = icons::harness(worktree.flow_harness(*id).unwrap_or(*harness));
@@ -15043,6 +15074,7 @@ const fn non_terminal_icon(kind: NonTerminalKind) -> &'static str {
         NonTerminalKind::Review => icons::DIFF,
         NonTerminalKind::Findings => icons::FINDINGS,
         NonTerminalKind::Dashboard => icons::DASHBOARD,
+        NonTerminalKind::File => icons::FILE,
     }
 }
 
@@ -22944,7 +22976,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 280);
+        let every = screen(&mut sidebar, true, 56, 360);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -22967,6 +22999,7 @@ mod tests {
                 " Sidebar",
                 " Visual",
                 " Review",
+                " File",
                 " Dashboard",
                 " Commands",
                 " Pasted link",
@@ -23296,10 +23329,11 @@ mod tests {
         type_in(&mut sidebar, " w");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 18, moment(160_000));
         assert_eq!(
-            lines[9..],
+            lines[8..],
             [
                 "─ Worktree ──────── lune/main ─",
                 " s  Switch",
+                " f  Quick open file…",
                 " n  New…",
                 " i  New in…",
                 " o  Open unopened",
@@ -29957,7 +29991,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..260 {
+        for _ in 0..360 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         assert_eq!(sidebar.key(&char('k'), now), Asked::Nothing);
@@ -33065,6 +33099,26 @@ mod tests {
     }
 
     #[test]
+    fn reviews_listed_returns_false_when_sorted_reviews_are_unchanged() {
+        let mut sidebar = fresh();
+        let first = saved_review(1, lune_domain::reviews::ReviewStage::Findings);
+        let second = saved_review(2, lune_domain::reviews::ReviewStage::Posted);
+        assert!(!sidebar.reviews_listed(Vec::new()));
+        assert!(sidebar.reviews_listed(vec![first.clone(), second.clone()]));
+        assert!(!sidebar.reviews_listed(vec![first.clone(), second.clone()]));
+        assert!(!sidebar.reviews_listed(vec![second.clone(), first.clone()]));
+
+        let mut modified = first;
+        modified.stage = lune_domain::reviews::ReviewStage::Posted;
+        assert!(sidebar.reviews_listed(vec![modified.clone(), second]));
+        assert!(!sidebar.reviews_listed(vec![
+            modified.clone(),
+            saved_review(2, lune_domain::reviews::ReviewStage::Posted),
+        ]));
+        assert!(sidebar.reviews_listed(vec![modified]));
+    }
+
+    #[test]
     fn reviews_and_empty_flows_scope_row_context_on_header_and_paste() {
         let mut sidebar = fresh();
         let host = host(
@@ -33728,6 +33782,7 @@ mod tests {
             (NonTerminalKind::Review, icons::DIFF),
             (NonTerminalKind::Findings, icons::FINDINGS),
             (NonTerminalKind::Dashboard, icons::DASHBOARD),
+            (NonTerminalKind::File, icons::FILE),
         ] {
             let row = Row::NonTerminal {
                 machine: Machine::Local,
@@ -35347,5 +35402,50 @@ mod tests {
             ),
         };
         assert_eq!(standing_label(&fallback), "check pricing");
+    }
+
+    #[test]
+    fn disabled_mode_flows_menu_exposes_and_runs_clear_overnight_orders() {
+        use sections::OvernightOrderState::{Left, Queued};
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        assert!(!sidebar.row_context().fits(Action::ClearOvernightOrders));
+
+        sidebar.show_section(Showing::Flows, test_wall());
+        sidebar.overnight_queue_listed(
+            Machine::Local,
+            overnight_queue(&[("/w/lune/main", 2, Queued)]),
+            test_wall(),
+        );
+        assert!(!sidebar.row_context().fits(Action::ClearOvernightOrders));
+
+        sidebar.overnight_queue_listed(
+            Machine::Local,
+            overnight_queue(&[
+                ("/w/lune/main", 2, Queued),
+                ("/w/lune/main", 4, Left("ci failed".to_owned())),
+            ]),
+            test_wall(),
+        );
+        assert!(sidebar.row_context().fits(Action::ClearOvernightOrders));
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('P')), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        let menu_drawn = drawn_whole(&mut sidebar, 60, 30);
+        assert!(
+            menu_drawn.contains("Clear orders that need you"),
+            "{menu_drawn}"
+        );
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('P')), Asked::Nothing);
+        let confirm = drawn_whole(&mut sidebar, 60, 30);
+        assert!(
+            confirm.contains("Clear") || confirm.contains("overnight"),
+            "{confirm}"
+        );
     }
 }

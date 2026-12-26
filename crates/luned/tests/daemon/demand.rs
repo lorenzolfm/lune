@@ -1009,6 +1009,24 @@ impl Daemon for StandIn {
         Ok(Response::new(ListAgentsResponse::default()))
     }
 
+    async fn list_worktree_files(
+        &self,
+        _: Request<api::ListWorktreeFilesRequest>,
+    ) -> Result<Response<api::ListWorktreeFilesResponse>, Status> {
+        Err(Status::unimplemented(
+            "StandIn does not list worktree files",
+        ))
+    }
+
+    async fn read_worktree_file(
+        &self,
+        _: Request<api::ReadWorktreeFileRequest>,
+    ) -> Result<Response<api::ReadWorktreeFileResponse>, Status> {
+        Err(Status::unimplemented(
+            "StandIn does not read worktree files",
+        ))
+    }
+
     async fn watch(&self, _: Request<WatchRequest>) -> Result<Response<api::Host>, Status> {
         Err(Status::unimplemented("Watch is retired"))
     }

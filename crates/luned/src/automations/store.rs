@@ -424,7 +424,7 @@ impl StoredRun {
     }
 
     #[must_use]
-    pub fn to_api(&self) -> api::AutomationRun {
+    pub fn to_api(&self, timezone: &str) -> api::AutomationRun {
         api::AutomationRun {
             id: self.id.clone(),
             job_id: self.job_id.clone(),
@@ -440,6 +440,7 @@ impl StoredRun {
             summary: self.summary.clone(),
             error: self.error.clone(),
             precheck_exit_code: self.precheck_exit_code,
+            timezone: Some(timezone.to_owned()),
         }
     }
 }

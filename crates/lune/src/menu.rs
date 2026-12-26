@@ -39,6 +39,7 @@ use crate::agents::{self, Harness, LaunchChoices, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
+use crate::diff_panel::{DiffPanelCommand, DiffPanelContext};
 use crate::flash;
 use crate::flow::FlowStart;
 use crate::flow_moves::FlowMove;
@@ -53,7 +54,7 @@ use crate::printed::{self, Printed};
 use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
-use crate::review::{ReviewCommand, ReviewFindingsContext};
+use crate::review::{ReviewCommand, ReviewDiffCommand, ReviewDiffContext, ReviewFindingsContext};
 use crate::sections::{
     CLEAR_LEFT_ORDERS, HIDE_REVIEW, OvernightOrderEntry, Relation, Section, Showing,
     TOGGLE_HIDDEN_REVIEWS,
@@ -68,7 +69,7 @@ use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
 use crate::sweep::Join;
 use crate::talk;
-use crate::viewed::Placing;
+use crate::viewed::{Placing, ScrollbackCommand, ScrollbackContext};
 
 pub const ALL_KEYS: char = '?';
 const ALL_KEYS_DOES: &str = "All keys";
@@ -336,6 +337,23 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('v'), "Select diff lines"),
     (Label::char('e'), "Explain selected lines"),
     (Label::char('?'), "Ask about selected lines"),
+];
+
+pub(crate) const FILE_KEYS: [(Label, &str); 8] = [
+    (Label::two('j', 'k'), "Next line, line before"),
+    (
+        Label::Key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        "Half a page down",
+    ),
+    (
+        Label::Key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        "Half a page up",
+    ),
+    (Label::two('g', 'G'), "First, last line"),
+    (Label::char('/'), "Search the file"),
+    (Label::two('n', 'N'), "Next match, match before"),
+    (Label::code(KeyCode::Esc), "Clear the search"),
+    (Label::char('e'), "Edit at this line in $EDITOR"),
 ];
 
 pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
@@ -2306,9 +2324,14 @@ impl Chain {
             | Offer::OpenFindings(..)
             | Offer::PastReviews
             | Offer::ReviewCommand(_)
+            | Offer::ReviewDiffCommand(_)
             | Offer::DiffPanel(_)
+            | Offer::DiffPanelCommand(_)
             | Offer::SourceControl(..)
             | Offer::Dashboard(_)
+            | Offer::DashboardResolveNeed
+            | Offer::ClearOvernightOrders
+            | Offer::ScrollbackCommand(_)
             | Offer::Section(_)
             | Offer::ToggleMotion
             | Offer::Talk(_)
@@ -2532,12 +2555,27 @@ pub enum HiddenReviewsToggle {
     Shown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivePane {
+    #[default]
+    Plain,
+    Review {
+        findings: ReviewFindingsContext,
+        diff: ReviewDiffContext,
+    },
+    Findings(ReviewFindingsContext),
+    DiffPanel(DiffPanelContext),
+    DashboardNeed,
+    WaitingOrders,
+    Scrollback(ScrollbackContext),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
-    review_findings: Option<ReviewFindingsContext>,
+    pane: ActivePane,
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: bool,
@@ -2723,9 +2761,14 @@ enum Offer<'t> {
     OpenFindings(WorktreeId),
     PastReviews,
     ReviewCommand(ReviewCommand),
+    ReviewDiffCommand(ReviewDiffCommand),
     DiffPanel(WorktreeId),
+    DiffPanelCommand(DiffPanelCommand),
     SourceControl(WorktreeId, SourceControlIntent),
     Dashboard(Option<WorktreeId>),
+    DashboardResolveNeed,
+    ClearOvernightOrders,
+    ScrollbackCommand(ScrollbackCommand),
     Section(Showing),
     ToggleMotion,
     Talk(talk::Asked),
@@ -2839,7 +2882,7 @@ impl Context {
             machine,
             focus: Focus::Machine,
             origin,
-            review_findings: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2856,7 +2899,7 @@ impl Context {
             machine,
             focus: Focus::Project(project),
             origin,
-            review_findings: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2881,7 +2924,7 @@ impl Context {
                 worktree,
             },
             origin,
-            review_findings: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2908,7 +2951,7 @@ impl Context {
                 view: Box::new(view),
             },
             origin,
-            review_findings: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2937,7 +2980,7 @@ impl Context {
                 rest,
             },
             origin,
-            review_findings: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2966,7 +3009,7 @@ impl Context {
                 kind,
             },
             origin,
-            review_findings: None,
+            pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -3059,13 +3102,53 @@ impl Context {
     }
 
     #[must_use]
-    pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
-        self.review_findings = Some(if self.worktree_row().is_some() {
-            findings
-        } else {
-            ReviewFindingsContext::None
-        });
+    pub fn with_pane(mut self, pane: ActivePane) -> Context {
+        self.pane = pane;
         self
+    }
+
+    fn review_findings(&self) -> ReviewFindingsContext {
+        match self.pane {
+            ActivePane::Review { findings, .. } | ActivePane::Findings(findings)
+                if self.worktree_row().is_some() =>
+            {
+                findings
+            }
+            ActivePane::Plain
+            | ActivePane::Review { .. }
+            | ActivePane::Findings(_)
+            | ActivePane::DiffPanel(_)
+            | ActivePane::DashboardNeed
+            | ActivePane::WaitingOrders
+            | ActivePane::Scrollback(_) => ReviewFindingsContext::None,
+        }
+    }
+
+    fn review_diff_offer(&self, command: ReviewDiffCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::Review { diff, .. } if diff.fits(command) => {
+                Some(Offer::ReviewDiffCommand(command))
+            }
+            _ => None,
+        }
+    }
+
+    fn diff_panel_offer(&self, command: DiffPanelCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::DiffPanel(panel) if panel.fits(command) => {
+                Some(Offer::DiffPanelCommand(command))
+            }
+            _ => None,
+        }
+    }
+
+    fn scrollback_offer(&self, command: ScrollbackCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::Scrollback(scrollback) if scrollback.fits(command) => {
+                Some(Offer::ScrollbackCommand(command))
+            }
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -3279,6 +3362,17 @@ impl Context {
                 }
                 _ => return None,
             },
+            Action::ScrollbackSearch => self.scrollback_offer(ScrollbackCommand::Search)?,
+            Action::ScrollbackNextMatch => self.scrollback_offer(ScrollbackCommand::NextMatch)?,
+            Action::ScrollbackPrevMatch => self.scrollback_offer(ScrollbackCommand::PrevMatch)?,
+            Action::ScrollbackSelectChar => self.scrollback_offer(ScrollbackCommand::SelectChar)?,
+            Action::ScrollbackSelectLine => self.scrollback_offer(ScrollbackCommand::SelectLine)?,
+            Action::ScrollbackYank => self.scrollback_offer(ScrollbackCommand::Yank)?,
+            Action::ScrollbackTop => self.scrollback_offer(ScrollbackCommand::Top)?,
+            Action::ScrollbackBottom => self.scrollback_offer(ScrollbackCommand::Bottom)?,
+            Action::ScrollbackNextWord => self.scrollback_offer(ScrollbackCommand::NextWord)?,
+            Action::ScrollbackPrevWord => self.scrollback_offer(ScrollbackCommand::PrevWord)?,
+            Action::ScrollbackTextFlash => self.scrollback_offer(ScrollbackCommand::TextFlash)?,
             Action::Worktrees => Offer::Shortcut(Shortcut::Worktrees),
             Action::NewWorktree => Offer::NewWorktree(self.project_row()?),
             Action::NewWorktreeIn => Offer::NewWorktreeIn,
@@ -3424,6 +3518,9 @@ impl Context {
                     FlowHarnessState::of(flow),
                 )
             }
+            Action::ClearOvernightOrders => {
+                (self.pane == ActivePane::WaitingOrders).then_some(Offer::ClearOvernightOrders)?
+            }
             Action::NewReview => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::NewReview(worktree.place.worktree, Some(view.view()))
@@ -3442,6 +3539,23 @@ impl Context {
                 | Focus::NonTerminal { worktree, .. } => Offer::DiffPanel(worktree.place.worktree),
                 Focus::Machine | Focus::Project(_) => return None,
             },
+            Action::DiffPanelReload => self.diff_panel_offer(DiffPanelCommand::Reload)?,
+            Action::DiffPanelNextFile => self.diff_panel_offer(DiffPanelCommand::NextFile)?,
+            Action::DiffPanelPrevFile => self.diff_panel_offer(DiffPanelCommand::PrevFile)?,
+            Action::DiffPanelToggleSelect => {
+                self.diff_panel_offer(DiffPanelCommand::ToggleSelect)?
+            }
+            Action::DiffPanelAddComment => self.diff_panel_offer(DiffPanelCommand::AddComment)?,
+            Action::DiffPanelEditComment => self.diff_panel_offer(DiffPanelCommand::EditComment)?,
+            Action::DiffPanelBrowseComments => {
+                self.diff_panel_offer(DiffPanelCommand::BrowseComments)?
+            }
+            Action::DiffPanelSendComments => {
+                self.diff_panel_offer(DiffPanelCommand::SendComments)?
+            }
+            Action::DiffPanelUndoDeleteComment => {
+                self.diff_panel_offer(DiffPanelCommand::UndoDeleteComment)?
+            }
             Action::Review | Action::IllegalStates | Action::TigerStyle => {
                 Offer::Skill(self.open_place()?, action.skill()?)
             }
@@ -3470,37 +3584,37 @@ impl Context {
                     return None;
                 }
             }
-            Action::ReviewNextFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewNextFinding => match self.review_findings() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::NextFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewPrevFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewPrevFinding => match self.review_findings() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::PrevFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewEditFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewEditFinding => match self.review_findings() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::EditDraft),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewPickFinding => match self.review_findings.unwrap_or_default() {
+            Action::ReviewPickFinding => match self.review_findings() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::TogglePick),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewActOnFindings => match self.review_findings.unwrap_or_default() {
+            Action::ReviewActOnFindings => match self.review_findings() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::ActOnPicked)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewFileFollowUp => match self.review_findings.unwrap_or_default() {
+            Action::ReviewFileFollowUp => match self.review_findings() {
                 ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::FileFollowUp)
                 }
@@ -3508,12 +3622,48 @@ impl Context {
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewReloadFindings => {
-                if self.review_findings.is_some() {
+            Action::ReviewReloadFindings => match self.pane {
+                ActivePane::Review { .. } | ActivePane::Findings(_) => {
                     Offer::ReviewCommand(ReviewCommand::ReloadFindings)
-                } else {
-                    return None;
                 }
+                _ => return None,
+            },
+            Action::ReviewReloadDiff => self.review_diff_offer(ReviewDiffCommand::Reload)?,
+            Action::ReviewAddComment => self.review_diff_offer(ReviewDiffCommand::AddComment)?,
+            Action::ReviewEditComment => self.review_diff_offer(ReviewDiffCommand::EditComment)?,
+            Action::ReviewBrowseComments => {
+                self.review_diff_offer(ReviewDiffCommand::BrowseComments)?
+            }
+            Action::ReviewSendComments => {
+                self.review_diff_offer(ReviewDiffCommand::SendComments)?
+            }
+            Action::ReviewUndoDeleteComment => {
+                self.review_diff_offer(ReviewDiffCommand::UndoDeleteComment)?
+            }
+            Action::ReviewNextHunk => self.review_diff_offer(ReviewDiffCommand::NextHunk)?,
+            Action::ReviewPrevHunk => self.review_diff_offer(ReviewDiffCommand::PrevHunk)?,
+            Action::ReviewNextFile => self.review_diff_offer(ReviewDiffCommand::NextFile)?,
+            Action::ReviewPrevFile => self.review_diff_offer(ReviewDiffCommand::PrevFile)?,
+            Action::ReviewToggleLayout => {
+                self.review_diff_offer(ReviewDiffCommand::ToggleLayout)?
+            }
+            Action::ReviewToggleFileTree => {
+                self.review_diff_offer(ReviewDiffCommand::ToggleFileTree)?
+            }
+            Action::ReviewMarkFileViewed => {
+                self.review_diff_offer(ReviewDiffCommand::MarkFileViewed)?
+            }
+            Action::ReviewToggleSelect => {
+                self.review_diff_offer(ReviewDiffCommand::ToggleSelect)?
+            }
+            Action::ReviewSearchDiff => self.review_diff_offer(ReviewDiffCommand::Search)?,
+            Action::ReviewNextMatch => self.review_diff_offer(ReviewDiffCommand::NextMatch)?,
+            Action::ReviewPrevMatch => self.review_diff_offer(ReviewDiffCommand::PrevMatch)?,
+            Action::ReviewExplainSelection => {
+                self.review_diff_offer(ReviewDiffCommand::ExplainSelection)?
+            }
+            Action::ReviewAskSelection => {
+                self.review_diff_offer(ReviewDiffCommand::AskSelection)?
             }
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
@@ -3559,6 +3709,7 @@ impl Context {
             },
             Action::Agents => Offer::Shortcut(Shortcut::Agents),
             Action::SessionHistory => Offer::Shortcut(Shortcut::History),
+            Action::QuickOpen => Offer::Shortcut(Shortcut::QuickOpen),
             Action::SearchSkills => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::SearchSkills(SkillsIn::View(ViewAt { worktree, view }))
@@ -3699,6 +3850,9 @@ impl Context {
             Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
+            Action::DashboardResolveNeed => {
+                (self.pane == ActivePane::DashboardNeed).then_some(Offer::DashboardResolveNeed)?
+            }
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
@@ -4147,6 +4301,7 @@ pub enum InteractiveDid {
     Unread(Machine, ProjectId, ViewId),
     Section(Showing),
     ToggleHiddenReviews,
+    ClearOvernightOrders,
     Closed(Done),
 }
 
@@ -4338,10 +4493,12 @@ pub enum Done {
     },
     PastReviews,
     ReviewCommand(ReviewCommand),
+    ReviewDiffCommand(ReviewDiffCommand),
     DiffPanel {
         on: Machine,
         worktree: WorktreeId,
     },
+    DiffPanelCommand(DiffPanelCommand),
     SourceControl {
         on: Machine,
         worktree: WorktreeId,
@@ -4351,6 +4508,8 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    DashboardResolveNeed,
+    ScrollbackCommand(ScrollbackCommand),
     ToggleMotion,
     Talk(talk::Asked),
     TalkSpeaks,
@@ -5489,10 +5648,18 @@ impl InteractiveMenu {
             }),
             Offer::PastReviews => InteractiveDid::Closed(Done::PastReviews),
             Offer::ReviewCommand(command) => InteractiveDid::Closed(Done::ReviewCommand(command)),
+            Offer::ReviewDiffCommand(command) => {
+                InteractiveDid::Closed(Done::ReviewDiffCommand(command))
+            }
             Offer::Dashboard(worktree) => InteractiveDid::Closed(Done::Dashboard {
                 on: context.machine().clone(),
                 worktree,
             }),
+            Offer::DashboardResolveNeed => InteractiveDid::Closed(Done::DashboardResolveNeed),
+            Offer::ClearOvernightOrders => InteractiveDid::ClearOvernightOrders,
+            Offer::ScrollbackCommand(command) => {
+                InteractiveDid::Closed(Done::ScrollbackCommand(command))
+            }
             Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::ToggleMotion => InteractiveDid::Closed(Done::ToggleMotion),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
@@ -5503,6 +5670,9 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
+            Offer::DiffPanelCommand(command) => {
+                InteractiveDid::Closed(Done::DiffPanelCommand(command))
+            }
             Offer::SourceControl(worktree, intent) => InteractiveDid::Closed(Done::SourceControl {
                 on: context.machine().clone(),
                 worktree,
@@ -6026,6 +6196,11 @@ impl InteractiveMenu {
                         InteractiveWants::Nothing,
                         skills_asked,
                     )
+                } else if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                    && key.code == KeyCode::Char('P')
+                    && context.pane == ActivePane::WaitingOrders
+                {
+                    InteractiveDid::ClearOvernightOrders
                 } else {
                     stays(
                         InteractiveStage::OvernightOrder { order },
@@ -6324,6 +6499,9 @@ impl InteractiveMenu {
                     vec![('o', "Open issue"), ('y', "Copy issue URL")];
                 if !order.is_starting() {
                     items.push(('d', "Remove order"));
+                }
+                if self.context.pane == ActivePane::WaitingOrders {
+                    items.push(('P', "Clear orders that need you"));
                 }
                 let mut body = Vec::with_capacity(items.len());
                 for (row, (key, label)) in items.into_iter().enumerate() {
@@ -7909,10 +8087,13 @@ const _: () = {
     }
 };
 
+const MENU_FALLBACK_LABEL: &str = "Space / palette";
+
 fn format_single_key_label(
     label: Label,
     keys: SingleKeyShortcuts,
     remaps: &[(char, char)],
+    disabled_fallback: Option<&str>,
 ) -> String {
     match (label, keys) {
         (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
@@ -7921,7 +8102,7 @@ fn format_single_key_label(
             | Label::Two(_, _)
             | Label::Chord(_, _),
             SingleKeyShortcuts::Disabled,
-        ) => "off".to_owned(),
+        ) => disabled_fallback.unwrap_or("off").to_owned(),
         (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
             format!("Alt {}", alt_char(remaps, c))
         }
@@ -7939,15 +8120,45 @@ fn format_single_key_label(
 }
 
 pub(crate) fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
-    format_single_key_label(label, keys, &ALT_REMAPS)
+    format_single_key_label(label, keys, &ALT_REMAPS, None)
 }
 
 fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
-    format_single_key_label(label, keys, &PANE_ALT_REMAPS)
+    format_single_key_label(label, keys, &PANE_ALT_REMAPS, None)
+}
+
+fn normal_key_has_menu_fallback(label: Label) -> bool {
+    matches!(
+        label,
+        Label::Key(
+            KeyCode::Char(CLEAR_LEFT_ORDERS | HIDE_REVIEW | TOGGLE_HIDDEN_REVIEWS),
+            KeyModifiers::NONE
+        )
+    )
+}
+
+fn visual_key_has_menu_fallback(label: Label) -> bool {
+    matches!(
+        label,
+        Label::Two(first, second) if first.get() == 'w' && second.get() == 'b'
+    ) || matches!(
+        label,
+        Label::Chord(first, second) if first.get() == 'g' && second.get() == 'g'
+    ) || matches!(
+        label,
+        Label::Key(
+            KeyCode::Char('G' | '/' | 'n' | 'N' | 'v' | 'V' | 'y' | crate::visual::TEXT_FLASH_KEY),
+            KeyModifiers::NONE
+        )
+    )
+}
+
+fn dashboard_key_has_menu_fallback(label: Label) -> bool {
+    matches!(label, Label::Key(KeyCode::Char('r'), KeyModifiers::NONE))
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 13] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 14] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -7956,19 +8167,26 @@ impl AllKeys {
             entries.iter().map(row).collect()
         };
         let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
-            let row = |(label, does): &(Label, &str)| KeysRow {
-                keys: single_key_label(*label, keys),
-                does: (*does).to_owned(),
+            let row = |(label, does): &(Label, &str)| {
+                let fallback = normal_key_has_menu_fallback(*label).then_some(MENU_FALLBACK_LABEL);
+                KeysRow {
+                    keys: format_single_key_label(*label, keys, &ALT_REMAPS, fallback),
+                    does: (*does).to_owned(),
+                }
             };
             entries.iter().map(row).collect()
         };
-        let named_pane = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
-            let row = |(label, does): &(Label, &str)| KeysRow {
-                keys: pane_single_key_label(*label, keys),
-                does: (*does).to_owned(),
+        let named_pane =
+            |entries: &[(Label, &str)], fallback_for: fn(Label) -> bool| -> Vec<KeysRow> {
+                let row = |(label, does): &(Label, &str)| {
+                    let fallback = fallback_for(*label).then_some(MENU_FALLBACK_LABEL);
+                    KeysRow {
+                        keys: format_single_key_label(*label, keys, &PANE_ALT_REMAPS, fallback),
+                        does: (*does).to_owned(),
+                    }
+                };
+                entries.iter().map(row).collect()
             };
-            entries.iter().map(row).collect()
-        };
         let chord_row = |(code, modifiers): actions::Chord, does: &str| KeysRow {
             keys: Label::Key(code, modifiers).to_string(),
             does: does.to_owned(),
@@ -8018,9 +8236,10 @@ impl AllKeys {
             chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
-        let visual = named_pane(&VISUAL_KEYS);
-        let review = named_pane(&REVIEW_KEYS);
-        let dashboard = named_pane(&DASHBOARD_KEYS);
+        let visual = named_pane(&VISUAL_KEYS, visual_key_has_menu_fallback);
+        let review = named_pane(&REVIEW_KEYS, |_| true);
+        let file = named_pane(&FILE_KEYS, |_| false);
+        let dashboard = named_pane(&DASHBOARD_KEYS, dashboard_key_has_menu_fallback);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
@@ -8070,6 +8289,7 @@ impl AllKeys {
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
+            ("File", file),
             ("Dashboard", dashboard),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
@@ -8548,8 +8768,10 @@ mod tests {
 
     use super::*;
     use crate::close::Doing;
+    use crate::diff_panel::DiffPanelRows;
     use crate::printed::Kept;
     use crate::pull::{At, Found, Link, Readied, Ready, Work};
+    use crate::review::{ReviewDiffCursor, ReviewDiffFocus};
     use crate::sidebar::Listed;
     use crate::skills::Skill;
     use crate::spots::Hit;
@@ -8757,6 +8979,9 @@ mod tests {
             InteractiveDid::ToggleHiddenReviews => {
                 panic!("the menu toggled hidden reviews")
             }
+            InteractiveDid::ClearOvernightOrders => {
+                panic!("the menu cleared overnight orders")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -8806,6 +9031,7 @@ mod tests {
             InteractiveDid::Unread(..) => "Unread",
             InteractiveDid::Section(_) => "Section",
             InteractiveDid::ToggleHiddenReviews => "ToggleHiddenReviews",
+            InteractiveDid::ClearOvernightOrders => "ClearOvernightOrders",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -9344,7 +9570,17 @@ mod tests {
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding),
+            worktree_on(Machine::Local)
+                .with_pane(ActivePane::Findings(ReviewFindingsContext::OnFinding)),
+            worktree_on(Machine::Local).with_pane(full_diff_panel()),
+            worktree_on(Machine::Local).with_pane(full_review_diff()),
+            worktree_on(Machine::Local).with_pane(ActivePane::DashboardNeed),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_pane(ActivePane::WaitingOrders),
+            own_view().with_pane(ActivePane::Scrollback(ScrollbackContext {
+                selecting: true,
+                has_search: true,
+            })),
             flowing_ctx,
             active_flowing_ctx,
             waiting_ctx,
@@ -10607,6 +10843,7 @@ mod tests {
             at(session_row(), Some('w')),
             [
                 " s  Switch",
+                " f  Quick open file…",
                 " n  New…",
                 " i  New in…",
                 " o  Open unopened",
@@ -10618,6 +10855,7 @@ mod tests {
             at(worktree_on(Machine::Local), Some('w')),
             [
                 " s  Switch",
+                " f  Quick open file…",
                 " n  New…",
                 " i  New in…",
                 " o  Open unopened",
@@ -13376,6 +13614,7 @@ mod tests {
                             | InteractiveDid::Unread(..)
                             | InteractiveDid::Section(_)
                             | InteractiveDid::ToggleHiddenReviews
+                            | InteractiveDid::ClearOvernightOrders
                     ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
@@ -13631,18 +13870,18 @@ mod tests {
         assert!(!no_findings.fits(Action::ReviewEditFinding));
         assert!(!no_findings.fits(Action::ReviewReloadFindings));
 
-        let unavailable_findings =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::None);
+        let unavailable_findings = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::None));
         assert!(unavailable_findings.fits(Action::ReviewReloadFindings));
         assert!(!unavailable_findings.fits(Action::ReviewEditFinding));
         assert!(
             Context::of_machine(Machine::Remote("far".parse().unwrap()), Origin::Views)
-                .with_review_findings(ReviewFindingsContext::None)
+                .with_pane(ActivePane::Findings(ReviewFindingsContext::None))
                 .fits(Action::ReviewReloadFindings)
         );
 
-        let summary_only =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::SummaryOnly);
+        let summary_only = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::SummaryOnly));
         assert!(summary_only.fits(Action::ReviewFindings));
         assert!(summary_only.fits(Action::ReviewReloadFindings));
         assert!(!summary_only.fits(Action::ReviewNextFinding));
@@ -13651,8 +13890,8 @@ mod tests {
         assert!(!summary_only.fits(Action::ReviewPickFinding));
         assert!(!summary_only.fits(Action::ReviewActOnFindings));
 
-        let with_list_only =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::Findings);
+        let with_list_only = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::Findings));
         assert!(with_list_only.fits(Action::ReviewFindings));
         assert!(with_list_only.fits(Action::ReviewNextFinding));
         assert!(with_list_only.fits(Action::ReviewPrevFinding));
@@ -13660,8 +13899,8 @@ mod tests {
         assert!(!with_list_only.fits(Action::ReviewEditFinding));
         assert!(!with_list_only.fits(Action::ReviewPickFinding));
 
-        let on_finding =
-            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding);
+        let on_finding = worktree_on(Machine::Local)
+            .with_pane(ActivePane::Findings(ReviewFindingsContext::OnFinding));
         assert!(on_finding.fits(Action::ReviewEditFinding));
         assert!(on_finding.fits(Action::ReviewPickFinding));
         assert!(on_finding.fits(Action::ReviewActOnFindings));
@@ -14042,15 +14281,20 @@ mod tests {
         assert!(alt.contains("Alt R"), "{alt}");
 
         let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
-        for group_name in ["Visual", "Review", "Dashboard"] {
+        for (group_name, disabled) in [
+            ("Visual", "Space / palette"),
+            ("Review", "Space / palette"),
+            ("File", "off"),
+            ("Dashboard", "Space / palette"),
+        ] {
             let rows = &disabled_groups
                 .iter()
                 .find(|(name, _)| *name == group_name)
                 .expect("group exists")
                 .1;
             assert!(
-                rows.iter().any(|row| row.keys == "off"),
-                "{group_name} shows off in Disabled mode"
+                rows.iter().any(|row| row.keys == disabled),
+                "{group_name} shows {disabled} in Disabled mode"
             );
             for row in rows {
                 let is_single_char = row.keys.chars().count() == 1;
@@ -14643,5 +14887,211 @@ mod tests {
         let (lines_home, _, _, cursor_home) = menu.lines(10, 6, SpinnerFrame::REST);
         assert_eq!(text(&lines_home)[1], " abcdefghi");
         assert_eq!(cursor_home, Some((1, 1)));
+    }
+
+    fn full_diff_panel() -> ActivePane {
+        ActivePane::DiffPanel(DiffPanelContext {
+            has_comments: true,
+            rows: Some(DiffPanelRows {
+                on_comment: true,
+                can_undo: true,
+            }),
+        })
+    }
+
+    fn review_diff(has_comments: bool, focus: ReviewDiffFocus) -> ActivePane {
+        ActivePane::Review {
+            findings: ReviewFindingsContext::None,
+            diff: ReviewDiffContext {
+                has_comments,
+                focus,
+            },
+        }
+    }
+
+    fn full_review_diff() -> ActivePane {
+        let cursor = ReviewDiffCursor::OnLine {
+            has_comment: true,
+            can_undo: true,
+        };
+        review_diff(
+            true,
+            ReviewDiffFocus::Diff {
+                cursor,
+                has_excerpt: true,
+                has_search: true,
+            },
+        )
+    }
+
+    const DIFF_PANEL_ACTIONS: [Action; 9] = [
+        Action::DiffPanelReload,
+        Action::DiffPanelNextFile,
+        Action::DiffPanelPrevFile,
+        Action::DiffPanelToggleSelect,
+        Action::DiffPanelAddComment,
+        Action::DiffPanelEditComment,
+        Action::DiffPanelBrowseComments,
+        Action::DiffPanelSendComments,
+        Action::DiffPanelUndoDeleteComment,
+    ];
+
+    const REVIEW_DIFF_ACTIONS: [Action; 19] = [
+        Action::ReviewReloadDiff,
+        Action::ReviewAddComment,
+        Action::ReviewEditComment,
+        Action::ReviewBrowseComments,
+        Action::ReviewSendComments,
+        Action::ReviewUndoDeleteComment,
+        Action::ReviewNextHunk,
+        Action::ReviewPrevHunk,
+        Action::ReviewNextFile,
+        Action::ReviewPrevFile,
+        Action::ReviewToggleLayout,
+        Action::ReviewToggleFileTree,
+        Action::ReviewMarkFileViewed,
+        Action::ReviewToggleSelect,
+        Action::ReviewSearchDiff,
+        Action::ReviewNextMatch,
+        Action::ReviewPrevMatch,
+        Action::ReviewExplainSelection,
+        Action::ReviewAskSelection,
+    ];
+
+    const SCROLLBACK_ACTIONS: [Action; 11] = [
+        Action::ScrollbackSearch,
+        Action::ScrollbackNextMatch,
+        Action::ScrollbackPrevMatch,
+        Action::ScrollbackSelectChar,
+        Action::ScrollbackSelectLine,
+        Action::ScrollbackYank,
+        Action::ScrollbackTop,
+        Action::ScrollbackBottom,
+        Action::ScrollbackNextWord,
+        Action::ScrollbackPrevWord,
+        Action::ScrollbackTextFlash,
+    ];
+
+    fn fitting(pane: ActivePane, actions: &[Action]) -> Vec<Action> {
+        let context = own_view().with_pane(pane);
+        let fits = actions.iter().filter(|action| context.fits(**action));
+        fits.copied().collect()
+    }
+
+    #[test]
+    fn pane_actions_are_gated_by_active_pane_and_state() {
+        let every: Vec<Action> = [
+            &DIFF_PANEL_ACTIONS[..],
+            &REVIEW_DIFF_ACTIONS[..],
+            &SCROLLBACK_ACTIONS[..],
+            &[Action::DashboardResolveNeed, Action::ClearOvernightOrders],
+        ]
+        .concat();
+        let full_scrollback = ActivePane::Scrollback(ScrollbackContext {
+            selecting: true,
+            has_search: true,
+        });
+        for (pane, owned) in [
+            (ActivePane::Plain, &[][..]),
+            (
+                ActivePane::Findings(ReviewFindingsContext::OnFinding),
+                &[][..],
+            ),
+            (full_diff_panel(), &DIFF_PANEL_ACTIONS[..]),
+            (full_review_diff(), &REVIEW_DIFF_ACTIONS[..]),
+            (full_scrollback, &SCROLLBACK_ACTIONS[..]),
+            (
+                ActivePane::DashboardNeed,
+                &[Action::DashboardResolveNeed][..],
+            ),
+            (
+                ActivePane::WaitingOrders,
+                &[Action::ClearOvernightOrders][..],
+            ),
+        ] {
+            assert_eq!(fitting(pane, &every), owned, "{pane:?}");
+        }
+
+        let empty_panel = ActivePane::DiffPanel(DiffPanelContext {
+            has_comments: false,
+            rows: None,
+        });
+        assert_eq!(
+            fitting(empty_panel, &DIFF_PANEL_ACTIONS),
+            [Action::DiffPanelReload]
+        );
+
+        let unloaded = review_diff(false, ReviewDiffFocus::Unloaded);
+        assert_eq!(
+            fitting(unloaded, &REVIEW_DIFF_ACTIONS),
+            [Action::ReviewReloadDiff]
+        );
+        assert_eq!(
+            fitting(
+                review_diff(true, ReviewDiffFocus::Tree),
+                &REVIEW_DIFF_ACTIONS
+            ),
+            [
+                Action::ReviewReloadDiff,
+                Action::ReviewBrowseComments,
+                Action::ReviewToggleFileTree,
+                Action::ReviewMarkFileViewed,
+            ]
+        );
+        let selecting = ReviewDiffFocus::Diff {
+            cursor: ReviewDiffCursor::Selecting,
+            has_excerpt: true,
+            has_search: false,
+        };
+        let while_selecting = fitting(review_diff(true, selecting), &REVIEW_DIFF_ACTIONS);
+        for withheld in [
+            Action::ReviewEditComment,
+            Action::ReviewUndoDeleteComment,
+            Action::ReviewNextMatch,
+            Action::ReviewPrevMatch,
+        ] {
+            assert!(!while_selecting.contains(&withheld), "{withheld:?}");
+        }
+        assert!(while_selecting.contains(&Action::ReviewExplainSelection));
+
+        let idle = ActivePane::Scrollback(ScrollbackContext {
+            selecting: false,
+            has_search: false,
+        });
+        let while_idle = fitting(idle, &SCROLLBACK_ACTIONS);
+        for withheld in [
+            Action::ScrollbackNextMatch,
+            Action::ScrollbackPrevMatch,
+            Action::ScrollbackYank,
+        ] {
+            assert!(!while_idle.contains(&withheld), "{withheld:?}");
+        }
+        assert_eq!(while_idle.len(), SCROLLBACK_ACTIONS.len() - 3);
+
+        let on_a_review = worktree_on(Machine::Local).with_pane(full_review_diff());
+        assert!(on_a_review.fits(Action::ReviewReloadFindings));
+    }
+
+    #[test]
+    fn disabled_mode_keys_with_a_menu_action_name_the_menu() {
+        let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
+        for (group_name, expected_desc) in [
+            ("Overnight queue", "Clear orders that need you"),
+            ("Reviews", "Show or hide hidden reviews"),
+            ("Visual", "Search scrollback"),
+            ("Review", "Explain selected lines"),
+            ("Dashboard", "Resolve open need"),
+        ] {
+            let rows = &disabled_groups
+                .iter()
+                .find(|(name, _)| *name == group_name)
+                .expect("group exists")
+                .1;
+            let row = rows
+                .iter()
+                .find(|row| row.does.contains(expected_desc))
+                .unwrap_or_else(|| panic!("missing {expected_desc} in {group_name}"));
+            assert_eq!(row.keys, "Space / palette", "{group_name}: {}", row.does);
+        }
     }
 }

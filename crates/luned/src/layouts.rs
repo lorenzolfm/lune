@@ -27,6 +27,7 @@ use lune_domain::projects::{
 };
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
+use lune_protocol::diff::RelativePath;
 use lune_protocol::env::MuxEnv;
 use lune_protocol::forwards::SafeLabel;
 use lune_protocol::machine::MachineId;
@@ -627,6 +628,7 @@ pub enum Asked {
     Review,
     Findings,
     Dashboard,
+    File(RelativePath),
     Close(ViewId),
     Focus(Focus),
     Resize {
@@ -728,6 +730,9 @@ impl Asked {
             Event::Review(()) => Asked::Review,
             Event::Findings(()) => Asked::Findings,
             Event::Dashboard(()) => Asked::Dashboard,
+            Event::File(show_request::File { path }) => {
+                Asked::File(RelativePath::parse(path).map_err(|why| format!("file: {why}"))?)
+            }
             Event::Close(view) => Asked::Close(id("close", view).map(ViewId::new)?),
             Event::Focus(show_request::Focus { to, step }) => {
                 use show_request::focus::To;
@@ -1170,6 +1175,7 @@ enum ClosedKind {
     Review,
     Findings,
     Dashboard,
+    File(RelativePath),
     Welcome,
 }
 
@@ -1210,6 +1216,7 @@ enum PreparedKind {
     Review,
     Findings,
     Dashboard,
+    File(RelativePath),
     Welcome,
 }
 
@@ -4116,9 +4123,11 @@ impl Layouts {
             let layout = found.layout();
             let welcome = layout.views().find_map(|view| match view {
                 View::Welcome(id) => Some(*id),
-                View::Terminal(_) | View::Review(_) | View::Findings(_) | View::Dashboard(_) => {
-                    None
-                }
+                View::Terminal(_)
+                | View::Review(_)
+                | View::Findings(_)
+                | View::Dashboard(_)
+                | View::File { .. } => None,
             });
             (
                 layout.ship_log().map(Terminal::id),
@@ -5307,6 +5316,7 @@ impl Layouts {
             Asked::Review => self.review(client)?,
             Asked::Findings => self.findings(client)?,
             Asked::Dashboard => self.dashboard(client)?,
+            Asked::File(path) => self.file(client, path)?,
             Asked::Close(view) => {
                 if !self.layout(worktree)?.holds(view) {
                     return Ok(Done::Quiet);
@@ -5622,7 +5632,11 @@ impl Layouts {
             let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
             shown.layout().views().find_map(|view| match view {
                 View::Findings(id) => Some(*id),
-                View::Terminal(_) | View::Welcome(_) | View::Review(_) | View::Dashboard(_) => None,
+                View::Terminal(_)
+                | View::Welcome(_)
+                | View::Review(_)
+                | View::Dashboard(_)
+                | View::File { .. } => None,
             })
         };
         if let Some(view) = existing {
@@ -5677,7 +5691,11 @@ impl Layouts {
             let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
             let existing = shown.layout().views().find_map(|view| match view {
                 View::Dashboard(id) => Some(*id),
-                View::Terminal(_) | View::Welcome(_) | View::Review(_) | View::Findings(_) => None,
+                View::Terminal(_)
+                | View::Welcome(_)
+                | View::Review(_)
+                | View::Findings(_)
+                | View::File { .. } => None,
             });
             let placed = if shown.layout().laid().is_some() {
                 Placed::Tab
@@ -5720,13 +5738,62 @@ impl Layouts {
         Ok(())
     }
 
+    fn file(&mut self, client: ClientId, path: RelativePath) -> Result<(), String> {
+        let (worktree, _) = self.clients[&client]
+            .showing()
+            .expect("a showing client opens a file view");
+        let existing = {
+            let projects = self.kept()?;
+            let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
+            shown.layout().views().find_map(|view| match view {
+                View::File { id, path: held } if *held == path => Some(*id),
+                _ => None,
+            })
+        };
+        if let Some(view) = existing {
+            return self.focus(client, view);
+        }
+        let size = self.size_of(client);
+        let view = self.store.fresh().map_err(Failed::said)?;
+        let projects = self.kept()?;
+        let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
+        let (placed, _) = placement(shown.layout(), None, BesideLaid::Tab, view, size)?;
+        self.changed(Change::Open {
+            worktree,
+            view: View::File { id: view, path },
+            placed,
+            size,
+        })?;
+        let projects = self.kept()?;
+        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
+        assert_eq!(
+            held_in,
+            Some(worktree),
+            "file view {view} opened in its worktree"
+        );
+        assert!(
+            projects.holding_terminal(view).is_none(),
+            "file view {view} runs no terminal"
+        );
+        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
+            *focus = Some(view);
+        }
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
+        assert_eq!(last_focus, Ok(Some(view)), "file view {view} opens focused");
+        Ok(())
+    }
+
     fn open_findings_background(&mut self, worktree: WorktreeId) -> Result<ViewId, String> {
         let (existing, previous_focus, placed, size) = {
             let projects = self.kept()?;
             let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
             let existing = shown.layout().views().find_map(|view| match view {
                 View::Findings(id) => Some(*id),
-                View::Terminal(_) | View::Welcome(_) | View::Review(_) | View::Dashboard(_) => None,
+                View::Terminal(_)
+                | View::Welcome(_)
+                | View::Review(_)
+                | View::Dashboard(_)
+                | View::File { .. } => None,
             });
             let previous_focus = shown.layout().last_focus();
             let placed = if shown.layout().laid().is_some() {
@@ -7068,6 +7135,7 @@ impl Layouts {
             View::Review(_) => ClosedKind::Review,
             View::Findings(_) => ClosedKind::Findings,
             View::Dashboard(_) => ClosedKind::Dashboard,
+            View::File { path, .. } => ClosedKind::File(path.clone()),
             View::Welcome(_) => ClosedKind::Welcome,
         };
         ClosedView { place, kind }
@@ -7341,6 +7409,7 @@ impl Layouts {
             ClosedKind::Review => PreparedKind::Review,
             ClosedKind::Findings => PreparedKind::Findings,
             ClosedKind::Dashboard => PreparedKind::Dashboard,
+            ClosedKind::File(path) => PreparedKind::File(path.clone()),
             ClosedKind::Welcome => PreparedKind::Welcome,
         };
 
@@ -7405,6 +7474,10 @@ impl Layouts {
             PreparedKind::Dashboard => {
                 View::Dashboard(self.store.fresh().map_err(ReviveFailure::Requeue)?)
             }
+            PreparedKind::File(path) => View::File {
+                id: self.store.fresh().map_err(ReviveFailure::Requeue)?,
+                path,
+            },
             PreparedKind::Welcome => {
                 View::Welcome(self.store.fresh().map_err(ReviveFailure::Requeue)?)
             }
@@ -10192,6 +10265,12 @@ fn laid(
             View::Review(_) => (Found::Review(()), None),
             View::Findings(_) => (Found::Findings(()), None),
             View::Dashboard(_) => (Found::Dashboard(()), None),
+            View::File { path, .. } => (
+                Found::File(show_response::view::File {
+                    path: path.as_str().to_owned(),
+                }),
+                None,
+            ),
             View::Terminal(terminal) => match known.get(&terminal.id()) {
                 Some(known) => {
                     assert!(

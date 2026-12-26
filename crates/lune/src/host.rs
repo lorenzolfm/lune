@@ -36,6 +36,7 @@ use lune_domain::rows;
 use lune_protocol::copy::{
     ActionKind, CatalogEntry, ReviewPostState, ServiceState, format as copy_format,
 };
+use lune_protocol::diff::RelativePath;
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{
     GitHubIssuePage, GitHubPullPage, IssueNumber, NameWithOwner, PullPage,
@@ -46,6 +47,7 @@ use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
 use luned::issues::{DraftIssue, ListedRemotes, OnGitHub};
+use luned::keys::SingleKeyShortcuts;
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
@@ -109,7 +111,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
+use crate::menu::{self, ActivePane, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -123,7 +125,9 @@ use crate::prune;
 use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
 use crate::rebase;
-use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
+use crate::review::{
+    self, LoadedDiff, ReviewAction, ReviewDiffCommand, RibbonCacheKey, RibbonOverlay,
+};
 use crate::review_findings::{
     FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReview,
     PastReviewsOutcome, PastReviewsPicker, ReviewMutation, ReviewSource, execute_review_mutation,
@@ -154,9 +158,8 @@ use crate::viewed::{
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
+use luned::files::ReadFileContent;
 use luned::flows::review_store::SavedReview;
-#[cfg(test)]
-use luned::keys::SingleKeyShortcuts;
 
 pub enum Made {
     Worktree {
@@ -511,6 +514,12 @@ pub enum Event {
         worktree: WorktreeId,
         revision: NonZeroU64,
         loaded: Result<Arc<LoadedDiff>, String>,
+    },
+    FileLoaded {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
+        read: Result<ReadFileContent, String>,
     },
     DiffPanelLoaded {
         on: Machine,
@@ -1910,6 +1919,7 @@ impl Right {
             | viewed::FocusedKind::Welcome
             | viewed::FocusedKind::Review { .. }
             | viewed::FocusedKind::Findings { .. }
+            | viewed::FocusedKind::File { .. }
             | viewed::FocusedKind::Dashboard
             | viewed::FocusedKind::Sleeping => None,
         }
@@ -3138,6 +3148,11 @@ enum Effect {
         page: GitHubPullPage,
     },
     ResolveNeed(dashboard::NeedTarget),
+    ReadFile {
+        on: Machine,
+        worktree: WorktreeId,
+        path: RelativePath,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -4859,6 +4874,49 @@ impl Runner {
                             .expect("need done error notice is non-empty");
                         events.deliver(Event::Notice(Level::Error, note));
                     }
+                }));
+            }
+            Effect::ReadFile { on, worktree, path } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::FileLoaded {
+                                on,
+                                worktree,
+                                path,
+                                read: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::FileLoaded {
+                                on,
+                                worktree,
+                                path,
+                                read: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let read = Luned::at(&luned, &on, reach::ANSWER)
+                        .and_then(|mut client| client.read_worktree_file(worktree, &path, None));
+                    events.deliver(Event::FileLoaded {
+                        on,
+                        worktree,
+                        path,
+                        read,
+                    });
                 }));
             }
             Effect::Picker { number, ask } => {
@@ -6762,6 +6820,17 @@ impl App {
             Effect::ResolveNeed(_) => {
                 self.notice_at(Level::Error, format!("mark need done: {why}"), now);
             }
+            Effect::ReadFile { on, worktree, path } => {
+                self.apply_at(
+                    Event::FileLoaded {
+                        on,
+                        worktree,
+                        path,
+                        read: Err(why),
+                    },
+                    now,
+                );
+            }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
                 self.apply_at(Event::Picker { number, heard }, now);
@@ -7504,6 +7573,7 @@ impl App {
                     Some(heeded) => self.heeded(heeded, now.system),
                     None => false,
                 };
+                self.read_unread_files();
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
                 dirty |= self.sync_review_findings(SyncUrgency::Background);
@@ -7581,6 +7651,21 @@ impl App {
                 dirty |= self.maybe_fetch_diff(refetch);
                 dirty
             }
+            Event::FileLoaded {
+                on,
+                worktree,
+                path,
+                read,
+            } => self
+                .pane
+                .with_viewed_mut(|right| {
+                    if *right.machine() == on && right.worktree() == worktree {
+                        right.file_loaded(worktree, &path, &read)
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false),
             Event::DiffPanelLoaded {
                 on,
                 worktree,
@@ -9348,9 +9433,9 @@ impl App {
         listing.in_flight = false;
         match listed {
             Ok(saved) => {
-                listing.failed = None;
-                self.sidebar.reviews_listed(saved);
-                true
+                let cleared_error = listing.failed.take().is_some();
+                let changed = self.sidebar.reviews_listed(saved);
+                changed || cleared_error
             }
             Err(why) if listing.failed.as_ref() == Some(&why) => false,
             Err(why) => {
@@ -9488,9 +9573,9 @@ impl App {
                             self.paste(&text) | left
                         }
                         OpenHolder::Terminal(_)
-                            if self
-                                .viewed()
-                                .is_some_and(|v| v.reviews() || v.showing_findings()) =>
+                            if self.viewed().is_some_and(|v| {
+                                v.reviews() || v.showing_findings() || v.showing_file()
+                            }) =>
                         {
                             self.paste(&text) | left
                         }
@@ -9937,47 +10022,9 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
-                let (on, worktree, action, changed) = {
-                    let open = self
-                        .diff_panel
-                        .as_mut()
-                        .expect("the diff panel holds the keys");
-                    let before = open.panel.comments().revision();
-                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
-                        || self
-                            .worktree_comments
-                            .contains_key(&(open.source.machine(), open.worktree));
-                    let shortcuts = self.sidebar.single_key_shortcuts();
-                    let action = open.panel.key_with_capacity(key, has_capacity, shortcuts);
-                    let changed = (open.panel.comments().revision() != before)
-                        .then(|| open.panel.comments().clone());
-                    (open.source.machine(), open.worktree, action, changed)
-                };
-                if let Some(comments) = changed {
-                    self.store_worktree_comments(&on, worktree, &comments);
-                }
-                match action {
-                    DiffPanelAction::None => {}
-                    DiffPanelAction::Close => self.close_diff_panel(now.system),
-                    DiffPanelAction::Reload => {
-                        let _ = self.fetch_diff_panel();
-                    }
-                    DiffPanelAction::Info(message) => {
-                        self.sidebar.notify(Level::Info, message.to_owned());
-                    }
-                    DiffPanelAction::Notice(message) => {
-                        self.sidebar.notify(Level::Warn, message);
-                    }
-                    DiffPanelAction::SendComments(batch) => {
-                        self.send_diff_comments(on, worktree, batch, now.system);
-                    }
-                    DiffPanelAction::SourceControl(ask) => {
-                        self.ask_source_control(&on, worktree, ask, now);
-                    }
-                    DiffPanelAction::FixCommitWithAgent(why) => {
-                        self.fix_commit_with_agent(&on, worktree, &why, now);
-                    }
-                }
+                self.drive_diff_panel(now, |panel, has_capacity, shortcuts| {
+                    panel.key_with_capacity(key, has_capacity, shortcuts)
+                });
                 true
             }
             OpenHolder::Terminal(_) => {
@@ -9993,7 +10040,7 @@ impl App {
                 }
                 if self
                     .viewed()
-                    .is_some_and(|v| v.reviews() || v.showing_findings())
+                    .is_some_and(|v| v.reviews() || v.showing_findings() || v.showing_file())
                 {
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
@@ -10352,6 +10399,7 @@ impl App {
             Shortcut::Projects => self.open_picker(List::Projects, wall),
             Shortcut::Agents => self.open_picker(List::Agents, wall),
             Shortcut::History => self.open_picker(List::History, wall),
+            Shortcut::QuickOpen => self.open_picker(List::Files, wall),
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
@@ -10393,11 +10441,11 @@ impl App {
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
-                    if viewed.reviews() || viewed.showing_findings() {
-                        self.sidebar
-                            .worktree_context()
-                            .with_review_findings(viewed.review_findings_context())
-                    } else if viewed.welcomes() || viewed.showing_dashboard() {
+                    if viewed.reviews()
+                        || viewed.showing_findings()
+                        || viewed.welcomes()
+                        || viewed.showing_dashboard()
+                    {
                         self.sidebar.worktree_context()
                     } else if let Some(view) = viewed.focused_sleeping() {
                         self.sidebar.sleeping_context(view)
@@ -10411,6 +10459,27 @@ impl App {
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
         };
+        let context = match (self.overlay(), self.pane.side()) {
+            (PanelOverlay::DiffPanel, _) => {
+                let panel = self.diff_panel.as_ref();
+                let panel = panel.and_then(|open| open.panel.context());
+                context.with_pane(panel.map_or(ActivePane::Plain, ActivePane::DiffPanel))
+            }
+            (PanelOverlay::Log, _) => context.with_pane(ActivePane::Plain),
+            (
+                PanelOverlay::None,
+                SplitSide::Session(ViewMode::Normal) | SplitSide::Collapsed(ViewMode::Normal),
+            ) => {
+                let active = self.viewed().map(Viewed::active_pane);
+                context.with_pane(active.unwrap_or_default())
+            }
+            (
+                PanelOverlay::None,
+                SplitSide::Sidebar(_)
+                | SplitSide::Session(ViewMode::Insert)
+                | SplitSide::Collapsed(ViewMode::Insert),
+            ) => context,
+        };
         let pane_layout = self
             .viewed()
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
@@ -10419,6 +10488,59 @@ impl App {
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
             .with_aloud_active(self.aloud_active())
+    }
+
+    fn drive_diff_panel(
+        &mut self,
+        now: Moment,
+        drive: impl FnOnce(&mut DiffPanel, bool, SingleKeyShortcuts) -> DiffPanelAction,
+    ) {
+        let Some(open) = &mut self.diff_panel else {
+            return;
+        };
+        let (on, worktree) = (open.source.machine(), open.worktree);
+        let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+            || self.worktree_comments.contains_key(&(on.clone(), worktree));
+        let before = open.panel.comments().revision();
+        let shortcuts = self.sidebar.single_key_shortcuts();
+        let action = drive(&mut open.panel, has_capacity, shortcuts);
+        let changed =
+            (open.panel.comments().revision() != before).then(|| open.panel.comments().clone());
+        if let Some(comments) = changed {
+            self.store_worktree_comments(&on, worktree, &comments);
+        }
+        self.handle_diff_panel_action(on, worktree, action, now);
+    }
+
+    fn handle_diff_panel_action(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        action: DiffPanelAction,
+        now: Moment,
+    ) {
+        match action {
+            DiffPanelAction::None => {}
+            DiffPanelAction::Close => self.close_diff_panel(now.system),
+            DiffPanelAction::Reload => {
+                let _ = self.fetch_diff_panel();
+            }
+            DiffPanelAction::Info(message) => {
+                self.sidebar.notify(Level::Info, message.to_owned());
+            }
+            DiffPanelAction::Notice(message) => {
+                self.sidebar.notify(Level::Warn, message);
+            }
+            DiffPanelAction::SendComments(batch) => {
+                self.send_diff_comments(on, worktree, batch, now.system);
+            }
+            DiffPanelAction::SourceControl(ask) => {
+                self.ask_source_control(&on, worktree, ask, now);
+            }
+            DiffPanelAction::FixCommitWithAgent(why) => {
+                self.fix_commit_with_agent(&on, worktree, &why, now);
+            }
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -10516,6 +10638,28 @@ impl App {
         let mut dirty = home_dirty | self.heeded(heeded, now);
         dirty |= self.handle_review_action(action, now);
         dirty
+    }
+
+    fn run_review_diff_command(&mut self, command: ReviewDiffCommand, now: SystemTime) {
+        let shortcuts = self.sidebar.single_key_shortcuts();
+        let mut changed_comments = None;
+        let action = self.pane.with_viewed_mut(|viewed| {
+            let key = (viewed.machine().clone(), viewed.worktree());
+            let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                || self.worktree_comments.contains_key(&key);
+            let before = viewed.review_comments().map(CommentBuffer::revision);
+            let action = viewed.review_diff_command(command, has_capacity, shortcuts);
+            if let Some(comments) = viewed.review_comments()
+                && before != Some(comments.revision())
+            {
+                changed_comments = Some((key, comments.clone()));
+            }
+            action
+        });
+        if let Some(((on, worktree), comments)) = changed_comments {
+            self.store_worktree_comments(&on, worktree, &comments);
+        }
+        let _ = self.handle_review_action(action.unwrap_or(ReviewAction::None), now);
     }
 
     #[must_use]
@@ -10649,6 +10793,20 @@ impl App {
             }
             ReviewAction::ResolveNeed(target) => {
                 self.queue_effect(Effect::ResolveNeed(target));
+                true
+            }
+            ReviewAction::EditFile { path, line } => {
+                match Argv::parse(crate::file_view::editor_argv(&path, line)) {
+                    Ok(argv) => {
+                        let beside = Placing::SplitTowards(Towards::Right);
+                        self.with_shown(|right| right.open(Opens::Command(argv), beside));
+                        self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("open editor: {why}"));
+                    }
+                }
                 true
             }
         }
@@ -11941,6 +12099,26 @@ impl App {
                     .with_viewed_mut(|viewed| viewed.review_command(command, shortcuts))
                     .unwrap_or(ReviewAction::None);
                 let _ = self.handle_review_action(action, wall);
+            }
+            Asked::ReviewDiffCommand(command) => self.run_review_diff_command(command, wall),
+            Asked::DiffPanelCommand(command) => {
+                self.drive_diff_panel(now, |panel, has_capacity, shortcuts| {
+                    panel.run_command(command, has_capacity, shortcuts)
+                });
+            }
+            Asked::DashboardResolveNeed => {
+                if let Some(need) = self.viewed().and_then(Viewed::dashboard_need).cloned() {
+                    let _ = self.handle_review_action(ReviewAction::ResolveNeed(need), wall);
+                }
+            }
+            Asked::ScrollbackCommand(command) => {
+                if matches!(self.holder(), Holder::Terminal(ViewMode::Normal))
+                    && let Some(keyed) = self
+                        .pane
+                        .with_viewed_mut(|viewed| viewed.scrollback_command(command))
+                {
+                    let _ = self.apply_visual_keyed(keyed);
+                }
             }
             Asked::DiffPanel { on, worktree } => {
                 self.toggle_diff_panel(on, worktree, wall);
@@ -14523,6 +14701,29 @@ impl App {
                 self.make_worktree(MakeWorktree::ToResume { on, folder, argv });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
+            Picked::OpenFile { on, worktree, path } => {
+                self.go_worktree(&on, worktree, None, wall);
+                self.with_shown(|right| right.open_file(path));
+                self.read_unread_files();
+                self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+            }
+        }
+    }
+
+    fn read_unread_files(&mut self) {
+        let unread = self.pane.with_viewed_mut(|right| {
+            let (on, worktree) = (right.machine().clone(), right.worktree());
+            let paths = right.start_file_reads().into_iter();
+            paths
+                .map(|path| Effect::ReadFile {
+                    on: on.clone(),
+                    worktree,
+                    path,
+                })
+                .collect::<Vec<_>>()
+        });
+        for read in unread.unwrap_or_default() {
+            self.queue_effect(read);
         }
     }
 
@@ -27568,6 +27769,181 @@ diff --git a/src/two.rs b/src/two.rs\n\
         }
     }
 
+    fn app_on_a_terminal() -> (App, Inbox, tempfile::TempDir, Moment) {
+        let (mut app, inbox, state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.viewed_mut()
+            .unwrap()
+            .apply_test_frame(visual_test_frame(
+                11,
+                &["alpha beta  gamma", "delta eps  alpha "],
+                Some((0, 0)),
+                luned::mux::own::frames::Scrollback::ZERO,
+            ))
+            .unwrap();
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        (app, inbox, state, now)
+    }
+
+    fn type_keys(app: &mut App, typed: &str, now: Moment) {
+        for character in typed.chars() {
+            let key = KeyEvent::from(KeyCode::Char(character));
+            app.handle_at(Event::Input(Input::Key(key)), now);
+        }
+    }
+
+    fn run_from_palette(app: &mut App, group: &str, named: &str, now: Moment) {
+        let (code, modifiers) = crate::actions::PALETTE;
+        let opens = KeyEvent::new(code, modifiers);
+        app.handle_at(Event::Input(Input::Key(opens)), now);
+        for typed in [group, named] {
+            assert!(matches!(app.over, Some(Over::Picker(_))));
+            type_keys(app, typed, now);
+            let enter = KeyEvent::from(KeyCode::Enter);
+            app.handle_at(Event::Input(Input::Key(enter)), now);
+        }
+        assert!(app.over.is_none(), "{named} ran and closed the palette");
+    }
+
+    #[test]
+    fn the_menu_over_a_panel_still_acts_on_the_view_beneath() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, now) = app_on_a_terminal();
+        let on_the_view = [
+            Action::CloseTerminal,
+            Action::UnreadTerminal,
+            Action::SplitRight,
+        ];
+        let beneath = app.context();
+        for action in on_the_view {
+            assert!(beneath.fits(action), "{action:?}");
+        }
+        assert!(beneath.fits(Action::ScrollbackSearch));
+        assert!(!beneath.fits(Action::DiffPanelReload));
+
+        let worktree = WorktreeId::of(100).unwrap();
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let over_diff = app.context();
+        assert_eq!(over_diff.focus(), beneath.focus());
+        for action in on_the_view {
+            assert!(over_diff.fits(action), "{action:?} under the diff panel");
+        }
+        assert!(over_diff.fits(Action::DiffPanelReload));
+        assert!(!over_diff.fits(Action::ScrollbackSearch));
+
+        app.close_diff_panel(now.system);
+        app.follow(Asked::Log(LogCommand::Open), now);
+        let over_log = app.context();
+        assert_eq!(over_log.focus(), beneath.focus());
+        assert!(!over_log.fits(Action::DiffPanelReload));
+        assert!(!over_log.fits(Action::ScrollbackSearch));
+    }
+
+    #[test]
+    fn scrollback_commands_run_from_the_space_menu_and_the_palette() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, now) = app_on_a_terminal();
+        type_keys(&mut app, " t/", now);
+        assert!(app.viewed().unwrap().visual_typing());
+        type_keys(&mut app, "alpha", now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.context().fits(Action::ScrollbackNextMatch));
+
+        run_from_palette(&mut app, "terminal", "select by line", now);
+        assert_eq!(app.mode(), statusbar::Mode::Visual);
+        type_keys(&mut app, " ty", now);
+        assert!(take_copied_excerpt(&mut app).is_some());
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        run_from_palette(&mut app, "terminal", "search scrollback", now);
+        assert!(app.viewed().unwrap().visual_typing());
+    }
+
+    #[test]
+    fn a_scrollback_command_waits_for_a_terminal_that_holds_the_keys() {
+        use crate::viewed::ScrollbackCommand;
+
+        let (mut app, _inbox, _state, now) = app_on_a_terminal();
+        for side in [
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            SplitSide::Session(ViewMode::Insert),
+        ] {
+            app.give(side, None, now.system);
+            app.follow(Asked::ScrollbackCommand(ScrollbackCommand::SelectLine), now);
+            app.follow(Asked::ScrollbackCommand(ScrollbackCommand::Search), now);
+            assert!(!app.viewed().unwrap().visual_selecting(), "{side:?}");
+            assert!(!app.viewed().unwrap().visual_typing(), "{side:?}");
+        }
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        app.follow(Asked::ScrollbackCommand(ScrollbackCommand::Search), now);
+        assert!(!app.viewed().unwrap().visual_typing());
+        app.assert_visual_invariants();
+    }
+
+    #[test]
+    fn review_diff_commands_store_comments_and_wait_out_an_open_editor() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, _) = app_on_a_review(
+            "0123456789abcdef0123456789abcdef01234567",
+            luned::api::show_response::view::Found::Review(()),
+        );
+        let now = Moment::now();
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        for code in [KeyCode::Down, KeyCode::Down] {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        }
+        type_keys(&mut app, " rC", now);
+        for action in [
+            Action::ReviewReloadDiff,
+            Action::ReviewReloadFindings,
+            Action::ReviewNextFinding,
+            Action::ReviewActOnFindings,
+        ] {
+            assert!(
+                !app.context().fits(action),
+                "{action:?} would do nothing while the editor is open"
+            );
+        }
+        app.handle_at(Event::Input(Input::Paste("pending".to_owned())), now);
+        let saves = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.handle_at(Event::Input(Input::Key(saves)), now);
+        let kept = (Machine::Local, WorktreeId::of(100).unwrap());
+        assert_eq!(app.worktree_comments[&kept].current.len(), 1);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Delete))),
+            now,
+        );
+        assert!(!app.worktree_comments.contains_key(&kept));
+        type_keys(&mut app, " rZ", now);
+        assert_eq!(app.worktree_comments[&kept].current.len(), 1);
+    }
+
     #[test]
     fn visual_keys_move_select_yank_match_mouse_drag_and_show_visual_in_status_bar() {
         use luned::mux::own::frames::Scrollback;
@@ -34397,7 +34773,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                         columns,
                         rows: 28,
                     }),
-                    found: Some(*found),
+                    found: Some(found.clone()),
                     phone_size: None,
                 })
                 .collect(),
@@ -34417,6 +34793,123 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             now,
         );
+    }
+
+    fn relative(path: &str) -> RelativePath {
+        RelativePath::parse(path.to_owned()).unwrap()
+    }
+
+    fn file_found(path: &str) -> luned::api::show_response::view::Found {
+        luned::api::show_response::view::Found::File(luned::api::show_response::view::File {
+            path: path.to_owned(),
+        })
+    }
+
+    fn read_as(path: &str, content: &str) -> Event {
+        Event::FileLoaded {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            path: relative(path),
+            read: Ok(ReadFileContent {
+                total_bytes: content.len() as u64,
+                body: luned::files::FileBody::Text {
+                    content: content.to_owned(),
+                    truncated: false,
+                },
+            }),
+        }
+    }
+
+    fn take_file_reads(app: &mut App) -> Vec<RelativePath> {
+        app.take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ReadFile { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pick_file(app: &mut App, path: &str, now: Moment) {
+        let picked = Picked::OpenFile {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            path: relative(path),
+        };
+        app.picked(picked, now);
+    }
+
+    #[test]
+    fn a_file_view_is_read_once_it_is_laid_and_again_when_it_is_picked_again() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "local"))), now);
+        pick_file(&mut app, "src/a.rs", now);
+        assert_eq!(take_file_reads(&mut app), [], "no view shows the file yet");
+
+        lay_views(&mut app, &[file_found("src/a.rs"), file_found("b.md")], now);
+        let both = [relative("src/a.rs"), relative("b.md")];
+        assert_eq!(take_file_reads(&mut app), both);
+        lay_views(&mut app, &[file_found("src/a.rs"), file_found("b.md")], now);
+        assert_eq!(take_file_reads(&mut app), [], "both reads are under way");
+
+        app.handle_at(read_as("b.md", "second marker\n"), now);
+        app.handle_at(read_as("src/a.rs", "first marker\n"), now);
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now));
+        let marked = screen.iter().find(|row| row.contains("first marker"));
+        let marked = marked.unwrap_or_else(|| panic!("{screen:#?}"));
+        assert!(
+            marked.find("first marker") < marked.find("second marker"),
+            "each view draws its own file: {marked}"
+        );
+
+        pick_file(&mut app, "src/a.rs", now);
+        assert_eq!(take_file_reads(&mut app), [relative("src/a.rs")]);
+    }
+
+    #[test]
+    fn a_file_view_searches_a_paste_and_edits_beside_itself_in_insert() {
+        let state = tempfile::tempdir().unwrap();
+        let served = state.path().join("served");
+        luned::folder::make(&served).unwrap();
+        let launch = Launch {
+            folder: Ok(served),
+            dir: state.path().to_owned(),
+            columns: 140,
+            rows: 28,
+        };
+        let (mut app, _inbox) = App::open(launch, state.path());
+        app.sidebar.dismiss_every_notice();
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "local"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+        lay_views(&mut app, &[file_found("a.txt")], now);
+        app.handle_at(read_as("a.txt", "one\ntwo\nthree\n"), now);
+
+        let press = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_at(Event::Input(Input::Paste("three".to_owned())), now);
+        press(&mut app, KeyCode::Char(' '));
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("/three _"), "Space is typed: {screen}");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("3/3"), "{screen}");
+
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert_eq!(
+            app.viewed().unwrap().focused_kind(),
+            viewed::FocusedKind::AwaitingTerminal,
+            "the editor's terminal is asked for"
+        );
+        assert!(app.sidebar.notices().newest().is_none());
     }
 
     fn lay_findings(app: &mut App, now: Moment) {
@@ -37887,5 +38380,39 @@ diff --git a/src/lib.rs b/src/lib.rs
             None,
             "bare q dismisses failed making in Enabled mode"
         );
+    }
+
+    #[test]
+    fn heard_reviews_skips_redraw_when_unchanged_and_redraws_when_clearing_error() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let review = SavedReview {
+            pr: GitHubPullPage::parse("https://github.com/o/r/pull/11").unwrap(),
+            head_sha: flows::GitOid::parse(&"a".repeat(40)).unwrap(),
+            dir: PathBuf::from("/state/reviews/o/r/11").join("a".repeat(40)),
+            mode: lune_domain::reviews::ReviewMode::OthersPr,
+            summary: Some("Initial summary".to_owned()),
+            modified: now.system,
+            counts: luned::flows::review_store::SavedReviewCounts::default(),
+            stage: lune_domain::reviews::ReviewStage::Findings,
+        };
+        let poll = |app: &mut App, listed: Result<Vec<SavedReview>, String>| -> bool {
+            app.reviews_listing.asked = Some(now.steady);
+            app.reviews_listing.in_flight = true;
+            app.heard_reviews(listed)
+        };
+
+        assert!(!poll(&mut app, Ok(Vec::new())));
+        assert!(poll(&mut app, Ok(vec![review.clone()])));
+        assert!(!poll(&mut app, Ok(vec![review.clone()])));
+        assert!(poll(&mut app, Err("disk busy".to_owned())));
+        assert!(!poll(&mut app, Err("disk busy".to_owned())));
+        assert!(poll(&mut app, Ok(vec![review.clone()])));
+        assert!(!poll(&mut app, Ok(vec![review.clone()])));
+
+        let mut updated = review;
+        updated.stage = lune_domain::reviews::ReviewStage::Posted;
+        assert!(poll(&mut app, Ok(vec![updated.clone()])));
+        assert!(!poll(&mut app, Ok(vec![updated])));
     }
 }
