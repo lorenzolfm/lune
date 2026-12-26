@@ -253,7 +253,7 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 9] = [
     (
         Label::char(FILTER_PROJECT),
         "Filter by project or clear filter",
@@ -263,6 +263,7 @@ pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
     (Label::char(Section::Reviews.key()), "Reviews"),
     (Label::char(Section::Dashboard.key()), "Dashboard"),
     (Label::char(Section::Orchestrators.key()), "Orchestrators"),
+    (Label::char(Section::Inbox.key()), "Inbox"),
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
 ];
@@ -290,6 +291,14 @@ pub(crate) const REVIEWS_SECTION_KEYS: [(Label, &str); 2] = [
         Label::char(TOGGLE_HIDDEN_REVIEWS),
         "Show or hide hidden reviews (Reviews)",
     ),
+];
+
+pub(crate) const INBOX_SECTION_KEYS: [(Label, &str); 2] = [
+    (
+        Label::char(crate::inbox::RESOLVE_NEED),
+        "Mark need done (Inbox)",
+    ),
+    (Label::char(crate::inbox::REFRESH), "Refresh feed (Inbox)"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -3965,6 +3974,7 @@ impl Context {
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
             Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
+            Action::InboxSection => Offer::Section(Showing::Inbox),
             Action::ToggleMotion => Offer::ToggleMotion,
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
@@ -7993,7 +8003,7 @@ pub fn sidebar_hint(
             search.1,
             search.2,
         ),
-        Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
+        Showing::Flows | Showing::Reviews | Showing::Orchestrators | Showing::Inbox => {
             (KeyCode::Tab, "Tab", " next", " next")
         }
     };
@@ -8293,7 +8303,7 @@ fn dashboard_key_has_menu_fallback(label: Label) -> bool {
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 15] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 16] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -8434,6 +8444,7 @@ impl AllKeys {
             ("Flows", flows),
             ("Overnight queue", named_normal(&OVERNIGHT_KEYS)),
             ("Reviews", named_normal(&REVIEWS_SECTION_KEYS)),
+            ("Inbox", named_normal(&INBOX_SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
