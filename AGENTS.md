@@ -42,7 +42,7 @@ docker build site
 ```
 
 - `node --check site/app.js` verifies JavaScript syntax in `site/app.js`.
-- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks the markup, the link-preview card, every local asset and font URL, text and focus contrast, and that all text shows without JavaScript. It then runs the app: with reduced motion, in short landscape windows, scrolling down and back up on wide and narrow screens, and with each copy button.
+- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks the markup, the link-preview card, every local asset and font URL, text and focus contrast, and that all text shows without JavaScript. It then runs the app: with reduced motion, in short landscape windows, scrolling down and back up on wide and narrow screens, switching between the static and scrolling page, and with each copy button.
 - To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
 - `docker build site` validates the static site container image build without pushing.
 
