@@ -4,7 +4,7 @@ import Testing
 
 @testable import Lune
 
-func emptyMachine(_ name: String, reached: Reached) -> Machine {
+nonisolated func emptyMachine(_ name: String, reached: Reached) -> Machine {
     Machine(
         name: name, at: At(via: name, on: nil), reached: reached,
         mainOrchestrator: nil, held: .kept(projects: []),

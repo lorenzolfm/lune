@@ -111,7 +111,7 @@ struct OutboxNote: View {
             }
             .accessibilityElement(children: .combine)
         case .failed(_, let why):
-            ErrorNotice(why, retry: retry, retryEnabled: enabled && outbox.ready)
+            ErrorNotice(why, retry: retry, retryStatus: enabled && outbox.ready ? .ready : .blocked)
         case .typing, .sending:
             EmptyView()
         }

@@ -32,9 +32,11 @@ struct ProjectView: View {
                 )
             }
             if let project {
-                if let why = project.holds.unlisted {
+                if let machine, let why = project.holds.unlisted {
                     Section {
-                        ErrorNotice(why, retry: { retryUnlisted(via: machine?.at.via) })
+                        ListingRetryNotice(
+                            why: why, machine: machine,
+                            spoken: .retryingWorktrees(in: project.tag.name))
                     }
                 }
                 if let orchestrator = project.orchestrator {
@@ -233,14 +235,6 @@ extension ProjectView {
     private func fail(_ title: String, detail: String) {
         failed = ActionFailure(title, detail: detail)
         sensory.fire(.error)
-    }
-
-    private func retryUnlisted(via host: String?) {
-        if let host {
-            luned.refresh(via: host)
-        } else {
-            Task { await luned.refresh() }
-        }
     }
 
     private func worktreeBusy(for worktree: Worktree) -> WorktreeBusy? {

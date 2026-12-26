@@ -209,6 +209,12 @@ enum MachineReachability {
             : nil
     }
 
+    static func treeStaleFooter(hasCachedContent: Bool) -> String? {
+        hasCachedContent
+            ? "Projects and counts shown here may be out of date until this machine reconnects."
+            : nil
+    }
+
     static func inboxStaleFooter(hasStaleNeeds: Bool, hasStaleAgents: Bool) -> String? {
         switch (hasStaleNeeds, hasStaleAgents) {
         case (true, true):
