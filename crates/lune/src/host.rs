@@ -22664,6 +22664,7 @@ mod tests {
             |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 worktree: 1,
                 flow_name: "default".to_owned(),
@@ -22888,6 +22889,7 @@ mod tests {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,

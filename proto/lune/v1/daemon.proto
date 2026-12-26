@@ -1911,6 +1911,7 @@ message FlowTarget {
 message FlowDependency {
   string target = 1;
   optional fixed64 worktree = 2;
+  optional string pr_url = 3;
 }
 
 message FlowSummary {
@@ -1957,6 +1958,7 @@ message FlowSummary {
     FlowLandingPlace landing_place = 44;
     uint32 start_place = 45;
   }
+  optional string label = 46;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }

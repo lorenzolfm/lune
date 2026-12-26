@@ -9595,6 +9595,7 @@ mod tests {
         flowing.flow = Some(Box::new(FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -9647,6 +9648,7 @@ mod tests {
         active_flowing.flow = Some(Box::new(FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -9680,6 +9682,7 @@ mod tests {
         dependent.start_after = Some(lune_domain::flows::DependencySummary {
             target: "#7".to_owned(),
             worktree: None,
+            pull: None,
         });
         waiting.flow = Some(Box::new(dependent));
         let waiting_ctx = Context::of_worktree(
@@ -12480,6 +12483,7 @@ mod tests {
         let paused_flow = FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12567,6 +12571,7 @@ mod tests {
         settling_wt.flow = Some(Box::new(FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12642,6 +12647,7 @@ mod tests {
             wt_row.flow = Some(Box::new(FlowRow {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12704,6 +12710,7 @@ mod tests {
             wt_row.flow = Some(Box::new(FlowRow {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12792,6 +12799,7 @@ mod tests {
             wt_row.flow = Some(Box::new(FlowRow {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12822,6 +12830,7 @@ mod tests {
                 start_after: start_after.map(|target| lune_domain::flows::DependencySummary {
                     target: target.to_owned(),
                     worktree: Some(other),
+                    pull: None,
                 }),
                 land_after: None,
             }));
@@ -12911,6 +12920,7 @@ mod tests {
         let paused_flow = FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12997,6 +13007,7 @@ mod tests {
             let flow = FlowRow {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next,
@@ -13104,6 +13115,7 @@ mod tests {
             let flow = FlowRow {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,

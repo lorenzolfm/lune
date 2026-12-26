@@ -2392,6 +2392,7 @@ mod tests {
         DependencySummary {
             target: target.to_owned(),
             worktree: WorktreeId::of(worktree),
+            pull: None,
         }
     }
 

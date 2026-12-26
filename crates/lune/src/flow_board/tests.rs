@@ -683,6 +683,7 @@ fn busy() -> Vec<FlowEntry> {
     let awaited = DependencySummary {
         target: "Say why a pane is dead".to_owned(),
         worktree: Some(wt(3)),
+        pull: None,
     };
     vec![
         queued(1, "Copy sessions between two machines", 1),

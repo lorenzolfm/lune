@@ -24198,6 +24198,7 @@ mod tests {
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -24410,6 +24411,7 @@ mod tests {
         let taken = FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -32103,6 +32105,7 @@ mod tests {
         waiting.start_after = Some(api::FlowDependency {
             target: "#7".to_owned(),
             worktree: Some(tab_of(1, 0).get()),
+            pr_url: None,
         });
         let mut sidebar = flows_open(told);
         pressed(&mut sidebar, KeyCode::Char('g'));
@@ -33693,6 +33696,7 @@ mod tests {
             land_after: None,
             stage_kind: None,
             place: None,
+            label: None,
         }
     }
 
