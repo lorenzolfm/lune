@@ -44,11 +44,6 @@ enum AwayReach: Equatable {
         case .unreached: "offline"
         }
     }
-
-    var isUnreached: Bool {
-        if case .unreached = self { return true }
-        return false
-    }
 }
 
 struct AwayMachine: Equatable {
@@ -179,6 +174,11 @@ enum MachineReachability {
 
     static func canMutate(reached: Bool, busy: Bool = false) -> Bool {
         reached && !busy
+    }
+
+    static func canReconnect(_ reached: Reached, directReach: Reached?) -> Bool {
+        guard case .unreached = reached, case .unreached? = directReach else { return false }
+        return true
     }
 
     static func blockedReason(machine: String, reached: Reached?) -> String? {
@@ -324,10 +324,8 @@ struct OfflineHostBanner: View {
     @Environment(Luned.self) private var luned
 
     func showsRetry(directReach: Reached?) -> Bool {
-        guard switchAction == nil, away.status.isUnreached, case .unreached? = directReach else {
-            return false
-        }
-        return true
+        switchAction == nil
+            && MachineReachability.canReconnect(away.status.reached, directReach: directReach)
     }
 
     var reachWords: ReachWords {
@@ -335,7 +333,6 @@ struct OfflineHostBanner: View {
     }
 
     var body: some View {
-        let directReach = luned.reaches.first(where: { $0.host == away.via })?.reached
         VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
             Label(away.name, systemImage: away.status.indicatorSymbol)
                 .font(Palette.Typography.rowTitle)
@@ -351,7 +348,7 @@ struct OfflineHostBanner: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
-            } else if showsRetry(directReach: directReach) {
+            } else if showsRetry(directReach: luned.directReach(via: away.via)) {
                 Button {
                     retry(away.via)
                 } label: {

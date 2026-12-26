@@ -212,6 +212,19 @@ struct OfflineRecoveryTests {
         #expect(!reaching.reachWords.showsInlineRetry(directReach: .reaching))
     }
 
+    @Test func aRelayedMachineHasNoDirectReachButItsRelayDoes() async throws {
+        let relayed = Machine(
+            name: "mac", at: At(via: "hub", on: "mac"), reached: offline,
+            mainOrchestrator: nil, held: .kept(projects: []),
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+        try await withLuned(watching: "hub", machines: [relayed]) { luned in
+            let away = try #require(luned.machineReaches.first?.away)
+            #expect(away.name == "mac")
+            #expect(luned.directReach(via: away.via) == .reaching)
+            #expect(luned.directReach(via: away.name) == nil)
+        }
+    }
+
     @Test func reachWordsInlineRetryDefaultsToDirectUnreachedHostsOnly() {
         let defaultWords = ReachWords(reached: offline, via: "mac")
         #expect(defaultWords.showsInlineRetry(directReach: offline))

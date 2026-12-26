@@ -185,10 +185,7 @@ struct ReachWords: View {
     }
 
     func showsInlineRetry(directReach: Reached?) -> Bool {
-        guard showsRetry, case .unreached = reached, case .unreached? = directReach else {
-            return false
-        }
-        return true
+        showsRetry && MachineReachability.canReconnect(reached, directReach: directReach)
     }
 
     var body: some View {
@@ -210,7 +207,7 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                let directReach = luned.reaches.first(where: { $0.host == via })?.reached
+                let directReach = luned.directReach(via: via)
                 if case .unreached? = directReach {
                     ErrorNotice(
                         explained.summary,

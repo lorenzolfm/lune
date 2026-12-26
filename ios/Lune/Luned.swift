@@ -75,6 +75,10 @@ final class Luned: OvernightQueueFetching {
 
     var hosts: [String] { reaches.map(\.host) }
 
+    func directReach(via host: String) -> Reached? {
+        reaches.first { $0.host == host }?.reached
+    }
+
     @discardableResult
     func add(_ named: String) throws -> String {
         let host = try admitted(named: named, watched: hosts)
