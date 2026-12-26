@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lune_domain::mux::TerminalKey;
 pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
 use lune_protocol::clipboard::ClipboardText;
@@ -560,6 +562,81 @@ impl Frame {
         self.tracks_mouse
     }
 
+    #[must_use]
+    pub fn coalesce(self, incoming: Frame) -> Frame {
+        assert_eq!(
+            self.terminal, incoming.terminal,
+            "coalesced frames belong to the same terminal"
+        );
+        if self.size != incoming.size || matches!(incoming.rows, Rows::Whole(_)) {
+            return incoming;
+        }
+        let size = incoming.size;
+        let height = usize::from(size.rows.get());
+        let rows = match (self.rows, incoming.rows) {
+            (_, Rows::Whole(lines)) => Rows::Whole(lines),
+            (Rows::Whole(mut lines), Rows::Changed(changed)) => {
+                for (index, line) in changed {
+                    lines[usize::from(index)] = line;
+                }
+                Rows::Whole(lines)
+            }
+            (Rows::Whole(mut lines), Rows::Scrolled { by, rows }) => {
+                by.rotate(&mut lines);
+                for (index, line) in rows {
+                    lines[usize::from(index)] = line;
+                }
+                Rows::Whole(lines)
+            }
+            (Rows::Changed(previous), Rows::Changed(changed)) => {
+                Rows::Changed(merge_changed_rows(previous, changed))
+            }
+            (Rows::Scrolled { by, rows: previous }, Rows::Changed(changed)) => Rows::Scrolled {
+                by,
+                rows: merge_changed_rows(previous, changed),
+            },
+            (Rows::Changed(previous), Rows::Scrolled { by, rows }) => Rows::Scrolled {
+                by,
+                rows: shift_and_overlay_rows(previous, by, rows, height)
+                    .into_iter()
+                    .collect(),
+            },
+            (
+                Rows::Scrolled {
+                    by: first,
+                    rows: previous,
+                },
+                Rows::Scrolled { by: second, rows },
+            ) => {
+                let merged = shift_and_overlay_rows(previous, second, rows, height);
+                let total = first.by() + second.by();
+                if total == 0 {
+                    Rows::Changed(merged.into_iter().collect())
+                } else if let Ok(combined) = RowShift::within(total, size.rows.cells()) {
+                    Rows::Scrolled {
+                        by: combined,
+                        rows: merged.into_iter().collect(),
+                    }
+                } else {
+                    assert_eq!(
+                        merged.len(),
+                        height,
+                        "a combined scroll past the screen height covers every row"
+                    );
+                    Rows::Whole(merged.into_values().collect())
+                }
+            }
+        };
+        Frame {
+            terminal: self.terminal,
+            size,
+            rows,
+            cursor: incoming.cursor,
+            tracks_mouse: incoming.tracks_mouse,
+            scrollback: incoming.scrollback,
+        }
+    }
+
     pub(super) fn heard(frame: api::Frame) -> Result<Frame, String> {
         let terminal = TerminalKey::read(frame.terminal)?;
         let size = size_heard("a frame", frame.size)?;
@@ -610,6 +687,39 @@ impl Frame {
             scrollback,
         })
     }
+}
+
+fn merge_changed_rows(previous: Vec<(u16, Line)>, incoming: Vec<(u16, Line)>) -> Vec<(u16, Line)> {
+    let mut merged: BTreeMap<u16, Line> = previous.into_iter().collect();
+    for (index, line) in incoming {
+        merged.insert(index, line);
+    }
+    merged.into_iter().collect()
+}
+
+fn shift_and_overlay_rows(
+    previous: Vec<(u16, Line)>,
+    by: RowShift,
+    incoming: Vec<(u16, Line)>,
+    height: usize,
+) -> BTreeMap<u16, Line> {
+    let mut merged = BTreeMap::new();
+    let shift = by.count();
+    for (source, line) in previous {
+        let source = usize::from(source);
+        let destination = match by {
+            RowShift::Up(_) => source.checked_sub(shift),
+            RowShift::Down(_) => source.checked_add(shift).filter(|row| *row < height),
+        };
+        if let Some(destination) = destination {
+            let index = u16::try_from(destination).expect("shifted row index fits in u16");
+            merged.insert(index, line);
+        }
+    }
+    for (index, line) in incoming {
+        merged.insert(index, line);
+    }
+    merged
 }
 
 fn shift_within(by: i32, size: Size) -> Result<RowShift, String> {
@@ -1236,5 +1346,212 @@ mod tests {
             .unwrap_err(),
             "a frame scrolled by -1 says 0 of the rows it reveals"
         );
+    }
+
+    fn text_line(text: &str, columns: u16) -> Line {
+        let side = Side::new(columns).unwrap();
+        let mut glyphs: Vec<Glyph> = text
+            .chars()
+            .map(|ch| Glyph {
+                shows: Shows::Narrow(Grapheme::new(ch.to_string()).unwrap()),
+                style: Style::PLAIN,
+            })
+            .collect();
+        while glyphs.len() < usize::from(columns) {
+            glyphs.push(Glyph {
+                shows: Shows::Blank,
+                style: Style::PLAIN,
+            });
+        }
+        Line::new(glyphs, Ending::Here, side).unwrap()
+    }
+
+    fn apply_frame(screen: &mut Vec<Line>, frame: &Frame) {
+        match frame.rows() {
+            Rows::Whole(lines) => *screen = lines.clone(),
+            Rows::Changed(rows) => {
+                for (index, line) in rows {
+                    screen[usize::from(*index)] = line.clone();
+                }
+            }
+            Rows::Scrolled { by, rows } => {
+                by.rotate(screen);
+                for (index, line) in rows {
+                    screen[usize::from(*index)] = line.clone();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coalescing_frames_is_lossless_across_whole_changed_scrolled_and_size_changes() {
+        let size = Size {
+            columns: Side::new(4).unwrap(),
+            rows: Side::new(4).unwrap(),
+        };
+        let line = |text: &str| text_line(text, 4);
+        let initial = vec![line("row0"), line("row1"), line("row2"), line("row3")];
+        let cursor_a = Some(Cursor {
+            row: 1,
+            column: 2,
+            shape: CursorShape::Block,
+            blinking: false,
+        });
+        let cursor_b = Some(Cursor {
+            row: 3,
+            column: 1,
+            shape: CursorShape::Bar,
+            blinking: true,
+        });
+        let scroll_a = Scrollback::new(10, 2).unwrap();
+        let scroll_b = Scrollback::new(25, 0).unwrap();
+
+        let whole_a = Frame::new(key(), size, Rows::Whole(initial.clone()), cursor_a, false)
+            .unwrap()
+            .with_scrollback(scroll_a);
+        let changed_b = Frame::new(
+            key(),
+            size,
+            Rows::Changed(vec![(1, line("mod1")), (3, line("mod3"))]),
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+        let merged_whole = whole_a.clone().coalesce(changed_b.clone());
+        assert_eq!(merged_whole.cursor(), cursor_b);
+        assert!(merged_whole.tracks_mouse());
+        assert_eq!(merged_whole.scrollback_state(), scroll_b);
+        assert_eq!(
+            merged_whole.rows(),
+            &Rows::Whole(vec![line("row0"), line("mod1"), line("row2"), line("mod3")])
+        );
+
+        let changed_a = Frame::new(
+            key(),
+            size,
+            Rows::Changed(vec![(0, line("chg0")), (1, line("chg1"))]),
+            cursor_a,
+            false,
+        )
+        .unwrap()
+        .with_scrollback(scroll_a);
+        let merged_changed = changed_a.clone().coalesce(changed_b.clone());
+        assert_eq!(merged_changed.cursor(), cursor_b);
+        assert!(merged_changed.tracks_mouse());
+        assert_eq!(merged_changed.scrollback_state(), scroll_b);
+        assert_eq!(
+            merged_changed.rows(),
+            &Rows::Changed(vec![
+                (0, line("chg0")),
+                (1, line("mod1")),
+                (3, line("mod3")),
+            ])
+        );
+
+        let whole_replacement = Frame::new(
+            key(),
+            size,
+            Rows::Whole(vec![line("new0"), line("new1"), line("new2"), line("new3")]),
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+        assert_eq!(
+            changed_a.clone().coalesce(whole_replacement.clone()),
+            whole_replacement
+        );
+
+        let resized = Size {
+            columns: Side::new(3).unwrap(),
+            rows: Side::new(2).unwrap(),
+        };
+        let resized_frame = Frame::new(
+            key(),
+            resized,
+            Rows::Whole(vec![text_line("aa", 3), text_line("bb", 3)]),
+            None,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+        assert_eq!(
+            whole_a.clone().coalesce(resized_frame.clone()),
+            resized_frame
+        );
+
+        let scrolled_up_1 = Frame::new(
+            key(),
+            size,
+            Rows::Scrolled {
+                by: RowShift::Up(NonZeroU16::new(1).unwrap()),
+                rows: vec![(0, line("top0")), (3, line("rev3"))],
+            },
+            cursor_a,
+            false,
+        )
+        .unwrap()
+        .with_scrollback(scroll_a);
+        let scrolled_down_1 = Frame::new(
+            key(),
+            size,
+            Rows::Scrolled {
+                by: RowShift::Down(NonZeroU16::new(1).unwrap()),
+                rows: vec![(0, line("rev0"))],
+            },
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+        let scrolled_up_2 = Frame::new(
+            key(),
+            size,
+            Rows::Scrolled {
+                by: RowShift::Up(NonZeroU16::new(2).unwrap()),
+                rows: vec![(2, line("up2a")), (3, line("up2b"))],
+            },
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+        let scrolled_up_3 = Frame::new(
+            key(),
+            size,
+            Rows::Scrolled {
+                by: RowShift::Up(NonZeroU16::new(3).unwrap()),
+                rows: vec![(1, line("up3a")), (2, line("up3b")), (3, line("up3c"))],
+            },
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+
+        let pairs = [
+            (whole_a.clone(), scrolled_up_1.clone()),
+            (changed_a.clone(), scrolled_up_1.clone()),
+            (changed_a.clone(), scrolled_down_1.clone()),
+            (scrolled_up_1.clone(), changed_b.clone()),
+            (scrolled_up_1.clone(), scrolled_down_1.clone()),
+            (scrolled_up_1.clone(), scrolled_up_2.clone()),
+            (scrolled_up_2.clone(), scrolled_up_3.clone()),
+        ];
+        for (first, second) in pairs {
+            let mut sequential = initial.clone();
+            apply_frame(&mut sequential, &first);
+            apply_frame(&mut sequential, &second);
+
+            let coalesced = first.coalesce(second.clone());
+            assert_eq!(coalesced.cursor(), second.cursor());
+            assert_eq!(coalesced.tracks_mouse(), second.tracks_mouse());
+            assert_eq!(coalesced.scrollback_state(), second.scrollback_state());
+
+            let mut combined = initial.clone();
+            apply_frame(&mut combined, &coalesced);
+            assert_eq!(combined, sequential);
+        }
     }
 }
