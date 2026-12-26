@@ -20,6 +20,7 @@ final class Luned: OvernightQueueFetching {
     private let defaults: UserDefaults
     private let visitsPersistence: VisitsPersistence
     private let gatherCompute: @Sendable (GatherInput) -> Model?
+    private let startWatch: (Core, Observer) -> Void
     private var gatherer: ModelGatherer<GatherInput, Model?>?
     private var lastReached: [String: Date]
     private var ids: [String: UInt64]
@@ -29,7 +30,6 @@ final class Luned: OvernightQueueFetching {
     private var watching = false
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
-    @ObservationIgnored var startWatch: (Core, Observer) -> Void = { $0.watch(observer: $1) }
 
     convenience init() {
         self.init(
@@ -44,11 +44,13 @@ final class Luned: OvernightQueueFetching {
         visitsPersistence: VisitsPersistence,
         gatherWindow: Duration = .milliseconds(75),
         initialVisits: Visits? = nil,
-        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather
+        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather,
+        startWatch: @escaping (Core, Observer) -> Void = { $0.watch(observer: $1) }
     ) {
         self.defaults = defaults
         self.visitsPersistence = visitsPersistence
         self.gatherCompute = gatherCompute
+        self.startWatch = startWatch
         let hosts = watchable(
             kept: defaults.stringArray(forKey: Luned.hostsKey)
                 ?? defaults.string(forKey: Luned.hostKey).map { [$0] } ?? [])
@@ -133,8 +135,21 @@ final class Luned: OvernightQueueFetching {
     }
 
     func refresh(via host: String) {
+        _ = renewed(host)
+    }
+
+    func refreshHost(via host: String, timeout: Duration = Luned.refreshTimeout) async {
+        guard !Task.isCancelled, let reach = renewed(host), case .watching = reach.wire
+        else { return }
+        await hostRefreshGates.wait(for: reach.id, timeout: timeout)
+        await waitForGather()
+    }
+
+    private func renewed(_ host: String) -> Reach? {
         precondition(!host.isEmpty)
-        guard watching, let index = reaches.firstIndex(where: { $0.host == host }) else { return }
+        guard watching, let index = reaches.firstIndex(where: { $0.host == host }) else {
+            return nil
+        }
         switch reaches[index].reached {
         case .unreached:
             restart(at: index)
@@ -144,6 +159,7 @@ final class Luned: OvernightQueueFetching {
         case .reached:
             reissue(at: index)
         }
+        return reaches[index]
     }
 
     private func restart(at index: Int) {
@@ -227,12 +243,6 @@ final class Luned: OvernightQueueFetching {
         await gatherer?.waitForIdle()
     }
 
-    func projects(on machine: String) -> [Project] {
-        guard case .kept(let projects)? = model?.machines.first(where: { $0.name == machine })?.held
-        else { return [] }
-        return projects
-    }
-
     func route(toOptional machine: String?) throws -> (core: Core, far: String?) {
         guard let machine = machine ?? hosts.first else {
             throw Unanswered.Refused(why: Explained("no machine is named"))
@@ -267,24 +277,6 @@ extension Luned {
                 id: made, host: host,
                 wire: .refused(why: Explained(error), last: last, since: lastReached[host]))
         }
-    }
-
-    func refreshHost(via host: String, timeout: Duration = Luned.refreshTimeout) async {
-        precondition(!host.isEmpty)
-        guard watching, !Task.isCancelled,
-            let index = reaches.firstIndex(where: { $0.host == host })
-        else { return }
-        switch reaches[index].reached {
-        case .unreached:
-            restart(at: index)
-            gatherNow()
-        case .reaching:
-            break
-        case .reached:
-            reissue(at: index)
-        }
-        guard case .watching = reaches[index].wire else { return }
-        await hostRefreshGates.wait(for: reaches[index].id, timeout: timeout)
     }
 
     private func completeRefresh(_ id: UInt64) {

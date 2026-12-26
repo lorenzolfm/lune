@@ -1,24 +1,27 @@
 import LunePhone
 import SwiftUI
 
+enum RetryStatus {
+    case ready
+    case blocked
+    case retrying
+}
+
 struct ErrorNotice: View {
     let message: String
     let retry: (() -> Void)?
-    let retryEnabled: Bool
-    let retrying: Bool
+    let retryStatus: RetryStatus
     let dismiss: (() -> Void)?
 
     init(
         _ message: String,
         retry: (() -> Void)? = nil,
-        retryEnabled: Bool = true,
-        retrying: Bool = false,
+        retryStatus: RetryStatus = .ready,
         dismiss: (() -> Void)? = nil
     ) {
         self.message = message
         self.retry = retry
-        self.retryEnabled = retryEnabled
-        self.retrying = retrying
+        self.retryStatus = retryStatus
         self.dismiss = dismiss
     }
 
@@ -31,9 +34,9 @@ struct ErrorNotice: View {
             if retry != nil || dismiss != nil {
                 HStack(spacing: 12) {
                     if let retry {
-                        let enabled = retryEnabled && !retrying
                         Button(action: retry) {
-                            if retrying {
+                            switch retryStatus {
+                            case .retrying:
                                 HStack(spacing: 6) {
                                     ProgressView()
                                         .controlSize(.small)
@@ -43,15 +46,17 @@ struct ErrorNotice: View {
                                         .foregroundStyle(Palette.mute)
                                 }
                                 .touchTarget()
-                            } else {
+                            case .ready, .blocked:
                                 Label("Retry", systemImage: "arrow.clockwise")
                                     .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(enabled ? Palette.accent : Palette.mute)
+                                    .foregroundStyle(
+                                        retryStatus == .ready ? Palette.accent : Palette.mute
+                                    )
                                     .touchTarget()
                             }
                         }
                         .buttonStyle(.borderless)
-                        .disabled(!enabled)
+                        .disabled(retryStatus != .ready)
                     }
                     if let dismiss {
                         Button(action: dismiss) {

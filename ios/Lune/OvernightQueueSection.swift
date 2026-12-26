@@ -110,7 +110,7 @@ struct OvernightQueueSection: View {
                     ErrorNotice(
                         "Couldn’t refresh overnight queue: \(failure)",
                         retry: { onRetry(entry.machine) },
-                        retryEnabled: !loadingMachines.contains(entry.machine)
+                        retryStatus: loadingMachines.contains(entry.machine) ? .blocked : .ready
                     )
                 }
                 OvernightSummaryRow(entry: entry)
@@ -151,7 +151,7 @@ struct OvernightQueueSection: View {
                 ErrorNotice(
                     "Couldn’t load overnight queue: \(failure.message)",
                     retry: { onRetry(failure.machine) },
-                    retryEnabled: !loadingMachines.contains(failure.machine)
+                    retryStatus: loadingMachines.contains(failure.machine) ? .blocked : .ready
                 )
             } header: {
                 InboxSectionHeader(

@@ -215,12 +215,6 @@ enum MachineReachability {
             : nil
     }
 
-    static func canRetryListing(reached: Reached?, retrying: Bool) -> Bool {
-        guard !retrying else { return false }
-        if case .reaching? = reached { return false }
-        return true
-    }
-
     static func inboxStaleFooter(hasStaleNeeds: Bool, hasStaleAgents: Bool) -> String? {
         switch (hasStaleNeeds, hasStaleAgents) {
         case (true, true):

@@ -67,38 +67,24 @@ final class RefreshGate {
 }
 
 final class HostRefreshGates {
-    private var waiters: [UInt64: [RefreshGate]] = [:]
+    private var gates: [RefreshGate] = []
 
     func wait(for id: UInt64, timeout: Duration) async {
-        guard !Task.isCancelled else { return }
         let gate = RefreshGate()
-        waiters[id, default: []].append(gate)
-        defer { remove(gate, for: id) }
+        gates.append(gate)
+        defer { gates.removeAll { $0 === gate } }
         await gate.wait(for: [id], timeout: timeout)
     }
 
     func complete(_ id: UInt64) {
-        guard let gates = waiters.removeValue(forKey: id) else { return }
         for gate in gates {
             gate.complete(id)
         }
     }
 
     func finish() {
-        let all = waiters.values.flatMap { $0 }
-        waiters.removeAll()
-        for gate in all {
+        for gate in gates {
             gate.finish()
-        }
-    }
-
-    private func remove(_ gate: RefreshGate, for id: UInt64) {
-        guard var gates = waiters[id] else { return }
-        gates.removeAll { $0 === gate }
-        if gates.isEmpty {
-            waiters.removeValue(forKey: id)
-        } else {
-            waiters[id] = gates
         }
     }
 }

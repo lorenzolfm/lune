@@ -5,17 +5,15 @@ struct TreeView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @State private var failed: ActionFailure?
-    @State private var sensory = SensoryCue()
 
     var body: some View {
         MoonList {
             ForEach(model.machines, id: \.name) {
-                MachineSection(machine: $0, failed: $failed, sensory: $sensory)
+                MachineSection(machine: $0, failed: $failed)
             }
         }
         .refreshable { await luned.refresh() }
         .actionFailureAlert($failed)
-        .sensoryCue(sensory)
         .announceOfflineMachines(model.machines)
     }
 }
@@ -35,12 +33,6 @@ extension Machine {
 private struct MachineSection: View {
     let machine: Machine
     @Binding var failed: ActionFailure?
-    @Binding var sensory: SensoryCue
-    @Environment(Luned.self) private var luned
-    @Environment(AnnouncementBus.self) private var announcements
-    @State private var retrying = false
-    @State private var retryTask: Task<Void, Never>?
-    @State private var pendingRetry: PendingAnnouncement?
 
     private var staleFooter: String? {
         machine.reached.isReached
@@ -97,13 +89,8 @@ private struct MachineSection: View {
                     }
                 }
             case .unkept(let why):
-                ErrorNotice(
-                    why,
-                    retry: startRetry,
-                    retryEnabled: MachineReachability.canRetryListing(
-                        reached: machine.reached, retrying: retrying),
-                    retrying: retrying
-                )
+                ListingRetryNotice(
+                    why: why, machine: machine, spoken: .retryingProjects(on: machine.name))
             case .untold:
                 if machine.reached.isReached {
                     ContentUnavailableView(
@@ -133,38 +120,5 @@ private struct MachineSection: View {
                 Text("Through \(machine.at.via)")
             }
         }
-        .onDisappear(perform: cancelRetry)
-    }
-
-    private func startRetry() {
-        guard MachineReachability.canRetryListing(reached: machine.reached, retrying: retrying)
-        else { return }
-        retrying = true
-        sensory.fire(.impact(weight: .light))
-        let pending = announcements.post(
-            Spoken.retryingProjects(on: machine.name), settles: AnnouncementBus.busySettle)
-        pendingRetry = pending
-        let host = machine.at.via
-        retryTask = Task {
-            defer {
-                announcements.cancel(pending)
-                if pendingRetry == pending {
-                    pendingRetry = nil
-                    retrying = false
-                    retryTask = nil
-                }
-            }
-            await luned.refreshHost(via: host)
-        }
-    }
-
-    private func cancelRetry() {
-        retryTask?.cancel()
-        retryTask = nil
-        if let pending = pendingRetry {
-            announcements.cancel(pending)
-            pendingRetry = nil
-        }
-        retrying = false
     }
 }

@@ -352,14 +352,26 @@ extension MachineReachabilityTests {
         #expect(withOrchestrator.hasTreeCachedContent)
     }
 
-    @Test func canRetryListingDisablesWhileReachingOrRetrying() {
-        #expect(MachineReachability.canRetryListing(reached: .reached, retrying: false))
-        #expect(MachineReachability.canRetryListing(reached: offline, retrying: false))
-        #expect(MachineReachability.canRetryListing(reached: nil, retrying: false))
-        #expect(!MachineReachability.canRetryListing(reached: .reaching, retrying: false))
-        #expect(!MachineReachability.canRetryListing(reached: .reached, retrying: true))
-        #expect(!MachineReachability.canRetryListing(reached: offline, retrying: true))
-        #expect(!MachineReachability.canRetryListing(reached: .reaching, retrying: true))
-        #expect(!MachineReachability.canRetryListing(reached: nil, retrying: true))
+    @Test func listingRetryIsReadyOnlyWhenTheRelayCanAnswerIt() {
+        func status(_ reached: Reached, directReach: Reached?) -> RetryStatus {
+            MachineReachability.listingRetry(
+                reached: reached, directReach: directReach, retrying: false)
+        }
+
+        #expect(status(.reached, directReach: .reached) == .ready)
+        #expect(status(offline, directReach: offline) == .ready)
+        #expect(status(offline, directReach: .reached) == .blocked)
+        #expect(status(offline, directReach: .reaching) == .blocked)
+        #expect(status(offline, directReach: nil) == .blocked)
+        #expect(status(.reaching, directReach: .reaching) == .blocked)
+        #expect(status(.reaching, directReach: .reached) == .blocked)
+    }
+
+    @Test func aListingRetryInFlightShowsWhateverTheReach() {
+        for reached in [Reached.reached, .reaching, offline] {
+            #expect(
+                MachineReachability.listingRetry(
+                    reached: reached, directReach: reached, retrying: true) == .retrying)
+        }
     }
 }
