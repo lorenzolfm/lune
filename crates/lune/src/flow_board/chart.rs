@@ -6,7 +6,7 @@ use lune_domain::flows::DependencySummary;
 use lune_domain::projects::WorktreeId;
 use lune_protocol::github::PullPage;
 
-use super::model::{At, Card, CardKey, Column, landed_key};
+use super::model::{At, Card, CardKey, Column, Lands, landed_key};
 use crate::flow_pick::Waits;
 use crate::machines::Machine;
 
@@ -51,6 +51,35 @@ pub struct Node {
     pub layer: usize,
     pub holds_up: bool,
     pub held_up_by: Option<usize>,
+}
+
+impl Node {
+    fn of(key: NodeKey, held: Held, label: String) -> Node {
+        Node {
+            key,
+            held,
+            label,
+            layer: 0,
+            holds_up: false,
+            held_up_by: None,
+        }
+    }
+
+    fn of_flow(key: NodeKey, at: At, card: &Card) -> Node {
+        Node {
+            holds_up: card.holds_up,
+            ..Node::of(key, Held::Card(at), card.called().to_owned())
+        }
+    }
+
+    fn of_pull(pull: &PullPage) -> Node {
+        let held = Held::Pull(pull.clone());
+        Node::of(NodeKey::of_pull(pull), held, pull.number().to_string())
+    }
+
+    fn unlisted(key: NodeKey, target: &str) -> Node {
+        Node::of(key, Held::Unlisted(target.to_owned()), target.to_owned())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,21 +156,23 @@ impl<'a> Resolved<'a> {
             }
             resolved.cards.insert(key, (*at, card));
         }
-        for (key, (_, card)) in &resolved.cards {
-            let ties = card.ties.as_ref().filter(|ties| ties.land.may_land());
-            if let Some(pull) = ties.and_then(|ties| ties.pull.as_ref()) {
-                let lands = resolved.landed_by.entry(landed_key(pull));
-                lands.or_insert_with(|| key.clone());
+        for lands in [Lands::ByItself, Lands::ByHand] {
+            for (key, (_, card)) in &resolved.cards {
+                let ties = card.ties.as_ref();
+                let ties = ties.filter(|ties| ties.land.lands() == Some(lands));
+                if let Some(pull) = ties.and_then(|ties| ties.pull.as_ref()) {
+                    let landed_by = resolved.landed_by.entry(landed_key(pull));
+                    landed_by.or_insert_with(|| key.clone());
+                }
             }
         }
         resolved
     }
 
-    fn awaited(&self, card: &Card, after: &DependencySummary) -> (NodeKey, Held) {
-        let unlisted = || Held::Unlisted(after.target.clone());
+    fn awaited(&self, card: &Card, after: &DependencySummary) -> Node {
         let flow = |key: NodeKey| match self.cards.get(&key) {
-            Some((at, _)) => (key, Held::Card(*at)),
-            None => (key, unlisted()),
+            Some((at, card)) => Node::of_flow(key, *at, card),
+            None => Node::unlisted(key, &after.target),
         };
         if let Some(worktree) = after.worktree {
             return flow(NodeKey::Flow(card.on.clone(), worktree));
@@ -152,12 +183,11 @@ impl<'a> Resolved<'a> {
                 project: card.project.clone().unwrap_or_default(),
                 target: after.target.clone(),
             };
-            return (named, unlisted());
+            return Node::unlisted(named, &after.target);
         };
-        let link = landed_key(pull);
-        match self.landed_by.get(&link) {
+        match self.landed_by.get(&landed_key(pull)) {
             Some(key) => flow(key.clone()),
-            None => (NodeKey::Pull(link), Held::Pull(pull.clone())),
+            None => Node::of_pull(pull),
         }
     }
 }
@@ -166,7 +196,7 @@ impl Chart {
     #[must_use]
     pub fn of(places: &[(At, &Card)]) -> Chart {
         let resolved = Resolved::of(places);
-        let mut held: BTreeMap<NodeKey, Held> = BTreeMap::new();
+        let mut nodes: BTreeMap<NodeKey, Node> = BTreeMap::new();
         let mut waits_on: Vec<(NodeKey, NodeKey, Waits)> = Vec::new();
         for (key, (at, card)) in &resolved.cards {
             let Some(ties) = &card.ties else {
@@ -176,35 +206,16 @@ impl Chart {
                 let Some(after) = ties.after(waits) else {
                     continue;
                 };
-                let (awaited, awaited_held) = resolved.awaited(card, after);
-                if awaited == *key {
+                let awaited = resolved.awaited(card, after);
+                if awaited.key == *key {
                     continue;
                 }
-                held.insert(awaited.clone(), awaited_held);
-                held.insert(key.clone(), Held::Card(*at));
-                waits_on.push((awaited, key.clone(), waits));
+                waits_on.push((awaited.key.clone(), key.clone(), waits));
+                nodes.insert(awaited.key.clone(), awaited);
+                nodes.insert(key.clone(), Node::of_flow(key.clone(), *at, card));
             }
         }
-        let card_of = |key: &NodeKey| resolved.cards.get(key).map(|(_, card)| *card);
-        let nodes: Vec<Node> = held
-            .into_iter()
-            .map(|(key, held)| {
-                let card = card_of(&key);
-                Node {
-                    label: match (&held, card) {
-                        (Held::Card(_), Some(card)) => card.called().to_owned(),
-                        (Held::Pull(pull), _) => pull.number().to_string(),
-                        (Held::Unlisted(target), _) => target.clone(),
-                        (Held::Card(_), None) => unreachable!("a node on a card has it"),
-                    },
-                    layer: 0,
-                    holds_up: card.is_some_and(|card| card.holds_up),
-                    held_up_by: None,
-                    key,
-                    held,
-                }
-            })
-            .collect();
+        let nodes: Vec<Node> = nodes.into_values().collect();
         let index: BTreeMap<&NodeKey, usize> = nodes
             .iter()
             .enumerate()
@@ -227,19 +238,19 @@ impl Chart {
             })
             .map(|(at, _)| *at)
             .collect();
+        let mut into = vec![Vec::new(); nodes.len()];
+        for edge in &edges {
+            into[edge.to].push(*edge);
+        }
         let mut chart = Chart {
             nodes,
             edges,
             circular: Vec::new(),
             chains: Vec::new(),
             own,
-            into: Vec::new(),
+            into,
         };
         let order = chart.layer();
-        chart.into = vec![Vec::new(); chart.nodes.len()];
-        for edge in &chart.edges {
-            chart.into[edge.to].push(*edge);
-        }
         chart.hold_up(&order);
         chart.chain();
         chart
@@ -247,24 +258,22 @@ impl Chart {
 
     fn layer(&mut self) -> Vec<usize> {
         let count = self.nodes.len();
-        let mut waits_for = vec![0_usize; count];
-        for edge in &self.edges {
-            waits_for[edge.to] += 1;
-        }
+        let mut waits_for: Vec<usize> = self.into.iter().map(Vec::len).collect();
         let mut ready: BTreeSet<usize> = (0..count).filter(|at| waits_for[*at] == 0).collect();
         let mut left: BTreeSet<usize> = (0..count).filter(|at| waits_for[*at] > 0).collect();
         let mut order = Vec::with_capacity(count);
-        let mut is_placed = vec![false; count];
         let mut circular = BTreeSet::new();
         while order.len() < count {
             let at = ready.pop_first().unwrap_or_else(|| {
-                let first = left.pop_first().expect("a node is ready or left");
-                let unread = |edge: &&Edge| edge.to == first && !is_placed[edge.from];
-                circular.extend(self.edges.iter().filter(unread).copied());
+                let first = self.first_in_a_circle(&left);
+                let unread = self.awaited_by(first).filter(|it| left.contains(&it.from));
+                let cut = circular.len();
+                circular.extend(unread.copied());
+                assert!(circular.len() > cut, "a node in a circle waits in it");
+                left.remove(&first);
                 first
             });
             order.push(at);
-            is_placed[at] = true;
             for place in self.waiting_places(at) {
                 let edge = self.edges[place];
                 if circular.contains(&edge) {
@@ -279,6 +288,9 @@ impl Chart {
             }
         }
         self.edges.retain(|edge| !circular.contains(edge));
+        for into in &mut self.into {
+            into.retain(|edge| !circular.contains(edge));
+        }
         self.draw_first_ones_near();
         self.circular = circular.into_iter().collect();
         for edge in &self.edges {
@@ -286,6 +298,17 @@ impl Chart {
             assert!(from < to, "what goes first is left of what waits for it");
         }
         order
+    }
+
+    fn first_in_a_circle(&self, left: &BTreeSet<usize>) -> usize {
+        let before = |at: usize| {
+            let edges = self.awaited_by(at).map(|edge| edge.from);
+            edges.filter(|from| left.contains(from)).collect()
+        };
+        let first = left.iter().copied();
+        first
+            .min_by_key(|at| reached(*at, before).len())
+            .expect("a node is ready or left")
     }
 
     fn draw_first_ones_near(&mut self) {

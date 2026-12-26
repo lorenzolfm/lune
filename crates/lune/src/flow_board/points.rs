@@ -1,4 +1,5 @@
-use lune_domain::flows::{AskedDependency, DependencySummary};
+use lune_domain::flows::DependencySummary;
+use lune_domain::projects::WorktreeId;
 use lune_protocol::github::PullPage;
 
 use super::chart::{Held, NodeKey};
@@ -42,113 +43,131 @@ impl<'a> Aim<'a> {
 
 const NO_FLOW_YET: &str = "an order of the overnight queue has no flow yet";
 
-pub fn may_wait(card: &Card, waits: Waits) -> Result<(), String> {
-    let title = &card.title;
-    let Some(ties) = &card.ties else {
-        return Err(match card.key {
-            CardKey::Order(..) => format!("{NO_FLOW_YET}, so it waits on nothing"),
-            CardKey::Flow(..) | CardKey::Landed(_) => format!("{title} has already landed"),
-        });
-    };
-    match waits {
-        Waits::ToStart if ties.is_queued => Ok(()),
-        Waits::ToStart => Err(format!(
-            "only a queued flow can start after another, and {title} has started"
-        )),
-        Waits::ToLand => match ties.land {
-            Landing::Ahead | Landing::HeldByHand => Ok(()),
-            Landing::Underway => Err(format!(
-                "{title} is landing already, so what it lands after can't change"
-            )),
-            Landing::StopsShort => Err(format!(
-                "{title} leaves its pull request open, so nothing holds its landing"
-            )),
-            Landing::Over => Err(format!("{title} has finished")),
-            Landing::Never => Err(format!("{title} is a review: it lands nothing")),
-        },
-    }
+pub struct Waiter<'a> {
+    card: &'a Card,
+    worktree: WorktreeId,
+    ties: &'a Ties,
+    waits: Waits,
 }
 
-fn is_same(kept: &DependencySummary, asked: &DependencySummary) -> bool {
-    if kept.worktree.is_some() || asked.worktree.is_some() {
-        return kept.worktree == asked.worktree;
+impl<'a> Waiter<'a> {
+    pub fn of(card: &'a Card, waits: Waits) -> Result<Waiter<'a>, String> {
+        let title = &card.title;
+        let (Some(worktree), Some(ties)) = (card.worktree(), &card.ties) else {
+            return Err(match card.key {
+                CardKey::Order(..) => format!("{NO_FLOW_YET}, so it waits on nothing"),
+                CardKey::Flow(..) | CardKey::Landed(_) => format!("{title} has already landed"),
+            });
+        };
+        match waits {
+            Waits::ToStart if ties.land == Landing::Never => {
+                return Err(format!(
+                    "only a ship flow can start after another, and {title} is a review"
+                ));
+            }
+            Waits::ToStart if ties.waits_to_start => {}
+            Waits::ToStart => {
+                return Err(format!(
+                    "only a queued flow can start after another, and {title} has started"
+                ));
+            }
+            Waits::ToLand => match ties.land {
+                Landing::Ahead | Landing::HeldByHand => {}
+                Landing::Underway => {
+                    return Err(format!(
+                        "{title} is landing already, so what it lands after can't change"
+                    ));
+                }
+                Landing::StopsShort => {
+                    return Err(format!(
+                        "{title} leaves its pull request open, so nothing holds its landing"
+                    ));
+                }
+                Landing::LeftOpen | Landing::Over => {
+                    return Err(format!("{title} has finished"));
+                }
+                Landing::Never => return Err(format!("{title} is a review: it lands nothing")),
+            },
+        }
+        Ok(Waiter {
+            card,
+            worktree,
+            ties,
+            waits,
+        })
     }
-    kept.pull.is_some() && kept.pull == asked.pull
-}
 
-fn hashed(pull: &PullPage) -> String {
-    format!("#{}", pull.number().get())
+    const fn kept(&self) -> Option<&'a DependencySummary> {
+        self.ties.after(self.waits)
+    }
+
+    fn node(&self) -> NodeKey {
+        NodeKey::Flow(self.card.on.clone(), self.worktree)
+    }
+
+    fn asks(&self, after: Option<Awaited>) -> WaitAsks {
+        WaitAsks {
+            on: self.card.on.clone(),
+            change: WaitChange {
+                worktree: self.worktree,
+                waits: self.waits,
+                after,
+            },
+        }
+    }
 }
 
 fn awaited_name(card: &Card, ties: &Ties) -> String {
     let own = ties.pull.as_ref();
     let own = own.filter(|pull| ties.label == Some(pull.number().to_string()));
-    let numbered = own.map(hashed).or_else(|| ties.label.clone());
+    let numbered = own
+        .map(|pull| format!("#{}", pull.number().get()))
+        .or_else(|| ties.label.clone());
     let folder = card.folder.as_deref().and_then(folder_name);
     numbered.unwrap_or_else(|| folder.unwrap_or_else(|| card.called()).to_owned())
 }
 
-fn awaited(source: &Card, waits: Waits, aim: &Aim<'_>) -> Result<Awaited, String> {
-    let (asked, shown) = match aim {
-        Aim::Unlisted(target) => {
-            return Err(format!("{target} is not on this board"));
-        }
-        Aim::Pull(pull) => {
-            let shown = DependencySummary {
-                target: hashed(pull),
-                worktree: None,
-                pull: Some((*pull).clone()),
-            };
-            (AskedDependency::Pr((*pull).clone()), shown)
-        }
-        Aim::Card(card) => {
-            let title = &card.title;
-            let CardKey::Flow(on, worktree) = &card.key else {
-                return Err(match card.key {
-                    CardKey::Order(..) => format!("{NO_FLOW_YET} to wait on"),
-                    _ => format!("{title} has already landed: there is nothing to wait for"),
-                });
-            };
-            if card.key == source.key {
-                return Err("a flow can't wait on itself".to_owned());
-            }
-            let ties = card.ties.as_ref().expect("a flow says what it waits on");
-            match ties.land {
-                Landing::Ahead | Landing::HeldByHand | Landing::Underway | Landing::StopsShort => {}
-                Landing::Over => {
-                    return Err(format!(
-                        "{title} has finished: there is nothing to wait for"
-                    ));
-                }
-                Landing::Never => return Err(format!("{title} is a review: it lands nothing")),
-            }
-            if *on == source.on {
-                let shown = DependencySummary {
-                    target: awaited_name(card, ties),
-                    worktree: Some(*worktree),
-                    pull: None,
-                };
-                (AskedDependency::Worktree(*worktree), shown)
-            } else {
-                let pull = ties.pull.clone().ok_or_else(|| {
-                    format!(
-                        "{title} is on another machine: wait until it has a pull request to name"
-                    )
-                })?;
-                let shown = DependencySummary {
-                    target: hashed(&pull),
-                    worktree: None,
-                    pull: Some(pull.clone()),
-                };
-                (AskedDependency::Pr(pull), shown)
-            }
-        }
+fn awaited(waiter: &Waiter<'_>, aim: &Aim<'_>) -> Result<Awaited, String> {
+    let card = match aim {
+        Aim::Unlisted(target) => return Err(format!("{target} is not on this board")),
+        Aim::Pull(pull) => return Ok(Awaited::Pull((*pull).clone())),
+        Aim::Card(card) => *card,
     };
-    let ties = source.ties.as_ref().expect("a flow that may wait has ties");
-    if ties.after(waits).is_some_and(|kept| is_same(kept, &shown)) {
-        return Err(format!("it already {} {}", verb(waits), aim.named()));
+    let title = &card.title;
+    let (CardKey::Flow(on, worktree), Some(ties)) = (&card.key, &card.ties) else {
+        return Err(match card.key {
+            CardKey::Order(..) => format!("{NO_FLOW_YET} to wait on"),
+            CardKey::Flow(..) | CardKey::Landed(_) => {
+                format!("{title} has already landed: there is nothing to wait for")
+            }
+        });
+    };
+    if card.key == waiter.card.key {
+        return Err("a flow can't wait on itself".to_owned());
     }
-    Ok(Awaited { asked, shown })
+    let not_named = match ties.land {
+        Landing::Ahead | Landing::HeldByHand | Landing::Underway => {
+            if *on == waiter.card.on {
+                return Ok(Awaited::Flow {
+                    worktree: *worktree,
+                    target: awaited_name(card, ties),
+                });
+            }
+            "is on another machine"
+        }
+        Landing::StopsShort | Landing::LeftOpen => "doesn't land by itself",
+        Landing::Over => {
+            return Err(format!(
+                "{title} has finished: there is nothing to wait for"
+            ));
+        }
+        Landing::Never => return Err(format!("{title} is a review: it lands nothing")),
+    };
+    let pull = ties
+        .pull
+        .clone()
+        .ok_or_else(|| format!("{title} {not_named}: wait until it has a pull request to name"))?;
+    Ok(Awaited::Pull(pull))
 }
 
 fn aimed_key(aim: &Aim<'_>) -> Option<NodeKey> {
@@ -171,10 +190,14 @@ pub fn pointed(
     waits: Waits,
     aim: &Aim<'_>,
 ) -> Result<Pointed, String> {
-    may_wait(source, waits)?;
-    let after = awaited(source, waits, aim)?;
-    let own = NodeKey::of_card(source).expect("a flow that may wait has a node");
+    let waiter = Waiter::of(source, waits)?;
+    let after = awaited(&waiter, aim)?;
     let named = aim.named();
+    let kept = waiter.kept();
+    if kept.is_some_and(|kept| after.is(kept)) {
+        return Err(format!("it already {} {named}", verb(waits)));
+    }
+    let own = waiter.node();
     let is_circle = |awaited: &NodeKey| board.chart.waits_through(awaited, &own);
     if aimed_key(aim).as_ref().is_some_and(is_circle) {
         return Err(format!(
@@ -182,23 +205,15 @@ pub fn pointed(
             source.title
         ));
     }
-    let ties = source.ties.as_ref().expect("a flow that may wait has ties");
     let mut said = format!("{} {} {named}", source.title, verb(waits));
-    if let Some(kept) = ties.after(waits) {
+    if let Some(kept) = kept {
         said = format!("{said}, no longer after {}", kept.target);
-    } else if waits == Waits::ToLand && ties.land == Landing::HeldByHand {
+    } else if waits == Waits::ToLand && waiter.ties.land == Landing::HeldByHand {
         said = format!("{said}, no longer when you say so");
     }
     Ok(Pointed {
         said,
-        asks: WaitAsks {
-            on: source.on.clone(),
-            change: WaitChange {
-                worktree: source.worktree().expect("a flow has a worktree"),
-                waits,
-                after: Some(after),
-            },
-        },
+        asks: waiter.asks(Some(after)),
     })
 }
 
@@ -213,13 +228,9 @@ pub fn kept_waits(card: &Card) -> Vec<Waits> {
 }
 
 pub fn cleared(card: &Card, waits: Waits) -> Result<WaitAsks, String> {
-    may_wait(card, waits)?;
-    Ok(WaitAsks {
-        on: card.on.clone(),
-        change: WaitChange {
-            worktree: card.worktree().expect("a flow has a worktree"),
-            waits,
-            after: None,
-        },
-    })
+    let waiter = Waiter::of(card, waits)?;
+    if waiter.kept().is_none() {
+        return Err(format!("{} {} no other flow", card.title, verb(waits)));
+    }
+    Ok(waiter.asks(None))
 }

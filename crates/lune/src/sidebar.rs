@@ -7694,6 +7694,15 @@ impl SidebarState {
             self.orchestrators.set(Vec::new());
             return;
         };
+        for (machine, seen) in machines(host, &self.shelves).each() {
+            let projects = seen.map(|seen| seen.projects).unwrap_or_default();
+            for worktree in projects.iter().flat_map(Known::worktrees) {
+                if let Some(flow) = worktree.flow.as_deref() {
+                    let own = worktree.place.worktree;
+                    self.flow_waits.heard(&machine, own, flow);
+                }
+            }
+        }
         let FlowOrders {
             heard,
             numbers,
@@ -7706,7 +7715,6 @@ impl SidebarState {
         );
         let many_machines = self.shelves.len() > 1;
         let mut flows = Vec::new();
-        let mut changing: Vec<(Machine, WorktreeId, FlowRow)> = Vec::new();
         let mut orchestrators = Vec::new();
         for (machine, seen) in machines(host, &self.shelves).each() {
             let Ok(seen) = seen else {
@@ -7730,9 +7738,6 @@ impl SidebarState {
                     };
                     let own = worktree.place.worktree;
                     let flow = &*self.flow_waits.shown(&machine, own, heard);
-                    if self.flow_waits.is_changing(&machine, own) {
-                        changing.push((machine.clone(), own, heard.clone()));
-                    }
                     let go = flow
                         .active_view
                         .and_then(|view| worktree.place_of_view(view))
@@ -7780,9 +7785,6 @@ impl SidebarState {
             .set(sections::sorted_flow_items(flows, overnight, wall));
         for (machine, order) in &heard {
             self.flow_moves.heard(machine, order);
-        }
-        for (machine, worktree, row) in &changing {
-            self.flow_waits.heard(machine, *worktree, row);
         }
         if let Mode::MoveFlow(held) = self.modes.mode()
             && !self
@@ -32080,6 +32082,52 @@ mod tests {
             ["1 Flow 0", "2 Flow 1", "3 Flow 2"]
         );
         assert_eq!(sidebar.notices.newest(), Some(why));
+    }
+
+    #[test]
+    fn a_wait_is_told_in_luned_s_words_as_soon_as_luned_has_it() {
+        use lune_protocol::github::PullPage;
+
+        const LINK: &str = "https://github.com/acme/widget/pull/12";
+        let waits_on_link = |seq: u64| {
+            let mut told = waiting_in_order([0, 1, 2], seq);
+            let flow = flow_told_in(&mut told, 0, 0);
+            flow.detail = Some("starts after acme/widget#12 lands".to_owned());
+            flow.start_after = Some(api::FlowDependency {
+                target: "acme/widget#12".to_owned(),
+                worktree: None,
+                pr_url: Some(LINK.to_owned()),
+            });
+            told
+        };
+        let first = |sidebar: &Sidebar| {
+            let entries = sidebar.flows.entries().iter();
+            let mut flows = entries.filter_map(sections::FlowItem::flow);
+            let flow = flows.find(|flow| flow.at.worktree == tab_of(1, 0)).unwrap();
+            let after = flow.start_after.as_ref().map(|after| after.target.clone());
+            (after, flow.detail.clone())
+        };
+        let said = |target: &str| {
+            (
+                Some(target.to_owned()),
+                Some(format!("starts after {target} lands")),
+            )
+        };
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        let change = WaitChange {
+            worktree: tab_of(1, 0),
+            waits: crate::flow_pick::Waits::ToStart,
+            after: Some(crate::flow_waits::Awaited::Pull(
+                PullPage::parse(LINK).unwrap(),
+            )),
+        };
+        let ticket = sidebar
+            .set_flow_wait(&Machine::Local, change, test_wall())
+            .unwrap();
+        assert_eq!(first(&sidebar), said("#12"), "it shows at once");
+        sidebar.flow_wait_set(ticket, moment(160_000));
+        sidebar.hear(waits_on_link(2));
+        assert_eq!(first(&sidebar), said("acme/widget#12"));
     }
 
     #[test]

@@ -66,8 +66,8 @@ fn each_kind_of_wait_is_set_by_pointing_on_the_board_and_on_the_chart() {
         assert_eq!((asks.on, asks.change.worktree), (Machine::Local, wt(1702)));
         assert_eq!(asks.change.waits, Waits::ToStart);
         let after = asks.change.after.unwrap();
-        assert_eq!(after.asked, AskedDependency::Worktree(wt(1701)));
-        assert_eq!(after.shown, after_flow(1701).unwrap());
+        assert_eq!(after.asked(), AskedDependency::Worktree(wt(1701)));
+        assert_eq!(after.shown(), after_flow(1701).unwrap());
         assert!(
             selected(&pane).starts_with(HOOK),
             "the selection goes back to the flow that waits"
@@ -81,7 +81,7 @@ fn each_kind_of_wait_is_set_by_pointing_on_the_board_and_on_the_chart() {
         let asks = asked(press(&mut pane, KeyCode::Enter));
         assert_eq!(asks.change.waits, Waits::ToLand);
         let after = asks.change.after.unwrap();
-        assert_eq!(after.asked, AskedDependency::Worktree(wt(1611)));
+        assert_eq!(after.asked(), AskedDependency::Worktree(wt(1611)));
     }
 }
 
@@ -153,7 +153,7 @@ fn keys_and_tab_reach_a_target_while_pointing() {
     press(&mut pane, KeyCode::Char('g'));
     let asks = asked(press(&mut pane, KeyCode::Enter));
     let after = asks.change.after.unwrap();
-    assert_eq!(after.asked, AskedDependency::Worktree(wt(1602)));
+    assert_eq!(after.asked(), AskedDependency::Worktree(wt(1602)));
     assert_eq!(press(&mut pane, KeyCode::Char('J')), {
         BoardAction::Told("the board orders its cards: Tab goes there".to_owned())
     });
@@ -226,11 +226,162 @@ fn a_flow_that_can_t_wait_says_why() {
             "it still points"
         );
     }
-    let mut pane = pane_of(shown);
-    select(&mut pane, HOOK);
-    press(&mut pane, KeyCode::Char('a'));
-    select(&mut pane, "left open");
-    asked(press(&mut pane, KeyCode::Enter));
+}
+
+#[test]
+fn a_flow_that_leaves_its_pull_request_open_is_awaited_by_that_pull_request() {
+    let left_open = |pull_request| FlowEntry {
+        land_hold: LandHoldEdit::Fixed,
+        pull_request,
+        ..building(7, "left open")
+    };
+    let finished = |pull_request| FlowEntry {
+        pull_request,
+        ..entry(7, "left open", FlowStatus::PrOpen, FlowStageKind::Review)
+    };
+    let link = pull("acme/lune", 9);
+    for (without, with) in [
+        (left_open(None), left_open(Some(link.clone()))),
+        (finished(None), finished(Some(link.clone()))),
+    ] {
+        let here = queued(1, "a near one", 1);
+        let mut pane = pane_of(board(&[here.clone(), without]));
+        select(&mut pane, "a near one");
+        press(&mut pane, KeyCode::Char('a'));
+        select(&mut pane, "left open");
+        let shown = text(&drawn(&mut pane, 200, 40));
+        assert!(!shown.contains("Enter set it"), "{shown}");
+        let said = told(press(&mut pane, KeyCode::Enter));
+        assert!(said.contains("doesn't land by itself"), "{said}");
+
+        pane.show(Arc::new(board(&[here, with])), SpinnerFrame::REST);
+        let asks = asked(press(&mut pane, KeyCode::Enter));
+        let request = asks.change.request();
+        assert!(
+            matches!(
+                &request.hold,
+                Some(luned::api::set_flow_hold_request::Hold::StartAfter(
+                    luned::api::FlowTarget {
+                        target: Some(luned::api::flow_target::Target::PrUrl(url)),
+                    }
+                )) if url == link.url()
+            ),
+            "{request:?}"
+        );
+    }
+}
+
+#[test]
+fn a_flow_awaited_by_the_pull_request_it_left_open_is_still_its_own_node() {
+    let flows = [
+        FlowEntry {
+            pull_request: Some(pull("acme/lune", 9)),
+            ..entry(7, "left open", FlowStatus::PrOpen, FlowStageKind::Review)
+        },
+        FlowEntry {
+            start_after: Some(after_pull("acme/lune", 9)),
+            ..queued(1, "a near one", 1)
+        },
+    ];
+    let shown = board(&flows);
+    let labels: Vec<_> = shown.chart.nodes.iter().map(|it| &it.label).collect();
+    assert_eq!(labels, ["#1", "#7"]);
+}
+
+#[test]
+fn a_flow_that_stopped_while_landing_is_still_the_one_that_lands() {
+    let stopped = [
+        paused(PauseReason::ChecksTimedOut),
+        FlowStatus::ConfirmMerge,
+        FlowStatus::Running,
+    ];
+    for status in stopped {
+        let landing = FlowEntry {
+            land_hold: LandHoldEdit::Fixed,
+            landing: false,
+            pull_request: Some(pull("acme/lune", 9)),
+            ..entry(7, "stopped landing", status, FlowStageKind::Land)
+        };
+        let mut pane = pane_of(board(&[queued(1, "a near one", 1), landing]));
+        select(&mut pane, "stopped landing");
+        let said = told(press(&mut pane, KeyCode::Char('A')));
+        assert!(said.contains("is landing already"), "{status:?}: {said}");
+
+        select(&mut pane, "a near one");
+        press(&mut pane, KeyCode::Char('a'));
+        select(&mut pane, "stopped landing");
+        let after = asked(press(&mut pane, KeyCode::Enter)).change.after;
+        let asked = after.unwrap().asked();
+        assert_eq!(asked, AskedDependency::Worktree(wt(7)), "{status:?}");
+    }
+}
+
+#[test]
+fn a_pull_request_is_the_flow_that_lands_it_before_one_that_left_it_open() {
+    let link = pull("acme/lune", 9);
+    let left_open = FlowEntry {
+        pull_request: Some(link.clone()),
+        ..entry(7, "left open", FlowStatus::PrOpen, FlowStageKind::Review)
+    };
+    let lands = FlowEntry {
+        on: Machine::Remote("box".parse().unwrap()),
+        pull_request: Some(link),
+        ..building(8, "lands it")
+    };
+    let waits = FlowEntry {
+        start_after: Some(after_pull("acme/lune", 9)),
+        ..queued(1, "a near one", 1)
+    };
+    let shown = board(&[left_open, lands, waits]);
+    let labels: Vec<_> = shown.chart.nodes.iter().map(|it| &it.label).collect();
+    assert_eq!(labels, ["#1", "#8"]);
+}
+
+#[test]
+fn a_queued_review_is_not_offered_a_flow_to_start_after() {
+    let review = FlowEntry {
+        land_hold: LandHoldEdit::NothingToLand,
+        ..queued(1, "a queued review", 1)
+    };
+    let mut pane = pane_of(board(&[review, building(2, "the other")]));
+    select(&mut pane, "a queued review");
+    let said = told(press(&mut pane, KeyCode::Char('a')));
+    assert!(said.contains("only a ship flow"), "{said}");
+}
+
+#[test]
+fn a_flow_whose_target_was_aborted_before_it_started_takes_a_new_one() {
+    let not_started = FlowEntry {
+        up_next: None,
+        status: paused(PauseReason::StartAfterFailed),
+        ..queued(1, "never started", 1)
+    };
+    let mut pane = pane_of(board(&[not_started, building(2, "the other")]));
+    select(&mut pane, "never started");
+    assert_eq!(press(&mut pane, KeyCode::Char('a')), BoardAction::Redraw);
+    select(&mut pane, "the other");
+    let asks = asked(press(&mut pane, KeyCode::Enter));
+    assert_eq!(
+        (asks.change.worktree, asks.change.waits),
+        (wt(1), Waits::ToStart)
+    );
+}
+
+#[test]
+fn a_wait_that_ended_by_itself_is_not_cleared_again() {
+    let mut flows = chained();
+    flows[1].land_after = after_flow(1701);
+    let mut pane = pane_of(board(&flows));
+    select(&mut pane, ORDER);
+    assert_eq!(press(&mut pane, KeyCode::Char('x')), BoardAction::Redraw);
+    flows[1].land_after = None;
+    flows[1].land_hold = LandHoldEdit::HeldByHand;
+    pane.show(Arc::new(board(&flows)), SpinnerFrame::REST);
+    let said = told(press(&mut pane, KeyCode::Char('A')));
+    assert!(
+        said.contains("lands after no other flow"),
+        "a hold set by hand stays: {said}"
+    );
 }
 
 #[test]
@@ -296,8 +447,8 @@ fn a_flow_on_another_machine_is_named_by_its_pull_request() {
     pane.show(Arc::new(shown), SpinnerFrame::REST);
     let asks = asked(press(&mut pane, KeyCode::Enter));
     let after = asks.change.after.unwrap();
-    assert_eq!(after.asked, AskedDependency::Pr(link));
-    assert_eq!(after.shown, after_pull("acme/lune", 9));
+    assert_eq!(after.asked(), AskedDependency::Pr(link));
+    assert_eq!(after.shown(), after_pull("acme/lune", 9));
 }
 
 #[test]
@@ -313,7 +464,7 @@ fn a_pull_request_without_a_flow_can_be_pointed_at() {
     assert!(shown.contains("starts after !12 in acme/widget"), "{shown}");
     let asks = asked(press(&mut pane, KeyCode::Enter));
     let after = asks.change.after.unwrap();
-    assert_eq!(after.asked, AskedDependency::Pr(pull("acme/widget", 12)));
+    assert_eq!(after.asked(), AskedDependency::Pr(pull("acme/widget", 12)));
 
     mouse(&mut pane, DOWN, spot, moment());
     for key in ['a', 'A', 'x'] {

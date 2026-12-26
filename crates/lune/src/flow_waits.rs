@@ -5,6 +5,7 @@ use lune_domain::flows::{
 };
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
+use lune_protocol::github::PullPage;
 use luned::api::SetFlowHoldRequest;
 
 use crate::flow_moves::Unheard;
@@ -12,9 +13,49 @@ use crate::flow_pick::{HoldChange, Waits};
 use crate::machines::Machine;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Awaited {
-    pub asked: AskedDependency,
-    pub shown: DependencySummary,
+pub enum Awaited {
+    Flow {
+        worktree: WorktreeId,
+        target: String,
+    },
+    Pull(PullPage),
+}
+
+impl Awaited {
+    #[must_use]
+    pub fn asked(&self) -> AskedDependency {
+        match self {
+            Awaited::Flow { worktree, .. } => AskedDependency::Worktree(*worktree),
+            Awaited::Pull(pull) => AskedDependency::Pr(pull.clone()),
+        }
+    }
+
+    #[must_use]
+    pub fn shown(&self) -> DependencySummary {
+        match self {
+            Awaited::Flow { worktree, target } => DependencySummary {
+                target: target.clone(),
+                worktree: Some(*worktree),
+                pull: None,
+            },
+            Awaited::Pull(pull) => DependencySummary {
+                target: format!("#{}", pull.number().get()),
+                worktree: None,
+                pull: Some(pull.clone()),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn is(&self, heard: &DependencySummary) -> bool {
+        match self {
+            Awaited::Flow { worktree, .. } => heard.worktree == Some(*worktree),
+            Awaited::Pull(pull) => {
+                let heard = heard.pull.as_ref();
+                heard.is_some_and(|heard| same_pull(heard, pull))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +68,7 @@ pub struct WaitChange {
 impl WaitChange {
     #[must_use]
     pub fn request(&self) -> SetFlowHoldRequest {
-        let after = self.after.as_ref().map(|after| after.asked.clone());
+        let after = self.after.as_ref().map(Awaited::asked);
         let change = match self.waits {
             Waits::ToStart => HoldChange::Start(after),
             Waits::ToLand => HoldChange::Land(after.map(StartLandHold::After)),
@@ -44,7 +85,7 @@ impl WaitChange {
 
     fn apply_to(&self, row: &mut FlowRow) {
         assert!(self.applies_to(row), "a change is shown where it applies");
-        let after = self.after.as_ref().map(|after| after.shown.clone());
+        let after = self.after.as_ref().map(Awaited::shown);
         let target = after.as_ref().map(|after| after.target.as_str());
         match self.waits {
             Waits::ToStart => {
@@ -69,14 +110,7 @@ impl WaitChange {
         };
         match (&self.after, heard) {
             (None, None) => true,
-            (Some(after), Some(heard)) => match (after.shown.worktree, &after.shown.pull) {
-                (Some(worktree), _) => heard.worktree == Some(worktree),
-                (None, Some(pull)) => heard
-                    .pull
-                    .as_ref()
-                    .is_some_and(|heard| same_pull(heard, pull)),
-                (None, None) => heard.target == after.shown.target,
-            },
+            (Some(after), Some(heard)) => after.is(heard),
             (Some(_), None) | (None, Some(_)) => false,
         }
     }
@@ -101,11 +135,6 @@ impl Unheard<WaitChange> {
         shown
     }
 
-    #[must_use]
-    pub fn is_changing(&self, on: &Machine, worktree: WorktreeId) -> bool {
-        self.on(on).any(|it| it.worktree == worktree)
-    }
-
     pub fn heard(&mut self, on: &Machine, worktree: WorktreeId, row: &FlowRow) {
         for waits in [Waits::ToStart, Waits::ToLand] {
             let is_same = |it: &WaitChange| it.worktree == worktree && it.waits == waits;
@@ -121,7 +150,6 @@ impl Unheard<WaitChange> {
 mod tests {
     use std::time::Instant;
 
-    use lune_protocol::github::PullPage;
     use luned::api;
 
     use super::*;
@@ -155,13 +183,9 @@ mod tests {
         WaitChange {
             worktree: wt(1),
             waits,
-            after: Some(Awaited {
-                asked: AskedDependency::Worktree(wt(target)),
-                shown: DependencySummary {
-                    target: format!("#{target}"),
-                    worktree: Some(wt(target)),
-                    pull: None,
-                },
+            after: Some(Awaited::Flow {
+                worktree: wt(target),
+                target: format!("#{target}"),
             }),
         }
     }
@@ -209,23 +233,24 @@ mod tests {
     fn a_wait_goes_once_luned_says_it_too_and_a_refused_one_goes_back() {
         let now = Instant::now();
         let on = Machine::Local;
+        let asked = |waits: &FlowWaits| waits.on(&on).count();
         let mut waits = FlowWaits::default();
         waits.ask(on.clone(), 1, after(Waits::ToStart, 7));
         waits.ask(on.clone(), 2, after(Waits::ToStart, 9));
         let mut heard = queued();
-        heard.start_after = after(Waits::ToStart, 9).after.map(|it| it.shown);
+        heard.start_after = after(Waits::ToStart, 9).after.map(|it| it.shown());
         waits.answered(1, now);
         waits.heard(&on, wt(1), &heard);
-        assert!(waits.is_changing(&on, wt(1)), "the last one is unanswered");
+        assert_eq!(asked(&waits), 1, "the last one is unanswered");
         waits.answered(2, now);
         waits.heard(&on, wt(1), &queued());
-        assert!(waits.is_changing(&on, wt(1)), "luned has not said it yet");
+        assert_eq!(asked(&waits), 1, "luned has not said it yet");
         waits.heard(&on, wt(1), &heard);
-        assert!(!waits.is_changing(&on, wt(1)));
+        assert_eq!(asked(&waits), 0);
 
         waits.ask(on.clone(), 3, cleared(Waits::ToLand));
         assert!(waits.refused(3));
-        assert!(!waits.is_changing(&on, wt(1)));
+        assert_eq!(asked(&waits), 0);
     }
 
     #[test]
@@ -241,10 +266,7 @@ mod tests {
         let change = WaitChange {
             worktree: wt(1),
             waits: Waits::ToLand,
-            after: Some(Awaited {
-                asked: AskedDependency::Pr(link("acme/lune")),
-                shown: named("acme/lune"),
-            }),
+            after: Some(Awaited::Pull(link("acme/lune"))),
         };
         let mut heard = queued();
         assert!(!change.is_heard_in(&heard));

@@ -36,7 +36,7 @@ pub use model::{
 use chart::{Held, NodeKey};
 use chart_pane::{ChartPane, Go, PAGE_NODES, Pressed};
 use model::{At, Column};
-use points::{Aim, Pointed, Pointing};
+use points::{Aim, Pointed, Pointing, Waiter};
 use render::{Does, Edge, Fitted, Frame, LaneLook, LaneRows, Lit, Row, Tone};
 
 pub const TAB: &str = "Board";
@@ -527,7 +527,7 @@ impl BoardPane {
         let Some(card) = card else {
             return BoardAction::None;
         };
-        if let Err(why) = points::may_wait(card, waits) {
+        if let Err(why) = Waiter::of(card, waits) {
             return BoardAction::Told(why);
         }
         self.dragging = None;
@@ -743,15 +743,15 @@ impl BoardPane {
         let Some(board) = self.board.clone() else {
             return BoardAction::None;
         };
-        let spot = match self.chart.press(at) {
+        let key = match self.chart.press(at) {
             Pressed::Nothing => return BoardAction::None,
             Pressed::Scrolled => return BoardAction::Redraw,
-            Pressed::On(spot) => spot,
+            Pressed::On(key) => key,
         };
-        self.chart.select(&board, spot);
-        let Some(key) = self.chart.key().cloned() else {
+        self.chart.select(&board, key.clone());
+        if self.chart.key() != Some(&key) {
             return BoardAction::None;
-        };
+        }
         self.click(Clicked::Node(key), now)
             .unwrap_or(BoardAction::Redraw)
     }
@@ -1126,7 +1126,7 @@ fn does(board: &Board, selected: Option<At>) -> Vec<Does> {
         let mut others = board.places();
         others.any(|(_, other)| other.relation_to(card).is_some())
     };
-    let may = |waits| points::may_wait(card, waits).is_ok();
+    let may = |waits| Waiter::of(card, waits).is_ok();
     let does = [
         (Does::Reorders, at.column.is_ordered()),
         (Does::Relates, relates()),

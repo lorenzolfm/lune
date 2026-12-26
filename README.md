@@ -93,6 +93,7 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Setting what waits on what**: on the Board and on Dependencies, press `a` on
   a queued flow, move to another one, and press `Enter`: the first starts once
   the second lands. `A` does the same for landing, until the flow is landing.
+  A flow that leaves its pull request open is waited on by that pull request.
   The bottom line says in words what `Enter` will do, or why it can't, and `Esc`
   sets nothing. `x` ends a wait, and asks which one when a flow has both. A wait
   that would close a circle is refused, and one that luned refuses goes back

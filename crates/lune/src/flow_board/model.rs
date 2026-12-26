@@ -243,32 +243,46 @@ pub struct Card {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lands {
+    ByItself,
+    ByHand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landing {
     Ahead,
     HeldByHand,
     Underway,
     StopsShort,
+    LeftOpen,
     Over,
     Never,
 }
 
 impl Landing {
     fn of(flow: &FlowEntry) -> Landing {
-        if Column::of(flow) == Column::Done {
+        let column = Column::of(flow);
+        let leaves_open = flow.status == FlowStatus::PrOpen;
+        if column == Column::Done && !leaves_open {
             return Landing::Over;
         }
         match flow.land_hold {
             LandHoldEdit::NothingToLand => Landing::Never,
+            _ if leaves_open => Landing::LeftOpen,
             LandHoldEdit::Free => Landing::Ahead,
             LandHoldEdit::HeldByHand => Landing::HeldByHand,
-            LandHoldEdit::Fixed if flow.landing => Landing::Underway,
+            LandHoldEdit::Fixed if column == Column::Landing => Landing::Underway,
             LandHoldEdit::Fixed => Landing::StopsShort,
         }
     }
 
     #[must_use]
-    pub const fn may_land(self) -> bool {
-        !matches!(self, Landing::Over | Landing::Never)
+    pub const fn lands(self) -> Option<Lands> {
+        match self {
+            Landing::Ahead | Landing::HeldByHand | Landing::Underway => Some(Lands::ByItself),
+            Landing::StopsShort | Landing::LeftOpen => Some(Lands::ByHand),
+            Landing::Over | Landing::Never => None,
+        }
     }
 }
 
@@ -278,7 +292,7 @@ pub struct Ties {
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
     pub pull: Option<PullPage>,
-    pub is_queued: bool,
+    pub waits_to_start: bool,
     pub land: Landing,
 }
 
@@ -289,7 +303,7 @@ impl Ties {
             start_after: flow.start_after.clone(),
             land_after: flow.land_after.clone(),
             pull: flow.pull_request.clone(),
-            is_queued: flow.status == FlowStatus::Queued,
+            waits_to_start: Column::of(flow) == Column::UpNext,
             land: Landing::of(flow),
         }
     }

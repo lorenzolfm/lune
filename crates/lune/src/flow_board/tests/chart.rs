@@ -289,6 +289,44 @@ fn a_circle_between_machines_is_drawn_once_and_told() {
     assert!(shown.contains("in a circle"), "{shown}");
 }
 
+#[test]
+fn a_flow_behind_a_circle_is_not_told_to_be_in_it() {
+    let far_one = FlowEntry {
+        on: far("mac"),
+        pull_request: Some(pull("acme/lune", 8)),
+        land_after: Some(after_pull("acme/lune", 7)),
+        ..building(8, "there in the circle")
+    };
+    let flows = [
+        FlowEntry {
+            start_after: after_flow(7),
+            ..queued(3, "behind the circle", 1)
+        },
+        FlowEntry {
+            pull_request: Some(pull("acme/lune", 7)),
+            land_after: Some(after_pull("acme/lune", 8)),
+            ..building(7, "here in the circle")
+        },
+        far_one,
+    ];
+    let shown = board_with(&flows, &[], &[], true);
+    let chart = &shown.chart;
+    let told: Vec<_> = chart
+        .circular
+        .iter()
+        .map(|edge| chart.nodes[edge.to].label.as_str())
+        .collect();
+    assert_eq!(told, ["#7"], "one line of the circle is cut and told");
+    assert_eq!(
+        waiting(chart),
+        [
+            edge("#7", "#3", Waits::ToStart),
+            edge("#7", "#8", Waits::ToLand),
+        ]
+    );
+    assert_eq!(chart.chains.len(), 1);
+}
+
 fn shuffled(flows: &mut [FlowEntry], seed: usize) {
     let mut at = seed;
     for last in (1..flows.len()).rev() {
@@ -834,6 +872,20 @@ fn a_click_selects_a_node_a_second_opens_it_and_the_wheel_scrolls() {
         BoardAction::Redraw
     );
     assert_eq!(text(&drawn(&mut short, 40, 20)), before);
+}
+
+#[test]
+fn a_click_selects_the_node_that_was_drawn_there_though_the_flows_have_changed() {
+    let mut pane = chart_pane(board(&chained()));
+    let cut = spot_of(&drawn(&mut pane, 140, 34), "Cut the text");
+    let mut changed = chained();
+    changed.push(FlowEntry {
+        land_after: after_flow(1602),
+        ..building(1500, "sorted before the others")
+    });
+    pane.show(Arc::new(board(&changed)), SpinnerFrame::REST);
+    mouse(&mut pane, DOWN, cut, moment());
+    assert_eq!(selected(&pane), "Cut the text agents don't use");
 }
 
 #[test]

@@ -67,11 +67,11 @@ impl PartialEq for ChartPane {
 
 impl Eq for ChartPane {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pressed {
     Nothing,
     Scrolled,
-    On(Spot),
+    On(NodeKey),
 }
 
 pub struct Look<'a> {
@@ -190,10 +190,10 @@ impl ChartPane {
         }
     }
 
-    pub fn select(&mut self, board: &Board, spot: Spot) -> bool {
+    pub fn select(&mut self, board: &Board, key: NodeKey) {
         self.column = None;
         self.came_from = None;
-        key_of(board, spot).is_some_and(|key| self.pick(board, key))
+        self.pick(board, key);
     }
 
     fn pick(&mut self, board: &Board, key: NodeKey) -> bool {
@@ -370,7 +370,7 @@ impl ChartPane {
             let across = it.across.as_ref();
             it.rows.contains(&row) && across.is_some_and(|across| across.contains(&x))
         });
-        on.map_or(Pressed::Nothing, |it| Pressed::On(it.spot))
+        on.map_or(Pressed::Nothing, |it| Pressed::On(it.key.clone()))
     }
 
     pub fn draw(

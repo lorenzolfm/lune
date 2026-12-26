@@ -30757,6 +30757,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 badge: "1/4 build it".to_owned(),
                 status: Some(api::flow_summary::Status::Running(())),
                 stage_kind: Some(api::FlowStageKind::Implement.into()),
+                land_hold_editable: true,
                 ..api::FlowSummary::default()
             }),
             ..api::Worktree::default()
@@ -30975,7 +30976,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
             let mut worktrees = clone.worktrees.iter_mut();
             let queued = worktrees.find(|it| it.id == 302).unwrap();
             let flow = queued.flow.as_mut().unwrap();
-            flow.land_hold_editable = true;
             flow.pending_land_hold = after
                 .as_ref()
                 .map(|it| format!("lands after {}", it.target));
