@@ -24,6 +24,14 @@ struct OvernightQueueTests {
                 orders: orders, admission: admission ?? .open(limits: limits), notices: notices))
     }
 
+    private func order(
+        _ state: OvernightOrderState, issueUrl: String = "https://github.com/o/r/issues/7"
+    ) -> OvernightOrder {
+        OvernightOrder(
+            issueUrl: issueUrl, repository: "o/r", issueNumber: 7, night: "2026-06-01",
+            state: state)
+    }
+
     @Test func anEmptyQueueLeavesTheEmptyFlowsMessageAlone() {
         #expect(!entry([]).hasContent)
         #expect(entry([]).limits == nil)
@@ -83,55 +91,36 @@ struct OvernightQueueTests {
         #expect(httpOnly.issueURL == nil)
     }
 
-    private func order(
-        issueUrl: String, issueNumber: UInt32, state: OvernightOrderState
-    ) -> OvernightOrder {
-        OvernightOrder(
-            issueUrl: issueUrl, repository: "o/r", issueNumber: issueNumber,
-            night: "2026-06-01", state: state)
+    @Test func removeIsOfferedOnlyWhenTheOrderCanGoAndItsMachineIsFree() {
+        for state in [OvernightOrderState.queued, .held(why: "disk"), .left(why: "closed")] {
+            let removable = order(state)
+            #expect(removable.isRemoveEnabled(reached: true, busy: false))
+            #expect(!removable.isRemoveEnabled(reached: true, busy: true))
+            #expect(!removable.isRemoveEnabled(reached: false, busy: false))
+            #expect(!removable.isRemoveEnabled(reached: false, busy: true))
+        }
+        #expect(!order(.starting).isRemoveEnabled(reached: true, busy: false))
     }
 
-    @Test func overnightOrderWithIssueURLKeepsMenuEnabledOffline() {
-        let withURLAndRemovable = order(
-            issueUrl: "https://github.com/o/r/issues/7", issueNumber: 7, state: .queued)
-        #expect(withURLAndRemovable.isRemoveEnabled(reached: true))
-        #expect(withURLAndRemovable.isRemoveEnabled(reached: true, busy: false))
-        #expect(!withURLAndRemovable.isRemoveEnabled(reached: true, busy: true))
-        #expect(!withURLAndRemovable.isRemoveEnabled(reached: false, busy: false))
-        #expect(!withURLAndRemovable.isRemoveEnabled(reached: false, busy: true))
-        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: true, busy: false))
-        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: true, busy: true))
-        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: false, busy: false))
-        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: false, busy: true))
-
-        let startingWithURL = order(
-            issueUrl: "https://github.com/o/r/issues/10", issueNumber: 10, state: .starting)
-        #expect(!startingWithURL.isRemoveEnabled(reached: true, busy: false))
-        #expect(!startingWithURL.isRemoveEnabled(reached: false, busy: false))
-        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: false))
-        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: true))
-        #expect(startingWithURL.hasEnabledMenuActions(reached: false, busy: false))
+    @Test func anOrderWithAnIssueLinkAlwaysHasAMenuToOpen() {
+        for state in [OvernightOrderState.queued, .starting] {
+            for reached in [true, false] {
+                for busy in [true, false] {
+                    #expect(order(state).hasEnabledMenuActions(reached: reached, busy: busy))
+                }
+            }
+        }
     }
 
-    @Test func overnightOrderWithoutIssueURLGatesMenuOnRemovabilityAndReachability() {
-        let removeOnly = order(
-            issueUrl: "http://github.com/o/r/issues/9", issueNumber: 9, state: .held(why: "disk"))
-        #expect(removeOnly.isRemoveEnabled(reached: true, busy: false))
-        #expect(!removeOnly.isRemoveEnabled(reached: true, busy: true))
-        #expect(!removeOnly.isRemoveEnabled(reached: false, busy: false))
-        #expect(!removeOnly.isRemoveEnabled(reached: false, busy: true))
-        #expect(removeOnly.hasEnabledMenuActions(reached: true))
-        #expect(removeOnly.hasEnabledMenuActions(reached: true, busy: false))
-        #expect(!removeOnly.hasEnabledMenuActions(reached: true, busy: true))
-        #expect(!removeOnly.hasEnabledMenuActions(reached: false, busy: false))
-        #expect(!removeOnly.hasEnabledMenuActions(reached: false, busy: true))
-
-        let startingWithoutURL = order(
-            issueUrl: "javascript:alert(1)", issueNumber: 11, state: .starting)
-        #expect(!startingWithoutURL.isRemoveEnabled(reached: true, busy: false))
-        #expect(!startingWithoutURL.isRemoveEnabled(reached: false, busy: false))
-        #expect(!startingWithoutURL.hasEnabledMenuActions(reached: true, busy: false))
-        #expect(!startingWithoutURL.hasEnabledMenuActions(reached: false, busy: false))
+    @Test func anOrderWithoutAnIssueLinkHasAMenuOnlyWhileItCanBeRemoved() {
+        let unlinked = "http://github.com/o/r/issues/9"
+        let removable = order(.queued, issueUrl: unlinked)
+        #expect(removable.hasEnabledMenuActions(reached: true, busy: false))
+        #expect(!removable.hasEnabledMenuActions(reached: true, busy: true))
+        #expect(!removable.hasEnabledMenuActions(reached: false, busy: false))
+        #expect(!removable.hasEnabledMenuActions(reached: false, busy: true))
+        let starting = order(.starting, issueUrl: unlinked)
+        #expect(!starting.hasEnabledMenuActions(reached: true, busy: false))
     }
 
     @Test func coordinatorRejectsRemoveAndPruneWhenHostIsOffline() async throws {

@@ -68,4 +68,16 @@ extension View {
     func adaptiveLineLimit(_ standard: Int) -> some View {
         modifier(AdaptiveLineLimit(standard: standard))
     }
+
+    func disabledWithoutOpeningRow(_ isDisabled: Bool) -> some View {
+        disabled(isDisabled)
+            .overlay {
+                if isDisabled {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(TapGesture())
+                        .accessibilityHidden(true)
+                }
+            }
+    }
 }

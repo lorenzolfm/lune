@@ -60,11 +60,11 @@ extension OvernightOrder {
         return url
     }
 
-    func isRemoveEnabled(reached: Bool, busy: Bool = false) -> Bool {
+    func isRemoveEnabled(reached: Bool, busy: Bool) -> Bool {
         canRemove && MachineReachability.canMutate(reached: reached, busy: busy)
     }
 
-    func hasEnabledMenuActions(reached: Bool, busy: Bool = false) -> Bool {
+    func hasEnabledMenuActions(reached: Bool, busy: Bool) -> Bool {
         issueURL != nil || isRemoveEnabled(reached: reached, busy: busy)
     }
 

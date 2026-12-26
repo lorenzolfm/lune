@@ -38,7 +38,7 @@ struct ViewRow: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
-                .disabled(!canClose(terminal))
+                .disabledWithoutOpeningRow(!canClose(terminal))
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {

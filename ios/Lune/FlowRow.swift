@@ -67,7 +67,7 @@ struct FlowRow: View {
             if !actionsDisabled {
                 FlowControlButtons(
                     flow: entry.flow,
-                    disabled: actionsDisabled,
+                    disabled: false,
                     perform: perform,
                     onEditHold: onEditHold,
                     onClearHold: onClearHold,
