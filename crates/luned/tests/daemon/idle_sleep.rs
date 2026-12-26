@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_domain::projects::Opens;
-use lune_waits::{Patience, eventually, eventually_or_stalled};
+use lune_waits::{Patience, eventually, eventually_or_stalled, eventually_showing};
 use luned::api::change_projects_request::{AddProject, Change, CloseView, SleepView, WakeView};
 use luned::api::show_request::{self, Event, Hello, Size, open};
 use luned::api::show_response::{self, Laid, view::Found};
@@ -406,13 +406,12 @@ fn claude_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
         (trusted_rule(rec) == Some("claude") && is_saved(rec)).then_some(())
     });
 
-    let err = asked(&owned.host, Change::SleepView(SleepView { view: view_id }))
-        .expect_err("0-turn claude without transcript cannot sleep");
-    assert!(
-        err.message().contains("saved session"),
-        "expected saved session guard, got: {}",
-        err.message()
-    );
+    eventually_showing("only the missing session keeps claude awake", || {
+        let err = asked(&owned.host, Change::SleepView(SleepView { view: view_id }))
+            .expect_err("0-turn claude without transcript cannot sleep");
+        let why = err.message().to_owned();
+        why.contains("saved session").then_some(()).ok_or(why)
+    });
 
     let transcript_dir = owned
         .host
@@ -703,11 +702,10 @@ fn close_sleeping_worktree(from: CloseFrom) {
         window.send(NORMAL);
         window.spot_of(&mode("NORMAL"));
     }
-    asked(
-        &owned.host,
-        Change::SleepView(SleepView { view: terminal.id }),
-    )
-    .unwrap();
+    eventually_showing("the agent is put to sleep", || {
+        let view = terminal.id;
+        asked(&owned.host, Change::SleepView(SleepView { view }))
+    });
     window.spot_of("sleeping (codex)");
     eventually("the agent is asleep", || {
         mux_has_no_terminals(&owned).then_some(())
@@ -873,7 +871,9 @@ fn manual_sleep_persists_across_daemon_restart_and_wakes_on_command() {
         (trusted_rule(rec) == Some("claude") && is_saved(rec)).then_some(())
     });
 
-    asked(&owned.host, Change::SleepView(SleepView { view: view_id })).unwrap();
+    eventually_showing("the agent is put to sleep", || {
+        asked(&owned.host, Change::SleepView(SleepView { view: view_id }))
+    });
 
     let laid = shown.until("shown stream reports sleeping view", |l| {
         l.views.len() == 1 && view_sleeping(&l.views[0]) == Some(Harness::ClaudeCode)

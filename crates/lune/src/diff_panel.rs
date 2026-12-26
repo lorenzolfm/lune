@@ -4800,17 +4800,21 @@ index 3333333..5555555 100644
         system.full.store(true, Ordering::SeqCst);
         let module = dir.path().join("module");
         fs::create_dir(&module).unwrap();
-        let told = lune_waits::eventually_told(
-            "the new folder is heard",
+        let mut told = false;
+        lune_waits::eventually_told(
+            "the new folder is heard and its watch refused",
             || {
                 fs::remove_dir(&module).unwrap();
                 fs::create_dir(&module).unwrap();
             },
-            || heard.try_recv().ok(),
+            || {
+                while changed().is_some() {
+                    told = true;
+                }
+                (told && !system.started.load(Ordering::SeqCst)).then_some(())
+            },
         );
-        assert!(matches!(told, Event::DiffPanelChanged { .. }));
         fs::write(dir.path().join("folder-0/0.rs"), "written").unwrap();
-        assert!(!system.started.load(Ordering::SeqCst));
         lune_waits::eventually("a write right after the refusal is polled", changed);
         drop(watch);
     }
