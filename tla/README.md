@@ -1,9 +1,9 @@
 # TLA+ models of lune's concurrency
 
-These are bounded TLA+ models of three places where lune's actors, threads and processes race. They were model-checked
-with [everystate](https://github.com/mattzcarey/everystate) 0.4.3 in #926. Each race the models found has its own issue
-(#927–#934). They are kept here so the races can be checked again whenever `flows`, `layouts`, `owns`, `lune-mux` or
-daemon startup and shutdown change.
+These are bounded TLA+ models of three places where lune's actors, threads and processes race. They were first
+model-checked with [everystate](https://github.com/mattzcarey/everystate) 0.4.3 in #926, and each race they found had
+its own issue (#927–#934, #958), all fixed since. They are kept here so the races can be checked again whenever `flows`,
+`layouts`, `owns`, `lune-mux` or daemon startup and shutdown change.
 
 | Spec | What races |
 |---|---|
@@ -39,8 +39,9 @@ everystate -workers auto -config tla/FlowLifecycle.cfg tla/FlowLifecycle.tla
 
 ## Guards, and what `dev verify` proves
 
-Each fix that an issue proposes is a boolean constant in its spec, called a *guard*. Every guard is `FALSE` in the
-code today.
+Each fix is a boolean constant in its spec, called a *guard*: what the code does with the guard `TRUE`, and the race
+that comes back with it `FALSE`. Every guard is in the code today except `EndMadeNeverListed`, the fix #1655 asks for
+(see [MuxReconcile](#muxreconcile)).
 
 - `<Spec>.cfg` turns every guard on and checks every invariant. It must find no error.
 - `broken/<Spec>.<Guard>.cfg` holds only an `INVARIANTS` block: the invariant the missing guard should break.
@@ -53,183 +54,186 @@ code today.
   line, and `CHECK_DEADLOCK FALSE`, each entry indented four spaces. It rejects any other line, even one TLC accepts
   (`INVARIANT X`, `G=TRUE`), rather than miss a guard or an invariant in it.
 
-When a fix lands, its guard stays in the spec: the flag still documents what the code does and what breaks without it.
-Update the *Confirmed against* line below once you've re-read the code it touches.
+A guard stays in its spec for as long as the code has the fix. When the code moves on, change the action that models it
+and the tables here, then update the *Confirmed against* line below once you've re-read the code it touches. When a
+model finds a new race, add the fix as a guard and say here that the code doesn't have it yet.
 
-**Confirmed against:** `34e4026` (main, 2026-11-30). Every action below was re-read against that commit, and none of
-the guards are in the code there.
+**Confirmed against:** `786df628` (main, 2026-12-26). Every action below was re-read against that commit. Paths are
+under `crates/`.
 
 ## FlowLifecycle
 
-One worktree `w`, created in `layouts` while `core` may still hold a snapshot without it. One flow on `w`, with async
-`OpenStep`/`OpenInteractive`/take-over worker threads and the user's Pause, Resume, TakeOver and Abort.
+One worktree, which `layouts` adds once and may drop for good. The daemon reads its folder and then queues up to two
+Starts, while `core` queues what it knows of the worktrees on the same channel. One flow at a time, unattended or
+interactive, with its opener and take-over threads and the user's Pause, Resume, RetryStep, TakeOver and Abort.
 
 | Guard | Issue | Breaks without it |
 |---|---|---|
-| `IgnoreStaleWorktrees` | #927: `flows` ignores a `WorktreesKnown` snapshot older than the flow | `StartedFlowSurvivesCoreSync` |
-| `GuardInFlightOpen` | #928: Resume and TakeOver wait while an `OpenStep` worker is in flight | `AtMostOneActiveAgent` |
-| `BindTakeOverToGeneration` | #929: the `flow-takeover` thread opens its terminal only if the flow's generation hasn't moved | `AtMostOneActiveAgent` |
-| `CloseAbandonedInteractive` | #930: an abandoned `OpenInteractiveStage` view is closed or adopted like an `OpenStep` one | `NoOrphanedViewAfterAbort` |
+| `IgnoreStaleWorktrees` | #927: `flows` ignores a `WorktreesKnown` older than the last, and keeps a worktree seen at a later revision than the snapshot | `StartedFlowSurvivesCoreSync` |
+| `RefuseGoneWorktree` | #927: a Start whose folder was read before the worktree went is refused | `NoFlowOutlivesItsWorktree` |
+| `GuardInFlightOpen` | #928: while an unattended opener is out, Start and every control but Pause and Abort are refused | `AtMostOneActiveAgent` |
+| `BindTakeOverToGeneration` | #929: the actor opens the take-over's terminal, and only if the flow's generation hasn't moved | `AtMostOneActiveAgent` |
+| `CloseAbandonedInteractive` | #930: an interactive view that opens after the flow moved on is held by the pause or closed, like an unattended one | `NoOrphanedStepView` |
 
 | Action | Rust |
 |---|---|
-| `LayoutsCreateWorktree` | `layouts` joins the worktree → `luned/src/projects/file.rs` `Store::tell` sends `core::Command::Projects` |
-| `CoreNotifyWorktrees` | `luned/src/core.rs` `Command::AttachFlows`, `Known::notify_flows` |
-| `CoreProcessProjects` | `luned/src/core.rs` `Command::Projects` → `update_local` → `notify_flows` |
-| `FlowsHandleWorktreesKnown` | `luned/src/flows/mod.rs` `Actor::handle_command` (`Command::WorktreesKnown`); `domain/src/flows.rs` `FlowRegistry::retain_worktrees` |
-| `StartFlowUnattended`, `StartFlowInteractive` | `luned/src/daemon.rs` `start_flow` (`worktree_folder` check) → `flows::Command::Start` → `Actor::start_flow` |
-| `WorkerOpenNamedTerminal(w)` | `luned/src/flows/mod.rs` `Actor::spawn_open_terminal` → `luned/src/layouts.rs` `OpenNamedTerminal`, `open_named_terminal` |
-| `FlowsHandleOpenWorkerDone(w)` | `luned/src/flows/mod.rs` `handle_worker_done`, `abandoned`; `domain/src/flows.rs` `on_view_opened`, `on_abandoned_view_opened` |
-| `StepViewExits(v)` | `lune-mux` process exit → `luned/src/layouts.rs` `heard_listed`, `step_running` |
-| `ControlPause` | `luned/src/flows/mod.rs` `Actor::control_flow`; `domain/src/flows.rs` `FlowRun::on_pause`, `running_headless_view` |
-| `ControlResume` | `Actor::control_flow` (its `step_running` guard); `domain/src/flows.rs` `resume_from_pause` (`Resumes::Restart`) |
-| `ControlTakeOver` | `domain/src/flows.rs` `on_take_over`; `luned/src/flows/mod.rs` `open_take_over` |
-| `TakeOverWorkerReady(tw)` | `luned/src/flows/mod.rs` `take_over`, its `StepRunning` poll loop |
-| `TakeOverWorkerOpen(tw)` | `luned/src/flows/mod.rs` `take_over`, its `OpenNamedTerminal` |
-| `ControlAbort` | `domain/src/flows.rs` `FlowRun::control`, `FlowRegistry::control` |
+| `LayoutsAddsWorktree`, `LayoutsDropsWorktree`, `LayoutsChangesElsewhere` | any change to the projects → `luned/src/projects/file.rs` `Store::tell` sends `core::Command::Projects { projects, revision }` |
+| `CoreHearsProjects`, `CoreTellsFlows` | `luned/src/core.rs` `Command::Projects`; `notify_flows` tries to send the latest revision until `told_revision` has it |
+| `DaemonReadsFolder(mode)`, `DaemonSendsStart` | `luned/src/daemon.rs` `start_flow`: `worktree_folder` answers `Rooted { dir, project, revision }`, then `flows::Command::Start` carries it |
+| `FlowsHearsWorktrees` | `luned/src/flows/mod.rs` `handle_command` (`WorktreesKnown`) → `luned/src/flows/worktrees.rs` `Worktrees::known_at`; `domain/src/flows.rs` `retain_worktrees` |
+| `FlowsHearsStart` | `luned/src/flows/mod.rs` `start_flow_on_terms` → `check_start` → `Worktrees::saw` |
+| `WorkerOpensTerminal(w)`, `WorkerFailsToOpen(w)` | `luned/src/flows/mod.rs` `spawn_open_terminal`'s thread → `luned/src/layouts.rs` `OpenShipStep` or `OpenNamedTerminal`; `replace` closes the view it `replaces` |
+| `FlowsHearsOpened(w)`, `FlowsHearsUnopened(w)` | `luned/src/flows/mod.rs` `handle_worker_done`, `abandoned`; `domain/src/flows.rs` `on_view_opened`, `late_view_opened`, `pause_opening_step` |
+| `StepExits(v)` | the step's process ends, on its own or by its stop file → `luned/src/layouts.rs` `heard_listed`, `step_running` |
+| `ControlPause` | `domain/src/flows.rs` `FlowRun::on_pause` |
+| `ControlReopen` | Resume from `Resumes::Restart` (`resume_from_pause` → `enter_stage`) and RetryStep, both behind `luned/src/flows/mod.rs` `busy_wait` |
+| `ControlResumeWaiting` | Resume from `StoppedResumes::WaitInteractive` |
+| `ControlTakeOverRunning` | `domain/src/flows.rs` `on_take_over` → `StoppingForTakeOver`; `luned/src/flows/mod.rs` starts the `flow-takeover` thread |
+| `ControlTakeOverPaused` | TakeOver from Paused: `luned/src/flows/mod.rs` `open_take_over`, or a focus of the view it holds |
+| `ControlAbort` | `domain/src/flows.rs` `FlowRegistry::control` |
+| `TakeOverWorkerHearsEnd(t)`, `TakeOverWorkerGivesUp(t)` | `luned/src/flows/mod.rs` `wait_for_step_end` reports `StepEnded` or `TakeOverFailed` |
+| `FlowsHearsStepEnded(t)`, `FlowsHearsTakeOverFailed(t)` | `handle_worker_done` for the current generation, `abandoned` for an older one |
 
 Invariants:
 
-- `AtMostOneActiveAgent`: at most one step terminal (unattended or interactive) runs in the worktree at a time. No
-  take-over terminal opens after its generation was superseded (`opened_stale`).
-- `NoOrphanedViewAfterAbort`: once the user aborted and every worker has finished, no step view the flow opened is still
-  open.
-- `StartedFlowSurvivesCoreSync`: a started flow on a worktree that `layouts` still holds, and that nobody aborted, is not
-  dropped from `flows`' registry.
+- `AtMostOneActiveAgent`: at most one unattended step runs in the worktree, and at most one agent that isn't already on
+  its way out. No take-over opens after its generation was superseded (`openedStale`).
+- `NoOrphanedStepView`: once every opener has been heard, the only step view still open is the flow's.
+- `StartedFlowSurvivesCoreSync`: a started flow on a worktree that `layouts` still holds, and that nobody aborted, is
+  not dropped from `flows`' registry.
+- `NoFlowOutlivesItsWorktree`: once `flows` has heard everything `layouts` and `core` had to say, a worktree that went
+  has no flow.
 
-Bounds: `MaxViews = 3` terminals in total; at most 2 messages in each queue; `flowGen < 5`; at most 2 take-over
-workers; a single `Start` (`flowRun = "unstarted"`), so no restart after an abort or a wipe. Workers are sets of records, so
-identical workers merge into one. Safety only: no fairness, and `CHECK_DEADLOCK FALSE`.
+**A window the code has on purpose.** Only unattended openers are tracked (#937), so Pause then Resume, or Abort then
+Start, before an interactive opener reports can leave two interactive agents open. The older one closes as soon as its
+report is heard. `Leaves` is that exemption: a view an opener is about to replace, or one whose opener was superseded
+and hasn't been heard. Without it `AtMostOneActiveAgent` breaks.
 
-Where the model differs from the code at `34e4026`:
+Bounds: `MaxViews = 3` terminals, `MaxRevision = 2` changes to the projects, `MaxStarts = 2`, `MaxGeneration = 4`, at
+most 2 messages on the flows channel. With 3 views, 3 revisions and 5 generations it also holds, over 7.8 million states
+and half a minute, so CI runs the smaller one. Safety only: no fairness, and `CHECK_DEADLOCK FALSE`.
 
-- `CoreNotifyWorktrees` can resend the same stale snapshot. `notify_flows` sends only a snapshot that differs from the
-  last one (`told_worktrees`).
-- `Start` and `WorktreesKnown` share the flows channel, so a stale snapshot queued *before* `Start` does no harm. The
-  #927 race needs `core` to send the stale snapshot after `Start` is queued. The model's two queues allow both orders.
-- `ControlTakeOver` can fire from a running step whose view hasn't opened yet. The code offers TakeOver only once
-  `resume_session()` or `active_view()` is set, so this is an over-approximation. TakeOver from Paused, which the code
-  allows, isn't modelled.
-- `ControlResume` always restarts an unattended step. The code restarts in the flow's own mode, so an interactive flow
-  goes back through `OpenInteractiveStage`. The model closes the old view at Resume; the code closes it when the new
-  terminal opens.
-- Nothing removes `w`, so every `WorktreesKnown` without it is stale, and `IgnoreStaleWorktrees` ignores every one.
-  #927's fix compares revisions, which the model has none of. The passing config can't tell that fix from one that
-  never drops a flow, nor catch a fix that keeps a flow whose worktree really went.
-- A take-over terminal is `running_takeover`, which `ActiveStepViews` doesn't count, so without
-  `BindTakeOverToGeneration` only `AtMostOneActiveAgent`'s `opened_stale` clause breaks. That trace shows a superseded
-  take-over can open, not that it then runs beside a step.
-- Not modelled: Pause from `WaitingInteractive`, the take-over poll's 10 s give-up, its `FocusView` branch, the `taken_over`
-  view that Abort keeps, step success and stage advance, `ViewOpenFailed`, and daemon restarts.
+Where the model differs from the code at `786df628`:
+
+- A worktree's id is drawn at random and never given again, so the model's worktree doesn't come back.
+- `StepExits` may happen at any time, or never. In the code a step told to stop reads its stop file, which only makes
+  the exit more likely, so the model has no stop file.
+- `ControlReopen` stands for every control that opens the step again, from any phase that allows one of them.
+- A failed opener always closes the view it replaces. In `spawn_open_terminal` one path doesn't: a `StepOrder` too long
+  to be written.
+- Not modelled: step success and stage advance, the landing phases and their openers, `network_retry_in_flight`, a
+  merged flow still removing its worktree, `handle_mux_replaced`, Antigravity's sign-in, and daemon restarts.
 
 ## MuxReconcile
 
-Two `lune-mux` instances, M1 (generation 1) and M2 (generation 2), and two views. M1 starts out holding `v1`, which
-`layouts` knows as `Heard::Seen`, and `owns` watches M1. M1 then empties or crashes while `layouts` opens `v2`.
+Two `lune-mux` instances, 1 and 2, and two views. Mux 1 starts out holding `v1`, which `layouts` knows as `Heard::Seen`,
+and `owns` watches it. Its terminals may end, it may empty or crash, and `layouts` opens `v2` and restores what it lost.
 
 | Guard | Issue | Breaks without it |
 |---|---|---|
-| `KeepMadeOnEnd` | #931: `Command::Emptied` and `Command::Crashed` keep `Heard::Made(made)` entries with `made >= since` (as `Command::Unreached` does) instead of `known.clear()` | `LiveMadeNotWiped` |
-| `AlwaysWakeOwns` | #931: `layouts::made` always sends on the `follower` channel, not only when no entry is `Heard::Seen` | `NoMissedOwnsWake` |
-| `ReapTimedOutSpawn` | #932: `lune-mux` closes a terminal whose `NewTerminal` caller gave up, instead of placing it | `NoOrphanedMuxTerminal` |
+| `KeepMadeOnEnd` | #931: `Emptied`, `Crashed` and `Unreached` keep the terminals made since `owns` began that watch | `LiveMadeNotWiped` |
+| `DropMadeBeforeWatch` | #931: they drop those made before it, and a listing takes them as seen, so it ends those it doesn't hold | `NoDeadTerminalStaysKnown` |
+| `AlwaysWakeOwns` | #931: `layouts::made` always wakes `owns`, not only when no terminal is `Heard::Seen` | `NoMissedOwnsWake` |
+| `ReapTimedOutSpawn` | #932: `lune-mux` closes or never places a terminal whose `NewTerminal` caller gave up | `NoOrphanedMuxTerminal` |
 | `CloseUnheldMade` | #958: when `layouts` hears a terminal made for a view that left the store while it waited, it closes that terminal in `lune-mux` | `NoOrphanedMuxTerminal` |
+| `EndMadeNeverListed` | #1655, **not in the code yet**: a listing says up to which terminal `lune-mux` had placed, and ends one placed by then that it doesn't hold | `NoDeadTerminalStaysKnown` |
 
 | Action | Rust |
 |---|---|
-| `Mux1Empties` | `mux/src/mux.rs` `Model::close` → `Model::end_if_empty`; `mux/src/serve.rs` `serve` unbinds `mux.sock` and drops the claim |
-| `Mux1Crashes` | process death, or `mux/src/mux.rs` `Model::end_unreached` |
-| `OwnsHearsEmptied` | `luned/src/owns.rs` `follow` hears `Ending::Emptied`, sends `layouts::Command::Emptied { since }`, sleeps on `woken` |
-| `OwnsHearsCrashed` | `luned/src/owns.rs` `follow` hears Lost/Incompatible/an error, sends `layouts::Command::Crashed`, sleeps |
-| `LayoutsAskV2` | `luned/src/layouts.rs` `Change::Open` into the store, then `Layouts::spawned` hands `Call::Make` to the `layouts mux` thread (`luned/src/layouts/calls.rs`) and awaits `OnMade::Open` in `Awaiting::making` |
-| `MuxMakesV2` | the `layouts mux` thread runs `luned/src/mux/own/server.rs` `Terminals::made` (`on_started`) and sends `Answer::Made` with the time it was answered |
-| `MuxTimesOutV2` | `luned/src/mux/own/server.rs` `matched` wraps the call in `Within(ANSWER)`; `mux/src/serve.rs` `new_terminal`'s `spawn_blocking` keeps running |
-| `MuxFinishPendingSpawn(p)` | `mux/src/mux.rs` `Reserved::start` → `Model::place` |
-| `LayoutsHearsMadeV2` | `luned/src/layouts.rs` `Layouts::answered` → `heard_made` → `Layouts::made`, or `reap` when the store holds the view no more |
-| `LayoutsHearsUnmadeV2` | `Layouts::opened` rolls back with `Layouts::unopened` (`Change::Unopen`) |
-| `LayoutsDropsV2` | any change that takes the view out of the store while its make is out, such as the projects file read again; a close asked of `layouts` instead queues `Call::Close` (or `Call::Shut` for a worktree or project) behind the make |
-| `MuxReapsV2` | the `layouts mux` thread runs `Terminals::closed` for `Call::Reap` |
-| `LayoutsHandleOwnsMsg` | `luned/src/layouts.rs` `Command::Emptied` (`heard_listed` with nothing listed) and `Command::Crashed` (`crashed`) |
+| `Mux1LosesTerminal(v)` | `mux/src/mux.rs` `Mux::ended` or `Mux::lost` → `Model::close_placed`; the last one leaves `Model::Ended(Ending::Emptied)` |
+| `Mux1Crashes` | process death, or `Model::end_unreached` |
+| `OwnsHearsListing` | `mux/src/serve.rs` `watch` streams the latest listing → `luned/src/mux/own/server.rs` `followed` → `luned/src/owns.rs` sends `layouts::Command::Listed` |
+| `OwnsHearsEnd` | `luned/src/owns.rs` `follow` sends `Emptied { since }` for `Followed::Emptied`, and `Crashed { since }` for `Lost`, `Incompatible` and errors |
+| `OwnsWakes` | `woken.recv_timeout` in `follow`, then the next round with a new `since`; with no mux to reach, `Unreached { since }` |
+| `LayoutsOpens(v)` | `luned/src/layouts.rs` `Change::Open` into the store, then `Call::Make` to the `layouts mux` thread (`luned/src/layouts/calls.rs`) |
+| `LayoutsRestores(v)` | `restore_begin` → `Call::Tags` → `adopt` for one still live, `remade` for one that isn't |
+| `MuxMakes` | `luned/src/mux/own/server.rs` `made_in_worktree` (`on_started`), answered as `Answer::Made { at }` |
+| `MuxTimesOut` | `Server::make` passes its `MADE` deadline, and `mux/src/mux.rs` `Asker` is dropped |
+| `MuxFinishesTimedOutSpawn(p)` | `Reserved::start` → `Model::place`, which refuses a `Slot::Abandoned` |
+| `LayoutsHearsMade` | `luned/src/layouts.rs` `heard_made` → `made`, as `Heard::Seen` if the last listing holds its key, or `reap` |
+| `LayoutsHearsUnmade` | `unopened` for an open; a restore keeps the view and tries again |
+| `LayoutsDropsViewBeingMade` | any change that takes the view out of the store while its make is out, such as the projects file read again |
+| `MuxReaps` | the `layouts mux` thread runs `Terminals::closed` for `Call::Reap` |
+| `LayoutsHearsOwns` | `Command::Listed` and `Command::Emptied` (`heard_listed`), `Command::Crashed` and `Command::Unreached` |
 
 Invariants:
 
-- `LiveMadeNotWiped`: a view in the store that is live in the current `lune-mux` stays in `layouts.known`, or its
-  `Answer::Made` has yet to be heard.
+- `LiveMadeNotWiped`: a view in the store that is live in the current `lune-mux` is known there, or its `Answer::Made`
+  has yet to be heard.
 - `NoOrphanedMuxTerminal`: every terminal live in the current `lune-mux` belongs to a view in the store, or its
   `Answer::Made` has yet to be heard, or its close is out.
-- `NoMissedOwnsWake`: while `owns` sleeps after M1 ended and `v2` is live in M2, a wake is waiting for it.
+- `NoMissedOwnsWake`: while `owns` sleeps and a terminal known to `layouts` is live in mux 2, a wake is waiting for it.
+- `NoDeadTerminalStaysKnown`: once `owns` has told `layouts` the latest listing of the running `lune-mux`, `layouts`
+  knows no terminal that isn't live in it.
 
-Bounds: `Views = {"v1", "v2"}`; the clock runs 1..5; at most 2 messages from `owns` to `layouts`; `owns` subscribed at
-`since = 0`; only `v2` is opened, one make or reap at a time.
+**The race still open (#1655).** A shell's terminal is closed by `lune-mux` as soon as the shell exits. If that happens
+before `layouts` hears the make's answer, the listings that held it were left to that answer (#992), or were never sent,
+as the watch only sends the latest. The answer then takes the terminal in as `Heard::Made`, later than the watch's
+`since`, so no listing of that watch ends it: it stays in its layout, dead, until `owns` begins another watch or the
+user closes it. `dev verify MuxReconcile.EndMadeNeverListed` prints the shortest way there. A command's terminal isn't
+affected, as `lune-mux` goes on listing it once it has ended.
 
-Since #958, `layouts` makes a terminal in two steps: it asks the `layouts mux` thread and goes on serving clients, and
-it hears the answer later as a message. `calling`, `madeAnswer` and `reaping` are that call, its answer and the close of
-a terminal no view holds.
+Bounds: `Views = {"v1", "v2"}`; the clock runs 1..7; at most 2 messages from `owns` to `layouts`; one make or reap at a
+time. A third view and a clock of 9 also hold.
 
-Where the model differs from the code at `34e4026`:
+Where the model differs from the code at `786df628`:
 
-- `Command::Crashed` has no `since` today. `KeepMadeOnEnd` gives it the one `owns` subscribed with, as #931 proposes. A
-  crash seen while connecting has no natural `since`, and the fix will have to choose one.
-- No recovery is modelled: no `Listed` from M2, no `restore_begin`, no `owns` reconnect. In the code the next `Listed`, or
-  the restore that re-adopts by tag, puts a wiped `v2` back. So #931's wipe is a window (`tell_core` reports it lost, and
-  `step_running` says false), not the permanent loss the model shows.
-- `ownsWoken` is a latch that nothing consumes. The socket-folder watcher also feeds `wake_owns` when M2 binds
-  `mux.sock`, so the missed wake hurts only when that watcher is absent or has failed.
-- With `since = 0`, every `Heard::Made` entry is made at or after `since`, so `KeepMadeOnEnd` keeps all of them and
-  never compares. No invariant asks that a kept entry is still live, so a `v2` made in M1 that died with it stays
-  known, and the passing config says nothing about what #931's fix does with such an entry.
-- `Mux1Empties` can fire while `v2` is live in M1, which the code can't reach. It's harmless to the invariants.
-- The model's store is always kept. In the code the store can go unkept for good, when another writer changed the
-  projects file; `heard_made` then reaps the terminal it hears made (`Holding::Unkept`), as it does when the view left
-  the store, so the `ELSE` branch of `LayoutsHearsMadeV2` stands for both.
-- The `layouts mux` thread runs its calls one at a time, in order. The model has no `Call::Close` or `Call::Shut` of a
-  view being made, so it doesn't show that such a close finds the terminal the make before it left, nor that
-  `heard_listed` leaves alone a terminal whose close is out.
-- `OwnsHearsEmptied` can follow `Mux1Crashes`, as both leave the same state and the model doesn't record how M1 ended.
-  `lune-mux` sends `Ending::Emptied` only from `Model::end_if_empty`, so the code can't reach that order. It only adds
-  behaviours, so the passing config still proves what it says, and the `KeepMadeOnEnd` trace takes the real order
-  (`Mux1Empties`).
+- Mux 2 never ends and never loses a terminal, so a second crash isn't modelled, nor `restore_attempts` giving one up.
+- `at` is when `lune-mux` placed the terminal. In the code it is when the `layouts mux` thread heard the answer, a
+  little later.
+- `owns` wakes only when told. The code also wakes on the socket folder's watcher and every `SWEEP`, so a missed wake
+  costs 2 s at most there.
+- `OwnsWakes` finds no mux at once. The code first tries 50 times, 20 ms apart, while `mux.sock` exists.
+- A restore of a terminal still live is one step, `Call::Tags` and its answer in one.
+- An answer already on its way when luned's `MADE` deadline passes is still lost: `lune-mux` counts it as answered, so
+  that terminal stays. After an open no view holds it, and it runs until it ends; after a restore the next round adopts
+  it by its tag. The model has no such answer.
+- Not modelled: `Followed::Ahead`, a listing not read whole, sleeping terminals, `Call::Close` and `Call::Shut`, and a
+  store that is no longer kept (`Holding::Unkept`, which reaps like a view that left).
 
 ## DaemonStartup
 
-luned 1 (build 2) serves at t = 0 and may hit its `ALONE` idle shutdown. Client `c1` (build 2) runs `reach` with a
-5 s `START` deadline. An external SIGTERM (`dev install`, a newer lune's `stop`, a manual kill) can kill a serving
-luned. Time moves in 1 s ticks, and only when no client or luned can act.
+luned 1 serves at t = 0. Once in a run it may end, by finding itself alone or by losing its socket, and once in a run a
+SIGTERM (`dev install`, a newer lune's `stop`, a manual kill) may end any luned, whose stopper may start another. A
+client runs `reach` with its `START` deadline. Time moves in 1 s ticks, and only when no client or luned must act first.
 
 | Guard | Issue | Breaks without it |
 |---|---|---|
-| `DropClaimBeforeDrain` | #933: luned drops its claim (`luned.lock`) when it unbinds `luned.sock`, before the `DRAIN` wait | `ClientNeverStarvedToTimeout` |
-| `ResetStoppedOnRetry` | #934: when lune's spawned luned dies of SIGTERM, `reach` goes back to `Starting::NotYet`, not `Starting::Stopped` | `ClientNeverStarvedToTimeout` |
+| `BoundDrain` | #933: a luned that ends waits `DRAIN` at most for its open streams before it exits and lets `luned.lock` go | `ClientNeverStarvedToTimeout` |
+| `ReplaceStoppedLuned` | #934: when the luned that lune started dies of SIGTERM, `reach` goes to `Starting::Replacing` and then starts another | `ClientNeverStarvedToTimeout` |
 
 | Action | Rust |
 |---|---|
-| `DaemonBeginDrain(d)` | `luned/src/daemon.rs` `stand` (the `ALONE` check) → `serve` runs `bound.unbind()`, then `timeout(DRAIN, drained)` while still holding `claim` |
-| `DaemonFinishDrain(d)` | `serve` returns and drops `claim`; `luned/src/bin/luned.rs` `main` returns |
-| `DaemonTryClaimAndBind(d)` | `luned/src/bin/luned.rs` `main` → `luned/src/daemon.rs` `Claim::take` (exits `ANOTHER_RUNS` = 3 when refused) → `serve` → `Claim::bind` |
-| `ExternalSigtermDaemon(d)` | no luned code: luned installs no SIGTERM handler |
-| `ClientStart(c)` | `lune/src/daemon.rs` `reach`, which sets its `START` deadline |
-| `ClientStep(c)` | `lune/src/daemon.rs` `reach`'s loop: `probe`, the `Starting` match, `luned/src/folder.rs` `held`, `start`, the deadline check |
-| `Tick` | the `Instant` deadline and `wait_for_event` in `reach` |
+| `DaemonIsAlone` | `luned/src/daemon.rs` `stand` (`ALONE`) → `serve` unbinds and drains, still holding its claim |
+| `DaemonLosesSocket`, `DaemonNoticesSocketGone(d)` | `luned.sock` is removed or taken over; `stand` finds `Found::Lost` at its next `SWEEP` |
+| `DaemonFinishesDrain(d)` | `timeout(DRAIN, drained)` ends; `luned/src/bin/luned.rs` `main` returns, and its locks go |
+| `DaemonClaims(d)` | `main` → `Claim::take`, which exits `ANOTHER_RUNS` = 3 when refused |
+| `DaemonListens(d)` | `projects::take`, then `serve` → `Claim::bind`, within `LISTENS_WITHIN` |
+| `ExternalSigterm(d)`, `StopperStartsAnother` | no luned code: luned installs no SIGTERM handler, and its stopper starts its own |
+| `ClientStarts`, `ClientReaches`, `ClientGivesUp` | `lune/src/daemon.rs` `reach`: the deadline, `probe`, and the check of the deadline |
+| `ClientSpawns` | `Starting::NotYet` with `folder::claimed` not `Held` → `start` |
+| `ClientHearsChildEnd`, `ClientReplacesStopped` | `daemon.child.try_wait()`: `ANOTHER_RUNS` → `NotYet`; SIGTERM → `Replacing` → `NotYet` |
+| `Tick` | `wait_for_event` in `reach`, `SWEEP` and the timeouts above |
 
-The constants match the code: `START` = 5 s (`lune/src/daemon.rs`), `DRAIN` = `client::ANSWER` = 5 s,
-`ALONE` = 30 s, `ANOTHER_RUNS` = 3.
+The constants match the code: `START` = 15 s (`lune/src/daemon.rs`), and `DRAIN` = 2 s, `SWEEP` = 2 s and
+`LISTENS_WITHIN` = 3 s (`luned/src/daemon.rs`).
 
 Invariant:
 
-- `ClientNeverStarvedToTimeout`: `c1` never fails its 5 s deadline because a draining luned still held `luned.lock`, or
-  because its own luned was stopped and `reach` stopped trying.
+- `ClientNeverStarvedToTimeout`: the client never passes its `START` deadline because a luned that ended still held
+  `luned.lock`, or because the one it started was stopped and `reach` stopped trying.
 
-Bounds: luneds 1..3; a clock of 0..6; one drain (luned 1 at t = 0); at most one external SIGTERM in a run, to luned 1
-or 2; one client, `c1`.
+Bounds: 4 luneds, a clock of 0..18, one client. The model also holds with a `START` of 11 s and breaks at 10 s, where a
+lost socket, a drain and a stopped replacement add up to the whole deadline. So 15 s leaves 4 s to spare.
 
-Where the model differs from the code at `34e4026`:
+Where the model differs from the code at `786df628`:
 
-- The model's drain always lasts the full 5 s. In the code, `drained` ends as soon as the open connections close, so the
-  full 5 s happens only while a non-Watch stream stays open. The client starts on the same tick the drain does. Both of
-  these overstate how often #933 happens.
-- `DropClaimBeforeDrain` releases only `luned.lock`. A new luned also needs `projects.lock`, which `projects::take`
-  retries for 2 s and the draining luned holds until it exits. The real #933 fix must deal with that too, so the passing
-  config proves more than dropping the claim alone would deliver.
-- Not modelled: other exit codes, `Reached::Incompatible`, `START_SPAWNS_MAX` and `REACH_ATTEMPTS_MAX`, and SIGTERM to a
-  luned that is still starting.
-- #926's model also checked `AtMostOneServingDaemon`. It was dropped here because nothing in this model can break it:
-  `c1` reaches any serving luned before it would spawn one, so no single guard's removal produces two.
+- A luned that has its claim always listens within `LISTENS_WITHIN`. The code makes room for that time (its asserts keep
+  `HELD_WAIT_MAX` under it and `DRAIN + LISTENS_WITHIN` within `START`), but nothing stops a slower one.
+- `projects.lock` isn't modelled on its own. A luned holds it as long as `luned.lock`, so the next one, which claims
+  `luned.lock` first, finds both free.
+- `STOPPER_STARTS` (100 ms) is less than a tick, so `Replacing` ends within the same second.
+- Not modelled: other exit codes, `Reached::Incompatible`, `REACH_ATTEMPTS_MAX` and `START_SPAWNS_MAX` (32, far above
+  what 4 luneds reach).
+- #926's model also checked `AtMostOneServingDaemon`. It was dropped because the lock alone gives it: `TypeOK` says that
+  a luned that serves holds `luned.lock`, and one luned holds it.
