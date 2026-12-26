@@ -75,11 +75,6 @@ impl UsedPermille {
     pub const fn get(self) -> u16 {
         self.0
     }
-
-    #[must_use]
-    pub const fn tenths(self) -> u8 {
-        (self.0 % 10) as u8
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -583,7 +578,6 @@ mod tests {
 
         assert_eq!(UsedPermille::of_api(1000), Some(UsedPermille::FULL));
         assert_eq!(UsedPermille::of_api(1001), None);
-        assert_eq!(UsedPermille::try_new(19).unwrap().tenths(), 9);
     }
 
     #[test]
