@@ -68,7 +68,7 @@ use crate::{claude, log, shells};
 
 use calls::{
     Answer, Calls, CloseCall, Closed, MadeTerminal, MakeCall, ReapCall, RunsOwned, Shut, ShutCall,
-    SleepCall, TagsCall, Unclosed,
+    SleepCall, Slept, TagsCall, Unclosed,
 };
 use errands::{Errands, Unrun};
 use homes::{Homes, LookTimeout};
@@ -123,6 +123,10 @@ const CONTINUE_SHELL_GRACE: Duration = Duration::from_secs(15);
 const CONTINUE_WORKERS_MAX: usize = 8;
 
 const FOLDER_LOOK: Duration = Duration::from_secs(4);
+
+const SLEEP_ASKS_MAX: u32 = 20;
+
+const _: () = assert!(SLEEP_ASKS_MAX >= 1);
 
 const HOME_LOOK: LookTimeout = LookTimeout::of(projects::SPOT_ASKED);
 
@@ -1366,6 +1370,7 @@ struct PuttingToSleep {
     key: TerminalKey,
     asleep: Asleep,
     then: AfterSleep,
+    asks_left: u32,
 }
 
 #[derive(Default)]
@@ -2379,7 +2384,7 @@ impl Layouts {
             Answer::Slept(call, slept) => {
                 let putting = self.awaiting.sleeping.remove(&call);
                 let putting = putting.expect("lune-mux sleeps a terminal being put to sleep");
-                self.slept_terminal(putting, slept);
+                self.heard_slept(putting, slept);
             }
             Answer::Tags(call, tags) => {
                 let looking = self.awaiting.looking.take();
@@ -8327,35 +8332,45 @@ impl Layouts {
             topic,
             since,
         };
-        let call = self
-            .calls
-            .sleep(key)
-            .expect("calls.room() was checked before issuing sleep call");
         self.remove_known(terminal);
         self.resume_synth.remove(terminal);
         self.idle_tracker.remove(terminal);
         assert!(!self.known.contains_key(&terminal));
-        assert!(
-            self.awaiting
-                .sleeping
-                .insert(
-                    call,
-                    PuttingToSleep {
-                        terminal,
-                        key,
-                        asleep,
-                        then: AfterSleep::StayAsleep,
-                    },
-                )
-                .is_none(),
-            "each sleep call is awaited once"
-        );
-        self.awaited();
+        self.ask_to_sleep(PuttingToSleep {
+            terminal,
+            key,
+            asleep,
+            then: AfterSleep::StayAsleep,
+            asks_left: SLEEP_ASKS_MAX - 1,
+        });
         log::say(&format!(
             "terminal {terminal}: putting {} agent to sleep",
             harness.program()
         ));
         Ok(())
+    }
+
+    fn ask_to_sleep(&mut self, putting: PuttingToSleep) {
+        let call = self.calls.sleep(putting.key);
+        let call = call.expect("a sleep has room for its call");
+        let awaited = self.awaiting.sleeping.insert(call, putting);
+        assert!(awaited.is_none(), "each sleep call is awaited once");
+        self.awaited();
+    }
+
+    fn heard_slept(&mut self, putting: PuttingToSleep, slept: Slept) {
+        assert!(self.calls.room(), "an answer frees the room its sleep took");
+        match slept {
+            Slept::Stopped => self.slept_terminal(putting, Ok(())),
+            Slept::Refused(why) => self.slept_terminal(putting, Err(why)),
+            Slept::InDoubt(why) => match putting.asks_left.checked_sub(1) {
+                Some(asks_left) => self.ask_to_sleep(PuttingToSleep {
+                    asks_left,
+                    ..putting
+                }),
+                None => self.slept_terminal(putting, Err(why)),
+            },
+        }
     }
 
     fn slept_terminal(&mut self, putting: PuttingToSleep, slept: Result<(), String>) {
@@ -8364,6 +8379,7 @@ impl Layouts {
             key,
             asleep,
             then,
+            asks_left: _,
         } = putting;
         if slept.is_ok() {
             self.slept.insert(key);
@@ -11040,6 +11056,7 @@ mod tests {
                 key,
                 asleep: asleep.clone(),
                 then: AfterSleep::StayAsleep,
+                asks_left: 0,
             },
         );
         assert_eq!(
@@ -12383,6 +12400,7 @@ mod tests {
                 key,
                 asleep: asleep.clone(),
                 then: AfterSleep::StayAsleep,
+                asks_left: 0,
             },
         );
         layouts.heard_listed(TerminalsListed {
@@ -12449,6 +12467,52 @@ mod tests {
     }
 
     #[test]
+    fn a_sleep_lune_mux_may_still_carry_out_is_asked_for_again_until_it_is_known() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _, view) = sleeping_worktree(scratch.path());
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        let projects = layouts.kept().unwrap();
+        let terminal = projects.holding_terminal(view).unwrap().1.id();
+        let asleep = layouts.sleep_store.get(view).unwrap().clone();
+        layouts.sleep_store.remove(view).unwrap();
+        let key = TerminalKey {
+            id: NonZeroU32::new(7).unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        let putting = |asks_left| PuttingToSleep {
+            terminal,
+            key,
+            asleep: asleep.clone(),
+            then: AfterSleep::StayAsleep,
+            asks_left,
+        };
+        let in_doubt = || Slept::InDoubt("no answer in 1.5s".to_owned());
+
+        layouts.heard_slept(putting(2), in_doubt());
+        assert_eq!(layouts.calls.out(), 1, "lune-mux is asked again");
+        let (_, again) = layouts.awaiting.sleeping.pop_first().unwrap();
+        assert_eq!((again.terminal, again.key), (terminal, key));
+        assert_eq!(again.asks_left, 1);
+        assert!(!layouts.sleep_store.contains(view));
+
+        layouts.heard_slept(again, in_doubt());
+        let (_, last) = layouts.awaiting.sleeping.pop_first().unwrap();
+        assert_eq!(last.asks_left, 0);
+        layouts.heard_slept(last, in_doubt());
+        assert_eq!(layouts.calls.out(), 2, "lune-mux is not asked forever");
+        assert!(layouts.awaiting.sleeping.is_empty());
+        assert!(!layouts.sleep_store.contains(view));
+
+        layouts.heard_slept(putting(2), Slept::Refused("not now".to_owned()));
+        assert_eq!(layouts.calls.out(), 2, "a refusal is not asked again");
+        assert!(!layouts.sleep_store.contains(view));
+
+        layouts.heard_slept(putting(1), Slept::Stopped);
+        assert!(layouts.sleep_store.contains(view));
+    }
+
+    #[test]
     fn a_listing_from_before_a_sleep_neither_wakes_nor_closes_the_sleeping_view() {
         let scratch = tempfile::tempdir().unwrap();
         let (mut layouts, _, view) = sleeping_worktree(scratch.path());
@@ -12482,6 +12546,7 @@ mod tests {
             key: slept,
             asleep,
             then: AfterSleep::StayAsleep,
+            asks_left: 0,
         };
 
         layouts.heard_listed(listing(&[slept]));

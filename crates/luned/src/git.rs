@@ -9346,21 +9346,7 @@ mod tests {
         let _ = watches.take_heard();
     }
 
-    fn wait_heard_tree(
-        what: &str,
-        watches: &Watches,
-        woken: &mpsc::Receiver<()>,
-        tree: &TreeWatch,
-    ) {
-        if watches.take_heard().contains_tree(tree) {
-            return;
-        }
-        let () = lune_waits::Patience::begun().heard_first(what, woken, |()| {
-            watches.take_heard().contains_tree(tree).then_some(())
-        });
-    }
-
-    fn wait_dir_tree(
+    fn make_until_heard_dir(
         what: &str,
         watches: &Watches,
         woken: &mpsc::Receiver<()>,
@@ -9373,13 +9359,36 @@ mod tests {
             Dirs::Under(paths) => paths.paths().contains(&target),
             Dirs::None => false,
         };
-        if saw() {
-            let _ = watches.take_heard();
-            return;
-        }
-        let () = lune_waits::Patience::begun().heard_first(what, woken, |()| {
-            let _ = watches.take_heard();
-            saw().then_some(())
+        fs::create_dir(dir.as_path()).unwrap();
+        let mut woke = false;
+        let mut heard = false;
+        lune_waits::eventually_told(
+            what,
+            || crate::watch::make_again(dir.as_path()),
+            || {
+                woke |= woken.try_recv().is_ok();
+                heard |= saw();
+                (woke && heard).then_some(())
+            },
+        );
+        let _ = watches.take_heard();
+    }
+
+    fn write_heard_by_tree(
+        what: &str,
+        watches: &Watches,
+        woken: &mpsc::Receiver<()>,
+        tree: &TreeWatch,
+        file: &AbsPath,
+    ) {
+        let write = || fs::write(file.as_path(), "written\n").unwrap();
+        write();
+        let mut woke = false;
+        let mut heard = false;
+        lune_waits::eventually_told(what, write, || {
+            woke |= woken.try_recv().is_ok();
+            heard |= watches.take_heard().contains_tree(tree);
+            (woke && heard).then_some(())
         });
     }
 
@@ -10197,12 +10206,12 @@ mod tests {
                     "change {change} was made before the stream restarted, which may have lost it"
                 );
             } else {
-                wait_heard_tree(
-                    &format!("change {change} is heard"),
-                    &watches,
-                    &woken,
-                    &still_watch,
-                );
+                lune_waits::eventually(&format!("change {change} is heard"), || {
+                    watches
+                        .take_heard()
+                        .contains_tree(&still_watch)
+                        .then_some(())
+                });
             }
         }
         watches.remove_tree(moving_watch).unwrap();
@@ -10391,12 +10400,12 @@ mod tests {
         );
         clear_heard(&watches, &woken);
 
-        fs::write(child.join("probe").as_path(), "changed\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "the restored descendant watch hears an edit",
             &watches,
             &woken,
             &survivor,
+            &child.join("probe"),
         );
 
         watches.remove_tree(survivor).unwrap();
@@ -10718,12 +10727,12 @@ mod tests {
         );
         clear_heard(&watches, &woken);
 
-        fs::write(child.join("probe").as_path(), "after\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "rescanned survivor hears edits after recovery",
             &watches,
             &woken,
             &survivor,
+            &child.join("probe"),
         );
 
         watches.remove_tree(caller).unwrap();
@@ -10777,21 +10786,21 @@ mod tests {
         );
         clear_heard(&watches, &woken);
 
-        fs::write(first_dir.join("probe").as_path(), "a\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "first survivor hears edit after rebuild",
             &watches,
             &woken,
             &first,
+            &first_dir.join("probe"),
         );
 
         clear_heard(&watches, &woken);
-        fs::write(second_dir.join("probe").as_path(), "b\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "second survivor hears edit after rebuild",
             &watches,
             &woken,
             &second,
+            &second_dir.join("probe"),
         );
 
         watches.remove_tree(third).unwrap();
@@ -11122,8 +11131,7 @@ mod tests {
         let _ = watches.take_dirs(&tree);
 
         let feat = heads.join("feat");
-        fs::create_dir(feat.as_path()).unwrap();
-        wait_dir_tree(
+        make_until_heard_dir(
             "recursive parent hears nested dir while child is watched",
             &watches,
             &woken,
@@ -11147,18 +11155,17 @@ mod tests {
         );
         clear_heard(&watches, &woken);
 
-        fs::write(heads.join("main").as_path(), "def\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "recursive parent still hears heads after child removed",
             &watches,
             &woken,
             &tree,
+            &heads.join("main"),
         );
 
         let _ = watches.take_dirs(&tree);
         let other = heads.join("other");
-        fs::create_dir(other.as_path()).unwrap();
-        wait_dir_tree(
+        make_until_heard_dir(
             "recursive parent hears new dir after child removed",
             &watches,
             &woken,
@@ -11194,12 +11201,12 @@ mod tests {
         watches.remove_outside(first_outside).synced.unwrap();
         clear_heard(&watches, &woken);
 
-        fs::write(heads.join("after").as_path(), "xyz\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "recursive parent survives pre-existing child removal",
             &watches,
             &woken,
             &second_tree,
+            &heads.join("after"),
         );
 
         watches.remove_tree(second_tree).unwrap();
@@ -11241,8 +11248,7 @@ mod tests {
             )
             .unwrap();
         let settled = inner.join("settled");
-        fs::create_dir(settled.as_path()).unwrap();
-        wait_dir_tree(
+        make_until_heard_dir(
             "the watchers hear every folder made before the move",
             &watches,
             &woken,
@@ -11281,10 +11287,15 @@ mod tests {
         let mut heard_inner = watches.take_heard().contains_tree(&inner_tree);
         let mut recorded_dirs = !matches!(watches.take_dirs(&inner_tree), Dirs::None);
         if !(heard_inner && recorded_dirs) {
-            let () = lune_waits::Patience::begun().heard_first(
+            lune_waits::eventually_told(
                 "swapping parent folder notifies nested watchers",
-                &woken,
-                |()| {
+                || {
+                    fs::rename(sub.as_path(), replacement.as_path()).unwrap();
+                    fs::rename(moved_out.as_path(), sub.as_path()).unwrap();
+                    fs::rename(sub.as_path(), moved_out.as_path()).unwrap();
+                    fs::rename(replacement.as_path(), sub.as_path()).unwrap();
+                },
+                || {
                     heard_inner |= watches.take_heard().contains_tree(&inner_tree);
                     recorded_dirs |= !matches!(watches.take_dirs(&inner_tree), Dirs::None);
                     (heard_inner && recorded_dirs).then_some(())
@@ -11301,12 +11312,12 @@ mod tests {
             .unwrap();
         clear_heard(&watches, &woken);
 
-        fs::write(inner.join("probe").as_path(), "after swap\n").unwrap();
-        wait_heard_tree(
+        write_heard_by_tree(
             "refreshed nested tree hears edits on new inode",
             &watches,
             &woken,
             &inner_tree,
+            &inner.join("probe"),
         );
 
         watches.remove_outside(plain_outside).synced.unwrap();
@@ -13135,10 +13146,52 @@ mod tests {
     }
 
     fn land_all(follow: &mut super::Follow, core: &mpsc::SyncSender<crate::core::Command>) {
-        lune_waits::eventually("every git status in flight lands", || {
+        lune_waits::eventually("every git answer on its way lands", || {
             assert!(follow.land(core));
-            follow.flights.is_empty().then_some(())
+            (follow.flights.is_empty() && follow.verifying.is_empty()).then_some(())
         });
+    }
+
+    fn land_all_until_swept(
+        follow: &mut super::Follow,
+        core: &mpsc::SyncSender<crate::core::Command>,
+        quiet: &mpsc::Receiver<()>,
+    ) {
+        lune_waits::eventually("each worktree waits for the sweep", || {
+            follow.hear();
+            assert!(follow.land(core));
+            let hour = Duration::from_hours(1);
+            assert!(follow.dispatch(quiet, hour).unwrap().is_empty());
+            let mut asked = follow.asked.values();
+            let swept = asked.all(|was| was.next == super::Next::Swept);
+            (swept && follow.flights.is_empty() && follow.verifying.is_empty()).then_some(())
+        });
+    }
+
+    fn next_status(
+        what: &str,
+        follow: &mut super::Follow,
+        core: &mpsc::SyncSender<crate::core::Command>,
+    ) -> super::PoolAnswer {
+        let patience = lune_waits::Patience::begun();
+        loop {
+            let answer = patience.heard(what, &follow.pool.answers);
+            if matches!(answer, super::PoolAnswer::Status(_)) {
+                return answer;
+            }
+            assert!(follow.land_answer(answer, core));
+        }
+    }
+
+    fn heard_dir(follow: &super::Follow, tree: super::TreeId, dir: &AbsPath) -> bool {
+        match &locked(&follow.watches.routing).trees[&tree].dirs {
+            Dirs::None => false,
+            Dirs::Under(events) => events
+                .paths()
+                .iter()
+                .any(|path| path.as_path() == dir.as_path()),
+            Dirs::All => true,
+        }
     }
 
     struct RefusedWhileFull {
@@ -13239,17 +13292,8 @@ mod tests {
         follow.watches = Watches::made_by(RefusedWhileFull::made_while(&full), wake);
         follow.forget_stale(&dirs);
 
-        let quiet_until_swept = |follow: &mut super::Follow| {
-            lune_waits::eventually("each worktree waits for the sweep", || {
-                follow.hear();
-                assert!(follow.land(&core));
-                let hour = Duration::from_hours(1);
-                assert!(follow.dispatch(&quiet, hour).unwrap().is_empty());
-                let mut asked = follow.asked.values();
-                let swept = asked.all(|was| was.next == super::Next::Swept);
-                (swept && follow.flights.is_empty()).then_some(())
-            });
-        };
+        let quiet_until_swept =
+            |follow: &mut super::Follow| land_all_until_swept(follow, &core, &quiet);
         let sweep = |follow: &mut super::Follow| {
             for was in follow.asked.values_mut() {
                 was.last.as_mut().unwrap().took = Duration::ZERO;
@@ -13305,10 +13349,17 @@ mod tests {
         assert!(watched(&follow), "a refused watch takes the room there is");
         for (repo, branch) in [(&one, "heard-one"), (&two, "heard-two")] {
             switch(repo, branch);
-            lune_waits::eventually("a watched worktree is read as it changes", || {
-                quiet_until_swept(&mut follow);
-                (branch_in(&core, repo).as_deref() == Some(branch)).then_some(())
-            });
+            lune_waits::eventually_told(
+                "a watched worktree is read as it changes",
+                || {
+                    assert!(git(repo.as_path(), &["switch", "-q", "main"]));
+                    assert!(git(repo.as_path(), &["switch", "-q", branch]));
+                },
+                || {
+                    quiet_until_swept(&mut follow);
+                    (branch_in(&core, repo).as_deref() == Some(branch)).then_some(())
+                },
+            );
         }
 
         full.store(true, Ordering::SeqCst);
@@ -13514,8 +13565,7 @@ mod tests {
             was.last.as_mut().unwrap().took = Duration::ZERO;
         }
         assert!(follow.dispatch(&quiet, Duration::ZERO).unwrap().is_empty());
-        let status = lune_waits::Patience::begun().heard("steady status", &follow.pool.answers);
-        assert!(matches!(status, super::PoolAnswer::Status(_)));
+        let status = next_status("steady status", &mut follow, &core);
         assert!(git(root.as_path(), &["add", "extra/mod.rs"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "extra"]));
         assert!(follow.land_answer(status, &core));
@@ -13568,19 +13618,20 @@ mod tests {
         let sited = lune_waits::Patience::begun().heard("first siting", &follow.pool.answers);
         assert!(matches!(sited, super::PoolAnswer::Sited(_)));
         assert!(follow.land_answer(sited, &core));
-        let status = lune_waits::Patience::begun().heard("first status", &follow.pool.answers);
-        assert!(matches!(status, super::PoolAnswer::Status(_)));
+        let status = next_status("first status", &mut follow, &core);
 
         let tree_id = follow.trees[&root].watching.id().unwrap().id();
-        assert!(git(src.as_path(), &["init", "-q", "-b", "inner"]));
-        lune_waits::eventually("top watch hears src/.git", || {
-            follow
-                .watches
-                .take_heard()
-                .trees
-                .contains(&tree_id)
-                .then_some(())
-        });
+        let inner = src.join(".git");
+        let made = || assert!(git(src.as_path(), &["init", "-q", "-b", "inner"]));
+        made();
+        lune_waits::eventually_told(
+            "top watch hears src/.git",
+            || {
+                fs::remove_dir_all(inner.as_path()).unwrap();
+                made();
+            },
+            || heard_dir(&follow, tree_id, &inner).then_some(()),
+        );
 
         assert!(follow.land_answer(status, &core));
         assert!(follow.verifying.contains_key(&src_dir));
@@ -13702,14 +13753,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        land_all(&mut follow, &core);
+        land_all_until_swept(&mut follow, &core, &quiet);
 
         for was in follow.asked.values_mut() {
             was.last.as_mut().unwrap().took = Duration::ZERO;
         }
         assert!(follow.dispatch(&quiet, Duration::ZERO).unwrap().is_empty());
-        let status = lune_waits::Patience::begun().heard("swept status", &follow.pool.answers);
-        assert!(matches!(status, super::PoolAnswer::Status(_)));
+        let status = next_status("swept status", &mut follow, &core);
         let extra = root.join("extra");
         fs::create_dir_all(extra.as_path()).unwrap();
         fs::write(extra.join("mod.rs").as_path(), "extra\n").unwrap();
@@ -13765,26 +13815,34 @@ mod tests {
         );
         land_all(&mut follow, &core);
 
-        fs::remove_dir_all(src.as_path()).unwrap();
-        fs::create_dir(src.as_path()).unwrap();
-        let tree_id = follow.trees[&root].watching.id().unwrap().id();
-        lune_waits::eventually("the watch hears src made anew", || {
-            let routing = locked(&follow.watches.routing);
-            matches!(routing.trees[&tree_id].dirs, Dirs::Under(_)).then_some(())
+        let made_anew = || {
+            fs::remove_dir_all(src.as_path()).unwrap();
+            fs::create_dir(src.as_path()).unwrap();
+        };
+        let status = lune_waits::eventually("a status is read before src is watched", || {
+            let tree_id = follow.trees[&root].watching.id().unwrap().id();
+            made_anew();
+            lune_waits::eventually_told("the watch hears src made anew", made_anew, || {
+                heard_dir(&follow, tree_id, &src).then_some(())
+            });
+            follow.hear();
+            let was = follow.asked.get_mut(&root_dir).unwrap();
+            assert_eq!(was.why(), Some(super::Why::Heard));
+            was.last.as_mut().unwrap().took = Duration::ZERO;
+            assert!(
+                follow
+                    .dispatch(&quiet, Duration::from_hours(1))
+                    .unwrap()
+                    .is_empty()
+            );
+            let answer = lune_waits::Patience::begun().heard("git answers", &follow.pool.answers);
+            if matches!(answer, super::PoolAnswer::Status(_)) {
+                return Some(answer);
+            }
+            assert!(follow.land_answer(answer, &core));
+            land_all(&mut follow, &core);
+            None
         });
-        follow.hear();
-        let was = follow.asked.get_mut(&root_dir).unwrap();
-        assert_eq!(was.why(), Some(super::Why::Heard));
-        was.last.as_mut().unwrap().took = Duration::ZERO;
-        assert!(
-            follow
-                .dispatch(&quiet, Duration::from_hours(1))
-                .unwrap()
-                .is_empty()
-        );
-        let status = lune_waits::Patience::begun()
-            .heard("a status read before src is watched", &follow.pool.answers);
-        assert!(matches!(status, super::PoolAnswer::Status(_)));
 
         fs::write(file.as_path(), "start\n").unwrap();
         assert!(follow.land_answer(status, &core));
@@ -13908,34 +13966,41 @@ mod tests {
         lune_waits::goes_quiet("what made the worktrees is heard", || woken.try_recv().ok());
         clear_heard(&follow.watches, &woken);
 
-        let heard_linked = |follow: &super::Follow, what: &str| {
+        let heard_linked = |follow: &super::Follow, what: &str, change: &dyn Fn()| {
             let (main, linked) = (&follow.trees[&repo], &follow.trees[&linked]);
             let (main, linked) = (main.watching.id().unwrap(), linked.watching.id().unwrap());
             let mut main_heard = false;
-            lune_waits::eventually(what, || {
+            change();
+            lune_waits::eventually_told(what, change, || {
                 let heard = follow.watches.take_heard();
                 main_heard |= heard.contains_tree(main);
                 heard.contains_tree(linked).then_some(())
             });
             main_heard
         };
-        assert!(git(
-            linked.as_path(),
-            &["commit", "-q", "--allow-empty", "-m", "linked"]
-        ));
-        let mut main_heard = heard_linked(&follow, "the linked worktree hears its own commit");
-        fs::write(linked_own.join("lune-heard").as_path(), "").unwrap();
-        main_heard |= heard_linked(&follow, "the linked worktree hears all that came before");
+        let commit = |worktree: &AbsPath, message: &str| {
+            assert!(git(
+                worktree.as_path(),
+                &["commit", "-q", "--allow-empty", "-m", message]
+            ));
+        };
+        let mut main_heard =
+            heard_linked(&follow, "the linked worktree hears its own commit", &|| {
+                commit(&linked, "linked");
+            });
+        main_heard |= heard_linked(
+            &follow,
+            "the linked worktree hears all that came before",
+            &|| fs::write(linked_own.join("lune-heard").as_path(), "").unwrap(),
+        );
         assert!(
             !main_heard,
             "the main worktree's branch, upstream and bases did not move"
         );
 
-        assert!(git(
-            repo.as_path(),
-            &["commit", "-q", "--allow-empty", "-m", "main"]
-        ));
-        heard_linked(&follow, "the linked worktree hears its base move");
+        heard_linked(&follow, "the linked worktree hears its base move", &|| {
+            commit(&repo, "main");
+        });
     }
 
     #[test]

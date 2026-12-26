@@ -12,6 +12,12 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
 const POLL: Duration = Duration::from_secs(2);
 
+const WATCHED_POLL: Option<Duration> = if cfg!(target_os = "macos") {
+    Some(luned::RECONCILE)
+} else {
+    None
+};
+
 const POLL_SHARE: u32 = 10;
 
 const FILE_TIME_GRAIN: Duration = Duration::from_millis(100);
@@ -141,56 +147,68 @@ impl Watch {
         changed: impl Fn() + Send + 'static,
     ) -> notify::Result<Watch> {
         let arm = move |dirs: &[PathBuf]| native(dirs, heard.clone());
-        Watch::armed_by(arm, dirs, wanted, changed)
+        Watch::armed_by(arm, dirs, WATCHED_POLL, wanted, changed)
     }
 
     fn armed_by(
         mut arm: impl FnMut(&[PathBuf]) -> notify::Result<RecommendedWatcher> + Send + 'static,
         dirs: &[&Path],
+        watched_poll: Option<Duration>,
         wanted: impl Fn(&Path) -> bool + Send + 'static,
         changed: impl Fn() + Send + 'static,
     ) -> notify::Result<Watch> {
         assert_ne!(dirs.len(), 0, "a watch is on some folder");
+        assert!(watched_poll.is_none_or(|rest| !rest.is_zero()));
         let dirs: Vec<PathBuf> = dirs.iter().map(|&dir| dir.to_owned()).collect();
-        let refused = match arm(&dirs) {
-            Ok(watcher) => {
-                return Ok(Watch {
-                    _held: Some(Box::new(watcher)),
-                });
-            }
-            Err(error) => error,
-        };
-        if dirs.iter().any(|dir| fs::read_dir(dir).is_err()) {
-            return Err(refused);
-        }
         let named = dirs
             .iter()
             .map(|dir| dir.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        log::say(&format!("{named}: polled, as no watch starts: {refused}"));
+        let mut watcher = match arm(&dirs) {
+            Ok(watcher) if watched_poll.is_none() => {
+                return Ok(Watch {
+                    _held: Some(Box::new(watcher)),
+                });
+            }
+            Ok(watcher) => Some(watcher),
+            Err(refused) if dirs.iter().any(|dir| fs::read_dir(dir).is_err()) => {
+                return Err(refused);
+            }
+            Err(refused) => {
+                log::say(&format!("{named}: polled, as no watch starts: {refused}"));
+                None
+            }
+        };
         let mut poll = Poll::begun(paths(&dirs), &wanted);
         let (held, dropped) = mpsc::sync_channel::<Infallible>(0);
         thread::Builder::new()
             .name("folder-poll".to_owned())
             .spawn(move || {
-                let watcher = loop {
-                    match dropped.recv_timeout(poll.rest()) {
+                loop {
+                    let rest = match (&watcher, watched_poll) {
+                        (None, _) => poll.rest(),
+                        (Some(_), Some(rest)) => rest.max(poll.rest()),
+                        (Some(_), None) => {
+                            let Err(mpsc::RecvError) = dropped.recv();
+                            return;
+                        }
+                    };
+                    match dropped.recv_timeout(rest) {
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                     let began = Instant::now();
-                    let armed = arm(&dirs);
+                    if watcher.is_none()
+                        && let Ok(armed) = arm(&dirs)
+                    {
+                        log::say(&format!("{named}: watched again"));
+                        watcher = Some(armed);
+                    }
                     if poll.changed(began, paths(&dirs), &wanted) {
                         changed();
                     }
-                    if let Ok(watcher) = armed {
-                        break watcher;
-                    }
-                };
-                log::say(&format!("{named}: watched again"));
-                let Err(mpsc::RecvError) = dropped.recv();
-                drop(watcher);
+                }
             })
             .map_err(notify::Error::io)?;
         Ok(Watch {
@@ -251,7 +269,7 @@ mod tests {
         let changed = move || {
             let _ = told.send(());
         };
-        let watch = Watch::armed_by(arm, &[dir], all, changed).unwrap();
+        let watch = Watch::armed_by(arm, &[dir], None, all, changed).unwrap();
         through(POLLS, "a quiet folder is told of", || {
             polled.try_recv().ok()
         });
@@ -285,6 +303,30 @@ mod tests {
     }
 
     #[test]
+    fn a_change_the_watch_tells_nobody_of_is_polled() {
+        let (scratch, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, held) = (scratch.path(), Arc::new(()));
+        let arm = {
+            let (elsewhere, held) = ([elsewhere.path().to_owned()], Arc::clone(&held));
+            move |_: &[PathBuf]| {
+                assert!(Arc::strong_count(&held) > 1);
+                native(&elsewhere, drop)
+            }
+        };
+        let (told, polled) = mpsc::channel();
+        let changed = move || {
+            let _ = told.send(());
+        };
+        let watch = Watch::armed_by(arm, &[dir], Some(POLL), all, changed).unwrap();
+        fs::write(dir.join("file"), "").unwrap();
+        let () = heard("a file the watch says nothing of", &polled);
+        drop(watch);
+        eventually("a dropped watch lets its thread go", || {
+            (Arc::strong_count(&held) == 1).then_some(())
+        });
+    }
+
+    #[test]
     fn a_dropped_watch_that_still_polls_lets_its_thread_go() {
         let scratch = tempfile::tempdir().unwrap();
         let held = Arc::new(());
@@ -295,7 +337,7 @@ mod tests {
                 Err(notify::Error::generic("unable to start FSEvent stream"))
             }
         };
-        let watch = Watch::armed_by(arm, &[scratch.path()], all, || {}).unwrap();
+        let watch = Watch::armed_by(arm, &[scratch.path()], None, all, || {}).unwrap();
         assert_eq!(Arc::strong_count(&held), 2);
         drop(watch);
         eventually("the thread that polls ends", || {

@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::num::NonZeroU32;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
+use std::time::SystemTime;
 
 use lune_protocol::github::{Issue, IssueKind, IssueState};
 use lune_protocol::watch::HostVersion;
@@ -510,6 +511,7 @@ struct AtOnce<'a> {
     daemon: &'a mut Daemon,
     host: &'a Host,
     cwd: &'a str,
+    within: &'a Path,
 }
 
 impl AtOnce<'_> {
@@ -518,15 +520,38 @@ impl AtOnce<'_> {
         let heard_late = format!("{heard} after the sweep found it");
         let heard = |line: &str| line == heard || line == heard_late;
         let before = self.daemon.said().iter().filter(|line| heard(line)).count();
+        let before_it = tempfile::tempfile().unwrap().metadata().unwrap();
         change();
         for times in before + 1..=before + HEARD_MAX {
-            self.daemon
-                .says_at_least(&format!("the watch hears {what}"), times, heard);
+            let what = format!("the watch hears {what}");
+            let touch = || {
+                touch_changed_since(self.within, &before_it);
+                let _keeps_luned_from_ending = checkout(self.host, self.cwd);
+            };
+            self.daemon.says_when_told(&what, times, heard, touch);
             if checkout(self.host, self.cwd).is_some_and(|it| shows(&it)) {
                 return;
             }
         }
         panic!("the watch heard {HEARD_MAX} changes after {what}, and none of them showed it");
+    }
+}
+
+fn touch_changed_since(dir: &Path, since: &Metadata) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.is_symlink() {
+        return;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        touch_changed_since(&entry.path(), since);
+    }
+    let changed = |meta: &Metadata| (meta.ctime(), meta.ctime_nsec());
+    if changed(&meta) >= changed(since)
+        && let Ok(changed) = File::open(dir)
+    {
+        changed.set_modified(SystemTime::now()).unwrap();
     }
 }
 
@@ -601,6 +626,7 @@ fn says_at_once_as_a_checkout_changes(format: &str) {
         daemon: &mut daemon,
         host: &host,
         cwd: &src,
+        within: dirs.path(),
     };
 
     let edited = || edit("src/lib.rs", "edited\n");
@@ -690,13 +716,14 @@ fn src_committed(host: &Host) -> (Scratch, PathBuf, String, Daemon) {
 #[test]
 fn git_says_at_once_as_a_repository_made_in_another_changes() {
     let host = Host::new();
-    let (_tree, src, cwd, mut daemon) = src_committed(&host);
+    let (tree, src, cwd, mut daemon) = src_committed(&host);
 
     let made = || assert!(git(&src, &["init", "-q", "-b", "inner"]));
     let mut at_once = AtOnce {
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: tree.path(),
     };
     at_once.shows("a work tree made in src", made, on_branch("inner"));
     let switched = || assert!(git(&src, &["switch", "-q", "-c", "other"]));
@@ -741,6 +768,7 @@ exec "{real}" "$@"
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: tree.path(),
     };
     at_once.shows("a work tree made in src", made, on_branch("inner"));
     assert!(
@@ -772,6 +800,7 @@ fn a_git_folder_that_does_not_read_leaves_the_checkout_it_is_in_watched() {
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: top,
     };
     at_once.shows("an edit beside it", edited, modified);
     mode(0o755);
@@ -792,6 +821,7 @@ fn git_says_at_once_as_a_repository_begins_where_there_was_none() {
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: dir.path(),
     };
     at_once.shows("a work tree made where there was none", made, first);
     let switched = || assert!(git(dir.path(), &["switch", "-q", "-c", "other"]));
@@ -821,6 +851,7 @@ fn git_says_at_once_as_a_repository_begins_in_a_directory_made_again() {
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: dir.path(),
     };
     at_once.shows("a work tree made in it", made, on_branch("first"));
 }
@@ -905,6 +936,7 @@ fn git_says_at_once_as_a_directory_moved_into_a_checkout_changes() {
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: dirs.path(),
     };
     at_once.shows("a directory moved in", moved_in, modified);
     let edited = || fs::write(top.join("src/lib.rs"), "start\n").unwrap();
@@ -939,6 +971,7 @@ fn a_build_in_what_git_ignores_has_git_asked_nothing() {
         daemon: &mut daemon,
         host: &host,
         cwd: &cwd,
+        within: tree.path(),
     };
     let began = Began::now();
     at_once.shows("a file that turns up", turns_up("one"), untracked(1));
@@ -2895,6 +2928,7 @@ fn forgetting_one_worktree_leaves_another_of_the_same_repository_watched() {
         daemon: &mut daemon,
         host: &host,
         cwd: &second_cwd,
+        within: dirs.path(),
     };
     at_once.shows(
         "a fetch after the sibling worktree was forgotten",
@@ -3003,6 +3037,7 @@ mod linux_inotify {
             daemon: &mut daemon,
             host: &host,
             cwd: &cwd,
+            within: dirs.path(),
         };
         at_once.shows(
             "an edit in src",
@@ -3128,6 +3163,7 @@ mod linux_inotify {
             daemon: &mut daemon,
             host: &host,
             cwd: &worktree_cwd,
+            within: dirs.path(),
         };
         at_once.shows(
             "an edit in a shared-watcher worktree",
@@ -3141,6 +3177,7 @@ mod linux_inotify {
             daemon: &mut daemon,
             host: &host,
             cwd: &plain_cwd,
+            within: dirs.path(),
         };
         at_once.shows(
             "a repository started in a shared-watcher plain directory",

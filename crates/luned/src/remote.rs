@@ -743,7 +743,7 @@ pub fn follow(
             names: &[FILE],
         },
         None,
-        sweep,
+        watch::Rests::sweeping(sweep),
         read,
         |_| Vec::new(),
         tell,

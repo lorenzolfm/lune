@@ -652,6 +652,11 @@ mod tests {
         Dir::parse(text).unwrap()
     }
 
+    fn made_and_heard(what: &str, folder: &Path, woken: &Receiver<()>) {
+        fs::create_dir(folder).unwrap();
+        lune_waits::eventually_told(what, || watch::make_again(folder), || woken.try_recv().ok());
+    }
+
     fn settled(
         watches: &mut WorktreeWatches,
         roots: &[&Dir],
@@ -850,8 +855,7 @@ mod tests {
         settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
 
         let worktrees = bare.join(WORKTREES_FOLDER);
-        fs::create_dir(&worktrees).unwrap();
-        let () = lune_waits::heard("creating worktrees wakes the watch", &woken);
+        made_and_heard("creating worktrees wakes the watch", &worktrees, &woken);
         let rebuilt = watches.sync([&root], &wake, &mut troubles);
         assert!(rebuilt.all);
         assert!(rebuilt.watched.contains(&root));
@@ -859,8 +863,7 @@ mod tests {
         settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
 
         let feat = worktrees.join("feat");
-        fs::create_dir(&feat).unwrap();
-        let () = lune_waits::heard("adding a worktree wakes the watch", &woken);
+        made_and_heard("adding a worktree wakes the watch", &feat, &woken);
         settles();
         let added = watches.sync([&root], &wake, &mut troubles);
         assert!(!added.all);
@@ -870,7 +873,14 @@ mod tests {
             woken.try_recv().ok()
         });
         fs::remove_dir_all(&feat).unwrap();
-        let () = lune_waits::heard("removing a worktree wakes the watch", &woken);
+        lune_waits::eventually_told(
+            "removing a worktree wakes the watch",
+            || {
+                fs::create_dir(&feat).unwrap();
+                fs::remove_dir(&feat).unwrap();
+            },
+            || woken.try_recv().ok(),
+        );
         let removed = watches.sync([&root], &wake, &mut troubles);
         assert!(!removed.all);
         assert_eq!(removed.dirty, BTreeSet::from([root]));
@@ -912,8 +922,7 @@ mod tests {
         assert_eq!(idle.watched, BTreeSet::from([alpha.clone(), beta.clone()]));
 
         let feat = first_worktrees.join("feat");
-        fs::create_dir(&feat).unwrap();
-        let () = lune_waits::heard("adding a worktree in alpha wakes the watch", &woken);
+        made_and_heard("adding a worktree in alpha wakes the watch", &feat, &woken);
         settles();
         let changed = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert!(!changed.all);
@@ -968,17 +977,21 @@ mod tests {
         let mut troubles = Troubles::default();
         assert!(watches.sync([&alpha, &beta], &wake, &mut troubles).all);
         settled(&mut watches, &[&alpha, &beta], &wake, &woken, &mut troubles);
-        fs::create_dir(worktrees.join("first")).unwrap();
-        let () = lune_waits::heard("both roots share a watch", &woken);
+        made_and_heard("both roots share a watch", &worktrees.join("first"), &woken);
         let both = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert_eq!(both.dirty, BTreeSet::from([alpha.clone(), beta]));
         assert!(watches.sync([&alpha], &wake, &mut troubles).all);
         settled(&mut watches, &[&alpha], &wake, &woken, &mut troubles);
-        fs::create_dir(worktrees.join("second")).unwrap();
-        lune_waits::eventually("the remaining root hears changes", || {
-            let changed = watches.sync([&alpha], &wake, &mut troubles);
-            (changed.dirty == BTreeSet::from([alpha.clone()])).then_some(())
-        });
+        let second = worktrees.join("second");
+        fs::create_dir(&second).unwrap();
+        lune_waits::eventually_told(
+            "the remaining root hears changes",
+            || watch::make_again(&second),
+            || {
+                let changed = watches.sync([&alpha], &wake, &mut troubles);
+                (changed.dirty == BTreeSet::from([alpha.clone()])).then_some(())
+            },
+        );
     }
 
     #[test]

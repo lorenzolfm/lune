@@ -301,6 +301,19 @@ impl ShipLogs {
     }
 
     #[cfg(test)]
+    pub(crate) fn note_all_at_once(
+        &mut self,
+        worktree: WorktreeId,
+        lines: impl IntoIterator<Item = LogLine>,
+    ) -> Result<(), String> {
+        self.changed(worktree, |orders| {
+            lines.into_iter().fold(None, |noted: Option<Orders>, line| {
+                noted.as_ref().unwrap_or(orders).noted(&line).or(noted)
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn orders(&self, worktree: WorktreeId) -> Orders {
         let state = self.state.as_ref().expect("tests keep ships' logs");
         Orders::read(&dir_in(state, worktree))

@@ -655,6 +655,29 @@ impl Server {
         tasks::shared().block_on(self.asked(asking))
     }
 
+    fn closed(&self, key: TerminalKey) -> Result<(), Failure> {
+        let request = api::CloseTerminalRequest {
+            terminal: Some(key.said()),
+        };
+        match self.ask(|mut client| async move { client.close_terminal(request).await }) {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == Code::NotFound => Ok(()),
+            Err(status) => {
+                let said = Reply::of(&status);
+                match Unchanged::of(&status) {
+                    Unchanged::Refused(_) => Err(Failure::Called(said)),
+                    Unchanged::InDoubt(_) => {
+                        let id = key.id;
+                        let called = Failure::Called(said);
+                        Err(Failure::Own(format!(
+                            "{called}, and terminal {id} may close still"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
     fn goes(&self, status: &Status) -> bool {
         status.code() == Code::Unavailable || self.gone.is()
     }
@@ -1667,27 +1690,11 @@ impl Terminals {
     }
 
     pub fn closed(&self, key: TerminalKey) -> Result<(), Failure> {
-        let request = api::CloseTerminalRequest {
-            terminal: Some(key.said()),
-        };
-        let server = server_blocking()?;
-        match server.ask(|mut client| async move { client.close_terminal(request).await }) {
-            Ok(_) => Ok(()),
-            Err(status) if status.code() == Code::NotFound => Ok(()),
-            Err(status) => {
-                let said = Reply::of(&status);
-                match Unchanged::of(&status) {
-                    Unchanged::Refused(_) => Err(Failure::Called(said)),
-                    Unchanged::InDoubt(_) => {
-                        let id = key.id;
-                        let called = Failure::Called(said);
-                        Err(Failure::Own(format!(
-                            "{called}, and terminal {id} may close still"
-                        )))
-                    }
-                }
-            }
-        }
+        server_blocking()?.closed(key)
+    }
+
+    pub fn stopped(&self, key: TerminalKey) -> Result<(), Failure> {
+        stopped_at(&socket()?, key)
     }
 }
 
@@ -1830,6 +1837,13 @@ fn listed_at(socket: &Path) -> Result<Vec<api::Terminal>, Failure> {
             Err(status) if server.goes(&status) => gone_by(&server, deadline)?,
             Err(status) => return Err(refused(&status)),
         }
+    }
+}
+
+fn stopped_at(socket: &Path, key: TerminalKey) -> Result<(), Failure> {
+    match tasks::shared().block_on(Server::here_at(socket))? {
+        Some(server) => server.closed(key),
+        None => Ok(()),
     }
 }
 
@@ -2169,8 +2183,10 @@ fn program() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::num::NonZeroU32;
     use std::time::SystemTime;
 
+    use lune_domain::mux::OwnMade;
     use lune_protocol::shell::Front;
 
     use super::*;
@@ -2250,6 +2266,35 @@ mod tests {
         goes.join().unwrap();
         let listed = listed.unwrap_or_else(|failure| panic!("no terminals listed: {failure}"));
         assert!(listed.is_empty(), "a lune-mux gone lists no terminals");
+    }
+
+    #[test]
+    fn a_terminal_has_stopped_once_the_lune_mux_that_held_it_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join(SOCKET);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        runs_here();
+        let key = TerminalKey {
+            id: NonZeroU32::new(1).unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        let goes = {
+            let socket = socket.clone();
+            thread::spawn(move || {
+                let (mut accepted, _) = listener.accept().unwrap();
+                let mut asked = [0; 1];
+                accepted.read_exact(&mut asked).unwrap();
+                fs::remove_file(&socket).unwrap();
+            })
+        };
+        let asked = stopped_at(&socket, key);
+        goes.join().unwrap();
+        assert!(
+            matches!(asked, Err(Failure::Own(_))),
+            "a lune-mux that goes as it is asked says nothing of the terminal: {asked:?}"
+        );
+        let asked = stopped_at(&socket, key);
+        assert!(asked.is_ok(), "no lune-mux runs the terminal: {asked:?}");
     }
 
     #[test]

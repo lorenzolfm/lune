@@ -23,13 +23,45 @@ pub const SETTLE: Duration = Duration::from_millis(25);
 
 pub(crate) const SETTLE_MAX: Duration = Duration::from_millis(250);
 
-pub const RECONCILE: Duration = Duration::from_mins(1);
+pub const RECONCILE: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(10)
+} else {
+    Duration::from_mins(1)
+};
 
 const ANCHOR_TRIES_MAX: usize = 8;
 
 const _: () = assert!(SETTLE.as_millis() < SETTLE_MAX.as_millis());
 const _: () = assert!(!RECONCILE.is_zero());
+const _: () = assert!(
+    !cfg!(target_os = "macos") || 2 * RECONCILE.as_millis() < crate::ALONE.as_millis(),
+    "a change macOS told nobody of is read before a luned left alone ends"
+);
 const _: () = assert!(ANCHOR_TRIES_MAX > 0);
+
+#[derive(Clone, Copy)]
+pub struct Rests {
+    unwatched: Duration,
+    watched: Duration,
+}
+
+impl Rests {
+    #[must_use]
+    pub const fn sweeping(unwatched: Duration) -> Rests {
+        let watched = if unwatched.as_nanos() > RECONCILE.as_nanos() {
+            unwatched
+        } else {
+            RECONCILE
+        };
+        Rests::of(unwatched, watched)
+    }
+
+    const fn of(unwatched: Duration, watched: Duration) -> Rests {
+        assert!(!unwatched.is_zero());
+        assert!(unwatched.as_nanos() <= watched.as_nanos());
+        Rests { unwatched, watched }
+    }
+}
 
 #[derive(Default)]
 pub struct Repairs {
@@ -61,17 +93,15 @@ pub fn watch_ending<T: 'static>(
     name: &str,
     primary: Target,
     extra: Option<Target>,
-    sweep: Duration,
+    rests: Rests,
     mut read: impl FnMut() -> (T, bool) + Send + 'static,
     pids: fn(&T) -> Vec<u32>,
     mut tell: impl FnMut(T) -> bool + Send + 'static,
 ) -> io::Result<()> {
-    assert!(!sweep.is_zero());
     let (changed, heard) = mpsc::sync_channel(1);
     let mut ends = Ends::new(changed.clone());
     let mut primary = TargetWatch::new(primary);
     let mut extra = extra.map(TargetWatch::new);
-    let idle = sweep.max(RECONCILE);
     let mut scan = move || {
         let watched = primary.sync(&changed);
         let extra_watched = extra.as_mut().is_none_or(|extra| extra.sync(&changed));
@@ -81,9 +111,9 @@ pub fn watch_ending<T: 'static>(
             return None;
         }
         if watched && extra_watched && ends.all_watched() && !retry {
-            Some(idle)
+            Some(rests.watched)
         } else {
-            Some(sweep)
+            Some(rests.unwatched)
         }
     };
     let Some(mut wait) = scan() else {
@@ -93,7 +123,7 @@ pub fn watch_ending<T: 'static>(
         .name(name.to_owned())
         .spawn(move || {
             loop {
-                assert!(wait >= sweep);
+                assert!(wait >= rests.unwatched);
                 match heard.recv_timeout(wait) {
                     Ok(()) => settle(&heard),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -575,31 +605,44 @@ fn folder_event(event: &notify::Result<Event>, names: FolderNames) -> bool {
 #[cfg(test)]
 pub(crate) fn told_folder(within: &Path) -> PathBuf {
     let folder = within.join("told");
-    let (told, heard) = mpsc::channel();
+    let (told, heard) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |event| {
         let _ = told.send(event);
     })
     .unwrap();
     watcher.watch(within, RecursiveMode::NonRecursive).unwrap();
     fs::create_dir(&folder).unwrap();
-    lune_waits::Patience::begun().heard_first(
+    lune_waits::eventually_told(
         "the folder's own making is told before a watch on it starts",
-        &heard,
-        |event: notify::Result<Event>| {
-            let paths = event.unwrap().paths;
-            let made = paths.iter().any(|path| path.ends_with("told"));
-            made.then_some(folder.clone())
+        || make_again(&folder),
+        || {
+            heard.try_iter().find_map(|event| {
+                let paths = event.unwrap().paths;
+                let made = paths.iter().any(|path| path.ends_with("told"));
+                made.then_some(())
+            })
         },
-    )
+    );
+    folder
+}
+
+#[cfg(test)]
+pub(crate) fn make_again(folder: &Path) {
+    fs::remove_dir(folder).unwrap();
+    fs::create_dir(folder).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future as _;
     use std::process::Command;
+    use std::task::{Context, Waker};
 
-    use lune_waits::{OUTLASTING, eventually, goes_quiet, never};
+    use lune_waits::{OUTLASTING, eventually, eventually_told, goes_quiet, never};
 
     use super::*;
+
+    const WATCHED_ALONE: Rests = Rests::of(Duration::from_millis(50), OUTLASTING);
 
     #[test]
     fn repeated_hook_repairs_wait_for_a_sweep_without_postponing_it() {
@@ -659,6 +702,7 @@ mod tests {
         let path = dir.path().to_owned();
         let read = move || fs::read_dir(&path).unwrap().count();
         let made = dir.path().join("made");
+        let written = made.clone();
         let (found, heard) = mpsc::sync_channel(4);
         let tell = move |count| {
             if count == 0 {
@@ -670,14 +714,43 @@ mod tests {
             "test",
             Target::Directory(dir.path().to_owned()),
             None,
-            OUTLASTING,
+            Rests::of(OUTLASTING, OUTLASTING),
             move || (read(), false),
             |_| Vec::new(),
             tell,
         )
         .unwrap();
         assert_eq!(lune_waits::heard("the first read", &heard), 0);
-        assert_eq!(lune_waits::heard("the read before the sweep", &heard), 1);
+        let count = eventually_told(
+            "the read before the sweep",
+            || fs::write(&written, "").unwrap(),
+            || heard.try_recv().ok(),
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_change_the_watch_tells_nobody_of_is_read_after_a_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = told_folder(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        let read = {
+            let elsewhere = elsewhere.clone();
+            move || (elsewhere.exists(), false)
+        };
+        let (found, heard) = mpsc::sync_channel(4);
+        let tell = move |exists| found.send(exists).is_ok();
+        let rests = Rests::of(Duration::from_millis(50), Duration::from_millis(200));
+        let watched = Target::Directory(folder);
+        watch_ending("test-untold", watched, None, rests, read, |_| vec![], tell).unwrap();
+        assert!(!lune_waits::heard("the first read", &heard));
+
+        fs::write(&elsewhere, "").unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "a change outside the watched folder is read",
+            &heard,
+            |exists| exists.then_some(()),
+        );
     }
 
     #[test]
@@ -726,16 +799,18 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let names = FolderNames::try_new("luned.sock", "luned.lock").unwrap();
         let mut watch = FolderWatch::on(scratch.path(), names).expect("scratch folder is watched");
-        let mark = watch.mark();
-        fs::write(scratch.path().join("luned.sock"), "").unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(lune_waits::awaited(
+        let mut changed = std::pin::pin!(watch.mark().changed());
+        let socket = scratch.path().join("luned.sock");
+        fs::write(&socket, "").unwrap();
+        let mut waiting = Context::from_waker(Waker::noop());
+        eventually_told(
             "creating the watched socket wakes FolderWatch",
-            mark.changed(),
-        ));
+            || {
+                fs::remove_file(&socket).unwrap();
+                fs::write(&socket, "").unwrap();
+            },
+            || changed.as_mut().poll(&mut waiting).is_ready().then_some(()),
+        );
         assert!(FolderWatch::on(&scratch.path().join("missing"), names).is_none());
     }
 
@@ -781,7 +856,7 @@ mod tests {
             "test-idle",
             Target::Directory(dir.clone()),
             None,
-            Duration::from_millis(50),
+            WATCHED_ALONE,
             move || (read(), false),
             pids,
             tell,
@@ -794,11 +869,12 @@ mod tests {
         });
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
-        fs::write(dir.join("written"), "").unwrap();
-        assert_eq!(
-            lune_waits::heard("file write wakes watcher immediately", &heard),
-            (1, Some(pid))
-        );
+        let write = || fs::write(dir.join("written"), "").unwrap();
+        write();
+        let written = eventually_told("file write wakes watcher immediately", write, || {
+            heard.try_recv().ok()
+        });
+        assert_eq!(written, (1, Some(pid)));
 
         child.kill().unwrap();
         child.wait().unwrap();
@@ -830,8 +906,9 @@ mod tests {
         let anchor = &watch.attached.as_ref().unwrap().anchor;
         assert_eq!(anchor.inode, dir.metadata().unwrap().ino());
         settle(&heard);
-        fs::write(dir.join("probe"), "").unwrap();
-        let () = lune_waits::heard("replacement write", &heard);
+        let write = || fs::write(dir.join("probe"), "").unwrap();
+        write();
+        eventually_told("replacement write", write, || heard.try_recv().ok());
     }
 
     #[test]
@@ -850,7 +927,7 @@ mod tests {
             "test-missing",
             Target::Directory(dir.clone()),
             None,
-            Duration::from_millis(50),
+            WATCHED_ALONE,
             move || (read(), false),
             |_| Vec::new(),
             tell,
@@ -877,12 +954,13 @@ mod tests {
             |(exists, _)| exists.then_some(()),
         );
 
-        fs::write(dir.join("probe"), "").unwrap();
-        let () = lune_waits::Patience::begun().heard_first(
-            "probe write is observed after dir attaches",
-            &heard,
-            |(exists, count)| (exists && count == 1).then_some(()),
-        );
+        let write = || fs::write(dir.join("probe"), "").unwrap();
+        write();
+        eventually_told("probe write is observed after dir attaches", write, || {
+            heard
+                .try_iter()
+                .find(|&(exists, count)| exists && count == 1)
+        });
 
         goes_quiet(
             "watched dir stops sweeping on the fast interval once attached",
@@ -926,7 +1004,7 @@ mod tests {
             "test-retry",
             Target::Directory(dir),
             None,
-            Duration::from_millis(50),
+            WATCHED_ALONE,
             read,
             |_| Vec::new(),
             tell,
@@ -962,7 +1040,7 @@ mod tests {
             "test-extra",
             Target::Directory(primary),
             Some(extra),
-            Duration::from_millis(50),
+            WATCHED_ALONE,
             read,
             |_| Vec::new(),
             tell,
@@ -980,11 +1058,15 @@ mod tests {
             || heard.try_recv().ok(),
         );
 
-        fs::create_dir_all(&extra_target).unwrap();
-        let () = lune_waits::Patience::begun().heard_first(
+        let make = || fs::create_dir_all(&extra_target).unwrap();
+        make();
+        eventually_told(
             "nested extra target creation wakes watcher immediately",
-            &heard,
-            |(dir_exists, _)| dir_exists.then_some(()),
+            || {
+                fs::remove_dir_all(extra_target.parent().unwrap()).unwrap();
+                make();
+            },
+            || heard.try_iter().find(|&(dir_exists, _)| dir_exists),
         );
         goes_quiet("what made the extra target is heard", || {
             heard.try_recv().ok()
@@ -996,11 +1078,16 @@ mod tests {
             || heard.try_recv().ok(),
         );
 
-        fs::write(extra_target.join("settings.json"), "{}").unwrap();
-        let () = lune_waits::Patience::begun().heard_first(
+        let write = || fs::write(extra_target.join("settings.json"), "{}").unwrap();
+        write();
+        eventually_told(
             "wanted file in extra target wakes watcher immediately",
-            &heard,
-            |(dir_exists, hook_exists)| (dir_exists && hook_exists).then_some(()),
+            write,
+            || {
+                heard
+                    .try_iter()
+                    .find(|&(dir_exists, hook_exists)| dir_exists && hook_exists)
+            },
         );
 
         goes_quiet("stays idle after extra target settles", || {

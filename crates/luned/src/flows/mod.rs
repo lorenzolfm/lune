@@ -12549,13 +12549,15 @@ mod tests {
                 .unwrap();
         }
         for id in 1..=50u64 {
-            for note_idx in 0..ship_log::NOTES_MAX {
-                let line = lune_domain::flows::LogLine::of(
+            let history = (0..ship_log::NOTES_MAX).map(|note_idx| {
+                lune_domain::flows::LogLine::of(
                     lune_domain::flows::LogTone::Waiting,
                     &format!("ship {id} history note {note_idx:02} with steady payload"),
-                );
-                actor.ship_logs.note(wt(id), &line).unwrap();
-            }
+                )
+            });
+            actor.ship_logs.note_all_at_once(wt(id), history).unwrap();
+            let kept = actor.ship_logs.orders(wt(id)).notes_past(0).count();
+            assert_eq!(kept, ship_log::NOTES_MAX);
         }
         actor.sync_changes();
         actor.show_ship_logs();
