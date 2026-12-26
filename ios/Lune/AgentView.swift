@@ -59,7 +59,8 @@ struct AgentView: View {
         let reading = availability.screenReading(active: isActive && scenePhase == .active)
         MoonList {
             if let machine = state.machine {
-                OfflineMachinesSection(machines: [machine], staleFooter: availability.staleFooter)
+                let footer = availability.staleFooter(hasScreen: waiting != nil)
+                OfflineMachinesSection(machines: [machine], staleFooter: footer)
             }
             AgentStatusHeader(agent: state.agent, machine: terminal.terminalID.machine)
             if availability.showsWaitingContent {
@@ -73,7 +74,8 @@ struct AgentView: View {
                             retry: {
                                 self.unread = nil
                                 retryCount += 1
-                            })
+                            },
+                            retryEnabled: availability.canInteract)
                     }
                 }
                 waitingSections(availability: availability)
@@ -202,6 +204,8 @@ struct AgentView: View {
             .disabled(disabled)
         } else if availability.isReached, unread == nil {
             LabeledProgressView("Loading agent screen")
+        } else if unread == nil {
+            AgentOfflineScreenPlaceholder()
         }
     }
 

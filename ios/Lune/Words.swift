@@ -77,10 +77,12 @@ enum AgentAvailability: Equatable {
         hasAgent
     }
 
-    var staleFooter: String? {
+    func staleFooter(hasScreen: Bool) -> String? {
         switch self {
         case .offline:
-            "Agent status and screen may be out of date until this machine reconnects."
+            hasScreen
+                ? "Agent status and screen may be out of date until this machine reconnects."
+                : "Agent status may be out of date until this machine reconnects."
         case .exited, .reached:
             nil
         }

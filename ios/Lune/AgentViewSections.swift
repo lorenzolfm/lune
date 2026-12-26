@@ -119,3 +119,14 @@ struct AgentMenuChoices: View {
         }
     }
 }
+
+struct AgentOfflineScreenPlaceholder: View {
+    var body: some View {
+        Section {
+            ContentUnavailableView(
+                "Screen unavailable offline",
+                systemImage: "wifi.exclamationmark",
+                description: Text("The agent screen will load when this machine reconnects."))
+        }
+    }
+}
