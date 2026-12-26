@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Display;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -6,19 +7,21 @@ use std::process::ExitCode;
 use clap::{Args as ClapArgs, ValueEnum};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Opens, Prompted};
+use lune_domain::projects::{Dir, Opens, WorktreeId};
+use lune_domain::rows::Project;
 use lune_protocol::program_resume::escape_for_display;
-use luned::api::open_terminal_request::Placement;
 use luned::api::{ListQuickCommandsRequest, OpenTerminalRequest, SendInputRequest};
 use luned::quick_commands::{
-    LoadedQuickCommands, QuickCommand, QuickCommandKind, QuickCommandMode, QuickCommandSource,
-    QuickCommandTrustStore,
+    CheckoutConfig, LoadedQuickCommands, QuickCommand, QuickCommandKind, QuickCommandMode,
+    QuickCommandPlace, QuickCommandTrustStore,
 };
 use luned::{Destination, Shared};
 
+use crate::agents;
 use crate::daemon;
 use crate::handoff::Named;
 use crate::start::StartHarness;
+use crate::state;
 use crate::term_cli;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -32,9 +35,9 @@ pub enum RunModeArg {
 impl From<RunModeArg> for QuickCommandMode {
     fn from(value: RunModeArg) -> Self {
         match value {
-            RunModeArg::Tab => QuickCommandMode::Tab,
-            RunModeArg::SplitRight => QuickCommandMode::SplitRight,
-            RunModeArg::SplitDown => QuickCommandMode::SplitDown,
+            RunModeArg::Tab => QuickCommandMode::TAB,
+            RunModeArg::SplitRight => QuickCommandMode::SPLIT_RIGHT,
+            RunModeArg::SplitDown => QuickCommandMode::SPLIT_DOWN,
             RunModeArg::Insert => QuickCommandMode::Insert,
         }
     }
@@ -105,7 +108,7 @@ pub struct RunArgs {
     #[arg(
         long,
         value_name = "DIR",
-        help = "Directory inside the target worktree (defaults to the current directory)"
+        help = "Folder whose quick commands to use (defaults to the worktree of `--to`, else the current directory)"
     )]
     pub dir: Option<PathBuf>,
     #[arg(
@@ -117,7 +120,7 @@ pub struct RunArgs {
     #[arg(
         short = 'y',
         long,
-        help = "Trust an untrusted or modified repository lune.toml without prompting"
+        help = "Trust a new or changed lune.toml or .lune.local.toml without prompting"
     )]
     pub yes: bool,
 }
@@ -129,13 +132,13 @@ impl RunArgs {
             return Some(mode.into());
         }
         if self.tab {
-            return Some(QuickCommandMode::Tab);
+            return Some(QuickCommandMode::TAB);
         }
         if self.split_right {
-            return Some(QuickCommandMode::SplitRight);
+            return Some(QuickCommandMode::SPLIT_RIGHT);
         }
         if self.split_down {
-            return Some(QuickCommandMode::SplitDown);
+            return Some(QuickCommandMode::SPLIT_DOWN);
         }
         if self.insert {
             return Some(QuickCommandMode::Insert);
@@ -164,10 +167,10 @@ pub fn run(args: &RunArgs, folder: &Path) -> ExitCode {
 }
 
 async fn execute(daemon: &Shared, args: &RunArgs) -> Result<(), String> {
-    let dir = resolve_query_dir(args.dir.as_deref(), args.on.as_ref())?;
+    let on = args.on.as_ref();
     let request = ListQuickCommandsRequest {
-        on: term_cli::on_api(args.on.as_ref()),
-        dir,
+        on: term_cli::on_api(on),
+        dir: commands_dir(daemon, args).await?,
     };
     let response = daemon
         .list_quick_commands(luned::ANSWER, request)
@@ -175,120 +178,159 @@ async fn execute(daemon: &Shared, args: &RunArgs) -> Result<(), String> {
         .map_err(|error| error.said(None))?;
     let loaded = LoadedQuickCommands::of_api(response)?;
     for warning in &loaded.warnings {
-        eprintln!("lune: warning: {warning}");
+        eprintln!("lune: warning: {}", escape_for_display(warning));
     }
-    if args.list {
+    let Some(id) = args.id.as_deref() else {
         let mut stdout = io::stdout().lock();
         for line in format_list_rows(&loaded.commands) {
             writeln!(stdout, "{line}")
                 .map_err(|error| format!("writing output failed: {error}"))?;
         }
         return Ok(());
-    }
-    let id = args
-        .id
-        .as_deref()
-        .ok_or_else(|| "pass a quick command id or `--list`".to_owned())?;
+    };
     let command = loaded
         .commands
         .iter()
-        .find(|entry| entry.id == id)
+        .find(|entry| entry.id.as_str() == id)
         .ok_or_else(|| format!("unknown quick command {id:?}; run `lune run --list`"))?;
-    ensure_trusted(
-        command,
-        &loaded,
-        args.on.as_ref(),
-        args.yes,
-        &mut QuickCommandTrustStore::load(),
-    )?;
-    let mode = args.mode_override().unwrap_or(command.mode);
-    match mode {
-        QuickCommandMode::Insert => run_insert(daemon, command, args.to, args.on.as_ref()).await,
-        QuickCommandMode::Tab | QuickCommandMode::SplitRight | QuickCommandMode::SplitDown => {
-            run_open(daemon, command, mode, args).await
+    if let Some(config) = command.source.checkout() {
+        let store = QuickCommandTrustStore::of_user()?;
+        ensure_trusted(command, config, on, args.yes, &store)?;
+    }
+    match args.mode_override().unwrap_or(command.mode) {
+        QuickCommandMode::Insert => run_insert(daemon, command, args.to, on).await,
+        QuickCommandMode::Open(place) => run_open(daemon, command, place, args).await,
+    }
+}
+
+async fn commands_dir(daemon: &Shared, args: &RunArgs) -> Result<Option<String>, String> {
+    let on = args.on.as_ref();
+    match (args.dir.as_deref(), args.to) {
+        (Some(dir), _) if on.is_some() => {
+            let dir = dir.to_str().ok_or("remote directory is not valid UTF-8")?;
+            Ok(Some(dir.to_owned()))
+        }
+        (Some(dir), _) => {
+            let dir = dir
+                .canonicalize()
+                .map_err(|error| format!("{}: {error}", dir.display()))?;
+            Ok(Some(dir.to_string_lossy().into_owned()))
+        }
+        (None, Some(to)) => {
+            let snapshot = term_cli::snapshot_for(daemon, on).await?;
+            let resolved = term_cli::resolve_terminal(&snapshot.projects, to)?;
+            Ok(worktree_folder(&snapshot.projects, resolved.worktree)
+                .map(|folder| folder.as_str().to_owned()))
+        }
+        (None, None) if on.is_some() => Ok(None),
+        (None, None) => {
+            let cwd = env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+            Ok(Some(cwd.to_string_lossy().into_owned()))
         }
     }
 }
 
-fn resolve_query_dir(
-    dir: Option<&Path>,
-    on: Option<&Destination>,
-) -> Result<Option<String>, String> {
-    if let Some(dir) = dir {
-        if on.is_some() {
-            let text = dir
-                .to_str()
-                .ok_or_else(|| "remote directory is not valid UTF-8".to_owned())?;
-            return Ok(Some(text.to_owned()));
-        }
-        let canonical = dir
-            .canonicalize()
-            .map_err(|error| format!("{}: {error}", dir.display()))?;
-        return Ok(Some(canonical.to_string_lossy().into_owned()));
-    }
-    if on.is_some() {
-        return Ok(None);
-    }
-    let cwd = env::current_dir().map_err(|error| format!("current directory: {error}"))?;
-    Ok(Some(cwd.to_string_lossy().into_owned()))
+fn worktree_folder(projects: &[Project], id: WorktreeId) -> Option<&Dir> {
+    projects
+        .iter()
+        .flat_map(Project::worktrees)
+        .find(|worktree| worktree.id == id)
+        .map(|worktree| &worktree.folder)
 }
 
 #[must_use]
-pub fn host_key_for(on: Option<&Destination>) -> &str {
-    on.map_or("local", Destination::as_str)
+pub fn trust_question(command: &QuickCommand, config: &CheckoutConfig) -> String {
+    let does = match &command.kind {
+        QuickCommandKind::Shell(_) => "run",
+        QuickCommandKind::Prompt(prompt) => {
+            prompt
+                .harness
+                .map_or("ask an agent", |harness| match harness {
+                    Harness::ClaudeCode => "ask claude",
+                    Harness::Pi => "ask pi",
+                    Harness::Antigravity => "ask agy",
+                    Harness::Codex => "ask codex",
+                })
+        }
+    };
+    format!(
+        "Trust every command in {} (sha256 {}) until it changes, and {does} {:?}?",
+        escape_for_display(&config.to_string()),
+        config.digest.short(),
+        escape_for_display(command.label.as_str()),
+    )
 }
 
 fn ensure_trusted(
     command: &QuickCommand,
-    loaded: &LoadedQuickCommands,
+    config: &CheckoutConfig,
     on: Option<&Destination>,
     auto_yes: bool,
-    store: &mut QuickCommandTrustStore,
+    store: &QuickCommandTrustStore,
 ) -> Result<(), String> {
-    if command.source != QuickCommandSource::Repository {
-        return Ok(());
-    }
-    let repo_root = loaded
-        .repo_root
-        .as_deref()
-        .ok_or_else(|| "repository quick command has no repo_root metadata".to_owned())?;
-    let sha256 = loaded
-        .repo_config_sha256
-        .as_deref()
-        .ok_or_else(|| "repository quick command has no lune.toml digest".to_owned())?;
-    let host_key = host_key_for(on);
-    if store.is_trusted(host_key, repo_root, sha256) {
+    if store.trusts(on, config) {
         return Ok(());
     }
     if !auto_yes {
         if !io::stdin().is_terminal() {
             return Err(format!(
-                "refusing to run untrusted repository command {:?} from {repo_root}/lune.toml; \
+                "refusing to run untrusted command {:?} of {}; \
                  run interactively to confirm or pass `--yes`",
-                command.id
+                command.id.as_str(),
+                escape_for_display(&config.to_string()),
             ));
         }
-        let short_hash = &sha256[..sha256.len().min(12)];
-        let preview = escape_for_display(&command.insert_text());
-        eprint!(
-            "Trust {repo_root}/lune.toml (sha256 {short_hash}) and run {:?} ({preview})? [y/N] ",
-            command.id
-        );
+        for line in command.preview_lines() {
+            eprintln!("  {line}");
+        }
+        eprint!("{} [y/N] ", trust_question(command, config));
         let _ = io::stderr().flush();
         let mut answer = String::new();
         io::stdin()
             .lock()
             .read_line(&mut answer)
             .map_err(|error| format!("reading trust confirmation: {error}"))?;
-        let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-        if !confirmed {
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             return Err(format!(
                 "cancelled untrusted quick command {:?}",
-                command.id
+                command.id.as_str()
             ));
         }
     }
-    store.trust(host_key, repo_root, sha256)
+    store.trust(on, config)
+}
+
+pub fn insert_request(
+    command: &QuickCommand,
+    terminal: TerminalKey,
+) -> Result<SendInputRequest, String> {
+    Ok(SendInputRequest {
+        on: None,
+        terminal: Some(terminal.into()),
+        pressed: term_cli::build_pressed(Some(&command.insert_text()), &[], false)?,
+    })
+}
+
+#[must_use]
+pub fn open_request(
+    command: &QuickCommand,
+    opens: &Opens,
+    place: QuickCommandPlace,
+    worktree: WorktreeId,
+    beside: Option<TerminalKey>,
+) -> OpenTerminalRequest {
+    OpenTerminalRequest {
+        on: None,
+        worktree: worktree.get(),
+        placement: place.placement().into(),
+        beside_terminal: match place {
+            QuickCommandPlace::Tab => None,
+            QuickCommandPlace::SplitRight | QuickCommandPlace::SplitDown => beside.map(Into::into),
+        },
+        opens: Some(opens.to_api()),
+        name: Some(command.label.as_str().to_owned()),
+        ask: None,
+    }
 }
 
 async fn run_insert(
@@ -298,56 +340,43 @@ async fn run_insert(
     on: Option<&Destination>,
 ) -> Result<(), String> {
     let named = term_cli::default_target(to, on)?;
-    let text = command.insert_text();
-    let pressed = term_cli::build_pressed(Some(&text), &[], false)?;
     let snapshot = term_cli::snapshot_for(daemon, on).await?;
     let resolved = term_cli::resolve_terminal(&snapshot.projects, named)?;
-    let request = SendInputRequest {
-        on: term_cli::on_api(on),
-        terminal: Some(resolved.key.into()),
-        pressed,
-    };
+    let mut request = insert_request(command, resolved.key)?;
+    request.on = term_cli::on_api(on);
     daemon
         .send_input(luned::ANSWER, request)
         .await
-        .map_err(|error| error.said(None))?;
-    Ok(())
+        .map_err(|error| error.said(None))
 }
 
 async fn run_open(
     daemon: &Shared,
     command: &QuickCommand,
-    mode: QuickCommandMode,
+    place: QuickCommandPlace,
     args: &RunArgs,
 ) -> Result<(), String> {
-    let placement = match mode {
-        QuickCommandMode::Tab => Placement::Tab,
-        QuickCommandMode::SplitRight => Placement::SplitRight,
-        QuickCommandMode::SplitDown => Placement::SplitDown,
-        QuickCommandMode::Insert => unreachable!("insert handled separately"),
+    let on = args.on.as_ref();
+    let harness = args.harness.map(StartHarness::into_harness);
+    let opens = opens(command, harness, || {
+        agents::read_kept(&state::Folder::of_user())
+    })?;
+    let snapshot = term_cli::snapshot_for(daemon, on).await?;
+    let target =
+        term_cli::resolve_open_target(&snapshot.projects, args.to, args.dir.as_deref(), on)?;
+    let (worktree, beside) = match command.source.checkout() {
+        None => target,
+        Some(config) => {
+            let holding = term_cli::resolve_worktree_by_dir(
+                &snapshot.projects,
+                config.root.as_path(),
+                on.is_some(),
+            )?;
+            in_own_worktree(target, holding, args.to, config)?
+        }
     };
-    let snapshot = term_cli::snapshot_for(daemon, args.on.as_ref()).await?;
-    let (worktree, beside_terminal) = term_cli::resolve_open_target(
-        &snapshot.projects,
-        args.to,
-        args.dir.as_deref(),
-        args.on.as_ref(),
-    )?;
-    let harness_override = args.harness.map(StartHarness::into_harness);
-    let opens = quick_command_opens(command, harness_override, Harness::ClaudeCode)?;
-    let request = OpenTerminalRequest {
-        on: term_cli::on_api(args.on.as_ref()),
-        worktree: worktree.get(),
-        placement: placement.into(),
-        beside_terminal: if placement == Placement::Tab {
-            None
-        } else {
-            beside_terminal.map(Into::into)
-        },
-        opens: Some(opens.to_api()),
-        name: Some(command.label.clone()),
-        ask: None,
-    };
+    let mut request = open_request(command, &opens, place, worktree, beside);
+    request.on = term_cli::on_api(on);
     let response = daemon
         .open_terminal(luned::ANSWER, request)
         .await
@@ -361,41 +390,57 @@ async fn run_open(
         .map_err(|error| format!("terminal opened, writing its key failed: {error}"))
 }
 
-pub fn quick_command_opens(
+fn in_own_worktree(
+    (worktree, beside): (WorktreeId, Option<TerminalKey>),
+    holding: WorktreeId,
+    to: Option<Named>,
+    config: &impl Display,
+) -> Result<(WorktreeId, Option<TerminalKey>), String> {
+    if worktree == holding {
+        return Ok((worktree, beside));
+    }
+    match to {
+        Some(to) => Err(format!(
+            "terminal {} is not in the worktree of {}",
+            to.id(),
+            escape_for_display(&config.to_string())
+        )),
+        None => Ok((holding, None)),
+    }
+}
+
+fn opens(
     command: &QuickCommand,
-    harness_override: Option<Harness>,
-    default_harness: Harness,
+    harness: Option<Harness>,
+    kept: impl FnOnce() -> Result<Harness, String>,
 ) -> Result<Opens, String> {
     match &command.kind {
-        QuickCommandKind::Shell(shell) => Ok(Opens::Command(shell.to_argv()?)),
+        QuickCommandKind::Shell(_) if harness.is_some() => Err(format!(
+            "`--harness` is for a prompt, and {:?} runs a shell command",
+            command.id.as_str()
+        )),
+        QuickCommandKind::Shell(shell) => Ok(Opens::Command(shell.argv().clone())),
         QuickCommandKind::Prompt(prompt) => {
-            let harness = harness_override
-                .or(prompt.harness)
-                .unwrap_or(default_harness);
-            let prompted = Prompted::of_api(luned::api::Prompted {
-                harness: harness.to_api().into(),
-                words: prompt.prompt.clone(),
-                launch_options: None,
-            })?;
-            Ok(Opens::Agent(prompted))
+            prompt.opens_in(harness.or(prompt.harness).map_or_else(kept, Ok)?)
         }
     }
 }
 
 #[must_use]
 fn format_list_rows(commands: &[QuickCommand]) -> Vec<String> {
-    let entries: Vec<(String, &'static str, &'static str, &'static str, String)> = commands
+    let entries: Vec<(&str, &str, &str, &str, String)> = commands
         .iter()
-        .map(|cmd| {
-            let label = match &cmd.scope_tag {
-                Some(tag) => format!("{} [{tag}]", escape_for_display(&cmd.label)),
-                None => escape_for_display(&cmd.label),
+        .map(|command| {
+            let label = escape_for_display(command.label.as_str());
+            let label = match &command.scope_tag {
+                Some(tag) => format!("{label} [{}]", escape_for_display(tag.as_str())),
+                None => label,
             };
             (
-                cmd.id.clone(),
-                cmd.source.as_str(),
-                cmd.kind.as_str(),
-                cmd.mode.as_str(),
+                command.id.as_str(),
+                command.source.as_str(),
+                command.kind.as_str(),
+                command.mode.as_str(),
                 label,
             )
         })
@@ -424,76 +469,163 @@ fn format_list_rows(commands: &[QuickCommand]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use luned::quick_commands::{PromptCommand, ShellCommand};
+    use luned::api;
+    use luned::quick_commands::{CheckoutFile, ConfigDigest};
 
     use super::*;
 
-    #[test]
-    fn opens_builds_command_for_shell_and_agent_for_prompt() {
-        let shell_cmd = QuickCommand {
-            id: "test".to_owned(),
-            label: "Run Tests".to_owned(),
-            source: QuickCommandSource::Global,
-            mode: QuickCommandMode::Tab,
-            scope_tag: None,
-            kind: QuickCommandKind::Shell(ShellCommand::Argv(vec![
-                "cargo".to_owned(),
-                "test".to_owned(),
-            ])),
+    fn listed(source: api::quick_command::Source, kind: api::quick_command::Kind) -> QuickCommand {
+        let command = api::QuickCommand {
+            id: "it".to_owned(),
+            label: "It\u{202e}".to_owned(),
+            mode: api::QuickCommandMode::Tab.into(),
+            scope_tag: Some("ci".to_owned()),
+            source: Some(source),
+            kind: Some(kind),
         };
-        let opens = quick_command_opens(&shell_cmd, None, Harness::ClaudeCode).expect("shell");
-        assert!(matches!(opens, Opens::Command(_)));
+        let listed = api::ListQuickCommandsResponse {
+            commands: vec![command],
+            warnings: Vec::new(),
+        };
+        LoadedQuickCommands::of_api(listed)
+            .unwrap()
+            .commands
+            .remove(0)
+    }
 
-        let prompt_cmd = QuickCommand {
-            id: "review".to_owned(),
-            label: "Review".to_owned(),
-            source: QuickCommandSource::Repository,
-            mode: QuickCommandMode::SplitRight,
-            scope_tag: Some("ai".to_owned()),
-            kind: QuickCommandKind::Prompt(PromptCommand {
-                prompt: "Review this branch".to_owned(),
-                harness: Some(Harness::Codex),
-            }),
-        };
-        let opens = quick_command_opens(&prompt_cmd, None, Harness::ClaudeCode).expect("prompt");
-        let Opens::Agent(prompted) = opens else {
-            panic!("expected Opens::Agent");
-        };
-        assert_eq!(prompted.harness(), Harness::Codex);
+    fn global(kind: api::quick_command::Kind) -> QuickCommand {
+        listed(api::quick_command::Source::Global(()), kind)
+    }
+
+    fn shell(script: &str) -> api::quick_command::Kind {
+        api::quick_command::Kind::Shell(api::QuickShellCommand {
+            runs: Some(api::quick_shell_command::Runs::Script(script.to_owned())),
+        })
+    }
+
+    fn prompt(harness: Option<Harness>) -> api::quick_command::Kind {
+        api::quick_command::Kind::Prompt(api::QuickPromptCommand {
+            prompt: "Review this branch".to_owned(),
+            harness: harness.map(|harness| harness.to_api().into()),
+        })
+    }
+
+    fn config(file: CheckoutFile) -> CheckoutConfig {
+        CheckoutConfig {
+            root: Dir::parse("/repo").unwrap(),
+            file,
+            digest: ConfigDigest::of("one"),
+        }
     }
 
     #[test]
-    fn ensure_trusted_auto_approves_global_and_local_and_gates_repository() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut store = QuickCommandTrustStore::load_from(dir.path().join("trust.json"));
-        let loaded = LoadedQuickCommands {
-            commands: Vec::new(),
-            warnings: Vec::new(),
-            repo_root: Some("/tmp/repo".to_owned()),
-            repo_config_sha256: Some("deadbeef12345678".to_owned()),
+    fn a_prompt_opens_in_the_harness_asked_for_then_its_own_then_the_one_kept() {
+        let harness = |command: &QuickCommand, asked: Option<Harness>| {
+            let Opens::Agent(prompted) = opens(command, asked, || Ok(Harness::Pi)).unwrap() else {
+                panic!("a prompt opens an agent");
+            };
+            prompted.harness()
         };
+        let own = global(prompt(Some(Harness::Codex)));
+        assert_eq!(
+            harness(&own, Some(Harness::ClaudeCode)),
+            Harness::ClaudeCode
+        );
+        assert_eq!(harness(&own, None), Harness::Codex);
+        assert_eq!(harness(&global(prompt(None)), None), Harness::Pi);
+    }
 
-        let global_cmd = QuickCommand {
-            id: "g".to_owned(),
-            label: "G".to_owned(),
-            source: QuickCommandSource::Global,
-            mode: QuickCommandMode::Tab,
-            scope_tag: None,
-            kind: QuickCommandKind::Shell(ShellCommand::Shell("echo hi".to_owned())),
+    #[test]
+    fn a_shell_command_opens_as_it_is_and_takes_no_harness() {
+        let command = global(shell("npm run dev"));
+        let kept = || panic!("a shell command needs no harness");
+        let Opens::Command(argv) = opens(&command, None, kept).unwrap() else {
+            panic!("a shell command opens a command");
         };
-        ensure_trusted(&global_cmd, &loaded, None, false, &mut store).expect("global allowed");
+        assert_eq!(argv.words(), ["sh", "-lc", "npm run dev"]);
+        let why = opens(&command, Some(Harness::Pi), kept).unwrap_err();
+        assert!(why.starts_with("`--harness` is for a prompt"), "{why}");
+    }
 
-        let repo_cmd = QuickCommand {
-            id: "r".to_owned(),
-            label: "R".to_owned(),
-            source: QuickCommandSource::Repository,
-            mode: QuickCommandMode::Tab,
-            scope_tag: None,
-            kind: QuickCommandKind::Shell(ShellCommand::Shell("echo hi".to_owned())),
-        };
-        ensure_trusted(&repo_cmd, &loaded, None, true, &mut store).expect("auto_yes trusts");
-        assert!(store.is_trusted("local", "/tmp/repo", "deadbeef12345678"));
-        ensure_trusted(&repo_cmd, &loaded, None, false, &mut store)
-            .expect("now trusted without prompt");
+    fn terminal_key() -> TerminalKey {
+        TerminalKey::of(&api::TerminalKey {
+            id: 3,
+            made_at: Some(prost_types::Timestamp::default()),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_split_is_placed_beside_a_terminal() {
+        let command = global(shell("npm run dev"));
+        let opens = opens(&command, None, || Ok(Harness::Pi)).unwrap();
+        let worktree = WorktreeId::of(7).unwrap();
+        let beside = terminal_key();
+        let request = |place| open_request(&command, &opens, place, worktree, Some(beside));
+        assert_eq!(request(QuickCommandPlace::Tab).beside_terminal, None);
+        assert_eq!(
+            request(QuickCommandPlace::SplitDown).beside_terminal,
+            Some(beside.into())
+        );
+    }
+
+    #[test]
+    fn a_checkouts_command_opens_in_the_worktree_that_holds_its_file() {
+        let (here, holding) = (WorktreeId::of(1).unwrap(), WorktreeId::of(2).unwrap());
+        let beside = terminal_key();
+        let config = config(CheckoutFile::Repository);
+        assert_eq!(
+            in_own_worktree((holding, Some(beside)), holding, None, &config),
+            Ok((holding, Some(beside)))
+        );
+        assert_eq!(
+            in_own_worktree((here, Some(beside)), holding, None, &config),
+            Ok((holding, None))
+        );
+        let named = Some(Named::Key(beside));
+        let why = in_own_worktree((here, Some(beside)), holding, named, &config).unwrap_err();
+        assert_eq!(why, "terminal 3 is not in the worktree of /repo/lune.toml");
+    }
+
+    #[test]
+    fn both_files_of_a_checkout_are_trusted_only_once_someone_says_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = QuickCommandTrustStore::at(folder.path().join("trust.json"));
+        for file in [CheckoutFile::Repository, CheckoutFile::Local] {
+            let config = config(file);
+            let command = global(shell("echo hi"));
+            assert!(!store.trusts(None, &config));
+            ensure_trusted(&command, &config, None, true, &store).unwrap();
+            assert!(store.trusts(None, &config));
+            ensure_trusted(&command, &config, None, false, &store).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_trust_question_names_the_file_and_what_runs_and_hides_nothing() {
+        let config = config(CheckoutFile::Local);
+        let question = trust_question(&global(prompt(Some(Harness::Codex))), &config);
+        assert_eq!(
+            question,
+            format!(
+                "Trust every command in /repo/.lune.local.toml (sha256 {}) until it changes, and \
+                 ask codex {:?}?",
+                config.digest.short(),
+                "It\\u{202e}"
+            )
+        );
+        assert_eq!(config.digest.short().len(), 12);
+    }
+
+    #[test]
+    fn the_list_lines_its_columns_up_and_shows_hidden_characters() {
+        let commands = [global(shell("ls")), global(prompt(None))];
+        assert_eq!(
+            format_list_rows(&commands),
+            [
+                "it  global  shell   tab  It\\u{202e} [ci]",
+                "it  global  prompt  tab  It\\u{202e} [ci]",
+            ]
+        );
     }
 }

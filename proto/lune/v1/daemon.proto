@@ -3420,15 +3420,18 @@ message ListQuickCommandsRequest {
 message ListQuickCommandsResponse {
   repeated QuickCommand commands = 1;
   repeated string warnings = 2;
-  optional string repo_root = 3;
-  optional string repo_config_sha256 = 4;
 }
 
-enum QuickCommandSource {
-  QUICK_COMMAND_SOURCE_UNSPECIFIED = 0;
-  QUICK_COMMAND_SOURCE_GLOBAL = 1;
-  QUICK_COMMAND_SOURCE_REPOSITORY = 2;
-  QUICK_COMMAND_SOURCE_LOCAL = 3;
+enum QuickCommandFile {
+  QUICK_COMMAND_FILE_UNSPECIFIED = 0;
+  QUICK_COMMAND_FILE_REPOSITORY = 1;
+  QUICK_COMMAND_FILE_LOCAL = 2;
+}
+
+message QuickCommandCheckout {
+  string root = 1;
+  QuickCommandFile file = 2;
+  bytes sha256 = 3;
 }
 
 enum QuickCommandMode {
@@ -3442,18 +3445,23 @@ enum QuickCommandMode {
 message QuickCommand {
   string id = 1;
   string label = 2;
-  QuickCommandSource source = 3;
-  QuickCommandMode mode = 4;
-  optional string scope_tag = 5;
+  QuickCommandMode mode = 3;
+  optional string scope_tag = 4;
+  oneof source {
+    google.protobuf.Empty global = 5;
+    QuickCommandCheckout checkout = 6;
+  }
   oneof kind {
-    QuickShellCommand shell = 6;
-    QuickPromptCommand prompt = 7;
+    QuickShellCommand shell = 7;
+    QuickPromptCommand prompt = 8;
   }
 }
 
 message QuickShellCommand {
-  repeated string argv = 1;
-  optional string command = 2;
+  oneof runs {
+    Argv argv = 1;
+    string script = 2;
+  }
 }
 
 message QuickPromptCommand {

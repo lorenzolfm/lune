@@ -280,17 +280,21 @@ lune update [--mux]
   piped stdin when given no text, keys, or `--enter`. `lune term read` prints
   the visible screen (or full scrollback with `--full`). Stale `<id>@<made_at>`
   keys whose terminal was recreated are refused. Exits 5 where no luned runs.
-- `run` lists and executes saved `[[quick_commands]]` from global
-  `~/.config/lune/config.toml`, repository `<repo>/lune.toml`, and local
-  `<repo>/.lune.local.toml` (precedence `local > repo > global`), locally or on
-  a watched remote machine with `--on <machine>`. `lune run --list` prints each
-  resolved command's id, source, mode, kind, scope, and preview. `lune run <id>`
-  executes a shell or prompt command in its configured mode or an overridden
-  `--mode` (`--tab`, `--split-right`, `--split-down`, or `--insert` without
-  pressing Enter), targeting `--to` (or `$LUNE_MUX_TERMINAL`) and `--dir`. Use
-  `--harness` to override the agent harness for a prompt preset, and `--yes` to
-  trust an untrusted or modified repository `lune.toml` non-interactively. Exits
-  5 where no luned runs.
+- `run` lists and executes saved `[[quick_commands]]` from local
+  `<repo>/.lune.local.toml`, repository `<repo>/lune.toml`, and global
+  `~/.config/lune/config.toml` (an id in an earlier file hides the same id in a
+  later one), on this machine or on a watched one with `--on <machine>`. The
+  files are the ones of `--dir`, else of the worktree of `--to`, else of the
+  current directory; with `--on` and neither, only the global one. `lune run
+  --list` prints each command's id, source, kind, mode, label, and scope. `lune
+  run <id>` opens a shell or prompt command in its own mode or in the one
+  `--mode` names (`--tab`, `--split-right`, `--split-down`, or `--insert`, which
+  types it into `--to` or `$LUNE_MUX_TERMINAL` without pressing Enter), and
+  prints the key of a terminal it opens. A command of a repository's file opens
+  only in the worktree that holds the file. `--harness` overrides the agent of a
+  prompt. Neither repository file runs before you trust its current content:
+  `lune run` asks in a terminal, refuses elsewhere, and `--yes` trusts it without
+  asking, so read the file before you pass it. Exits 5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
   paused (with why), resumed, retried, switched to another harness, taken over,

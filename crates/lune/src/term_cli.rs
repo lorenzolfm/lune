@@ -450,7 +450,7 @@ pub(crate) fn resolve_terminal(
     }
 }
 
-fn resolve_worktree_by_dir(
+pub(crate) fn resolve_worktree_by_dir(
     projects: &[Project],
     dir: &Path,
     remote: bool,

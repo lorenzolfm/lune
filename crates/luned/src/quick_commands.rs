@@ -1,21 +1,24 @@
-use std::collections::{BTreeMap, HashSet};
-use std::fs::DirBuilder;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use lune_domain::agent::Harness;
-use lune_domain::projects::{Argv, Dir};
+use lune_domain::projects::{Argv, Dir, Name, Opens, Prompted, quoted};
+use lune_protocol::program_resume::escape_for_display;
 use lune_protocol::sha256::{digest_to_hex, sha256};
-use serde::{Deserialize, Serialize};
 use toml::Value;
+use toml::map::Map;
 
 use crate::api;
 use crate::config_file::{
-    ConfigStamp, OwnerPolicy, config_path, read_bounded_file, read_config_file_with_stamp, stamp_of,
+    ConfigStamp, OwnerPolicy, config_path, read_config_file_with_stamp, stamp_of,
 };
-use crate::fs_atomic::atomic_write;
-use crate::{git, state};
+use crate::git;
+
+mod trust;
+
+pub use trust::QuickCommandTrustStore;
 
 pub const QUICK_COMMANDS_SCOPE_MAX: usize = 50;
 
@@ -23,48 +26,25 @@ const QUICK_COMMANDS_RAW_ENTRIES_MAX: usize = 256;
 
 pub const QUICK_COMMAND_ID_BYTES_MAX: usize = 64;
 
-pub const QUICK_COMMAND_LABEL_BYTES_MAX: usize = 128;
-
-pub const QUICK_COMMAND_SCOPE_TAG_BYTES_MAX: usize = 64;
-
-pub const QUICK_COMMAND_ARGS_MAX: usize = 64;
-
-pub const QUICK_COMMAND_ARG_BYTES_MAX: usize = 4096;
-
-pub const QUICK_COMMAND_SHELL_BYTES_MAX: usize = 16 * 1024;
-
 pub const QUICK_COMMAND_PROMPT_BYTES_MAX: usize = 32 * 1024;
 
 const QUICK_COMMAND_WARNINGS_MAX: usize = 64;
 
-const TRUST_STORE_FILE: &str = "quick-command-trust.json";
+const SHORT_DIGEST_CHARS: usize = 12;
 
-const TRUST_STORE_BYTES_MAX: usize = 256 * 1024;
+const SHELL_KEYS: [&str; 3] = ["argv", "shell", "command"];
 
-const TRUST_ENTRIES_MAX: usize = 2048;
+const PROMPT_KEYS: [&str; 2] = ["prompt", "harness"];
 
-const REPO_CONFIG_FILE: &str = "lune.toml";
-
-const LOCAL_CONFIG_FILE: &str = ".lune.local.toml";
-
-const ALLOWED_KEYS: [&str; 9] = [
-    "id", "label", "kind", "argv", "shell", "command", "prompt", "harness", "mode",
-];
-
-const ALLOWED_EXTRA_KEYS: [&str; 2] = ["scope", "scope_tag"];
+const COMMON_KEYS: [&str; 6] = ["id", "label", "kind", "mode", "scope", "scope_tag"];
 
 const _: () = assert!(QUICK_COMMANDS_SCOPE_MAX > 0);
 const _: () = assert!(QUICK_COMMANDS_RAW_ENTRIES_MAX >= QUICK_COMMANDS_SCOPE_MAX);
 const _: () = assert!(QUICK_COMMAND_ID_BYTES_MAX > 0);
-const _: () = assert!(QUICK_COMMAND_LABEL_BYTES_MAX > 0);
-const _: () = assert!(QUICK_COMMAND_SCOPE_TAG_BYTES_MAX > 0);
-const _: () = assert!(QUICK_COMMAND_ARGS_MAX > 0);
-const _: () = assert!(QUICK_COMMAND_ARG_BYTES_MAX > 0);
-const _: () = assert!(QUICK_COMMAND_SHELL_BYTES_MAX > 0);
+const _: () = assert!(QUICK_COMMAND_ID_BYTES_MAX <= lune_domain::projects::NAME_CHARS_MAX);
 const _: () = assert!(QUICK_COMMAND_PROMPT_BYTES_MAX > 0);
 const _: () = assert!(QUICK_COMMAND_WARNINGS_MAX > 0);
-const _: () = assert!(TRUST_STORE_BYTES_MAX > 0);
-const _: () = assert!(TRUST_ENTRIES_MAX > 0);
+const _: () = assert!(SHORT_DIGEST_CHARS <= 64);
 
 static GLOBAL_CACHE: Mutex<Option<CachedGlobal>> = Mutex::new(None);
 
@@ -72,71 +52,231 @@ static GLOBAL_CACHE: Mutex<Option<CachedGlobal>> = Mutex::new(None);
 struct CachedGlobal {
     path: PathBuf,
     stamp: Option<ConfigStamp>,
-    parsed: ParsedScope,
+    loaded: LoadedQuickCommands,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum QuickCommandSource {
-    Global,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QuickCommandId(String);
+
+impl QuickCommandId {
+    pub fn parse(raw: &str) -> Result<QuickCommandId, String> {
+        if raw.is_empty() || raw.len() > QUICK_COMMAND_ID_BYTES_MAX {
+            return Err(format!(
+                "`id` must be 1..={QUICK_COMMAND_ID_BYTES_MAX} bytes"
+            ));
+        }
+        if !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+        {
+            return Err(format!(
+                "`id` {raw:?} may contain only ASCII letters, digits, `-`, `_`, `.`, or `:`"
+            ));
+        }
+        Ok(QuickCommandId(raw.to_owned()))
+    }
+
+    fn of_label(label: &Name) -> Result<QuickCommandId, String> {
+        let words = label
+            .as_str()
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        if words.is_empty() {
+            return Err(
+                "could not derive a valid `id` from `label`; set `id` explicitly".to_owned(),
+            );
+        }
+        QuickCommandId::parse(&words.join("-"))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckoutFile {
     Repository,
     Local,
 }
 
-impl QuickCommandSource {
+impl CheckoutFile {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
-            QuickCommandSource::Global => "global",
-            QuickCommandSource::Repository => "repo",
-            QuickCommandSource::Local => "local",
+            CheckoutFile::Repository => "lune.toml",
+            CheckoutFile::Local => ".lune.local.toml",
         }
     }
 
-    #[must_use]
-    pub const fn to_api(self) -> api::QuickCommandSource {
+    const fn to_api(self) -> api::QuickCommandFile {
         match self {
-            QuickCommandSource::Global => api::QuickCommandSource::Global,
-            QuickCommandSource::Repository => api::QuickCommandSource::Repository,
-            QuickCommandSource::Local => api::QuickCommandSource::Local,
+            CheckoutFile::Repository => api::QuickCommandFile::Repository,
+            CheckoutFile::Local => api::QuickCommandFile::Local,
         }
     }
 
-    #[must_use]
-    pub fn of_api(value: i32) -> Option<Self> {
-        match api::QuickCommandSource::try_from(value).ok()? {
-            api::QuickCommandSource::Global => Some(QuickCommandSource::Global),
-            api::QuickCommandSource::Repository => Some(QuickCommandSource::Repository),
-            api::QuickCommandSource::Local => Some(QuickCommandSource::Local),
-            api::QuickCommandSource::Unspecified => None,
+    fn of_api(value: i32) -> Result<Self, String> {
+        match api::QuickCommandFile::try_from(value) {
+            Ok(api::QuickCommandFile::Repository) => Ok(CheckoutFile::Repository),
+            Ok(api::QuickCommandFile::Local) => Ok(CheckoutFile::Local),
+            Ok(api::QuickCommandFile::Unspecified) | Err(_) => {
+                Err("quick command comes from an unknown file".to_owned())
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum QuickCommandMode {
-    #[default]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ConfigDigest([u8; 32]);
+
+impl ConfigDigest {
+    #[must_use]
+    pub fn of(content: &str) -> ConfigDigest {
+        ConfigDigest(sha256(content.as_bytes()))
+    }
+
+    #[must_use]
+    pub fn short(&self) -> String {
+        let mut hex = self.to_string();
+        hex.truncate(SHORT_DIGEST_CHARS);
+        hex
+    }
+}
+
+impl fmt::Display for ConfigDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        digest_to_hex(&self.0)
+            .iter()
+            .try_for_each(|digit| write!(f, "{}", char::from(*digit)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CheckoutConfig {
+    pub root: Dir,
+    pub file: CheckoutFile,
+    pub digest: ConfigDigest,
+}
+
+impl CheckoutConfig {
+    fn to_api(&self) -> api::QuickCommandCheckout {
+        api::QuickCommandCheckout {
+            root: self.root.as_str().to_owned(),
+            file: self.file.to_api().into(),
+            sha256: self.digest.0.to_vec(),
+        }
+    }
+
+    fn of_api(value: api::QuickCommandCheckout) -> Result<Self, String> {
+        Ok(CheckoutConfig {
+            root: Dir::parse(&value.root)?,
+            file: CheckoutFile::of_api(value.file)?,
+            digest: <[u8; 32]>::try_from(value.sha256)
+                .map(ConfigDigest)
+                .map_err(|wrong| format!("a SHA-256 digest is 32 bytes, not {}", wrong.len()))?,
+        })
+    }
+}
+
+impl fmt::Display for CheckoutConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.root, self.file.name())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickCommandSource {
+    Global,
+    Checkout(CheckoutConfig),
+}
+
+impl QuickCommandSource {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            QuickCommandSource::Global => "global",
+            QuickCommandSource::Checkout(config) => match config.file {
+                CheckoutFile::Repository => "repo",
+                CheckoutFile::Local => "local",
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn checkout(&self) -> Option<&CheckoutConfig> {
+        match self {
+            QuickCommandSource::Global => None,
+            QuickCommandSource::Checkout(config) => Some(config),
+        }
+    }
+
+    fn to_api(&self) -> api::quick_command::Source {
+        match self {
+            QuickCommandSource::Global => api::quick_command::Source::Global(()),
+            QuickCommandSource::Checkout(config) => {
+                api::quick_command::Source::Checkout(config.to_api())
+            }
+        }
+    }
+
+    fn of_api(value: api::quick_command::Source) -> Result<Self, String> {
+        match value {
+            api::quick_command::Source::Global(()) => Ok(QuickCommandSource::Global),
+            api::quick_command::Source::Checkout(config) => {
+                CheckoutConfig::of_api(config).map(QuickCommandSource::Checkout)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickCommandPlace {
     Tab,
     SplitRight,
     SplitDown,
+}
+
+impl QuickCommandPlace {
+    #[must_use]
+    pub const fn placement(self) -> api::open_terminal_request::Placement {
+        match self {
+            QuickCommandPlace::Tab => api::open_terminal_request::Placement::Tab,
+            QuickCommandPlace::SplitRight => api::open_terminal_request::Placement::SplitRight,
+            QuickCommandPlace::SplitDown => api::open_terminal_request::Placement::SplitDown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickCommandMode {
+    Open(QuickCommandPlace),
     Insert,
 }
 
 impl QuickCommandMode {
+    pub const TAB: QuickCommandMode = QuickCommandMode::Open(QuickCommandPlace::Tab);
+    pub const SPLIT_RIGHT: QuickCommandMode = QuickCommandMode::Open(QuickCommandPlace::SplitRight);
+    pub const SPLIT_DOWN: QuickCommandMode = QuickCommandMode::Open(QuickCommandPlace::SplitDown);
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            QuickCommandMode::Tab => "tab",
-            QuickCommandMode::SplitRight => "split_right",
-            QuickCommandMode::SplitDown => "split_down",
+            QuickCommandMode::TAB => "tab",
+            QuickCommandMode::SPLIT_RIGHT => "split_right",
+            QuickCommandMode::SPLIT_DOWN => "split_down",
             QuickCommandMode::Insert => "insert",
         }
     }
 
-    pub fn parse_str(value: &str) -> Result<Self, String> {
-        match value.trim() {
-            "tab" => Ok(QuickCommandMode::Tab),
-            "split_right" | "split-right" => Ok(QuickCommandMode::SplitRight),
-            "split_down" | "split-down" => Ok(QuickCommandMode::SplitDown),
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "tab" => Ok(QuickCommandMode::TAB),
+            "split_right" | "split-right" => Ok(QuickCommandMode::SPLIT_RIGHT),
+            "split_down" | "split-down" => Ok(QuickCommandMode::SPLIT_DOWN),
             "insert" => Ok(QuickCommandMode::Insert),
             other => Err(format!(
                 "unknown mode {other:?} (expected tab, split_right, split_down, or insert)"
@@ -144,108 +284,161 @@ impl QuickCommandMode {
         }
     }
 
-    #[must_use]
-    pub const fn to_api(self) -> api::QuickCommandMode {
+    const fn to_api(self) -> api::QuickCommandMode {
         match self {
-            QuickCommandMode::Tab => api::QuickCommandMode::Tab,
-            QuickCommandMode::SplitRight => api::QuickCommandMode::SplitRight,
-            QuickCommandMode::SplitDown => api::QuickCommandMode::SplitDown,
+            QuickCommandMode::TAB => api::QuickCommandMode::Tab,
+            QuickCommandMode::SPLIT_RIGHT => api::QuickCommandMode::SplitRight,
+            QuickCommandMode::SPLIT_DOWN => api::QuickCommandMode::SplitDown,
             QuickCommandMode::Insert => api::QuickCommandMode::Insert,
         }
     }
 
-    #[must_use]
-    pub fn of_api(value: i32) -> Option<Self> {
-        match api::QuickCommandMode::try_from(value).ok()? {
-            api::QuickCommandMode::Tab => Some(QuickCommandMode::Tab),
-            api::QuickCommandMode::SplitRight => Some(QuickCommandMode::SplitRight),
-            api::QuickCommandMode::SplitDown => Some(QuickCommandMode::SplitDown),
-            api::QuickCommandMode::Insert => Some(QuickCommandMode::Insert),
-            api::QuickCommandMode::Unspecified => None,
+    fn of_api(value: i32) -> Result<Self, String> {
+        match api::QuickCommandMode::try_from(value) {
+            Ok(api::QuickCommandMode::Tab) => Ok(QuickCommandMode::TAB),
+            Ok(api::QuickCommandMode::SplitRight) => Ok(QuickCommandMode::SPLIT_RIGHT),
+            Ok(api::QuickCommandMode::SplitDown) => Ok(QuickCommandMode::SPLIT_DOWN),
+            Ok(api::QuickCommandMode::Insert) => Ok(QuickCommandMode::Insert),
+            Ok(api::QuickCommandMode::Unspecified) | Err(_) => {
+                Err("quick command has unknown mode".to_owned())
+            }
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellScript {
+    text: String,
+    argv: Argv,
+}
+
+impl ShellScript {
+    pub fn parse(text: &str) -> Result<ShellScript, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("a shell command must not be empty".to_owned());
+        }
+        let argv = Argv::parse(vec!["sh".to_owned(), "-lc".to_owned(), text.to_owned()])?;
+        Ok(ShellScript {
+            text: text.to_owned(),
+            argv,
+        })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellCommand {
-    Argv(Vec<String>),
-    Shell(String),
+    Argv(Argv),
+    Script(ShellScript),
 }
 
 impl ShellCommand {
-    pub fn to_argv(&self) -> Result<Argv, String> {
-        match self {
-            ShellCommand::Argv(words) => Argv::parse(words.clone()),
-            ShellCommand::Shell(script) => {
-                Argv::parse(vec!["sh".to_owned(), "-lc".to_owned(), script.clone()])
-            }
-        }
-    }
-
     #[must_use]
-    pub fn as_insert_text(&self) -> String {
+    pub const fn argv(&self) -> &Argv {
         match self {
-            ShellCommand::Shell(script) => script.clone(),
-            ShellCommand::Argv(words) => words
-                .iter()
-                .map(|word| shell_quote(word))
-                .collect::<Vec<_>>()
-                .join(" "),
+            ShellCommand::Argv(argv) => argv,
+            ShellCommand::Script(script) => &script.argv,
         }
     }
 
-    #[must_use]
-    pub fn to_api(&self) -> api::QuickShellCommand {
+    fn insert_text(&self) -> String {
         match self {
-            ShellCommand::Argv(words) => api::QuickShellCommand {
-                argv: words.clone(),
-                command: None,
-            },
-            ShellCommand::Shell(script) => api::QuickShellCommand {
-                argv: Vec::new(),
-                command: Some(script.clone()),
-            },
+            ShellCommand::Argv(argv) => quoted(argv.words()),
+            ShellCommand::Script(script) => script.text.clone(),
         }
     }
 
-    pub fn of_api(value: api::QuickShellCommand) -> Result<Self, String> {
-        match (value.argv.is_empty(), value.command) {
-            (false, None) => Ok(ShellCommand::Argv(value.argv)),
-            (true, Some(script)) if !script.trim().is_empty() => Ok(ShellCommand::Shell(script)),
-            (false, Some(_)) => {
-                Err("shell quick command cannot set both argv and command".to_owned())
+    fn to_api(&self) -> api::QuickShellCommand {
+        let runs = match self {
+            ShellCommand::Argv(argv) => api::quick_shell_command::Runs::Argv(argv.to_api()),
+            ShellCommand::Script(script) => {
+                api::quick_shell_command::Runs::Script(script.text.clone())
             }
-            (true, _) => Err("shell quick command has neither argv nor command".to_owned()),
+        };
+        api::QuickShellCommand { runs: Some(runs) }
+    }
+
+    fn of_api(value: api::QuickShellCommand) -> Result<Self, String> {
+        match value.runs {
+            Some(api::quick_shell_command::Runs::Argv(argv)) => {
+                Argv::of_api(argv).map(ShellCommand::Argv)
+            }
+            Some(api::quick_shell_command::Runs::Script(script)) => {
+                ShellScript::parse(&script).map(ShellCommand::Script)
+            }
+            None => Err("shell quick command says nothing to run".to_owned()),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptText(String);
+
+impl PromptText {
+    pub fn parse(text: &str) -> Result<PromptText, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("`prompt` must not be empty".to_owned());
+        }
+        if text.len() > QUICK_COMMAND_PROMPT_BYTES_MAX {
+            return Err(format!(
+                "`prompt` exceeds {QUICK_COMMAND_PROMPT_BYTES_MAX} bytes"
+            ));
+        }
+        if text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return Err("`prompt` holds a control character".to_owned());
+        }
+        Ok(PromptText(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptCommand {
-    pub prompt: String,
+    pub prompt: PromptText,
     pub harness: Option<Harness>,
 }
 
 impl PromptCommand {
-    #[must_use]
-    pub fn to_api(&self) -> api::QuickPromptCommand {
+    pub fn opens_in(&self, harness: Harness) -> Result<Opens, String> {
+        Prompted::of_api(api::Prompted {
+            harness: harness.to_api().into(),
+            words: self.prompt.as_str().to_owned(),
+            launch_options: None,
+        })
+        .map(Opens::Agent)
+        .map_err(|why| format!("`prompt` cannot start {}: {why}", harness.program()))
+    }
+
+    fn opens_everywhere(&self) -> Result<(), String> {
+        let all = Harness::ALL;
+        let harnesses = self.harness.as_ref().map_or(&all[..], std::slice::from_ref);
+        harnesses
+            .iter()
+            .try_for_each(|harness| self.opens_in(*harness).map(drop))
+    }
+
+    fn to_api(&self) -> api::QuickPromptCommand {
         api::QuickPromptCommand {
-            prompt: self.prompt.clone(),
+            prompt: self.prompt.as_str().to_owned(),
             harness: self.harness.map(Harness::to_api).map(i32::from),
         }
     }
 
-    pub fn of_api(value: api::QuickPromptCommand) -> Result<Self, String> {
-        if value.prompt.trim().is_empty() {
-            return Err("prompt quick command has empty prompt".to_owned());
-        }
-        let harness = value
-            .harness
-            .map(|raw| Harness::said(Some(raw)))
-            .transpose()?;
+    fn of_api(value: &api::QuickPromptCommand) -> Result<Self, String> {
         Ok(PromptCommand {
-            prompt: value.prompt,
-            harness,
+            prompt: PromptText::parse(&value.prompt)?,
+            harness: value
+                .harness
+                .map(|raw| Harness::said(Some(raw)))
+                .transpose()?,
         })
     }
 }
@@ -268,11 +461,11 @@ impl QuickCommandKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickCommand {
-    pub id: String,
-    pub label: String,
+    pub id: QuickCommandId,
+    pub label: Name,
     pub source: QuickCommandSource,
     pub mode: QuickCommandMode,
-    pub scope_tag: Option<String>,
+    pub scope_tag: Option<Name>,
     pub kind: QuickCommandKind,
 }
 
@@ -280,55 +473,50 @@ impl QuickCommand {
     #[must_use]
     pub fn insert_text(&self) -> String {
         match &self.kind {
-            QuickCommandKind::Shell(shell) => shell.as_insert_text(),
-            QuickCommandKind::Prompt(prompt) => prompt.prompt.clone(),
+            QuickCommandKind::Shell(shell) => shell.insert_text(),
+            QuickCommandKind::Prompt(prompt) => prompt.prompt.as_str().to_owned(),
         }
     }
 
     #[must_use]
-    pub fn to_api(&self) -> api::QuickCommand {
+    pub fn preview_lines(&self) -> Vec<String> {
+        self.insert_text().lines().map(escape_for_display).collect()
+    }
+
+    fn to_api(&self) -> api::QuickCommand {
         let kind = match &self.kind {
             QuickCommandKind::Shell(shell) => api::quick_command::Kind::Shell(shell.to_api()),
             QuickCommandKind::Prompt(prompt) => api::quick_command::Kind::Prompt(prompt.to_api()),
         };
         api::QuickCommand {
-            id: self.id.clone(),
-            label: self.label.clone(),
-            source: self.source.to_api().into(),
+            id: self.id.as_str().to_owned(),
+            label: self.label.as_str().to_owned(),
             mode: self.mode.to_api().into(),
-            scope_tag: self.scope_tag.clone(),
+            scope_tag: self.scope_tag.as_ref().map(|tag| tag.as_str().to_owned()),
+            source: Some(self.source.to_api()),
             kind: Some(kind),
         }
     }
 
-    pub fn of_api(value: api::QuickCommand) -> Result<Self, String> {
-        let source = QuickCommandSource::of_api(value.source)
-            .ok_or_else(|| "quick command has unknown source".to_owned())?;
-        let mode = QuickCommandMode::of_api(value.mode)
-            .ok_or_else(|| "quick command has unknown mode".to_owned())?;
+    fn of_api(value: api::QuickCommand) -> Result<Self, String> {
         let kind = match value.kind {
             Some(api::quick_command::Kind::Shell(shell)) => {
                 QuickCommandKind::Shell(ShellCommand::of_api(shell)?)
             }
             Some(api::quick_command::Kind::Prompt(prompt)) => {
-                QuickCommandKind::Prompt(PromptCommand::of_api(prompt)?)
+                QuickCommandKind::Prompt(PromptCommand::of_api(&prompt)?)
             }
             None => return Err("quick command has no kind".to_owned()),
         };
-        if value.id.is_empty() {
-            return Err("quick command has empty id".to_owned());
-        }
-        let label = if value.label.is_empty() {
-            value.id.clone()
-        } else {
-            value.label
-        };
         Ok(QuickCommand {
-            id: value.id,
-            label,
-            source,
-            mode,
-            scope_tag: value.scope_tag,
+            id: QuickCommandId::parse(&value.id)?,
+            label: Name::parse(&value.label)?,
+            source: value
+                .source
+                .ok_or_else(|| "quick command has no source".to_owned())
+                .and_then(QuickCommandSource::of_api)?,
+            mode: QuickCommandMode::of_api(value.mode)?,
+            scope_tag: value.scope_tag.as_deref().map(Name::parse).transpose()?,
             kind,
         })
     }
@@ -338,8 +526,6 @@ impl QuickCommand {
 pub struct LoadedQuickCommands {
     pub commands: Vec<QuickCommand>,
     pub warnings: Vec<String>,
-    pub repo_root: Option<String>,
-    pub repo_config_sha256: Option<String>,
 }
 
 impl LoadedQuickCommands {
@@ -348,432 +534,289 @@ impl LoadedQuickCommands {
         api::ListQuickCommandsResponse {
             commands: self.commands.iter().map(QuickCommand::to_api).collect(),
             warnings: self.warnings.clone(),
-            repo_root: self.repo_root.clone(),
-            repo_config_sha256: self.repo_config_sha256.clone(),
         }
     }
 
     pub fn of_api(value: api::ListQuickCommandsResponse) -> Result<Self, String> {
-        let mut commands = Vec::with_capacity(value.commands.len());
-        for command in value.commands {
-            commands.push(QuickCommand::of_api(command)?);
-        }
+        let commands = value.commands.into_iter().map(QuickCommand::of_api);
         Ok(LoadedQuickCommands {
-            commands,
+            commands: commands.collect::<Result<_, _>>()?,
             warnings: value.warnings,
-            repo_root: value.repo_root,
-            repo_config_sha256: value.repo_config_sha256,
         })
     }
-}
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ParsedScope {
-    commands: Vec<QuickCommand>,
-    warnings: Vec<String>,
+    fn warn(&mut self, message: String) {
+        if self.warnings.len() < QUICK_COMMAND_WARNINGS_MAX {
+            self.warnings.push(message);
+        }
+    }
 }
 
 #[must_use]
 pub fn load_for_dir(dir: Option<&Dir>) -> LoadedQuickCommands {
-    let global = load_global_cached();
-    let repo_root = dir.and_then(resolve_repo_root);
-    load_with_scopes(global, repo_root.as_deref())
-}
-
-#[must_use]
-pub fn load_from_paths(
-    global_path: Option<&Path>,
-    repo_root: Option<&Path>,
-) -> LoadedQuickCommands {
-    let global = global_path.map_or_else(ParsedScope::default, |path| {
-        load_scope_file(path, QuickCommandSource::Global).0
+    let global = config_path().map_or_else(LoadedQuickCommands::default, |path| {
+        load_global_cached_at(&path)
     });
-    load_with_scopes(global, repo_root)
+    let root = dir.and_then(repository_root);
+    with_checkout(global, root.as_ref())
 }
 
-fn load_with_scopes(global: ParsedScope, repo_root: Option<&Path>) -> LoadedQuickCommands {
-    let (repo, repo_sha256) = match repo_root {
-        Some(root) => {
-            let repo_path = root.join(REPO_CONFIG_FILE);
-            load_scope_file(&repo_path, QuickCommandSource::Repository)
-        }
-        None => (ParsedScope::default(), None),
+fn with_checkout(global: LoadedQuickCommands, root: Option<&Dir>) -> LoadedQuickCommands {
+    let checkout = |file: CheckoutFile| {
+        root.map_or_else(LoadedQuickCommands::default, |root| {
+            load_checkout(root, file)
+        })
     };
-    let local = match repo_root {
-        Some(root) => {
-            let local_path = root.join(LOCAL_CONFIG_FILE);
-            load_scope_file(&local_path, QuickCommandSource::Local).0
-        }
-        None => ParsedScope::default(),
-    };
-    let mut warnings = Vec::new();
+    let repository = checkout(CheckoutFile::Repository);
+    let local = checkout(CheckoutFile::Local);
+    let mut merged = LoadedQuickCommands::default();
+    let mut seen = HashSet::new();
+    merged.commands = local
+        .commands
+        .into_iter()
+        .chain(repository.commands)
+        .chain(global.commands)
+        .filter(|command| seen.insert(command.id.clone()))
+        .collect();
     for warning in global
         .warnings
         .into_iter()
-        .chain(repo.warnings)
+        .chain(repository.warnings)
         .chain(local.warnings)
     {
-        push_warning(&mut warnings, warning);
+        merged.warn(warning);
     }
-    let commands = merge_scopes(global.commands, repo.commands, local.commands);
-    LoadedQuickCommands {
-        commands,
-        warnings,
-        repo_root: repo_root.map(|root| root.to_string_lossy().into_owned()),
-        repo_config_sha256: repo_sha256,
-    }
+    merged
 }
 
-fn load_global_cached() -> ParsedScope {
-    let Some(path) = config_path() else {
-        return ParsedScope::default();
+fn load_checkout(root: &Dir, file: CheckoutFile) -> LoadedQuickCommands {
+    let path = root.as_path().join(file.name());
+    let source = |content: &str| {
+        QuickCommandSource::Checkout(CheckoutConfig {
+            root: root.clone(),
+            file,
+            digest: ConfigDigest::of(content),
+        })
     };
-    load_global_cached_at(&path)
+    load_scope(&path, source).0
 }
 
-fn load_global_cached_at(path: &Path) -> ParsedScope {
+fn load_global_cached_at(path: &Path) -> LoadedQuickCommands {
     let current_stamp = stamp_of(path);
     let mut guard = GLOBAL_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(cached) = guard.as_ref()
         && cached.path == path
         && cached.stamp == current_stamp
     {
-        return cached.parsed.clone();
+        return cached.loaded.clone();
     }
-    let (parsed, read_stamp) = load_scope_file_with_stamp(path, QuickCommandSource::Global);
+    let (loaded, stamp) = load_scope(path, |_| QuickCommandSource::Global);
     *guard = Some(CachedGlobal {
         path: path.to_path_buf(),
-        stamp: read_stamp,
-        parsed: parsed.clone(),
+        stamp,
+        loaded: loaded.clone(),
     });
-    parsed
+    loaded
 }
 
-fn load_scope_file(path: &Path, source: QuickCommandSource) -> (ParsedScope, Option<String>) {
-    match read_config_file_with_stamp(path, OwnerPolicy::CurrentUserOrRoot) {
-        Ok(Some(read)) => {
-            let digest = if source == QuickCommandSource::Repository {
-                Some(sha256_hex(read.content.as_bytes()))
-            } else {
-                None
-            };
-            (
-                parse_quick_commands_toml(&read.content, source, path),
-                digest,
-            )
-        }
-        Ok(None) => (ParsedScope::default(), None),
-        Err(failed) => (
-            ParsedScope {
-                commands: Vec::new(),
-                warnings: vec![format!(
-                    "{}: {}",
-                    path.display(),
-                    failed.error.format_reason()
-                )],
-            },
-            None,
-        ),
-    }
-}
-
-fn load_scope_file_with_stamp(
+fn load_scope(
     path: &Path,
-    source: QuickCommandSource,
-) -> (ParsedScope, Option<ConfigStamp>) {
+    source: impl FnOnce(&str) -> QuickCommandSource,
+) -> (LoadedQuickCommands, Option<ConfigStamp>) {
     match read_config_file_with_stamp(path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(read)) => (
-            parse_quick_commands_toml(&read.content, source, path),
+            parse_quick_commands(&read.content, &source(&read.content), path),
             Some(read.stamp),
         ),
-        Ok(None) => (ParsedScope::default(), None),
-        Err(failed) => (
-            ParsedScope {
-                commands: Vec::new(),
-                warnings: vec![format!(
-                    "{}: {}",
-                    path.display(),
-                    failed.error.format_reason()
-                )],
-            },
-            failed.stamp,
-        ),
-    }
-}
-
-fn resolve_repo_root(dir: &Dir) -> Option<PathBuf> {
-    let top = git::says(dir, "rev-parse", &["--show-toplevel"], &[] as &[&str]).ok()?;
-    let trimmed = top.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(trimmed))
-}
-
-fn merge_scopes(
-    global: Vec<QuickCommand>,
-    repo: Vec<QuickCommand>,
-    local: Vec<QuickCommand>,
-) -> Vec<QuickCommand> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut merged = Vec::with_capacity(local.len() + repo.len() + global.len());
-    for command in local.into_iter().chain(repo).chain(global) {
-        if seen.insert(command.id.clone()) {
-            merged.push(command);
+        Ok(None) => (LoadedQuickCommands::default(), None),
+        Err(failed) => {
+            let mut loaded = LoadedQuickCommands::default();
+            loaded.warn(failed.error.format_with_path(path));
+            (loaded, failed.stamp)
         }
     }
-    merged
 }
 
-#[must_use]
-fn parse_quick_commands_toml(
+fn repository_root(dir: &Dir) -> Option<Dir> {
+    let top = git::says(dir, "rev-parse", &["--show-toplevel"], &[] as &[&str]).ok()?;
+    Dir::parse(&top).ok()
+}
+
+fn parse_quick_commands(
     content: &str,
-    source: QuickCommandSource,
+    source: &QuickCommandSource,
     path: &Path,
-) -> ParsedScope {
-    let mut parsed = ParsedScope::default();
-    let table: Value = match toml::from_str(content) {
-        Ok(value) => value,
+) -> LoadedQuickCommands {
+    let mut loaded = LoadedQuickCommands::default();
+    let path = path.display();
+    let table: Map<String, Value> = match toml::from_str(content) {
+        Ok(table) => table,
         Err(error) => {
-            push_warning(
-                &mut parsed.warnings,
-                format!("{} did not parse: {error}", path.display()),
-            );
-            return parsed;
+            let read = error.span().map_or(0, |span| span.start);
+            let lines = content.bytes().take(read).filter(|byte| *byte == b'\n');
+            let line = lines.count() + 1;
+            loaded.warn(format!("{path}:{line}: {}", error.message()));
+            return loaded;
         }
     };
     let Some(entries) = table.get("quick_commands") else {
-        return parsed;
+        return loaded;
     };
-    let Some(list) = entries.as_array() else {
-        push_warning(
-            &mut parsed.warnings,
-            format!(
-                "{}: [[quick_commands]] must be an array of tables",
-                path.display()
-            ),
-        );
-        return parsed;
+    let Some(entries) = entries.as_array() else {
+        loaded.warn(format!(
+            "{path}: [[quick_commands]] must be an array of tables"
+        ));
+        return loaded;
     };
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    for (index, item) in list.iter().take(QUICK_COMMANDS_RAW_ENTRIES_MAX).enumerate() {
-        if parsed.commands.len() >= QUICK_COMMANDS_SCOPE_MAX {
-            push_warning(
-                &mut parsed.warnings,
-                format!(
-                    "{}: more than {QUICK_COMMANDS_SCOPE_MAX} quick_commands entries; ignoring extras",
-                    path.display()
-                ),
-            );
+    if entries.len() > QUICK_COMMANDS_RAW_ENTRIES_MAX {
+        loaded.warn(format!(
+            "{path}: quick_commands exceeds {QUICK_COMMANDS_RAW_ENTRIES_MAX} raw entries"
+        ));
+    }
+    let mut seen = HashSet::new();
+    for (index, entry) in entries
+        .iter()
+        .take(QUICK_COMMANDS_RAW_ENTRIES_MAX)
+        .enumerate()
+    {
+        if loaded.commands.len() >= QUICK_COMMANDS_SCOPE_MAX {
+            loaded.warn(format!(
+                "{path}: more than {QUICK_COMMANDS_SCOPE_MAX} quick_commands entries; ignoring extras"
+            ));
             break;
         }
-        match parse_entry(item, source, index) {
-            Ok(command) => {
-                if !seen_ids.insert(command.id.clone()) {
-                    push_warning(
-                        &mut parsed.warnings,
-                        format!(
-                            "{}: duplicate quick command id {:?}; keeping first definition",
-                            path.display(),
-                            command.id
-                        ),
-                    );
-                    continue;
-                }
-                parsed.commands.push(command);
-            }
-            Err(why) => {
-                push_warning(
-                    &mut parsed.warnings,
-                    format!("{}: quick_commands[{}]: {why}", path.display(), index + 1),
-                );
-            }
+        match parse_entry(entry, source) {
+            Ok(command) if seen.insert(command.id.clone()) => loaded.commands.push(command),
+            Ok(command) => loaded.warn(format!(
+                "{path}: duplicate quick command id {:?}; keeping first definition",
+                command.id.as_str()
+            )),
+            Err(why) => loaded.warn(format!("{path}: quick_commands[{}]: {why}", index + 1)),
         }
     }
-    if list.len() > QUICK_COMMANDS_RAW_ENTRIES_MAX {
-        push_warning(
-            &mut parsed.warnings,
-            format!(
-                "{}: quick_commands exceeds {QUICK_COMMANDS_RAW_ENTRIES_MAX} raw entries",
-                path.display()
-            ),
-        );
-    }
-    parsed
+    loaded
 }
 
-fn parse_entry(
-    value: &Value,
-    source: QuickCommandSource,
-    _index: usize,
-) -> Result<QuickCommand, String> {
+fn parse_entry(value: &Value, source: &QuickCommandSource) -> Result<QuickCommand, String> {
     let table = value
         .as_table()
         .ok_or_else(|| "entry must be a table".to_owned())?;
-    for key in table.keys() {
-        if !ALLOWED_KEYS.contains(&key.as_str()) && !ALLOWED_EXTRA_KEYS.contains(&key.as_str()) {
-            return Err(format!("unknown field {key:?}"));
-        }
+    let known = |key: &&String| {
+        [&COMMON_KEYS[..], &SHELL_KEYS, &PROMPT_KEYS]
+            .iter()
+            .any(|keys| keys.contains(&key.as_str()))
+    };
+    if let Some(unknown) = table.keys().find(|key| !known(key)) {
+        return Err(format!("unknown field {unknown:?}"));
     }
-    let raw_label = optional_bounded_string(table, "label", QUICK_COMMAND_LABEL_BYTES_MAX)?;
-    let raw_id = optional_bounded_string(table, "id", QUICK_COMMAND_ID_BYTES_MAX)?;
-    let id = match (raw_id, raw_label.as_deref()) {
-        (Some(id), _) => validate_id(&id)?,
-        (None, Some(label)) => slugify_id(label)?,
+    let named = |field: &str| {
+        optional_text(table, field)?
+            .map(|text| Name::parse(text).map_err(|why| format!("`{field}`: {why}")))
+            .transpose()
+    };
+    let (id, label) = match (optional_text(table, "id")?, named("label")?) {
+        (Some(id), Some(label)) => (QuickCommandId::parse(id)?, label),
+        (Some(id), None) => (QuickCommandId::parse(id)?, Name::parse(id)?),
+        (None, Some(label)) => (QuickCommandId::of_label(&label)?, label),
         (None, None) => return Err("must set `id` or `label`".to_owned()),
     };
-    let label = raw_label.unwrap_or_else(|| id.clone());
-    let mode = match optional_bounded_string(table, "mode", 32)? {
-        Some(mode) => QuickCommandMode::parse_str(&mode)?,
-        None => QuickCommandMode::default(),
-    };
-    let scope_tag = match (
-        optional_bounded_string(table, "scope_tag", QUICK_COMMAND_SCOPE_TAG_BYTES_MAX)?,
-        optional_bounded_string(table, "scope", QUICK_COMMAND_SCOPE_TAG_BYTES_MAX)?,
-    ) {
-        (Some(tag), None) | (None, Some(tag)) => Some(tag),
+    let mode =
+        optional_text(table, "mode")?.map_or(Ok(QuickCommandMode::TAB), QuickCommandMode::parse)?;
+    let scope_tag = match (named("scope_tag")?, named("scope")?) {
         (Some(_), Some(_)) => return Err("cannot set both `scope` and `scope_tag`".to_owned()),
-        (None, None) => None,
+        (tag, None) | (None, tag) => tag,
     };
     let kind = parse_kind(table)?;
+    if let QuickCommandKind::Prompt(prompt) = &kind
+        && mode != QuickCommandMode::Insert
+    {
+        prompt.opens_everywhere()?;
+    }
     Ok(QuickCommand {
         id,
         label,
-        source,
+        source: source.clone(),
         mode,
         scope_tag,
         kind,
     })
 }
 
-fn parse_kind(table: &toml::map::Map<String, Value>) -> Result<QuickCommandKind, String> {
-    let explicit_kind = optional_bounded_string(table, "kind", 16)?;
-    let has_shell_fields =
-        table.contains_key("argv") || table.contains_key("shell") || table.contains_key("command");
-    let has_prompt_fields = table.contains_key("prompt") || table.contains_key("harness");
-
-    let resolved_kind = match explicit_kind.as_deref() {
-        Some("shell") => "shell",
-        Some("prompt") => "prompt",
-        Some(other) => {
-            return Err(format!(
-                "unknown kind {other:?} (expected \"shell\" or \"prompt\")"
-            ));
+fn parse_kind(table: &Map<String, Value>) -> Result<QuickCommandKind, String> {
+    let sets = |keys: &[&str]| keys.iter().any(|key| table.contains_key(*key));
+    let named = optional_text(table, "kind")?;
+    match (named, sets(&SHELL_KEYS), sets(&PROMPT_KEYS)) {
+        (Some("shell"), _, false) | (None, true, false) => {
+            parse_shell(table).map(QuickCommandKind::Shell)
         }
-        None => match (has_shell_fields, has_prompt_fields) {
-            (true, false) => "shell",
-            (false, true) => "prompt",
-            (true, true) => {
-                return Err(
-                    "entry mixes shell and prompt fields; specify `kind` cleanly".to_owned(),
-                );
-            }
-            (false, false) => {
-                return Err("must specify shell (`argv`/`shell`/`command`) or `prompt`".to_owned());
-            }
-        },
+        (Some("prompt"), false, _) | (None, false, true) => {
+            parse_prompt(table).map(QuickCommandKind::Prompt)
+        }
+        (Some("shell"), _, true) => {
+            Err("shell quick command cannot set `prompt` or `harness`".to_owned())
+        }
+        (Some("prompt"), true, _) => {
+            Err("prompt quick command cannot set `argv`, `shell`, or `command`".to_owned())
+        }
+        (Some(other), _, _) => Err(format!(
+            "unknown kind {other:?} (expected \"shell\" or \"prompt\")"
+        )),
+        (None, true, true) => {
+            Err("entry mixes shell (`argv`/`shell`/`command`) and prompt fields".to_owned())
+        }
+        (None, false, false) => {
+            Err("must specify shell (`argv`/`shell`/`command`) or `prompt`".to_owned())
+        }
+    }
+}
+
+fn parse_shell(table: &Map<String, Value>) -> Result<ShellCommand, String> {
+    let set: Vec<(&str, &Value)> = SHELL_KEYS
+        .iter()
+        .filter_map(|key| Some((*key, table.get(*key)?)))
+        .collect();
+    let (field, parsed) = match set.as_slice() {
+        [(field @ ("argv" | "command"), Value::Array(words))] => (field, parse_argv(words)),
+        [(field @ ("shell" | "command"), Value::String(script))] => {
+            (field, ShellScript::parse(script).map(ShellCommand::Script))
+        }
+        [("argv", _)] => return Err("`argv` must be an array of strings".to_owned()),
+        [("shell", _)] => return Err("`shell` must be a string".to_owned()),
+        [_] => return Err("`command` must be a string or array of strings".to_owned()),
+        [] => {
+            return Err("shell quick command must set `argv`, `shell`, or `command`".to_owned());
+        }
+        _ => {
+            return Err(
+                "shell quick command must set only one of `argv`, `shell`, or `command`".to_owned(),
+            );
+        }
     };
-
-    match resolved_kind {
-        "shell" => {
-            if has_prompt_fields {
-                return Err("shell quick command cannot set `prompt` or `harness`".to_owned());
-            }
-            Ok(QuickCommandKind::Shell(parse_shell_command(table)?))
-        }
-        "prompt" => {
-            if has_shell_fields {
-                return Err(
-                    "prompt quick command cannot set `argv`, `shell`, or `command`".to_owned(),
-                );
-            }
-            Ok(QuickCommandKind::Prompt(parse_prompt_command(table)?))
-        }
-        _ => unreachable!("resolved_kind is shell or prompt"),
-    }
+    parsed.map_err(|why| format!("`{field}`: {why}"))
 }
 
-fn parse_shell_command(table: &toml::map::Map<String, Value>) -> Result<ShellCommand, String> {
-    let present = ["argv", "shell", "command"]
-        .into_iter()
-        .filter(|key| table.contains_key(*key))
-        .count();
-    if present == 0 {
-        return Err("shell quick command must set `argv`, `shell`, or `command`".to_owned());
-    }
-    if present > 1 {
-        return Err(
-            "shell quick command must set only one of `argv`, `shell`, or `command`".to_owned(),
-        );
-    }
-    if let Some(value) = table.get("argv") {
-        return parse_argv_value(value, "argv");
-    }
-    if let Some(value) = table.get("shell") {
-        let script = parse_bounded_non_empty_str(value, "shell", QUICK_COMMAND_SHELL_BYTES_MAX)?;
-        return Ok(ShellCommand::Shell(script));
-    }
-    if let Some(value) = table.get("command") {
-        return match value {
-            Value::Array(_) => parse_argv_value(value, "command"),
-            Value::String(_) => {
-                let script =
-                    parse_bounded_non_empty_str(value, "command", QUICK_COMMAND_SHELL_BYTES_MAX)?;
-                Ok(ShellCommand::Shell(script))
-            }
-            _ => Err("`command` must be a string or array of strings".to_owned()),
-        };
-    }
-    unreachable!("present == 1 checked above")
+fn parse_argv(words: &[Value]) -> Result<ShellCommand, String> {
+    let words = words
+        .iter()
+        .map(|word| word.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+        .ok_or_else(|| "it holds something other than strings".to_owned())?;
+    Argv::parse(words).map(ShellCommand::Argv)
 }
 
-fn parse_argv_value(value: &Value, field: &str) -> Result<ShellCommand, String> {
-    let items = value
-        .as_array()
-        .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
-    if items.is_empty() {
-        return Err(format!("`{field}` must not be empty"));
-    }
-    if items.len() > QUICK_COMMAND_ARGS_MAX {
-        return Err(format!(
-            "`{field}` exceeds {QUICK_COMMAND_ARGS_MAX} arguments"
-        ));
-    }
-    let mut words = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let word = item
-            .as_str()
-            .ok_or_else(|| format!("`{field}[{index}]` must be a string"))?;
-        if index == 0 && word.trim().is_empty() {
-            return Err(format!("`{field}[0]` must not be empty"));
-        }
-        if word.len() > QUICK_COMMAND_ARG_BYTES_MAX {
-            return Err(format!(
-                "`{field}[{index}]` exceeds {QUICK_COMMAND_ARG_BYTES_MAX} bytes"
-            ));
-        }
-        if word.contains('\0') {
-            return Err(format!("`{field}[{index}]` contains a NUL byte"));
-        }
-        words.push(word.to_owned());
-    }
-    Ok(ShellCommand::Argv(words))
-}
-
-fn parse_prompt_command(table: &toml::map::Map<String, Value>) -> Result<PromptCommand, String> {
-    let prompt_val = table
-        .get("prompt")
+fn parse_prompt(table: &Map<String, Value>) -> Result<PromptCommand, String> {
+    let prompt = optional_text(table, "prompt")?
         .ok_or_else(|| "prompt quick command must set `prompt`".to_owned())?;
-    let prompt = parse_bounded_non_empty_str(prompt_val, "prompt", QUICK_COMMAND_PROMPT_BYTES_MAX)?;
-    let harness = match optional_bounded_string(table, "harness", 32)? {
-        Some(raw) => Some(parse_harness(&raw)?),
-        None => None,
-    };
-    Ok(PromptCommand { prompt, harness })
+    Ok(PromptCommand {
+        prompt: PromptText::parse(prompt)?,
+        harness: optional_text(table, "harness")?
+            .map(parse_harness)
+            .transpose()?,
+    })
 }
 
 fn parse_harness(raw: &str) -> Result<Harness, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    match raw.to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => Ok(Harness::ClaudeCode),
         "codex" => Ok(Harness::Codex),
         "pi" => Ok(Harness::Pi),
@@ -784,199 +827,21 @@ fn parse_harness(raw: &str) -> Result<Harness, String> {
     }
 }
 
-fn optional_bounded_string(
-    table: &toml::map::Map<String, Value>,
+fn optional_text<'t>(
+    table: &'t Map<String, Value>,
     field: &str,
-    max_bytes: usize,
-) -> Result<Option<String>, String> {
+) -> Result<Option<&'t str>, String> {
     let Some(value) = table.get(field) else {
         return Ok(None);
     };
-    parse_bounded_non_empty_str(value, field, max_bytes).map(Some)
-}
-
-fn parse_bounded_non_empty_str(
-    value: &Value,
-    field: &str,
-    max_bytes: usize,
-) -> Result<String, String> {
     let text = value
         .as_str()
-        .ok_or_else(|| format!("`{field}` must be a string"))?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+        .ok_or_else(|| format!("`{field}` must be a string"))?
+        .trim();
+    if text.is_empty() {
         return Err(format!("`{field}` must not be empty"));
     }
-    if text.len() > max_bytes {
-        return Err(format!("`{field}` exceeds {max_bytes} bytes"));
-    }
-    if text.contains('\0') {
-        return Err(format!("`{field}` contains a NUL byte"));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn validate_id(raw: &str) -> Result<String, String> {
-    if raw.is_empty() || raw.len() > QUICK_COMMAND_ID_BYTES_MAX {
-        return Err(format!(
-            "`id` must be 1..={QUICK_COMMAND_ID_BYTES_MAX} bytes"
-        ));
-    }
-    if !raw
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(format!(
-            "`id` {raw:?} may contain only ASCII letters, digits, `-`, `_`, `.`, or `:`"
-        ));
-    }
-    Ok(raw.to_owned())
-}
-
-fn slugify_id(label: &str) -> Result<String, String> {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in label.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !slug.is_empty() && !prev_dash {
-            slug.push('-');
-            prev_dash = true;
-        }
-        if slug.len() >= QUICK_COMMAND_ID_BYTES_MAX {
-            break;
-        }
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    if slug.is_empty() {
-        return Err("could not derive a valid `id` from `label`; set `id` explicitly".to_owned());
-    }
-    Ok(slug)
-}
-
-fn push_warning(warnings: &mut Vec<String>, message: String) {
-    if warnings.len() < QUICK_COMMAND_WARNINGS_MAX {
-        warnings.push(message);
-    }
-}
-
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = sha256(bytes);
-    let hex = digest_to_hex(&digest);
-    String::from_utf8(hex.to_vec()).expect("sha256 hex digest is valid UTF-8")
-}
-
-#[must_use]
-pub fn shell_quote(word: &str) -> String {
-    if !word.is_empty()
-        && word.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'=')
-        })
-    {
-        return word.to_owned();
-    }
-    let mut quoted = String::with_capacity(word.len() + 2);
-    quoted.push('\'');
-    for ch in word.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-struct TrustFile {
-    #[serde(default)]
-    hosts: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct QuickCommandTrustStore {
-    path: Option<PathBuf>,
-    data: TrustFile,
-}
-
-impl QuickCommandTrustStore {
-    #[must_use]
-    pub fn load() -> Self {
-        match state::path(TRUST_STORE_FILE) {
-            Ok(path) => Self::load_from(path),
-            Err(_) => Self {
-                path: None,
-                data: TrustFile::default(),
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn load_from(path: PathBuf) -> Self {
-        let data =
-            match read_bounded_file(&path, OwnerPolicy::CurrentUserOrRoot, TRUST_STORE_BYTES_MAX) {
-                Ok(Some(text)) => serde_json::from_str(&text).unwrap_or_default(),
-                Ok(None) | Err(_) => TrustFile::default(),
-            };
-        Self {
-            path: Some(path),
-            data,
-        }
-    }
-
-    #[must_use]
-    pub fn is_trusted(&self, host_key: &str, repo_root: &str, sha256_digest: &str) -> bool {
-        self.data
-            .hosts
-            .get(host_key)
-            .and_then(|repos| repos.get(repo_root))
-            .is_some_and(|trusted| trusted == sha256_digest)
-    }
-
-    pub fn trust(
-        &mut self,
-        host_key: &str,
-        repo_root: &str,
-        sha256_digest: &str,
-    ) -> Result<(), String> {
-        let total: usize = self.data.hosts.values().map(BTreeMap::len).sum();
-        let already_present = self
-            .data
-            .hosts
-            .get(host_key)
-            .is_some_and(|repos| repos.contains_key(repo_root));
-        if !already_present && total >= TRUST_ENTRIES_MAX {
-            return Err(format!(
-                "quick command trust store reached {TRUST_ENTRIES_MAX} entries"
-            ));
-        }
-        self.data
-            .hosts
-            .entry(host_key.to_owned())
-            .or_default()
-            .insert(repo_root.to_owned(), sha256_digest.to_owned());
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|error| format!("creating {}: {error}", parent.display()))?;
-        }
-        let encoded = serde_json::to_vec_pretty(&self.data)
-            .map_err(|error| format!("serializing quick command trust store: {error}"))?;
-        atomic_write(path, &encoded, 0o600)
-            .map(|_| ())
-            .map_err(|error| format!("writing {}: {error}", path.display()))
-    }
+    Ok(Some(text))
 }
 
 #[cfg(test)]
@@ -985,6 +850,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
+    use lune_domain::projects::{LINE_BYTES_MAX, NAME_CHARS_MAX};
+
     use super::*;
 
     fn write_private(path: &Path, content: &str) {
@@ -992,12 +859,39 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
     }
 
+    fn global(content: &str) -> LoadedQuickCommands {
+        parse_quick_commands(
+            content,
+            &QuickCommandSource::Global,
+            Path::new("/config.toml"),
+        )
+    }
+
+    fn one(entry: &str) -> Result<QuickCommand, String> {
+        let mut loaded = global(&format!("[[quick_commands]]\n{entry}\n"));
+        assert_eq!(loaded.commands.len() + loaded.warnings.len(), 1);
+        loaded
+            .commands
+            .pop()
+            .ok_or_else(|| loaded.warnings.remove(0))
+    }
+
+    fn argv(words: &[&str]) -> QuickCommandKind {
+        let words = words.iter().map(|word| (*word).to_owned()).collect();
+        QuickCommandKind::Shell(ShellCommand::Argv(Argv::parse(words).unwrap()))
+    }
+
+    fn script(text: &str) -> QuickCommandKind {
+        QuickCommandKind::Shell(ShellCommand::Script(ShellScript::parse(text).unwrap()))
+    }
+
+    fn repository(folder: &tempfile::TempDir) -> Dir {
+        Dir::parse(folder.path().join("repo").to_str().unwrap()).unwrap()
+    }
+
     #[test]
     fn parses_shell_and_prompt_entries_with_modes_and_tags() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
-        write_private(
-            &path,
+        let loaded = global(
             r#"
 [[quick_commands]]
 id = "test"
@@ -1012,7 +906,6 @@ shell = "npm run dev"
 mode = "tab"
 
 [[quick_commands]]
-id = "review"
 label = "Code Review"
 prompt = "Review the current diff for bugs"
 harness = "codex"
@@ -1020,104 +913,182 @@ mode = "insert"
 scope_tag = "ai"
 "#,
         );
-        let loaded = load_from_paths(Some(&path), None);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        assert_eq!(loaded.commands.len(), 3);
-
-        assert_eq!(loaded.commands[0].id, "test");
-        assert_eq!(loaded.commands[0].label, "Run Tests");
-        assert_eq!(loaded.commands[0].source, QuickCommandSource::Global);
-        assert_eq!(loaded.commands[0].mode, QuickCommandMode::SplitRight);
-        assert_eq!(loaded.commands[0].scope_tag.as_deref(), Some("rust"));
-        assert_eq!(
-            loaded.commands[0].kind,
-            QuickCommandKind::Shell(ShellCommand::Argv(vec![
-                "cargo".to_owned(),
-                "test".to_owned(),
-                "--workspace".to_owned(),
-            ]))
-        );
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+        let expected = [
+            QuickCommand {
+                id: QuickCommandId::parse("test").unwrap(),
+                label: Name::parse("Run Tests").unwrap(),
+                source: QuickCommandSource::Global,
+                mode: QuickCommandMode::SPLIT_RIGHT,
+                scope_tag: Some(Name::parse("rust").unwrap()),
+                kind: argv(&["cargo", "test", "--workspace"]),
+            },
+            QuickCommand {
+                id: QuickCommandId::parse("dev").unwrap(),
+                label: Name::parse("dev").unwrap(),
+                source: QuickCommandSource::Global,
+                mode: QuickCommandMode::TAB,
+                scope_tag: None,
+                kind: script("npm run dev"),
+            },
+            QuickCommand {
+                id: QuickCommandId::parse("code-review").unwrap(),
+                label: Name::parse("Code Review").unwrap(),
+                source: QuickCommandSource::Global,
+                mode: QuickCommandMode::Insert,
+                scope_tag: Some(Name::parse("ai").unwrap()),
+                kind: QuickCommandKind::Prompt(PromptCommand {
+                    prompt: PromptText::parse("Review the current diff for bugs").unwrap(),
+                    harness: Some(Harness::Codex),
+                }),
+            },
+        ];
+        assert_eq!(loaded.commands, expected);
         assert_eq!(loaded.commands[0].insert_text(), "cargo test --workspace");
+    }
 
-        assert_eq!(loaded.commands[1].id, "dev");
-        assert_eq!(loaded.commands[1].label, "dev");
-        assert_eq!(
-            loaded.commands[1].kind,
-            QuickCommandKind::Shell(ShellCommand::Shell("npm run dev".to_owned()))
-        );
+    #[test]
+    fn a_label_no_terminal_can_be_named_is_refused_where_it_is_written() {
+        let longest = "x".repeat(NAME_CHARS_MAX);
+        let entry = |label: &str| format!("id = \"a\"\nlabel = \"{label}\"\nshell = \"ls\"");
+        assert_eq!(one(&entry(&longest)).unwrap().label.as_str(), longest);
+        for label in [format!("{longest}x"), r"two\nlines".to_owned()] {
+            let why = one(&entry(&label)).unwrap_err();
+            assert!(why.contains("`label`: the name"), "{why}");
+        }
+    }
 
-        assert_eq!(loaded.commands[2].id, "review");
-        assert_eq!(loaded.commands[2].mode, QuickCommandMode::Insert);
-        assert_eq!(loaded.commands[2].scope_tag.as_deref(), Some("ai"));
-        assert_eq!(
-            loaded.commands[2].kind,
-            QuickCommandKind::Prompt(PromptCommand {
-                prompt: "Review the current diff for bugs".to_owned(),
-                harness: Some(Harness::Codex),
-            })
-        );
+    #[test]
+    fn a_command_too_long_to_open_is_refused_where_it_is_written() {
+        let long = "x".repeat(LINE_BYTES_MAX);
+        for entry in [
+            format!("argv = [\"echo\", \"{long}\"]"),
+            format!("shell = \"echo {long}\""),
+            format!("prompt = \"{long}\""),
+            format!("prompt = \"{long}\"\nharness = \"pi\"\nmode = \"split_down\""),
+        ] {
+            let why = one(&format!("id = \"a\"\n{entry}")).unwrap_err();
+            assert!(why.contains("a command line is longer than"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_too_long_to_open_can_still_be_inserted() {
+        let long = "x".repeat(LINE_BYTES_MAX);
+        let inserted = one(&format!(
+            "id = \"a\"\nprompt = \"{long}\"\nmode = \"insert\""
+        ));
+        let inserted = inserted.unwrap();
+        assert_eq!(inserted.insert_text(), long);
+        let QuickCommandKind::Prompt(prompt) = &inserted.kind else {
+            panic!("a prompt is a prompt");
+        };
+        let why = prompt.opens_in(Harness::Pi).unwrap_err();
+        assert!(why.starts_with("`prompt` cannot start pi"), "{why}");
+    }
+
+    #[test]
+    fn each_malformed_entry_says_what_is_wrong_with_it() {
+        for (entry, says) in [
+            ("shell = \"ls\"", "must set `id` or `label`"),
+            ("id = \"a b\"\nshell = \"ls\"", "may contain only ASCII"),
+            ("id = \"a\"", "must specify shell"),
+            ("id = \"a\"\nshell = \"ls\"\nprompt = \"x\"", "entry mixes"),
+            ("id = \"a\"\nharness = \"pi\"", "must set `prompt`"),
+            (
+                "id = \"a\"\nshell = \"ls\"\nargv = [\"ls\"]",
+                "only one of `argv`",
+            ),
+            ("id = \"a\"\nargv = []", "`argv`: an argv names no program"),
+            ("id = \"a\"\nargv = \"ls\"", "`argv` must be an array"),
+            ("id = \"a\"\nargv = [1]", "other than strings"),
+            ("id = \"a\"\nshell = [\"ls\"]", "`shell` must be a string"),
+            ("id = \"a\"\ncommand = 1", "a string or array of strings"),
+            (
+                "id = \"a\"\nkind = \"prompt\"\nshell = \"ls\"",
+                "prompt quick command cannot set",
+            ),
+            (
+                "id = \"a\"\nkind = \"shell\"\nshell = \"ls\"\nharness = \"pi\"",
+                "shell quick command cannot set",
+            ),
+            ("id = \"a\"\nkind = \"x\"\nshell = \"ls\"", "unknown kind"),
+            ("id = \"a\"\nmode = \"x\"\nshell = \"ls\"", "unknown mode"),
+            (
+                "id = \"a\"\nprompt = \"x\"\nharness = \"y\"",
+                "unknown harness",
+            ),
+            ("id = \"a\"\nshel = \"ls\"", "unknown field \"shel\""),
+            (
+                "id = \"a\"\nshell = \"ls\"\nscope = \"b\"\nscope_tag = \"c\"",
+                "both `scope` and `scope_tag`",
+            ),
+            ("id = \"a\"\nshell = \"\\u001b[2J\"", "a control character"),
+            ("id = \"a\"\nprompt = \"\\u001b[2J\"", "a control character"),
+        ] {
+            let why = one(entry).unwrap_err();
+            assert!(why.contains(says), "{entry}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_names_its_line_and_echoes_none_of_it() {
+        let loaded = global("ok = 1\n\nbroken = \"\u{1b}[2J\"\n");
+        assert_eq!(loaded.commands, Vec::<QuickCommand>::new());
+        let [warning] = loaded.warnings.as_slice() else {
+            panic!("one warning, not {:?}", loaded.warnings);
+        };
+        assert!(warning.starts_with("/config.toml:3: "), "{warning}");
+        assert!(!warning.contains('\u{1b}'), "{warning}");
     }
 
     #[test]
     fn merges_global_repo_and_local_in_deterministic_precedence_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let global_path = dir.path().join("config.toml");
-        let repo_dir = dir.path().join("repo");
-        fs::create_dir(&repo_dir).expect("mkdir repo");
-
-        write_private(
-            &global_path,
-            r#"
-[[quick_commands]]
-id = "build"
-command = "global build"
-
-[[quick_commands]]
-id = "lint"
-command = "global lint"
-"#,
-        );
-        write_private(
-            &repo_dir.join("lune.toml"),
-            r#"
-[[quick_commands]]
-id = "build"
-command = "repo build"
-
-[[quick_commands]]
-id = "test"
-command = "repo test"
-"#,
-        );
-        write_private(
-            &repo_dir.join(".lune.local.toml"),
-            r#"
-[[quick_commands]]
-id = "test"
-command = "local test"
-"#,
+        let folder = tempfile::tempdir().expect("tempdir");
+        let root = repository(&folder);
+        fs::create_dir(root.as_path()).expect("mkdir repo");
+        let repository = "[[quick_commands]]\nid = \"build\"\ncommand = \"repo build\"\n\
+                          [[quick_commands]]\nid = \"test\"\ncommand = \"repo test\"\n";
+        let local = "[[quick_commands]]\nid = \"test\"\ncommand = \"local test\"\n";
+        write_private(&root.as_path().join("lune.toml"), repository);
+        write_private(&root.as_path().join(".lune.local.toml"), local);
+        let global = global(
+            "[[quick_commands]]\nid = \"build\"\ncommand = \"global build\"\n\
+             [[quick_commands]]\nid = \"lint\"\ncommand = \"global lint\"\n",
         );
 
-        let loaded = load_from_paths(Some(&global_path), Some(&repo_dir));
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        assert!(loaded.repo_config_sha256.is_some());
-        assert_eq!(
-            loaded.repo_root.as_deref(),
-            Some(repo_dir.to_string_lossy().as_ref())
-        );
+        let loaded = with_checkout(global, Some(&root));
 
-        let summary: Vec<(&str, QuickCommandSource, String)> = loaded
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+        let from = |file: CheckoutFile, content: &str| {
+            QuickCommandSource::Checkout(CheckoutConfig {
+                root: root.clone(),
+                file,
+                digest: ConfigDigest::of(content),
+            })
+        };
+        let summary: Vec<_> = loaded
             .commands
             .iter()
-            .map(|cmd| (cmd.id.as_str(), cmd.source, cmd.insert_text()))
+            .map(|command| {
+                (
+                    command.id.as_str(),
+                    command.source.clone(),
+                    command.insert_text(),
+                )
+            })
             .collect();
         assert_eq!(
             summary,
-            vec![
-                ("test", QuickCommandSource::Local, "local test".to_owned()),
+            [
+                (
+                    "test",
+                    from(CheckoutFile::Local, local),
+                    "local test".to_owned()
+                ),
                 (
                     "build",
-                    QuickCommandSource::Repository,
+                    from(CheckoutFile::Repository, repository),
                     "repo build".to_owned()
                 ),
                 ("lint", QuickCommandSource::Global, "global lint".to_owned()),
@@ -1127,9 +1098,6 @@ command = "local test"
 
     #[test]
     fn enforces_fifty_entry_cap_per_scope_with_non_fatal_warning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo_dir = dir.path().join("repo");
-        fs::create_dir(&repo_dir).expect("mkdir repo");
         let mut content = String::new();
         for index in 0..55 {
             let _ = writeln!(
@@ -1137,9 +1105,7 @@ command = "local test"
                 "[[quick_commands]]\nid = \"cmd-{index}\"\ncommand = \"echo {index}\""
             );
         }
-        write_private(&repo_dir.join("lune.toml"), &content);
-
-        let loaded = load_from_paths(None, Some(&repo_dir));
+        let loaded = global(&content);
         assert_eq!(loaded.commands.len(), QUICK_COMMANDS_SCOPE_MAX);
         assert!(
             loaded
@@ -1152,99 +1118,99 @@ command = "local test"
     }
 
     #[test]
-    fn trust_store_tracks_repo_hash_and_invalidates_on_change() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store_path = dir.path().join("quick-command-trust.json");
-        let mut store = QuickCommandTrustStore::load_from(store_path.clone());
-
-        let hash_v1 = sha256_hex(b"[[quick_commands]]\nid = \"a\"\ncommand = \"echo 1\"\n");
-        let hash_v2 = sha256_hex(b"[[quick_commands]]\nid = \"a\"\ncommand = \"echo 2\"\n");
-
-        assert!(!store.is_trusted("local", "/repo", &hash_v1));
-        store.trust("local", "/repo", &hash_v1).expect("trust v1");
-        assert!(store.is_trusted("local", "/repo", &hash_v1));
-        assert!(!store.is_trusted("local", "/repo", &hash_v2));
-        assert!(!store.is_trusted("remote-box", "/repo", &hash_v1));
-
-        let reloaded = QuickCommandTrustStore::load_from(store_path);
-        assert!(reloaded.is_trusted("local", "/repo", &hash_v1));
-        assert!(!reloaded.is_trusted("local", "/repo", &hash_v2));
-    }
-
-    #[test]
     fn rejects_group_writable_repo_config_with_non_fatal_warning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo_dir = dir.path().join("repo");
-        fs::create_dir(&repo_dir).expect("mkdir repo");
-        let path = repo_dir.join("lune.toml");
-        fs::write(
+        let folder = tempfile::tempdir().expect("tempdir");
+        let root = repository(&folder);
+        fs::create_dir(root.as_path()).expect("mkdir repo");
+        let path = root.as_path().join("lune.toml");
+        write_private(
             &path,
             "[[quick_commands]]\nid = \"a\"\ncommand = \"echo 1\"\n",
-        )
-        .expect("write");
+        );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).expect("chmod 0664");
 
-        let loaded = load_from_paths(None, Some(&repo_dir));
+        let loaded = with_checkout(LoadedQuickCommands::default(), Some(&root));
         assert_eq!(loaded.commands, Vec::<QuickCommand>::new());
-        assert!(loaded.repo_config_sha256.is_none());
-        assert_eq!(loaded.warnings.len(), 1);
+        assert_eq!(
+            loaded.warnings,
+            [format!("{} is writable by group or others", path.display())]
+        );
     }
 
     #[test]
     fn round_trips_quick_commands_through_proto_api() {
-        let loaded = LoadedQuickCommands {
-            commands: vec![
-                QuickCommand {
-                    id: "test".to_owned(),
-                    label: "Run Tests".to_owned(),
-                    source: QuickCommandSource::Repository,
-                    mode: QuickCommandMode::SplitDown,
-                    scope_tag: Some("ci".to_owned()),
-                    kind: QuickCommandKind::Shell(ShellCommand::Argv(vec![
-                        "cargo".to_owned(),
-                        "test".to_owned(),
-                    ])),
-                },
-                QuickCommand {
-                    id: "ask".to_owned(),
-                    label: "Ask Claude".to_owned(),
-                    source: QuickCommandSource::Global,
-                    mode: QuickCommandMode::Tab,
-                    scope_tag: None,
-                    kind: QuickCommandKind::Prompt(PromptCommand {
-                        prompt: "Explain this crate".to_owned(),
-                        harness: Some(Harness::ClaudeCode),
-                    }),
-                },
-            ],
-            warnings: vec!["one warning".to_owned()],
-            repo_root: Some("/tmp/repo".to_owned()),
-            repo_config_sha256: Some("abc123".to_owned()),
-        };
-        let wire = loaded.to_api();
-        let decoded = LoadedQuickCommands::of_api(wire).expect("decode");
+        let mut loaded = global(
+            "[[quick_commands]]\nid = \"test\"\nlabel = \"Run Tests\"\nmode = \"split_down\"\n\
+             scope = \"ci\"\nargv = [\"cargo\", \"test\"]\n\
+             [[quick_commands]]\nid = \"dev\"\nshell = \"npm run dev\"\nmode = \"insert\"\n\
+             [[quick_commands]]\nid = \"ask\"\nprompt = \"Explain\"\nharness = \"claude\"\n",
+        );
+        assert_eq!(loaded.commands.len(), 3);
+        for (command, file) in loaded
+            .commands
+            .iter_mut()
+            .zip([CheckoutFile::Repository, CheckoutFile::Local])
+        {
+            command.source = QuickCommandSource::Checkout(CheckoutConfig {
+                root: Dir::parse("/tmp/repo").unwrap(),
+                file,
+                digest: ConfigDigest::of("lune"),
+            });
+        }
+        loaded.warnings.push("one warning".to_owned());
+        let decoded = LoadedQuickCommands::of_api(loaded.to_api()).expect("decode");
         assert_eq!(decoded, loaded);
+    }
+
+    #[test]
+    fn a_command_from_the_wire_is_held_to_the_same_rules() {
+        let sound = global("[[quick_commands]]\nid = \"a\"\nshell = \"ls\"\n").to_api();
+        assert!(LoadedQuickCommands::of_api(sound.clone()).is_ok());
+        let checkout = |sha256: Vec<u8>| {
+            Some(api::quick_command::Source::Checkout(
+                api::QuickCommandCheckout {
+                    root: "/repo".to_owned(),
+                    file: api::QuickCommandFile::Repository.into(),
+                    sha256,
+                },
+            ))
+        };
+        let broken: [fn(&mut api::QuickCommand); 5] = [
+            |command| command.id = "\u{1b}[2J".to_owned(),
+            |command| command.label = String::new(),
+            |command| command.mode = 0,
+            |command| command.source = None,
+            |command| command.kind = None,
+        ];
+        for breaks in broken {
+            let mut listed = sound.clone();
+            breaks(&mut listed.commands[0]);
+            assert!(
+                LoadedQuickCommands::of_api(listed.clone()).is_err(),
+                "{listed:?}"
+            );
+        }
+        let mut listed = sound;
+        listed.commands[0].source = checkout(vec![0; 32]);
+        assert!(LoadedQuickCommands::of_api(listed.clone()).is_ok());
+        listed.commands[0].source = checkout(vec![0; 31]);
+        assert!(LoadedQuickCommands::of_api(listed).is_err());
     }
 
     #[test]
     fn global_config_reloads_when_config_stamp_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
+        let ids = |loaded: &LoadedQuickCommands| {
+            let ids = loaded.commands.iter().map(|it| it.id.as_str().to_owned());
+            ids.collect::<Vec<_>>()
+        };
+        write_private(&path, "[[quick_commands]]\nid = \"first\"\nshell = \"a\"\n");
+        assert_eq!(ids(&load_global_cached_at(&path)), ["first"]);
         write_private(
             &path,
-            "[[quick_commands]]\nid = \"first\"\ncommand = \"echo first\"\n",
+            "[[quick_commands]]\nid = \"second\"\nshell = \"echo updated\"\n",
         );
-        let first = load_global_cached_at(&path);
-        assert_eq!(first.commands.len(), 1);
-        assert_eq!(first.commands[0].id, "first");
-
-        write_private(
-            &path,
-            "[[quick_commands]]\nid = \"second\"\ncommand = \"echo second-updated\"\n",
-        );
-        let second = load_global_cached_at(&path);
-        assert_eq!(second.commands.len(), 1);
-        assert_eq!(second.commands[0].id, "second");
-        assert_eq!(second.commands[0].insert_text(), "echo second-updated");
+        assert_eq!(ids(&load_global_cached_at(&path)), ["second"]);
     }
 }

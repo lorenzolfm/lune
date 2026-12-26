@@ -1117,16 +1117,19 @@ fn a_daemon_hands_on_what_is_asked_of_another_machine() {
             .unwrap()
             .into_inner();
         let far_quick = luned::quick_commands::LoadedQuickCommands::of_api(far_quick).unwrap();
-        assert_eq!(far_quick.commands.len(), 1);
-        assert_eq!(far_quick.commands[0].id, "far-test");
-        assert_eq!(far_quick.commands[0].label, "Far Test");
+        assert_eq!(far_quick.warnings, Vec::<String>::new());
+        let [far_test] = far_quick.commands.as_slice() else {
+            panic!("the far machine lists its one command, not {far_quick:?}");
+        };
+        assert_eq!(far_test.id.as_str(), "far-test");
+        assert_eq!(far_test.label.as_str(), "Far Test");
         assert_eq!(
-            far_quick.commands[0].source,
+            far_test.source,
             luned::quick_commands::QuickCommandSource::Global
         );
         assert_eq!(
-            far_quick.commands[0].mode,
-            luned::quick_commands::QuickCommandMode::SplitRight
+            far_test.mode,
+            luned::quick_commands::QuickCommandMode::SPLIT_RIGHT
         );
         let unreached_quick = daemon
             .list_quick_commands(api::ListQuickCommandsRequest {

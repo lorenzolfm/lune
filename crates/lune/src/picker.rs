@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,6 +20,7 @@ use lune_domain::projects::{
 use lune_domain::rows::Unopened;
 use lune_protocol::diff::RelativePath;
 use lune_protocol::github::NameWithOwner;
+use lune_protocol::program_resume::escape_for_display;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -35,7 +37,7 @@ use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::program::{self, Cancel, Wanted};
 use luned::prunes;
 use luned::quick_commands::{
-    LoadedQuickCommands, QuickCommand, QuickCommandMode, QuickCommandSource, QuickCommandTrustStore,
+    CheckoutConfig, LoadedQuickCommands, QuickCommand, QuickCommandMode, QuickCommandTrustStore,
 };
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
@@ -67,6 +69,7 @@ use crate::moonlight;
 use crate::printed::Printed;
 use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
+use crate::run_cli;
 use crate::screen;
 use crate::sidebar::{
     self, ACCENT, ERROR, Finder, Fit, Keep, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame,
@@ -516,22 +519,54 @@ impl Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickCommandAction {
-    Tab,
-    SplitRight,
-    SplitDown,
-    Insert,
+    Run(QuickCommandMode),
     Copy,
 }
 
 impl QuickCommandAction {
-    #[must_use]
-    pub const fn from_mode(mode: QuickCommandMode) -> Self {
-        match mode {
-            QuickCommandMode::Tab => QuickCommandAction::Tab,
-            QuickCommandMode::SplitRight => QuickCommandAction::SplitRight,
-            QuickCommandMode::SplitDown => QuickCommandAction::SplitDown,
-            QuickCommandMode::Insert => QuickCommandAction::Insert,
+    const fn of_control_key(key: KeyCode) -> Option<Self> {
+        match key {
+            KeyCode::Char('t') => Some(QuickCommandAction::Run(QuickCommandMode::TAB)),
+            KeyCode::Char('r') => Some(QuickCommandAction::Run(QuickCommandMode::SPLIT_RIGHT)),
+            KeyCode::Char('d') => Some(QuickCommandAction::Run(QuickCommandMode::SPLIT_DOWN)),
+            KeyCode::Char('e') => Some(QuickCommandAction::Run(QuickCommandMode::Insert)),
+            KeyCode::Char('y') => Some(QuickCommandAction::Copy),
+            _ => None,
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QuickCommandPick {
+    pub context: Context,
+    pub agent: agents::Picked,
+    pub command: Arc<QuickCommand>,
+    pub action: QuickCommandAction,
+    pub trusts: Option<CheckoutConfig>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QuickCommandsFound {
+    loaded: LoadedQuickCommands,
+    untrusted: Vec<CheckoutConfig>,
+}
+
+impl QuickCommandsFound {
+    fn of(
+        loaded: LoadedQuickCommands,
+        on: &Machine,
+        store: &QuickCommandTrustStore,
+    ) -> QuickCommandsFound {
+        let mut untrusted: Vec<CheckoutConfig> = Vec::new();
+        for command in &loaded.commands {
+            if let Some(config) = command.source.checkout()
+                && !untrusted.contains(config)
+            {
+                untrusted.push(config.clone());
+            }
+        }
+        untrusted.retain(|config| !store.trusts(on.destination(), config));
+        QuickCommandsFound { loaded, untrusted }
     }
 }
 
@@ -604,12 +639,7 @@ pub enum Picked {
         worktree: Option<WorktreeId>,
         argv: Argv,
     },
-    QuickCommand {
-        context: Context,
-        agent: agents::Picked,
-        command: QuickCommand,
-        action: QuickCommandAction,
-    },
+    QuickCommand(Box<QuickCommandPick>),
     OpenFile {
         on: Machine,
         worktree: WorktreeId,
@@ -656,7 +686,7 @@ pub enum Heard {
     },
     QuickCommands {
         ask: u64,
-        found: Result<LoadedQuickCommands, String>,
+        found: Result<QuickCommandsFound, String>,
     },
     WorktreeFiles {
         on: Machine,
@@ -960,7 +990,11 @@ pub fn ask(
                 .to_owned();
             Box::new(move || {
                 let found = Luned::at(&luned, &on, reach::ANSWER)
-                    .and_then(|mut client| client.quick_commands(dir.as_ref()));
+                    .and_then(|mut client| client.quick_commands(dir.as_ref()))
+                    .and_then(|loaded| {
+                        let store = QuickCommandTrustStore::of_user()?;
+                        Ok(QuickCommandsFound::of(loaded, &on, &store))
+                    });
                 Heard::QuickCommands { ask, found }
             })
         }
@@ -1092,7 +1126,7 @@ pub enum Key {
         work: Work,
         pull: Pull,
     },
-    QuickCommand(QuickCommand),
+    QuickCommand(Arc<QuickCommand>),
 }
 
 impl Key {
@@ -1707,11 +1741,9 @@ enum CommandStage {
     },
     FlowSkills(Box<FlowSkillsState>),
     TrustQuickCommand {
-        command: QuickCommand,
-        action: QuickCommandAction,
-        repo_root: String,
-        sha256: String,
-        asks: String,
+        command: Arc<QuickCommand>,
+        mode: QuickCommandMode,
+        config: CheckoutConfig,
     },
 }
 
@@ -2170,7 +2202,8 @@ enum DrawStage<'a> {
         asks: &'a str,
     },
     TrustQuickCommand {
-        asks: &'a str,
+        command: &'a QuickCommand,
+        config: &'a CheckoutConfig,
     },
     Swept {
         swept: &'a Swept,
@@ -2529,10 +2562,9 @@ pub struct Picker {
     aiming: bool,
     palette: Palette,
     actions: Rows,
-    quick_commands: Option<LoadedQuickCommands>,
+    quick_commands: Vec<Arc<QuickCommand>>,
+    untrusted_configs: Vec<CheckoutConfig>,
     quick_commands_asks_sent: u64,
-    #[cfg(test)]
-    trust_store_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -2648,10 +2680,9 @@ impl Picker {
             aiming: true,
             palette,
             actions: Rows::default(),
-            quick_commands: None,
+            quick_commands: Vec::new(),
+            untrusted_configs: Vec::new(),
             quick_commands_asks_sent: 0,
-            #[cfg(test)]
-            trust_store_path: None,
         };
         picker.ask_repositories();
         if matches!(
@@ -3088,14 +3119,41 @@ impl Picker {
                 if ask != self.quick_commands_asks_sent {
                     return Picked::Nothing;
                 }
-                if let Ok(loaded) = found {
-                    self.quick_commands = Some(loaded);
-                    self.dirty.mark_actions(false);
-                    self.rebuild_active_if_dirty();
-                }
+                self.heard_quick_commands(found);
             }
         }
         Picked::Nothing
+    }
+
+    fn heard_quick_commands(&mut self, found: Result<QuickCommandsFound, String>) {
+        let trouble = match found {
+            Ok(QuickCommandsFound { loaded, untrusted }) => {
+                self.quick_commands = loaded.commands.into_iter().map(Arc::new).collect();
+                self.untrusted_configs = untrusted;
+                self.dirty.mark_actions(false);
+                self.rebuild_active_if_dirty();
+                match loaded.warnings.as_slice() {
+                    [] => None,
+                    [only] => Some(only.clone()),
+                    [first, rest @ ..] => Some(format!(
+                        "{first} (and {} more: `lune run --list` says each)",
+                        rest.len()
+                    )),
+                }
+            }
+            Err(why) => Some(why),
+        };
+        if let Some(trouble) = trouble
+            && let Mode::Commands {
+                stage:
+                    CommandStage::Search {
+                        error: error @ None,
+                    },
+                ..
+            } = &mut self.mode
+        {
+            *error = Some(format!("quick commands: {}", escape_for_display(&trouble)));
+        }
     }
 
     fn ask_quick_commands(&mut self) {
@@ -3105,119 +3163,73 @@ impl Picker {
         self.quick_commands_asks_sent = self.quick_commands_asks_sent.saturating_add(1);
         self.asking.push(Ask::QuickCommands {
             on: self.palette.context.machine().clone(),
-            dir: self.palette.context.cwd().cloned(),
+            dir: self
+                .palette
+                .context
+                .worktree_row()
+                .map(|worktree| worktree.folder.clone()),
             ask: self.quick_commands_asks_sent,
         });
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "reads self.trust_store_path under cfg(test)"
-        )
-    )]
-    fn trust_store(&self) -> QuickCommandTrustStore {
-        #[cfg(test)]
-        if let Some(path) = &self.trust_store_path {
-            return QuickCommandTrustStore::load_from(path.clone());
-        }
-        QuickCommandTrustStore::load()
-    }
-
-    fn quick_command_host_key(&self) -> &str {
-        match self.palette.context.machine() {
-            Machine::Local => "local",
-            Machine::Remote(destination) => destination.as_str(),
-        }
-    }
-
     fn trigger_quick_command(
         &mut self,
-        command: QuickCommand,
+        command: Arc<QuickCommand>,
         action: QuickCommandAction,
     ) -> Picked {
-        if action != QuickCommandAction::Copy && command.source == QuickCommandSource::Repository {
-            let meta = self.quick_commands.as_ref().and_then(|loaded| {
-                Some((
-                    loaded.repo_root.clone()?,
-                    loaded.repo_config_sha256.clone()?,
-                ))
+        if let QuickCommandAction::Run(mode) = action
+            && let Some(config) = command.source.checkout()
+            && self.untrusted_configs.contains(config)
+        {
+            let config = config.clone();
+            self.set_command_stage(CommandStage::TrustQuickCommand {
+                command,
+                mode,
+                config,
             });
-            let Some((repo_root, sha256)) = meta else {
-                self.set_command_stage(CommandStage::Search {
-                    error: Some("repository lune.toml digest is unavailable".to_owned()),
-                });
-                return Picked::Nothing;
-            };
-            let store = self.trust_store();
-            let host_key = self.quick_command_host_key();
-            if !store.is_trusted(host_key, &repo_root, &sha256) {
-                let short_hash = &sha256[..sha256.len().min(12)];
-                let preview = command.insert_text();
-                let asks = format!(
-                    "Trust {repo_root}/lune.toml (sha256 {short_hash}) and run {:?}?\n\n{preview}",
-                    command.label
-                );
-                self.set_command_stage(CommandStage::TrustQuickCommand {
-                    command,
-                    action,
-                    repo_root,
-                    sha256,
-                    asks,
-                });
-                return Picked::Nothing;
-            }
+            return Picked::Nothing;
         }
-        Picked::QuickCommand {
+        self.pick_quick_command(command, action, None)
+    }
+
+    fn pick_quick_command(
+        &self,
+        command: Arc<QuickCommand>,
+        action: QuickCommandAction,
+        trusts: Option<CheckoutConfig>,
+    ) -> Picked {
+        Picked::QuickCommand(Box::new(QuickCommandPick {
             context: self.palette.context.clone(),
             agent: self.palette.agent,
             command,
             action,
-        }
+            trusts,
+        }))
     }
 
     fn trust_quick_command_key(
         &mut self,
         key: &KeyEvent,
-        command: QuickCommand,
-        action: QuickCommandAction,
-        repo_root: String,
-        sha256: String,
-        asks: String,
+        command: Arc<QuickCommand>,
+        mode: QuickCommandMode,
+        config: CheckoutConfig,
     ) -> Picked {
-        if bare_press(key) && matches!(key.code, KeyCode::Char('y' | 'Y')) {
-            let mut store = self.trust_store();
-            let host_key = self.quick_command_host_key();
-            if let Err(why) = store.trust(host_key, &repo_root, &sha256) {
-                self.set_command_stage(CommandStage::Search { error: Some(why) });
-                return Picked::Nothing;
+        match key.code {
+            KeyCode::Char('y' | 'Y') if bare_press(key) => {
+                self.pick_quick_command(command, QuickCommandAction::Run(mode), Some(config))
             }
-            self.set_command_stage(CommandStage::search());
-            return Picked::QuickCommand {
-                context: self.palette.context.clone(),
-                agent: self.palette.agent,
-                command,
-                action,
-            };
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') if bare_press(key) => {
+                Picked::Nothing
+            }
+            _ => {
+                self.set_command_stage(CommandStage::TrustQuickCommand {
+                    command,
+                    mode,
+                    config,
+                });
+                Picked::Nothing
+            }
         }
-        if bare_press(key)
-            && matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N')
-            )
-        {
-            self.set_command_stage(CommandStage::search());
-            return Picked::Nothing;
-        }
-        self.set_command_stage(CommandStage::TrustQuickCommand {
-            command,
-            action,
-            repo_root,
-            sha256,
-            asks,
-        });
-        Picked::Nothing
     }
 
     fn set_command_stage(&mut self, next: CommandStage) {
@@ -3355,11 +3367,9 @@ impl Picker {
             } => self.palette_asking_key(key, on, session, scope, plan, asks),
             CommandStage::TrustQuickCommand {
                 command,
-                action,
-                repo_root,
-                sha256,
-                asks,
-            } => self.trust_quick_command_key(key, command, action, repo_root, sha256, asks),
+                mode,
+                config,
+            } => self.trust_quick_command_key(key, command, mode, config),
             CommandStage::Swept(swept) => {
                 let (stage, picked) = Picker::swept_key(key, swept);
                 self.set_command_stage(stage);
@@ -4748,7 +4758,7 @@ impl Picker {
                     cursor,
                 );
             }
-            DrawStage::TrustQuickCommand { asks } => {
+            DrawStage::TrustQuickCommand { command, config } => {
                 let aimed = self.aimed_at();
                 let spots = self.draw_panel(
                     buffer,
@@ -4756,7 +4766,7 @@ impl Picker {
                     layout.help,
                     "Trust repository command",
                     &aimed,
-                    |size| menu::wrap(asks, size.columns, Style::new().fg(NAME)),
+                    |size| trust_lines(command, config, size),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
                 return (
@@ -4896,9 +4906,9 @@ impl Picker {
                     scope: *scope,
                     asks,
                 },
-                CommandStage::TrustQuickCommand { asks, .. } => {
-                    DrawStage::TrustQuickCommand { asks }
-                }
+                CommandStage::TrustQuickCommand {
+                    command, config, ..
+                } => DrawStage::TrustQuickCommand { command, config },
                 CommandStage::Swept(swept) => DrawStage::Swept { swept },
                 CommandStage::Waiting { wait, .. } => DrawStage::Waiting { wait },
                 CommandStage::PickProject {
@@ -5351,6 +5361,12 @@ impl Picker {
             self.switch_browse(BrowseKind::Files);
             return Picked::Nothing;
         }
+        if control
+            && let Some(command) = self.selected_quick_command()
+            && let Some(action) = QuickCommandAction::of_control_key(key.code)
+        {
+            return self.trigger_quick_command(command, action);
+        }
         match key.code {
             KeyCode::Esc => self.escape(),
             KeyCode::Tab => match &self.mode {
@@ -5410,11 +5426,6 @@ impl Picker {
                 Picked::Nothing
             }
             KeyCode::Char('r') if control => {
-                if matches!(self.mode, Mode::Commands { .. })
-                    && let Some(command) = self.selected_quick_command()
-                {
-                    return self.trigger_quick_command(command, QuickCommandAction::SplitRight);
-                }
                 if let Some(stage) = self.rename_stage() {
                     self.set_browse_stage(stage);
                 }
@@ -5428,30 +5439,6 @@ impl Picker {
             KeyCode::PageUp if self.mode.list() == List::History => {
                 let scroll = self.history_preview_scroll.get_mut();
                 *scroll = scroll.saturating_sub(HISTORY_PREVIEW_SCROLL_STEP);
-                Picked::Nothing
-            }
-            KeyCode::Char('t') if control && matches!(self.mode, Mode::Commands { .. }) => {
-                if let Some(command) = self.selected_quick_command() {
-                    return self.trigger_quick_command(command, QuickCommandAction::Tab);
-                }
-                Picked::Nothing
-            }
-            KeyCode::Char('d') if control && matches!(self.mode, Mode::Commands { .. }) => {
-                if let Some(command) = self.selected_quick_command() {
-                    return self.trigger_quick_command(command, QuickCommandAction::SplitDown);
-                }
-                Picked::Nothing
-            }
-            KeyCode::Char('e') if control && matches!(self.mode, Mode::Commands { .. }) => {
-                if let Some(command) = self.selected_quick_command() {
-                    return self.trigger_quick_command(command, QuickCommandAction::Insert);
-                }
-                Picked::Nothing
-            }
-            KeyCode::Char('y') if control && matches!(self.mode, Mode::Commands { .. }) => {
-                if let Some(command) = self.selected_quick_command() {
-                    return self.trigger_quick_command(command, QuickCommandAction::Copy);
-                }
                 Picked::Nothing
             }
             KeyCode::Enter if self.debounce_due().is_some() => {
@@ -5842,8 +5829,8 @@ impl Picker {
             }
             Key::Action(action) => self.act(*action),
             Key::QuickCommand(command) => {
-                let command = command.clone();
-                let action = QuickCommandAction::from_mode(command.mode);
+                let command = Arc::clone(command);
+                let action = QuickCommandAction::Run(command.mode);
                 self.trigger_quick_command(command, action)
             }
             Key::Pasted { work, pull } => {
@@ -6002,10 +5989,12 @@ impl Picker {
         housed.refuses_new_worktree()
     }
 
-    fn selected_quick_command(&self) -> Option<QuickCommand> {
-        let row = self.actions.selected()?;
-        match &row.key {
-            Key::QuickCommand(command) => Some(command.clone()),
+    fn selected_quick_command(&self) -> Option<Arc<QuickCommand>> {
+        if !matches!(self.mode, Mode::Commands { .. }) {
+            return None;
+        }
+        match &self.actions.selected()?.key {
+            Key::QuickCommand(command) => Some(Arc::clone(command)),
             _ => None,
         }
     }
@@ -6018,32 +6007,20 @@ impl Picker {
             return pasted;
         }
         let domains = self.palette.context.available_domains();
-        let quick = self
-            .quick_commands
-            .as_ref()
-            .map_or(&[][..], |loaded| loaded.commands.as_slice());
         let Some(finder) = finder else {
-            let mut rows: Vec<Row> = domains
+            let quick = self.quick_commands.iter().map(quick_command_row);
+            return domains
                 .into_iter()
                 .map(|domain| Row::plain(Key::Domain(domain), domain.name().to_owned()))
+                .chain(quick)
                 .collect();
-            for command in quick {
-                rows.push(Row::plain(
-                    Key::QuickCommand(command.clone()),
-                    command.label.clone(),
-                ));
-            }
-            return rows;
         };
         let mut found: Vec<(DomainHit, Fit, Row)> = domains
             .into_iter()
             .filter_map(|domain| self.found_domain(finder, domain))
             .collect();
-        for command in quick {
-            if let Some(hit) = found_quick_command(finder, command) {
-                found.push(hit);
-            }
-        }
+        let quick = self.quick_commands.iter();
+        found.extend(quick.filter_map(|command| found_quick_command(finder, command)));
         found.sort_by_key(|(hit, fit, _)| (*hit, Reverse(*fit)));
         found.into_iter().map(|(.., row)| row).collect()
     }
@@ -7799,20 +7776,13 @@ impl Picker {
                 (None, style, whence)
             }
             Key::QuickCommand(command) => {
-                let badge = match &command.scope_tag {
-                    Some(tag) => format!(
-                        "{} · {} · {}",
-                        command.source.as_str(),
-                        tag,
-                        command.mode.as_str()
-                    ),
-                    None => format!(
-                        "{} · {} · {}",
-                        command.source.as_str(),
-                        command.kind.as_str(),
-                        command.mode.as_str()
-                    ),
-                };
+                let tag = command.scope_tag.as_ref();
+                let badge = format!(
+                    "{} · {} · {}",
+                    command.source.as_str(),
+                    tag.map_or(command.kind.as_str(), |tag| tag.as_str()),
+                    command.mode.as_str()
+                );
                 let style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
                 (None, style, vec![Span::styled(badge, dim)])
             }
@@ -8507,13 +8477,8 @@ impl Picker {
                     }
                 }
                 Key::Action(_) | Key::Pasted { .. } => PromptRight::Enter(Cow::Borrowed("Run")),
-                Key::QuickCommand(command) => {
-                    let label = if command.mode == QuickCommandMode::Insert {
-                        "Insert"
-                    } else {
-                        "Run"
-                    };
-                    PromptRight::Enter(Cow::Borrowed(label))
+                Key::QuickCommand(_) => {
+                    PromptRight::Enter(Cow::Borrowed(self.palette_enter_label()))
                 }
             },
             None if matches!(
@@ -8556,13 +8521,10 @@ impl Picker {
                 }
             }
             Some(Key::Action(_) | Key::Pasted { .. }) => "Run",
-            Some(Key::QuickCommand(command)) => {
-                if command.mode == QuickCommandMode::Insert {
-                    "Insert"
-                } else {
-                    "Run"
-                }
-            }
+            Some(Key::QuickCommand(command)) => match command.mode {
+                QuickCommandMode::Insert => "Insert",
+                QuickCommandMode::Open(_) => "Run",
+            },
             _ => "Open",
         }
     }
@@ -8880,37 +8842,72 @@ fn found_action(
     Some((tier, kind, fit, row))
 }
 
-fn found_quick_command(finder: &Finder, command: &QuickCommand) -> Option<(DomainHit, Fit, Row)> {
-    if let Some((by_name, fit, hits)) = tier(finder, &command.label, Some(&command.label)) {
+fn quick_command_row(command: &Arc<QuickCommand>) -> Row {
+    Row::plain(
+        Key::QuickCommand(Arc::clone(command)),
+        command.label.as_str().to_owned(),
+    )
+}
+
+fn found_quick_command(
+    finder: &Finder,
+    command: &Arc<QuickCommand>,
+) -> Option<(DomainHit, Fit, Row)> {
+    let label = command.label.as_str();
+    if let Some((by_name, fit, hits)) = tier(finder, label, Some(label)) {
         return Some((
             DomainHit::Name(by_name),
             fit,
             Row::named(
-                Key::QuickCommand(command.clone()),
-                label::Named::whole(command.label.clone()),
+                Key::QuickCommand(Arc::clone(command)),
+                label::Named::whole(label.to_owned()),
                 hits,
             ),
         ));
     }
-    let mut extras = vec![
+    let (by_sub, fit) = [
         command.id.as_str(),
         command.source.as_str(),
         command.kind.as_str(),
-    ];
-    if let Some(tag) = &command.scope_tag {
-        extras.push(tag.as_str());
+    ]
+    .into_iter()
+    .chain(command.scope_tag.as_ref().map(projects::Name::as_str))
+    .filter_map(|candidate| {
+        tier(finder, candidate, Some(candidate)).map(|(tier, fit, _)| (tier, fit))
+    })
+    .min_by_key(|(tier, fit)| (*tier, Reverse(*fit)))?;
+    Some((DomainHit::Sub(by_sub), fit, quick_command_row(command)))
+}
+
+fn trust_lines(
+    command: &QuickCommand,
+    config: &CheckoutConfig,
+    size: PanelSize,
+) -> Vec<Line<'static>> {
+    let asking = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let mut lines = menu::wrap(
+        &run_cli::trust_question(command, config),
+        size.columns,
+        asking,
+    );
+    lines.push(Line::default());
+    for line in command.preview_lines() {
+        let shown = sidebar::wrapped(&line, size.columns, Style::new().fg(NAME));
+        if shown.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.extend(shown);
     }
-    let (by_sub, fit) = extras
-        .into_iter()
-        .filter_map(|candidate| {
-            tier(finder, candidate, Some(candidate)).map(|(tier, fit, _)| (tier, fit))
-        })
-        .min_by_key(|(tier, fit)| (*tier, Reverse(*fit)))?;
-    Some((
-        DomainHit::Sub(by_sub),
-        fit,
-        Row::plain(Key::QuickCommand(command.clone()), command.label.clone()),
-    ))
+    if lines.len() > size.rows {
+        let kept = size.rows.saturating_sub(1);
+        let hidden = lines.len() - kept;
+        lines.truncate(kept);
+        lines.push(Line::styled(
+            format!(" … {hidden} more lines: read the file first"),
+            Style::new().fg(ERROR),
+        ));
+    }
+    lines
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -9468,6 +9465,10 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use lune_domain::projects::{Name, ProjectName, WorktreeId};
+    use luned::quick_commands::{
+        CheckoutFile, ConfigDigest, QuickCommandId, QuickCommandKind, QuickCommandSource,
+        ShellCommand, ShellScript,
+    };
     use ratatui::layout::Position;
 
     use super::*;
@@ -16286,175 +16287,230 @@ mod tests {
         assert_eq!(glyphs.len(), expected.len());
     }
 
-    #[test]
-    fn quick_commands_filter_and_support_secondary_actions() {
-        use luned::quick_commands::{
-            LoadedQuickCommands, QuickCommand, QuickCommandKind, QuickCommandMode,
-            QuickCommandSource, ShellCommand,
-        };
-
-        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, at_host());
-        let ask_id = picker
-            .asks()
-            .into_iter()
-            .find_map(|ask| match ask {
-                Ask::QuickCommands { ask, .. } => Some(ask),
-                _ => None,
-            })
-            .expect("expected Ask::QuickCommands");
-        let command = QuickCommand {
-            id: "cargo-test".to_owned(),
-            label: "Run Cargo Tests".to_owned(),
-            source: QuickCommandSource::Global,
-            mode: QuickCommandMode::SplitRight,
-            scope_tag: Some("rust".to_owned()),
-            kind: QuickCommandKind::Shell(ShellCommand::Argv(vec![
-                "cargo".to_owned(),
-                "test".to_owned(),
-            ])),
-        };
-        picker.heard(Heard::QuickCommands {
-            ask: ask_id,
-            found: Ok(LoadedQuickCommands {
-                commands: vec![command.clone()],
-                warnings: Vec::new(),
-                repo_root: None,
-                repo_config_sha256: None,
-            }),
+    fn quick_commands_asked(picker: &mut Picker) -> (Option<Dir>, u64) {
+        let asked = picker.asks().into_iter().find_map(|ask| match ask {
+            Ask::QuickCommands { dir, ask, .. } => Some((dir, ask)),
+            _ => None,
         });
+        asked.expect("the palette asks for quick commands")
+    }
 
-        typed(&mut picker, "cargo-test");
-        let expected_context = picker.palette.context.clone();
-        let expected_agent = picker.palette.agent;
+    fn quick_command(
+        source: QuickCommandSource,
+        mode: QuickCommandMode,
+        runs: &str,
+    ) -> QuickCommand {
+        QuickCommand {
+            id: QuickCommandId::parse("cargo-test").unwrap(),
+            label: Name::parse("Run the Suite").unwrap(),
+            source,
+            mode,
+            scope_tag: Some(Name::parse("rust").unwrap()),
+            kind: QuickCommandKind::Shell(ShellCommand::Script(ShellScript::parse(runs).unwrap())),
+        }
+    }
 
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            Picked::QuickCommand {
-                command: command.clone(),
-                action: QuickCommandAction::SplitRight,
-                context: expected_context.clone(),
-                agent: expected_agent,
-            }
-        );
+    fn checkout(file: CheckoutFile) -> CheckoutConfig {
+        CheckoutConfig {
+            root: directory("/home/you/fix"),
+            file,
+            digest: ConfigDigest::of("one"),
+        }
+    }
 
-        assert_eq!(
-            control(&mut picker, 't'),
-            Picked::QuickCommand {
-                command: command.clone(),
-                action: QuickCommandAction::Tab,
-                context: expected_context.clone(),
-                agent: expected_agent,
-            }
-        );
-        assert_eq!(
-            control(&mut picker, 'r'),
-            Picked::QuickCommand {
-                command: command.clone(),
-                action: QuickCommandAction::SplitRight,
-                context: expected_context.clone(),
-                agent: expected_agent,
-            }
-        );
-        assert_eq!(
-            control(&mut picker, 'd'),
-            Picked::QuickCommand {
-                command: command.clone(),
-                action: QuickCommandAction::SplitDown,
-                context: expected_context.clone(),
-                agent: expected_agent,
-            }
-        );
-        assert_eq!(
-            control(&mut picker, 'e'),
-            Picked::QuickCommand {
-                command: command.clone(),
-                action: QuickCommandAction::Insert,
-                context: expected_context.clone(),
-                agent: expected_agent,
-            }
-        );
-        assert_eq!(
-            control(&mut picker, 'y'),
-            Picked::QuickCommand {
-                command,
-                action: QuickCommandAction::Copy,
-                context: expected_context,
-                agent: expected_agent,
-            }
-        );
+    fn listing_of(
+        commands: Vec<QuickCommand>,
+        untrusted: Vec<CheckoutConfig>,
+    ) -> QuickCommandsFound {
+        let warnings = Vec::new();
+        QuickCommandsFound {
+            loaded: LoadedQuickCommands { commands, warnings },
+            untrusted,
+        }
+    }
+
+    fn palette_of(found: Result<QuickCommandsFound, String>) -> Picker {
+        let palette = at_fix(Origin::Views);
+        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, palette);
+        let (_, ask) = quick_commands_asked(&mut picker);
+        picker.heard(Heard::QuickCommands { ask, found });
+        picker
+    }
+
+    fn picked(
+        picker: &Picker,
+        command: &QuickCommand,
+        action: QuickCommandAction,
+        trusts: Option<CheckoutConfig>,
+    ) -> Picked {
+        Picked::QuickCommand(Box::new(QuickCommandPick {
+            context: picker.palette.context.clone(),
+            agent: picker.palette.agent,
+            command: Arc::new(command.clone()),
+            action,
+            trusts,
+        }))
     }
 
     #[test]
-    fn quick_commands_require_trust_confirmation_for_untrusted_repo_config() {
-        use luned::quick_commands::{
-            LoadedQuickCommands, QuickCommand, QuickCommandKind, QuickCommandMode,
-            QuickCommandSource, QuickCommandTrustStore, ShellCommand,
-        };
+    fn a_quick_command_is_found_by_its_id_and_runs_in_its_mode_or_the_one_pressed() {
+        let global = QuickCommandSource::Global;
+        let command = quick_command(global, QuickCommandMode::SPLIT_RIGHT, "cargo test");
+        let mut picker = palette_of(Ok(listing_of(vec![command.clone()], Vec::new())));
+        typed(&mut picker, "cargo-test");
+        let run = QuickCommandAction::Run;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store_path = dir.path().join("quick-command-trust.json");
-        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, at_host());
-        picker.trust_store_path = Some(store_path.clone());
-
-        let ask_id = picker
-            .asks()
-            .into_iter()
-            .find_map(|ask| match ask {
-                Ask::QuickCommands { ask, .. } => Some(ask),
-                _ => None,
-            })
-            .expect("expected Ask::QuickCommands");
-        let command = QuickCommand {
-            id: "repo-dev".to_owned(),
-            label: "Repo Dev Server".to_owned(),
-            source: QuickCommandSource::Repository,
-            mode: QuickCommandMode::Tab,
-            scope_tag: None,
-            kind: QuickCommandKind::Shell(ShellCommand::Shell("npm run dev".to_owned())),
-        };
-        picker.heard(Heard::QuickCommands {
-            ask: ask_id,
-            found: Ok(LoadedQuickCommands {
-                commands: vec![command.clone()],
-                warnings: Vec::new(),
-                repo_root: Some("/tmp/untrusted-repo".to_owned()),
-                repo_config_sha256: Some("deadbeef".to_owned()),
-            }),
-        });
-
-        typed(&mut picker, "repo-dev");
-        let expected_context = picker.palette.context.clone();
-        let expected_agent = picker.palette.agent;
-
-        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        assert!(said(&picker).contains("Trust repository command"));
-
-        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
-        assert!(!said(&picker).contains("Trust repository command"));
-
-        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        assert!(said(&picker).contains("Trust repository command"));
-
+        let entered = press(&mut picker, KeyCode::Enter);
         assert_eq!(
-            press(&mut picker, KeyCode::Char('y')),
-            Picked::QuickCommand {
-                command: command.clone(),
-                action: QuickCommandAction::Tab,
-                context: expected_context.clone(),
-                agent: expected_agent,
-            }
+            entered,
+            picked(&picker, &command, run(QuickCommandMode::SPLIT_RIGHT), None)
         );
-        let reloaded = QuickCommandTrustStore::load_from(store_path);
-        assert!(reloaded.is_trusted("local", "/tmp/untrusted-repo", "deadbeef"));
+        for (key, action) in [
+            ('t', run(QuickCommandMode::TAB)),
+            ('r', run(QuickCommandMode::SPLIT_RIGHT)),
+            ('d', run(QuickCommandMode::SPLIT_DOWN)),
+            ('e', run(QuickCommandMode::Insert)),
+            ('y', QuickCommandAction::Copy),
+        ] {
+            let pressed = control(&mut picker, key);
+            assert_eq!(pressed, picked(&picker, &command, action, None), "{key}");
+        }
+    }
 
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            Picked::QuickCommand {
-                command,
-                action: QuickCommandAction::Tab,
-                context: expected_context,
-                agent: expected_agent,
+    #[test]
+    fn quick_command_keys_do_nothing_on_another_row() {
+        let mut picker = palette_of(Ok(listing_of(Vec::new(), Vec::new())));
+        for key in ['t', 'r', 'd', 'e', 'y'] {
+            assert_eq!(control(&mut picker, key), Picked::Nothing, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_command_of_either_checkout_file_runs_only_after_its_file_is_trusted() {
+        for file in [CheckoutFile::Repository, CheckoutFile::Local] {
+            let config = checkout(file);
+            let source = QuickCommandSource::Checkout(config.clone());
+            let command = quick_command(source, QuickCommandMode::TAB, "npm run dev");
+            let run = QuickCommandAction::Run(QuickCommandMode::TAB);
+            let mut picker =
+                palette_of(Ok(listing_of(vec![command.clone()], vec![config.clone()])));
+            typed(&mut picker, "cargo-test");
+
+            for back in [KeyCode::Esc, KeyCode::Backspace, KeyCode::Char('n')] {
+                assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+                let shown = said(&picker);
+                assert!(shown.contains("Trust repository command"), "{shown}");
+                assert!(shown.contains(file.name()), "{shown}");
+                assert!(shown.contains("npm run dev"), "{shown}");
+                assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+                assert!(said(&picker).contains("Trust repository command"));
+                assert_eq!(press(&mut picker, back), Picked::Nothing);
+                assert!(!said(&picker).contains("Trust repository command"));
             }
+            let copied = control(&mut picker, 'y');
+            assert_eq!(
+                copied,
+                picked(&picker, &command, QuickCommandAction::Copy, None)
+            );
+
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            let agreed = press(&mut picker, KeyCode::Char('y'));
+            assert_eq!(agreed, picked(&picker, &command, run, Some(config)));
+
+            let mut trusted = palette_of(Ok(listing_of(vec![command.clone()], Vec::new())));
+            typed(&mut trusted, "cargo-test");
+            let entered = press(&mut trusted, KeyCode::Enter);
+            assert_eq!(entered, picked(&trusted, &command, run, None));
+        }
+    }
+
+    #[test]
+    fn each_untrusted_file_is_named_once_and_a_trusted_one_not_at_all() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = QuickCommandTrustStore::at(folder.path().join("trust.json"));
+        let [repository, local] = [CheckoutFile::Repository, CheckoutFile::Local].map(checkout);
+        let of = |config: &CheckoutConfig| {
+            let source = QuickCommandSource::Checkout(config.clone());
+            quick_command(source, QuickCommandMode::TAB, "npm run dev")
+        };
+        let loaded = LoadedQuickCommands {
+            commands: vec![of(&local), of(&repository), of(&repository)],
+            warnings: Vec::new(),
+        };
+        let untrusted = |on: &Machine| QuickCommandsFound::of(loaded.clone(), on, &store).untrusted;
+        assert_eq!(
+            untrusted(&Machine::Local),
+            [local.clone(), repository.clone()]
+        );
+        store.trust(None, &local).unwrap();
+        assert_eq!(
+            untrusted(&Machine::Local),
+            std::slice::from_ref(&repository)
+        );
+        let far = Machine::Remote("far".parse().unwrap());
+        assert_eq!(untrusted(&far), [local, repository]);
+    }
+
+    #[test]
+    fn the_palette_says_why_quick_commands_are_missing_until_the_next_key() {
+        let mut warned = listing_of(Vec::new(), Vec::new());
+        warned.loaded.warnings = vec![
+            "/repo/lune.toml is writable by group or others\u{1b}".to_owned(),
+            "another".to_owned(),
+        ];
+        for (found, says) in [
+            (
+                Ok(warned),
+                "/repo/lune.toml is writable by group or others\\x1b (and 1",
+            ),
+            (
+                Err("luned is not running".to_owned()),
+                "luned is not running",
+            ),
+        ] {
+            let mut picker = palette_of(found);
+            let shown = said(&picker);
+            assert!(shown.contains("quick commands: "), "{shown}");
+            assert!(shown.contains(says), "{shown}");
+            typed(&mut picker, "t");
+            assert!(!said(&picker).contains("quick commands: "));
+        }
+    }
+
+    #[test]
+    fn quick_commands_come_from_the_worktree_and_not_where_its_terminal_went() {
+        let mut palette = at_fix(Origin::Views);
+        let mut view = palette.context.view_row().unwrap().clone();
+        view.shelved.as_mut().unwrap().folder.dir = directory("/elsewhere");
+        palette.context = Context::of_view(
+            Machine::Local,
+            directory("/home/you"),
+            fix_worktree_row(),
+            view,
+            Origin::Views,
+        );
+        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, palette);
+        let (dir, _) = quick_commands_asked(&mut picker);
+        assert_eq!(dir, Some(fix_worktree_row().folder));
+    }
+
+    #[test]
+    fn the_trust_question_shows_a_script_line_by_line_and_counts_what_it_cuts() {
+        let config = checkout(CheckoutFile::Repository);
+        let source = QuickCommandSource::Checkout(config.clone());
+        let command = quick_command(source, QuickCommandMode::TAB, "one\n\n  two\nthree");
+        let lines = |rows| {
+            let size = PanelSize { columns: 200, rows };
+            let lines = trust_lines(&command, &config, size);
+            assert!(lines.len() <= rows);
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        let whole = lines(6);
+        assert!(whole[0].starts_with(" Trust every command in /home/you/fix/lune.toml"));
+        assert_eq!(whole[1..], ["", " one", "", "   two", " three"]);
+        assert_eq!(
+            lines(5)[2..],
+            [" one", "", " … 2 more lines: read the file first"]
         );
     }
 
