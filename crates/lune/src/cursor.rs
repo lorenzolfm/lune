@@ -368,7 +368,6 @@ fn wrapped_visual_rows(line: &str, width: usize) -> Vec<Range<usize>> {
 }
 
 fn locate_in_rows(line: &str, rows: &[Range<usize>], target: usize) -> (usize, u16) {
-    assert_ne!(rows, []);
     let clamped = target.min(line.len());
     for (row_index, row) in rows.iter().enumerate() {
         let next_start = rows.get(row_index + 1).map(|next| next.start);
@@ -379,7 +378,9 @@ fn locate_in_rows(line: &str, rows: &[Range<usize>], target: usize) -> (usize, u
             return (row_index, u16::try_from(col).unwrap_or(u16::MAX));
         }
     }
-    let last_index = rows.len() - 1;
+    let Some(last_index) = rows.len().checked_sub(1) else {
+        return (0, 1);
+    };
     let last = &rows[last_index];
     let col = 1 + crate::sweep::cells(&line[last.clone()]);
     (last_index, u16::try_from(col).unwrap_or(u16::MAX))
