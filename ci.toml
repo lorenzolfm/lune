@@ -1,6 +1,34 @@
 [nix]
 systems = ["x86_64-linux"]
 
+[nix.when."checks.{system}.clippy-cross-release"]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "clippy.toml",
+  "rust-toolchain.toml",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "crates/*/Cargo.toml",
+  "crates/*/build.rs",
+  "crates/luned/src/git.rs",
+]
+
+[nix.when."checks.{system}.clippy-release"]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "clippy.toml",
+  "rust-toolchain.toml",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "crates/*/Cargo.toml",
+  "crates/*/build.rs",
+  "crates/luned/src/git.rs",
+]
+
 [[steps]]
 name = "breaking"
 when.paths = [
