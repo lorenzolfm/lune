@@ -83,14 +83,17 @@ struct OvernightQueueTests {
         #expect(httpOnly.issueURL == nil)
     }
 
-    @Test func overnightOrderGatesMenuAndSwipeActionsByIssueURLStateReachabilityAndBusy() {
-        let withURLAndRemovable = OvernightOrder(
-            issueUrl: "https://github.com/o/r/issues/7",
-            repository: "o/r",
-            issueNumber: 7,
-            night: "2026-06-01",
-            state: .queued
-        )
+    private func order(
+        issueUrl: String, issueNumber: UInt32, state: OvernightOrderState
+    ) -> OvernightOrder {
+        OvernightOrder(
+            issueUrl: issueUrl, repository: "o/r", issueNumber: issueNumber,
+            night: "2026-06-01", state: state)
+    }
+
+    @Test func overnightOrderWithIssueURLKeepsMenuEnabledOffline() {
+        let withURLAndRemovable = order(
+            issueUrl: "https://github.com/o/r/issues/7", issueNumber: 7, state: .queued)
         #expect(withURLAndRemovable.isRemoveEnabled(reached: true))
         #expect(withURLAndRemovable.isRemoveEnabled(reached: true, busy: false))
         #expect(!withURLAndRemovable.isRemoveEnabled(reached: true, busy: true))
@@ -101,13 +104,18 @@ struct OvernightQueueTests {
         #expect(withURLAndRemovable.hasEnabledMenuActions(reached: false, busy: false))
         #expect(withURLAndRemovable.hasEnabledMenuActions(reached: false, busy: true))
 
-        let removeOnly = OvernightOrder(
-            issueUrl: "http://github.com/o/r/issues/9",
-            repository: "o/r",
-            issueNumber: 9,
-            night: "2026-06-01",
-            state: .held(why: "disk")
-        )
+        let startingWithURL = order(
+            issueUrl: "https://github.com/o/r/issues/10", issueNumber: 10, state: .starting)
+        #expect(!startingWithURL.isRemoveEnabled(reached: true, busy: false))
+        #expect(!startingWithURL.isRemoveEnabled(reached: false, busy: false))
+        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: false))
+        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: true))
+        #expect(startingWithURL.hasEnabledMenuActions(reached: false, busy: false))
+    }
+
+    @Test func overnightOrderWithoutIssueURLGatesMenuOnRemovabilityAndReachability() {
+        let removeOnly = order(
+            issueUrl: "http://github.com/o/r/issues/9", issueNumber: 9, state: .held(why: "disk"))
         #expect(removeOnly.isRemoveEnabled(reached: true, busy: false))
         #expect(!removeOnly.isRemoveEnabled(reached: true, busy: true))
         #expect(!removeOnly.isRemoveEnabled(reached: false, busy: false))
@@ -118,26 +126,8 @@ struct OvernightQueueTests {
         #expect(!removeOnly.hasEnabledMenuActions(reached: false, busy: false))
         #expect(!removeOnly.hasEnabledMenuActions(reached: false, busy: true))
 
-        let startingWithURL = OvernightOrder(
-            issueUrl: "https://github.com/o/r/issues/10",
-            repository: "o/r",
-            issueNumber: 10,
-            night: "2026-06-01",
-            state: .starting
-        )
-        #expect(!startingWithURL.isRemoveEnabled(reached: true, busy: false))
-        #expect(!startingWithURL.isRemoveEnabled(reached: false, busy: false))
-        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: false))
-        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: true))
-        #expect(startingWithURL.hasEnabledMenuActions(reached: false, busy: false))
-
-        let startingWithoutURL = OvernightOrder(
-            issueUrl: "javascript:alert(1)",
-            repository: "o/r",
-            issueNumber: 11,
-            night: "2026-06-01",
-            state: .starting
-        )
+        let startingWithoutURL = order(
+            issueUrl: "javascript:alert(1)", issueNumber: 11, state: .starting)
         #expect(!startingWithoutURL.isRemoveEnabled(reached: true, busy: false))
         #expect(!startingWithoutURL.isRemoveEnabled(reached: false, busy: false))
         #expect(!startingWithoutURL.hasEnabledMenuActions(reached: true, busy: false))
