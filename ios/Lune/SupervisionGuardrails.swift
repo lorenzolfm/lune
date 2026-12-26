@@ -57,6 +57,74 @@ struct MachineRemoval: Equatable {
     }
 }
 
+struct TalkHostSwitch: Equatable {
+    let target: String
+
+    init?(to target: String, from current: String?, in machines: [MachineReach]) {
+        guard let current, !current.isEmpty, !target.isEmpty, target != current,
+            machines.contains(where: { $0.name == current }),
+            machines.contains(where: { $0.name == target })
+        else { return nil }
+        self.target = target
+    }
+
+    func valid(from current: String?, in machines: [MachineReach]) -> Self? {
+        Self(to: target, from: current, in: machines)
+    }
+}
+
+enum AskConfirmation: Equatable {
+    case close
+    case switchHost(TalkHostSwitch)
+
+    static func closing(busy: Bool, dismiss: () -> Void) -> Self? {
+        guard busy else {
+            dismiss()
+            return nil
+        }
+        return .close
+    }
+
+    static func switching(
+        _ hostSwitch: TalkHostSwitch,
+        busy: Bool,
+        switchHost: () -> Void
+    ) -> Self? {
+        guard busy else {
+            switchHost()
+            return nil
+        }
+        return .switchHost(hostSwitch)
+    }
+
+    func valid(for activeMachine: String?, in machines: [MachineReach]) -> Self? {
+        switch self {
+        case .close:
+            Self.close
+        case .switchHost(let hostSwitch):
+            hostSwitch.valid(from: activeMachine, in: machines).map(Self.switchHost)
+        }
+    }
+
+    func confirmation(
+        cancel: @escaping () -> Void,
+        dismiss: @escaping () -> Void,
+        switchHost: @escaping (TalkHostSwitch) -> Void
+    ) -> DestructiveConfirmation {
+        switch self {
+        case .close:
+            .cancelActiveTurn {
+                cancel()
+                dismiss()
+            }
+        case .switchHost(let hostSwitch):
+            .switchTalkHost(hostSwitch) {
+                switchHost(hostSwitch)
+            }
+        }
+    }
+}
+
 struct DestructiveConfirmation {
     let title: String
     let actionTitle: String
@@ -135,41 +203,18 @@ struct DestructiveConfirmation {
         )
     }
 
-    static func closingTurn(
-        busy: Bool,
-        cancel: @escaping () -> Void,
-        dismiss: @escaping () -> Void
-    ) -> Self? {
-        guard busy else {
-            dismiss()
-            return nil
-        }
-        return cancelActiveTurn {
-            cancel()
-            dismiss()
-        }
-    }
-
-    static func switchingHost(
-        to target: String,
-        busy: Bool,
-        cancel: @escaping () -> Void,
-        switchHost: @escaping () -> Void
-    ) -> Self? {
+    static func switchTalkHost(
+        _ hostSwitch: TalkHostSwitch,
+        action: @escaping () -> Void
+    ) -> Self {
+        let target = hostSwitch.target
         assert(!target.isEmpty)
-        guard busy else {
-            switchHost()
-            return nil
-        }
         return Self(
             title: "Switch to \(target)?",
             actionTitle: "Cancel turn and switch",
             message:
                 "Switching to \(target) cancels the active turn and clears the current transcript.",
-            action: {
-                cancel()
-                switchHost()
-            }
+            action: action
         )
     }
 
@@ -292,6 +337,18 @@ extension View {
         } message: { item in
             Text(item.message)
         }
+    }
+
+    func destructiveConfirmation<Item>(
+        _ item: Binding<Item?>,
+        presenting make: @escaping (Item) -> DestructiveConfirmation
+    ) -> some View {
+        destructiveConfirmation(
+            Binding(
+                get: { item.wrappedValue.map(make) },
+                set: { if $0 == nil { item.wrappedValue = nil } }
+            )
+        )
     }
 
     func actionFailureAlert(_ failure: Binding<ActionFailure?>) -> some View {
