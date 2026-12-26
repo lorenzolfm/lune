@@ -55,31 +55,18 @@ function parseAttributes(rawAttributes) {
   return attrs;
 }
 
-function normalizeStyleProperty(name) {
-  const key = String(name);
-  return key.startsWith("--") ? key : key.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
-}
-
 function createStyle() {
   const values = new Map();
   const write = (name, value) => {
-    const key = normalizeStyleProperty(name);
     const text = String(value);
-    assert(!/NaN|undefined|null|Infinity/.test(text), "invalid inline style " + key + ": " + text);
-    values.set(key, text);
-  };
-  const remove = (name) => {
-    const key = normalizeStyleProperty(name);
-    const previous = values.get(key) ?? "";
-    values.delete(key);
-    return previous;
+    assert(!/NaN|undefined|null|Infinity/.test(text), "invalid inline style " + name + ": " + text);
+    values.set(name, text);
   };
   return new Proxy({}, {
     get(_, name) {
       if (name === "setProperty") return write;
-      if (name === "removeProperty") return remove;
       if (name === "written") return values;
-      return values.get(normalizeStyleProperty(name)) ?? "";
+      return values.get(name) ?? "";
     },
     set(_, name, value) {
       write(name, value);
@@ -88,12 +75,29 @@ function createStyle() {
   });
 }
 
-function createElement(tagName, attrs, parent, startOffset, page) {
-  const listeners = Object.create(null);
+function createListeners() {
+  const listeners = new Map();
+  const bound = (eventType) => listeners.get(eventType) ?? [];
+  return {
+    add(eventType, listener, { signal } = {}) {
+      if (signal?.aborted) return;
+      listeners.set(eventType, [...bound(eventType), listener]);
+      signal?.addEventListener("abort", () => {
+        listeners.set(eventType, bound(eventType).filter((other) => other !== listener));
+      });
+    },
+    dispatch(eventType, eventObject = {}) {
+      for (const listener of bound(eventType)) listener(eventObject);
+    },
+    count: (eventType) => bound(eventType).length
+  };
+}
+
+function createElement(tagName, attrs, parent, page) {
+  const listeners = createListeners();
   const classes = new Set((attrs.class ?? "").split(/\s+/).filter(Boolean));
   const element = {
     tagName: tagName.toUpperCase(),
-    startOffset,
     parentElement: parent,
     children: [],
     ownText: "",
@@ -119,18 +123,13 @@ function createElement(tagName, attrs, parent, startOffset, page) {
     setAttribute(name, value) {
       attrs[String(name).toLowerCase()] = String(value);
     },
-    addEventListener(eventType, listener) {
-      (listeners[eventType] ??= []).push(listener);
+    removeAttribute(name) {
+      const key = String(name).toLowerCase();
+      if (key === "style") element.style.written.clear();
+      delete attrs[key];
     },
-    removeEventListener(eventType, listener) {
-      const list = listeners[eventType];
-      if (!list) return;
-      const index = list.indexOf(listener);
-      if (index >= 0) list.splice(index, 1);
-    },
-    dispatchEvent(eventType, eventObject = {}) {
-      for (const handler of [...listeners[eventType] ?? []]) handler(eventObject);
-    },
+    addEventListener: listeners.add,
+    dispatchEvent: listeners.dispatch,
     closest(selector) {
       let node = element;
       while (node && !matchesSelector(node, selector, "")) node = node.parentElement;
@@ -139,8 +138,12 @@ function createElement(tagName, attrs, parent, startOffset, page) {
     querySelector: (selector) => page.select(selector, element)[0] ?? null,
     querySelectorAll: (selector) => page.select(selector, element),
     getBoundingClientRect: () => page.rect(element),
-    offsetTop: 0,
-    offsetParent: parent,
+    get offsetTop() {
+      return page.readLayout(0);
+    },
+    get offsetParent() {
+      return page.readLayout(parent);
+    },
     get offsetWidth() {
       return page.rect(element).width;
     },
@@ -158,12 +161,13 @@ function createElement(tagName, attrs, parent, startOffset, page) {
   return element;
 }
 
-function parseHtmlDocument(htmlSource, partial = false) {
+function parseHtmlDocument(htmlSource) {
   assert(/<!doctype\s+html>/i.test(htmlSource), "missing HTML doctype");
   const elements = [];
   const elementsById = new Map();
   const stack = [];
   const page = {
+    readLayout: (value) => value,
     rect: () => ({ left: 0, top: 0, width: 400, height: 200 }),
     select: (selector, scope) => elements.filter((element) =>
       element !== scope && (!scope || hasAncestor(element, scope)) &&
@@ -203,7 +207,7 @@ function parseHtmlDocument(htmlSource, partial = false) {
       assert.equal(stack.pop()?.tagName, tagName.toUpperCase(), "mismatched closing tag: " + tagName);
     } else {
       const attrs = parseAttributes(match[3]);
-      const element = createElement(tagName, attrs, stack.at(-1) ?? null, match.index, page);
+      const element = createElement(tagName, attrs, stack.at(-1) ?? null, page);
       elements.push(element);
       if (element.id.length > 0) {
         assert(!elementsById.has(element.id), "duplicate element id in site/index.html: " + element.id);
@@ -214,7 +218,7 @@ function parseHtmlDocument(htmlSource, partial = false) {
       }
     }
   }
-  if (!partial) assert.equal(stack.length, 0, "unclosed HTML tag: " + stack.at(-1)?.tagName);
+  assert.equal(stack.length, 0, "unclosed HTML tag: " + stack.at(-1)?.tagName);
 
   const document = {
     documentElement: elements.find((element) => element.tagName === "HTML"),
@@ -731,26 +735,20 @@ function validateReferences(root, document, elements, appFile) {
   assert(appScript, "expected an active script loading app.js in index.html");
   assert(appScript.getAttribute("defer") !== null, "app.js must be loaded with defer");
   assert(appScript.getAttribute("async") === null, "app.js must not be loaded with async");
-  return appScript;
 }
 
 function snapshot(elements) {
   return elements.map((element) => [
     element.textContent,
+    element.getAttribute("style"),
     [...element.style.written],
     ["on", "dark", "lightsky", "under"].map((name) => element.classList.contains(name))
   ]);
 }
 
-function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], reducedMotion = false } = {}) {
-  const deferred = appScript.getAttribute("defer") !== null ||
-    appScript.getAttribute("type")?.trim().toLowerCase() === "module";
-  const seesWholeDocument = deferred && appScript.getAttribute("async") === null;
-  const { document, elements, page } = seesWholeDocument
-    ? parseHtmlDocument(html)
-    : parseHtmlDocument(html.slice(0, appScript.startOffset), true);
-  const listeners = Object.create(null);
-  const motionListeners = [];
+function startApp({ html, appSource }, { viewport = VIEWPORTS[0], reducedMotion = false } = {}) {
+  const { document, elements, page } = parseHtmlDocument(html);
+  const listeners = createListeners();
   const mediaQueries = [];
   const frames = new Map();
   let nextFrameId = 1;
@@ -764,44 +762,28 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     document,
     navigator: {},
     get innerWidth() {
-      return currentViewport.width;
+      return page.readLayout(currentViewport.width);
     },
     get innerHeight() {
-      return currentViewport.height;
+      return page.readLayout(currentViewport.height);
     },
     scrollY: 0,
     matchMedia(query) {
-      const queryListeners = [];
+      const queryListeners = createListeners();
       const list = {
         media: query,
         get matches() {
           return screenMatches(query, currentViewport, currentReducedMotion);
         },
-        addEventListener(eventType, listener) {
-          if (eventType !== "change") return;
-          queryListeners.push(listener);
-          motionListeners.push(listener);
-        },
-        removeEventListener(eventType, listener) {
-          if (eventType !== "change") return;
-          const index = queryListeners.indexOf(listener);
-          if (index >= 0) queryListeners.splice(index, 1);
-          const motionIndex = motionListeners.indexOf(listener);
-          if (motionIndex >= 0) motionListeners.splice(motionIndex, 1);
-        }
+        addEventListener: queryListeners.add
       };
       mediaQueries.push({ list, listeners: queryListeners });
       return list;
     },
-    getComputedStyle: () => ({ paddingTop: "90px" }),
+    getComputedStyle: () => page.readLayout({ paddingTop: "90px" }),
+    AbortController,
     location: { reload: () => { reloads += 1; } },
-    addEventListener: (eventType, listener) => (listeners[eventType] ??= []).push(listener),
-    removeEventListener(eventType, listener) {
-      const list = listeners[eventType];
-      if (!list) return;
-      const index = list.indexOf(listener);
-      if (index >= 0) list.splice(index, 1);
-    },
+    addEventListener: listeners.add,
     requestAnimationFrame(callback) {
       const id = nextFrameId++;
       frames.set(id, callback);
@@ -817,13 +799,18 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     },
     clearTimeout: (timer) => timers.delete(timer)
   };
-  page.rect = (element) => {
+  page.readLayout = (value) => {
     layoutReads += 1;
+    return value;
+  };
+  page.rect = (element) => {
     const index = sections.findIndex((section) => section === element || hasAncestor(element, section));
     const isSection = sections.includes(element);
     const top = Math.max(0, index) * SECTION_HEIGHT - window.scrollY;
     const width = currentViewport.width;
-    return { left: 0, top, width: isSection ? width : index < 0 ? width / 10 : width / 2, height: isSection ? SECTION_HEIGHT : 200 };
+    return page.readLayout({
+      left: 0, top, width: isSection ? width : index < 0 ? width / 10 : width / 2, height: isSection ? SECTION_HEIGHT : 200
+    });
   };
   const context = vm.createContext(window);
   vm.runInContext(appSource, context, { filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS });
@@ -833,7 +820,7 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     for (const [, frame] of pending) frame(0);
   };
   const dispatch = (eventType) => {
-    for (const listener of [...listeners[eventType] ?? []]) listener({});
+    listeners.dispatch(eventType);
     flushFrames();
   };
   const updateMedia = ({ viewport: nextViewport = currentViewport, reducedMotion: nextReducedMotion = currentReducedMotion }) => {
@@ -841,30 +828,26 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     const resized = nextViewport.width !== currentViewport.width || nextViewport.height !== currentViewport.height;
     currentViewport = { ...nextViewport };
     currentReducedMotion = nextReducedMotion;
+    if (resized) listeners.dispatch("resize");
     mediaQueries.forEach(({ list, listeners: queryListeners }, index) => {
-      if (list.matches !== previous[index]) {
-        for (const listener of [...queryListeners]) listener({ matches: list.matches, media: list.media });
-      }
+      if (list.matches !== previous[index]) queryListeners.dispatch("change", { matches: list.matches, media: list.media });
     });
-    if (resized) dispatch("resize");
   };
   return {
     context,
     document,
     elements,
     timers,
-    motionListeners,
     dispatch,
-    flushFrames,
     updateMedia,
     pageHeight: sections.length * SECTION_HEIGHT,
     reloads: () => reloads,
     layoutReads: () => layoutReads,
     pendingFrames: () => frames.size,
-    listenerCount: (eventType) => (listeners[eventType] ?? []).length,
+    listenerCount: listeners.count,
     queueScroll(position) {
       window.scrollY = position;
-      for (const listener of [...listeners.scroll ?? []]) listener({});
+      listeners.dispatch("scroll");
     },
     scrollTo(position) {
       window.scrollY = position;
@@ -873,7 +856,7 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
   };
 }
 
-function validateRebuild(source) {
+async function validateModeSwitch(source) {
   const portrait = { width: 390, height: 844 };
   const landscape = { width: 844, height: 390 };
   const staticApp = startApp(source, { viewport: landscape });
@@ -882,51 +865,76 @@ function validateRebuild(source) {
 
   const app = startApp(source, { viewport: portrait });
   const root = app.document.documentElement;
-  assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting and window shape");
-  assert(root.classList.contains("live"), "portrait mobile viewport must start in live mode");
+  const image = app.document.querySelector("#pan img");
+  const readsDuring = (action) => {
+    const before = app.layoutReads();
+    action();
+    return app.layoutReads() - before;
+  };
+  const queueFrameInFullLiveState = () => {
+    const showsEveryClass = () => ["lightsky", "under", "dark"].every((name) => root.classList.contains(name));
+    let position = 0;
+    for (app.scrollTo(position); !showsEveryClass(); app.scrollTo(position)) {
+      position += SCROLL_STEP;
+      assert(position < app.pageHeight, "no scroll position shows every live class");
+    }
+    app.queueScroll(position);
+    assert.equal(app.pendingFrames(), 1, "a scroll must queue one frame");
+  };
+  const assertStill = (change) => {
+    assert.equal(app.reloads(), 0, change + " must not reload the page");
+    assert.equal(app.pendingFrames(), 0, change + " must cancel the pending frame");
+    assert(!root.classList.contains("live"), change + " must leave live mode");
+    for (const eventType of ["scroll", "resize", "load"]) {
+      assert.equal(app.listenerCount(eventType), 0, change + " must unbind the " + eventType + " listener");
+    }
+    const reads = readsDuring(() => {
+      image.dispatchEvent("load");
+      app.scrollTo(4000);
+    });
+    assert.equal(reads, 0, change + " must stop layout reads");
+    assert.deepEqual(snapshot(app.elements), staticSnapshot, change + " must restore the static page");
+    assert.equal(app.document.querySelector("#phase").getAttribute("d"), staticPhase, change + " must restore the moon phase");
+  };
+  const assertLive = (change) => {
+    assert.equal(app.reloads(), 0, change + " must not reload the page");
+    assert(root.classList.contains("live"), change + " must enter live mode");
+    for (const eventType of ["scroll", "resize", "load"]) {
+      assert.equal(app.listenerCount(eventType), 1, change + " must bind one " + eventType + " listener");
+    }
+    assert.equal(readsDuring(() => app.scrollTo(2500)), 0, change + " must not read layout while scrolling");
+    assert.notDeepEqual(snapshot(app.elements), staticSnapshot, change + " must animate on scroll");
+    for (const [what, action] of [
+      ["resize", () => app.dispatch("resize")],
+      ["page load", () => app.dispatch("load")],
+      ["image load", () => image.dispatchEvent("load")]
+    ]) {
+      assert(readsDuring(action) > 0, "after " + change + ", " + what + " must measure the layout again");
+    }
+  };
 
-  app.scrollTo(2500);
-  app.queueScroll(2600);
-  assert.equal(app.pendingFrames(), 1, "expected a queued animation frame before mode change");
+  const readsBeforeFonts = app.layoutReads();
+  await settle();
+  assert(app.layoutReads() > readsBeforeFonts, "loaded fonts must measure the layout again");
+  assertLive("starting in portrait");
 
+  queueFrameInFullLiveState();
   app.updateMedia({ viewport: landscape });
-  assert.equal(app.reloads(), 0, "rotating to short landscape must not reload the page");
-  assert.equal(app.pendingFrames(), 0, "entering still mode must cancel pending animation frames");
-  for (const name of ["live", "lightsky", "under", "dark"]) {
-    assert(!root.classList.contains(name), "entering still mode must remove root class " + name);
-  }
-  for (const eventType of ["scroll", "resize", "load"]) {
-    assert.equal(app.listenerCount(eventType), 0, "entering still mode must unbind " + eventType + " listeners");
-  }
-  assert.deepEqual(snapshot(app.elements), staticSnapshot, "entering still mode must restore the static page state");
-  assert.equal(app.document.querySelector("#phase").getAttribute("d"), staticPhase, "entering still mode must reset the moon phase");
-
-  const readsInStill = app.layoutReads();
-  app.scrollTo(4000);
-  assert.equal(app.layoutReads(), readsInStill, "scrolling in still mode must not read layout");
-  assert.deepEqual(snapshot(app.elements), staticSnapshot, "scrolling in still mode must keep the static page state");
-
+  assertStill("rotating to short landscape");
   app.updateMedia({ viewport: portrait });
-  assert.equal(app.reloads(), 0, "rotating back to portrait must not reload the page");
-  assert(root.classList.contains("live"), "rotating back to portrait must restore live mode");
-  assert.equal(app.listenerCount("scroll"), 1, "live recovery must bind one scroll listener");
-  assert.equal(app.listenerCount("resize"), 1, "live recovery must bind one resize listener");
-
-  const readsBeforeRecoveredScroll = app.layoutReads();
-  app.scrollTo(2500);
-  assert.equal(app.layoutReads(), readsBeforeRecoveredScroll, "recovered live mode must not read layout during scroll");
-  assert.notDeepEqual(snapshot(app.elements), staticSnapshot, "recovered live mode must animate on scroll");
-
+  assertLive("rotating back to portrait");
+  queueFrameInFullLiveState();
   app.updateMedia({ reducedMotion: true });
-  assert.equal(app.reloads(), 0, "enabling reduced motion must not reload the page");
-  assert(!root.classList.contains("live"), "enabling reduced motion must enter still mode");
-  assert.deepEqual(snapshot(app.elements), staticSnapshot, "enabling reduced motion must restore the static page state");
-
+  assertStill("enabling reduced motion");
   app.updateMedia({ reducedMotion: false });
-  assert.equal(app.reloads(), 0, "disabling reduced motion must not reload the page");
-  assert(root.classList.contains("live"), "disabling reduced motion must restore live mode");
-  assert.equal(app.listenerCount("scroll"), 1, "repeated mode toggles must not duplicate scroll listeners");
-  assert.equal(app.listenerCount("resize"), 1, "repeated mode toggles must not duplicate resize listeners");
+  assertLive("disabling reduced motion");
+
+  const interrupted = startApp(source, { viewport: portrait });
+  interrupted.updateMedia({ viewport: landscape });
+  const readsBeforeLateFonts = interrupted.layoutReads();
+  await settle();
+  assert.equal(interrupted.layoutReads(), readsBeforeLateFonts, "fonts that load after live mode ends must not read layout");
+  assert.deepEqual(snapshot(interrupted.elements), staticSnapshot, "fonts that load after live mode ends must keep the static page");
 }
 
 function validateStillPage(source, options) {
@@ -937,7 +945,6 @@ function validateStillPage(source, options) {
   app.scrollTo(app.pageHeight / 2);
   assert.deepEqual(snapshot(app.elements.filter((element) => !isHiddenFromReaders(element))), before,
     "the static page must not move on scroll");
-  assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting and window shape");
   assert.equal(app.reloads(), 0, "static mode must not reload the page");
 }
 
@@ -1060,12 +1067,12 @@ async function validateSite(directory) {
   validateCss(root, elements);
   validateShareCard(root, document, elements);
   const appFile = siteFile(root, "/app.js");
-  const appScript = validateReferences(root, document, elements, appFile);
-  const source = { html, appScript, appSource: fs.readFileSync(appFile, "utf8") };
+  validateReferences(root, document, elements, appFile);
+  const source = { html, appSource: fs.readFileSync(appFile, "utf8") };
   validateStillPage(source, { reducedMotion: true });
   for (const viewport of STILL_VIEWPORTS) validateStillPage(source, { viewport });
   for (const viewport of VIEWPORTS) validateScroll(source, viewport);
-  validateRebuild(source);
+  await validateModeSwitch(source);
   await validateCopy(source);
 }
 
