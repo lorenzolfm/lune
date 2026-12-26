@@ -117,6 +117,20 @@ extension Luned {
         return try await core.setFlowHold(on: far, worktree: worktree, landHold: landHold)
     }
 
+    func moveFlow(
+        on machine: String, worktree: UInt64, target: MoveFlowTarget
+    ) async throws -> Flow {
+        let (core, far) = try route(to: machine)
+        return try await core.moveFlow(on: far, worktree: worktree, target: target)
+    }
+
+    func clearStartAfter(
+        on machine: String, worktree: UInt64
+    ) async throws -> Flow {
+        let (core, far) = try route(to: machine)
+        return try await core.clearStartAfter(on: far, worktree: worktree)
+    }
+
     func controlFlow(
         on machine: String, worktree: UInt64, control: FlowControl, harness: Harness? = nil
     ) async throws {
