@@ -176,9 +176,20 @@ struct OfflineRecoveryTests {
         let reaching = AwayMachine(name: "mac", via: "hub", status: .reaching)
         let switchAction = HostSwitchAction(target: "linux") {}
 
-        #expect(OfflineHostBanner(away: unreached, switchAction: nil) { _ in }.showsRetry)
-        #expect(!OfflineHostBanner(away: reaching, switchAction: nil) { _ in }.showsRetry)
-        #expect(!OfflineHostBanner(away: unreached, switchAction: switchAction) { _ in }.showsRetry)
+        let unreachedBanner = OfflineHostBanner(away: unreached, switchAction: nil) { _ in }
+        #expect(unreachedBanner.showsRetry(directReach: offline))
+        #expect(!unreachedBanner.showsRetry(directReach: .reached))
+        #expect(!unreachedBanner.showsRetry(directReach: .reaching))
+        #expect(!unreachedBanner.showsRetry(directReach: nil))
+
+        let reachingBanner = OfflineHostBanner(away: reaching, switchAction: nil) { _ in }
+        #expect(!reachingBanner.showsRetry(directReach: offline))
+        #expect(!reachingBanner.showsRetry(directReach: .reaching))
+
+        let switchBanner = OfflineHostBanner(
+            away: unreached, switchAction: switchAction
+        ) { _ in }
+        #expect(!switchBanner.showsRetry(directReach: offline))
     }
 
     @Test func offlineHostBannerSuppressesEmbeddedReachWordsRetryForDirectHosts() {
@@ -187,18 +198,31 @@ struct OfflineRecoveryTests {
         let switchAction = HostSwitchAction(target: "linux") {}
 
         let retryOnly = OfflineHostBanner(away: directUnreached, switchAction: nil) { _ in }
-        #expect(retryOnly.showsRetry)
+        #expect(retryOnly.showsRetry(directReach: offline))
         #expect(!retryOnly.reachWords.showsInlineRetry(directReach: offline))
 
         let switchOnly = OfflineHostBanner(
             away: directUnreached, switchAction: switchAction
         ) { _ in }
-        #expect(!switchOnly.showsRetry)
+        #expect(!switchOnly.showsRetry(directReach: offline))
         #expect(!switchOnly.reachWords.showsInlineRetry(directReach: offline))
 
         let reaching = OfflineHostBanner(away: directReaching, switchAction: nil) { _ in }
-        #expect(!reaching.showsRetry)
+        #expect(!reaching.showsRetry(directReach: .reaching))
         #expect(!reaching.reachWords.showsInlineRetry(directReach: .reaching))
+    }
+
+    @Test func aRelayedMachineHasNoDirectReachButItsRelayDoes() async throws {
+        let relayed = Machine(
+            name: "mac", at: At(via: "hub", on: "mac"), reached: offline,
+            mainOrchestrator: nil, held: .kept(projects: []),
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+        try await withLuned(watching: "hub", machines: [relayed]) { luned in
+            let away = try #require(luned.machineReaches.first?.away)
+            #expect(away.name == "mac")
+            #expect(luned.directReach(via: away.via) == .reaching)
+            #expect(luned.directReach(via: away.name) == nil)
+        }
     }
 
     @Test func reachWordsInlineRetryDefaultsToDirectUnreachedHostsOnly() {
