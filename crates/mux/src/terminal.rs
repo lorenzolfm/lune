@@ -48,7 +48,7 @@ use titles::Titles;
 
 const SCROLLBACK_BYTES: usize = 10_000_000;
 
-const FRAME_GAP: Duration = Duration::from_millis(4);
+const FRAME_GAP: Duration = Duration::from_millis(16);
 
 const SYNC_HOLD: Duration = Duration::from_secs(1);
 
@@ -78,6 +78,8 @@ const WHEEL_ROWS: isize = 3;
 
 pub const CLIENT_MESSAGES: usize = 64;
 
+pub const CLIENT_FRAMES_MAX: usize = 4;
+
 pub const CLIENT_COPIES_MAX: usize = 4;
 
 const FOR_WORDS: usize = 8;
@@ -86,13 +88,16 @@ const _: () = assert!(INITIAL_LOOK_RETRIES_MAX > 0);
 const _: () = assert!(FRONT_SETTLE_PASSES_MAX > 0);
 const _: () = assert!(FOR_WORDS > 0);
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
+const _: () = assert!(CLIENT_FRAMES_MAX > 0);
 const _: () = assert!(CLIENT_COPIES_MAX > 0);
 const _: () = assert!(CLIENT_COPIES_MAX + FOR_WORDS < CLIENT_MESSAGES);
+const _: () = assert!(CLIENT_FRAMES_MAX + CLIENT_COPIES_MAX + FOR_WORDS <= CLIENT_MESSAGES);
 const _: () = assert!(MESSAGES_PER_TURN <= MESSAGES_MAX);
 
 pub struct Outgoing {
     message: Result<api::ToViewer, Status>,
     _copy: Option<OwnedSemaphorePermit>,
+    _frame: Option<OwnedSemaphorePermit>,
 }
 
 impl Outgoing {
@@ -105,6 +110,7 @@ impl Outgoing {
 pub struct ViewerOut {
     tx: mpsc::Sender<Outgoing>,
     copies: Arc<Semaphore>,
+    frames: Arc<Semaphore>,
 }
 
 pub type ViewerGoing = mpsc::Receiver<Outgoing>;
@@ -113,7 +119,8 @@ pub type ViewerGoing = mpsc::Receiver<Outgoing>;
 pub fn viewer_channel() -> (ViewerOut, ViewerGoing) {
     let (tx, rx) = mpsc::channel(CLIENT_MESSAGES);
     let copies = Arc::new(Semaphore::new(CLIENT_COPIES_MAX));
-    (ViewerOut { tx, copies }, rx)
+    let frames = Arc::new(Semaphore::new(CLIENT_FRAMES_MAX));
+    (ViewerOut { tx, copies, frames }, rx)
 }
 
 impl ViewerOut {
@@ -122,6 +129,7 @@ impl ViewerOut {
         self.tx.is_closed()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.tx.capacity()
@@ -135,6 +143,7 @@ impl ViewerOut {
             .try_send(Outgoing {
                 message,
                 _copy: None,
+                _frame: None,
             })
             .map_err(|error| match error {
                 TrySendError::Full(outgoing) => TrySendError::Full(outgoing.message),
@@ -150,9 +159,40 @@ impl ViewerOut {
             .send(Outgoing {
                 message,
                 _copy: None,
+                _frame: None,
             })
             .await
             .map_err(|error| mpsc::error::SendError(error.0.message))
+    }
+
+    fn has_frame_room(&self) -> bool {
+        self.tx.capacity() > FOR_WORDS && self.frames.available_permits() > 0
+    }
+
+    fn try_send_frame(&self, frame: api::Frame) -> Sent {
+        if self.tx.is_closed() {
+            return Sent::Closed;
+        }
+        if self.tx.capacity() <= FOR_WORDS {
+            return Sent::Full;
+        }
+        let permit = match Arc::clone(&self.frames).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => return Sent::Full,
+            Err(TryAcquireError::Closed) => return Sent::Closed,
+        };
+        let message = Ok(api::ToViewer {
+            event: Some(api::to_viewer::Event::Frame(frame)),
+        });
+        match self.tx.try_send(Outgoing {
+            message,
+            _copy: None,
+            _frame: Some(permit),
+        }) {
+            Ok(()) => Sent::Taken,
+            Err(TrySendError::Full(_)) => Sent::Full,
+            Err(TrySendError::Closed(_)) => Sent::Closed,
+        }
     }
 
     fn try_send_copied(&self, copied: api::Copied) -> Sent {
@@ -173,6 +213,7 @@ impl ViewerOut {
         match self.tx.try_send(Outgoing {
             message,
             _copy: Some(permit),
+            _frame: None,
         }) {
             Ok(()) => Sent::Taken,
             Err(TrySendError::Full(_)) => Sent::Full,
@@ -223,15 +264,6 @@ enum Sent {
     Taken,
     Full,
     Closed,
-}
-
-fn sent(frames: &ViewerOut, frame: api::Frame) -> Sent {
-    let event = Some(api::to_viewer::Event::Frame(frame));
-    match frames.try_send(Ok(api::ToViewer { event })) {
-        Ok(()) => Sent::Taken,
-        Err(TrySendError::Full(_)) => Sent::Full,
-        Err(TrySendError::Closed(_)) => Sent::Closed,
-    }
 }
 
 #[derive(Clone)]
@@ -1732,10 +1764,10 @@ impl Thread {
         let scrollback = self.screen.scrollback();
         let mut ready = Vec::with_capacity(self.watchers.len());
         for (index, watcher) in self.watchers.iter_mut().enumerate() {
-            if watcher.viewer.frames.capacity() <= FOR_WORDS {
-                watcher.owed = true;
-            } else {
+            if watcher.viewer.frames.has_frame_room() {
                 ready.push(index);
+            } else {
+                watcher.owed = true;
             }
         }
         if ready.iter().any(|&index| self.watchers[index].back == 0) {
@@ -1907,7 +1939,7 @@ impl Thread {
 
 impl Watcher {
     fn deliver(&mut self, frame: api::Frame, shown: Shown) {
-        match sent(&self.viewer.frames, frame) {
+        match self.viewer.frames.try_send_frame(frame) {
             Sent::Taken => {
                 self.shown = Some(shown);
                 self.owed = false;
@@ -3264,6 +3296,105 @@ mod tests {
             .unwrap();
         assert!(!in_front);
         assert_eq!(checks, FRONT_SETTLE_PASSES_MAX + 1);
+    }
+
+    #[test]
+    fn viewer_out_bounds_queued_frames_and_preserves_word_and_copy_headroom() {
+        let (out, mut going) = viewer_channel();
+        for _ in 0..CLIENT_FRAMES_MAX {
+            assert_eq!(out.try_send_frame(api::Frame::default()), Sent::Taken);
+        }
+        assert!(!out.has_frame_room());
+        assert_eq!(
+            out.try_send_frame(api::Frame::default()),
+            Sent::Full,
+            "queued frames are capped at CLIENT_FRAMES_MAX"
+        );
+        assert!(
+            out.capacity() > FOR_WORDS,
+            "capped frames leave FOR_WORDS control headroom"
+        );
+        assert_eq!(
+            out.try_send_copied(api::Copied {
+                terminal: None,
+                text: "kept".to_owned(),
+            }),
+            Sent::Taken,
+            "capped frames leave room for clipboard copies"
+        );
+
+        let first = going.try_recv().unwrap();
+        assert_eq!(
+            out.try_send_frame(api::Frame::default()),
+            Sent::Full,
+            "the frame permit stays held until Outgoing drops"
+        );
+        drop(first);
+        assert!(out.has_frame_room());
+        assert_eq!(
+            out.try_send_frame(api::Frame::default()),
+            Sent::Taken,
+            "dropping an Outgoing releases its frame permit"
+        );
+    }
+
+    #[test]
+    fn sustained_burst_paces_frames_at_16ms_and_caps_queued_frames() {
+        assert_eq!(FRAME_GAP, Duration::from_millis(16));
+        let mut thread = test_thread(Size::new(24, 4).unwrap(), SCROLLBACK_BYTES);
+        let mut clients = None;
+        let mut rx = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+
+        for index in 0..(CLIENT_FRAMES_MAX + 6) {
+            thread
+                .screen
+                .write(format!("burst-{index:02}\r\n").as_bytes())
+                .unwrap();
+            thread.dirty = true;
+            thread.framed = Instant::now()
+                .checked_sub(FRAME_GAP)
+                .unwrap_or_else(Instant::now);
+            thread.frame().unwrap();
+        }
+        let mut queued = 0;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(
+            queued, CLIENT_FRAMES_MAX,
+            "undrained viewer queues at most CLIENT_FRAMES_MAX frames"
+        );
+        assert!(thread.watchers[0].owed);
+
+        thread.framed = Instant::now();
+        thread.screen.write(b"within-gap\r\n").unwrap();
+        thread.dirty = true;
+        thread.frame().unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "no frame emits before FRAME_GAP elapses"
+        );
+
+        let started = Instant::now();
+        let mut emitted = 0usize;
+        let mut step = 0usize;
+        while started.elapsed() < Duration::from_millis(90) {
+            step += 1;
+            thread
+                .screen
+                .write(format!("tick-{step}\r\n").as_bytes())
+                .unwrap();
+            thread.dirty = true;
+            thread.frame().unwrap();
+            while rx.try_recv().is_ok() {
+                emitted += 1;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            (4..=7).contains(&emitted),
+            "90 ms burst at 16 ms cadence emits ~5-6 frames, got {emitted}"
+        );
     }
 }
 
