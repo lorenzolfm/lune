@@ -1,6 +1,88 @@
 import LunePhone
 import SwiftUI
 
+enum UsageProgress {
+    static func fraction(forPermille usedPermille: UInt16) -> Double {
+        Double(usedPermille) / 1000
+    }
+
+    static func clampedFraction(forPermille usedPermille: UInt16) -> Double {
+        min(max(fraction(forPermille: usedPermille), 0), 1)
+    }
+}
+
+enum UsageMachineCoverage: Equatable {
+    case allOnline
+    case partialOffline
+    case allOffline
+
+    init(machines: [Machine]) {
+        let hasOffline = machines.contains { !$0.reached.isReached }
+        let hasOnline = machines.contains { $0.reached.isReached }
+        if !hasOffline {
+            self = .allOnline
+        } else if hasOnline {
+            self = .partialOffline
+        } else {
+            self = .allOffline
+        }
+    }
+}
+
+struct UsageEmptyState: Equatable {
+    let title: String
+    let systemImage: String
+    let description: String
+
+    static func subscriptions(machines: [Machine]) -> Self {
+        switch UsageMachineCoverage(machines: machines) {
+        case .allOnline:
+            Self(
+                title: "No active usage windows",
+                systemImage: "gauge.with.dots.needle.50percent",
+                description: "Reported subscription usage windows will appear here."
+            )
+        case .partialOffline:
+            Self(
+                title: "Usage status incomplete",
+                systemImage: "wifi.exclamationmark",
+                description:
+                    "No active usage windows reported by online machines. Usage from offline machines will appear here when they reconnect."
+            )
+        case .allOffline:
+            Self(
+                title: "Usage windows unavailable",
+                systemImage: "wifi.exclamationmark",
+                description: "Usage windows will appear here when machines reconnect."
+            )
+        }
+    }
+
+    static func sessionCosts(machines: [Machine]) -> Self {
+        switch UsageMachineCoverage(machines: machines) {
+        case .allOnline:
+            Self(
+                title: "No agents reported",
+                systemImage: "bubble.left",
+                description: "Reported session costs will appear here."
+            )
+        case .partialOffline:
+            Self(
+                title: "Session cost status incomplete",
+                systemImage: "wifi.exclamationmark",
+                description:
+                    "No agents reported by online machines. Session costs from offline machines will appear here when they reconnect."
+            )
+        case .allOffline:
+            Self(
+                title: "Session costs unavailable",
+                systemImage: "wifi.exclamationmark",
+                description: "Session costs will appear here when machines reconnect."
+            )
+        }
+    }
+}
+
 struct UsageView: View {
     let model: Model
     @Environment(Luned.self) private var luned
@@ -27,13 +109,13 @@ struct UsageView: View {
                         : nil
                 )
                 if subscriptions.isEmpty {
+                    let empty = UsageEmptyState.subscriptions(machines: model.machines)
                     Section("Subscriptions") {
-                        Text(
-                            away.isEmpty
-                                ? "No active usage windows reported"
-                                : "Usage windows unavailable while machines are offline"
-                        )
-                        .foregroundStyle(Palette.mute)
+                        ContentUnavailableView {
+                            Label(empty.title, systemImage: empty.systemImage)
+                        } description: {
+                            Text(empty.description)
+                        }
                     }
                 }
                 ForEach(subscriptions, id: \.harness) { subscription in
@@ -51,12 +133,12 @@ struct UsageView: View {
                 }
                 Section("Session cost · USD") {
                     if model.inbox.isEmpty {
-                        Text(
-                            away.isEmpty
-                                ? "No agents reported"
-                                : "Session costs unavailable while machines are offline"
-                        )
-                        .foregroundStyle(Palette.mute)
+                        let empty = UsageEmptyState.sessionCosts(machines: model.machines)
+                        ContentUnavailableView {
+                            Label(empty.title, systemImage: empty.systemImage)
+                        } description: {
+                            Text(empty.description)
+                        }
                     } else {
                         ForEach(model.inbox, id: \.identity) { agent in
                             CostRow(agent: agent)
@@ -74,7 +156,8 @@ private struct WindowRow: View {
     let window: UsageWindow
 
     var body: some View {
-        let fraction = Double(window.usedPermille) / 1000
+        let fraction = UsageProgress.fraction(forPermille: window.usedPermille)
+        let progress = UsageProgress.clampedFraction(forPermille: window.usedPermille)
         VStack(alignment: .leading, spacing: 8) {
             AdaptiveRowHeader {
                 Text(window.label).font(.headline)
@@ -82,7 +165,7 @@ private struct WindowRow: View {
                 Text(fraction, format: .percent.precision(.fractionLength(0...1)))
                     .monospacedDigit()
             }
-            ProgressView(value: fraction)
+            ProgressView(value: progress)
                 .tint(fraction >= 1 ? Palette.red : Palette.accent)
                 .accessibilityHidden(true)
             Group {
@@ -106,6 +189,7 @@ private struct CostRow: View {
             NavigationLink(value: terminal) { row }
         } else {
             row
+                .accessibilityElement(children: .combine)
         }
     }
 
