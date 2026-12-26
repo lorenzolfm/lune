@@ -280,19 +280,21 @@ extension Luned {
             visits: visits)
     }
 
-    private func assignIfChanged<Value: Equatable>(_ target: inout Value, _ next: Value) {
-        if target != next {
-            target = next
+    private func assignIfChanged<Value: Equatable>(
+        _ target: ReferenceWritableKeyPath<Luned, Value>, _ next: Value
+    ) {
+        if self[keyPath: target] != next {
+            self[keyPath: target] = next
         }
     }
 
     private func applyModel(_ next: Model?) {
         indexed = next.map(IndexedModel.init)
-        assignIfChanged(&hasModel, next != nil)
+        assignIfChanged(\.hasModel, next != nil)
         assignIfChanged(
-            &waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
-        assignIfChanged(&flowsBadgeCount, next?.flows.count { $0.flow.state.waits() } ?? 0)
-        assignIfChanged(&machineReaches, next?.machines.map(MachineReach.init) ?? [])
+            \.waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
+        assignIfChanged(\.flowsBadgeCount, next?.flows.count { $0.flow.state.waits() } ?? 0)
+        assignIfChanged(\.machineReaches, next?.machines.map(MachineReach.init) ?? [])
     }
 
     private func gatherNow() {
