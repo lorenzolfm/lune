@@ -1792,20 +1792,56 @@ fn file_issue_picks_project_warns_on_org_and_reviews_before_filing() {
     });
 }
 
+fn first_terminal_size(owned: &Owned) -> Option<(u32, u32)> {
+    let listing = owned.listing();
+    let size = listing.terminals.first()?.size?;
+    Some((size.columns, size.rows))
+}
+
+#[test]
+fn a_click_on_either_size_badge_and_ctrl_w_equals_take_the_worktree_size() {
+    let owned = Owned::new();
+    let dir = work_in(&owned, "work");
+    let mut wide = Window::open_sized(&owned.host, &dir, &[], 120, 40);
+    eventually("wide lune shows work", || shown(&owned, &dir.path));
+    let terminal_size = || first_terminal_size(&owned);
+    let wide_size = eventually("the shell takes the wide window's size", || {
+        let sized = terminal_size()?;
+        (Some(sized) == drawn_inside(&wide.screen())).then_some(sized)
+    });
+
+    let mut narrow = Window::open_sized(&owned.host, &dir, &[], 84, 24);
+    let click = |at| [mouse(0, at, 'M'), mouse(0, at, 'm')].concat();
+    let status_badge = narrow.spot_of("OTHER SIZE");
+    narrow.send(&click(status_badge));
+    let narrow_size = eventually("the status bar's badge takes the size to narrow", || {
+        let sized = terminal_size()?;
+        (sized.0 < wide_size.0 && sized.1 < wide_size.1).then_some(sized)
+    });
+
+    let tab_badge = wide.spot_of("other size");
+    wide.send(&click(tab_badge));
+    eventually("the tab bar's badge takes the size back to wide", || {
+        (terminal_size() == Some(wide_size)).then_some(())
+    });
+
+    narrow.spot_of("OTHER SIZE");
+    narrow.send(&format!("{NORMAL}{WINDOW}="));
+    eventually("Ctrl w = takes the size to narrow again", || {
+        (terminal_size() == Some(narrow_size)).then_some(())
+    });
+    eventually("narrow lune owns the size it took", || {
+        (!narrow.shows("OTHER SIZE")).then_some(())
+    });
+}
+
 #[test]
 fn typing_in_another_lune_takes_the_worktree_size_and_delivers_the_keys_in_order() {
     let owned = Owned::new();
     let dir = work_in(&owned, "work");
     let mut wide = Window::open_sized(&owned.host, &dir, &[], 120, 40);
     eventually("wide lune shows work", || shown(&owned, &dir.path));
-    let terminal_size = || {
-        owned
-            .listing()
-            .terminals
-            .first()?
-            .size
-            .map(|it| (it.columns, it.rows))
-    };
+    let terminal_size = || first_terminal_size(&owned);
     let wide_size = eventually("the shell takes the wide window's size", || {
         let sized = terminal_size()?;
         (Some(sized) == drawn_inside(&wide.screen())).then_some(sized)

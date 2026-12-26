@@ -184,6 +184,7 @@ pub enum Hit {
     Picker(u64, Pick),
     Number(PageLink),
     Aloud(Button),
+    TakeSize,
 }
 
 impl SidebarBottom {

@@ -857,6 +857,7 @@ fn stepped(chord: Chord) -> Option<Direction> {
 enum WindowCommand {
     Step(Direction),
     Zoom,
+    TakeSize,
     Split(Towards),
     Swap(Direction),
     Resize { side: Direction, growth: Growth },
@@ -894,6 +895,7 @@ fn window_command(code: KeyCode, modifiers: KeyModifiers) -> Option<WindowComman
         KeyCode::Char('k') | KeyCode::Up if plain => WindowCommand::Step(Direction::Up),
         KeyCode::Char('l') | KeyCode::Right if plain => WindowCommand::Step(Direction::Right),
         KeyCode::Char('z') if plain => WindowCommand::Zoom,
+        KeyCode::Char('=') if plain => WindowCommand::TakeSize,
         KeyCode::Char('v') if plain => WindowCommand::Split(Towards::Right),
         KeyCode::Char('s') if plain => WindowCommand::Split(Towards::Down),
         _ => return None,
@@ -3673,7 +3675,7 @@ pub struct App {
     settling: Settling,
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
-    drawn_bar_links: Spots<pull::PageLink>,
+    drawn_bar_spots: Spots<statusbar::BarSpot>,
     heard_subscriptions: subscriptions::Heard,
     hardware: hardware::Poll,
     updates: update::Updates,
@@ -6678,7 +6680,7 @@ impl App {
             settling: Settling::default(),
             drawn: Drawn::Nothing,
             drawn_aloud: Spots::default(),
-            drawn_bar_links: Spots::default(),
+            drawn_bar_spots: Spots::default(),
             heard_subscriptions: subscriptions::Heard::default(),
             hardware: hardware::Poll::default(),
             updates: update::Updates::default(),
@@ -9461,7 +9463,7 @@ impl App {
         });
         let link = spot.and_then(|spot| self.viewed().and_then(|viewed| viewed.pointed(spot)));
         let bar = (!covered)
-            .then(|| self.drawn_bar_links.hovered(pointer))
+            .then(|| self.drawn_bar_spots.hovered(pointer))
             .flatten();
         Hover {
             link,
@@ -10430,6 +10432,9 @@ impl App {
             match window_command(key.code, key.modifiers) {
                 Some(WindowCommand::Step(direction)) => self.step(direction, no_box, now.system),
                 Some(WindowCommand::Zoom) => self.on_pane_notice(now.system, Viewed::zoom_pane),
+                Some(WindowCommand::TakeSize) => {
+                    self.on_pane_notice(now.system, Viewed::take_size);
+                }
                 Some(WindowCommand::Split(towards)) => self.on_pane(now.system, |right| {
                     right.open(Opens::Shell, Placing::SplitTowards(towards));
                 }),
@@ -10936,6 +10941,7 @@ impl App {
             Shortcut::Grow => self.resize_view(Growth::Grow, wall),
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
             Shortcut::ZoomPane => self.on_pane_notice(wall, Viewed::zoom_pane),
+            Shortcut::TakeSize => self.on_pane_notice(wall, Viewed::take_size),
             Shortcut::SwapPane(direction) => {
                 self.on_pane_notice(wall, |right| right.swap_pane(direction));
             }
@@ -11003,10 +11009,12 @@ impl App {
         let pane_layout = self
             .viewed()
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
+        let foreign_size = self.viewed().and_then(Viewed::foreign_size);
         context
             .with_hands_free(self.hands_free.talk.on())
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
+            .with_foreign_size(foreign_size)
             .with_aloud_active(self.aloud_active())
     }
 
@@ -12242,13 +12250,18 @@ impl App {
             }
         }
         let button = || self.drawn_aloud.at(at).copied().map(Hit::Aloud);
-        let bar_link = || {
+        let bar_spot = || {
             (!self.covered())
-                .then(|| self.drawn_bar_links.at(at).cloned().map(Hit::Number))
+                .then(|| {
+                    self.drawn_bar_spots.at(at).cloned().map(|spot| match spot {
+                        statusbar::BarSpot::Link(link) => Hit::Number(link),
+                        statusbar::BarSpot::TakeSize => Hit::TakeSize,
+                    })
+                })
                 .flatten()
         };
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some(hit) = self.drawn.at(at).or_else(button).or_else(bar_link)
+            && let Some(hit) = self.drawn.at(at).or_else(button).or_else(bar_spot)
         {
             self.burst = Some(Burst::new(at, now.steady));
             self.hit(hit, now);
@@ -12466,6 +12479,9 @@ impl App {
                 if let Some(aloud) = &mut self.aloud {
                     let _ = aloud.press(button);
                 }
+            }
+            Hit::TakeSize => {
+                self.on_pane_notice(now.system, Viewed::take_size);
             }
         }
     }
@@ -17821,7 +17837,7 @@ impl App {
         } else {
             SpinnerFrame::REST
         };
-        let (bar_links, bar_cadence) =
+        let (bar_spots, bar_cadence) =
             statusbar::draw(buffer, bar, &bar_snapshot, bar_spinner, now.system);
         cadence.merge(bar_cadence);
         let aloud_buttons = self.sidebar.aloud_buttons().clone();
@@ -17829,7 +17845,7 @@ impl App {
             drawn.light(buffer, pointer);
             aloud_buttons.light(buffer, pointer);
             if !covered {
-                bar_links.raise(buffer, pointer);
+                bar_spots.raise(buffer, pointer);
             }
         }
         let cursor_placement = if self.over.is_some() {
@@ -17852,7 +17868,7 @@ impl App {
             frame.set_cursor_position(placement.position);
         }
         self.drawn = drawn;
-        self.drawn_bar_links = bar_links;
+        self.drawn_bar_spots = bar_spots;
         let painted = Painted {
             at: now,
             cadence,
@@ -37417,6 +37433,14 @@ diff --git a/src/lib.rs b/src/lib.rs
             Some(WindowCommand::Zoom)
         );
         assert_eq!(
+            window_command(KeyCode::Char('='), KeyModifiers::NONE),
+            Some(WindowCommand::TakeSize)
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('='), KeyModifiers::CONTROL),
+            Some(WindowCommand::TakeSize)
+        );
+        assert_eq!(
             window_command(KeyCode::Char('v'), KeyModifiers::NONE),
             Some(WindowCommand::Split(Towards::Right))
         );
@@ -37508,6 +37532,84 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
         );
+    }
+
+    #[test]
+    fn taking_the_size_is_offered_only_from_another_window_and_a_refusal_says_why() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let shown = app.viewed().unwrap().number();
+        let laid = |owns_size| {
+            let laid = luned::Laid::heard(luned::api::show_response::Laid {
+                worktree: 100,
+                size: Some(luned::api::show_request::Size {
+                    columns: 40,
+                    rows: 20,
+                }),
+                views: vec![luned::api::show_response::View {
+                    id: 1,
+                    rect: Some(luned::api::show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 40,
+                        rows: 20,
+                    }),
+                    found: Some(luned::api::show_response::view::Found::Review(())),
+                    phone_size: None,
+                }],
+                shown: Some(luned::api::show_response::laid::Shown::Tiled(1)),
+                version: None,
+                owns_size,
+                tabs: Vec::new(),
+            })
+            .unwrap();
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            )
+        };
+        let mut take_size = |app: &mut App| {
+            press_key(app, &mut terminal, WINDOW.0, WINDOW.1, now);
+            press_key(
+                app,
+                &mut terminal,
+                KeyCode::Char('='),
+                KeyModifiers::NONE,
+                now,
+            );
+        };
+        let newest = |app: &App| {
+            let notices = app.sidebar.notices();
+            notices.toasts().next().map(|it| it.text().to_owned())
+        };
+
+        let untold = Some("luned has not said who owns the layout size".to_owned());
+        take_size(&mut app);
+        assert_eq!(newest(&app), untold, "no layout has arrived");
+        app.handle_at(laid(None), now);
+        assert!(!app.context().fits(crate::actions::Action::TakeSize));
+        take_size(&mut app);
+        assert_eq!(newest(&app), untold, "an older luned tells no owner");
+
+        app.handle_at(laid(Some(true)), now);
+        assert!(!app.context().fits(crate::actions::Action::TakeSize));
+        take_size(&mut app);
+        let owned = Some("this window already owns the layout size".to_owned());
+        assert_eq!(newest(&app), owned);
+
+        let said = app.sidebar.notices().toasts().len();
+        app.handle_at(laid(Some(false)), now);
+        assert!(app.context().fits(crate::actions::Action::TakeSize));
+        take_size(&mut app);
+        assert_eq!(app.sidebar.notices().toasts().len(), said);
     }
 
     #[test]
