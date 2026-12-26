@@ -2036,6 +2036,7 @@ mod tests {
             land_after: None,
             stage_kind: None,
             place: None,
+            label: None,
             since_secs: None,
         }
     }
@@ -3418,6 +3419,7 @@ mod tests {
             land_after: None,
             stage_kind: None,
             place: None,
+            label: None,
             since_secs: None,
         };
         let confirming = flow_of(
@@ -4415,6 +4417,7 @@ mod tests {
             land_after: (id == 1).then(|| api::FlowDependency {
                 target: "#8".to_owned(),
                 worktree: None,
+                pr_url: None,
             }),
             ..paused(id)
         };

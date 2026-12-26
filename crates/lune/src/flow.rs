@@ -2371,6 +2371,7 @@ mod tests {
         let after = || flows::DependencySummary {
             target: "#7".to_owned(),
             worktree: None,
+            pull: None,
         };
         let mut row = listed(1, Harness::ClaudeCode, None, "queued").row;
         assert_eq!(cleared(None), [false]);

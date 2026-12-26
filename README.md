@@ -76,6 +76,29 @@ and on the others you watch, and what the agent in each terminal is doing.
   columns still don't fit. Opening it again goes to the one that is open. Asked
   for in a worktree that ships, it opens in one beside it that doesn't, so it is
   still there once the ship lands.
+- **Dependencies**: `Tab` on the Board, or `Layout` › `Dependencies`
+  (`Space l g`), charts which ship flows wait on which, with the same flow
+  selected. It reads from left to right: a solid line (`━━▶`) leads to a flow
+  that starts after another, and a dashed one (`╌╌▶`) to a flow that lands after
+  it. Each node says the flow's number, column, title, project and what it is
+  doing. A pull request that no flow here owns has a node of its own, which
+  every flow that waits on it shares, on any machine. A flow that needs you
+  stands out, and everything behind it says which one holds it up. Those chains
+  come first, then the longest, and the flows that wait on nothing are listed
+  below. The selected node lights the whole path before and after it and dims
+  the rest. `h`/`l` go along a chain, `j`/`k` between branches, chains and the
+  list, and `Enter`, a double click and `Space s` do what they do on the Board.
+  A chain with more steps than fit scrolls sideways, and a pane with no room for
+  three steps side by side draws an indented tree with the same two lines.
+- **Setting what waits on what**: on the Board and on Dependencies, press `a` on
+  a queued flow, move to another one, and press `Enter`: the first starts once
+  the second lands. `A` does the same for landing, until the flow is landing.
+  A flow that leaves its pull request open is waited on by that pull request.
+  The bottom line says in words what `Enter` will do, or why it can't, and `Esc`
+  sets nothing. `x` ends a wait, and asks which one when a flow has both. A wait
+  that would close a circle is refused, and one that luned refuses goes back
+  with a toast. `Space s A` and `Space s L` still take a typed `#N` or a pull
+  request link.
 - **Status bar**: the bottom line tells you about the view you are on (its
   project, worktree, branch, pull request and agent), the machine's hardware,
   and how much of each AI subscription you have used: the focused agent's
@@ -125,7 +148,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   flow on top. On the Board, `J`/`K` or a drag moves queued and landing flows.
   A move never stops a running step.
   Pass `--start-after <PR URL | #N | worktree dir>` on a start, or `lune flow
-  hold --start-after` on a queued flow (`Space s A`), to keep it queued until
+  hold --start-after` on a queued flow (`Space s A`, or `a` on the Board and
+  Dependencies), to keep it queued until
   that pull request merges or that flow lands. It takes no slot while it waits,
   starts on the new base branch, and pauses if the target closes unmerged or
   aborts.

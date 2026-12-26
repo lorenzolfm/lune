@@ -1,3 +1,7 @@
+mod chart;
+mod layout;
+mod points;
+
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -6,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{
-    DependencySummary, FlowPlace, FlowStageKind, FlowStatus, FlowTitle, LandingPlace, LandingTurn,
-    MoveTo, PauseReason,
+    DependencySummary, FlowLabel, FlowPlace, FlowStageKind, FlowStatus, FlowTitle, LandingPlace,
+    LandingTurn, MoveTo, PauseReason,
 };
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::github::{GitHubIssuePage, PullPage};
@@ -21,7 +25,9 @@ use super::{Board, BoardAction, BoardPane, CardKey, LANDED_KIND, Landed, Opens, 
 use crate::flow_moves::FlowMove;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sections::{FlowEntry, OvernightOrderEntry, OvernightOrderState, Relation};
+use crate::sections::{
+    FlowEntry, LandHoldEdit, OvernightOrderEntry, OvernightOrderState, Relation,
+};
 use crate::sidebar::{self, Place, SpinnerFrame, WorktreePlace};
 
 const HOUR: u64 = 3600;
@@ -83,6 +89,8 @@ fn entry(id: u64, title: &str, status: FlowStatus, kind: FlowStageKind) -> FlowE
         stage_kind: Some(kind),
         reviews: kind == FlowStageKind::Review,
         place: None,
+        label: Some(FlowLabel::parse("label", &format!("#{id}")).unwrap()),
+        land_hold: LandHoldEdit::Free,
         pull_request: None,
         verdict: format!("{step} {stage}"),
         notes: Vec::new(),
@@ -219,6 +227,18 @@ fn press(pane: &mut BoardPane, code: KeyCode) -> BoardAction {
         _ => KeyModifiers::NONE,
     };
     pane.key(&KeyEvent::new(code, modifiers), SingleKeyShortcuts::Enabled)
+}
+
+fn moment() -> Instant {
+    Instant::now()
+}
+
+fn soon_after(now: Instant) -> Instant {
+    now + Duration::from_millis(100)
+}
+
+fn a_second_after(since: SystemTime) -> SystemTime {
+    since + Duration::from_secs(1)
 }
 
 fn mouse(pane: &mut BoardPane, kind: MouseEventKind, at: Position, now: Instant) -> BoardAction {
@@ -683,6 +703,7 @@ fn busy() -> Vec<FlowEntry> {
     let awaited = DependencySummary {
         target: "Say why a pane is dead".to_owned(),
         worktree: Some(wt(3)),
+        pull: None,
     };
     vec![
         queued(1, "Copy sessions between two machines", 1),
@@ -743,7 +764,11 @@ fn a_wide_board_shows_every_column_side_by_side_with_whole_titles() {
     let mut pane = pane_of(busy_board());
     let buffer = drawn(&mut pane, 200, 40);
     let shown = lines(&buffer);
-    assert!(shown[0].contains("Board  all projects"), "{}", shown[0]);
+    assert!(
+        shown[0].contains("▸ Board    Dependencies    all projects"),
+        "{}",
+        shown[0]
+    );
     assert!(shown[0].ends_with("7 flows · 1 needs you"), "{}", shown[0]);
     let headings = &shown[2];
     for heading in [
@@ -1243,11 +1268,14 @@ fn a_tight_footer_keeps_what_acts_on_the_card() {
     ] {
         assert!(wide.contains(said), "{said}: {wide}");
     }
-    assert_eq!(
-        footer(&mut pane, 48).trim(),
-        "J/K reorder   Enter open   Space s ship"
-    );
-    assert_eq!(footer(&mut pane, 32).trim(), "J/K reorder   Enter open");
+    for width in [48, 32] {
+        let shown = lines(&drawn(&mut pane, width, 24));
+        let footer = shown[shown.len() - 2..].join("\n");
+        for said in ["J/K reorder", "Enter open", "Space s ship"] {
+            assert!(footer.contains(said), "{said}: {footer}");
+        }
+        assert!(!footer.contains("goes first"), "{footer}");
+    }
 }
 
 #[test]
@@ -1256,7 +1284,7 @@ fn a_filtered_board_names_its_project() {
     filtered.project = Some("lune".to_owned());
     let mut pane = pane_of(filtered);
     let shown = lines(&drawn(&mut pane, 200, 40));
-    assert!(shown[0].contains("Board  lune"), "{}", shown[0]);
+    assert!(shown[0].contains("Dependencies    lune"), "{}", shown[0]);
     assert!(!shown[0].contains("all projects"), "{}", shown[0]);
 }
 

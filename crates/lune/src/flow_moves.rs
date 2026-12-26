@@ -46,37 +46,43 @@ enum Lands {
 }
 
 #[derive(Debug)]
-struct Pending {
+struct Pending<T> {
     on: Machine,
     ticket: u64,
-    asked: FlowMove,
+    asked: T,
     lands: Lands,
 }
 
-#[derive(Debug, Default)]
-pub struct FlowMoves {
-    pending: Vec<Pending>,
+#[derive(Debug)]
+pub struct Unheard<T> {
+    pending: Vec<Pending<T>>,
 }
 
-impl FlowMoves {
+impl<T> Default for Unheard<T> {
+    fn default() -> Unheard<T> {
+        Unheard {
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl<T> Unheard<T> {
     #[must_use]
     pub fn is_full(&self) -> bool {
         assert!(self.pending.len() <= MOVES_MAX);
         self.pending.len() == MOVES_MAX
     }
 
-    #[must_use]
-    pub fn ticket_of(&self, on: &Machine, worktree: WorktreeId) -> Option<u64> {
-        self.pending
-            .iter()
-            .find(|it| {
-                it.lands == Lands::Unanswered && it.on == *on && it.asked.worktree == worktree
-            })
-            .map(|it| it.ticket)
+    pub fn on<'a>(&'a self, on: &'a Machine) -> impl Iterator<Item = &'a T> {
+        let of_machine = self.pending.iter().filter(move |it| it.on == *on);
+        of_machine.map(|it| &it.asked)
     }
 
-    pub fn ask(&mut self, on: Machine, ticket: u64, asked: FlowMove) {
-        assert!(!self.is_full(), "a full list refuses the move before this");
+    pub fn ask(&mut self, on: Machine, ticket: u64, asked: T) {
+        assert!(
+            !self.is_full(),
+            "a full list refuses the change before this"
+        );
         self.pending.push(Pending {
             on,
             ticket,
@@ -102,23 +108,9 @@ impl FlowMoves {
         self.pending.len() < before
     }
 
-    #[must_use]
-    pub fn order(&self, on: &Machine, heard: &[WorktreeId]) -> Vec<WorktreeId> {
-        let mut order = heard.to_vec();
-        for pending in self.pending.iter().filter(|it| it.on == *on) {
-            pending.asked.applied_to(&mut order);
-        }
-        assert_eq!(order.len(), heard.len(), "moves only reorder the flows");
-        order
-    }
-
-    pub fn heard(&mut self, on: &Machine, heard: &[Vec<WorktreeId>]) {
-        let mut of_machine = self.pending.iter().filter(|it| it.on == *on);
-        let answered = of_machine.all(|it| it.lands != Lands::Unanswered);
-        let shown = |line: &Vec<WorktreeId>| self.order(on, line) == *line;
-        if answered && heard.iter().all(shown) {
-            self.pending.retain(|it| it.on != *on);
-        }
+    pub fn settle(&mut self, is_shown: impl Fn(&Machine, &T) -> bool) {
+        self.pending
+            .retain(|it| it.lands == Lands::Unanswered || !is_shown(&it.on, &it.asked));
     }
 
     pub fn expire(&mut self, now: Instant) -> bool {
@@ -137,6 +129,39 @@ impl FlowMoves {
             Lands::HeardBy(by) => Some(by),
         });
         by.min()
+    }
+}
+
+pub type FlowMoves = Unheard<FlowMove>;
+
+impl Unheard<FlowMove> {
+    #[must_use]
+    pub fn ticket_of(&self, on: &Machine, worktree: WorktreeId) -> Option<u64> {
+        self.pending
+            .iter()
+            .find(|it| {
+                it.lands == Lands::Unanswered && it.on == *on && it.asked.worktree == worktree
+            })
+            .map(|it| it.ticket)
+    }
+
+    #[must_use]
+    pub fn order(&self, on: &Machine, heard: &[WorktreeId]) -> Vec<WorktreeId> {
+        let mut order = heard.to_vec();
+        for asked in self.on(on) {
+            asked.applied_to(&mut order);
+        }
+        assert_eq!(order.len(), heard.len(), "moves only reorder the flows");
+        order
+    }
+
+    pub fn heard(&mut self, on: &Machine, heard: &[Vec<WorktreeId>]) {
+        let mut of_machine = self.pending.iter().filter(|it| it.on == *on);
+        let answered = of_machine.all(|it| it.lands != Lands::Unanswered);
+        let shown = |line: &Vec<WorktreeId>| self.order(on, line) == *line;
+        if answered && heard.iter().all(shown) {
+            self.pending.retain(|it| it.on != *on);
+        }
     }
 }
 

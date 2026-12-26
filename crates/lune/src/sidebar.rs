@@ -80,9 +80,10 @@ use crate::copied::{Copied, Excerpt};
 use crate::diff_panel::DiffPanelCommand;
 use crate::flash;
 use crate::flow::FlowStart;
-use crate::flow_board::{self, Board, Landed};
+use crate::flow_board::{self, Board, BoardTab, Landed};
 use crate::flow_moves::{self, FlowMove, FlowMoves};
 use crate::flow_pick::{ActiveFlow, HoldChange};
+use crate::flow_waits::{FlowWaits, WaitChange};
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
@@ -115,8 +116,8 @@ use crate::pull::{
 };
 use crate::review::{ReviewCommand, ReviewDiffCommand};
 use crate::sections::{
-    self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
-    ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
+    self, Entry, FlowEntry, FlowItem, LandHoldEdit, OrchestratorEntry, OrchestratorView,
+    OvernightQueueView, ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
 };
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
@@ -3163,6 +3164,7 @@ pub enum Asked {
     Board {
         on: Machine,
         worktree: Option<WorktreeId>,
+        tab: BoardTab,
     },
     ToggleMotion,
     ToggleMute {
@@ -4394,6 +4396,7 @@ pub struct SidebarState {
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
     flow_moves: FlowMoves,
+    flow_waits: FlowWaits,
     tickets: u64,
     here_key: Option<(Machine, Key)>,
     finished: HashMap<(Machine, Key), SystemTime>,
@@ -5221,6 +5224,24 @@ impl Sidebar {
         self.edit(|state| state.flow_moved(ticket, now));
     }
 
+    #[must_use]
+    pub fn set_flow_wait(
+        &mut self,
+        on: &Machine,
+        change: WaitChange,
+        wall: SystemTime,
+    ) -> Option<u64> {
+        self.edit(|state| state.set_flow_wait(on, change, wall))
+    }
+
+    pub fn flow_wait_set(&mut self, ticket: u64, now: Moment) {
+        self.edit(|state| state.flow_wait_set(ticket, now));
+    }
+
+    pub fn flow_wait_refused(&mut self, ticket: u64, note: String, wall: SystemTime) {
+        self.edit(|state| state.flow_wait_refused(ticket, note, wall));
+    }
+
     pub fn flow_unmoved(&mut self, ticket: u64, note: String, wall: SystemTime) {
         self.edit(|state| state.flow_unmoved(ticket, note, wall));
     }
@@ -5865,6 +5886,7 @@ impl SidebarState {
             shelves: Vec::new(),
             unheard: Vec::new(),
             flow_moves: FlowMoves::default(),
+            flow_waits: FlowWaits::default(),
             tickets: 0,
             here_key: None,
             finished: HashMap::new(),
@@ -6122,6 +6144,33 @@ impl SidebarState {
         Some(ticket)
     }
 
+    fn set_flow_wait(&mut self, on: &Machine, change: WaitChange, wall: SystemTime) -> Option<u64> {
+        if self.flow_waits.is_full() {
+            let most = flow_moves::MOVES_MAX;
+            self.notify(
+                Level::Error,
+                format!("not changed: luned has not answered the last {most} changes"),
+            );
+            return None;
+        }
+        let ticket = self.ticket();
+        self.flow_waits.ask(on.clone(), ticket, change);
+        self.reflow(wall);
+        Some(ticket)
+    }
+
+    fn flow_wait_set(&mut self, ticket: u64, now: Moment) {
+        self.flow_waits.answered(ticket, now.steady);
+        self.reflow(now.system);
+    }
+
+    fn flow_wait_refused(&mut self, ticket: u64, note: String, wall: SystemTime) {
+        self.notify(Level::Error, note);
+        if self.flow_waits.refused(ticket) {
+            self.reflow(wall);
+        }
+    }
+
     fn hold_flow(&mut self) {
         let Some(at) = self.flows.lit_index() else {
             return;
@@ -6208,7 +6257,8 @@ impl SidebarState {
         let mut changed = self.hold(now.steady);
         changed |= self.advance_timers(now.steady);
         changed |= self.notices.fade();
-        if self.flow_moves.expire(now.steady) {
+        let moves_expired = self.flow_moves.expire(now.steady);
+        if self.flow_waits.expire(now.steady) || moves_expired {
             self.reflow(now.system);
             changed = true;
         }
@@ -7644,12 +7694,25 @@ impl SidebarState {
             self.orchestrators.set(Vec::new());
             return;
         };
+        for (machine, seen) in machines(host, &self.shelves).each() {
+            let projects = seen.map(|seen| seen.projects).unwrap_or_default();
+            for worktree in projects.iter().flat_map(Known::worktrees) {
+                if let Some(flow) = worktree.flow.as_deref() {
+                    let own = worktree.place.worktree;
+                    self.flow_waits.heard(&machine, own, flow);
+                }
+            }
+        }
         let FlowOrders {
             heard,
             numbers,
             mut places,
             waited_on,
-        } = FlowOrders::of(machines(host, &self.shelves), &self.flow_moves);
+        } = FlowOrders::of(
+            machines(host, &self.shelves),
+            &self.flow_moves,
+            &self.flow_waits,
+        );
         let many_machines = self.shelves.len() > 1;
         let mut flows = Vec::new();
         let mut orchestrators = Vec::new();
@@ -7670,9 +7733,11 @@ impl SidebarState {
                     orchestrators.push(entry);
                 }
                 for worktree in known.worktrees() {
-                    let Some(flow) = worktree.flow.as_deref() else {
+                    let Some(heard) = worktree.flow.as_deref() else {
                         continue;
                     };
+                    let own = worktree.place.worktree;
+                    let flow = &*self.flow_waits.shown(&machine, own, heard);
                     let go = flow
                         .active_view
                         .and_then(|view| worktree.place_of_view(view))
@@ -7692,6 +7757,8 @@ impl SidebarState {
                             .then(|| named.clone().unwrap_or_else(|| self.this.clone())),
                         start_after: flow.start_after.clone(),
                         land_after: flow.land_after.clone(),
+                        label: flow.label.clone(),
+                        land_hold: LandHoldEdit::of(flow),
                         waited_on_by: waited_on.get(&key).copied().unwrap_or(0),
                         harness: flow.harness,
                         harness_next: flow.harness_next,
@@ -10158,8 +10225,9 @@ impl SidebarState {
                 .checked_add(at.duration_since(now.system).unwrap_or(Duration::ZERO))
         });
         let fades = self.notices.due();
-        let moves = self.flow_moves.due();
-        [shows, shell, fades, moves].into_iter().flatten().min()
+        let changes = [self.flow_moves.due(), self.flow_waits.due()];
+        let changes = changes.into_iter().flatten().min();
+        [shows, shell, fades, changes].into_iter().flatten().min()
     }
 
     fn all_keys_key(&mut self, bare: BareKey, wall: SystemTime, wait: ChordWait) -> Asked {
@@ -10695,8 +10763,7 @@ impl SidebarState {
             .flat_map(|known| known.worktrees().iter().map(move |it| (known, it)))
             .filter_map(|(project, worktree)| {
                 let flow = worktree.flow.as_deref()?;
-                let lands = ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow.flow_name.as_str());
-                (lands && !flow.is_finished()).then(|| ActiveFlow {
+                (lands(flow) && !flow.is_finished()).then(|| ActiveFlow {
                     worktree: worktree.place.worktree,
                     title: match &flow.title {
                         Some(title) => title.as_str().to_owned(),
@@ -11844,7 +11911,7 @@ impl SidebarState {
                 intent,
             },
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
-            Done::Board { on, worktree } => Asked::Board { on, worktree },
+            Done::Board { on, worktree, tab } => Asked::Board { on, worktree, tab },
             Done::ToggleMotion => Asked::ToggleMotion,
             Done::ToggleMute { on, within } => Asked::ToggleMute { on, within },
             Done::Talk(asked) => Asked::Talk(asked),
@@ -16066,7 +16133,7 @@ struct FlowOrders {
 }
 
 impl FlowOrders {
-    fn of(machines: Machines<'_>, moves: &FlowMoves) -> FlowOrders {
+    fn of(machines: Machines<'_>, moves: &FlowMoves, waits: &FlowWaits) -> FlowOrders {
         let mut orders = FlowOrders::default();
         for (machine, seen) in machines.each() {
             let Ok(seen) = seen else {
@@ -16088,7 +16155,8 @@ impl FlowOrders {
                     None => starting.extend(flow.up_next.map(|place| (place, own))),
                 }
                 numbers.extend(flow.up_next.map(|number| (own, number)));
-                let awaited: BTreeSet<WorktreeId> = flow.waits_for().collect();
+                let shown = waits.shown(&machine, own, flow);
+                let awaited: BTreeSet<WorktreeId> = shown.waits_for().collect();
                 for awaited in awaited {
                     *orders
                         .waited_on
@@ -16132,6 +16200,10 @@ impl FlowOrders {
         }
         orders
     }
+}
+
+pub(crate) fn lands(flow: &FlowRow) -> bool {
+    ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow.flow_name.as_str())
 }
 
 fn flow_notes(flow: &FlowRow) -> Vec<String> {
@@ -24198,6 +24270,7 @@ mod tests {
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -24410,6 +24483,7 @@ mod tests {
         let taken = FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -32011,6 +32085,52 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_is_told_in_luned_s_words_as_soon_as_luned_has_it() {
+        use lune_protocol::github::PullPage;
+
+        const LINK: &str = "https://github.com/acme/widget/pull/12";
+        let waits_on_link = |seq: u64| {
+            let mut told = waiting_in_order([0, 1, 2], seq);
+            let flow = flow_told_in(&mut told, 0, 0);
+            flow.detail = Some("starts after acme/widget#12 lands".to_owned());
+            flow.start_after = Some(api::FlowDependency {
+                target: "acme/widget#12".to_owned(),
+                worktree: None,
+                pr_url: Some(LINK.to_owned()),
+            });
+            told
+        };
+        let first = |sidebar: &Sidebar| {
+            let entries = sidebar.flows.entries().iter();
+            let mut flows = entries.filter_map(sections::FlowItem::flow);
+            let flow = flows.find(|flow| flow.at.worktree == tab_of(1, 0)).unwrap();
+            let after = flow.start_after.as_ref().map(|after| after.target.clone());
+            (after, flow.detail.clone())
+        };
+        let said = |target: &str| {
+            (
+                Some(target.to_owned()),
+                Some(format!("starts after {target} lands")),
+            )
+        };
+        let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
+        let change = WaitChange {
+            worktree: tab_of(1, 0),
+            waits: crate::flow_pick::Waits::ToStart,
+            after: Some(crate::flow_waits::Awaited::Pull(
+                PullPage::parse(LINK).unwrap(),
+            )),
+        };
+        let ticket = sidebar
+            .set_flow_wait(&Machine::Local, change, test_wall())
+            .unwrap();
+        assert_eq!(first(&sidebar), said("#12"), "it shows at once");
+        sidebar.flow_wait_set(ticket, moment(160_000));
+        sidebar.hear(waits_on_link(2));
+        assert_eq!(first(&sidebar), said("acme/widget#12"));
+    }
+
+    #[test]
     fn an_answered_move_luned_never_shows_goes_back_after_a_while() {
         let mut sidebar = flows_open(waiting_in_order([0, 1, 2], 1));
         pressed(&mut sidebar, KeyCode::Char('v'));
@@ -32103,6 +32223,7 @@ mod tests {
         waiting.start_after = Some(api::FlowDependency {
             target: "#7".to_owned(),
             worktree: Some(tab_of(1, 0).get()),
+            pr_url: None,
         });
         let mut sidebar = flows_open(told);
         pressed(&mut sidebar, KeyCode::Char('g'));
@@ -33693,6 +33814,7 @@ mod tests {
             land_after: None,
             stage_kind: None,
             place: None,
+            label: None,
         }
     }
 

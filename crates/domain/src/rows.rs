@@ -51,6 +51,7 @@ pub struct FlowRow {
     pub land_after: Option<DependencySummary>,
     pub stage_kind: Option<FlowStageKind>,
     pub place: Option<FlowPlace>,
+    pub label: Option<FlowLabel>,
 }
 
 impl FlowRow {
@@ -217,6 +218,11 @@ impl FlowRow {
             land_after: after(&said.land_after)?,
             stage_kind: said.stage_kind.and_then(FlowStageKind::of_api),
             place,
+            label: said
+                .label
+                .as_deref()
+                .map(|label| FlowLabel::parse("flow label", label))
+                .transpose()?,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
@@ -1630,11 +1636,14 @@ mod tests {
                 start_after: start_after.map(|(target, worktree)| api::FlowDependency {
                     target: target.to_owned(),
                     worktree,
+                    pr_url: None,
                 }),
                 land_after: Some(api::FlowDependency {
                     target: "#7".to_owned(),
                     worktree: Some(13),
+                    pr_url: Some("https://github.com/acme/lune/pull/7".to_owned()),
                 }),
+                label: Some("#11".to_owned()),
                 ..api::FlowSummary::default()
             })
         };
@@ -1646,6 +1655,10 @@ mod tests {
         assert_eq!(row.start_after.as_ref().unwrap().target, "#1602");
         let waits_for: Vec<u64> = row.waits_for().map(WorktreeId::get).collect();
         assert_eq!(waits_for, [12, 13]);
+        let pull = row.land_after.as_ref().unwrap().pull.as_ref().unwrap();
+        assert_eq!(pull.repository().to_string(), "acme/lune");
+        assert_eq!(row.start_after.as_ref().unwrap().pull, None);
+        assert_eq!(row.label.as_ref().unwrap().as_str(), "#11");
 
         let unordered = said(queued(), None, None).unwrap();
         assert_eq!(unordered.status, FlowStatus::Queued);
@@ -1761,6 +1774,7 @@ mod tests {
             land_after: None,
             stage_kind: None,
             place: None,
+            label: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());

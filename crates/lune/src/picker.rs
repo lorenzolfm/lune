@@ -14600,6 +14600,7 @@ mod tests {
         wt_row.flow = Some(Box::new(lune_domain::rows::FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,

@@ -2203,7 +2203,7 @@ impl MoveTo {
 }
 
 #[must_use]
-fn same_pull(left: &PullPage, right: &PullPage) -> bool {
+pub fn same_pull(left: &PullPage, right: &PullPage) -> bool {
     left.same_repository(right) && left.number() == right.number()
 }
 
@@ -6883,12 +6883,14 @@ pub struct FlowSummary {
     pub land_after: Option<DependencySummary>,
     pub stage_kind: FlowStageKind,
     pub place: Option<FlowPlace>,
+    pub label: Option<FlowLabel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DependencySummary {
     pub target: String,
     pub worktree: Option<WorktreeId>,
+    pub pull: Option<PullPage>,
 }
 
 impl DependencySummary {
@@ -6897,6 +6899,7 @@ impl DependencySummary {
         api::FlowDependency {
             target: self.target.clone(),
             worktree: self.worktree.map(WorktreeId::get),
+            pr_url: self.pull.as_ref().map(|pull| pull.url().to_owned()),
         }
     }
 
@@ -6913,9 +6916,11 @@ impl DependencySummary {
             .worktree
             .map(|raw| WorktreeId::of(raw).ok_or_else(|| "a flow waits for worktree 0".to_owned()))
             .transpose()?;
+        let pull = said.pr_url.as_deref().map(PullPage::parse).transpose()?;
         Ok(DependencySummary {
             target: said.target.clone(),
             worktree,
+            pull,
         })
     }
 }
@@ -8898,6 +8903,14 @@ impl FlowRun {
             .or_else(|| self.own_pull().map(|pr| other.names_pull(pr)))
     }
 
+    fn label(&self) -> Option<FlowLabel> {
+        let said = match self.asked_issue() {
+            Some(issue) => issue.label(),
+            None => self.own_pull()?.number().to_string(),
+        };
+        FlowLabel::parse("label", &said).ok()
+    }
+
     fn pull_title(&self) -> Option<&PullTitle> {
         let named = self.pull_title.as_ref()?;
         self.last_pr_url()
@@ -9335,6 +9348,7 @@ impl FlowRun {
                 land_after: None,
                 stage_kind: stage.kind.stage_kind(),
                 place: None,
+                label: self.label(),
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -9495,6 +9509,7 @@ impl FlowRun {
             land_after: None,
             stage_kind: stage.kind.stage_kind(),
             place: None,
+            label: self.label(),
         }
     }
 
@@ -13708,7 +13723,11 @@ impl FlowRegistry {
                 .and_then(|awaited| awaited.number_seen_from(run))
                 .unwrap_or_else(|| label.as_str().to_owned()),
         };
-        DependencySummary { target, worktree }
+        DependencySummary {
+            target,
+            worktree,
+            pull: dependency.pr().cloned(),
+        }
     }
 
     fn up_next(&self, worktree: WorktreeId) -> Option<NonZeroU32> {
@@ -29406,9 +29425,13 @@ mod tests {
             Some(DependencySummary {
                 target: "#1602".to_owned(),
                 worktree: Some(wt(1)),
+                pull: None,
             })
         );
         assert_eq!(summary.up_next, None);
+        let awaited = registry.summary(wt(1)).unwrap();
+        assert_eq!(awaited.label.as_ref().unwrap().as_str(), "!1602");
+        assert_eq!(summary.label, None, "it has no issue and no pull request");
     }
 
     #[test]

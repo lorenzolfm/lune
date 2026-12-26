@@ -6667,6 +6667,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         land_after: summary.land_after.as_ref().map(DependencySummary::to_api),
         stage_kind: Some(summary.stage_kind.to_api().into()),
         place: summary.place.as_ref().map(FlowPlace::to_api),
+        label: summary.label.as_ref().map(ToString::to_string),
     }
 }
 

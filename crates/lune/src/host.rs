@@ -96,9 +96,10 @@ use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
 use crate::flow::FlowStart;
-use crate::flow_board::{self, BoardAction, LANDED_KIND, LANDED_MAX, Landed};
+use crate::flow_board::{self, BoardAction, BoardTab, LANDED_KIND, LANDED_MAX, Landed};
 use crate::flow_moves::FlowMove;
 use crate::flow_pick::HoldChange;
+use crate::flow_waits::WaitChange;
 use crate::folder_watch;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
@@ -334,6 +335,13 @@ pub enum Event {
         ticket: u64,
     },
     FlowUnmoved {
+        ticket: u64,
+        why: String,
+    },
+    FlowWaitSet {
+        ticket: u64,
+    },
+    FlowWaitRefused {
         ticket: u64,
         why: String,
     },
@@ -3292,6 +3300,11 @@ enum Effect {
         ticket: u64,
         asked: FlowMove,
     },
+    SetFlowWait {
+        on: Machine,
+        ticket: u64,
+        change: WaitChange,
+    },
     Rename {
         on: Machine,
         rename: Rename,
@@ -3669,6 +3682,7 @@ pub struct App {
     work: WorkSnapshot,
     cached_board: Option<CachedBoard>,
     cached_flow_board: Option<CachedFlowBoard>,
+    board_tab: Option<BoardTab>,
     landed: LandedToday,
     here_name: String,
     pointer: Option<Position>,
@@ -5283,6 +5297,22 @@ impl Runner {
                     app.move_refused(&unsent, refused, now.system);
                 }
             }
+            Effect::SetFlowWait { on, ticket, change } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.flow_wait_refused(ticket, &why, now.system);
+                        return Ok(());
+                    }
+                };
+                let moves = Move {
+                    ticket,
+                    moves: Moves::Wait(change),
+                };
+                if let Err((unsent, refused)) = self.movers.send(&luned, &on, &self.events, moves) {
+                    app.move_refused(&unsent, refused, now.system);
+                }
+            }
             Effect::Rename { on, rename } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned.to_owned(),
@@ -6628,6 +6658,7 @@ impl App {
             work: WorkSnapshot::default(),
             cached_board: None,
             cached_flow_board: None,
+            board_tab: None,
             landed: LandedToday::default(),
             here_name: machines::local_name(),
             pointer: None,
@@ -7183,6 +7214,9 @@ impl App {
                 self.pacing.mark_dirty();
             }
             Effect::MoveFlow { ticket, .. } => self.flow_unmoved(ticket, &why, now.system),
+            Effect::SetFlowWait { ticket, .. } => {
+                self.flow_wait_refused(ticket, &why, now.system);
+            }
             Effect::Rename { rename, .. } => {
                 let notice = unrenamed(&rename, Unchanged::Refused(why));
                 self.sidebar.notify(Level::Error, notice);
@@ -7596,6 +7630,7 @@ struct Move {
 enum Moves {
     Rows(Reorder),
     Flow(FlowMove),
+    Wait(WaitChange),
 }
 
 impl Moves {
@@ -7619,6 +7654,14 @@ impl Moves {
                 match caught(FLOW_PANICKED, asked) {
                     Ok(_) => Event::FlowMoved { ticket },
                     Err(why) => Event::FlowUnmoved { ticket, why },
+                }
+            }
+            Moves::Wait(change) => {
+                let request = change.request();
+                let asked = || Luned::at(luned, on, daemon::ASKING)?.set_flow_hold(request);
+                match caught(FLOW_PANICKED, asked) {
+                    Ok(_) => Event::FlowWaitSet { ticket },
+                    Err(why) => Event::FlowWaitRefused { ticket, why },
                 }
             }
         }
@@ -7646,7 +7689,12 @@ impl MachineWorker for Mover {
                     continue;
                 }
                 let event = moves.asked(&luned, &on, ticket);
-                if matches!(event, Event::Unmoved { .. } | Event::FlowUnmoved { .. }) {
+                if matches!(
+                    event,
+                    Event::Unmoved { .. }
+                        | Event::FlowUnmoved { .. }
+                        | Event::FlowWaitRefused { .. }
+                ) {
                     stopped.stop(ticket);
                 }
                 if events.send(event).is_err() {
@@ -8264,6 +8312,14 @@ impl App {
             }
             Event::FlowUnmoved { ticket, why } => {
                 self.flow_unmoved(ticket, &why, now.system);
+                self.sidebar_changed()
+            }
+            Event::FlowWaitSet { ticket } => {
+                self.sidebar.flow_wait_set(ticket, now);
+                self.sidebar_changed()
+            }
+            Event::FlowWaitRefused { ticket, why } => {
+                self.flow_wait_refused(ticket, &why, now.system);
                 self.sidebar_changed()
             }
             Event::Copy(clip) => self.clip(clip),
@@ -11286,6 +11342,10 @@ impl App {
                 self.move_flow(asks.on, asks.asked, wall);
                 self.show_flow_board(wall);
             }
+            BoardAction::Wait(asks) => {
+                self.set_flow_wait(asks.on, asks.change, wall);
+                self.show_flow_board(wall);
+            }
             BoardAction::Told(why) => self.sidebar.notify(Level::Info, why),
         }
         true
@@ -11341,6 +11401,20 @@ impl App {
         }
     }
 
+    fn set_flow_wait(&mut self, on: Machine, change: WaitChange, wall: SystemTime) {
+        let asked = self.sidebar.set_flow_wait(&on, change.clone(), wall);
+        self.pacing.mark_dirty();
+        let Some(ticket) = asked else {
+            return;
+        };
+        let queued = self.effects.has_room();
+        let target = on.clone();
+        self.queue_effect(Effect::SetFlowWait { on, ticket, change });
+        if queued {
+            self.retire_unconfigured_remote(&target);
+        }
+    }
+
     fn show_flow_board(&mut self, wall: SystemTime) {
         if !self.has_flow_board() {
             self.cached_flow_board = None;
@@ -11359,9 +11433,10 @@ impl App {
             key,
             board: Arc::clone(&board),
         });
+        let tab = self.board_tab.take();
         let _ = self
             .pane
-            .with_viewed_mut(|right| right.show_flow_board(&board, SpinnerFrame::at(wall)));
+            .with_viewed_mut(|right| right.show_flow_board(&board, tab, SpinnerFrame::at(wall)));
     }
 
     fn show_board(&mut self, wall: SystemTime) {
@@ -12680,8 +12755,8 @@ impl App {
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
             }
-            Asked::Board { on, worktree } => {
-                self.open_flow_board(&on, worktree, wall);
+            Asked::Board { on, worktree, tab } => {
+                self.open_flow_board(&on, worktree, tab, wall);
             }
             Asked::ToggleMotion => {
                 let reduced = self.motion.toggle();
@@ -13056,7 +13131,14 @@ impl App {
                 self.pacing.mark_dirty();
             }
             Moves::Flow(_) => self.flow_unmoved(unsent.ticket, &why, wall),
+            Moves::Wait(_) => self.flow_wait_refused(unsent.ticket, &why, wall),
         }
+    }
+
+    fn flow_wait_refused(&mut self, ticket: u64, why: &str, wall: SystemTime) {
+        let note = format!("not changed: {why}");
+        self.sidebar.flow_wait_refused(ticket, note, wall);
+        self.pacing.mark_dirty();
     }
 
     fn flow_unmoved(&mut self, ticket: u64, why: &str, wall: SystemTime) {
@@ -14435,10 +14517,17 @@ impl App {
         })
     }
 
-    fn open_flow_board(&mut self, on: &Machine, worktree: Option<WorktreeId>, wall: SystemTime) {
+    fn open_flow_board(
+        &mut self,
+        on: &Machine,
+        worktree: Option<WorktreeId>,
+        tab: BoardTab,
+        wall: SystemTime,
+    ) {
         if !self.has_flow_board()
             && let Some((on, worktree, view)) = self.listed_flow_board(on)
         {
+            self.board_tab = Some(tab);
             self.go_worktree(&on, worktree, Some(view), wall);
             self.give(self.pane.side().session(ViewMode::Normal), None, wall);
             return;
@@ -14456,6 +14545,7 @@ impl App {
             let why = "the board opens in a worktree, and none is open";
             return self.sidebar.notify(Level::Info, why.to_owned());
         };
+        self.board_tab = Some(tab);
         self.go_worktree(&on, worktree, None, wall);
         self.with_shown(Viewed::board);
         self.give(self.pane.side().session(ViewMode::Normal), None, wall);
@@ -22664,6 +22754,7 @@ mod tests {
             |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
                 stage_kind: None,
                 place: None,
+                label: None,
                 title: None,
                 worktree: 1,
                 flow_name: "default".to_owned(),
@@ -22888,6 +22979,7 @@ mod tests {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             stage_kind: None,
             place: None,
+            label: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -30665,6 +30757,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 badge: "1/4 build it".to_owned(),
                 status: Some(api::flow_summary::Status::Running(())),
                 stage_kind: Some(api::FlowStageKind::Implement.into()),
+                land_hold_editable: true,
                 ..api::FlowSummary::default()
             }),
             ..api::Worktree::default()
@@ -30737,6 +30830,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Asked::Board {
                 on: Machine::Local,
                 worktree: Some(worktree),
+                tab: BoardTab::Board,
             }
         );
         app.follow(asked, now);
@@ -30784,7 +30878,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
         let shown = board_text(&mut app, now);
         for said in [
-            "Board  all projects",
+            "▸ Board    Dependencies    all projects",
             "4 flows · 1 needs you",
             "Up next 2",
             "Building 2",
@@ -30811,6 +30905,125 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(move_asked(&mut app), None);
         let newest = app.sidebar.notices().newest().unwrap_or_default();
         assert!(newest.contains("Up next and Landing"), "{newest}");
+    }
+
+    fn wait_asked(app: &mut App) -> Option<(u64, WaitChange)> {
+        app.take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SetFlowWait { ticket, change, .. } => Some((ticket, change)),
+                _ => None,
+            })
+    }
+
+    fn pressed_code(app: &mut App, code: KeyCode, now: Moment) {
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+    }
+
+    #[test]
+    fn a_wait_set_by_pointing_shows_at_once_and_a_refused_one_goes_back_with_a_toast() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let _ = board_text(&mut app, now);
+        for key in ['j', 'a', 'k'] {
+            typed(&mut app, key, now);
+        }
+        let shown = board_text(&mut app, now);
+        let said = "Second card starts after First card";
+        assert!(shown.contains(said), "{shown}");
+        pressed_code(&mut app, KeyCode::Enter, now);
+        let (ticket, change) = wait_asked(&mut app).expect("the wait goes to luned");
+        let request = change.request();
+        assert_eq!(request.worktree, 302);
+        assert!(
+            matches!(
+                &request.hold,
+                Some(luned::api::set_flow_hold_request::Hold::StartAfter(_))
+            ),
+            "{request:?}"
+        );
+        let shown = board_text(&mut app, now);
+        assert!(shown.contains("starts after lune-301 lands"), "{shown}");
+        assert!(shown.contains("1 flow waits on this"), "{shown}");
+
+        pressed_code(&mut app, KeyCode::Tab, now);
+        let chart = board_text(&mut app, now);
+        assert!(chart.contains("▸ Dependencies"), "{chart}");
+        assert!(chart.contains("1 chain · 2 flows on their own"), "{chart}");
+        assert!(chart.contains("━━━━━▶▌  Second card"), "{chart}");
+
+        let why = "that would form a cycle".to_owned();
+        app.handle_at(Event::FlowWaitRefused { ticket, why }, now);
+        let back = board_text(&mut app, now);
+        assert!(back.contains("No flow waits on another yet"), "{back}");
+        assert!(
+            back.contains("not changed: that would form a cycle"),
+            "a toast says why: {back}"
+        );
+    }
+
+    #[test]
+    fn a_cleared_wait_leaves_the_chart_at_once_and_stays_gone_once_luned_says_so() {
+        let waiting = |after: Option<luned::api::FlowDependency>| {
+            let mut host = shipping_host();
+            let Some(luned::api::projects::Held::Kept(kept)) =
+                host.projects.as_mut().and_then(|it| it.held.as_mut())
+            else {
+                panic!("kept projects");
+            };
+            let Some(luned::api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+                panic!("a clone");
+            };
+            let mut worktrees = clone.worktrees.iter_mut();
+            let queued = worktrees.find(|it| it.id == 302).unwrap();
+            let flow = queued.flow.as_mut().unwrap();
+            flow.pending_land_hold = after
+                .as_ref()
+                .map(|it| format!("lands after {}", it.target));
+            flow.land_after = after;
+            host
+        };
+        let after = luned::api::FlowDependency {
+            target: "#401".to_owned(),
+            worktree: Some(301),
+            pr_url: None,
+        };
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        app.handle_at(Event::Daemon(Ok(waiting(Some(after)))), now);
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let action = crate::actions::Action::Dependencies;
+        let asked = app.sidebar.act_in_menu(&context, action, agent, now.system);
+        assert!(
+            matches!(
+                &asked,
+                Asked::Board {
+                    tab: BoardTab::Dependencies,
+                    ..
+                }
+            ),
+            "{asked:?}"
+        );
+        app.follow(asked, now);
+        let chart = board_text(&mut app, now);
+        assert!(
+            chart.contains("▸ Dependencies"),
+            "the menu opens it: {chart}"
+        );
+        assert!(chart.contains("╌╌╌╌╌▶▌  Second card"), "{chart}");
+        typed(&mut app, 'l', now);
+        typed(&mut app, 'x', now);
+        let (ticket, change) = wait_asked(&mut app).expect("the clearing goes to luned");
+        assert_eq!((change.worktree.get(), &change.after), (302, &None));
+        assert!(matches!(
+            change.request().hold,
+            Some(luned::api::set_flow_hold_request::Hold::Clear(()))
+        ));
+        let chart = board_text(&mut app, now);
+        assert!(chart.contains("No flow waits on another yet"), "{chart}");
+        app.handle_at(Event::FlowWaitSet { ticket }, now);
+        app.handle_at(Event::Daemon(Ok(waiting(None))), now);
+        let chart = board_text(&mut app, now);
+        assert!(chart.contains("No flow waits on another yet"), "{chart}");
     }
 
     #[test]
@@ -31061,7 +31274,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.sidebar
             .filter_project(Machine::Local, project, now.system);
         let shown = board_text(&mut app, now);
-        assert!(shown.contains("Board  mux"), "{shown}");
+        assert!(shown.contains("Dependencies    mux"), "{shown}");
         assert!(shown.contains("Landing card"), "{shown}");
         assert!(shown.contains("Landed in mux"), "{shown}");
         for hidden in ["First card", "Paused card", "Landed in lune"] {
@@ -31080,6 +31293,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let asked = Asked::Board {
             on: Machine::Local,
             worktree: Some(ships),
+            tab: BoardTab::Board,
         };
         app.follow(asked, now);
         assert_eq!(app.viewed().map(|it| it.worktree().get()), Some(200));
@@ -31111,6 +31325,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Asked::Board {
                 on: Machine::Local,
                 worktree: Some(here),
+                tab: BoardTab::Board,
             },
             now,
         );
