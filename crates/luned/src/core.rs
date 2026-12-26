@@ -9,8 +9,9 @@ use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
-    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Listed, Name, Project, Projects, Seen, Stage, Subfolder,
-    Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, WorktreeId, WorktreeRef,
+    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Listed, Name, Project, ProjectName, Projects, Seen, Spot,
+    Stage, Subfolder, Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, WorktreeId,
+    WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
@@ -449,6 +450,10 @@ pub enum Command {
     ProjectDirByName {
         name: String,
         answer: oneshot::Sender<Result<Option<Dir>, String>>,
+    },
+    ProjectHolding {
+        spot: Spot,
+        answer: oneshot::Sender<Result<Option<ProjectName>, String>>,
     },
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
@@ -1488,6 +1493,18 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     })
                     .map_err(Clone::clone);
                 let _ = answer.send(dir);
+            }
+            Command::ProjectHolding { spot, answer } => {
+                let holding = known
+                    .projects
+                    .as_ref()
+                    .map(|projects| {
+                        projects
+                            .project_holding(&spot)
+                            .map(|project| project.name().clone())
+                    })
+                    .map_err(Clone::clone);
+                let _ = answer.send(holding);
             }
             Command::Plain(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::plain).collect());

@@ -3310,8 +3310,8 @@ impl Layouts {
         }
     }
 
-    fn warn_of_launch(&self, terminal: TerminalViewId, warning: String) {
-        log::say(&format!("terminal {terminal}: {warning}"));
+    fn warn_of_launch(&mut self, terminal: TerminalViewId, warning: String) {
+        self.troubles.say(format!("terminal {terminal}: {warning}"));
         if self.core.send(Core::LaunchWarning(warning)).is_err() {
             log::say("layouts could not tell core of a launch warning");
         }

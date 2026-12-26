@@ -615,7 +615,7 @@ impl Actor {
                 &job.name,
                 RunTrigger::Manual.as_str(),
             );
-            let outcome = runner::execute_job(&job, RunTrigger::Manual, run_id, now);
+            let outcome = runner::execute_job(&job, RunTrigger::Manual, run_id, now, &self.core);
             let run_api = outcome.run.to_api(&job.timezone);
             self.finish_run(outcome);
             let updated = self
@@ -774,7 +774,8 @@ impl Actor {
                 self.in_flight.insert(job.id.clone(), running);
                 self.spawn_execution(job, RunTrigger::Scheduled, run_id, now);
             } else {
-                let outcome = runner::execute_job(&job, RunTrigger::Scheduled, run_id, now);
+                let outcome =
+                    runner::execute_job(&job, RunTrigger::Scheduled, run_id, now, &self.core);
                 self.finish_run(outcome);
             }
         }
@@ -791,6 +792,7 @@ impl Actor {
         run_id: String,
         started_at: SystemTime,
     ) {
+        let core = self.core.clone();
         let reply = self.self_tx.clone();
         let job_id = job.id.clone();
         tasks::shared().spawn_blocking(move || {
@@ -798,7 +800,7 @@ impl Actor {
                 reply: reply.clone(),
                 job_id: Some(job_id),
             };
-            let outcome = runner::execute_job(&job, trigger, run_id, started_at);
+            let outcome = runner::execute_job(&job, trigger, run_id, started_at, &core);
             guard.disarm();
             let _ = reply.send(Command::RunFinished {
                 outcome: Box::new(outcome),
@@ -1203,7 +1205,13 @@ mod tests {
         );
 
         let job = actor.store.jobs()[&started.job_id].clone();
-        let outcome = runner::execute_job(&job, RunTrigger::Manual, started.id.clone(), later);
+        let outcome = runner::execute_job(
+            &job,
+            RunTrigger::Manual,
+            started.id.clone(),
+            later,
+            &actor.core,
+        );
         let ended = outcome.run.to_api(&job.timezone);
         actor.finish_run(outcome);
         for runs in seen(&actor) {

@@ -1,12 +1,16 @@
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::projects::Dir;
 
+use crate::core;
 use crate::headless::{self, AgyAnswer};
+use crate::mcp::{EphemeralFile, LaunchInjection, LoadedMcp, PreparedMcp, ProjectName};
 use crate::mux;
 use crate::program::{self, Ran};
 use crate::projects;
@@ -18,6 +22,8 @@ use super::store::{
 
 const PRECHECK_OUTPUT_MAX: u64 = 16 * 1024;
 const AGENT_TIMEOUT: Duration = Duration::from_mins(10);
+
+static AUTOMATION_MCP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const _: () = assert!(PRECHECK_OUTPUT_MAX > 0);
 const _: () = assert!(!AGENT_TIMEOUT.is_zero());
@@ -90,6 +96,7 @@ pub fn execute_job(
     trigger: RunTrigger,
     run_id: String,
     started_at: SystemTime,
+    core: &SyncSender<core::Command>,
 ) -> RunOutcome {
     assert_ne!(run_id.trim(), "");
     let harness = job.effective_harness();
@@ -159,12 +166,15 @@ pub fn execute_job(
     };
     let resuming = job.session_mode == SessionMode::Reuse && job.session_id.is_some();
 
+    let (mcp_args, _mcp_guard) = prepare_automation_mcp(harness, job, &run_id, &cwd, core);
+
     let (mut cmd, stdin) = match build_agent_command(
         harness,
         cwd.as_path(),
         &job.prompt,
         &job.launch_options,
         &job.extra_agent_args,
+        &mcp_args,
         job.session_mode,
         session_id.as_deref(),
         resuming,
@@ -282,7 +292,7 @@ pub fn execute_job(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "agent command builder takes per-job launch fields"
+    reason = "agent command builder takes per-job launch fields plus prepared MCP args"
 )]
 pub fn build_agent_command(
     harness: Harness,
@@ -290,38 +300,53 @@ pub fn build_agent_command(
     prompt: &str,
     launch_options: &LaunchOptions,
     extra_agent_args: &[String],
+    mcp_args: &[String],
     session_mode: SessionMode,
     session_id: Option<&str>,
     resuming: bool,
 ) -> io::Result<(Command, Stdio)> {
     assert!(cwd.is_dir());
     assert_eq!(launch_options.validate(harness), Ok(()));
+    assert!(
+        mcp_args.is_empty() || crate::mcp::launch_injection(harness) == LaunchInjection::Supported,
+        "no MCP args are prepared for a harness that takes none"
+    );
     let (mut cmd, stdin) = match harness {
         Harness::ClaudeCode => {
             let mut claude = Command::new(Harness::ClaudeCode.program());
-            claude.arg("-p");
+            let mut args = vec!["-p".to_owned()];
             if let Some(model) = launch_options.model.as_ref() {
-                claude.args(["--model", model.as_str()]);
+                args.push("--model".to_owned());
+                args.push(model.as_str().to_owned());
             }
             if let Some(effort) = launch_options.effort {
-                claude.args(effort.args_for_harness(Harness::ClaudeCode));
+                args.extend(effort.args_for_harness(Harness::ClaudeCode));
             }
             if let Some(mode) = launch_options.permission_mode {
-                claude.args(mode.args_for_harness(Harness::ClaudeCode));
+                args.extend(
+                    mode.args_for_harness(Harness::ClaudeCode)
+                        .iter()
+                        .copied()
+                        .map(str::to_owned),
+                );
             }
             match (session_mode, session_id) {
                 (SessionMode::Fresh, _) => {
-                    claude.arg("--no-session-persistence");
+                    args.push("--no-session-persistence".to_owned());
                 }
                 (SessionMode::Reuse, Some(id)) if resuming => {
-                    claude.args(["--resume", id]);
+                    args.push("--resume".to_owned());
+                    args.push(id.to_owned());
                 }
                 (SessionMode::Reuse, Some(id)) => {
-                    claude.args(["--session-id", id]);
+                    args.push("--session-id".to_owned());
+                    args.push(id.to_owned());
                 }
                 (SessionMode::Reuse, None) => {}
             }
-            claude.args(extra_agent_args);
+            args.extend(extra_agent_args.iter().cloned());
+            lune_domain::projects::insert_harness_args(Harness::ClaudeCode, &mut args, mcp_args);
+            claude.args(&args);
             (claude, program::saying(prompt)?)
         }
         Harness::Pi => {
@@ -371,28 +396,123 @@ pub fn build_agent_command(
         }
         Harness::Codex => {
             let mut codex = Command::new(Harness::Codex.program());
+            let mut args = Vec::new();
             if let Some(mode) = launch_options.permission_mode {
-                codex.args(mode.args_for_harness(Harness::Codex));
+                args.extend(
+                    mode.args_for_harness(Harness::Codex)
+                        .iter()
+                        .copied()
+                        .map(str::to_owned),
+                );
             }
-            codex.arg("exec");
+            args.push("exec".to_owned());
             if session_mode == SessionMode::Fresh {
-                codex.arg("--ephemeral");
+                args.push("--ephemeral".to_owned());
             }
-            codex.args(["--skip-git-repo-check", "--color", "never"]);
+            args.push("--skip-git-repo-check".to_owned());
+            args.push("--color".to_owned());
+            args.push("never".to_owned());
             if let Some(model) = launch_options.model.as_ref() {
-                codex.args(["-m", model.as_str()]);
+                args.push("-m".to_owned());
+                args.push(model.as_str().to_owned());
             }
             if let Some(effort) = launch_options.effort {
-                codex.args(effort.args_for_harness(Harness::Codex));
+                args.extend(effort.args_for_harness(Harness::Codex));
             }
-            codex.args(extra_agent_args);
-            codex.arg(headless::CODEX_TOLD_ON_STDIN);
+            args.extend(extra_agent_args.iter().cloned());
+            lune_domain::projects::insert_harness_args(Harness::Codex, &mut args, mcp_args);
+            args.push(headless::CODEX_TOLD_ON_STDIN.to_owned());
+            codex.args(&args);
             (codex, program::saying(prompt)?)
         }
     };
     cmd.current_dir(cwd);
     mux::own::in_no_terminal(&mut cmd);
     Ok((cmd, stdin))
+}
+
+fn project_name(
+    cwd: &Dir,
+    core: &SyncSender<core::Command>,
+) -> Result<Option<ProjectName>, String> {
+    let spot = projects::spot(cwd.as_str())?;
+    let unkept = spot.dir().last().to_owned();
+    let kept = core::ask(core, |answer| core::Command::ProjectHolding {
+        spot,
+        answer,
+    })
+    .ok_or_else(|| "luned's core has stopped".to_owned())??;
+    let name = kept.map_or(unkept, |name| name.as_str().to_owned());
+    Ok(ProjectName::parse(&name).ok())
+}
+
+fn automation_mcp_warnings(
+    harness: Harness,
+    job_name: &str,
+    run_id: &str,
+    prepared: &PreparedMcp,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(unsupported) = &prepared.unsupported {
+        warnings.push(format!("automation {job_name} ({run_id}): {unsupported}"));
+    }
+    if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
+        warnings.push(format!("automation {job_name} ({run_id}): {skipped}"));
+    }
+    warnings
+}
+
+fn prepare_automation_mcp(
+    harness: Harness,
+    job: &StoredJob,
+    run_id: &str,
+    cwd: &Dir,
+    core: &SyncSender<core::Command>,
+) -> (Vec<String>, Option<EphemeralFile>) {
+    if crate::mcp::should_skip_injection(harness, &job.extra_agent_args) {
+        return (Vec::new(), None);
+    }
+    let loaded = crate::mcp::default_config_path()
+        .map_or_else(LoadedMcp::default, |path| crate::mcp::load_from(&path));
+    for warning in &loaded.warnings {
+        crate::log::say(&format!("config.toml: {warning}"));
+    }
+    let registry = &loaded.registry;
+    let project = if registry.projects.is_empty() {
+        Ok(None)
+    } else {
+        project_name(cwd, core)
+            .map_err(|why| format!("the project whose MCP rules apply is unknown: {why}"))
+    };
+    let launch_id = AUTOMATION_MCP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let lookup = |name: &str| std::env::var(name).ok();
+    let prepared = project.and_then(|project| {
+        let runtime_dir = crate::folder::find().map_err(|error| error.to_string())?;
+        crate::mcp::prepare_from_registry(
+            registry,
+            harness,
+            project.as_ref(),
+            &runtime_dir,
+            launch_id,
+            &lookup,
+        )
+    });
+    match prepared {
+        Ok(prepared) => {
+            for warning in automation_mcp_warnings(harness, &job.name, run_id, &prepared) {
+                crate::log::say(&warning);
+            }
+            (prepared.args, prepared.artifact)
+        }
+        Err(error) => {
+            crate::log::say(&format!(
+                "automation {} ({run_id}): {} runs without its MCP servers: {error}",
+                job.name,
+                harness.program()
+            ));
+            (Vec::new(), None)
+        }
+    }
 }
 
 fn parse_agent_stdout(harness: Harness, stdout: &[u8]) -> Result<String, String> {
@@ -472,6 +592,10 @@ mod tests {
         }
     }
 
+    fn unasked_core() -> SyncSender<core::Command> {
+        std::sync::mpsc::sync_channel(1).0
+    }
+
     #[test]
     fn failing_precheck_skips_run_without_spawning_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -487,6 +611,7 @@ mod tests {
             RunTrigger::Manual,
             "run-1".to_owned(),
             SystemTime::UNIX_EPOCH,
+            &unasked_core(),
         );
         assert_eq!(outcome.run.status, RunStatus::SkippedPrecheck);
         assert_eq!(outcome.run.precheck_exit_code, Some(3));
@@ -505,6 +630,7 @@ mod tests {
             RunTrigger::Manual,
             "run-missing".to_owned(),
             SystemTime::UNIX_EPOCH,
+            &unasked_core(),
         );
         assert_eq!(outcome.run.status, RunStatus::Failed);
         assert!(
@@ -527,6 +653,7 @@ mod tests {
                 RunTrigger::Manual,
                 "run-unresolved".to_owned(),
                 SystemTime::UNIX_EPOCH,
+                &unasked_core(),
             );
             assert_eq!(outcome.run.status, RunStatus::Failed);
             assert!(outcome.run.error.as_deref().is_some_and(|e| {
@@ -570,6 +697,7 @@ mod tests {
             "check",
             &options,
             &["--verbose".to_owned()],
+            &[],
             SessionMode::Fresh,
             None,
             false,
@@ -594,6 +722,7 @@ mod tests {
                 permission_mode: Some(PermissionMode::AutoAcceptEdits),
             },
             &[],
+            &[],
             SessionMode::Reuse,
             Some("sess-123"),
             true,
@@ -612,6 +741,7 @@ mod tests {
             dir.path(),
             "check",
             &options,
+            &[],
             &[],
             SessionMode::Fresh,
             None,
@@ -632,6 +762,7 @@ mod tests {
             "check",
             &options,
             &[],
+            &[],
             SessionMode::Fresh,
             None,
             false,
@@ -646,5 +777,114 @@ mod tests {
             Some("--dangerously-bypass-approvals-and-sandbox")
         );
         assert!(codex_args.contains(&"model_reasoning_effort=high".to_owned()));
+    }
+
+    #[test]
+    fn injects_mcp_args_for_claude_and_codex_and_cleans_ephemeral_file_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_root = tempfile::tempdir().unwrap();
+        let runtime_dir = runtime_root.path().join("run");
+        let loaded = crate::mcp::parse(
+            r#"
+[mcp.servers.good]
+command = "npx"
+args = ["-y", "good-mcp"]
+
+[mcp.servers.broken]
+command = "npx"
+env = { MISSING_VAR = "${MISSING_VAR}" }
+"#,
+        );
+        let lookup = |_: &str| None;
+
+        let prepared_claude = crate::mcp::prepare_from_registry(
+            &loaded.registry,
+            Harness::ClaudeCode,
+            None,
+            &runtime_dir,
+            7,
+            &lookup,
+        )
+        .unwrap();
+        let artifact_path = prepared_claude
+            .artifact
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_path_buf();
+        assert!(artifact_path.exists());
+        let warnings =
+            automation_mcp_warnings(Harness::ClaudeCode, "nightly", "run-7", &prepared_claude);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("broken"), "{warnings:?}");
+
+        {
+            let _guard = prepared_claude.artifact;
+            let (claude_cmd, _) = build_agent_command(
+                Harness::ClaudeCode,
+                dir.path(),
+                "check",
+                &LaunchOptions::default(),
+                &[],
+                &prepared_claude.args,
+                SessionMode::Fresh,
+                None,
+                false,
+            )
+            .unwrap();
+            let args: Vec<String> = claude_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let flag_pos = args.iter().position(|a| a == "--mcp-config").unwrap();
+            assert_eq!(
+                args.get(flag_pos + 1).map(String::as_str),
+                artifact_path.to_str()
+            );
+            assert!(artifact_path.exists());
+        }
+        assert!(
+            !artifact_path.exists(),
+            "ephemeral claude-*.json must be deleted when guard drops"
+        );
+
+        let prepared_codex = crate::mcp::prepare_from_registry(
+            &loaded.registry,
+            Harness::Codex,
+            None,
+            &runtime_dir,
+            8,
+            &lookup,
+        )
+        .unwrap();
+        assert!(prepared_codex.artifact.is_none());
+        let (codex_cmd, _) = build_agent_command(
+            Harness::Codex,
+            dir.path(),
+            "check",
+            &LaunchOptions::default(),
+            &[],
+            &prepared_codex.args,
+            SessionMode::Fresh,
+            None,
+            false,
+        )
+        .unwrap();
+        let codex_args: Vec<String> = codex_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let config_pos = codex_args
+            .iter()
+            .position(|a| a.starts_with("mcp_servers.good="))
+            .unwrap();
+        let stdin_pos = codex_args
+            .iter()
+            .position(|a| a == headless::CODEX_TOLD_ON_STDIN)
+            .unwrap();
+        assert!(
+            config_pos < stdin_pos,
+            "codex MCP --config must precede stdin marker '-': {codex_args:?}"
+        );
     }
 }

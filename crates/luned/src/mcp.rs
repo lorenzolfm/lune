@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -514,6 +514,114 @@ pub struct PreparedMcp {
 pub struct SkippedServer {
     pub name: ServerName,
     pub reason: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EnvMap(BTreeMap<String, String>);
+
+pub type EnvLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+impl fmt::Debug for EnvMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvMap")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+impl EnvMap {
+    #[must_use]
+    pub fn from_entries(entries: &[OsString]) -> Self {
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            let Some(text) = entry.to_str() else {
+                continue;
+            };
+            let Some((key, value)) = text.split_once('=') else {
+                continue;
+            };
+            if !key.is_empty() {
+                map.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        Self(map)
+    }
+
+    #[must_use]
+    pub fn lookup(&self, name: &str) -> Option<String> {
+        self.0.get(name).cloned()
+    }
+}
+
+#[must_use]
+pub fn read_process_env(pid: u32) -> Option<EnvMap> {
+    let entries = crate::process::environ(pid).ok()?;
+    Some(EnvMap::from_entries(&entries))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightSeverity {
+    Error,
+    Warning,
+}
+
+#[expect(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands a serialize_with function a reference to its field"
+)]
+fn serialize_harness<S: Serializer>(
+    harness: &Option<Harness>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    harness.map(Harness::program).serialize(serializer)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreflightIssue {
+    pub server: ServerName,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_harness"
+    )]
+    pub harness: Option<Harness>,
+    pub severity: PreflightSeverity,
+    pub message: String,
+    pub hint: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PreflightReport {
+    pub server_count: usize,
+    pub enabled_count: usize,
+    pub daemon_env_checked: bool,
+    pub issues: Vec<PreflightIssue>,
+}
+
+impl PreflightReport {
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|issue| issue.severity == PreflightSeverity::Error)
+    }
+
+    #[must_use]
+    pub fn error_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == PreflightSeverity::Error)
+            .count()
+    }
+
+    #[must_use]
+    pub fn warning_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == PreflightSeverity::Warning)
+            .count()
+    }
 }
 
 #[must_use]
@@ -1230,6 +1338,48 @@ impl McpRegistry {
         assert!(resolved.len() <= self.servers.len());
         resolved
     }
+
+    #[must_use]
+    pub fn unsupported_harness_warnings(&self, project: Option<&ProjectName>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for harness in Harness::ALL {
+            if let LaunchInjection::Unsupported { why } = launch_injection(harness)
+                && self
+                    .servers
+                    .keys()
+                    .any(|name| self.server_targets_harness(name, harness, project))
+            {
+                warnings.push(format!("{}: {why}", harness.program()));
+            }
+        }
+        warnings
+    }
+
+    fn explicit_unsupported_harnesses(
+        &self,
+        name: &ServerName,
+        project: Option<&ProjectName>,
+    ) -> Vec<(Harness, &'static str)> {
+        let allowed_by_server = self
+            .servers
+            .get(name)
+            .is_some_and(|server| server.allow.is_some());
+        let allowed_by_project = project
+            .and_then(|project_name| self.projects.get(project_name))
+            .and_then(|rules| rules.servers.get(name))
+            .is_some_and(|server_override| server_override.allow.is_some());
+        if self.defaults.allow_harnesses.is_none() && !allowed_by_server && !allowed_by_project {
+            return Vec::new();
+        }
+        Harness::ALL
+            .into_iter()
+            .filter(|&harness| self.server_targets_harness(name, harness, project))
+            .filter_map(|harness| match launch_injection(harness) {
+                LaunchInjection::Supported => None,
+                LaunchInjection::Unsupported { why } => Some((harness, why)),
+            })
+            .collect()
+    }
 }
 
 fn apply_transport_override(
@@ -1627,6 +1777,334 @@ fn prepare_codex_server(
         "--config".to_owned(),
         format!("mcp_servers.{}={inline}", name.as_str()),
     ])
+}
+
+#[must_use]
+pub fn preflight_registry(
+    registry: &McpRegistry,
+    project: Option<&ProjectName>,
+    current_env: &impl Fn(&str) -> Option<String>,
+    daemon_env: Option<&EnvLookup<'_>>,
+) -> PreflightReport {
+    let resolved = registry.resolve_all(project);
+    let mut report = PreflightReport {
+        server_count: resolved.len(),
+        enabled_count: 0,
+        daemon_env_checked: daemon_env.is_some(),
+        issues: Vec::new(),
+    };
+    for server in resolved {
+        if !registry.base_enabled_for(&server.name, project) {
+            continue;
+        }
+        report.enabled_count += 1;
+        for (harness, why) in registry.explicit_unsupported_harnesses(&server.name, project) {
+            report.issues.push(PreflightIssue {
+                server: server.name.clone(),
+                harness: Some(harness),
+                severity: PreflightSeverity::Warning,
+                message: format!(
+                    "{} does not support per-launch MCP injection",
+                    harness.program()
+                ),
+                hint: why.to_owned(),
+            });
+        }
+        if server.harnesses.is_empty() {
+            continue;
+        }
+        let (vars, syntax_errors) = collect_transport_env_refs(&server.transport);
+        for syntax_error in &syntax_errors {
+            report.issues.push(PreflightIssue {
+                server: server.name.clone(),
+                harness: None,
+                severity: PreflightSeverity::Error,
+                message: syntax_error.clone(),
+                hint: "fix the ${ENV_VAR} placeholder in config.toml".to_owned(),
+            });
+        }
+        let mut missing_in_shell = false;
+        let mut missing_in_daemon = false;
+        for var_name in &vars {
+            let in_current = current_env(var_name).is_some();
+            let in_daemon = daemon_env.map(|lookup| lookup(var_name).is_some());
+            match (in_current, in_daemon) {
+                (true, None | Some(true)) => {}
+                (true, Some(false)) => {
+                    missing_in_daemon = true;
+                    report.issues.push(PreflightIssue {
+                        server: server.name.clone(),
+                        harness: None,
+                        severity: PreflightSeverity::Error,
+                        message: format!(
+                            "environment variable {var_name} is set in this shell but missing in running luned"
+                        ),
+                        hint: format!("restart luned from a shell with {var_name} exported"),
+                    });
+                }
+                (false, Some(true)) => {
+                    missing_in_shell = true;
+                    report.issues.push(PreflightIssue {
+                        server: server.name.clone(),
+                        harness: None,
+                        severity: PreflightSeverity::Warning,
+                        message: format!(
+                            "environment variable {var_name} is set in running luned but missing in this shell"
+                        ),
+                        hint: format!(
+                            "export {var_name} in your shell profile so future luned restarts keep it"
+                        ),
+                    });
+                }
+                (false, Some(false)) => {
+                    missing_in_shell = true;
+                    missing_in_daemon = true;
+                    report.issues.push(PreflightIssue {
+                        server: server.name.clone(),
+                        harness: None,
+                        severity: PreflightSeverity::Error,
+                        message: format!(
+                            "missing environment variable {var_name} (unset in this shell and running luned)"
+                        ),
+                        hint: format!("export {var_name} and restart luned"),
+                    });
+                }
+                (false, None) => {
+                    missing_in_shell = true;
+                    report.issues.push(PreflightIssue {
+                        server: server.name.clone(),
+                        harness: None,
+                        severity: PreflightSeverity::Error,
+                        message: format!("missing environment variable {var_name}"),
+                        hint: format!("export {var_name} before starting luned"),
+                    });
+                }
+            }
+        }
+        for harness in Harness::ALL {
+            if !server.harnesses.contains(harness) {
+                continue;
+            }
+            let incompatible = match harness {
+                Harness::Codex => codex_compatibility_issues(&server.name, &server.transport),
+                Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => Vec::new(),
+            };
+            let refuses_any_env = !incompatible.is_empty() || !syntax_errors.is_empty();
+            for (message, hint) in incompatible {
+                report.issues.push(PreflightIssue {
+                    server: server.name.clone(),
+                    harness: Some(harness),
+                    severity: PreflightSeverity::Error,
+                    message,
+                    hint,
+                });
+            }
+            if refuses_any_env {
+                continue;
+            }
+            let in_shell = if missing_in_shell {
+                None
+            } else {
+                launch_refusal(harness, &server.name, &server.transport, current_env)
+            };
+            let in_daemon = daemon_env
+                .filter(|_| !missing_in_daemon)
+                .and_then(|lookup| {
+                    launch_refusal(harness, &server.name, &server.transport, &lookup)
+                });
+            report.issues.extend(
+                refusal_issues(in_shell, in_daemon, daemon_env.is_some())
+                    .into_iter()
+                    .map(|(severity, message, hint)| PreflightIssue {
+                        server: server.name.clone(),
+                        harness: Some(harness),
+                        severity,
+                        message,
+                        hint: hint.to_owned(),
+                    }),
+            );
+        }
+    }
+    assert!(report.enabled_count <= report.server_count);
+    report
+}
+
+fn launch_refusal(
+    harness: Harness,
+    name: &ServerName,
+    transport: &McpTransport,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    match harness {
+        Harness::ClaudeCode => expand_transport(transport, lookup).err(),
+        Harness::Codex => prepare_codex_server(name, transport, lookup).err(),
+        Harness::Pi | Harness::Antigravity => None,
+    }
+}
+
+fn refusal_issues(
+    in_shell: Option<String>,
+    in_daemon: Option<String>,
+    daemon_checked: bool,
+) -> Vec<(PreflightSeverity, String, &'static str)> {
+    assert!(daemon_checked || in_daemon.is_none());
+    if let Some(why) = &in_shell
+        && (!daemon_checked || in_daemon.as_ref() == Some(why))
+    {
+        return vec![(
+            PreflightSeverity::Error,
+            why.clone(),
+            "check the server command, URL, and expanded values in config.toml",
+        )];
+    }
+    let shell_alone = in_shell.map(|why| {
+        (
+            PreflightSeverity::Warning,
+            format!("in this shell: {why}"),
+            "check the environment variables in this shell before luned restarts from it",
+        )
+    });
+    let running = in_daemon.map(|why| {
+        (
+            PreflightSeverity::Error,
+            format!("in running luned: {why}"),
+            "check the environment variables in running luned and restart it",
+        )
+    });
+    shell_alone.into_iter().chain(running).collect()
+}
+
+#[must_use]
+pub fn preflight_server(
+    defaults: &McpDefaults,
+    name: &ServerName,
+    config: &McpServerConfig,
+    current_env: &impl Fn(&str) -> Option<String>,
+    daemon_env: Option<&EnvLookup<'_>>,
+) -> PreflightReport {
+    let registry = McpRegistry {
+        defaults: defaults.clone(),
+        servers: BTreeMap::from([(name.clone(), config.clone())]),
+        projects: BTreeMap::new(),
+    };
+    preflight_registry(&registry, None, current_env, daemon_env)
+}
+
+fn collect_transport_env_refs(transport: &McpTransport) -> (BTreeSet<String>, Vec<String>) {
+    let mut vars = BTreeSet::new();
+    let mut syntax_errors = Vec::new();
+    match transport {
+        McpTransport::Stdio { command, args, env } => {
+            scan_env_refs(command.as_str(), &mut vars, &mut syntax_errors);
+            for arg in args {
+                scan_env_refs(arg, &mut vars, &mut syntax_errors);
+            }
+            for value in env.values() {
+                scan_env_refs(value, &mut vars, &mut syntax_errors);
+            }
+        }
+        McpTransport::Http { url, headers } => {
+            scan_env_refs(url.as_str(), &mut vars, &mut syntax_errors);
+            for value in headers.values() {
+                scan_env_refs(value, &mut vars, &mut syntax_errors);
+            }
+        }
+    }
+    (vars, syntax_errors)
+}
+
+fn scan_env_refs(input: &str, vars: &mut BTreeSet<String>, syntax_errors: &mut Vec<String>) {
+    if input.len() > EXPANDED_VALUE_BYTES_MAX {
+        let message = format!("value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes");
+        if !syntax_errors.contains(&message) {
+            syntax_errors.push(message);
+        }
+        return;
+    }
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'$' && index + 1 < bytes.len() && bytes[index + 1] == b'{' {
+            let start = index + 2;
+            let Some(rel_end) = input[start..].find('}') else {
+                let message = "unclosed environment variable reference".to_owned();
+                if !syntax_errors.contains(&message) {
+                    syntax_errors.push(message);
+                }
+                return;
+            };
+            let var_name = &input[start..start + rel_end];
+            if is_valid_env_var_name(var_name) {
+                vars.insert(var_name.to_owned());
+            } else {
+                let message =
+                    "a ${...} reference does not hold an environment variable name".to_owned();
+                if !syntax_errors.contains(&message) {
+                    syntax_errors.push(message);
+                }
+            }
+            index = start + rel_end + 1;
+        } else {
+            let ch = input[index..]
+                .chars()
+                .next()
+                .expect("index is on a UTF-8 char boundary");
+            index += ch.len_utf8();
+        }
+    }
+}
+
+fn codex_compatibility_issues(
+    name: &ServerName,
+    transport: &McpTransport,
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+    if name.as_str().contains('.') {
+        issues.push((
+            "server name contains '.' which codex --config does not support".to_owned(),
+            "rename the server without '.' or add \"codex\" to deny".to_owned(),
+        ));
+    }
+    match transport {
+        McpTransport::Stdio { env, .. } => {
+            for (key, value) in env {
+                let exact_same = exact_env_ref(value).is_some_and(|var_name| var_name == key);
+                if !exact_same && contains_env_ref_syntax(value) {
+                    issues.push((
+                        format!(
+                            "codex cannot inject env var {key:?} with placeholder syntax without exposing secrets in process argv"
+                        ),
+                        format!("use matching {key} = \"${{{key}}}\" or add \"codex\" to deny"),
+                    ));
+                }
+            }
+        }
+        McpTransport::Http { headers, .. } => {
+            let mut bearer_seen = false;
+            for (key, value) in headers {
+                if key.eq_ignore_ascii_case("authorization")
+                    && let Some(token_expr) = value.strip_prefix("Bearer ")
+                    && exact_env_ref(token_expr).is_some()
+                {
+                    if bearer_seen {
+                        issues.push((
+                            "duplicate Authorization bearer header".to_owned(),
+                            "keep only one Authorization Bearer header".to_owned(),
+                        ));
+                    }
+                    bearer_seen = true;
+                } else if exact_env_ref(value).is_none() && contains_env_ref_syntax(value) {
+                    issues.push((
+                        format!(
+                            "codex cannot inject header {key:?} with interpolated placeholder without exposing secrets in process argv"
+                        ),
+                        "use \"Bearer ${VAR}\" for Authorization, \"${VAR}\" for a header, or add \"codex\" to deny".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    issues
 }
 
 fn path_to_utf8(path: &Path) -> Result<String, String> {
@@ -2959,5 +3437,161 @@ bearer_token_env_var = "LIN"
             Harness::ClaudeCode,
             &["--model".to_owned(), "sonnet".to_owned()]
         ));
+    }
+
+    #[test]
+    fn preflight_detects_missing_vars_daemon_drift_and_codex_issues_without_leaking_values() {
+        let raw = r#"
+[mcp.servers.healthy]
+command = "npx"
+env = { OK_TOKEN = "${OK_TOKEN}" }
+
+[mcp.servers."my.dotted"]
+command = "npx"
+env = { API_KEY = "${OTHER_TOKEN}" }
+
+[mcp.servers.remote]
+url = "https://example.com/mcp"
+headers = { X-Custom = "prefix-${REMOTE_SECRET}" }
+
+[mcp.servers.pi_only]
+command = "pi-mcp"
+allow = ["pi"]
+"#;
+        let loaded = parse(raw);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        let current_env = |name: &str| match name {
+            "OK_TOKEN" => Some("super-secret-ok-value".to_owned()),
+            "REMOTE_SECRET" => Some("super-secret-remote-value".to_owned()),
+            _ => None,
+        };
+        let daemon_env = |name: &str| match name {
+            "OK_TOKEN" => Some("super-secret-ok-value".to_owned()),
+            _ => None,
+        };
+
+        let report = preflight_registry(&loaded.registry, None, &current_env, Some(&daemon_env));
+        assert_eq!(report.server_count, 4);
+        assert_eq!(report.enabled_count, 4);
+        assert!(report.daemon_env_checked);
+        assert!(report.has_errors());
+
+        let joined = format!("{report:?}");
+        assert!(!joined.contains("super-secret-ok-value"));
+        assert!(!joined.contains("super-secret-remote-value"));
+
+        assert!(report.issues.iter().any(|issue| {
+            issue.server == server_name("my.dotted")
+                && issue.severity == PreflightSeverity::Error
+                && issue.message.contains("OTHER_TOKEN")
+        }));
+        assert!(report.issues.iter().any(|issue| {
+            issue.server == server_name("my.dotted")
+                && issue.harness == Some(Harness::Codex)
+                && issue.message.contains("'.'")
+        }));
+        assert!(report.issues.iter().any(|issue| {
+            issue.server == server_name("my.dotted")
+                && issue.harness == Some(Harness::Codex)
+                && issue.message.contains("API_KEY")
+        }));
+        assert!(report.issues.iter().any(|issue| {
+            issue.server == server_name("remote")
+                && issue.severity == PreflightSeverity::Error
+                && issue.message.contains("REMOTE_SECRET")
+                && issue.message.contains("missing in running luned")
+        }));
+        assert!(report.issues.iter().any(|issue| {
+            issue.server == server_name("remote")
+                && issue.harness == Some(Harness::Codex)
+                && issue.message.contains("X-Custom")
+        }));
+        assert!(report.issues.iter().any(|issue| {
+            issue.server == server_name("pi_only")
+                && issue.severity == PreflightSeverity::Warning
+                && issue.harness == Some(Harness::Pi)
+        }));
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| issue.server == server_name("healthy"))
+        );
+
+        let env_map = EnvMap::from_entries(&[OsString::from("SECRET_KEY=do-not-leak-me")]);
+        assert!(!format!("{env_map:?}").contains("do-not-leak-me"));
+        assert_eq!(
+            env_map.lookup("SECRET_KEY").as_deref(),
+            Some("do-not-leak-me")
+        );
+    }
+
+    #[test]
+    fn preflight_refuses_what_a_launch_refuses_and_only_warns_of_this_shell_alone() {
+        let loaded = parse(
+            r#"
+[mcp.servers.tool]
+command = "${TOOL}"
+allow = ["codex"]
+"#,
+        );
+        let set = |_: &str| Some("tool-mcp".to_owned());
+        let blank = |_: &str| Some(String::new());
+        let severities = |shell: &EnvLookup<'_>, daemon: Option<&EnvLookup<'_>>| {
+            let report = preflight_registry(&loaded.registry, None, &shell, daemon);
+            report
+                .issues
+                .into_iter()
+                .map(|issue| (issue.harness, issue.severity))
+                .collect::<Vec<_>>()
+        };
+        let codex = Some(Harness::Codex);
+        let refused = [(codex, PreflightSeverity::Error)];
+        assert_eq!(severities(&set, Some(&set)), []);
+        assert_eq!(severities(&blank, None), refused);
+        assert_eq!(severities(&blank, Some(&blank)), refused);
+        assert_eq!(severities(&set, Some(&blank)), refused);
+        assert_eq!(
+            severities(&blank, Some(&set)),
+            [(codex, PreflightSeverity::Warning)]
+        );
+    }
+
+    #[test]
+    fn preflight_names_an_unsupported_harness_only_where_a_server_is_sent_to_it() {
+        let loaded = parse(
+            r#"
+[mcp.defaults]
+allow_harnesses = ["claude", "pi"]
+
+[mcp.servers.claude_only]
+command = "npx"
+allow = ["claude"]
+
+[mcp.servers.both]
+command = "npx"
+"#,
+        );
+        let report = preflight_registry(&loaded.registry, None, &|_: &str| None, None);
+        let named: Vec<_> = report
+            .issues
+            .iter()
+            .map(|issue| (issue.server.as_str(), issue.harness))
+            .collect();
+        assert_eq!(named, [("both", Some(Harness::Pi))]);
+    }
+
+    #[test]
+    fn unsupported_harness_warnings_notes_pi_and_agy_when_targeted() {
+        let loaded = parse(
+            r#"
+[mcp.servers.github]
+command = "npx"
+"#,
+        );
+        let warnings = loaded.registry.unsupported_harness_warnings(None);
+        assert!(warnings.iter().any(|w| w.contains("pi:")));
+        assert!(warnings.iter().any(|w| w.contains("agy:")));
     }
 }
