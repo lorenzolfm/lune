@@ -3,7 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_domain::reviews::{FindingId, IssueLink};
@@ -21,6 +21,7 @@ use ratatui::text::Line;
 
 use crate::brief::{self, Asking};
 use crate::cadence::Cadence;
+use crate::cursor::Field;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
@@ -33,6 +34,8 @@ use crate::sidebar::{self, ACCENT, ERROR};
 const TITLE: &str = "File issue";
 
 const FOLLOWUP_TITLE: &str = "File follow-up issue";
+
+const PROMPT: &str = "› ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FollowUpTarget {
@@ -646,9 +649,24 @@ impl ReviewState {
 #[derive(Debug)]
 enum FoundStep {
     Picking,
-    Typing { error: Option<String> },
-    Writing { attempt: DraftId, words: Said },
+    Typing {
+        error: Option<String>,
+        confirm_discard: bool,
+    },
+    Writing {
+        attempt: DraftId,
+        words: Said,
+    },
     Review(ReviewState),
+}
+
+impl FoundStep {
+    const fn typing(error: Option<String>) -> FoundStep {
+        FoundStep::Typing {
+            error,
+            confirm_discard: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -680,7 +698,7 @@ pub struct Issue {
     number: IssueId,
     repository: Repository,
     harness: Harness,
-    typed: String,
+    typed: Field<String>,
     kept: Option<IssueId>,
     stage: Stage,
 }
@@ -695,7 +713,7 @@ impl Issue {
             number,
             repository,
             harness,
-            typed,
+            typed: Field::new(typed),
             kept,
             stage: Stage::Listing { prefer },
         }
@@ -715,7 +733,7 @@ impl Issue {
             number,
             repository,
             harness,
-            typed: String::new(),
+            typed: Field::default(),
             kept: None,
             stage: Stage::FollowUp(Box::new(FollowUpModal {
                 target_repo,
@@ -788,7 +806,7 @@ impl Issue {
                         let step = if remotes.multiple() {
                             FoundStep::Picking
                         } else {
-                            FoundStep::Typing { error: None }
+                            FoundStep::typing(None)
                         };
                         Stage::Found(Box::new(Found {
                             remotes,
@@ -815,14 +833,13 @@ impl Issue {
         if !matches {
             return false;
         }
-        let FoundStep::Writing { words, .. } =
-            std::mem::replace(step, FoundStep::Typing { error: None })
+        let FoundStep::Writing { words, .. } = std::mem::replace(step, FoundStep::typing(None))
         else {
             return false;
         };
         *step = match drafted {
             Ok(draft) => FoundStep::Review(ReviewState::new(draft, words)),
-            Err(why) => FoundStep::Typing { error: Some(why) },
+            Err(why) => FoundStep::typing(Some(why)),
         };
         true
     }
@@ -843,14 +860,14 @@ impl Issue {
     #[must_use]
     pub fn ready(&self) -> bool {
         matches!(&self.stage, Stage::Found(found) if matches!(found.step, FoundStep::Typing { .. }))
-            && !self.typed.trim().is_empty()
+            && !self.typed.as_str().trim().is_empty()
     }
 
     pub fn close(self, kept: &mut Kept) {
         let Some(number) = self.kept else {
             return;
         };
-        match Said::new(self.typed.trim().to_owned()) {
+        match Said::new(self.typed.as_str().trim().to_owned()) {
             Some(words) => {
                 if let Some((_, _, saved)) = kept.0.get_mut(&number) {
                     *saved = words;
@@ -863,14 +880,15 @@ impl Issue {
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> Keyed {
-        let bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        let bare = key.modifiers.is_empty();
+        let shift_or_bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         let control = key.modifiers == KeyModifiers::CONTROL;
         if key.code == KeyCode::Char('c') && control {
             return Keyed::Close;
         }
         match &mut self.stage {
             Stage::Listing { .. } | Stage::Nowhere(_) => {
-                if key.code == KeyCode::Esc && bare {
+                if key.code == KeyCode::Esc && shift_or_bare {
                     return Keyed::Close;
                 }
                 Keyed::Nothing
@@ -879,17 +897,19 @@ impl Issue {
                 let Found { remotes, step, .. } = found.as_mut();
                 match step {
                     FoundStep::Picking => {
-                        if key.code == KeyCode::Esc && bare {
+                        if key.code == KeyCode::Esc && shift_or_bare {
                             return Keyed::Close;
                         }
                         let mut picked = false;
                         match key.code {
-                            KeyCode::Up | KeyCode::Char('k') if bare => remotes.step_up(),
+                            KeyCode::Up | KeyCode::Char('k') if shift_or_bare => remotes.step_up(),
                             KeyCode::Char('p') if control => remotes.step_up(),
-                            KeyCode::Down | KeyCode::Char('j') if bare => remotes.step_down(),
+                            KeyCode::Down | KeyCode::Char('j') if shift_or_bare => {
+                                remotes.step_down();
+                            }
                             KeyCode::Char('n') if control => remotes.step_down(),
-                            KeyCode::Enter if bare => picked = true,
-                            KeyCode::Char(digit @ '1'..='9') if bare => {
+                            KeyCode::Enter if shift_or_bare => picked = true,
+                            KeyCode::Char(digit @ '1'..='9') if shift_or_bare => {
                                 let number = digit
                                     .to_digit(10)
                                     .and_then(|digit| usize::try_from(digit).ok());
@@ -900,65 +920,90 @@ impl Issue {
                             _ => {}
                         }
                         if picked {
-                            *step = FoundStep::Typing { error: None };
+                            *step = FoundStep::typing(None);
                         }
                         Keyed::Nothing
                     }
-                    FoundStep::Typing { error } => {
-                        if key.code == KeyCode::Esc && bare {
-                            return Keyed::Close;
+                    FoundStep::Typing {
+                        error,
+                        confirm_discard,
+                    } => {
+                        if key.code == KeyCode::Esc && shift_or_bare {
+                            if key.kind == KeyEventKind::Repeat {
+                                return Keyed::Nothing;
+                            }
+                            if self.typed.is_empty() || *confirm_discard {
+                                return Keyed::Close;
+                            }
+                            *confirm_discard = true;
+                            return Keyed::Nothing;
                         }
-                        let ready = !self.typed.trim().is_empty();
+                        *confirm_discard = false;
+                        let ready = !self.typed.as_str().trim().is_empty();
                         match key.code {
-                            KeyCode::Enter if bare && ready => return Keyed::Draft,
-                            KeyCode::Tab if bare && remotes.multiple() => {
+                            KeyCode::Enter if shift_or_bare && ready => return Keyed::Draft,
+                            KeyCode::Tab if shift_or_bare && remotes.multiple() => {
                                 *step = FoundStep::Picking;
                             }
-                            KeyCode::Backspace if bare => {
+                            KeyCode::Backspace if shift_or_bare => {
                                 *error = None;
-                                self.typed.pop();
+                                self.typed.backspace();
                             }
+                            KeyCode::Delete if bare => {
+                                *error = None;
+                                self.typed.delete();
+                            }
+                            KeyCode::Left if bare => self.typed.move_left(),
+                            KeyCode::Right if bare => self.typed.move_right(),
+                            KeyCode::Home if bare => self.typed.move_home(),
+                            KeyCode::End if bare => self.typed.move_end(),
+                            KeyCode::Char('a') if control => self.typed.move_home(),
+                            KeyCode::Char('e') if control => self.typed.move_end(),
                             KeyCode::Char('u') if control => {
                                 *error = None;
-                                self.typed.clear();
+                                self.typed.delete_to_line_start();
                             }
-                            KeyCode::Char(c) if bare => {
+                            KeyCode::Char('w') if control => {
                                 *error = None;
-                                self.typed.push(c);
+                                self.typed.delete_prev_word();
+                            }
+                            KeyCode::Char(c) if shift_or_bare && !c.is_control() => {
+                                *error = None;
+                                self.typed.insert_char(c);
                             }
                             _ => {}
                         }
                         Keyed::Nothing
                     }
                     FoundStep::Writing { attempt, .. } => {
-                        if key.code == KeyCode::Esc && bare {
+                        if key.code == KeyCode::Esc && shift_or_bare {
                             let cancelled = *attempt;
-                            *step = FoundStep::Typing { error: None };
+                            *step = FoundStep::typing(None);
                             return Keyed::CancelDraft(cancelled);
                         }
                         Keyed::Nothing
                     }
                     FoundStep::Review(review) => {
-                        if key.code == KeyCode::Esc && bare {
-                            *step = FoundStep::Typing { error: None };
+                        if key.code == KeyCode::Esc && shift_or_bare {
+                            *step = FoundStep::typing(None);
                             return Keyed::Nothing;
                         }
-                        if key.code == KeyCode::Enter && bare {
+                        if key.code == KeyCode::Enter && shift_or_bare {
                             return Keyed::File;
                         }
-                        handle_review_scroll_key(review, key, bare, control);
+                        handle_review_scroll_key(review, key, shift_or_bare, control);
                         Keyed::Nothing
                     }
                 }
             }
             Stage::FollowUp(modal) => {
-                if key.code == KeyCode::Esc && bare {
+                if key.code == KeyCode::Esc && shift_or_bare {
                     return Keyed::Close;
                 }
-                if key.code == KeyCode::Enter && bare {
+                if key.code == KeyCode::Enter && shift_or_bare {
                     return Keyed::File;
                 }
-                handle_review_scroll_key(&mut modal.review, key, bare, control);
+                handle_review_scroll_key(&mut modal.review, key, shift_or_bare, control);
                 Keyed::Nothing
             }
         }
@@ -985,17 +1030,15 @@ impl Issue {
 
     pub fn paste(&mut self, text: &str) {
         match &mut self.stage {
-            Stage::Listing { .. } => self.typed.push_str(&plain(text)),
+            Stage::Listing { .. } => {}
             Stage::Found(found) => match &mut found.step {
-                FoundStep::Picking => self.typed.push_str(&plain(text)),
-                FoundStep::Typing { error } => {
-                    *error = None;
-                    self.typed.push_str(&plain(text));
-                }
-                FoundStep::Writing { .. } | FoundStep::Review(_) => {}
+                FoundStep::Picking => {}
+                step @ FoundStep::Typing { .. } => *step = FoundStep::typing(None),
+                FoundStep::Writing { .. } | FoundStep::Review(_) => return,
             },
-            Stage::Nowhere(_) | Stage::FollowUp(_) => {}
+            Stage::Nowhere(_) | Stage::FollowUp(_) => return,
         }
+        self.typed.insert_str(&plain(text));
     }
 
     pub fn dictated(&mut self, text: &str) {
@@ -1003,15 +1046,11 @@ impl Issue {
             return;
         }
         if let Stage::Found(found) = &mut self.stage
-            && let FoundStep::Typing { error } = &mut found.step
+            && let step @ FoundStep::Typing { .. } = &mut found.step
         {
-            *error = None;
+            *step = FoundStep::typing(None);
         }
-        let text = plain(text);
-        if !self.typed.is_empty() && !self.typed.ends_with(' ') && !text.is_empty() {
-            self.typed.push(' ');
-        }
-        self.typed.push_str(&text);
+        self.typed.insert_dictated(&plain(text));
     }
 
     pub fn start_draft(&mut self) -> Option<Drafting> {
@@ -1027,7 +1066,7 @@ impl Issue {
         else {
             return None;
         };
-        let words = Said::new(self.typed.trim().to_owned())?;
+        let words = Said::new(self.typed.as_str().trim().to_owned())?;
         let filing = Filing::new(
             self.repository.dir.clone(),
             remotes.selected().clone(),
@@ -1139,11 +1178,11 @@ impl Issue {
         let machine = &self.repository.on;
         let repository_name = &self.repository.name;
         let harness = self.harness;
-        let typed = &self.typed;
+        let typed = self.typed.as_str();
         let append_typed_dim = |body: &mut Vec<Line<'static>>| {
             if !typed.is_empty() {
                 body.push(Line::default());
-                body.extend(menu::wrap(&format!("› {typed}"), inner, dim));
+                body.extend(menu::wrap(&format!("{PROMPT}{typed}"), inner, dim));
             }
         };
         let keys: Vec<(Hint, &'static str)> = match &mut self.stage {
@@ -1220,7 +1259,10 @@ impl Issue {
                             (Hint::Esc, "Close"),
                         ]
                     }
-                    FoundStep::Typing { error } => {
+                    FoundStep::Typing {
+                        error,
+                        confirm_discard,
+                    } => {
                         let on = remotes.selected();
                         let multiple = remotes.multiple();
                         let header = target_header(machine, gh_user.as_ref(), on, inner);
@@ -1234,22 +1276,31 @@ impl Issue {
                             body.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
                         }
                         body.push(Line::default());
-                        let typing = format!("› {typed}");
-                        let wrapped = menu::wrap(&typing, inner, Style::new().fg(ACCENT));
-                        let (_, col) = crate::cursor::wrapped_end(&wrapped);
-                        body.extend(wrapped);
-                        let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
+                        let prompt_start = body.len();
+                        let typing = format!("{PROMPT}{typed}");
+                        body.extend(menu::wrap(&typing, inner, Style::new().fg(ACCENT)));
+                        let caret = self.typed.caret(PROMPT, inner);
+                        let caret_row = prompt_start + caret.row;
+                        body.truncate(caret_row + content_room.saturating_sub(header.len()));
+                        let (drawn_header, drawn_body, drained) =
+                            fit_tail(header, body, content_room);
+                        let cursor_row = drawn_header.len() + caret_row.saturating_sub(drained);
                         lines.extend(drawn_header);
                         lines.extend(drawn_body);
                         if !lines.is_empty() {
-                            text_cursor = Some((lines.len() - 1, col));
+                            text_cursor = Some((cursor_row.min(lines.len() - 1), caret.column));
                         }
-                        let mut keys = vec![(Hint::Enter, "Draft"), (Hint::Alt('r'), "Dictate")];
-                        if multiple {
-                            keys.push((Hint::Tab, "Remote"));
+                        if *confirm_discard {
+                            vec![(Hint::Esc, "Press again to discard")]
+                        } else {
+                            let mut keys =
+                                vec![(Hint::Enter, "Draft"), (Hint::Alt('r'), "Dictate")];
+                            if multiple {
+                                keys.push((Hint::Tab, "Remote"));
+                            }
+                            keys.push((Hint::Esc, "Close"));
+                            keys
                         }
-                        keys.push((Hint::Esc, "Close"));
-                        keys
                     }
                     FoundStep::Writing { .. } => {
                         let on = remotes.selected();
@@ -1637,7 +1688,7 @@ mod tests {
         assert_eq!(issue.key(&key(KeyCode::Backspace)), Keyed::Nothing);
         issue.paste("that\n is\x1b[31m");
         issue.dictated("too red.");
-        assert_eq!(issue.typed, "a red button that is [31m too red.");
+        assert_eq!(issue.typed.as_str(), "a red button that is [31m too red.");
         let line_back = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         assert_eq!(issue.key(&line_back), Keyed::Nothing);
         issue.dictated("A red button.");
@@ -1716,7 +1767,7 @@ mod tests {
         );
 
         assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
-        assert_eq!(issue.typed, "A red button.");
+        assert_eq!(issue.typed.as_str(), "A red button.");
         assert!(issue.ready());
 
         assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Draft);
@@ -1745,13 +1796,13 @@ mod tests {
             Keyed::CancelDraft(first.attempt())
         );
         assert!(!issue.writing());
-        assert_eq!(issue.typed, "keep these words");
+        assert_eq!(issue.typed.as_str(), "keep these words");
         assert!(!issue.drafted(first.attempt(), Ok(sample_draft())));
 
         let second = issue.start_draft().unwrap();
         assert!(issue.drafted(second.attempt(), Err("claude failed: offline".to_owned())));
         assert!(!issue.writing());
-        assert_eq!(issue.typed, "keep these words");
+        assert_eq!(issue.typed.as_str(), "keep these words");
         let lines = shown(&mut issue, 54, 11);
         assert!(
             lines
@@ -1852,7 +1903,7 @@ mod tests {
         assert_eq!(issue.picked(), None);
         typed(&mut issue, "1");
         assert_eq!(issue.picked(), Some(&github("cashubtc/lune")));
-        assert_eq!(issue.typed, "red");
+        assert_eq!(issue.typed.as_str(), "red");
         assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Draft);
     }
 
@@ -1956,7 +2007,7 @@ mod tests {
     }
 
     fn typed_in(issue: &Issue) -> &str {
-        &issue.typed
+        issue.typed.as_str()
     }
 
     #[test]
@@ -2263,5 +2314,170 @@ mod tests {
         assert_eq!(buffer[(1, inactive_y)].bg, moonlight::LIFTED);
 
         moonlight::assert_buffer_contrast(&buffer, "issue remote picker wrapped");
+    }
+
+    #[test]
+    fn cursor_editing_paste_dictation_and_wrapped_cursor_placement() {
+        let mut issue = Issue::new(
+            IssueId::of(1),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            &Kept::default(),
+        );
+        issue.listed(Ok(listed(fork(), None)));
+        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        typed(&mut issue, "café bug");
+
+        let area = Rect::new(0, 0, 50, 14);
+        let cursor_at = |issue: &mut Issue| {
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = issue.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            cursor.expect("typing reports hardware cursor")
+        };
+        let end_cursor = cursor_at(&mut issue);
+
+        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+        let left_cursor = cursor_at(&mut issue);
+        assert_eq!(left_cursor.position.y, end_cursor.position.y);
+        assert_eq!(left_cursor.position.x, end_cursor.position.x - 3);
+
+        issue.paste("red");
+        assert_eq!(issue.key(&key(KeyCode::Char(' '))), Keyed::Nothing);
+        assert_eq!(issue.typed.as_str(), "café red bug");
+
+        assert_eq!(issue.key(&key(KeyCode::Home)), Keyed::Nothing);
+        let home_cursor = cursor_at(&mut issue);
+        assert_eq!(home_cursor.position.y, end_cursor.position.y);
+        assert_eq!(home_cursor.position.x, end_cursor.position.x - 8);
+
+        issue.dictated("fix");
+        assert_eq!(issue.typed.as_str(), "fix café red bug");
+
+        assert_eq!(issue.key(&key(KeyCode::End)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(issue.typed.as_str(), "fix café red ");
+        assert_eq!(
+            issue.key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(issue.key(&key(KeyCode::Delete)), Keyed::Nothing);
+        assert_eq!(issue.typed.as_str(), "ix café red ");
+        assert_eq!(
+            issue.key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(issue.typed.as_str(), "");
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_character_where_the_prompt_overflows() {
+        let mut issue = open(
+            1,
+            &repository(Machine::Local),
+            &Kept::default(),
+            fork()[..1].to_vec(),
+        );
+        let words: Vec<String> = (0..160).map(|at| format!("w{at}")).collect();
+        let text = words.join(" ");
+        issue.paste(&text);
+        let area = Rect::new(0, 0, 40, 12);
+        for (at, expected) in text.char_indices().rev() {
+            assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = issue.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let cursor = cursor.expect("typing reports hardware cursor");
+            if expected != ' ' {
+                assert_eq!(
+                    buffer[cursor.position].symbol(),
+                    expected.to_string(),
+                    "at {at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_esc_asks_before_it_discards_and_shift_esc_does_as_esc() {
+        let held = KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let mut issue = open(
+            1,
+            &repository(Machine::Local),
+            &Kept::default(),
+            fork()[..1].to_vec(),
+        );
+        typed(&mut issue, "draft");
+        assert_eq!(issue.key(&held), Keyed::Nothing);
+        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(issue.key(&held), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)),
+            Keyed::Close
+        );
+    }
+
+    #[test]
+    fn esc_discard_guard_requires_second_esc_for_non_empty_draft() {
+        let mut empty = Issue::new(
+            IssueId::of(1),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            &Kept::default(),
+        );
+        empty.listed(Ok(listed(fork(), None)));
+        assert_eq!(empty.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(empty.key(&key(KeyCode::Esc)), Keyed::Close);
+
+        let mut issue = Issue::new(
+            IssueId::of(2),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            &Kept::default(),
+        );
+        issue.listed(Ok(listed(fork(), None)));
+        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        typed(&mut issue, "draft");
+        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        let armed = shown(&mut issue, 50, 12);
+        assert!(
+            armed
+                .iter()
+                .any(|line| line.contains("Press again to discard")),
+            "footer hint should ask for second Esc: {armed:#?}"
+        );
+
+        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+        let disarmed = shown(&mut issue, 50, 12);
+        assert!(
+            !disarmed
+                .iter()
+                .any(|line| line.contains("Press again to discard")),
+            "another key disarms confirmation: {disarmed:#?}"
+        );
+
+        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Close);
+
+        let mut ctrl_c = Issue::new(
+            IssueId::of(3),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            &Kept::default(),
+        );
+        ctrl_c.listed(Ok(listed(fork(), None)));
+        assert_eq!(ctrl_c.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        typed(&mut ctrl_c, "draft");
+        assert_eq!(
+            ctrl_c.key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Keyed::Close
+        );
     }
 }
