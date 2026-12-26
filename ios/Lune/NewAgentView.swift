@@ -14,11 +14,7 @@ struct NewAgentView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var harness = Harness.claudeCode
-    @State private var model = ""
-    @State private var effort = ""
-    @State private var permissionMode: PermissionMode?
-    @State private var launchOptionCache = NewAgentLaunchOptionCache()
+    @State private var launchChoices = NewAgentLaunchChoices()
     @State private var branch = ""
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
@@ -107,7 +103,7 @@ struct NewAgentView: View {
     private func formSections(launchState: NewAgentLaunchState) -> some View {
         Group {
             Section {
-                HarnessPicker(selection: $harness)
+                HarnessPicker(selection: $launchChoices.harness)
                     .pickerStyle(.menu)
             }
             launchOptionsSection
@@ -119,10 +115,13 @@ struct NewAgentView: View {
             }
             Section("What the agent does") {
                 HStack(alignment: .bottom, spacing: 8) {
-                    TextField("Message \(harness.title)", text: $outbox.typed, axis: .vertical)
-                        .lineLimit(3...10)
-                        .focused($focusedField, equals: .prompt)
-                        .opacity(outbox.locked ? 0.5 : 1)
+                    TextField(
+                        "Message \(launchChoices.harness.title)", text: $outbox.typed,
+                        axis: .vertical
+                    )
+                    .lineLimit(3...10)
+                    .focused($focusedField, equals: .prompt)
+                    .opacity(outbox.locked ? 0.5 : 1)
                     DictationButton(
                         dictation: dictation, outbox: outbox, enabled: launchState.canDictate,
                         start: startDictation)
@@ -132,38 +131,28 @@ struct NewAgentView: View {
             }
         }
         .disabled(outbox.locked)
-        .onChange(of: harness) { _, nextHarness in
-            model = ""
-            launchOptionCache.update(harness: nextHarness, permissionMode: permissionMode)
-            if !effort.isEmpty && !launchOptionCache.effortLevels.contains(effort) {
-                effort = ""
-            }
-        }
-        .onChange(of: permissionMode) { _, nextPermissionMode in
-            launchOptionCache.update(harness: harness, permissionMode: nextPermissionMode)
-        }
     }
 
     private var launchOptionsSection: some View {
         Section("Launch options") {
-            PromptedTextField("Model", text: $model, prompt: "default")
+            PromptedTextField("Model", text: $launchChoices.model, prompt: "default")
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($focusedField, equals: .model)
-            Picker("Reasoning effort", selection: $effort) {
+            Picker("Reasoning effort", selection: $launchChoices.effort) {
                 Text("Default").tag("")
-                ForEach(launchOptionCache.effortLevels, id: \.self) { level in
+                ForEach(launchChoices.effortLevels, id: \.self) { level in
                     Text(level).tag(level)
                 }
             }
-            Picker("Permission mode", selection: $permissionMode) {
+            Picker("Permission mode", selection: $launchChoices.permissionMode) {
                 Text("Default").tag(PermissionMode?.none)
                 Text("Supervised").tag(PermissionMode?.some(.supervised))
                 Text("Auto-accept edits").tag(PermissionMode?.some(.autoAcceptEdits))
                 Text("Auto").tag(PermissionMode?.some(.auto))
                 Text("Full access").tag(PermissionMode?.some(.fullAccess))
             }
-            if let notice = launchOptionCache.permissionNotice {
+            if let notice = launchChoices.permissionNotice {
                 Text(notice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -195,7 +184,7 @@ struct NewAgentView: View {
         }
         Section("Details") {
             if landed.startedAgent {
-                LabeledContent("Agent", value: harness.title)
+                LabeledContent("Agent", value: launchChoices.harness.title)
             }
             if let prompt = sentPrompt {
                 VStack(alignment: .leading, spacing: 4) {
@@ -363,9 +352,10 @@ extension NewAgentView {
     }
 
     private var selectedLaunchOptions: LaunchOptions? {
-        let trimmedModel = model.trimmingCharacters(in: .whitespaces)
+        let trimmedModel = launchChoices.model.trimmingCharacters(in: .whitespaces)
         let selectedModel = trimmedModel.isEmpty ? nil : trimmedModel
-        let selectedEffort = effort.isEmpty ? nil : effort
+        let selectedEffort = launchChoices.effort.isEmpty ? nil : launchChoices.effort
+        let permissionMode = launchChoices.permissionMode
         if selectedModel == nil && selectedEffort == nil && permissionMode == nil {
             return nil
         }
@@ -385,7 +375,8 @@ extension NewAgentView {
         let options = selectedLaunchOptions
         let going: (String) async throws -> Void = { words in
             let made = try await luned.newAgent(
-                on: machine, project: project.tag.id, branch: branch, harness: harness,
+                on: machine, project: project.tag.id, branch: branch,
+                harness: launchChoices.harness,
                 words: words, launchOptions: options
             )
             if case .found = made {

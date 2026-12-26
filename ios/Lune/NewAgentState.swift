@@ -45,54 +45,37 @@ enum NewAgentReach: Equatable {
         case .unreached, nil: self = .offline
         }
     }
-
-    init(_ machine: Machine?) {
-        self.init(machine.map(MachineReach.init))
-    }
 }
 
-struct NewAgentLaunchOptionCache {
-    private(set) var harness: Harness
-    private(set) var permissionMode: PermissionMode?
+struct NewAgentLaunchChoices {
+    var harness = Harness.claudeCode {
+        didSet {
+            guard harness != oldValue else { return }
+            effortLevels = LunePhone.effortLevels(harness: harness)
+            permissionNotice = notice()
+            model = ""
+            if !effortLevels.contains(effort) {
+                effort = ""
+            }
+        }
+    }
+    var permissionMode: PermissionMode? {
+        didSet {
+            guard permissionMode != oldValue else { return }
+            permissionNotice = notice()
+        }
+    }
+    var model = ""
+    var effort = ""
     private(set) var effortLevels: [String]
     private(set) var permissionNotice: String?
-    private let loadEffortLevels: (Harness) -> [String]
-    private let loadPermissionNotice: (Harness, PermissionMode) -> String?
 
-    init(
-        harness: Harness = .claudeCode,
-        permissionMode: PermissionMode? = nil,
-        loadEffortLevels: @escaping (Harness) -> [String] = { LunePhone.effortLevels(harness: $0) },
-        loadPermissionNotice: @escaping (Harness, PermissionMode) -> String? = {
-            LunePhone.permissionNotice(harness: $0, mode: $1)
-        }
-    ) {
-        self.harness = harness
-        self.permissionMode = permissionMode
-        self.loadEffortLevels = loadEffortLevels
-        self.loadPermissionNotice = loadPermissionNotice
-        self.effortLevels = loadEffortLevels(harness)
-        self.permissionNotice = permissionMode.flatMap { loadPermissionNotice(harness, $0) }
+    init() {
+        effortLevels = LunePhone.effortLevels(harness: harness)
     }
 
-    mutating func update(
-        harness nextHarness: Harness,
-        permissionMode nextPermissionMode: PermissionMode?
-    ) {
-        let harnessChanged = nextHarness != harness
-        let modeChanged = nextPermissionMode != permissionMode
-        guard harnessChanged || modeChanged else { return }
-
-        if harnessChanged {
-            harness = nextHarness
-            effortLevels = loadEffortLevels(nextHarness)
-        }
-        if modeChanged {
-            permissionMode = nextPermissionMode
-        }
-        permissionNotice = nextPermissionMode.flatMap {
-            loadPermissionNotice(nextHarness, $0)
-        }
+    private func notice() -> String? {
+        permissionMode.flatMap { LunePhone.permissionNotice(harness: harness, mode: $0) }
     }
 }
 

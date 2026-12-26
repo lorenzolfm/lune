@@ -21,27 +21,13 @@ nonisolated private func targetMachineState(
 @MainActor
 struct NewAgentStateTests {
     @Test func reachTellsReachingFromOfflineAndCountsAMissingMachineAsOffline() {
-        let offline = targetMachineState(
-            reached: .unreached(why: Explained("offline"), since: nil))
-
-        #expect(NewAgentReach(targetMachineState(reached: .reached)) == .reached)
-        #expect(NewAgentReach(targetMachineState(reached: .reaching)) == .reaching)
-        #expect(NewAgentReach(offline) == .offline)
-        #expect(NewAgentReach(Machine?.none) == .offline)
-    }
-
-    @Test func reachFromMachineReachMatchesReachFromMachine() {
-        let cases: [Machine?] = [
-            targetMachineState(reached: .reached),
-            targetMachineState(reached: .reaching),
-            targetMachineState(reached: .unreached(why: Explained("offline"), since: nil)),
-            nil,
-        ]
-
-        for machine in cases {
-            let reach = machine.map(MachineReach.init)
-            #expect(NewAgentReach(reach) == NewAgentReach(machine))
+        func reach(_ reached: Reached) -> NewAgentReach {
+            NewAgentReach(MachineReach(targetMachineState(reached: reached)))
         }
+        #expect(reach(.reached) == .reached)
+        #expect(reach(.reaching) == .reaching)
+        #expect(reach(.unreached(why: Explained("offline"), since: nil)) == .offline)
+        #expect(NewAgentReach(nil) == .offline)
     }
 
     @Test func launchStateBlocksStartRetryAndDictationWhileReachingOrOffline() {
@@ -228,54 +214,49 @@ struct NewAgentStateTests {
 
 @MainActor
 struct NewAgentLaunchOptionAndObservationTests {
-    @Test func launchOptionCacheRefreshesOnlyWhenHarnessOrPermissionModeChanges() {
-        var effortCalls: [Harness] = []
-        var noticeCalls: [(Harness, PermissionMode)] = []
-        var cache = NewAgentLaunchOptionCache(
-            harness: .claudeCode,
-            permissionMode: nil,
-            loadEffortLevels: { harness in
-                effortCalls.append(harness)
-                return harness == .claudeCode ? ["low", "high"] : ["minimal", "medium"]
-            },
-            loadPermissionNotice: { harness, mode in
-                noticeCalls.append((harness, mode))
-                return "\(harness)-\(mode)"
-            }
-        )
+    @Test func changingTheHarnessClearsTheModelAndOnlyAnEffortItDoesNotSupport() {
+        var choices = NewAgentLaunchChoices()
+        #expect(choices.effortLevels == effortLevels(harness: .claudeCode))
 
-        #expect(effortCalls == [.claudeCode])
-        #expect(noticeCalls.isEmpty)
-        #expect(cache.effortLevels == ["low", "high"])
-        #expect(cache.permissionNotice == nil)
+        choices.harness = .codex
+        #expect(choices.effortLevels == effortLevels(harness: .codex))
+        choices.model = "some-model"
+        choices.effort = "ultra"
 
-        cache.update(harness: .claudeCode, permissionMode: nil)
-        #expect(effortCalls == [.claudeCode])
-        #expect(noticeCalls.isEmpty)
+        choices.harness = .codex
+        #expect(choices.model == "some-model")
+        #expect(choices.effort == "ultra")
 
-        cache.update(harness: .claudeCode, permissionMode: .auto)
-        #expect(effortCalls == [.claudeCode])
-        #expect(noticeCalls.count == 1)
-        #expect(noticeCalls[0].0 == .claudeCode)
-        #expect(noticeCalls[0].1 == .auto)
-        #expect(cache.permissionNotice == "\(Harness.claudeCode)-\(PermissionMode.auto)")
+        choices.harness = .claudeCode
+        #expect(choices.effortLevels == effortLevels(harness: .claudeCode))
+        #expect(choices.model.isEmpty)
+        #expect(choices.effort.isEmpty)
 
-        cache.update(harness: .claudeCode, permissionMode: .auto)
-        #expect(effortCalls == [.claudeCode])
-        #expect(noticeCalls.count == 1)
+        choices.effort = "high"
+        choices.harness = .pi
+        #expect(choices.effort == "high")
+    }
 
-        cache.update(harness: .codex, permissionMode: .auto)
-        #expect(effortCalls == [.claudeCode, .codex])
-        #expect(noticeCalls.count == 2)
-        #expect(noticeCalls[1].0 == .codex)
-        #expect(noticeCalls[1].1 == .auto)
-        #expect(cache.effortLevels == ["minimal", "medium"])
-        #expect(cache.permissionNotice == "\(Harness.codex)-\(PermissionMode.auto)")
+    @Test func thePermissionNoticeFollowsTheHarnessAndTheMode() throws {
+        let supervisedPi = try #require(permissionNotice(harness: .pi, mode: .supervised))
+        let supervisedAgy = try #require(permissionNotice(harness: .antigravity, mode: .supervised))
+        #expect(supervisedPi != supervisedAgy)
 
-        cache.update(harness: .codex, permissionMode: nil)
-        #expect(effortCalls == [.claudeCode, .codex])
-        #expect(noticeCalls.count == 2)
-        #expect(cache.permissionNotice == nil)
+        var choices = NewAgentLaunchChoices()
+        #expect(choices.permissionNotice == nil)
+
+        choices.permissionMode = .supervised
+        #expect(choices.permissionNotice == nil)
+        choices.harness = .pi
+        #expect(choices.permissionNotice == supervisedPi)
+        choices.harness = .antigravity
+        #expect(choices.permissionNotice == supervisedAgy)
+        choices.permissionMode = .fullAccess
+        #expect(choices.permissionNotice == nil)
+        choices.permissionMode = .supervised
+        #expect(choices.permissionNotice == supervisedAgy)
+        choices.permissionMode = nil
+        #expect(choices.permissionNotice == nil)
     }
 
     @Test func machineReachesDoesNotWakeOnUnrelatedModelUpdates() async throws {
