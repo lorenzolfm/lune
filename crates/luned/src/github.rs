@@ -2196,6 +2196,12 @@ impl Rests {
     pub const fn streamed(self) -> Duration {
         self.streamed
     }
+
+    fn after_failures(self, failed: u32) -> Duration {
+        assert!(failed > 0);
+        let doubled = 2_u32.saturating_pow(failed - 1);
+        self.pending.saturating_mul(doubled).min(self.settled)
+    }
 }
 
 const HEAD_SETTLES: Duration = Duration::from_mins(1);
@@ -2409,6 +2415,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
     let settling = said.as_ref().is_some_and(|said| said.settling);
     let rest = match rested {
         _ if moved || settling => rests.pending(),
+        _ if !pending && failed > 0 => rests.after_failures(failed),
         _ if !pending => rests.settled(),
         Some(rested) if !new => rested
             .saturating_mul(2)
@@ -2653,7 +2660,7 @@ pub fn follow(
             let mut nudged: HashMap<Branch, Instant> = HashMap::new();
             let forks = Arc::new(Forks::default());
             let mut troubles = Troubles::default();
-            let mut locations = Locations::new(rests.settled());
+            let mut locations = Locations::new(rests.pending());
             loop {
                 let Some(branches) = core::ask(&core, core::Command::Branches) else {
                     return;
@@ -3696,6 +3703,24 @@ mod tests {
         assert_eq!(heard.rest, rests.settled());
         let moved = answered(Some(heard), Ok(Answer::Moved), rests);
         assert_eq!((moved.found(), moved.rest), (Some(open), rests.pending()));
+    }
+
+    #[test]
+    fn an_ask_that_fails_is_made_again_soon_and_then_ever_less_often() {
+        let secs = Duration::from_secs;
+        let rests = Rests::try_new(secs(15), secs(120), secs(600)).unwrap();
+        let failed = || Err("git did not answer".to_owned());
+        let stayed = || Ok(Answer::Stayed(None));
+        let mut asked = answered(None, stayed(), rests);
+        assert_eq!(asked.rest, rests.settled());
+        for rest in [15, 30, 60, 120, 120] {
+            asked = answered(Some(asked), failed(), rests);
+            assert_eq!(asked.rest, secs(rest));
+        }
+        let heard = answered(Some(asked), stayed(), rests);
+        assert_eq!((heard.failed, heard.rest), (0, rests.settled()));
+        assert_eq!(answered(None, failed(), rests).rest, rests.pending());
+        assert_eq!(rests.after_failures(u32::MAX), rests.settled());
     }
 
     #[test]
