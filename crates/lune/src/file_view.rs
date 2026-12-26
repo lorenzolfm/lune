@@ -1,4 +1,5 @@
 use std::env;
+use std::sync::OnceLock;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -105,14 +106,21 @@ impl FileSearch {
 #[derive(Clone, Debug)]
 struct CodeLine {
     text: String,
-    tokens: Vec<TokenSpan>,
+    tokens: OnceLock<Vec<TokenSpan>>,
 }
 
 impl CodeLine {
-    fn of(raw: &str, language: Language) -> Self {
-        let text = sanitize_line(raw);
-        let tokens = highlight_line(&text, language);
-        Self { text, tokens }
+    fn of(raw: &str) -> Self {
+        Self {
+            text: sanitize_line(raw),
+            tokens: OnceLock::new(),
+        }
+    }
+
+    fn tokens(&self, language: Language) -> &[TokenSpan] {
+        self.tokens
+            .get_or_init(|| highlight_line(&self.text, language))
+            .as_slice()
     }
 }
 
@@ -130,10 +138,7 @@ struct FileText {
 impl FileText {
     fn new(path: &RelativePath, content: &str, cut_from: Option<u64>) -> Self {
         let language = Language::from_path(path.as_str());
-        let lines = content
-            .lines()
-            .map(|raw| CodeLine::of(raw, language))
-            .collect();
+        let lines = content.lines().map(CodeLine::of).collect();
         Self {
             language,
             lines,
@@ -314,7 +319,7 @@ impl FileText {
                 number = number.bg(backdrop);
             }
             let mut spans = vec![Span::styled(format!("{:>digits$}  ", index + 1), number)];
-            spans.extend(highlighted_spans(line, backdrop, &needle));
+            spans.extend(highlighted_spans(line, self.language, backdrop, &needle));
             draw_spans(buffer, area, y, &spans);
         }
 
@@ -570,8 +575,14 @@ const fn language_label(language: Language) -> &'static str {
     }
 }
 
-fn highlighted_spans(line: &CodeLine, bg: Option<Color>, needle: &str) -> Vec<Span<'static>> {
-    let CodeLine { text: line, tokens } = line;
+fn highlighted_spans(
+    line: &CodeLine,
+    language: Language,
+    bg: Option<Color>,
+    needle: &str,
+) -> Vec<Span<'static>> {
+    let tokens = line.tokens(language);
+    let line = line.text.as_str();
     let mut spans = Vec::new();
     let mut pos = 0usize;
     let query_hit = (!needle.is_empty())
@@ -668,7 +679,7 @@ pub fn highlight_snippet(
     content
         .lines()
         .take(max_lines)
-        .map(|raw| Line::from(highlighted_spans(&CodeLine::of(raw, language), None, "")))
+        .map(|raw| Line::from(highlighted_spans(&CodeLine::of(raw), language, None, "")))
         .collect()
 }
 
@@ -711,13 +722,16 @@ mod tests {
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use lune_diff::highlight::{Language, highlight_line};
     use lune_protocol::diff::RelativePath;
     use luned::files::{FileBody, ReadFileContent};
     use luned::keys::SingleKeyShortcuts::{self, Alt, Disabled, Enabled};
     use ratatui::buffer::Buffer;
     use ratatui::layout::{Position, Rect};
 
-    use super::{FileAction, FilePane, editor_argv_for, highlight_snippet, tab_label};
+    use super::{
+        FileAction, FilePane, FilePaneState, editor_argv_for, highlight_snippet, tab_label,
+    };
 
     const MAIN: &str = "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n";
 
@@ -926,5 +940,51 @@ mod tests {
         let content = "fn a() {}\nfn b() {}\nfn c() {}\n";
         let lines = highlight_snippet(&relative("foo.rs"), content, 2);
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn syntax_tokens_are_cached_lazily_only_for_drawn_lines() {
+        let content = (0..20)
+            .map(|index| format!("fn line_{index}() -> usize {{ {index} }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut pane = pane_of("src/lib.rs", text(&content));
+
+        let cached_indices = |pane: &FilePane| -> Vec<usize> {
+            let FilePaneState::Text(text) = &pane.state else {
+                panic!("expected text state");
+            };
+            text.lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| line.tokens.get().is_some().then_some(index))
+                .collect()
+        };
+
+        assert_eq!(cached_indices(&pane), Vec::<usize>::new());
+
+        drawn(&mut pane, 60, 0, Enabled);
+        assert_eq!(cached_indices(&pane), Vec::<usize>::new());
+
+        drawn(&mut pane, 60, 5, Enabled);
+        assert_eq!(cached_indices(&pane), vec![0, 1, 2]);
+
+        let cloned = pane.clone();
+        assert_eq!(cached_indices(&cloned), vec![0, 1, 2]);
+
+        press(&mut pane, KeyCode::Char('G'), KeyModifiers::NONE, Enabled);
+        drawn(&mut pane, 60, 5, Enabled);
+        assert_eq!(cached_indices(&pane), vec![0, 1, 2, 17, 18, 19]);
+
+        let FilePaneState::Text(text) = &pane.state else {
+            panic!("expected text state");
+        };
+        for index in [0, 1, 2, 17, 18, 19] {
+            let line = &text.lines[index];
+            assert_eq!(
+                line.tokens.get().map(Vec::as_slice),
+                Some(highlight_line(&line.text, Language::Rust).as_slice())
+            );
+        }
     }
 }
