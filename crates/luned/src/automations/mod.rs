@@ -2,7 +2,7 @@ pub mod runner;
 pub mod schedule;
 pub mod store;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
@@ -193,7 +193,7 @@ struct Actor {
     core: SyncSender<core::Command>,
     self_tx: SyncSender<Command>,
     store: AutomationStore,
-    in_flight: HashSet<String>,
+    in_flight: BTreeMap<String, StoredRun>,
     next_seq: u64,
     summaries_dirty: bool,
     troubles: Troubles,
@@ -210,7 +210,7 @@ impl Actor {
             core,
             self_tx,
             store,
-            in_flight: HashSet::new(),
+            in_flight: BTreeMap::new(),
             next_seq,
             summaries_dirty: true,
             troubles: Troubles::default(),
@@ -274,7 +274,7 @@ impl Actor {
                 self.finish_run(*outcome);
             }
             Command::RunAborted { job_id } => {
-                if self.in_flight.remove(&job_id) {
+                if self.in_flight.remove(&job_id).is_some() {
                     self.push_summaries();
                 }
             }
@@ -391,7 +391,7 @@ impl Actor {
             .store
             .jobs()
             .values()
-            .map(|job| job.to_api_with_running(self.in_flight.contains(&job.id)))
+            .map(|job| job.to_api_with_running(self.in_flight.contains_key(&job.id)))
             .collect();
         jobs.sort_by(|a, b| a.name.cmp(&b.name));
         api::ListAutomationsResponse { jobs }
@@ -402,22 +402,17 @@ impl Actor {
         let job = self.store.jobs().get(&id).ok_or_else(|| {
             AutomationError::Precondition(format!("automation `{target}` not found"))
         })?;
-        let (recent_runs, total_runs) = self.store.runs_for(&id).map_or_else(
-            || (Vec::new(), 0),
-            |runs| {
-                let total = u32::try_from(runs.len()).unwrap_or(u32::MAX);
-                let recent = runs
-                    .iter()
-                    .take(SHOW_RECENT_RUNS_MAX)
-                    .map(|run| run.to_api(&job.timezone))
-                    .collect();
-                (recent, total)
-            },
-        );
+        let recent_runs = self
+            .runs_of([job])
+            .into_iter()
+            .take(SHOW_RECENT_RUNS_MAX)
+            .map(|(job, run)| run.to_api(&job.timezone))
+            .collect();
+        let stored_runs = self.store.runs_for(&id).map_or(0, VecDeque::len);
         Ok(api::ShowAutomationResponse {
-            job: Some(job.to_api_with_running(self.in_flight.contains(&id))),
+            job: Some(job.to_api_with_running(self.in_flight.contains_key(&id))),
             recent_runs,
-            total_runs: Some(total_runs),
+            total_runs: Some(u32::try_from(stored_runs).unwrap_or(u32::MAX)),
         })
     }
 
@@ -556,7 +551,7 @@ impl Actor {
             if job.paused { "paused" } else { "updated" },
         );
         Ok(api::UpdateAutomationResponse {
-            job: Some(job.to_api_with_running(self.in_flight.contains(&job.id))),
+            job: Some(job.to_api_with_running(self.in_flight.contains_key(&job.id))),
         })
     }
 
@@ -588,7 +583,7 @@ impl Actor {
         spawn_async: bool,
     ) -> Result<api::RunAutomationNowResponse, AutomationError> {
         let id = self.resolve_job_id(target)?;
-        if self.in_flight.contains(&id) {
+        if self.in_flight.contains_key(&id) {
             return Err(AutomationError::Precondition(format!(
                 "automation `{target}` is already running"
             )));
@@ -597,20 +592,10 @@ impl Actor {
             AutomationError::Precondition(format!("automation `{target}` not found"))
         })?;
         let run_id = self.next_run_id(time_to_millis(now));
-        let running = StoredRun {
-            id: run_id.clone(),
-            job_id: job.id.clone(),
-            job_name: job.name.clone(),
-            trigger: RunTrigger::Manual,
-            status: RunStatus::Running,
-            started_at_millis: time_to_millis(now),
-            finished_at_millis: None,
-            summary: None,
-            error: None,
-            precheck_exit_code: None,
-        };
         if spawn_async {
-            self.in_flight.insert(job.id.clone());
+            let running = running(&job, RunTrigger::Manual, run_id.clone(), now);
+            let run = running.to_api(&job.timezone);
+            self.in_flight.insert(job.id.clone(), running);
             self.push_summaries();
             note_event(
                 Kind::AutomationRunStarted,
@@ -621,7 +606,7 @@ impl Actor {
             self.spawn_execution(job.clone(), RunTrigger::Manual, run_id, now);
             Ok(api::RunAutomationNowResponse {
                 job: Some(job.to_api_with_running(true)),
-                run: Some(running.to_api(&job.timezone)),
+                run: Some(run),
             })
         } else {
             note_event(
@@ -681,8 +666,11 @@ impl Actor {
         jobs: impl IntoIterator<Item = &'a StoredJob>,
     ) -> Vec<(&'a StoredJob, &'a StoredRun)> {
         jobs.into_iter()
-            .filter_map(|job| Some((job, self.store.runs_for(&job.id)?)))
-            .flat_map(|(job, runs)| runs.iter().map(move |run| (job, run)))
+            .flat_map(|job| {
+                let ended = self.store.runs_for(&job.id).into_iter().flatten();
+                let runs = self.in_flight.get(&job.id).into_iter().chain(ended);
+                runs.map(move |run| (job, run))
+            })
             .collect()
     }
 
@@ -698,7 +686,7 @@ impl Actor {
         let now_millis = time_to_millis(now);
 
         for id in ids {
-            if self.in_flight.contains(&id) {
+            if self.in_flight.contains_key(&id) {
                 continue;
             }
             let Some(job) = self.store.jobs().get(&id).cloned() else {
@@ -782,7 +770,8 @@ impl Actor {
                 RunTrigger::Scheduled.as_str(),
             );
             if spawn_async {
-                self.in_flight.insert(job.id.clone());
+                let running = running(&job, RunTrigger::Scheduled, run_id.clone(), now);
+                self.in_flight.insert(job.id.clone(), running);
                 self.spawn_execution(job, RunTrigger::Scheduled, run_id, now);
             } else {
                 let outcome = runner::execute_job(&job, RunTrigger::Scheduled, run_id, now);
@@ -820,7 +809,7 @@ impl Actor {
     fn finish_run(&mut self, outcome: RunOutcome) {
         let job_id = outcome.run.job_id.clone();
         self.in_flight.remove(&job_id);
-        assert!(!self.in_flight.contains(&job_id));
+        assert!(!self.in_flight.contains_key(&job_id));
         let status = outcome.run.status;
         let finished_millis = outcome
             .run
@@ -908,7 +897,7 @@ impl Actor {
             .jobs()
             .values()
             .map(|job| {
-                let running = self.in_flight.contains(&job.id);
+                let running = self.in_flight.contains_key(&job.id);
                 let mut recent_statuses = Vec::with_capacity(SUMMARY_RECENT_STATUSES_MAX);
                 if running {
                     recent_statuses.push(i32::from(RunStatus::Running.to_api()));
@@ -949,6 +938,21 @@ impl Actor {
                 self.summaries_dirty = true;
             }
         }
+    }
+}
+
+fn running(job: &StoredJob, trigger: RunTrigger, id: String, started_at: SystemTime) -> StoredRun {
+    StoredRun {
+        id,
+        job_id: job.id.clone(),
+        job_name: job.name.clone(),
+        trigger,
+        status: RunStatus::Running,
+        started_at_millis: time_to_millis(started_at),
+        finished_at_millis: None,
+        summary: None,
+        error: None,
+        precheck_exit_code: None,
     }
 }
 
@@ -1149,6 +1153,63 @@ mod tests {
         let removed = actor.remove("pr-triage").unwrap();
         assert_eq!(removed.job.unwrap().name, "pr-triage");
         assert_eq!(actor.list().jobs.len(), 0);
+    }
+
+    #[test]
+    fn a_run_is_listed_and_shown_as_running_until_it_finishes() {
+        let (mut actor, _core_rx) = test_actor();
+        let dir = tempfile::tempdir().unwrap();
+        let now = utc_time(2026, 3, 6, 8, 0, 0);
+        let spec = CreateSpec {
+            name: "pr-triage".to_owned(),
+            project: found(dir.path()),
+            prompt: "triage open prs".to_owned(),
+            schedule: Schedule::Preset {
+                preset: Preset::Daily,
+                at_time: Some(TimeOfDay::new(9, 0).unwrap()),
+            },
+            timezone: "UTC".to_owned(),
+            precheck: Some("exit 2".to_owned()),
+            precheck_timeout_secs: Some(5),
+            session_mode: SessionMode::Fresh,
+            missed_run_grace_minutes: Some(15),
+            paused: false,
+            quiet: false,
+            harness: Some(Harness::ClaudeCode),
+            launch_options: LaunchOptions::default(),
+            extra_agent_args: Vec::new(),
+        };
+        let _ = actor.create(spec, now).unwrap();
+        let _ = actor.run_now("pr-triage", now, false).unwrap();
+
+        let later = now + Duration::from_mins(5);
+        let started = actor.run_now("pr-triage", later, true).unwrap();
+        let started = started.run.unwrap();
+        assert_eq!(started.status, i32::from(api::AutomationRunStatus::Running));
+        let seen = |actor: &Actor| {
+            [
+                actor.list_runs(Some("pr-triage"), 10).unwrap().runs,
+                actor.list_runs(None, 10).unwrap().runs,
+                actor.show("pr-triage").unwrap().recent_runs,
+            ]
+        };
+        for runs in seen(&actor) {
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0], started);
+        }
+        assert_eq!(
+            actor.list_runs(None, 1).unwrap().runs,
+            std::slice::from_ref(&started)
+        );
+
+        let job = actor.store.jobs()[&started.job_id].clone();
+        let outcome = runner::execute_job(&job, RunTrigger::Manual, started.id.clone(), later);
+        let ended = outcome.run.to_api(&job.timezone);
+        actor.finish_run(outcome);
+        for runs in seen(&actor) {
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0], ended);
+        }
     }
 
     #[test]

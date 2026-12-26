@@ -13,11 +13,11 @@ use ratatui::layout::{Position, Rect};
 
 use crate::menu::PaneKey;
 
-pub use model::{Board, Jump, NeedTarget, State, Work};
+pub use model::{AutomationDetail, AutomationTarget, Board, Jump, NeedTarget, State, Work};
 
 use render::{
-    FramePlan, LayoutMode, Notch, RowKind, Scroll, SectionPlan, draw_frame, layout_mode,
-    plan_frame, plan_unbounded,
+    FramePlan, LayoutMode, Notch, Offered, RowKind, Scroll, SectionPlan, draw_automation_overlay,
+    draw_frame, layout_mode, plan_frame, plan_unbounded,
 };
 
 pub const TAB: &str = "Dashboard";
@@ -74,26 +74,46 @@ pub enum DashboardAction {
     Redraw,
     Jump(Jump),
     ResolveNeed(NeedTarget),
+    ToggleAutomationPause(AutomationTarget),
+    RunAutomationNow(AutomationTarget),
+    InspectAutomation(AutomationTarget),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Selection {
     Jump(Jump),
     Need(NeedTarget),
+    Automation(AutomationTarget),
 }
 
 impl Selection {
     fn of(row: &render::RenderedRow) -> Option<Self> {
         match &row.kind {
             RowKind::Jump(jump) => Some(Self::Jump(jump.clone())),
-            kind => kind.need().map(Self::Need),
+            kind => kind.offered().map(|offered| match offered {
+                Offered::Need(target) => Self::Need(target),
+                Offered::Automation(target) => Self::Automation(target),
+            }),
         }
     }
 
     fn matches(&self, row: &render::RenderedRow) -> bool {
         match self {
             Self::Jump(jump) => matches!(&row.kind, RowKind::Jump(other) if jump == other),
-            Self::Need(target) => row.kind.need().as_ref() == Some(target),
+            Self::Need(_) | Self::Automation(_) => row
+                .kind
+                .offered()
+                .is_some_and(|offered| self.is_offered(&offered)),
+        }
+    }
+
+    fn is_offered(&self, offered: &Offered) -> bool {
+        match (self, offered) {
+            (Self::Need(chosen), Offered::Need(target)) => chosen == target,
+            (Self::Automation(chosen), Offered::Automation(target)) => {
+                chosen.is_same_automation(target)
+            }
+            _ => false,
         }
     }
 }
@@ -132,7 +152,7 @@ struct Nav {
     narrow_scroll: Scroll,
     unfolded: [bool; 6],
     chosen: Option<Chosen>,
-    visible_need: Option<NeedTarget>,
+    offered: Option<Offered>,
     last_area: Option<Rect>,
 }
 
@@ -286,6 +306,12 @@ impl Nav {
         }
     }
 
+    fn still_offered(&self) -> Option<&Offered> {
+        let offered = self.offered.as_ref()?;
+        let chosen = self.chosen.as_ref()?;
+        chosen.selection.is_offered(offered).then_some(offered)
+    }
+
     fn navigate(
         &mut self,
         pane_key: PaneKey,
@@ -422,6 +448,7 @@ impl Nav {
                     Some(RowKind::Jump(jump) | RowKind::Need { jump, .. }) => {
                         DashboardAction::Jump(jump)
                     }
+                    Some(RowKind::Automation(target)) => DashboardAction::InspectAutomation(target),
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
@@ -429,18 +456,52 @@ impl Nav {
                 .chosen_need()
                 .cloned()
                 .map_or(DashboardAction::None, DashboardAction::ResolveNeed),
+            PaneKey::Shortcut('p') if kind == KeyEventKind::Press => match self.still_offered() {
+                Some(Offered::Automation(target)) => {
+                    DashboardAction::ToggleAutomationPause(target.clone())
+                }
+                _ => DashboardAction::None,
+            },
+            PaneKey::Shortcut('x') if kind == KeyEventKind::Press => match self.still_offered() {
+                Some(Offered::Automation(target)) => {
+                    DashboardAction::RunAutomationNow(target.clone())
+                }
+                _ => DashboardAction::None,
+            },
             _ => DashboardAction::None,
         }
     }
 
     fn chosen_need(&self) -> Option<&NeedTarget> {
-        let visible = self.visible_need.as_ref()?;
-        match &self.chosen {
-            Some(Chosen {
-                selection: Selection::Need(chosen),
-                ..
-            }) if chosen == visible => Some(visible),
-            _ => None,
+        match self.still_offered()? {
+            Offered::Need(target) => Some(target),
+            Offered::Automation(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OverlayState {
+    Loading,
+    Loaded(Box<AutomationDetail>),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutomationOverlay {
+    target: AutomationTarget,
+    state: OverlayState,
+    scroll: usize,
+    viewport_rows: usize,
+}
+
+impl AutomationOverlay {
+    const fn loading(target: AutomationTarget) -> AutomationOverlay {
+        AutomationOverlay {
+            target,
+            state: OverlayState::Loading,
+            scroll: 0,
+            viewport_rows: 1,
         }
     }
 }
@@ -449,11 +510,13 @@ impl Nav {
 pub struct DashboardPane {
     nav: Nav,
     loaded: Option<LoadedBoard>,
+    overlay: Option<AutomationOverlay>,
 }
 
 impl PartialEq for DashboardPane {
     fn eq(&self, other: &Self) -> bool {
         self.nav == other.nav
+            && self.overlay == other.overlay
             && self.loaded.as_ref().map(|loaded| &loaded.board)
                 == other.loaded.as_ref().map(|loaded| &loaded.board)
     }
@@ -523,12 +586,42 @@ impl DashboardPane {
         self.nav.focused
     }
 
+    #[must_use]
+    pub fn is_capturing_keys(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    pub fn automation_detail_loaded(
+        &mut self,
+        target: &AutomationTarget,
+        result: &Result<AutomationDetail, String>,
+    ) -> bool {
+        let Some(overlay) = &mut self.overlay else {
+            return false;
+        };
+        if !overlay.target.is_same_automation(target) {
+            return false;
+        }
+        overlay.state = match result {
+            Ok(detail) => OverlayState::Loaded(Box::new(detail.clone())),
+            Err(error) => OverlayState::Failed(error.clone()),
+        };
+        true
+    }
+
     pub fn mouse(&mut self, mouse: MouseEvent, local: Position) {
         let notch = match mouse.kind {
             MouseEventKind::ScrollUp => Notch::Up,
             MouseEventKind::ScrollDown => Notch::Down,
             _ => return,
         };
+        if let Some(overlay) = &mut self.overlay {
+            overlay.scroll = match notch {
+                Notch::Up => overlay.scroll.saturating_sub(3),
+                Notch::Down => overlay.scroll.saturating_add(3),
+            };
+            return;
+        }
         let (Some(area), Some(loaded)) = (self.nav.last_area, &mut self.loaded) else {
             return;
         };
@@ -551,15 +644,56 @@ impl DashboardPane {
         if key.kind == KeyEventKind::Release {
             return DashboardAction::None;
         }
+        let pane_key = PaneKey::of(key, shortcuts);
+        if let Some(overlay) = &mut self.overlay {
+            let page = overlay.viewport_rows;
+            return match pane_key {
+                PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('q') => {
+                    self.overlay = None;
+                    DashboardAction::Redraw
+                }
+                PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
+                    overlay.scroll = overlay.scroll.saturating_add(1);
+                    DashboardAction::Redraw
+                }
+                PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
+                    overlay.scroll = overlay.scroll.saturating_sub(1);
+                    DashboardAction::Redraw
+                }
+                PaneKey::Bare(KeyCode::PageDown) => {
+                    overlay.scroll = overlay.scroll.saturating_add(page);
+                    DashboardAction::Redraw
+                }
+                PaneKey::Bare(KeyCode::PageUp) => {
+                    overlay.scroll = overlay.scroll.saturating_sub(page);
+                    DashboardAction::Redraw
+                }
+                PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
+                    overlay.scroll = 0;
+                    DashboardAction::Redraw
+                }
+                PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
+                    overlay.scroll = usize::MAX;
+                    DashboardAction::Redraw
+                }
+                _ => DashboardAction::None,
+            };
+        }
         let Some(loaded) = &mut self.loaded else {
             return DashboardAction::None;
         };
-        let pane_key = PaneKey::of(key, shortcuts);
         let action = self.nav.navigate(pane_key, key.kind, loaded);
+        if let DashboardAction::InspectAutomation(target) = &action {
+            self.overlay = Some(AutomationOverlay::loading(target.clone()));
+        }
         let follows = match action {
             DashboardAction::Redraw => true,
             DashboardAction::None => navigates(pane_key),
-            DashboardAction::Jump(_) | DashboardAction::ResolveNeed(_) => false,
+            DashboardAction::Jump(_)
+            | DashboardAction::ResolveNeed(_)
+            | DashboardAction::ToggleAutomationPause(_)
+            | DashboardAction::RunAutomationNow(_)
+            | DashboardAction::InspectAutomation(_) => false,
         };
         if !follows {
             return action;
@@ -578,7 +712,7 @@ impl DashboardPane {
         focused: bool,
         shortcuts: SingleKeyShortcuts,
     ) -> Option<crate::cursor::CursorPlacement> {
-        self.nav.visible_need = None;
+        self.nav.offered = None;
         if area.is_empty() {
             return None;
         }
@@ -600,13 +734,17 @@ impl DashboardPane {
             focused,
             shortcuts,
         );
-        self.nav.visible_need = drawn.need;
+        self.nav.offered = drawn.offered;
         let idx = self.nav.focused.index();
         self.nav.chosen = chosen_at(
             self.nav.focused,
             plan.sections[idx].rows(),
             self.nav.rows[idx],
         );
+        if let Some(overlay) = &mut self.overlay {
+            let rect = draw_automation_overlay(overlay, buffer, area, shortcuts);
+            return crate::cursor::navigation_on_row(buffer, rect, rect.y);
+        }
         let row = drawn.focused_row.unwrap_or(area);
         crate::cursor::navigation_on_row(buffer, row, row.y)
     }

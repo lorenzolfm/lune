@@ -392,6 +392,10 @@ pub enum Event {
         on: Machine,
         changed: Result<String, String>,
     },
+    AutomationDetailLoaded {
+        target: dashboard::AutomationTarget,
+        result: Result<dashboard::AutomationDetail, String>,
+    },
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -3148,6 +3152,9 @@ enum Effect {
         page: GitHubPullPage,
     },
     ResolveNeed(dashboard::NeedTarget),
+    ToggleAutomationPause(dashboard::AutomationTarget),
+    RunAutomationNow(dashboard::AutomationTarget),
+    InspectAutomation(dashboard::AutomationTarget),
     ReadFile {
         on: Machine,
         worktree: WorktreeId,
@@ -4875,6 +4882,131 @@ impl Runner {
                         events.deliver(Event::Notice(Level::Error, note));
                     }
                 }));
+            }
+            Effect::ToggleAutomationPause(target) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(
+                            Level::Error,
+                            format!("automation {}: {why}", target.name),
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(
+                            Level::Error,
+                            format!("automation {}: {busy}", target.name),
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                let next_paused = !target.paused;
+                self.keep_change(slot.run(move || {
+                    let result = caught(ActionKind::UpdateAutomation, || {
+                        Luned::at(&luned, &target.on, reach::ANSWER)?
+                            .set_automation_paused(&target.id, next_paused)
+                    });
+                    match result {
+                        Ok(job) => {
+                            let verb = if job.paused { "paused" } else { "resumed" };
+                            let note = Said::new(format!("{verb} automation {}", job.name))
+                                .expect("automation pause notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note = Said::new(format!("automation {}: {why}", target.name))
+                                .expect("automation pause error notice is non-empty");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }));
+            }
+            Effect::RunAutomationNow(target) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("run {}: {why}", target.name), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("run {}: {busy}", target.name), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let result = caught(ActionKind::RunAutomation, || {
+                        Luned::at(&luned, &target.on, reach::ANSWER)?.run_automation_now(&target.id)
+                    });
+                    match result {
+                        Ok(run) => {
+                            let note = Said::new(format!(
+                                "triggered automation {} ({})",
+                                target.name, run.id
+                            ))
+                            .expect("automation run notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note = Said::new(format!("run {}: {why}", target.name))
+                                .expect("automation run error notice is non-empty");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }));
+            }
+            Effect::InspectAutomation(target) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::AutomationDetailLoaded {
+                                target,
+                                result: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::AutomationDetailLoaded {
+                                target,
+                                result: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                slot.run(move || {
+                    let result = caught(ActionKind::LoadAutomation, || {
+                        let response = Luned::at(&luned, &target.on, reach::ANSWER)?
+                            .show_automation(&target.id)?;
+                        let job = response
+                            .job
+                            .ok_or_else(|| "daemon returned no automation job".to_owned())?;
+                        Ok(dashboard::AutomationDetail::of_api(
+                            &job,
+                            &response.recent_runs,
+                        ))
+                    });
+                    events.deliver(Event::AutomationDetailLoaded { target, result });
+                });
             }
             Effect::ReadFile { on, worktree, path } => {
                 let luned = match self.luned() {
@@ -6820,6 +6952,25 @@ impl App {
             Effect::ResolveNeed(_) => {
                 self.notice_at(Level::Error, format!("mark need done: {why}"), now);
             }
+            Effect::ToggleAutomationPause(target) => {
+                self.notice_at(
+                    Level::Error,
+                    format!("automation {}: {why}", target.name),
+                    now,
+                );
+            }
+            Effect::RunAutomationNow(target) => {
+                self.notice_at(Level::Error, format!("run {}: {why}", target.name), now);
+            }
+            Effect::InspectAutomation(target) => {
+                self.apply_at(
+                    Event::AutomationDetailLoaded {
+                        target,
+                        result: Err(why),
+                    },
+                    now,
+                );
+            }
             Effect::ReadFile { on, worktree, path } => {
                 self.apply_at(
                     Event::FileLoaded {
@@ -8162,6 +8313,10 @@ impl App {
                 self.overnight_queue_changed(&on, now.steady);
                 true
             }
+            Event::AutomationDetailLoaded { target, result } => self
+                .pane
+                .with_viewed_mut(|right| right.automation_detail_loaded(&target, &result))
+                .unwrap_or(false),
             Event::ListeningPorts { on, token, ports } => {
                 if let Some(Over::Forwards(modal)) = &mut self.over {
                     modal.heard_ports(&on, token, ports);
@@ -10793,6 +10948,18 @@ impl App {
             }
             ReviewAction::ResolveNeed(target) => {
                 self.queue_effect(Effect::ResolveNeed(target));
+                true
+            }
+            ReviewAction::ToggleAutomationPause(target) => {
+                self.queue_effect(Effect::ToggleAutomationPause(target));
+                true
+            }
+            ReviewAction::RunAutomationNow(target) => {
+                self.queue_effect(Effect::RunAutomationNow(target));
+                true
+            }
+            ReviewAction::InspectAutomation(target) => {
+                self.queue_effect(Effect::InspectAutomation(target));
                 true
             }
             ReviewAction::EditFile { path, line } => {
@@ -29974,6 +30141,92 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
+    fn dashboard_automation_keys_ask_the_owning_machine_and_show_its_answer() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        let now = Moment::now();
+        let mut host = busy_host(2, "work");
+        host.remotes.push(api::Remote {
+            destination: "devbox".to_owned(),
+            reached: Some(api::remote::Reached::Host(api::remote::Host {
+                automations: vec![api::AutomationSummary {
+                    id: "auto-1".to_owned(),
+                    name: "nightly-audit".to_owned(),
+                    ..api::AutomationSummary::default()
+                }],
+                ..api::remote::Host::default()
+            })),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.with_shown(Viewed::dashboard);
+        let number = app.viewed().unwrap().number();
+        let laid = Event::Shown(
+            number,
+            luned::Heard::Laid {
+                laid: dashboard_laid(),
+                heard: luned::Echoed::Unnumbered,
+            },
+        );
+        app.handle_at(laid, now);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        let press = |app: &mut App, code, modifiers| {
+            let key = Input::Key(KeyEvent::new(code, modifiers));
+            app.handle_at(Event::Input(key), now);
+            let effects = app.take_effects();
+            let drawn = painted_text(&painted_buffer(app, 140, 30, now)).join("\n");
+            (drawn, effects)
+        };
+        let _ = press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let selected = (0..20).any(|_| {
+            let (drawn, _) = press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            drawn.contains("Alt o pause")
+        });
+        assert!(selected, "Down reaches the automation, whose keys show");
+        let asked = dashboard::AutomationTarget {
+            on: Machine::Remote("devbox".parse().unwrap()),
+            id: "auto-1".to_owned(),
+            name: "nightly-audit".to_owned(),
+            paused: false,
+        };
+        let (_, paused) = press(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+        assert!(
+            matches!(&paused[..], [Effect::ToggleAutomationPause(target)] if *target == asked),
+            "{paused:?}"
+        );
+        let (_, ran) = press(&mut app, KeyCode::Char('x'), KeyModifiers::ALT);
+        assert!(
+            matches!(&ran[..], [Effect::RunAutomationNow(target)] if *target == asked),
+            "{ran:?}"
+        );
+        let (_, inspected) = press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&inspected[..], [Effect::InspectAutomation(target)] if *target == asked),
+            "{inspected:?}"
+        );
+        app.handle_at(
+            Event::AutomationDetailLoaded {
+                target: asked,
+                result: Err("devbox is away".to_owned()),
+            },
+            now,
+        );
+        let (drawn, _) = press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert!(drawn.contains("devbox is away"), "{drawn}");
+        let (drawn, _) = press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!drawn.contains("devbox is away"), "{drawn}");
+        assert!(app.viewed().is_some_and(Viewed::showing_dashboard));
+    }
+
+    #[test]
     fn show_board_caches_arc_board_and_populates_new_dashboard_panes() {
         use luned::api::{show_request, show_response};
 
@@ -38209,7 +38462,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     'f', 'm', ']', '[', '}', '{', 's', 'v', '/', 'n', 'N', 'e', '?',
                 ],
             ),
-            ("dashboard", &['j', 'k', 'g', 'G', 'r']),
+            ("dashboard", &['j', 'k', 'g', 'G', 'r', 'p', 'x', 'q']),
             (
                 "findings",
                 &['j', 'k', 'g', 'G', 'x', 't', 'e', 'i', 'a', 'f'],

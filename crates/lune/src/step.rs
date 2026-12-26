@@ -1641,7 +1641,7 @@ fn read_line_bounded(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn printable(text: &str) -> Cow<'_, str> {
+pub(crate) fn printable(text: &str) -> Cow<'_, str> {
     let unprintable = |c: char| c.is_control() && c != '\n' && c != '\t';
     if !text.chars().any(unprintable) {
         return Cow::Borrowed(text);

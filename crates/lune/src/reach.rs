@@ -21,16 +21,17 @@ use luned::ack::{
 };
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
-    AnswerRequest, AskResponse, BuildsRequest, BuildsResponse, ControlFlowRequest, FlowControl,
-    FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
-    ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
-    ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
-    ListWorktreeFilesRequest, NeedDoneRequest, On, ReadWorktreeFileRequest, SearchSessionsRequest,
-    SetReviewHiddenRequest, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    AnswerRequest, AskResponse, AutomationJob, AutomationRun, BuildsRequest, BuildsResponse,
+    ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest, IssueRepositoriesRequest,
+    KeepChecksRequest, ListContentsRequest, ListFlowsRequest, ListFlowsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest,
+    ListSkillsResponse, ListWorktreeFilesRequest, NeedDoneRequest, On, ReadWorktreeFileRequest,
+    RunAutomationNowRequest, SearchSessionsRequest, SetReviewHiddenRequest, ShowAutomationRequest,
+    ShowAutomationResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
     StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
-    answer_request, waiting_response,
+    UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -672,6 +673,46 @@ impl Luned {
         let reply =
             self.ask(|daemon, patience| async move { daemon.need_done(patience, request).await })?;
         lune_protocol::needs::confirmed(&reply, id)
+    }
+
+    pub fn set_automation_paused(
+        &mut self,
+        target: &str,
+        paused: bool,
+    ) -> Result<AutomationJob, String> {
+        let request = UpdateAutomationRequest {
+            on: self.asked_on(),
+            target: target.to_owned(),
+            paused: Some(paused),
+            ..UpdateAutomationRequest::default()
+        };
+        let response = self.ask(|daemon, patience| async move {
+            daemon.update_automation(patience, request).await
+        })?;
+        response
+            .job
+            .ok_or_else(|| "daemon returned no automation job".to_owned())
+    }
+
+    pub fn run_automation_now(&mut self, target: &str) -> Result<AutomationRun, String> {
+        let request = RunAutomationNowRequest {
+            on: self.asked_on(),
+            target: target.to_owned(),
+        };
+        let response = self.ask(|daemon, patience| async move {
+            daemon.run_automation_now(patience, request).await
+        })?;
+        response
+            .run
+            .ok_or_else(|| "daemon returned no automation run".to_owned())
+    }
+
+    pub fn show_automation(&mut self, target: &str) -> Result<ShowAutomationResponse, String> {
+        let request = ShowAutomationRequest {
+            on: self.asked_on(),
+            target: target.to_owned(),
+        };
+        self.ask(|daemon, patience| async move { daemon.show_automation(patience, request).await })
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {

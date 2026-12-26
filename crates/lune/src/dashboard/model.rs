@@ -45,6 +45,98 @@ pub struct NeedTarget {
     pub id: NonZeroU32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationTarget {
+    pub on: Machine,
+    pub id: String,
+    pub name: String,
+    pub paused: bool,
+}
+
+impl AutomationTarget {
+    #[must_use]
+    pub(super) fn is_same_automation(&self, other: &AutomationTarget) -> bool {
+        self.on == other.on && self.id == other.id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationRunDetail {
+    pub id: String,
+    pub trigger: String,
+    pub status: api::AutomationRunStatus,
+    pub started_at: Option<SystemTime>,
+    pub finished_at: Option<SystemTime>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub precheck_exit_code: Option<i32>,
+}
+
+impl AutomationRunDetail {
+    #[must_use]
+    pub fn of_api(run: &api::AutomationRun) -> AutomationRunDetail {
+        AutomationRunDetail {
+            id: run.id.clone(),
+            trigger: run.trigger.clone(),
+            status: api::AutomationRunStatus::try_from(run.status)
+                .unwrap_or(api::AutomationRunStatus::Unspecified),
+            started_at: run.started_at.and_then(|ts| SystemTime::try_from(ts).ok()),
+            finished_at: run.finished_at.and_then(|ts| SystemTime::try_from(ts).ok()),
+            summary: run.summary.clone(),
+            error: run.error.clone(),
+            precheck_exit_code: run.precheck_exit_code,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationDetail {
+    pub id: String,
+    pub name: String,
+    pub project: String,
+    pub prompt: String,
+    pub schedule_label: String,
+    pub timezone: String,
+    pub paused: bool,
+    pub quiet: bool,
+    pub session_mode: api::AutomationSessionMode,
+    pub missed_run_grace_minutes: u32,
+    pub precheck: Option<String>,
+    pub precheck_timeout_secs: u32,
+    pub next_run_at: Option<SystemTime>,
+    pub last_run_at: Option<SystemTime>,
+    pub last_run_status: api::AutomationRunStatus,
+    pub recent_runs: Vec<AutomationRunDetail>,
+}
+
+impl AutomationDetail {
+    #[must_use]
+    pub fn of_api(job: &api::AutomationJob, runs: &[api::AutomationRun]) -> AutomationDetail {
+        let schedule_label = luned::automations::schedule::Schedule::of_api(job.schedule.clone())
+            .map_or_else(|_| "-".to_owned(), |schedule| schedule.label());
+        AutomationDetail {
+            id: job.id.clone(),
+            name: job.name.clone(),
+            project: job.project.clone(),
+            prompt: job.prompt.clone(),
+            schedule_label,
+            timezone: job.timezone.clone(),
+            paused: job.paused,
+            quiet: job.quiet,
+            session_mode: api::AutomationSessionMode::try_from(job.session_mode)
+                .unwrap_or(api::AutomationSessionMode::Fresh),
+            missed_run_grace_minutes: job.missed_run_grace_minutes,
+            precheck: job.precheck.clone(),
+            precheck_timeout_secs: job.precheck_timeout_secs,
+            next_run_at: job.next_run_at.and_then(|ts| SystemTime::try_from(ts).ok()),
+            last_run_at: job.last_run_at.and_then(|ts| SystemTime::try_from(ts).ok()),
+            last_run_status: api::AutomationRunStatus::try_from(job.last_run_status)
+                .unwrap_or(api::AutomationRunStatus::Unspecified),
+            recent_runs: runs.iter().map(AutomationRunDetail::of_api).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum State {
     Blocked,
@@ -971,6 +1063,7 @@ pub(super) struct SummaryCounts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AutomationItem<'a> {
     pub automation: &'a AutomationLine,
+    pub on: &'a Machine,
     pub machine: &'a str,
 }
 
@@ -1263,6 +1356,7 @@ impl<'a> BoardView<'a> {
             for automation in &machine.automations {
                 automations.push(AutomationItem {
                     automation,
+                    on: &machine.on,
                     machine: machine_name,
                 });
             }

@@ -4460,6 +4460,19 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn automation_detail_loaded(
+        &mut self,
+        target: &dashboard::AutomationTarget,
+        result: &Result<dashboard::AutomationDetail, String>,
+    ) -> bool {
+        let mut changed = false;
+        for pane in self.layout.dashboards.values_mut() {
+            changed |= pane.automation_detail_loaded(target, result);
+        }
+        changed
+    }
+
+    #[must_use]
     pub fn diff_loaded(
         &mut self,
         worktree: WorktreeId,
@@ -4620,7 +4633,14 @@ impl Viewed {
             return (plain, ReviewAction::None);
         }
         if self.layout.showing_dashboard() {
-            if let Some(view) = self.layout.closes(key, input, shortcuts) {
+            let capturing = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.dashboards.get(&view))
+                .is_some_and(DashboardPane::is_capturing_keys);
+            if capturing {
+                self.layout.disarm_close();
+            } else if let Some(view) = self.layout.closes(key, input, shortcuts) {
                 self.ask_focus(FocusAsked::Close(view));
                 return (plain, ReviewAction::None);
             }
@@ -4635,6 +4655,15 @@ impl Viewed {
                 DashboardAction::Jump(jump) => (Heeded::Changed, ReviewAction::Jump(jump)),
                 DashboardAction::ResolveNeed(target) => {
                     (Heeded::Changed, ReviewAction::ResolveNeed(target))
+                }
+                DashboardAction::ToggleAutomationPause(target) => {
+                    (Heeded::Changed, ReviewAction::ToggleAutomationPause(target))
+                }
+                DashboardAction::RunAutomationNow(target) => {
+                    (Heeded::Changed, ReviewAction::RunAutomationNow(target))
+                }
+                DashboardAction::InspectAutomation(target) => {
+                    (Heeded::Changed, ReviewAction::InspectAutomation(target))
                 }
             };
         }
