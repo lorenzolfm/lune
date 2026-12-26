@@ -271,6 +271,23 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
             })),
         },
         api::ToViewer {
+            event: Some(api::to_viewer::Event::Frame(api::Frame {
+                terminal: Some(valid_key(1)),
+                size: Some(api::Size {
+                    columns: 4,
+                    rows: 3,
+                }),
+                rows: Some(api::frame::Rows::Scrolled(api::Scrolled {
+                    by: -1,
+                    rows: vec![api::Row {
+                        index: 0,
+                        line: Some(valid_line()),
+                    }],
+                })),
+                ..api::Frame::default()
+            })),
+        },
+        api::ToViewer {
             event: Some(api::to_viewer::Event::Copied(api::Copied {
                 terminal: Some(valid_key(1)),
                 text: "copied text".to_owned(),
@@ -509,8 +526,8 @@ fn assert_frame_bounds(frame: &Frame, wire_len: usize) {
             }
         }
         Rows::Scrolled { by, rows: changed } => {
-            assert_ne!(*by, 0);
-            assert!(by.unsigned_abs() < u32::from(rows));
+            let said = changed.iter().map(|(index, _)| usize::from(*index));
+            assert_eq!(by.said_by(said, usize::from(rows)), Ok(()));
             assert!(changed.len() <= usize::from(rows));
             let mut seen = vec![false; usize::from(rows)];
             for (index, line) in changed {

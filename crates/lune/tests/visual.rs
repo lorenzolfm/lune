@@ -146,12 +146,7 @@ impl LiveScreen {
                 }
             }
             Rows::Scrolled { by, rows } => {
-                let shift = usize::try_from(by.unsigned_abs()).expect("scroll shift fits in usize");
-                if by > 0 {
-                    self.lines.rotate_left(shift);
-                } else {
-                    self.lines.rotate_right(shift);
-                }
+                by.rotate(&mut self.lines);
                 for (index, line) in rows {
                     self.lines[usize::from(index)] = line;
                 }

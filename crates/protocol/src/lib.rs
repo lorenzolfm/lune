@@ -23,6 +23,7 @@ pub mod program_resume;
 pub mod program_status;
 pub mod project_colour;
 pub mod release;
+pub mod row_shift;
 pub mod said;
 pub mod sha256;
 pub mod shell;

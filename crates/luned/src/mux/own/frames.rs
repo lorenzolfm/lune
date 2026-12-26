@@ -2,6 +2,7 @@ use lune_domain::mux::TerminalKey;
 pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::{Grapheme, GraphemeError};
+pub use lune_protocol::row_shift::RowShift;
 
 use super::api;
 
@@ -269,7 +270,10 @@ fn colour_heard(colour: Option<api::Colour>) -> Result<Option<Colour>, String> {
 pub enum Rows {
     Whole(Vec<Line>),
     Changed(Vec<(u16, Line)>),
-    Scrolled { by: i32, rows: Vec<(u16, Line)> },
+    Scrolled {
+        by: RowShift,
+        rows: Vec<(u16, Line)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,8 +475,9 @@ impl Frame {
                 rows.iter().map(|(_, line)| line).collect()
             }
             Rows::Scrolled { by, rows } => {
-                validate_scroll_by(*by, size)?;
+                shift_within(by.by(), size)?;
                 validate_changed_rows(rows, size)?;
+                validate_revealed_rows(*by, rows, size)?;
                 rows.iter().map(|(_, line)| line).collect()
             }
         };
@@ -585,11 +590,10 @@ impl Frame {
                 Rows::Changed(changed_rows_heard(rows, size)?)
             }
             api::frame::Rows::Scrolled(api::Scrolled { by, rows }) => {
-                validate_scroll_by(by, size)?;
-                Rows::Scrolled {
-                    by,
-                    rows: changed_rows_heard(rows, size)?,
-                }
+                let by = shift_within(by, size)?;
+                let rows = changed_rows_heard(rows, size)?;
+                validate_revealed_rows(by, &rows, size)?;
+                Rows::Scrolled { by, rows }
             }
         };
         let cursor = frame
@@ -608,17 +612,14 @@ impl Frame {
     }
 }
 
-fn validate_scroll_by(by: i32, size: Size) -> Result<(), String> {
-    if by == 0 {
-        return Err("a scrolled frame shifts by 0 rows".to_owned());
-    }
-    if by.unsigned_abs() >= u32::from(size.rows.get()) {
-        return Err(format!(
-            "a frame of {} rows cannot scroll by {by}",
-            size.rows
-        ));
-    }
-    Ok(())
+fn shift_within(by: i32, size: Size) -> Result<RowShift, String> {
+    RowShift::within(by, size.rows.cells()).map_err(|error| error.to_string())
+}
+
+fn validate_revealed_rows(by: RowShift, rows: &[(u16, Line)], size: Size) -> Result<(), String> {
+    let said = rows.iter().map(|(index, _)| usize::from(*index));
+    by.said_by(said, usize::from(size.rows.get()))
+        .map_err(|error| error.to_string())
 }
 
 fn validate_changed_rows(rows: &[(u16, Line)], size: Size) -> Result<(), String> {
@@ -1135,14 +1136,14 @@ mod tests {
         let up = Frame::heard(frame_proto(1, vec![row_proto(2, "a")])).unwrap();
         assert!(matches!(
             up.rows(),
-            Rows::Scrolled { by: 1, rows } if rows.len() == 1 && rows[0].0 == 2
+            Rows::Scrolled { by, rows } if by.by() == 1 && rows.len() == 1 && rows[0].0 == 2
         ));
 
         let down =
             Frame::heard(frame_proto(-2, vec![row_proto(0, "x"), row_proto(1, "y")])).unwrap();
         assert!(matches!(
             down.rows(),
-            Rows::Scrolled { by: -2, rows } if rows.len() == 2
+            Rows::Scrolled { by, rows } if by.by() == -2 && rows.len() == 2
         ));
 
         assert_eq!(
@@ -1169,6 +1170,14 @@ mod tests {
             Frame::heard(frame_proto(1, vec![row_proto(2, "a"), row_proto(2, "b")])).unwrap_err(),
             "a frame changes row 2 twice"
         );
+        assert_eq!(
+            Frame::heard(frame_proto(2, vec![row_proto(0, "a"), row_proto(2, "b")])).unwrap_err(),
+            "a frame scrolled by 2 says 1 of the rows it reveals"
+        );
+        assert_eq!(
+            Frame::heard(frame_proto(-1, Vec::new())).unwrap_err(),
+            "a frame scrolled by -1 says 0 of the rows it reveals"
+        );
 
         let three_rows = Size {
             columns: Side::new(2).unwrap(),
@@ -1191,7 +1200,7 @@ mod tests {
                 key(),
                 three_rows,
                 Rows::Scrolled {
-                    by: 1,
+                    by: RowShift::Up(NonZeroU16::MIN),
                     rows: vec![(2, two.clone())],
                 },
                 None,
@@ -1204,28 +1213,28 @@ mod tests {
                 key(),
                 three_rows,
                 Rows::Scrolled {
-                    by: 0,
+                    by: RowShift::Up(NonZeroU16::new(3).unwrap()),
                     rows: vec![(2, two.clone())],
                 },
                 None,
                 false,
             )
             .unwrap_err(),
-            "a scrolled frame shifts by 0 rows"
+            "a frame of 3 rows cannot scroll by 3"
         );
         assert_eq!(
             Frame::new(
                 key(),
                 three_rows,
                 Rows::Scrolled {
-                    by: 3,
+                    by: RowShift::Down(NonZeroU16::MIN),
                     rows: vec![(2, two)],
                 },
                 None,
                 false,
             )
             .unwrap_err(),
-            "a frame of 3 rows cannot scroll by 3"
+            "a frame scrolled by -1 says 0 of the rows it reveals"
         );
     }
 }

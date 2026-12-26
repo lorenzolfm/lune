@@ -412,13 +412,7 @@ impl Screen {
                     let (had, sides) = (sides(screen.size), sides(size));
                     return Err(format!("a frame of {sides} scrolls the rows of {had}"));
                 }
-                let shift = usize::try_from(by.unsigned_abs()).expect("scroll shift fits in usize");
-                assert!(shift > 0 && shift < screen.lines.len());
-                if by > 0 {
-                    screen.lines.rotate_left(shift);
-                } else {
-                    screen.lines.rotate_right(shift);
-                }
+                by.rotate(&mut screen.lines);
                 for (index, line) in rows {
                     screen.lines[usize::from(index)].replace(line);
                 }
@@ -2056,9 +2050,10 @@ mod tests {
 
     #[test]
     fn screen_apply_scrolled_matches_whole_frame_cell_for_cell() {
-        use std::num::NonZeroU32;
+        use std::num::{NonZeroU16, NonZeroU32};
 
         use luned::mux::own::OwnMade;
+        use luned::mux::own::frames::RowShift;
 
         let key = TerminalKey {
             id: NonZeroU32::new(2).unwrap(),
@@ -2081,7 +2076,7 @@ mod tests {
             key,
             size(1, 4),
             Rows::Scrolled {
-                by: 1,
+                by: RowShift::Up(NonZeroU16::MIN),
                 rows: vec![(3, one("e", Ending::Here))],
             },
             None,
@@ -2116,7 +2111,7 @@ mod tests {
             key,
             size(1, 4),
             Rows::Scrolled {
-                by: 1,
+                by: RowShift::Up(NonZeroU16::MIN),
                 rows: vec![(3, one("e", Ending::Here))],
             },
             cursor_up,
@@ -2167,7 +2162,7 @@ mod tests {
             key,
             size(1, 4),
             Rows::Scrolled {
-                by: -2,
+                by: RowShift::Down(NonZeroU16::new(2).unwrap()),
                 rows: vec![(0, one("x", Ending::Here)), (1, one("y", Ending::Wraps))],
             },
             None,
@@ -2208,7 +2203,7 @@ mod tests {
             key,
             size(1, 3),
             Rows::Scrolled {
-                by: 1,
+                by: RowShift::Up(NonZeroU16::MIN),
                 rows: vec![(2, one("z", Ending::Here))],
             },
             None,

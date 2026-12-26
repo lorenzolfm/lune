@@ -4163,12 +4163,7 @@ fn seen_and_typed_into(folder: Folder, at: Where, reach: Reach, worktree: Worktr
                     }
                 }
                 Rows::Scrolled { by, rows } => {
-                    let shift = usize::try_from(by.unsigned_abs()).unwrap();
-                    if by > 0 {
-                        lines.rotate_left(shift);
-                    } else {
-                        lines.rotate_right(shift);
-                    }
+                    by.rotate(&mut lines);
                     for (row, line) in rows {
                         lines[usize::from(row)] = line;
                     }

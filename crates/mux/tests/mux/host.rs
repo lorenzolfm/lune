@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io::{BufRead as _, BufReader};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::LazyLock;
@@ -9,6 +10,7 @@ use std::thread;
 
 use hyper_util::rt::TokioIo;
 use lune_mux::api::{self, mux_client::MuxClient};
+use lune_protocol::row_shift::RowShift;
 use lune_waits::{Patience, built, shell};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -448,12 +450,9 @@ fn applied(screens: &mut Screens, frame: &api::Frame) {
             let Some((rows, last)) = screens.get_mut(&terminal) else {
                 return;
             };
-            let shift = usize::try_from(scrolled.by.unsigned_abs()).unwrap();
-            if scrolled.by > 0 {
-                rows.rotate_left(shift);
-            } else {
-                rows.rotate_right(shift);
-            }
+            let height = u16::try_from(rows.len()).ok().and_then(NonZeroU16::new);
+            let shift = RowShift::within(scrolled.by, height.unwrap()).unwrap();
+            shift.rotate(rows);
             for row in &scrolled.rows {
                 let index = usize::try_from(row.index).unwrap();
                 rows[index] = line_text(row.line.as_ref().unwrap());

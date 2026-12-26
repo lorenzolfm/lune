@@ -50,18 +50,21 @@ pub struct Flags {
     pub scrollback: Scrollback,
 }
 
-fn assert_changed_rows(rows: &[u16], row_count: usize) {
+fn assert_rows(since: &Since, row_count: usize) {
+    let rows = match since {
+        Since::Whole => return,
+        Since::Changed(rows) => rows,
+        Since::Scrolled { by, rows } => {
+            let said = by.said_by(rows.iter().map(|&row| usize::from(row)), row_count);
+            assert_eq!(said, Ok(()));
+            rows
+        }
+    };
     assert!(rows.is_sorted_by(|above, below| above < below));
     assert!(
         rows.last()
             .is_none_or(|&last| usize::from(last) < row_count)
     );
-}
-
-fn assert_scrolled(by: i32, rows: &[u16], row_count: usize) {
-    assert_ne!(by, 0);
-    assert!(usize::try_from(by.unsigned_abs()).is_ok_and(|shift| shift < row_count));
-    assert_changed_rows(rows, row_count);
 }
 
 fn frame_said(
@@ -110,15 +113,9 @@ pub fn batch<'a>(
     if diffs.len() > 1 {
         cache.resize_with(view.lines().len(), CachedLine::default);
         for since in diffs.clone() {
+            assert_rows(since, cache.len());
             match since {
-                Since::Changed(rows) => {
-                    assert_changed_rows(rows, cache.len());
-                    for &index in rows {
-                        cache[usize::from(index)].remaining += 1;
-                    }
-                }
-                Since::Scrolled { by, rows } => {
-                    assert_scrolled(*by, rows, cache.len());
+                Since::Changed(rows) | Since::Scrolled { rows, .. } => {
                     for &index in rows {
                         cache[usize::from(index)].remaining += 1;
                     }
@@ -143,11 +140,7 @@ pub fn batch<'a>(
 
 #[must_use]
 pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
-    match since {
-        Since::Changed(rows) => assert_changed_rows(rows, view.lines().len()),
-        Since::Scrolled { by, rows } => assert_scrolled(*by, rows, view.lines().len()),
-        Since::Whole => {}
-    }
+    assert_rows(since, view.lines().len());
     said_with(terminal, view, since, flags, |index| {
         line_said(&view.lines()[index])
     })
@@ -160,25 +153,21 @@ fn said_with(
     flags: Flags,
     mut line: impl FnMut(usize) -> api::Line,
 ) -> api::Frame {
+    let mut rows_said = |rows: &[u16]| {
+        rows.iter()
+            .map(|&index| api::Row {
+                index: index.into(),
+                line: Some(line(usize::from(index))),
+            })
+            .collect()
+    };
     let rows = match since {
         Since::Changed(rows) => api::frame::Rows::Changed(api::Changed {
-            rows: rows
-                .iter()
-                .map(|&index| api::Row {
-                    index: index.into(),
-                    line: Some(line(usize::from(index))),
-                })
-                .collect(),
+            rows: rows_said(rows),
         }),
         Since::Scrolled { by, rows } => api::frame::Rows::Scrolled(api::Scrolled {
-            by: *by,
-            rows: rows
-                .iter()
-                .map(|&index| api::Row {
-                    index: index.into(),
-                    line: Some(line(usize::from(index))),
-                })
-                .collect(),
+            by: by.by(),
+            rows: rows_said(rows),
         }),
         Since::Whole => api::frame::Rows::Whole(api::Whole {
             lines: (0..view.lines().len()).map(line).collect(),
@@ -272,10 +261,12 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+
     use super::{Flags, MUX_SCROLLBACK_ROWS_MAX, Scrollback, batch, said};
     use crate::api;
     use crate::asked::TerminalKey;
-    use crate::screen::{SCROLLBACK_BYTES_NONE, Screen, Since, Size};
+    use crate::screen::{RowShift, SCROLLBACK_BYTES_NONE, Screen, Since, Size};
 
     #[test]
     fn scrollback_rejects_back_beyond_total_and_overflow() {
@@ -328,7 +319,7 @@ mod tests {
         let diffs = [
             Since::Changed(vec![0, 2]),
             Since::Scrolled {
-                by: 1,
+                by: RowShift::Up(NonZeroU16::MIN),
                 rows: vec![3],
             },
             Since::Changed(vec![1, 2, 3]),
@@ -344,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn styled_one_line_scroll_cuts_wire_bytes_over_twenty_fold() {
+    fn a_styled_one_line_scroll_cuts_wire_bytes_by_most_of_the_screens_rows() {
         use prost::Message as _;
 
         let key = TerminalKey::parse(
@@ -387,7 +378,7 @@ mod tests {
             assert_eq!(
                 scrolled_since,
                 Since::Scrolled {
-                    by: 1,
+                    by: RowShift::Up(NonZeroU16::MIN),
                     rows: vec![rows - 1],
                 }
             );

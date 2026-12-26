@@ -6,6 +6,7 @@ mod input;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -25,6 +26,7 @@ use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::Grapheme;
+pub use lune_protocol::row_shift::RowShift;
 use lune_protocol::{CLIPBOARD_BYTES_MAX, ReadRowsCount};
 
 pub use libghostty_vt::color::Rgb as RgbColor;
@@ -177,7 +179,7 @@ impl View {
             .zip(&before.lines)
             .enumerate()
             .filter(|(_, (line, before))| line != before)
-            .map(|(index, _)| u16::try_from(index).expect("a terminal's rows are counted in a u16"))
+            .map(|(index, _)| row_index(index))
             .collect();
         if !allow_scroll || changed.len() <= 1 || self.lines.len() <= 1 {
             return Since::Changed(changed);
@@ -213,12 +215,12 @@ impl Draw {
 pub enum Since {
     Whole,
     Changed(Vec<u16>),
-    Scrolled { by: i32, rows: Vec<u16> },
+    Scrolled { by: RowShift, rows: Vec<u16> },
 }
 
 struct DrawDelta {
     draw: Draw,
-    by: i32,
+    shift: Option<RowShift>,
     rows: Vec<u16>,
 }
 
@@ -290,7 +292,7 @@ impl Drawn<'_> {
             .iter()
             .enumerate()
             .filter(|(_, changed)| **changed > before)
-            .map(|(index, _)| u16::try_from(index).expect("a terminal's rows are counted in a u16"))
+            .map(|(index, _)| row_index(index))
             .collect();
         if !allow_scroll || changed.len() <= 1 || before < self.kept.delta_base {
             return Since::Changed(changed);
@@ -301,58 +303,31 @@ impl Drawn<'_> {
         Since::Changed(changed)
     }
 
-    fn compose_scroll(&self, before: Draw, changed_count: usize) -> Option<(i32, Vec<u16>)> {
-        let row_count = self.kept.view.lines.len();
-        if row_count <= 1 {
-            return None;
-        }
-        let has_scroll = self
-            .kept
-            .deltas
-            .iter()
-            .any(|delta| delta.draw > before && delta.by != 0);
-        if !has_scroll {
-            return None;
-        }
-        let mut total_by: i32 = 0;
-        let mut dirty = vec![false; row_count];
+    fn compose_scroll(&self, before: Draw, changed_count: usize) -> Option<(RowShift, Vec<u16>)> {
+        let mut by = 0;
+        let mut dirty = vec![false; self.kept.view.lines.len()];
         for delta in self.kept.deltas.iter().filter(|delta| delta.draw > before) {
-            if delta.by != 0 {
-                total_by = total_by.checked_add(delta.by)?;
-                shift_dirty_mask(&mut dirty, delta.by);
+            if let Some(shift) = delta.shift {
+                by += shift.by();
+                shift.rotate(&mut dirty);
             }
             for &index in &delta.rows {
                 dirty[usize::from(index)] = true;
             }
-            if dirty.iter().all(|&is_dirty| is_dirty) {
-                return None;
-            }
         }
-        let shift = usize::try_from(total_by.unsigned_abs()).ok()?;
-        if total_by == 0 || shift >= row_count {
-            return None;
-        }
+        let shift = RowShift::within(by, self.kept.view.size.rows()).ok()?;
         let rows: Vec<u16> = dirty
             .iter()
             .enumerate()
             .filter(|(_, is_dirty)| **is_dirty)
-            .map(|(index, _)| u16::try_from(index).expect("a terminal's rows are counted in a u16"))
+            .map(|(index, _)| row_index(index))
             .collect();
-        (rows.len() < changed_count).then_some((total_by, rows))
+        (rows.len() < changed_count).then_some((shift, rows))
     }
 }
 
-fn shift_dirty_mask(dirty: &mut [bool], by: i32) {
-    let row_count = dirty.len();
-    let shift = usize::try_from(by.unsigned_abs()).expect("shift fits in usize");
-    assert!(shift > 0 && shift < row_count);
-    if by > 0 {
-        dirty.copy_within(shift..row_count, 0);
-        dirty[(row_count - shift)..row_count].fill(true);
-    } else {
-        dirty.copy_within(0..(row_count - shift), shift);
-        dirty[0..shift].fill(true);
-    }
+fn row_index(index: usize) -> u16 {
+    u16::try_from(index).expect("a terminal's rows are counted in a u16")
 }
 
 fn hash_style_color(color: StyleColor, hasher: &mut DefaultHasher) {
@@ -423,64 +398,23 @@ fn line_hash(line: &Line) -> u64 {
 fn shift_mismatch_estimate(
     before_hashes: &[u64],
     after_hashes: &[u64],
-    by: i32,
+    shift: RowShift,
     limit: usize,
 ) -> usize {
     let row_count = before_hashes.len();
-    let shift = usize::try_from(by.unsigned_abs()).expect("shift fits in usize");
-    assert!(shift > 0 && shift < row_count);
-    let mut count = shift;
-    if by > 0 {
-        for r in 0..(row_count - shift) {
-            if after_hashes[r] != before_hashes[r + shift] {
-                count += 1;
-                if count >= limit {
-                    return limit;
-                }
-            }
-        }
-    } else {
-        for r in shift..row_count {
-            if after_hashes[r] != before_hashes[r - shift] {
-                count += 1;
-                if count >= limit {
-                    return limit;
-                }
+    let mut count = shift.count();
+    for (row, after) in after_hashes.iter().enumerate() {
+        let Some(source) = shift.source(row, row_count) else {
+            continue;
+        };
+        if before_hashes[source] != *after {
+            count += 1;
+            if count >= limit {
+                return limit;
             }
         }
     }
     count
-}
-
-fn scrolled_changed_rows(
-    row_count: usize,
-    by: i32,
-    lines_equal: impl Fn(usize, usize) -> bool,
-) -> Vec<u16> {
-    let shift = usize::try_from(by.unsigned_abs()).expect("shift fits in usize");
-    assert!(shift > 0 && shift < row_count);
-    let mut rows = Vec::new();
-    if by > 0 {
-        let retained = row_count - shift;
-        for r in 0..retained {
-            if !lines_equal(r, r + shift) {
-                rows.push(u16::try_from(r).expect("a terminal's rows are counted in a u16"));
-            }
-        }
-        for r in retained..row_count {
-            rows.push(u16::try_from(r).expect("a terminal's rows are counted in a u16"));
-        }
-    } else {
-        for r in 0..shift {
-            rows.push(u16::try_from(r).expect("a terminal's rows are counted in a u16"));
-        }
-        for r in shift..row_count {
-            if !lines_equal(r, r - shift) {
-                rows.push(u16::try_from(r).expect("a terminal's rows are counted in a u16"));
-            }
-        }
-    }
-    rows
 }
 
 fn detect_scroll_shift(
@@ -488,32 +422,36 @@ fn detect_scroll_shift(
     after_hashes: &[u64],
     changed_count: usize,
     lines_equal: impl Fn(usize, usize) -> bool,
-) -> Option<(i32, Vec<u16>)> {
+) -> Option<(RowShift, Vec<u16>)> {
     let row_count = before_hashes.len();
     assert_eq!(after_hashes.len(), row_count);
-    if row_count <= 1 || changed_count <= 1 {
-        return None;
-    }
-    let max_shift = (changed_count - 1).min(row_count - 1).min(SHIFT_SEARCH_MAX);
-    let mut best_by: Option<i32> = None;
+    assert!(changed_count <= row_count);
+    let mut best_shift: Option<RowShift> = None;
     let mut best_estimate = changed_count;
-    for shift in 1..=max_shift {
-        if shift >= best_estimate {
+    for count in (1..changed_count).take(SHIFT_SEARCH_MAX) {
+        if count >= best_estimate {
             break;
         }
-        let by = i32::try_from(shift).expect("shift fits in i32");
-        for signed_by in [by, -by] {
+        let count = NonZeroU16::new(row_index(count)).expect("the search starts at 1 row");
+        for shift in [RowShift::Up(count), RowShift::Down(count)] {
             let estimate =
-                shift_mismatch_estimate(before_hashes, after_hashes, signed_by, best_estimate);
+                shift_mismatch_estimate(before_hashes, after_hashes, shift, best_estimate);
             if estimate < best_estimate {
                 best_estimate = estimate;
-                best_by = Some(signed_by);
+                best_shift = Some(shift);
             }
         }
     }
-    let by = best_by?;
-    let rows = scrolled_changed_rows(row_count, by, lines_equal);
-    (rows.len() < changed_count).then_some((by, rows))
+    let shift = best_shift?;
+    let rows: Vec<u16> = (0..row_count)
+        .filter(|&row| {
+            shift
+                .source(row, row_count)
+                .is_none_or(|source| !lines_equal(row, source))
+        })
+        .map(row_index)
+        .collect();
+    (rows.len() < changed_count).then_some((shift, rows))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -831,17 +769,7 @@ impl Screen {
                 assert_eq!(y_min, row_count, "a look back reads every row");
             }
             kept.reread = Reread::DirtyRows;
-            if updates.len() == 1 {
-                let (y, updated_line) = updates.pop().expect("single update exists");
-                kept.line_hashes[y] = line_hash(&updated_line);
-                kept.view.lines[y] = updated_line;
-                kept.changed_draws[y] = draw;
-                kept.push_delta(DrawDelta {
-                    draw,
-                    by: 0,
-                    rows: vec![u16::try_from(y).expect("a terminal's rows are counted in a u16")],
-                });
-            } else if updates.len() >= 2 {
+            if !updates.is_empty() {
                 let mut after_hashes = kept.line_hashes.clone();
                 let mut update_index = vec![None; row_count];
                 for (slot, (y, updated_line)) in updates.iter().enumerate() {
@@ -858,23 +786,18 @@ impl Screen {
                         new_line == &kept.view.lines[old_y]
                     },
                 );
-                let mut changed_indices = Vec::with_capacity(updates.len());
+                let mut changed_rows = Vec::with_capacity(updates.len());
                 for (y, updated_line) in updates {
                     kept.view.lines[y] = updated_line;
                     kept.changed_draws[y] = draw;
-                    changed_indices
-                        .push(u16::try_from(y).expect("a terminal's rows are counted in a u16"));
+                    changed_rows.push(row_index(y));
                 }
                 kept.line_hashes = after_hashes;
-                let delta = match scrolled {
-                    Some((by, rows)) => DrawDelta { draw, by, rows },
-                    None => DrawDelta {
-                        draw,
-                        by: 0,
-                        rows: changed_indices,
-                    },
+                let (shift, rows) = match scrolled {
+                    Some((shift, rows)) => (Some(shift), rows),
+                    None => (None, changed_rows),
                 };
-                kept.push_delta(delta);
+                kept.push_delta(DrawDelta { draw, shift, rows });
             }
             if changed {
                 kept.draw = draw;
@@ -1428,6 +1351,10 @@ mod tests {
 
     fn scrolling(columns: u16, rows: u16) -> Screen {
         Screen::new(size(columns, rows), 10_000).unwrap()
+    }
+
+    fn shifted(by: i32, rows: u16) -> RowShift {
+        RowShift::within(by, NonZeroU16::new(rows).unwrap()).unwrap()
     }
 
     fn answered(screen: &mut Screen, bytes: &[u8]) -> Vec<u8> {
@@ -2490,7 +2417,7 @@ mod tests {
         assert_eq!(
             drawn.since(first_draw),
             Since::Scrolled {
-                by: 1,
+                by: shifted(1, 6),
                 rows: vec![5],
             }
         );
@@ -2518,14 +2445,14 @@ mod tests {
         assert_eq!(
             drawn2.since(draw1),
             Since::Scrolled {
-                by: 1,
+                by: shifted(1, 6),
                 rows: vec![5],
             }
         );
         assert_eq!(
             drawn2.since(draw0),
             Since::Scrolled {
-                by: 2,
+                by: shifted(2, 6),
                 rows: vec![4, 5],
             }
         );
@@ -2535,7 +2462,7 @@ mod tests {
         assert_eq!(
             drawn3.since(draw0),
             Since::Scrolled {
-                by: 2,
+                by: shifted(2, 6),
                 rows: vec![0, 4, 5],
             }
         );
@@ -2563,6 +2490,36 @@ mod tests {
     }
 
     #[test]
+    fn a_viewer_behind_the_shift_history_gets_changed_rows_not_a_shift_that_lacks_an_edit() {
+        let kept = 8;
+        let shifts = u16::try_from(SHIFT_HISTORY_MAX).unwrap();
+        let rows = shifts + kept;
+        let mut screen = scrolling(20, rows);
+        for index in 1..rows {
+            let line = format!("old{index:02}\r\n");
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+        }
+        let unedited = screen.drawn().unwrap().draw();
+        assert_eq!(answered(&mut screen, b"edit"), b"");
+        let edited = screen.drawn().unwrap().draw();
+        for index in 0..shifts {
+            let line = format!("\r\nnew{index:02}");
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+            assert!(screen.drawn().unwrap().draw() > edited);
+        }
+
+        let drawn = screen.drawn().unwrap();
+        assert_eq!(
+            drawn.since(edited),
+            Since::Scrolled {
+                by: shifted(shifts.into(), rows),
+                rows: (kept..rows).collect(),
+            }
+        );
+        assert_eq!(drawn.since(unedited), Since::Changed((0..rows).collect()));
+    }
+
+    #[test]
     fn scrollback_navigation_emits_upward_and_downward_scroll_shifts() {
         let mut screen = scrolling(20, 6);
         for index in 0..16 {
@@ -2578,14 +2535,14 @@ mod tests {
         assert_eq!(
             at_back_6.since(&at_back_4),
             Since::Scrolled {
-                by: -2,
+                by: shifted(-2, 6),
                 rows: vec![0, 1],
             }
         );
         assert_eq!(
             at_back_4.since(&at_back_6),
             Since::Scrolled {
-                by: 2,
+                by: shifted(2, 6),
                 rows: vec![4, 5],
             }
         );

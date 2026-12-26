@@ -6,6 +6,7 @@ use lune_domain::projects::{Side, Size};
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::moonlight;
 use lune_protocol::mux::v1 as mux;
+use lune_protocol::row_shift::RowShift;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -532,6 +533,26 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     Ok(Row { runs, text })
 }
 
+struct ChangedRows {
+    dirty: Vec<bool>,
+    painted: Vec<(usize, Row)>,
+}
+
+fn changed_rows(rows: Vec<mux::Row>, size: Size) -> Result<ChangedRows, String> {
+    let (width, height) = size.get();
+    let mut dirty = vec![false; usize::from(height)];
+    let mut painted = Vec::with_capacity(rows.len().min(dirty.len()));
+    for mux::Row { index, line } in rows {
+        let at = usize::try_from(index).ok().filter(|at| *at < dirty.len());
+        let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
+        if std::mem::replace(&mut dirty[at], true) {
+            return Err(format!("a frame changes row {index} twice"));
+        }
+        painted.push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
+    }
+    Ok(ChangedRows { dirty, painted })
+}
+
 fn frame_size(size: Option<mux::Size>) -> Result<Size, String> {
     let size = size.ok_or("a frame has no size")?;
     let columns = Side::of("columns", size.columns)
@@ -625,32 +646,25 @@ impl Painter {
                         ));
                     }
                 };
-                let mut changed = vec![false; usize::from(height)];
-                let mut rows_painted = Vec::with_capacity(rows.len().min(usize::from(height)));
-                for mux::Row { index, line } in rows {
-                    let at = usize::try_from(index).ok().filter(|at| *at < changed.len());
-                    let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
-                    if std::mem::replace(&mut changed[at], true) {
-                        return Err(format!("a frame changes row {index} twice"));
-                    }
-                    rows_painted
-                        .push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
-                }
+                let ChangedRows {
+                    dirty: changed,
+                    painted,
+                } = changed_rows(rows, size)?;
                 match &mut shown.pending {
                     Pending::Whole => {
-                        for (at, row) in rows_painted {
+                        for (at, row) in painted {
                             shown.grid.rows[at] = row;
                         }
                     }
                     Pending::None => {
-                        for (at, row) in rows_painted {
+                        for (at, row) in painted {
                             shown.grid.rows[at] = row;
                         }
                         shown.pending = Pending::Changed { dirty: changed };
                     }
                     Pending::Changed { dirty } => {
                         assert_eq!(dirty.len(), shown.grid.rows.len());
-                        for (at, row) in rows_painted {
+                        for (at, row) in painted {
                             shown.grid.rows[at] = row;
                             dirty[at] = true;
                         }
@@ -671,30 +685,14 @@ impl Painter {
                         ));
                     }
                 };
-                if by == 0 {
-                    return Err("a scrolled frame shifts by 0 rows".to_owned());
-                }
-                let shift = usize::try_from(by.unsigned_abs())
-                    .ok()
-                    .filter(|shift| *shift < usize::from(height))
-                    .ok_or_else(|| format!("a frame of {height} rows cannot scroll by {by}"))?;
-                let mut changed = vec![false; usize::from(height)];
-                let mut rows_painted = Vec::with_capacity(rows.len().min(usize::from(height)));
-                for mux::Row { index, line } in rows {
-                    let at = usize::try_from(index).ok().filter(|at| *at < changed.len());
-                    let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
-                    if std::mem::replace(&mut changed[at], true) {
-                        return Err(format!("a frame changes row {index} twice"));
-                    }
-                    rows_painted
-                        .push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
-                }
-                if by > 0 {
-                    shown.grid.rows.rotate_left(shift);
-                } else {
-                    shown.grid.rows.rotate_right(shift);
-                }
-                for (at, row) in rows_painted {
+                let shift =
+                    RowShift::within(by, size.rows.cells()).map_err(|error| error.to_string())?;
+                let ChangedRows { painted, .. } = changed_rows(rows, size)?;
+                shift
+                    .said_by(painted.iter().map(|(at, _)| *at), usize::from(height))
+                    .map_err(|error| error.to_string())?;
+                shift.rotate(&mut shown.grid.rows);
+                for (at, row) in painted {
                     shown.grid.rows[at] = row;
                 }
                 shown.pending = Pending::Whole;
@@ -2212,6 +2210,10 @@ mod tests {
             )
             .unwrap_err(),
             "a frame changes row 0 twice"
+        );
+        assert_eq!(
+            shown(&tell_seen, &painter, scrolled_frame(2, vec![(3, r("z"))])).unwrap_err(),
+            "a frame scrolled by 2 says 1 of the rows it reveals"
         );
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("failed Scrolled must leave prior pending delta intact");
