@@ -588,22 +588,23 @@ In Normal, `Ctrl w` also works on the focused pane:
 | `Ctrl w >`, `Ctrl w <` | Make the pane wider, or narrower |
 | `Ctrl w +`, `Ctrl w -` | Make the pane taller, or shorter |
 | `Ctrl w Shift` and an arrow | Grow the pane on that side |
+| `Ctrl w =` | Take the layout's size from the window that owns it |
 
-`Layout` (`Space l`) also zooms and swaps panes, and grows or shrinks the
-focused one on the side you pick.
+`Layout` (`Space l`) also zooms and swaps panes, grows or shrinks the
+focused one on the side you pick, and takes the size (`Space l =`).
 
 Each worktree's layout takes its size from one lune at a time — the one you
-last typed or pasted into (or the first lune that shows a worktree nobody has
-sized yet). Opening a worktree from another window or another computer never
-resizes its terminals: a lune that does not own the size shows the layout at
-the owner's size (cropped around the focused cursor if smaller, or leaving
-extra space empty if larger) and notes this in the status and tab bars until
-you type or paste into a terminal to take it. When the owner resizes its
-window, the layout follows; when it leaves, the size stays until another lune
-takes it, or until a lune opens on the computer that last owned it while no
-owner is showing the worktree. A phone hold on a single terminal still goes
-before the layout's size and gives back the layout's current size when
-released.
+last typed or pasted into or took the size with (or the first lune that shows a
+worktree nobody has sized yet). Opening a worktree from another window or
+another computer never resizes its terminals: a lune that does not own the size
+shows the layout at the owner's size (cropped around the focused cursor if
+smaller, or leaving extra space empty if larger) and notes this in the status
+and tab bars until you take it: click either note, press `Ctrl w =` in Normal,
+or type or paste into a terminal. When the owner resizes its window, the layout
+follows; when it leaves, the size stays until another lune takes it, or until a
+lune opens on the computer that last owned it while no owner is showing the
+worktree. A phone hold on a single terminal still goes before the layout's size
+and gives back the layout's current size when released.
 
 The status bar shows the newest notice and counts other active notices.
 Info fades after 3 seconds, warnings after 10 and errors after 15, unless

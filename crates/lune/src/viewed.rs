@@ -1127,6 +1127,13 @@ enum Typing {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeStanding {
+    Owned,
+    Foreign(ForeignSize),
+    Untold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closing {
     Unarmed,
     Armed { view: ViewId, input: u64 },
@@ -1178,17 +1185,24 @@ impl Layout {
             .is_some_and(|key| self.laid().is_some_and(|laid| laid.keys().contains(&key)))
     }
 
-    fn foreign_size(&self) -> Option<ForeignSize> {
-        let laid = self.laid()?;
-        match laid.size_ownership() {
-            SizeOwnership::Other => Some(if self.runs_in_layout() {
+    fn size_standing(&self) -> SizeStanding {
+        match self.laid().map(Laid::size_ownership) {
+            Some(SizeOwnership::Owned) => SizeStanding::Owned,
+            Some(SizeOwnership::Other) => SizeStanding::Foreign(if self.runs_in_layout() {
                 ForeignSize::InTerminal
             } else {
                 ForeignSize::CanTake {
-                    can_type: matches!(self.typing(), Typing::Into(_)),
+                    can_type: matches!(self.laid_typing(), Typing::Into(_)),
                 }
             }),
-            SizeOwnership::Owned | SizeOwnership::Unknown => None,
+            Some(SizeOwnership::Unknown) | None => SizeStanding::Untold,
+        }
+    }
+
+    fn foreign_size(&self) -> Option<ForeignSize> {
+        match self.size_standing() {
+            SizeStanding::Foreign(foreign) => Some(foreign),
+            SizeStanding::Owned | SizeStanding::Untold => None,
         }
     }
 
@@ -1481,6 +1495,10 @@ impl Layout {
         if self.awaiting.is_some() {
             return Typing::Later;
         }
+        self.laid_typing()
+    }
+
+    fn laid_typing(&self) -> Typing {
         let Some(focused) = self.laid().and_then(Laid::focused) else {
             return Typing::Later;
         };
@@ -4418,13 +4436,16 @@ impl Viewed {
 
     #[must_use]
     pub fn take_size(&mut self) -> Option<&'static str> {
-        match self.layout.foreign_size() {
-            Some(ForeignSize::CanTake { .. }) => {
+        match self.layout.size_standing() {
+            SizeStanding::Foreign(ForeignSize::CanTake { .. }) => {
                 self.ask_take_size();
                 None
             }
-            Some(ForeignSize::InTerminal) => Some("cannot take size inside its own terminal"),
-            None => Some("this window already owns the layout size"),
+            SizeStanding::Foreign(ForeignSize::InTerminal) => {
+                Some("cannot take size inside its own terminal")
+            }
+            SizeStanding::Owned => Some("this window already owns the layout size"),
+            SizeStanding::Untold => Some("luned has not said who owns the layout size"),
         }
     }
 
@@ -5130,7 +5151,7 @@ impl Viewed {
                 Clicked::Nothing
             }
             Moused::TakeSize => {
-                let _ = self.take_size();
+                self.ask_take_size();
                 Clicked::Nothing
             }
             Moused::TakeBack(view) => {
@@ -10888,6 +10909,11 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
         ];
 
+        let now = Instant::now();
+        let step_away = WaitingFor::Step {
+            ask: AskNumber::of(2).unwrap(),
+            step: NonZeroU64::new(1).unwrap(),
+        };
         for (found, phone_size) in non_typing_views {
             let mut layout = Layout::new(worktree(1), None);
             layout.laid_out(make_laid(found, phone_size));
@@ -10895,6 +10921,13 @@ diff --git a/src/lib.rs b/src/lib.rs
                 layout.foreign_size(),
                 Some(ForeignSize::CanTake { can_type: false })
             );
+            layout.await_focus(step_away, now);
+            assert_eq!(
+                layout.foreign_size(),
+                Some(ForeignSize::CanTake { can_type: false }),
+                "the hint stays put until the step is heard"
+            );
+            layout.forget_step(now);
             let area = Rect::new(0, 0, 80, 1);
             let mut buffer = Buffer::empty(area);
             draw_foreign_size_bar(&mut buffer, area, &[], layout.foreign_size().unwrap());
@@ -10946,6 +10979,14 @@ diff --git a/src/lib.rs b/src/lib.rs
             terminal_layout.foreign_size(),
             Some(ForeignSize::CanTake { can_type: true })
         );
+        terminal_layout.await_focus(step_away, now);
+        assert_eq!(terminal_layout.typing(), Typing::Later);
+        assert_eq!(
+            terminal_layout.foreign_size(),
+            Some(ForeignSize::CanTake { can_type: true }),
+            "the hint stays put until the step is heard"
+        );
+        terminal_layout.forget_step(now);
 
         let wide = Rect::new(0, 0, 80, 1);
         let spans = tab_spans(terminal_layout.named_tabs(), wide.width);

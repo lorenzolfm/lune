@@ -3675,7 +3675,7 @@ pub struct App {
     settling: Settling,
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
-    drawn_bar_links: Spots<statusbar::BarSpot>,
+    drawn_bar_spots: Spots<statusbar::BarSpot>,
     heard_subscriptions: subscriptions::Heard,
     hardware: hardware::Poll,
     updates: update::Updates,
@@ -6680,7 +6680,7 @@ impl App {
             settling: Settling::default(),
             drawn: Drawn::Nothing,
             drawn_aloud: Spots::default(),
-            drawn_bar_links: Spots::default(),
+            drawn_bar_spots: Spots::default(),
             heard_subscriptions: subscriptions::Heard::default(),
             hardware: hardware::Poll::default(),
             updates: update::Updates::default(),
@@ -9463,7 +9463,7 @@ impl App {
         });
         let link = spot.and_then(|spot| self.viewed().and_then(|viewed| viewed.pointed(spot)));
         let bar = (!covered)
-            .then(|| self.drawn_bar_links.hovered(pointer))
+            .then(|| self.drawn_bar_spots.hovered(pointer))
             .flatten();
         Hover {
             link,
@@ -12250,10 +12250,10 @@ impl App {
             }
         }
         let button = || self.drawn_aloud.at(at).copied().map(Hit::Aloud);
-        let bar_link = || {
+        let bar_spot = || {
             (!self.covered())
                 .then(|| {
-                    self.drawn_bar_links.at(at).cloned().map(|spot| match spot {
+                    self.drawn_bar_spots.at(at).cloned().map(|spot| match spot {
                         statusbar::BarSpot::Link(link) => Hit::Number(link),
                         statusbar::BarSpot::TakeSize => Hit::TakeSize,
                     })
@@ -12261,7 +12261,7 @@ impl App {
                 .flatten()
         };
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some(hit) = self.drawn.at(at).or_else(button).or_else(bar_link)
+            && let Some(hit) = self.drawn.at(at).or_else(button).or_else(bar_spot)
         {
             self.burst = Some(Burst::new(at, now.steady));
             self.hit(hit, now);
@@ -17837,7 +17837,7 @@ impl App {
         } else {
             SpinnerFrame::REST
         };
-        let (bar_links, bar_cadence) =
+        let (bar_spots, bar_cadence) =
             statusbar::draw(buffer, bar, &bar_snapshot, bar_spinner, now.system);
         cadence.merge(bar_cadence);
         let aloud_buttons = self.sidebar.aloud_buttons().clone();
@@ -17845,7 +17845,7 @@ impl App {
             drawn.light(buffer, pointer);
             aloud_buttons.light(buffer, pointer);
             if !covered {
-                bar_links.raise(buffer, pointer);
+                bar_spots.raise(buffer, pointer);
             }
         }
         let cursor_placement = if self.over.is_some() {
@@ -17868,7 +17868,7 @@ impl App {
             frame.set_cursor_position(placement.position);
         }
         self.drawn = drawn;
-        self.drawn_bar_links = bar_links;
+        self.drawn_bar_spots = bar_spots;
         let painted = Painted {
             at: now,
             cadence,
@@ -37532,6 +37532,84 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
         );
+    }
+
+    #[test]
+    fn taking_the_size_is_offered_only_from_another_window_and_a_refusal_says_why() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let shown = app.viewed().unwrap().number();
+        let laid = |owns_size| {
+            let laid = luned::Laid::heard(luned::api::show_response::Laid {
+                worktree: 100,
+                size: Some(luned::api::show_request::Size {
+                    columns: 40,
+                    rows: 20,
+                }),
+                views: vec![luned::api::show_response::View {
+                    id: 1,
+                    rect: Some(luned::api::show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 40,
+                        rows: 20,
+                    }),
+                    found: Some(luned::api::show_response::view::Found::Review(())),
+                    phone_size: None,
+                }],
+                shown: Some(luned::api::show_response::laid::Shown::Tiled(1)),
+                version: None,
+                owns_size,
+                tabs: Vec::new(),
+            })
+            .unwrap();
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            )
+        };
+        let mut take_size = |app: &mut App| {
+            press_key(app, &mut terminal, WINDOW.0, WINDOW.1, now);
+            press_key(
+                app,
+                &mut terminal,
+                KeyCode::Char('='),
+                KeyModifiers::NONE,
+                now,
+            );
+        };
+        let newest = |app: &App| {
+            let notices = app.sidebar.notices();
+            notices.toasts().next().map(|it| it.text().to_owned())
+        };
+
+        let untold = Some("luned has not said who owns the layout size".to_owned());
+        take_size(&mut app);
+        assert_eq!(newest(&app), untold, "no layout has arrived");
+        app.handle_at(laid(None), now);
+        assert!(!app.context().fits(crate::actions::Action::TakeSize));
+        take_size(&mut app);
+        assert_eq!(newest(&app), untold, "an older luned tells no owner");
+
+        app.handle_at(laid(Some(true)), now);
+        assert!(!app.context().fits(crate::actions::Action::TakeSize));
+        take_size(&mut app);
+        let owned = Some("this window already owns the layout size".to_owned());
+        assert_eq!(newest(&app), owned);
+
+        let said = app.sidebar.notices().toasts().len();
+        app.handle_at(laid(Some(false)), now);
+        assert!(app.context().fits(crate::actions::Action::TakeSize));
+        take_size(&mut app);
+        assert_eq!(app.sidebar.notices().toasts().len(), said);
     }
 
     #[test]
