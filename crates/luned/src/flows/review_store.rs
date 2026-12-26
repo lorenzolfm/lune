@@ -1173,16 +1173,33 @@ mod tests {
             .unwrap();
     }
 
+    fn copy_review_dir(from: &Path, to: &Path, told: impl Fn(String) -> String) {
+        fs::create_dir_all(to).unwrap();
+        for saved in fs::read_dir(from).unwrap() {
+            let saved = saved.unwrap();
+            let copied = told(fs::read_to_string(saved.path()).unwrap());
+            fs::write(to.join(saved.file_name()), copied).unwrap();
+        }
+    }
+
     #[test]
     fn list_reviews_warm_cache_skips_locks_and_parses_across_512_reviews() {
         let state = tempfile::tempdir().unwrap();
         let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let dir_of = |sha: &GitOid| lune_domain::reviews::review_dir(state.path(), &pr, sha);
+        let first_sha = sha_for_index(1);
+        let first = dir_of(&first_sha).unwrap();
+        let report = ReviewReport::parse(&sample_json(&first_sha, "draft body", false)).unwrap();
+        save_review_dir(&first, &report, Some("Adds widget")).unwrap();
         for index in 0..SAVED_REVIEWS_MAX {
             let sha = sha_for_index(index + 1);
-            let dir = lune_domain::reviews::review_dir(state.path(), &pr, &sha).unwrap();
-            let report = ReviewReport::parse(&sample_json(&sha, "draft body", false)).unwrap();
-            save_review_dir(&dir, &report, Some("Adds widget")).unwrap();
+            let dir = dir_of(&sha).unwrap();
+            if index > 0 {
+                copy_review_dir(&first, &dir, |saved| {
+                    saved.replace(first_sha.as_str(), sha.as_str())
+                });
+            }
             let mtime = base + Duration::from_secs(index as u64);
             set_file_mtime(&dir.join(REVIEW_JSON_FILE), mtime);
             set_file_mtime(&dir.join(FINDINGS_FILE), mtime);
