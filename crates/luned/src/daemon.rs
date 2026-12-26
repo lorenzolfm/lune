@@ -1416,7 +1416,9 @@ impl Daemon for Host {
             return daemon.list_sessions(asked).await;
         }
         let page = self
-            .indexed(move |index, folders, context| index.list_sessions(folders, context, &parsed))
+            .indexed(move |index, folders, context, wanted| {
+                index.list_sessions_while(folders, context, &parsed, wanted)
+            })
             .await?;
         Ok(Response::new(ListSessionsResponse {
             sessions: page.to_api(),
@@ -1435,8 +1437,8 @@ impl Daemon for Host {
             return daemon.search_sessions(asked).await;
         }
         let page = self
-            .indexed(move |index, folders, context| {
-                index.search_sessions(folders, context, &parsed)
+            .indexed(move |index, folders, context, wanted| {
+                index.search_sessions_while(folders, context, &parsed, wanted)
             })
             .await?;
         Ok(Response::new(SearchSessionsResponse {
@@ -4757,6 +4759,14 @@ async fn blocking<T: Send + 'static>(
         .map_err(InternalError::TaskLost)
 }
 
+async fn blocking_while<T: Send + 'static>(
+    job: impl FnOnce(&program::Wanted) -> Option<T> + Send + 'static,
+) -> Result<T, InternalError> {
+    let (_cancel, wanted) = program::cancel();
+    let done = blocking(move || job(&wanted)).await?;
+    Ok(done.expect("a job is given up only once its answer is dropped"))
+}
+
 fn ask_layouts<T>(
     layouts: &SyncSender<layouts::Command>,
     question: impl FnOnce(oneshot::Sender<T>) -> layouts::Command,
@@ -4906,14 +4916,15 @@ impl Host {
             &sessions::SessionIndex,
             &transcripts::Folders,
             &sessions::ProjectContext,
-        ) -> sessions::SessionsPage
+            &program::Wanted,
+        ) -> Option<sessions::SessionsPage>
         + Send
         + 'static,
     ) -> Result<sessions::SessionsPage, Status> {
         let context = self.session_context().await?;
         let folders = self.folders.clone();
         let index = Arc::clone(&self.sessions);
-        let page = blocking(move || read(&index, &folders, &context)).await?;
+        let page = blocking_while(move |wanted| read(&index, &folders, &context, wanted)).await?;
         Ok(page)
     }
 
@@ -6238,6 +6249,30 @@ mod tests {
 
         drop(guard);
         assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
+    }
+
+    #[test]
+    fn a_blocking_job_is_given_up_once_its_answer_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let answered =
+            runtime.block_on(super::blocking_while(|wanted| wanted.still().then_some(7)));
+        assert_eq!(answered.unwrap(), 7);
+
+        let (begun, begins) = tokio::sync::oneshot::channel();
+        let (told, tells) = mpsc::channel();
+        runtime.block_on(async {
+            let asked = tokio::spawn(super::blocking_while(move |wanted| {
+                begun.send(()).unwrap();
+                told.send(wanted.wait_for(lune_waits::OUTLASTING)).unwrap();
+                None::<()>
+            }));
+            begins.await.unwrap();
+            asked.abort();
+            assert!(asked.await.unwrap_err().is_cancelled());
+        });
+        assert!(!lune_waits::heard("the job hears it was given up", &tells));
     }
 
     #[test]

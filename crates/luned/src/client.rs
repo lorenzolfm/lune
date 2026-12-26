@@ -2468,10 +2468,10 @@ mod tests {
     use std::time::Duration;
 
     use lune_protocol::socket::SocketId;
-    use lune_waits::{Began, Gap, Lasted, Patience, eventually_async};
+    use lune_waits::{Began, Gap, Lasted, Patience, awaited, eventually_async};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{UnixListener, UnixStream};
-    use tokio::sync::{Notify, mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot, watch};
     use tokio::time::Instant;
     use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
     use tokio_stream::{Stream, StreamExt as _};
@@ -2539,6 +2539,22 @@ mod tests {
         watch_versioned: Arc<AtomicBool>,
         watch_unchanged: Arc<AtomicUsize>,
         watch_afters: Arc<Mutex<Vec<Option<api::Version>>>>,
+        searching: watch::Sender<usize>,
+    }
+
+    struct Searching(watch::Sender<usize>);
+
+    impl Searching {
+        fn begun(searching: &watch::Sender<usize>) -> Searching {
+            searching.send_modify(|searches| *searches += 1);
+            Searching(searching.clone())
+        }
+    }
+
+    impl Drop for Searching {
+        fn drop(&mut self) {
+            self.0.send_modify(|searches| *searches -= 1);
+        }
     }
 
     impl Stub {
@@ -2558,6 +2574,7 @@ mod tests {
                 watch_versioned: Arc::new(AtomicBool::new(true)),
                 watch_unchanged: Arc::new(AtomicUsize::new(0)),
                 watch_afters: Arc::new(Mutex::new(Vec::new())),
+                searching: watch::Sender::new(0),
             }
         }
 
@@ -2930,7 +2947,8 @@ mod tests {
             &self,
             _: GrpcRequest<SearchSessionsRequest>,
         ) -> Result<GrpcResponse<SearchSessionsResponse>, Status> {
-            Err(unserved())
+            let _searching = Searching::begun(&self.searching);
+            pending().await
         }
 
         async fn say(&self, _: GrpcRequest<SayRequest>) -> Result<GrpcResponse<()>, Status> {
@@ -3874,6 +3892,37 @@ mod tests {
                 matches!(unversioned.next().await, Err(WatchError::Unread(_))),
                 "Watching::next rejects an answer with no version"
             );
+        });
+    }
+
+    #[test]
+    fn a_question_dropped_midway_ends_its_handler_and_keeps_the_channel() {
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let mut searching = stub.searching.subscribe();
+        let served = stub.serve(&folder);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let Reached::Matched(shared) = reach(&folder).await.unwrap() else {
+                panic!("the own build did not match");
+            };
+            let client = shared.clone();
+            let asked = tasks.spawn(async move {
+                let request = SearchSessionsRequest::default();
+                client.search_sessions(ANSWER, request).await
+            });
+            let begun = searching.wait_for(|searches| *searches == 1);
+            drop(awaited("the search reaches its handler", begun).await);
+
+            asked.abort();
+            assert!(asked.await.unwrap_err().is_cancelled());
+            let ended = searching.wait_for(|searches| *searches == 0);
+            drop(awaited("the dropped search ends its handler", ended).await);
+
+            assert!(!shared.gone.is(), "the channel outlives the question");
+            shared.list_agents(ANSWER).await.unwrap();
+            assert_eq!(served.accepted(), 1, "the next question rides the same one");
         });
     }
 
