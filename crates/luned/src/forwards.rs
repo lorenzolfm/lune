@@ -753,8 +753,6 @@ struct TcpWriterPipeline<W, T, F> {
     to_peer: TunnelSender<T>,
     window_update: F,
     shutdown_context: String,
-    write_error_prefix: &'static str,
-    shutdown_error_prefix: &'static str,
 }
 
 impl<W, T, F> TcpWriterPipeline<W, T, F>
@@ -774,8 +772,6 @@ where
             to_peer,
             window_update,
             shutdown_context,
-            write_error_prefix,
-            shutdown_error_prefix,
         } = self;
         let mut consumed_frames: usize = 0;
         let end = loop {
@@ -786,7 +782,7 @@ where
             match input {
                 TcpWriterInput::Data(chunk) => {
                     if let Err(error) = tcp_write.write_all(&chunk.into_bytes()).await {
-                        break TcpWriterEnd::WriteFailed(format!("{write_error_prefix}: {error}"));
+                        break TcpWriterEnd::WriteFailed(format!("write failed: {error}"));
                     }
                     consumed_frames += 1;
                     if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
@@ -799,9 +795,7 @@ where
                 }
                 TcpWriterInput::HalfClose => {
                     if let Err(error) = tcp_write.shutdown().await {
-                        break TcpWriterEnd::WriteFailed(format!(
-                            "{shutdown_error_prefix}: {error}"
-                        ));
+                        break TcpWriterEnd::WriteFailed(format!("shutdown failed: {error}"));
                     }
                     break TcpWriterEnd::PeerHalfClosed;
                 }
@@ -1935,8 +1929,6 @@ async fn proxy_local_connection(
         to_peer: to_remote.clone(),
         window_update: move |credit| client_window_update(connection_id, credit),
         shutdown_context: writer_context.clone(),
-        write_error_prefix: "local write failed",
-        shutdown_error_prefix: "local shutdown failed",
     }
     .start();
 
@@ -2095,7 +2087,7 @@ async fn drain_after_remote_close(context: &str, write_task: TcpWriterTask) -> R
     };
     match check_writer_join(context, joined) {
         TcpWriterEnd::PeerHalfClosed | TcpWriterEnd::PeerClosed => Ok(()),
-        TcpWriterEnd::WriteFailed(why) => Err(why),
+        TcpWriterEnd::WriteFailed(why) => Err(format!("local {why}")),
     }
 }
 
@@ -2121,7 +2113,7 @@ async fn finish_client_writer(
                     "{context}: tunnel closed before reporting write failure"
                 ));
             }
-            ClientWriterOutcome::Failed(why)
+            ClientWriterOutcome::Failed(format!("local {why}"))
         }
     }
 }
@@ -2927,8 +2919,6 @@ async fn run_server_open_connection(
         to_peer: to_client.clone(),
         window_update: move |credit| Ok(server_window_update(connection_id, credit)),
         shutdown_context: writer_context.clone(),
-        write_error_prefix: "write failed",
-        shutdown_error_prefix: "shutdown failed",
     }
     .start();
 
@@ -4564,6 +4554,7 @@ mod tests {
         assert_eq!(forwards.list(None), recovered_forwards);
     }
 
+    #[derive(Clone, Default)]
     struct MockTcpWriter {
         written: Arc<Mutex<Vec<u8>>>,
         shutdown_calls: Arc<AtomicUsize>,
@@ -4597,119 +4588,129 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn tcp_writer_pipeline_refills_window_handles_shutdown_and_check_join() {
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let shutdown_calls = Arc::new(AtomicUsize::new(0));
-        let (input_tx, input_rx) = mpsc::channel(TUNNEL_WINDOW_REFILL_FRAMES + 2);
-        let (to_peer, mut outgoing) = TunnelSender::channel();
+    async fn run_mock_writer(
+        tcp_write: &MockTcpWriter,
+        inputs: Vec<TcpWriterInput>,
+    ) -> (TcpWriterEnd, PrioritizedStream<TunnelFromClient>) {
+        let (input_tx, from_peer) = mpsc::channel(TUNNEL_PENDING_FRAMES_MAX);
+        let (to_peer, outgoing) = TunnelSender::channel();
         let connection_id = ConnectionId::of_api(7).unwrap();
-
         let task = TcpWriterPipeline {
-            tcp_write: MockTcpWriter {
-                written: Arc::clone(&written),
-                shutdown_calls: Arc::clone(&shutdown_calls),
-                write_error: None,
-                shutdown_error: None,
-            },
-            from_peer: input_rx,
+            tcp_write: tcp_write.clone(),
+            from_peer,
             to_peer,
             window_update: move |credit| client_window_update(connection_id, credit),
-            shutdown_context: "test writer".to_owned(),
-            write_error_prefix: "local write failed",
-            shutdown_error_prefix: "local shutdown failed",
+            shutdown_context: "mock writer".to_owned(),
         }
         .start();
-
-        for index in 0..TUNNEL_WINDOW_REFILL_FRAMES {
-            let chunk = TunnelChunk::parse(vec![u8::try_from(index % 251).unwrap()]).unwrap();
-            input_tx.send(TcpWriterInput::Data(chunk)).await.unwrap();
+        for input in inputs {
+            input_tx.try_send(input).expect("inputs fit the queue");
         }
-        input_tx.send(TcpWriterInput::HalfClose).await.unwrap();
+        drop(input_tx);
+        let end = task.drain().await.expect("writer task was running");
+        (end.unwrap(), outgoing)
+    }
 
-        let joined = task.drain().await.expect("writer task was running");
-        assert_eq!(
-            check_writer_join("test writer", joined),
-            TcpWriterEnd::PeerHalfClosed
-        );
-        assert_eq!(locked(&written).len(), TUNNEL_WINDOW_REFILL_FRAMES);
-        assert_eq!(shutdown_calls.load(Ordering::Acquire), 1);
+    fn data(byte: u8) -> TcpWriterInput {
+        TcpWriterInput::Data(TunnelChunk::parse(vec![byte]).unwrap())
+    }
 
-        let frame = outgoing.next().await.expect("expected window refill frame");
+    #[tokio::test]
+    async fn tcp_writer_refills_the_window_once_per_batch_and_half_closes() {
+        let tcp = MockTcpWriter::default();
+        let sent: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(TUNNEL_WINDOW_REFILL_FRAMES + 1)
+            .collect();
+        let mut inputs: Vec<TcpWriterInput> = sent.iter().copied().map(data).collect();
+        inputs.push(TcpWriterInput::HalfClose);
+
+        let (end, mut outgoing) = run_mock_writer(&tcp, inputs).await;
+
+        assert_eq!(end, TcpWriterEnd::PeerHalfClosed);
+        assert_eq!(*locked(&tcp.written), sent);
+        assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 1);
         assert_eq!(
-            frame.frame,
+            outgoing.next().await.expect("one refill").frame,
             Some(ClientFrame::WindowUpdate(
                 tunnel_from_client::WindowUpdate {
-                    conn_id: connection_id.get(),
-                    frames: WindowCredit::from_consumed(TUNNEL_WINDOW_REFILL_FRAMES).to_api(),
+                    conn_id: 7,
+                    frames: u32::try_from(TUNNEL_WINDOW_REFILL_FRAMES).unwrap(),
                 }
             ))
         );
+        assert!(outgoing.next().await.is_none());
+    }
 
-        for kind in [ErrorKind::NotConnected, ErrorKind::BrokenPipe] {
-            let close_shutdown_calls = Arc::new(AtomicUsize::new(0));
-            let (close_tx, close_rx) = mpsc::channel(1);
-            let (close_to_peer, _close_outgoing) = TunnelSender::channel();
-            let close_task = TcpWriterPipeline {
-                tcp_write: MockTcpWriter {
-                    written: Arc::new(Mutex::new(Vec::new())),
-                    shutdown_calls: Arc::clone(&close_shutdown_calls),
-                    write_error: None,
-                    shutdown_error: Some(kind),
-                },
-                from_peer: close_rx,
-                to_peer: close_to_peer,
-                window_update: move |credit| {
-                    Ok::<_, Status>(server_window_update(connection_id, credit))
-                },
-                shutdown_context: "peer close writer".to_owned(),
-                write_error_prefix: "write failed",
-                shutdown_error_prefix: "shutdown failed",
-            }
-            .start();
-            drop(close_tx);
-            let close_joined = close_task.drain().await.expect("close writer was running");
-            assert_eq!(
-                check_writer_join("peer close writer", close_joined),
-                TcpWriterEnd::PeerClosed
-            );
-            assert_eq!(close_shutdown_calls.load(Ordering::Acquire), 1);
+    #[tokio::test]
+    async fn tcp_writer_shuts_the_socket_down_when_the_peer_closes() {
+        for shutdown_error in [
+            None,
+            Some(ErrorKind::NotConnected),
+            Some(ErrorKind::BrokenPipe),
+        ] {
+            let tcp = MockTcpWriter {
+                shutdown_error,
+                ..MockTcpWriter::default()
+            };
+            let (end, _outgoing) = run_mock_writer(&tcp, vec![data(1)]).await;
+            assert_eq!(end, TcpWriterEnd::PeerClosed);
+            assert_eq!(*locked(&tcp.written), [1]);
+            assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 1);
         }
+    }
 
-        let (err_tx, err_rx) = mpsc::channel(1);
-        let (err_to_peer, _err_outgoing) = TunnelSender::channel();
-        let err_task = TcpWriterPipeline {
-            tcp_write: MockTcpWriter {
-                written: Arc::new(Mutex::new(Vec::new())),
-                shutdown_calls: Arc::new(AtomicUsize::new(0)),
-                write_error: Some(ErrorKind::BrokenPipe),
-                shutdown_error: None,
-            },
-            from_peer: err_rx,
-            to_peer: err_to_peer,
-            window_update: move |credit| client_window_update(connection_id, credit),
-            shutdown_context: "error writer".to_owned(),
-            write_error_prefix: "local write failed",
-            shutdown_error_prefix: "local shutdown failed",
-        }
-        .start();
-        err_tx
-            .send(TcpWriterInput::Data(TunnelChunk::parse(vec![1]).unwrap()))
-            .await
-            .unwrap();
-        let err_joined = err_task.drain().await.expect("error writer was running");
-        match check_writer_join("error writer", err_joined) {
-            TcpWriterEnd::WriteFailed(message) => {
-                assert!(message.starts_with("local write failed: "), "{message}");
-            }
-            other => panic!("expected WriteFailed, got {other:?}"),
-        }
-
-        let handle = tokio::spawn(async { std::future::pending::<TcpWriterEnd>().await });
-        handle.abort();
-        let cancelled = handle.await;
+    #[tokio::test]
+    async fn tcp_writer_says_whether_the_write_or_the_shutdown_failed() {
+        let tcp = MockTcpWriter {
+            write_error: Some(ErrorKind::BrokenPipe),
+            ..MockTcpWriter::default()
+        };
+        let (end, _outgoing) = run_mock_writer(&tcp, vec![data(1)]).await;
         assert_eq!(
-            check_writer_join("cancelled writer", cancelled),
+            end,
+            TcpWriterEnd::WriteFailed("write failed: mock write error".to_owned())
+        );
+        assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 0);
+
+        let tcp = MockTcpWriter {
+            shutdown_error: Some(ErrorKind::NotConnected),
+            ..MockTcpWriter::default()
+        };
+        let (end, _outgoing) = run_mock_writer(&tcp, vec![TcpWriterInput::HalfClose]).await;
+        assert_eq!(
+            end,
+            TcpWriterEnd::WriteFailed("shutdown failed: mock shutdown error".to_owned())
+        );
+        assert_eq!(tcp.shutdown_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn client_says_a_failed_writer_is_local() {
+        let failed = || TcpWriterEnd::WriteFailed("write failed: gone".to_owned());
+        let connection_id = ConnectionId::of_api(7).unwrap();
+        let (to_remote, mut outgoing) = TunnelSender::channel();
+
+        let outcome = finish_client_writer("writer", Ok(failed()), &to_remote, connection_id).await;
+        assert_eq!(
+            outcome,
+            ClientWriterOutcome::Failed("local write failed: gone".to_owned())
+        );
+        assert_eq!(outgoing.next().await, Some(client_close(connection_id)));
+
+        let task = TcpWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move { failed() })));
+        assert_eq!(
+            drain_after_remote_close("writer", task).await,
+            Err("local write failed: gone".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn check_writer_join_reads_a_cancelled_writer_as_a_closed_peer() {
+        let handle = tokio::spawn(std::future::pending::<TcpWriterEnd>());
+        handle.abort();
+        assert_eq!(
+            check_writer_join("cancelled writer", handle.await),
             TcpWriterEnd::PeerClosed
         );
     }
