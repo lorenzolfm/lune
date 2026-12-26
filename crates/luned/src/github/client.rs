@@ -1087,6 +1087,21 @@ impl GitHubClient {
         }
     }
 
+    fn wait_ready<'a>(
+        &self,
+        state: MutexGuard<'a, BudgetState>,
+        wait: Duration,
+        wanted: Option<&Wanted>,
+    ) -> MutexGuard<'a, BudgetState> {
+        let cancel_slice = Duration::from_millis(50);
+        let slice = wanted.map_or(wait, |_| wait.min(cancel_slice));
+        let (next, _) = self
+            .ready
+            .wait_timeout(state, slice)
+            .unwrap_or_else(PoisonError::into_inner);
+        next
+    }
+
     pub fn acquire_while(
         &self,
         resource: Resource,
@@ -1101,7 +1116,6 @@ impl GitHubClient {
         });
         let start = Instant::now();
         let deadline = start + max_wait;
-        let cancel_slice = Duration::from_millis(50);
         let mut state = locked(&self.budget);
         loop {
             if wanted.is_some_and(|w| !w.still()) {
@@ -1122,15 +1136,7 @@ impl GitHubClient {
                         why: format!("waiting out {resource} rate limit backoff"),
                     });
                 }
-                let mut wait = remaining.min(deadline.saturating_duration_since(now));
-                if wanted.is_some() {
-                    wait = wait.min(cancel_slice);
-                }
-                let (next, _) = self
-                    .ready
-                    .wait_timeout(state, wait)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state = next;
+                state = self.wait_ready(state, remaining, wanted);
                 continue;
             }
             if state.in_flight >= self.config.concurrent_max {
@@ -1146,17 +1152,10 @@ impl GitHubClient {
                         ),
                     });
                 }
-                let mut wait = deadline
+                let wait = deadline
                     .saturating_duration_since(now)
                     .min(Duration::from_millis(200));
-                if wanted.is_some() {
-                    wait = wait.min(cancel_slice);
-                }
-                let (next, _) = self
-                    .ready
-                    .wait_timeout(state, wait)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state = next;
+                state = self.wait_ready(state, wait, wanted);
                 continue;
             }
             match state.bucket_mut(resource).try_take(cost, now) {
@@ -1178,15 +1177,7 @@ impl GitHubClient {
                             why: format!("local {resource} token bucket empty"),
                         });
                     }
-                    let mut wait = wait_needed.min(deadline.saturating_duration_since(now));
-                    if wanted.is_some() {
-                        wait = wait.min(cancel_slice);
-                    }
-                    let (next, _) = self
-                        .ready
-                        .wait_timeout(state, wait)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state = next;
+                    state = self.wait_ready(state, wait_needed, wanted);
                 }
             }
         }
@@ -1257,6 +1248,51 @@ impl GitHubClient {
         }
     }
 
+    fn rest_get_response(
+        &self,
+        host: &str,
+        path: &str,
+        if_none_match: Option<&str>,
+        accept: Option<&str>,
+        caller: &str,
+        limit: Duration,
+    ) -> Result<RawResponse, GitHubError> {
+        let _permit = self
+            .acquire(Resource::Rest, 1, caller, self.config.acquire_wait_max)
+            .map_err(GitHubError::RateLimited)?;
+        let req = RestRequest::Get {
+            host,
+            path,
+            if_none_match,
+            accept,
+        };
+        let response = self
+            .transport
+            .execute(&req, limit)
+            .map_err(GitHubError::Failed)?;
+
+        let not_modified = if_none_match.is_some() && response.status == Some(304);
+        if !not_modified {
+            if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
+                return Err(GitHubError::RateLimited(self.record_rate_limit(
+                    Resource::Rest,
+                    caller,
+                    &response.headers,
+                    why,
+                )));
+            }
+            if !response.success {
+                let why = response_error_line(&response);
+                return Err(GitHubError::Failed(format!(
+                    "gh api --hostname {host} {path}: {why}"
+                )));
+            }
+        }
+
+        self.record_success(Resource::Rest, &response.headers);
+        Ok(response)
+    }
+
     pub fn rest_get(
         &self,
         host: &str,
@@ -1268,25 +1304,11 @@ impl GitHubClient {
             .get(host, path)
             .map(|(etag, body)| (etag.to_owned(), body.to_vec()));
         let if_none_match = cached.as_ref().map(|(etag, _)| etag.as_str());
-
-        let _permit = self
-            .acquire(Resource::Rest, 1, caller, self.config.acquire_wait_max)
-            .map_err(GitHubError::RateLimited)?;
-        let req = RestRequest::Get {
-            host,
-            path,
-            if_none_match,
-            accept: None,
-        };
-        let response = self
-            .transport
-            .execute(&req, limit)
-            .map_err(GitHubError::Failed)?;
+        let response = self.rest_get_response(host, path, if_none_match, None, caller, limit)?;
 
         if response.status == Some(304)
             && let Some((_, cached_body)) = cached
         {
-            self.record_success(Resource::Rest, &response.headers);
             {
                 let mut state = locked(&self.budget);
                 state.etag_304s = state.etag_304s.saturating_add(1);
@@ -1295,23 +1317,6 @@ impl GitHubClient {
             return Ok(cached_body);
         }
 
-        if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
-            return Err(GitHubError::RateLimited(self.record_rate_limit(
-                Resource::Rest,
-                caller,
-                &response.headers,
-                why,
-            )));
-        }
-
-        if !response.success {
-            let why = response_error_line(&response);
-            return Err(GitHubError::Failed(format!(
-                "gh api --hostname {host} {path}: {why}"
-            )));
-        }
-
-        self.record_success(Resource::Rest, &response.headers);
         if let Some(etag) = response.headers.etag {
             locked(&self.etags).insert(host, path, etag, response.body.clone());
         } else if cached.is_some() {
@@ -1328,36 +1333,8 @@ impl GitHubClient {
         caller: &str,
         limit: Duration,
     ) -> Result<Vec<u8>, GitHubError> {
-        let _permit = self
-            .acquire(Resource::Rest, 1, caller, self.config.acquire_wait_max)
-            .map_err(GitHubError::RateLimited)?;
-        let req = RestRequest::Get {
-            host,
-            path,
-            if_none_match: None,
-            accept: Some(accept),
-        };
-        let response = self
-            .transport
-            .execute(&req, limit)
-            .map_err(GitHubError::Failed)?;
-
-        if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
-            return Err(GitHubError::RateLimited(self.record_rate_limit(
-                Resource::Rest,
-                caller,
-                &response.headers,
-                why,
-            )));
-        }
-        if !response.success {
-            let why = response_error_line(&response);
-            return Err(GitHubError::Failed(format!(
-                "gh api --hostname {host} {path}: {why}"
-            )));
-        }
-        self.record_success(Resource::Rest, &response.headers);
-        Ok(response.body)
+        self.rest_get_response(host, path, None, Some(accept), caller, limit)
+            .map(|response| response.body)
     }
 
     fn fetch_batch(
@@ -2803,6 +2780,192 @@ mod tests {
             *transport.seen_etags.lock().unwrap(),
             vec![None, Some(r#"W/"etag-v1""#.to_owned())]
         );
+    }
+
+    #[test]
+    fn rest_get_with_accept_forwards_header_skips_etags_and_handles_errors_and_rate_limits() {
+        let now_secs = unix_now_secs();
+        let path = "repos/acme/widget/pulls/42";
+        let diff_accept = "application/vnd.github.v3.diff";
+        let diff_body = "diff --git a/a.rs b/a.rs\n";
+        let json_body = r#"{"number":42}"#;
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |req| {
+                let RestRequest::Get {
+                    if_none_match,
+                    accept,
+                    ..
+                } = req
+                else {
+                    panic!("expected GET");
+                };
+                assert_eq!(*if_none_match, None);
+                assert_eq!(*accept, None);
+                Ok(ok_response(
+                    json_body,
+                    ResponseHeaders {
+                        etag: Some(r#"W/"json-etag""#.to_owned()),
+                        ratelimit_limit: Some(5000),
+                        ratelimit_remaining: Some(4998),
+                        ratelimit_reset_secs: Some(now_secs + 3600),
+                        ratelimit_resource: Some("core".to_owned()),
+                        retry_after_secs: None,
+                    },
+                ))
+            }),
+            Box::new(move |req| {
+                let RestRequest::Get {
+                    if_none_match,
+                    accept,
+                    ..
+                } = req
+                else {
+                    panic!("expected GET");
+                };
+                assert_eq!(*if_none_match, None);
+                assert_eq!(*accept, Some(diff_accept));
+                Ok(ok_response(
+                    diff_body,
+                    ResponseHeaders {
+                        etag: Some(r#"W/"diff-etag""#.to_owned()),
+                        ratelimit_limit: Some(5000),
+                        ratelimit_remaining: Some(4997),
+                        ratelimit_reset_secs: Some(now_secs + 3600),
+                        ratelimit_resource: Some("core".to_owned()),
+                        retry_after_secs: None,
+                    },
+                ))
+            }),
+            Box::new(move |req| {
+                let RestRequest::Get {
+                    if_none_match,
+                    accept,
+                    ..
+                } = req
+                else {
+                    panic!("expected GET");
+                };
+                assert_eq!(*if_none_match, Some(r#"W/"json-etag""#));
+                assert_eq!(*accept, None);
+                Ok(RawResponse {
+                    status: Some(304),
+                    headers: ResponseHeaders {
+                        etag: Some(r#"W/"json-etag""#.to_owned()),
+                        ratelimit_limit: Some(5000),
+                        ratelimit_remaining: Some(4997),
+                        ratelimit_reset_secs: Some(now_secs + 3600),
+                        ratelimit_resource: Some("core".to_owned()),
+                        retry_after_secs: None,
+                    },
+                    body: Vec::new(),
+                    stderr: b"gh: HTTP 304".to_vec(),
+                    success: false,
+                })
+            }),
+            Box::new(move |req| {
+                let RestRequest::Get {
+                    if_none_match,
+                    accept,
+                    ..
+                } = req
+                else {
+                    panic!("expected GET");
+                };
+                assert_eq!(*if_none_match, None);
+                assert_eq!(*accept, Some(diff_accept));
+                Ok(RawResponse {
+                    status: Some(404),
+                    headers: ResponseHeaders::default(),
+                    body: Vec::new(),
+                    stderr: b"gh: Not Found (HTTP 404)".to_vec(),
+                    success: false,
+                })
+            }),
+            Box::new(move |req| {
+                let RestRequest::Get {
+                    if_none_match,
+                    accept,
+                    ..
+                } = req
+                else {
+                    panic!("expected GET");
+                };
+                assert_eq!(*if_none_match, None);
+                assert_eq!(*accept, Some(diff_accept));
+                Ok(RawResponse {
+                    status: Some(403),
+                    headers: ResponseHeaders {
+                        etag: None,
+                        ratelimit_limit: Some(5000),
+                        ratelimit_remaining: Some(0),
+                        ratelimit_reset_secs: Some(now_secs + 120),
+                        ratelimit_resource: Some("core".to_owned()),
+                        retry_after_secs: None,
+                    },
+                    body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+                    stderr: b"gh: API rate limit exceeded (HTTP 403)".to_vec(),
+                    success: false,
+                })
+            }),
+        ]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
+
+        let initial_json = client
+            .rest_get("github.com", path, "flows::ops", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(initial_json, json_body.as_bytes());
+
+        let diff = client
+            .rest_get_with_accept(
+                "github.com",
+                path,
+                diff_accept,
+                "flows::ops",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(diff, diff_body.as_bytes());
+        assert_eq!(client.snapshot().rest.unwrap().remaining, 4997);
+
+        let cached_json = client
+            .rest_get("github.com", path, "flows::ops", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(cached_json, json_body.as_bytes());
+        assert_eq!(client.snapshot().etag_304s, 1);
+
+        let err = client
+            .rest_get_with_accept(
+                "github.com",
+                path,
+                diff_accept,
+                "flows::ops",
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        let GitHubError::Failed(msg) = err else {
+            panic!("expected Failed error, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            format!("gh api --hostname github.com {path}: gh: Not Found (HTTP 404)")
+        );
+
+        let rate_err = client
+            .rest_get_with_accept(
+                "github.com",
+                path,
+                diff_accept,
+                "flows::ops",
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        let GitHubError::RateLimited(hit) = rate_err else {
+            panic!("expected RateLimited error, got {rate_err:?}");
+        };
+        assert_eq!(hit.resource, Resource::Rest);
+        assert_eq!(client.snapshot().rest.unwrap().remaining, 0);
+        assert_eq!(client.snapshot().rate_limit_hits, 1);
+        assert_eq!(transport.calls(), 5);
     }
 
     #[test]
