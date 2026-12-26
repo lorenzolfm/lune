@@ -3095,6 +3095,10 @@ pub enum Asked {
     Take,
     Copy(PageLink),
     CopyText(Excerpt),
+    CopySuggestedCommand {
+        on: Machine,
+        session: SessionId,
+    },
     Log(LogCommand),
     Browse(PageLink),
     Close {
@@ -12000,6 +12004,7 @@ impl SidebarState {
             }
             Done::Act(on, act) => self.close(on, act),
             Done::Brief(briefed) => self.brief(briefed),
+            Done::CopySuggestedCommand(on, view) => self.copy_suggested_command(on, view),
             Done::Ask(context) => Asked::Ask(context),
             Done::Forward => Asked::Forward,
             Done::Update => Asked::Update,
@@ -12500,6 +12505,50 @@ impl SidebarState {
             Ok(brief) => Asked::Brief(brief),
             Err(reason) => {
                 self.notify(Level::Info, reason);
+                Asked::Nothing
+            }
+        }
+    }
+
+    fn copy_suggested_command(&mut self, on: Machine, view: TerminalKey) -> Asked {
+        let Some(host) = &self.host else {
+            return Asked::Nothing;
+        };
+        let machines = machines(host, &self.shelves);
+        let seen = match &on {
+            Machine::Local => machines.here,
+            Machine::Remote(destination) => {
+                match machines
+                    .others
+                    .into_iter()
+                    .find(|(there, _)| there == destination)
+                {
+                    Some((_, Ok(seen))) => seen,
+                    Some((_, Err(_))) | None => {
+                        self.notify(
+                            Level::Error,
+                            format!(
+                                "copy suggested command: luned does not reach {destination} now"
+                            ),
+                        );
+                        return Asked::Nothing;
+                    }
+                }
+            }
+        };
+        let agents = seen.seated();
+        let Some(agent) = agents.get(&view) else {
+            self.notify(Level::Info, "focused view is not an agent".to_owned());
+            return Asked::Nothing;
+        };
+        match transcript(agent) {
+            Transcript::Named(session) => Asked::CopySuggestedCommand { on, session },
+            Transcript::Unnamed => {
+                self.notify(Level::Info, "agent has no transcript yet".to_owned());
+                Asked::Nothing
+            }
+            Transcript::NotRead(why) => {
+                self.notify(Level::Info, format!("cannot read transcript: {why}"));
                 Asked::Nothing
             }
         }

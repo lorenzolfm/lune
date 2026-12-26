@@ -2405,6 +2405,7 @@ impl Chain {
             | Offer::ToggleHiddenReviews
             | Offer::Shortcut(_)
             | Offer::Brief(_)
+            | Offer::CopySuggestedCommand(_)
             | Offer::Ask
             | Offer::Forward
             | Offer::Update
@@ -2824,6 +2825,7 @@ enum Offer<'t> {
     FlowMove(FlowMove),
     FlowControlHarness(WorktreeId, FlowHarnessAction, FlowHarnessState),
     Brief(Briefed),
+    CopySuggestedCommand(TerminalKey),
     Shortcut(Shortcut),
     Ask,
     Forward,
@@ -3829,6 +3831,10 @@ impl Context {
                 let at = self.view_at()?;
                 Offer::Last(at, at.view.key, &at.view.ran, Last::Explain)
             }
+            Action::CopySuggestedCommand => {
+                let at = self.view_at()?;
+                Offer::CopySuggestedCommand(at.view.key)
+            }
             Action::BriefEvery => Offer::Brief(Briefed::Every),
             Action::BriefThis => Offer::Brief(self.brief_session()),
             Action::BriefHighlighted => match &self.focus {
@@ -4543,6 +4549,7 @@ pub enum Done {
     Go(Machine, Place),
     Act(Machine, Act),
     Brief(Briefed),
+    CopySuggestedCommand(Machine, TerminalKey),
     Ask(Box<Context>),
     FileIssue(Machine),
     AckPull {
@@ -5965,6 +5972,9 @@ impl InteractiveMenu {
                 )
             }
             Offer::Brief(briefed) => InteractiveDid::Closed(Done::Brief(briefed)),
+            Offer::CopySuggestedCommand(terminal) => InteractiveDid::Closed(
+                Done::CopySuggestedCommand(context.machine().clone(), terminal),
+            ),
             Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::Forward => InteractiveDid::Closed(Done::Forward),
             Offer::Update => InteractiveDid::Closed(Done::Update),
@@ -9792,7 +9802,7 @@ mod tests {
         let (menu, wants) = stays(opened(view_row(), Some('c')));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 11, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
                 "─ Agent ─────────── lune/main ─",
                 " n  New",
@@ -9803,6 +9813,7 @@ mod tests {
                 " t  /tigerstyle",
                 " f  Fix last command",
                 " e  Explain last command",
+                " y  Copy suggested command",
                 " \u{ec82} claude  <TAB> another agent",
                 " <BS> - Back, <ESC> - Close",
             ]
@@ -9814,9 +9825,9 @@ mod tests {
         let (menu, _) = stays(opened(view_row(), Some('c')));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        let lines = text(&menu.lines(31, 12, SpinnerFrame::REST).0);
+        let lines = text(&menu.lines(31, 13, SpinnerFrame::REST).0);
         assert_eq!(
-            [lines[0].as_str(), lines[9].as_str()],
+            [lines[0].as_str(), lines[10].as_str()],
             [
                 "─ Agent ─────────── lune/main ─",
                 " \u{f03ff} pi  <TAB> another agent",
@@ -9902,11 +9913,22 @@ mod tests {
     }
 
     #[test]
+    fn copy_suggested_command_is_offered_on_a_view_and_emits_done() {
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        assert_eq!(
+            closed(menu.key(&char('y'))),
+            Done::CopySuggestedCommand(Machine::Local, ViewKey::terminal(4).key())
+        );
+        assert!(!worktree_on(Machine::Local).fits(Action::CopySuggestedCommand));
+        assert!(!project_on(Machine::Local).fits(Action::CopySuggestedCommand));
+    }
+
+    #[test]
     fn the_agent_line_says_where_the_terminal_s_agent_picked_the_harness() {
         let pi = Picked::ByView(Harness::Pi);
         let (menu, _) = stays(open_menu(view_row(), Some('c'), pi));
         let line = |menu: &InteractiveMenu, width| {
-            text(&menu.lines(width, 12, SpinnerFrame::REST).0)[9].clone()
+            text(&menu.lines(width, 13, SpinnerFrame::REST).0)[10].clone()
         };
         assert_eq!(
             line(&menu, 42),
@@ -11648,7 +11670,7 @@ mod tests {
         let right = "z".repeat(7);
         let rule = format!("─ Agent {} lune/main ─", "─".repeat(21));
         assert_eq!(
-            floated(drawing(&menu), 50, 13)[1..],
+            floated(drawing(&menu), 50, 14)[1..],
             [
                 format!("{right}╭{rule}╮"),
                 format!("{right}│{:<41}│", " n  New"),
@@ -11662,12 +11684,13 @@ mod tests {
                 format!("{right}│{:<41}│", " t  /tigerstyle"),
                 format!("{right}│{:<41}│", " f  Fix last command"),
                 format!("{right}│{:<41}│", " e  Explain last command"),
+                format!("{right}│{:<41}│", " y  Copy suggested command"),
                 format!("{right}│{:<41}│", " \u{ec82} claude  <TAB> another agent"),
                 format!("{right}│{:<41}│", " <BS> - Back, <ESC> - Close"),
                 format!("{right}╰{}╯", "─".repeat(41)),
             ]
         );
-        let narrow = floated(drawing(&menu), 30, 13);
+        let narrow = floated(drawing(&menu), 30, 14);
         assert_eq!(narrow[2], format!("│{:<28}│", " n  New"));
     }
 
