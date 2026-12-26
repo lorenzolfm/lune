@@ -164,13 +164,11 @@ struct FlowsView: View {
                     pruningMachines: overnightCoordinator.pruningMachines,
                     onRemove: { machine, order in
                         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
-                        guard order.canRemove,
-                            MachineReachability.canMutate(
+                        guard
+                            order.isRemoveEnabled(
                                 reached: luned.isMachineReached(machine),
                                 busy: overnightCoordinator.busyOrders.contains(key))
-                        else {
-                            return
-                        }
+                        else { return }
                         confirmation = .removeOvernightOrder(
                             "#\(order.issueNumber) · \(order.repository)",
                             on: machine

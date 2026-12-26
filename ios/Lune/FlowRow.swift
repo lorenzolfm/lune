@@ -53,25 +53,28 @@ struct FlowRow: View {
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            ForEach(entry.flow.swipeControls, id: \.self) { control in
-                Button(
-                    control.title(for: entry.flow.state),
-                    systemImage: control.systemImage(for: entry.flow.state)
-                ) { perform(control, nil) }
-                .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
-                .disabled(actionsDisabled)
+            if !actionsDisabled {
+                ForEach(entry.flow.swipeControls, id: \.self) { control in
+                    Button(
+                        control.title(for: entry.flow.state),
+                        systemImage: control.systemImage(for: entry.flow.state)
+                    ) { perform(control, nil) }
+                    .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
+                }
             }
         }
         .contextMenu {
-            FlowControlButtons(
-                flow: entry.flow,
-                disabled: actionsDisabled,
-                perform: perform,
-                onEditHold: onEditHold,
-                onClearHold: onClearHold,
-                onMoveFlow: onMoveFlow,
-                onClearStartAfter: onClearStartAfter
-            )
+            if !actionsDisabled {
+                FlowControlButtons(
+                    flow: entry.flow,
+                    disabled: false,
+                    perform: perform,
+                    onEditHold: onEditHold,
+                    onClearHold: onClearHold,
+                    onMoveFlow: onMoveFlow,
+                    onClearStartAfter: onClearStartAfter
+                )
+            }
         }
     }
 

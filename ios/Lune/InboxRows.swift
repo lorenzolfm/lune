@@ -90,17 +90,19 @@ struct NeedRow: View {
                 .frame(minHeight: Palette.Spacing.touchTarget)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button("Mark done", systemImage: "checkmark.circle") {
-                resolve()
+            if canResolve {
+                Button("Mark done", systemImage: "checkmark.circle") {
+                    resolve()
+                }
+                .tint(Palette.fillAccent)
             }
-            .tint(Palette.fillAccent)
-            .disabled(!canResolve)
         }
         .contextMenu {
-            Button("Mark done", systemImage: "checkmark.circle") {
-                resolve()
+            if canResolve {
+                Button("Mark done", systemImage: "checkmark.circle") {
+                    resolve()
+                }
             }
-            .disabled(!canResolve)
         }
     }
 
@@ -150,8 +152,8 @@ struct NeedRow: View {
                     .touchTarget()
             }
             .buttonStyle(.borderless)
-            .disabled(!canResolve)
             .accessibilityLabel("Mark done: \(need.what)")
+            .disabledWithoutOpeningRow(!canResolve)
         case .marking:
             InlineBusyLabel("Marking done…", announces: false)
         case .done:
