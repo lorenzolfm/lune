@@ -13212,57 +13212,37 @@ impl FlowRegistry {
             }
             match &run.phase {
                 FlowPhase::Landing(LandState::StackingBatch { turn, riders }) => {
-                    let mut seen_worktrees = BTreeSet::new();
-                    let mut seen_prs = BTreeSet::new();
-                    seen_prs.insert(turn.pr.number());
-                    for member in riders {
-                        if !seen_worktrees.insert(member.worktree) {
-                            return Err(format!(
-                                "batch leader {worktree} lists rider {} more than once",
-                                member.worktree
-                            ));
-                        }
-                        if let Some(ticket) = &member.turn
-                            && !seen_prs.insert(ticket.pr.number())
-                        {
-                            return Err(format!(
-                                "batch leader {worktree} lists duplicate pull request {}",
-                                ticket.pr.number()
-                            ));
-                        }
-                        let Some(rider) = self.flows.get(&member.worktree) else {
-                            return Err(format!(
-                                "batch leader {worktree} references missing rider {}",
-                                member.worktree
-                            ));
-                        };
-                        if rider.phase.batch_leader() != Some(worktree) {
-                            return Err(format!(
-                                "batch rider {} does not point to leader {worktree}",
-                                member.worktree
-                            ));
-                        }
-                        if expected_riders.insert(member.worktree, worktree).is_some() {
-                            return Err(format!(
-                                "batch rider {} belongs to multiple batches",
-                                member.worktree
-                            ));
-                        }
-                    }
-                }
-                FlowPhase::Landing(LandState::WaitingBatchPr { turn, riders, .. }) => {
-                    self.validate_stacked_turn_riders(
+                    self.validate_batch_turn_riders(
                         worktree,
                         turn,
-                        riders.as_slice(),
+                        riders.iter().map(|member| {
+                            (
+                                member.worktree,
+                                member.turn.as_ref().map(|ticket| ticket.pr.number()),
+                            )
+                        }),
+                        &mut expected_riders,
+                    )?;
+                }
+                FlowPhase::Landing(LandState::WaitingBatchPr { turn, riders, .. }) => {
+                    self.validate_batch_turn_riders(
+                        worktree,
+                        turn,
+                        riders
+                            .as_slice()
+                            .iter()
+                            .map(|member| (member.worktree, Some(member.pr.number()))),
                         &mut expected_riders,
                     )?;
                 }
                 FlowPhase::Landing(LandState::MergingBatch { turn, riders, .. }) => {
-                    self.validate_stacked_turn_riders(
+                    self.validate_batch_turn_riders(
                         worktree,
                         turn,
-                        riders.as_slice(),
+                        riders
+                            .as_slice()
+                            .iter()
+                            .map(|member| (member.worktree, Some(member.pr.number()))),
                         &mut expected_riders,
                     )?;
                 }
@@ -13281,45 +13261,42 @@ impl FlowRegistry {
         Ok(())
     }
 
-    fn validate_stacked_turn_riders(
+    fn validate_batch_turn_riders(
         &self,
         worktree: WorktreeId,
         turn: &TurnTicket,
-        riders: &[StackedMember],
+        riders: impl IntoIterator<Item = (WorktreeId, Option<lune_protocol::github::PullNumber>)>,
         expected_riders: &mut BTreeMap<WorktreeId, WorktreeId>,
     ) -> Result<(), String> {
         let mut seen_worktrees = BTreeSet::new();
         let mut seen_prs = BTreeSet::new();
         seen_prs.insert(turn.pr.number());
-        for member in riders {
-            if !seen_worktrees.insert(member.worktree) {
+        for (rider_worktree, pr_number) in riders {
+            if !seen_worktrees.insert(rider_worktree) {
                 return Err(format!(
-                    "batch leader {worktree} lists rider {} more than once",
-                    member.worktree
+                    "batch leader {worktree} lists rider {rider_worktree} more than once"
                 ));
             }
-            if !seen_prs.insert(member.pr.number()) {
+            if let Some(pr_number) = pr_number
+                && !seen_prs.insert(pr_number)
+            {
                 return Err(format!(
-                    "batch leader {worktree} lists duplicate pull request {}",
-                    member.pr.number()
+                    "batch leader {worktree} lists duplicate pull request {pr_number}"
                 ));
             }
-            let Some(rider) = self.flows.get(&member.worktree) else {
+            let Some(rider) = self.flows.get(&rider_worktree) else {
                 return Err(format!(
-                    "batch leader {worktree} references missing rider {}",
-                    member.worktree
+                    "batch leader {worktree} references missing rider {rider_worktree}"
                 ));
             };
             if rider.phase.batch_leader() != Some(worktree) {
                 return Err(format!(
-                    "batch rider {} does not point to leader {worktree}",
-                    member.worktree
+                    "batch rider {rider_worktree} does not point to leader {worktree}"
                 ));
             }
-            if expected_riders.insert(member.worktree, worktree).is_some() {
+            if expected_riders.insert(rider_worktree, worktree).is_some() {
                 return Err(format!(
-                    "batch rider {} belongs to multiple batches",
-                    member.worktree
+                    "batch rider {rider_worktree} belongs to multiple batches"
                 ));
             }
         }
@@ -15987,26 +15964,18 @@ impl FlowRegistry {
         self.on_daemon_restarted_detailed().effects
     }
 
-    pub fn on_daemon_restarted_detailed(&mut self) -> DaemonRestartOutcome {
+    fn apply_daemon_restart(
+        &mut self,
+        should_restart: impl Fn(&FlowRun) -> bool,
+    ) -> DaemonRestartOutcome {
         assert!(self.flows.len() <= FLOWS_MAX);
-        let waiting_batch_leaders: BTreeSet<WorktreeId> = self
-            .flows
-            .iter()
-            .filter_map(|(&id, run)| {
-                (run.is_waiting_for_network()
-                    && !Self::batch_riders_of_phase(&run.phase).is_empty())
-                .then_some(id)
-            })
-            .collect();
         let mut effects = Vec::new();
         let mut to_resume = Vec::new();
         let mut limit_reached = Vec::new();
         let mut interrupted = Vec::new();
         let mut changed = false;
         for (&id, run) in &mut self.flows {
-            if let Some(leader) = run.phase.batch_leader()
-                && waiting_batch_leaders.contains(&leader)
-            {
+            if !should_restart(run) {
                 continue;
             }
             let was_paused_for_restart = run.paused_for_daemon_restart();
@@ -16038,47 +16007,33 @@ impl FlowRegistry {
         }
     }
 
+    pub fn on_daemon_restarted_detailed(&mut self) -> DaemonRestartOutcome {
+        assert!(self.flows.len() <= FLOWS_MAX);
+        let waiting_batch_leaders: BTreeSet<WorktreeId> = self
+            .flows
+            .iter()
+            .filter_map(|(&id, run)| {
+                (run.is_waiting_for_network()
+                    && !Self::batch_riders_of_phase(&run.phase).is_empty())
+                .then_some(id)
+            })
+            .collect();
+        self.apply_daemon_restart(|run| {
+            run.phase
+                .batch_leader()
+                .is_none_or(|leader| !waiting_batch_leaders.contains(&leader))
+        })
+    }
+
     pub fn on_mux_replaced(&mut self, lost_views: &BTreeSet<ViewId>) -> DaemonRestartOutcome {
         assert!(self.flows.len() <= FLOWS_MAX);
         if lost_views.is_empty() {
             return DaemonRestartOutcome::default();
         }
-        let mut effects = Vec::new();
-        let mut to_resume = Vec::new();
-        let mut limit_reached = Vec::new();
-        let mut interrupted = Vec::new();
-        let mut changed = false;
-        for (&id, run) in &mut self.flows {
-            let Some(view) = run.running_unattended_view() else {
-                continue;
-            };
-            if !lost_views.contains(&view) {
-                continue;
-            }
-            let was_limit_reached = run.paused_for_daemon_restart_limit();
-            let before = run.phase.clone();
-            effects.extend(run.handle(FlowEvent::DaemonRestarted));
-            if run.phase != before {
-                changed = true;
-                interrupted.push(id);
-            }
-            if run.paused_for_daemon_restart() {
-                to_resume.push(id);
-            } else if !was_limit_reached && run.paused_for_daemon_restart_limit() {
-                limit_reached.push(id);
-            }
-        }
-        self.assert_turns();
-        assert!(to_resume.len() <= FLOWS_MAX);
-        assert!(limit_reached.len() <= FLOWS_MAX);
-        assert!(interrupted.len() <= FLOWS_MAX);
-        DaemonRestartOutcome {
-            effects,
-            to_resume,
-            limit_reached,
-            interrupted,
-            changed,
-        }
+        self.apply_daemon_restart(|run| {
+            run.running_unattended_view()
+                .is_some_and(|view| lost_views.contains(&view))
+        })
     }
 
     pub fn retain_worktrees(&mut self, keep: impl Fn(WorktreeId) -> bool) -> Vec<FlowEffect> {
@@ -29419,5 +29374,120 @@ mod tests {
             })
         );
         assert_eq!(summary.up_next, None);
+    }
+
+    #[test]
+    fn stacking_batch_turn_validation_rejects_duplicate_worktree_duplicate_pr_and_missing_rider() {
+        let mut base = FlowRegistry::default();
+        landing_in(&mut base, 1, FlowMode::Unattended, 'a');
+        landing_in(&mut base, 2, FlowMode::Unattended, 'b');
+        landing_in(&mut base, 3, FlowMode::Unattended, 'c');
+
+        let leader_turn = TurnTicket {
+            pr: pull_url(10),
+            since_secs: 100,
+        };
+        let rider_turn = |pr| TurnTicket {
+            pr: pull_url(pr),
+            since_secs: 105,
+        };
+        let in_batch = |leader| {
+            FlowPhase::Landing(LandState::InBatch {
+                leader,
+                place: BatchPlace::WaitingPush {
+                    place: PushPlace::Unplaced {
+                        since_secs: Some(105),
+                    },
+                },
+            })
+        };
+
+        let mut dup_worktree = base.clone();
+        dup_worktree.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn.clone(),
+                riders: vec![
+                    BatchMember {
+                        worktree: wt(2),
+                        turn: Some(rider_turn(11)),
+                    },
+                    BatchMember {
+                        worktree: wt(2),
+                        turn: Some(rider_turn(12)),
+                    },
+                ],
+            });
+        dup_worktree.flows.get_mut(&wt(2)).unwrap().phase = in_batch(wt(1));
+        assert_eq!(
+            dup_worktree.validate_turns(),
+            Err(format!(
+                "batch leader {} lists rider {} more than once",
+                wt(1),
+                wt(2)
+            ))
+        );
+
+        let mut dup_pr = base.clone();
+        dup_pr.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn.clone(),
+                riders: vec![BatchMember {
+                    worktree: wt(2),
+                    turn: Some(rider_turn(10)),
+                }],
+            });
+        dup_pr.flows.get_mut(&wt(2)).unwrap().phase = in_batch(wt(1));
+        assert_eq!(
+            dup_pr.validate_turns(),
+            Err(format!(
+                "batch leader {} lists duplicate pull request {}",
+                wt(1),
+                leader_turn.pr.number()
+            ))
+        );
+
+        let mut dup_rider_pr = base.clone();
+        dup_rider_pr.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn.clone(),
+                riders: vec![
+                    BatchMember {
+                        worktree: wt(2),
+                        turn: Some(rider_turn(11)),
+                    },
+                    BatchMember {
+                        worktree: wt(3),
+                        turn: Some(rider_turn(11)),
+                    },
+                ],
+            });
+        dup_rider_pr.flows.get_mut(&wt(2)).unwrap().phase = in_batch(wt(1));
+        dup_rider_pr.flows.get_mut(&wt(3)).unwrap().phase = in_batch(wt(1));
+        assert_eq!(
+            dup_rider_pr.validate_turns(),
+            Err(format!(
+                "batch leader {} lists duplicate pull request {}",
+                wt(1),
+                rider_turn(11).pr.number()
+            ))
+        );
+
+        let mut missing_rider = base;
+        missing_rider.flows.get_mut(&wt(1)).unwrap().phase =
+            FlowPhase::Landing(LandState::StackingBatch {
+                turn: leader_turn,
+                riders: vec![BatchMember {
+                    worktree: wt(99),
+                    turn: None,
+                }],
+            });
+        assert_eq!(
+            missing_rider.validate_turns(),
+            Err(format!(
+                "batch leader {} references missing rider {}",
+                wt(1),
+                wt(99)
+            ))
+        );
     }
 }
