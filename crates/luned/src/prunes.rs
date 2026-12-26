@@ -14,17 +14,20 @@ use std::time::Duration;
 
 use lune_domain::flows::{GitOid, LandingCheckout};
 use lune_domain::projects::{Dir, PATH_BYTES_MAX, VIEWS_MAX, WorktreeId};
-use lune_protocol::github::PullNumber;
-#[cfg(test)]
-use lune_protocol::github::State;
+use lune_protocol::github::{PullNumber, State};
 use lune_protocol::status::RefusalScope;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
-use crate::git::{self, Git, OsDir};
-use crate::github::{self, Asker, Based, Pulled};
+use crate::git::{self, Git, NamedHead, OsDir};
+use crate::github::client::{BRANCHES_PER_BATCH_MAX, repo_name_key};
+use crate::github::{
+    self, Asker, Based, BranchPulls, BranchPullsOutcome, GitHubError, Pulled, RepositoryName,
+    ViewedRepository,
+};
+use crate::log;
 use crate::panics::{self, Panicked};
 use crate::process::{self, Unread};
 use crate::program::{self, Ran};
@@ -1215,6 +1218,147 @@ fn untold(why: &str) -> String {
     format!("luned {UNTOLD}, so it deletes nothing: {why}")
 }
 
+type SaidOfBranches = HashMap<String, Result<BranchPulls, String>>;
+
+fn said_of_branches(repository: &RepositoryName, branches: &[&str]) -> SaidOfBranches {
+    let batches: Vec<&[&str]> = branches.chunks(BRANCHES_PER_BATCH_MAX).collect();
+    let answers = at_once(
+        &batches,
+        || (),
+        |(), batch| github::branch_pulls(repository, batch),
+    );
+    let mut said = HashMap::with_capacity(branches.len());
+    for (batch, answer) in batches.into_iter().zip(answers) {
+        match answer {
+            Ok(Ok(BranchPullsOutcome::Fetched(pulls))) => {
+                said.extend(pulls.into_iter().map(|(branch, pulls)| (branch, Ok(pulls))));
+            }
+            Ok(Ok(BranchPullsOutcome::Unsupported)) => {}
+            Ok(Err(GitHubError::RateLimited(hit))) => {
+                let limited = |branch: &&str| ((*branch).to_owned(), Err(hit.to_string()));
+                said.extend(batch.iter().map(limited));
+            }
+            Ok(Err(GitHubError::Failed(why))) | Err(why) => log::say(&format!(
+                "prune asks {repository} of {} branches one by one: {why}",
+                batch.len()
+            )),
+        }
+    }
+    said
+}
+
+enum InBatch<T> {
+    Said(T),
+    Unsaid,
+}
+
+struct Batched {
+    viewed: ViewedRepository,
+    own: SaidOfBranches,
+    parent: SaidOfBranches,
+}
+
+impl Batched {
+    fn ask(
+        asker: &Asker,
+        askable: &[OnBranch<'_>],
+        common: &OsDir,
+    ) -> Result<Option<Self>, String> {
+        let Some(first) = askable.first() else {
+            return Ok(None);
+        };
+        let viewed = match asker.viewed_repository(first.folder, common) {
+            Ok(Some(viewed)) => viewed,
+            Ok(None) | Err(GitHubError::Failed(_)) => return Ok(None),
+            Err(GitHubError::RateLimited(hit)) => return Err(hit.to_string()),
+        };
+        let named = at_once(
+            askable,
+            || (),
+            |(), on| github::pushes_by_name_to(&viewed.own, on.folder, on.branch.as_said()),
+        );
+        let branches: Vec<&str> = askable
+            .iter()
+            .zip(named)
+            .filter(|(_, named)| matches!(named, Ok(Ok(true))))
+            .map(|(on, _)| on.branch.as_str())
+            .collect();
+        let own = said_of_branches(&viewed.own, &branches);
+        let parent = viewed.fork.as_ref().map_or_else(HashMap::new, |fork| {
+            said_of_branches(&fork.parent, &branches)
+        });
+        Ok(Some(Batched {
+            viewed,
+            own,
+            parent,
+        }))
+    }
+
+    fn standing<'a>(&self, pulls: &'a BranchPulls, on: &OnBranch<'_>) -> Option<&'a Pulled> {
+        pulls.pull_from(&self.viewed.own).filter(|pulled| {
+            pulled.pull_request.is_open() || on.branch.as_str() != self.viewed.default_branch
+        })
+    }
+
+    fn on_parent(&self, on: &OnBranch<'_>) -> Result<InBatch<Option<&Pulled>>, String> {
+        let Some(fork) = &self.viewed.fork else {
+            return Ok(InBatch::Said(None));
+        };
+        let head = git::named_head(on.folder, on.branch.as_str())?;
+        let Some(head) = head.filter(|head| fork.parent_may_have(head)) else {
+            return Ok(InBatch::Said(None));
+        };
+        Ok(match (head, self.parent.get(on.branch.as_str())) {
+            (NamedHead::OnRemote, Some(said)) => {
+                InBatch::Said(self.standing(said.as_ref().map_err(Clone::clone)?, on))
+            }
+            (NamedHead::OnRemote, None) | (NamedHead::PullRef { .. }, _) => InBatch::Unsaid,
+        })
+    }
+
+    fn pull_of(&self, on: &OnBranch<'_>) -> Result<InBatch<Option<&Pulled>>, String> {
+        let Some(own) = self.own.get(on.branch.as_str()) else {
+            return Ok(InBatch::Unsaid);
+        };
+        let own = self.standing(own.as_ref().map_err(Clone::clone)?, on);
+        if own.is_some_and(|own| own.pull_request.state != State::Closed) {
+            return Ok(InBatch::Said(own));
+        }
+        Ok(match self.on_parent(on)? {
+            InBatch::Said(parent) => InBatch::Said(parent.or(own)),
+            InBatch::Unsaid => InBatch::Unsaid,
+        })
+    }
+
+    fn based_on(
+        &self,
+        repository: &RepositoryName,
+        branch: &str,
+    ) -> Result<InBatch<Based>, String> {
+        if repo_name_key(repository) != repo_name_key(&self.viewed.own) {
+            return Ok(InBatch::Unsaid);
+        }
+        Ok(match self.own.get(branch) {
+            Some(said) => InBatch::Said(said.as_ref().map_err(Clone::clone)?.based()),
+            None => InBatch::Unsaid,
+        })
+    }
+}
+
+fn pull_of(
+    batched: Option<&Batched>,
+    asker: &mut Asker,
+    common: &OsDir,
+    on: &OnBranch<'_>,
+) -> Result<Option<Pulled>, String> {
+    if let Some(batched) = batched
+        && let InBatch::Said(pulled) = batched.pull_of(on)?
+    {
+        return Ok(pulled.cloned());
+    }
+    asker.pull_of(on.folder, common, on.branch.as_said())
+}
+
 pub(crate) fn plan(
     dir: &Dir,
     occupied: impl FnOnce() -> Result<Occupied, String>,
@@ -1229,18 +1373,32 @@ pub(crate) fn plan(
         .filter(|it| !it.prunable)
         .filter_map(OnBranch::of)
         .collect();
-    let answers = at_once(&askable, Asker::default, |asker, on: &OnBranch<'_>| {
-        asker.pull_of(on.folder, &common, on.branch.as_said())
-    });
-    let answers = answers
-        .into_iter()
-        .map(|answer| answer.and_then(|pulled| pulled));
     let mut plan = Plan {
         repository,
         goes: Vec::new(),
         kept: Vec::new(),
         unasked: Vec::new(),
     };
+    let asker = Asker::default();
+    let batched = match Batched::ask(&asker, &askable, &common) {
+        Ok(batched) => batched,
+        Err(why) => {
+            plan.unasked.extend(askable.iter().map(|on| Unasked {
+                folder: on.listed.path.as_str().to_owned(),
+                why: why.clone(),
+            }));
+            return Ok(Planned(PlannedInner::Nothing(plan)));
+        }
+    };
+    let batched = batched.as_ref();
+    let answers = at_once(
+        &askable,
+        || asker.clone(),
+        |asker, on: &OnBranch<'_>| pull_of(batched, asker, &common, on),
+    );
+    let answers = answers
+        .into_iter()
+        .map(|answer| answer.and_then(|pulled| pulled));
     let mut merged: Vec<(OnBranch<'_>, Pulled)> = Vec::new();
     for (on, answer) in askable.into_iter().zip(answers) {
         match answer {
@@ -1255,14 +1413,14 @@ pub(crate) fn plan(
         }
     }
     let Sorted::Going { going, protected } =
-        sorted_out(&mut plan, merged, &listed, &occupied, &common)?
+        sorted_out(&mut plan, merged, &listed, &occupied, &common, batched)?
     else {
         return Ok(Planned(PlannedInner::Nothing(plan)));
     };
     let others = at_once(
         &going,
-        Asker::default,
-        |asker, (on, pulled, _): &Going<'_>| others_of(asker, &common, on, pulled),
+        || asker.clone(),
+        |asker, (on, pulled, _): &Going<'_>| others_of(batched, asker, &common, on, pulled),
     );
     let others = others
         .into_iter()
@@ -1352,25 +1510,38 @@ enum Others {
 }
 
 fn others_of(
+    batched: Option<&Batched>,
     asker: &mut Asker,
     common: &OsDir,
     on: &OnBranch<'_>,
     pulled: &Pulled,
 ) -> Result<Others, String> {
     let dir = on.folder;
-    if let Some(open) = asker.open_on_parent(dir, common, on.branch.as_said())? {
+    let on_parent = batched.map_or(Ok(InBatch::Unsaid), |batched| batched.on_parent(on))?;
+    let open = match on_parent {
+        InBatch::Said(pulled) => pulled
+            .filter(|pulled| pulled.pull_request.is_open())
+            .map(|pulled| pulled.pull_request.number()),
+        InBatch::Unsaid => asker.open_on_parent(dir, common, on.branch.as_said())?,
+    };
+    if let Some(open) = open {
         return Ok(Others::Need(format!("{open} is open on its parent")));
     }
     let Some(repository) = &pulled.head_repository else {
         return Ok(Others::Leave);
     };
-    Ok(
-        match github::based_on(dir, repository, &pulled.head_name)? {
-            Based::Open(open) => Others::Need(format!("{open} is based on it")),
-            Based::Merged(merged) => Others::MergedInto(merged),
-            Based::Neither => Others::Leave,
-        },
-    )
+    let based = batched.map_or(Ok(InBatch::Unsaid), |batched| {
+        batched.based_on(repository, &pulled.head_name)
+    })?;
+    let based = match based {
+        InBatch::Said(based) => based,
+        InBatch::Unsaid => github::based_on(dir, repository, &pulled.head_name)?,
+    };
+    Ok(match based {
+        Based::Open(open) => Others::Need(format!("{open} is based on it")),
+        Based::Merged(merged) => Others::MergedInto(merged),
+        Based::Neither => Others::Leave,
+    })
 }
 
 fn sorted_out<'a>(
@@ -1379,6 +1550,7 @@ fn sorted_out<'a>(
     all: &[Listed],
     occupied: &Occupied,
     common: &OsDir,
+    batched: Option<&Batched>,
 ) -> Result<Sorted<'a>, String> {
     let merged_count = merged.len();
     let mut protected: Option<ProtectedBranches> = None;
@@ -1411,7 +1583,10 @@ fn sorted_out<'a>(
         let protected = if let Some(protected) = &mut protected {
             protected
         } else {
-            let raw_default = github::default_branch(on.folder)?;
+            let raw_default = match batched {
+                Some(batched) => batched.viewed.default_branch.clone(),
+                None => github::default_branch(on.folder)?,
+            };
             let default = ShortBranch::parse(&raw_default)
                 .map_err(|why| format!("repository default branch is invalid: {why}"))?;
             protected.insert(ProtectedBranches::new(default))
