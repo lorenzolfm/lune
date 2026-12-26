@@ -2725,11 +2725,6 @@ impl ReviewReport {
         self.pending_post.as_ref()
     }
 
-    #[must_use]
-    pub fn is_finding_pending_post(&self, id: &FindingId) -> bool {
-        self.is_item_in_pending_post(PendingPostItemKind::Finding, id)
-    }
-
     pub fn check_finding_fileable(
         &self,
         id: &FindingId,

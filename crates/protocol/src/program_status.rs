@@ -707,26 +707,6 @@ impl EndedProgramStatuses {
     }
 }
 
-#[must_use]
-pub fn sanitize(bytes: &[u8], bytes_max: usize) -> String {
-    assert!(bytes_max > 0);
-    let raw_limit = bytes_max.saturating_mul(SANITIZE_INPUT_FACTOR);
-    let bounded = &bytes[..bytes.len().min(raw_limit)];
-    let text = String::from_utf8_lossy(bounded);
-    let mut cleaned = String::with_capacity(bounded.len().min(bytes_max));
-    for character in text.chars() {
-        if is_invisible_formatting(character) {
-            continue;
-        }
-        if cleaned.len() + character.len_utf8() > bytes_max {
-            break;
-        }
-        cleaned.push(character);
-    }
-    assert!(cleaned.len() <= bytes_max);
-    cleaned
-}
-
 pub fn bound_fair<G, I>(
     groups: &mut [G],
     mut items: impl FnMut(&mut G) -> Option<&mut Vec<I>>,
@@ -831,18 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_controls_and_invisible_formatting_characters() {
-        let input =
-            "allow \u{202e}rm -rf\u{202c}\u{200b}\u{feff}\u{00ad}\u{2066}safe\u{2069}\x07\n";
-        assert_eq!(
-            sanitize(input.as_bytes(), MESSAGE_BYTES_MAX),
-            "allow rm -rfsafe"
-        );
-        assert_eq!(sanitize("café 👍".as_bytes(), MESSAGE_BYTES_MAX), "café 👍");
-        assert_eq!(sanitize("café".as_bytes(), 4), "caf");
-    }
-
-    #[test]
     fn progress_and_bounded_text_reject_out_of_range_and_invisible_chars() {
         assert_eq!(Progress::of_u32(0).unwrap().get(), 0);
         assert_eq!(Progress::of_u32(100).unwrap().get(), 100);
@@ -857,6 +825,26 @@ mod tests {
         assert_eq!(
             Message::from_raw_bytes(b"  rate limited  "),
             Message::parse("message", "rate limited").ok()
+        );
+        let input =
+            "allow \u{202e}rm -rf\u{202c}\u{200b}\u{feff}\u{00ad}\u{2066}safe\u{2069}\x07\n";
+        assert_eq!(
+            Message::from_raw_bytes(input.as_bytes())
+                .as_ref()
+                .map(BoundedText::as_str),
+            Some("allow rm -rfsafe")
+        );
+        assert_eq!(
+            Message::from_raw_bytes("café 👍".as_bytes())
+                .as_ref()
+                .map(BoundedText::as_str),
+            Some("café 👍")
+        );
+        assert_eq!(
+            BoundedText::<4>::from_raw_bytes("café".as_bytes())
+                .as_ref()
+                .map(BoundedText::as_str),
+            Some("caf")
         );
         assert_eq!(Message::from_raw_bytes(b"   "), None);
         assert_eq!(Message::from_raw_bytes("\u{200b}\u{202e}".as_bytes()), None);

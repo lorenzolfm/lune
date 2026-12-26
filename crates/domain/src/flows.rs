@@ -2706,14 +2706,6 @@ impl StepFailure {
     }
 
     #[must_use]
-    pub const fn is_timeout(&self) -> bool {
-        matches!(
-            self,
-            StepFailure::TimedOut { .. } | StepFailure::Idle { .. }
-        )
-    }
-
-    #[must_use]
     pub const fn is_auth(&self) -> bool {
         matches!(self, StepFailure::Auth(_))
     }

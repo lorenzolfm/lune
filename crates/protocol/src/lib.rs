@@ -181,8 +181,6 @@ pub const CLIPBOARD_BYTES_MAX: usize = 1024 * 1024;
 
 pub const PROGRAM_STATUS_RECORDS_MAX: usize = program_status::RECORDS_MAX;
 
-pub const PROGRAM_STATUS_PROGRESS_PERCENT_MAX: u8 = program_status::PROGRESS_PERCENT_MAX;
-
 const _: () = assert!(MUX_TERMINALS_MAX >= 64);
 const _: () =
     assert!(LISTING_CHILDREN_BYTES_MAX + LISTING_RESUMES_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);

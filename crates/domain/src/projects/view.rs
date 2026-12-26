@@ -737,22 +737,6 @@ impl Argv {
         Argv::parse(command)
     }
 
-    pub fn with_harness_args(
-        &self,
-        harness: Harness,
-        extra_args: &[String],
-    ) -> Result<Argv, String> {
-        if extra_args.is_empty() {
-            return Ok(self.clone());
-        }
-        let mut args = self.args().to_vec();
-        insert_harness_args(harness, &mut args, extra_args);
-        let mut words = Vec::with_capacity(1 + args.len());
-        words.push(self.program().to_owned());
-        words.extend(args);
-        Argv::parse(words)
-    }
-
     pub fn of_api(argv: api::Argv) -> Result<Argv, String> {
         Argv::parse(argv.words)
     }
@@ -2183,16 +2167,11 @@ mod tests {
             Some("hello".to_owned()),
         )
         .unwrap();
-        let injected = base.with_harness_args(Harness::ClaudeCode, &mcp).unwrap();
+        let mut injected = base.args().to_vec();
+        insert_harness_args(Harness::ClaudeCode, &mut injected, &mcp);
         assert_eq!(
-            injected.words(),
-            &[
-                "claude",
-                "--mcp-config",
-                "/run/lune/mcp/c.json",
-                "--",
-                "hello"
-            ]
+            injected,
+            &["--mcp-config", "/run/lune/mcp/c.json", "--", "hello"]
         );
     }
 

@@ -276,11 +276,6 @@ impl FlowRow {
     }
 
     #[must_use]
-    pub const fn allows_harness(&self, harness: FlowHarness) -> bool {
-        !self.overnight || harness.allowed_for_overnight()
-    }
-
-    #[must_use]
     pub const fn is_paused(&self) -> bool {
         matches!(self.status, FlowStatus::Paused { .. })
     }
@@ -2489,17 +2484,10 @@ mod tests {
         let overnight = FlowRow::of_api(&summary).unwrap();
         assert!(overnight.overnight);
         assert!(overnight.can_switch_active_harness());
-        assert!(overnight.allows_harness(FlowHarness::ClaudeCode));
-        assert!(overnight.allows_harness(FlowHarness::Antigravity));
-        assert!(!overnight.allows_harness(FlowHarness::Pi));
-        assert!(!overnight.allows_harness(FlowHarness::Codex));
 
         summary.overnight = false;
         let regular = FlowRow::of_api(&summary).unwrap();
         assert!(!regular.overnight);
-        for harness in FlowHarness::ALL {
-            assert!(regular.allows_harness(harness));
-        }
 
         summary.status = Some(api::flow_summary::Status::Merged(()));
         let finished = FlowRow::of_api(&summary).unwrap();
