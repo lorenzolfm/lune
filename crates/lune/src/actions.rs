@@ -523,6 +523,7 @@ actions! {
     Dashboard,
     DashboardResolveNeed,
     Board,
+    Dependencies,
     WorkSection,
     FlowsSection,
     ReviewsSection,
@@ -1663,6 +1664,15 @@ impl Action {
                 &[
                     "kanban", "flows", "ship", "columns", "cards", "queue", "landing", "order",
                     "priority", "overview",
+                ],
+            ),
+            Action::Dependencies => sub(
+                Domain::Layout,
+                'g',
+                "Dependencies",
+                &[
+                    "chart", "graph", "board", "flows", "ship", "chain", "waits", "after",
+                    "blocks", "depend", "order",
                 ],
             ),
             Action::WorkSection => sub(

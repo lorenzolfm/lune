@@ -43,6 +43,7 @@ use crate::close::{Act, Plan, Scope};
 use crate::diff_panel::{DiffPanelCommand, DiffPanelContext};
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_board::BoardTab;
 use crate::flow_moves::FlowMove;
 use crate::flow_pick::{ActiveFlow, FlowPick, HoldChange, Waits};
 use crate::fuzzy::SingleLine;
@@ -371,9 +372,16 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 10] = [
     (Label::char('x'), "Run automation now"),
 ];
 
-pub(crate) const BOARD_KEYS: [(Label, &str); 9] = [
-    (Label::two('h', 'l'), "Column before, next column"),
-    (Label::two('j', 'k'), "Next card, card before"),
+pub(crate) const BOARD_KEYS: [(Label, &str); 14] = [
+    (Label::code(KeyCode::Tab), "Board or Dependencies"),
+    (
+        Label::two('h', 'l'),
+        "Column before, next column; along a chain",
+    ),
+    (
+        Label::two('j', 'k'),
+        "Next card, card before; between chains",
+    ),
     (Label::two('g', 'G'), "First, last card"),
     (Label::code(KeyCode::PageUp), "Four cards up"),
     (Label::code(KeyCode::PageDown), "Four cards down"),
@@ -389,6 +397,16 @@ pub(crate) const BOARD_KEYS: [(Label, &str); 9] = [
         Label::Key(KeyCode::Up, KeyModifiers::SHIFT),
         "Move the card up",
     ),
+    (
+        Label::char('a'),
+        "Start after: move to another flow, then Enter",
+    ),
+    (
+        Label::char('A'),
+        "Land after: move to another flow, then Enter",
+    ),
+    (Label::code(KeyCode::Esc), "Set no dependency"),
+    (Label::char('x'), "Stop waiting on another flow"),
     (
         Label::code(KeyCode::Enter),
         "Go to its worktree, or its PR once done",
@@ -2356,7 +2374,7 @@ impl Chain {
             | Offer::DashboardResolveNeed
             | Offer::ClearOvernightOrders
             | Offer::ScrollbackCommand(_)
-            | Offer::Board(_)
+            | Offer::Board(..)
             | Offer::Section(_)
             | Offer::ToggleMotion
             | Offer::ToggleMute(_)
@@ -2799,7 +2817,7 @@ enum Offer<'t> {
     DashboardResolveNeed,
     ClearOvernightOrders,
     ScrollbackCommand(ScrollbackCommand),
-    Board(Option<WorktreeId>),
+    Board(Option<WorktreeId>, BoardTab),
     Section(Showing),
     ToggleMotion,
     ToggleMute(Within),
@@ -3956,7 +3974,8 @@ impl Context {
             Action::DashboardResolveNeed => {
                 (self.pane == ActivePane::DashboardNeed).then_some(Offer::DashboardResolveNeed)?
             }
-            Action::Board => Offer::Board(self.worktree_id()),
+            Action::Board => Offer::Board(self.worktree_id(), BoardTab::Board),
+            Action::Dependencies => Offer::Board(self.worktree_id(), BoardTab::Dependencies),
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
@@ -4618,6 +4637,7 @@ pub enum Done {
     Board {
         on: Machine,
         worktree: Option<WorktreeId>,
+        tab: BoardTab,
     },
     ToggleMotion,
     ToggleMute {
@@ -5774,9 +5794,10 @@ impl InteractiveMenu {
             Offer::ScrollbackCommand(command) => {
                 InteractiveDid::Closed(Done::ScrollbackCommand(command))
             }
-            Offer::Board(worktree) => InteractiveDid::Closed(Done::Board {
+            Offer::Board(worktree, tab) => InteractiveDid::Closed(Done::Board {
                 on: context.machine().clone(),
                 worktree,
+                tab,
             }),
             Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::ToggleMotion => InteractiveDid::Closed(Done::ToggleMotion),

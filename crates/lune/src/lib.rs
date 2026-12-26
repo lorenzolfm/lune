@@ -33,6 +33,7 @@ mod flow;
 mod flow_board;
 mod flow_moves;
 mod flow_pick;
+mod flow_waits;
 mod folder_watch;
 mod folds;
 mod forward_cli;

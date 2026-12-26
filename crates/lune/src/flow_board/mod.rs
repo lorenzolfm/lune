@@ -1,7 +1,14 @@
+mod chart;
+mod chart_pane;
+mod layout;
 mod model;
+mod points;
 mod render;
+mod strokes;
 #[cfg(test)]
 mod tests;
+mod tree;
+mod view;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -11,18 +18,26 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use luned::keys::SingleKeyShortcuts;
+use luned::links::PageLink;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 
 use crate::cadence::Cadence;
+use crate::flow_pick::Waits;
 use crate::machines::Machine;
 use crate::menu::PaneKey;
 use crate::sidebar::SpinnerFrame;
 
-pub use model::{Asks, Board, Card, CardKey, LANDED_KIND, LANDED_MAX, Landed, Opens, Source};
+pub use model::{
+    Asks, Board, Card, CardKey, LANDED_KIND, LANDED_MAX, Landed, Opens, Source, WaitAsks,
+};
 
+use chart::{Held, NodeKey};
+use chart_pane::{ChartPane, Go, PAGE_NODES, Pressed};
 use model::{At, Column};
-use render::{Edge, Fitted, Frame, Hinted, LaneLook, LaneRows, Lit, Row};
+use points::{Aim, Pointed, Pointing};
+use render::{Does, Edge, Fitted, Frame, LaneLook, LaneRows, Lit, Row, Tone};
 
 pub const TAB: &str = "Board";
 
@@ -32,12 +47,44 @@ const WHEEL_ROWS: usize = 3;
 
 const PAGE_CARDS: isize = 4;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoardTab {
+    #[default]
+    Board,
+    Dependencies,
+}
+
+impl BoardTab {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            BoardTab::Board => TAB,
+            BoardTab::Dependencies => "Dependencies",
+        }
+    }
+
+    const fn other(self) -> BoardTab {
+        match self {
+            BoardTab::Board => BoardTab::Dependencies,
+            BoardTab::Dependencies => BoardTab::Board,
+        }
+    }
+
+    const fn called(self) -> &'static str {
+        match self {
+            BoardTab::Board => "board",
+            BoardTab::Dependencies => "dependencies",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardAction {
     None,
     Redraw,
     Open(Opens),
     Move(Asks),
+    Wait(Box<WaitAsks>),
     Told(String),
 }
 
@@ -71,9 +118,15 @@ struct Dragging {
     over: Option<At>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Clicked {
+    Card(CardKey),
+    Node(NodeKey),
+}
+
 #[derive(Clone, Debug)]
 struct Click {
-    key: CardKey,
+    key: Clicked,
     at: Instant,
 }
 
@@ -150,6 +203,7 @@ impl LaidBoard {
 
 #[derive(Clone, Debug, Default)]
 pub struct BoardPane {
+    tab: BoardTab,
     board: Option<Arc<Board>>,
     selected: Option<Selected>,
     wish: Option<(Machine, String)>,
@@ -160,6 +214,27 @@ pub struct BoardPane {
     dragging: Option<Dragging>,
     clicked: Option<Click>,
     laid: LaidBoard,
+    tabs: Vec<(Rect, BoardTab)>,
+    chart: ChartPane,
+    asks: Asking,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Asking {
+    #[default]
+    Nothing,
+    Points(Pointing),
+    Clears(CardKey),
+}
+
+impl Asking {
+    const fn source(&self) -> Option<&CardKey> {
+        match self {
+            Asking::Nothing => None,
+            Asking::Points(pointing) => Some(&pointing.source),
+            Asking::Clears(source) => Some(source),
+        }
+    }
 }
 
 impl PartialEq for BoardPane {
@@ -168,12 +243,39 @@ impl PartialEq for BoardPane {
             && self.selected == other.selected
             && self.tops == other.tops
             && self.first == other.first
+            && self.tab == other.tab
+            && self.chart == other.chart
+            && self.asks == other.asks
     }
 }
 
 impl Eq for BoardPane {}
 
 impl BoardPane {
+    pub fn turn_to(&mut self, tab: BoardTab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.dragging = None;
+        self.clicked = None;
+        let Some(board) = self.board.clone() else {
+            return;
+        };
+        match tab {
+            BoardTab::Dependencies => {
+                let card = self.selected.as_ref().and_then(|it| board.card(it.at));
+                self.chart.follow(&board, card.and_then(NodeKey::of_card));
+            }
+            BoardTab::Board => {
+                let at = self.chart.card(&board).map(|(at, _)| at);
+                if let Some(at) = at.filter(|_| self.chart.is_picked()) {
+                    let _ = self.select(at);
+                }
+            }
+        }
+    }
+
     pub fn show(&mut self, board: Arc<Board>, spinner: SpinnerFrame) {
         self.spinner = spinner;
         if let Some(shown) = &self.board
@@ -222,6 +324,14 @@ impl BoardPane {
             Reveals::Nothing
         };
         self.reveals = self.reveals.max(reveals);
+        self.chart.show(&board);
+        if self
+            .asks
+            .source()
+            .is_some_and(|key| board.find(key).is_none())
+        {
+            self.asks = Asking::Nothing;
+        }
         self.board = Some(board);
         self.assert_selection();
     }
@@ -245,8 +355,11 @@ impl BoardPane {
 
     #[must_use]
     pub fn selected(&self) -> Option<&Card> {
-        let selected = self.selected.as_ref()?;
-        self.board.as_ref()?.card(selected.at)
+        let board = self.board.as_ref()?;
+        match self.tab {
+            BoardTab::Board => board.card(self.selected.as_ref()?.at),
+            BoardTab::Dependencies => self.chart.card(board).map(|(_, card)| card),
+        }
     }
 
     #[must_use]
@@ -360,9 +473,182 @@ impl BoardPane {
     }
 
     fn open(&self) -> BoardAction {
-        self.selected().map_or(BoardAction::None, |card| {
-            BoardAction::Open(card.opens.clone())
-        })
+        if let Some(card) = self.selected() {
+            return BoardAction::Open(card.opens.clone());
+        }
+        let held = self.board.as_ref().and_then(|board| self.chart.held(board));
+        match held.filter(|_| self.tab == BoardTab::Dependencies) {
+            Some(Held::Pull(pull)) => match PageLink::of_pull(&pull) {
+                Some(link) => BoardAction::Open(Opens::Browse(link)),
+                None => BoardAction::Told(format!("{} has no page to open", pull.url())),
+            },
+            Some(Held::Unlisted(target)) => {
+                BoardAction::Told(format!("{target} is not on this board"))
+            }
+            Some(Held::Card(_)) | None => BoardAction::None,
+        }
+    }
+
+    fn turn_other(&mut self) -> BoardAction {
+        self.turn_to(self.tab.other());
+        BoardAction::Redraw
+    }
+
+    fn aim(&self) -> Option<Held> {
+        let board = self.board.as_ref()?;
+        match self.tab {
+            BoardTab::Board => Some(Held::Card(self.selected.as_ref()?.at)),
+            BoardTab::Dependencies => self.chart.held(board),
+        }
+    }
+
+    fn point(&mut self, waits: Waits) -> BoardAction {
+        if let Asking::Points(pointing) = &self.asks {
+            let source = pointing.source.clone();
+            return self.point_from(source, waits);
+        }
+        match self.selected() {
+            Some(card) => {
+                let source = card.key.clone();
+                self.point_from(source, waits)
+            }
+            None if self.aim().is_some() => {
+                BoardAction::Told("no flow runs for it here, so it waits on nothing".to_owned())
+            }
+            None => BoardAction::None,
+        }
+    }
+
+    fn point_from(&mut self, source: CardKey, waits: Waits) -> BoardAction {
+        let card = self.board.as_ref().and_then(|board| {
+            let at = board.find(&source)?;
+            board.card(at)
+        });
+        let Some(card) = card else {
+            return BoardAction::None;
+        };
+        if let Err(why) = points::may_wait(card, waits) {
+            return BoardAction::Told(why);
+        }
+        self.dragging = None;
+        self.asks = Asking::Points(Pointing { waits, source });
+        BoardAction::Redraw
+    }
+
+    fn pointed(&self, pointing: &Pointing) -> Result<Pointed, String> {
+        let gone = || "the flow is gone".to_owned();
+        let board = self.board.as_ref().ok_or_else(gone)?;
+        let source = board.find(&pointing.source).and_then(|at| board.card(at));
+        let held = self.aim().ok_or_else(gone)?;
+        let aim = Aim::at(board, &held).ok_or_else(gone)?;
+        points::pointed(board, source.ok_or_else(gone)?, pointing.waits, &aim)
+    }
+
+    fn set_wait(&mut self, pointing: &Pointing) -> BoardAction {
+        match self.pointed(pointing) {
+            Ok(pointed) => {
+                self.stop_asking();
+                BoardAction::Wait(Box::new(pointed.asks))
+            }
+            Err(why) => BoardAction::Told(why),
+        }
+    }
+
+    fn stop_asking(&mut self) {
+        let Asking::Points(pointing) = std::mem::take(&mut self.asks) else {
+            return;
+        };
+        let Some(board) = self.board.clone() else {
+            return;
+        };
+        let Some(at) = board.find(&pointing.source) else {
+            return;
+        };
+        match self.tab {
+            BoardTab::Board => {
+                let _ = self.select(at);
+            }
+            BoardTab::Dependencies => {
+                let key = board.card(at).and_then(NodeKey::of_card);
+                self.chart.follow(&board, key);
+            }
+        }
+    }
+
+    fn clear(&mut self) -> BoardAction {
+        let Some(card) = self.selected() else {
+            return BoardAction::Told(
+                "no flow runs for it here, so it waits on nothing".to_owned(),
+            );
+        };
+        match points::kept_waits(card).as_slice() {
+            [] => BoardAction::Told(format!("{} waits on no flow", card.title)),
+            [only] => clears(card, *only),
+            _ => {
+                self.asks = Asking::Clears(card.key.clone());
+                BoardAction::Redraw
+            }
+        }
+    }
+
+    fn clear_one(&mut self, waits: Waits) -> BoardAction {
+        let asks = std::mem::take(&mut self.asks);
+        let board = self.board.as_ref();
+        let card = board.and_then(|board| {
+            let at = board.find(asks.source()?)?;
+            board.card(at)
+        });
+        card.map_or(BoardAction::Redraw, |card| clears(card, waits))
+    }
+
+    fn asked_key(&mut self, key: PaneKey) -> Option<BoardAction> {
+        if key == PaneKey::Bare(KeyCode::Esc) && self.asks != Asking::Nothing {
+            self.stop_asking();
+            return Some(BoardAction::Redraw);
+        }
+        match &self.asks {
+            Asking::Nothing => None,
+            Asking::Points(pointing) => match key {
+                PaneKey::Bare(KeyCode::Enter) => {
+                    let pointing = pointing.clone();
+                    Some(self.set_wait(&pointing))
+                }
+                PaneKey::Shortcut('x' | 'J' | 'K') => Some(BoardAction::None),
+                _ => None,
+            },
+            Asking::Clears(_) => match key {
+                PaneKey::Shortcut('a') => Some(self.clear_one(Waits::ToStart)),
+                PaneKey::Shortcut('A') => Some(self.clear_one(Waits::ToLand)),
+                PaneKey::Other => None,
+                _ => {
+                    self.asks = Asking::Nothing;
+                    None
+                }
+            },
+        }
+    }
+
+    fn chart_key(&mut self, key: PaneKey) -> BoardAction {
+        let way = match key {
+            PaneKey::Shortcut('h') | PaneKey::Bare(KeyCode::Left) => Go::Before,
+            PaneKey::Shortcut('l') | PaneKey::Bare(KeyCode::Right) => Go::After,
+            PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => Go::Down(1),
+            PaneKey::Shortcut('k') | PaneKey::Bare(KeyCode::Up) => Go::Up(1),
+            PaneKey::Shortcut('g') | PaneKey::Bare(KeyCode::Home) => Go::First,
+            PaneKey::Shortcut('G') | PaneKey::Bare(KeyCode::End) => Go::Last,
+            PaneKey::Bare(KeyCode::PageDown) => Go::Down(PAGE_NODES),
+            PaneKey::Bare(KeyCode::PageUp) => Go::Up(PAGE_NODES),
+            PaneKey::Shortcut('J' | 'K') => {
+                return BoardAction::Told("the board orders its cards: Tab goes there".to_owned());
+            }
+            PaneKey::Shortcut(_) | PaneKey::Ctrl(_) | PaneKey::Bare(_) | PaneKey::Other => {
+                return BoardAction::None;
+            }
+        };
+        let Some(board) = self.board.clone() else {
+            return BoardAction::None;
+        };
+        redrawn(self.chart.go(&board, way))
     }
 
     #[must_use]
@@ -370,14 +656,39 @@ impl BoardPane {
         if key.kind == KeyEventKind::Release {
             return BoardAction::None;
         }
-        if key.modifiers == KeyModifiers::SHIFT {
-            match key.code {
-                KeyCode::Down => return self.shift(1),
-                KeyCode::Up => return self.shift(-1),
-                _ => {}
-            }
+        let is_press = key.kind == KeyEventKind::Press;
+        let pane_key = PaneKey::of(key, shortcuts);
+        let opens_or_ends = matches!(pane_key, PaneKey::Bare(KeyCode::Enter | KeyCode::Esc));
+        if opens_or_ends && !is_press {
+            return BoardAction::None;
         }
-        match PaneKey::of(key, shortcuts) {
+        if let Some(action) = self.asked_key(pane_key) {
+            return action;
+        }
+        match pane_key {
+            PaneKey::Bare(KeyCode::Tab | KeyCode::BackTab) if is_press => {
+                return self.turn_other();
+            }
+            PaneKey::Bare(KeyCode::Enter) => return self.open(),
+            PaneKey::Shortcut('a') => return self.point(Waits::ToStart),
+            PaneKey::Shortcut('A') => return self.point(Waits::ToLand),
+            PaneKey::Shortcut('x') => return self.clear(),
+            _ => {}
+        }
+        let shifts = key.modifiers == KeyModifiers::SHIFT && self.asks == Asking::Nothing;
+        let shifted = match key.code {
+            KeyCode::Down => Some('J'),
+            KeyCode::Up => Some('K'),
+            _ => None,
+        };
+        let pane_key = match shifted.filter(|_| shifts) {
+            Some(shifted) => PaneKey::Shortcut(shifted),
+            None => pane_key,
+        };
+        if self.tab == BoardTab::Dependencies {
+            return self.chart_key(pane_key);
+        }
+        match pane_key {
             PaneKey::Shortcut('h') | PaneKey::Bare(KeyCode::Left) => self.cross(Way::Left),
             PaneKey::Shortcut('l') | PaneKey::Bare(KeyCode::Right) => self.cross(Way::Right),
             PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => self.step(1),
@@ -388,7 +699,6 @@ impl BoardPane {
             PaneKey::Bare(KeyCode::PageUp) => self.step(-PAGE_CARDS),
             PaneKey::Shortcut('J') => self.shift(1),
             PaneKey::Shortcut('K') => self.shift(-1),
-            PaneKey::Bare(KeyCode::Enter) if key.kind == KeyEventKind::Press => self.open(),
             PaneKey::Shortcut(_) | PaneKey::Ctrl(_) | PaneKey::Bare(_) | PaneKey::Other => {
                 BoardAction::None
             }
@@ -397,6 +707,9 @@ impl BoardPane {
 
     #[must_use]
     pub fn mouse(&mut self, mouse: MouseEvent, local: Position, now: Instant) -> BoardAction {
+        if self.tab == BoardTab::Dependencies {
+            return self.chart_mouse(mouse, local, now);
+        }
         match mouse.kind {
             MouseEventKind::ScrollDown => self.scroll(local, WHEEL_ROWS.cast_signed()),
             MouseEventKind::ScrollUp => self.scroll(local, -WHEEL_ROWS.cast_signed()),
@@ -406,6 +719,67 @@ impl BoardPane {
             MouseEventKind::Moved => self.forget_drag(),
             _ => BoardAction::None,
         }
+    }
+
+    fn chart_mouse(&mut self, mouse: MouseEvent, local: Position, now: Instant) -> BoardAction {
+        let rows = WHEEL_ROWS.cast_signed();
+        let across = mouse.modifiers == KeyModifiers::SHIFT;
+        match mouse.kind {
+            MouseEventKind::ScrollDown if across => redrawn(self.chart.scroll_across(1)),
+            MouseEventKind::ScrollUp if across => redrawn(self.chart.scroll_across(-1)),
+            MouseEventKind::ScrollRight => redrawn(self.chart.scroll_across(1)),
+            MouseEventKind::ScrollLeft => redrawn(self.chart.scroll_across(-1)),
+            MouseEventKind::ScrollDown => redrawn(self.chart.scroll(rows)),
+            MouseEventKind::ScrollUp => redrawn(self.chart.scroll(-rows)),
+            MouseEventKind::Down(MouseButton::Left) => self.press_chart(local, now),
+            _ => BoardAction::None,
+        }
+    }
+
+    fn press_chart(&mut self, at: Position, now: Instant) -> BoardAction {
+        if let Some(turned) = self.press_tab(at) {
+            return turned;
+        }
+        let Some(board) = self.board.clone() else {
+            return BoardAction::None;
+        };
+        let spot = match self.chart.press(at) {
+            Pressed::Nothing => return BoardAction::None,
+            Pressed::Scrolled => return BoardAction::Redraw,
+            Pressed::On(spot) => spot,
+        };
+        self.chart.select(&board, spot);
+        let Some(key) = self.chart.key().cloned() else {
+            return BoardAction::None;
+        };
+        self.click(Clicked::Node(key), now)
+            .unwrap_or(BoardAction::Redraw)
+    }
+
+    fn press_tab(&mut self, at: Position) -> Option<BoardAction> {
+        let (_, tab) = self.tabs.iter().find(|(shown, _)| shown.contains(at))?;
+        let tab = *tab;
+        if tab == self.tab {
+            return Some(BoardAction::None);
+        }
+        Some(self.turn_other())
+    }
+
+    fn click(&mut self, key: Clicked, now: Instant) -> Option<BoardAction> {
+        let twice = self.clicked.take().is_some_and(|before| {
+            before.key == key && now.saturating_duration_since(before.at) < DOUBLE_CLICK
+        });
+        if !twice {
+            self.clicked = Some(Click { key, at: now });
+            return None;
+        }
+        Some(match &self.asks {
+            Asking::Points(pointing) => {
+                let pointing = pointing.clone();
+                self.set_wait(&pointing)
+            }
+            Asking::Nothing | Asking::Clears(_) => self.open(),
+        })
     }
 
     fn scroll(&mut self, at: Position, by: isize) -> BoardAction {
@@ -428,6 +802,9 @@ impl BoardPane {
 
     fn press(&mut self, at: Position, now: Instant) -> BoardAction {
         self.dragging = None;
+        if let Some(turned) = self.press_tab(at) {
+            return turned;
+        }
         let mut edges = self.laid.edges.iter();
         if let Some(edge) = edges.find(|edge| edge.at.contains(at)) {
             return self.enter(edge.column);
@@ -446,21 +823,16 @@ impl BoardPane {
         let Some(key) = self.selected.as_ref().map(|it| it.key.clone()) else {
             return BoardAction::None;
         };
-        let twice = self.clicked.take().is_some_and(|before| {
-            before.key == key && now.saturating_duration_since(before.at) < DOUBLE_CLICK
-        });
-        if twice {
-            return self.open();
+        if let Some(action) = self.click(Clicked::Card(key.clone()), now) {
+            return action;
         }
-        self.clicked = Some(Click {
-            key: key.clone(),
-            at: now,
-        });
-        self.dragging = Some(Dragging {
-            key,
-            from: at,
-            over: None,
-        });
+        if self.asks == Asking::Nothing {
+            self.dragging = Some(Dragging {
+                key,
+                from: at,
+                over: None,
+            });
+        }
         BoardAction::Redraw
     }
 
@@ -555,31 +927,128 @@ impl BoardPane {
         let Some(board) = self.board.clone() else {
             return crate::cursor::navigation_on_row(buffer, area, area.y);
         };
-        let selected = self.selected.as_ref().map(|it| it.at);
-        let column = selected.map(|at| at.column);
-        let bare = Frame::of(area, false);
-        render::draw_header(buffer, bare.header, &board);
-        if board.is_empty() {
-            render::draw_empty(buffer, bare.columns, &board);
-            return crate::cursor::navigation_on_row(buffer, area, area.y);
-        }
-        let fitted = render::fitted(&board, bare.columns.width, column, self.first);
-        let frame = Frame::of(area, fitted.hides());
-        self.first = fitted.before.len();
         let local = |at: Rect| Rect {
             x: at.x - area.x,
             y: at.y - area.y,
             ..at
         };
+        let bare = Frame::of(area, false, 1);
+        let tabs = render::draw_header(buffer, bare.header, &board, self.tab);
+        self.tabs = tabs.into_iter().map(|(at, tab)| (local(at), tab)).collect();
+        if board.is_empty() {
+            render::draw_empty(buffer, bare.columns, &board);
+            return crate::cursor::navigation_on_row(buffer, area, area.y);
+        }
+        let footer = self.footer(&board, shortcuts, bare.header.width);
+        let footer_rows = u16::try_from(footer.len()).expect("a few rows");
+        let cursor = match self.tab {
+            BoardTab::Board => self.draw_columns(buffer, area, &board, focused, footer_rows),
+            BoardTab::Dependencies => {
+                let frame = Frame::of(area, !board.chart.nodes.is_empty(), footer_rows);
+                let source = self.asks.source().and_then(|key| board.find(key));
+                let source = source.and_then(|at| NodeKey::of_card(board.card(at)?));
+                let look = chart_pane::Look {
+                    lit: if focused { Lit::Focused } else { Lit::Resting },
+                    spinner: self.spinner,
+                    source: source.as_ref(),
+                    empty: render::nothing_waits(shortcuts),
+                };
+                self.chart.draw(buffer, area, frame, &board, &look)
+            }
+        };
+        if let Some(at) = Frame::of(area, false, footer_rows).footer {
+            render::draw_footer(buffer, at, &footer);
+        }
+        cursor.or_else(|| crate::cursor::navigation_on_row(buffer, area, area.y))
+    }
+
+    fn footer(
+        &self,
+        board: &Board,
+        shortcuts: SingleKeyShortcuts,
+        width: u16,
+    ) -> Vec<Line<'static>> {
+        match &self.asks {
+            Asking::Nothing => {
+                let card = match self.tab {
+                    BoardTab::Board => self.selected.as_ref().map(|it| it.at),
+                    BoardTab::Dependencies => self.chart.card(board).map(|(at, _)| at),
+                };
+                render::hints(self.tab, &does(board, card), shortcuts, width)
+            }
+            Asking::Points(pointing) => {
+                let (said, tone) = self.pointing_said(board, pointing);
+                render::pointing_lines(&said, tone, shortcuts, width)
+            }
+            Asking::Clears(source) => {
+                let card = board.find(source).and_then(|at| board.card(at));
+                let Some((card, ties)) = card.and_then(|it| Some((it, it.ties.as_ref()?))) else {
+                    return Vec::new();
+                };
+                let kept: Vec<(&str, String)> = [("a", Waits::ToStart), ("A", Waits::ToLand)]
+                    .into_iter()
+                    .filter_map(|(key, waits)| {
+                        let after = ties.after(waits)?;
+                        Some((key, format!("{} {}", tree::verb(waits), after.target)))
+                    })
+                    .collect();
+                render::clearing_lines(&card.title, &kept, shortcuts, width)
+            }
+        }
+    }
+
+    fn pointing_said(&self, board: &Board, pointing: &Pointing) -> (String, Tone) {
+        let is_source = |held: &Held| {
+            let Held::Card(at) = held else {
+                return false;
+            };
+            board
+                .card(*at)
+                .is_some_and(|card| card.key == pointing.source)
+        };
+        if self.aim().as_ref().is_some_and(is_source) {
+            let source = board.find(&pointing.source).and_then(|at| board.card(at));
+            let title = source.map_or("", |card| card.title.as_str());
+            let said = format!(
+                "{title} {} … move to the one that goes first",
+                tree::verb(pointing.waits)
+            );
+            return (said, Tone::Waits);
+        }
+        match self.pointed(pointing) {
+            Ok(pointed) => (pointed.said, Tone::Sets),
+            Err(why) => (why, Tone::Refuses),
+        }
+    }
+
+    fn draw_columns(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        board: &Board,
+        focused: bool,
+        footer_rows: u16,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let local = |at: Rect| Rect {
+            x: at.x - area.x,
+            y: at.y - area.y,
+            ..at
+        };
+        let selected = self.selected.as_ref().map(|it| it.at);
+        let column = selected.map(|at| at.column);
+        let bare = Frame::of(area, false, footer_rows);
+        let fitted = render::fitted(board, bare.columns.width, column, self.first);
+        let frame = Frame::of(area, fitted.hides(), footer_rows);
+        self.first = fitted.before.len();
         if let Some(hidden) = frame.hidden {
-            let edges = render::draw_hidden(buffer, hidden, &board, &fitted);
+            let edges = render::draw_hidden(buffer, hidden, board, &fitted);
             let edges = edges.into_iter().map(|edge| Edge {
                 at: local(edge.at),
                 ..edge
             });
             self.laid.edges.extend(edges);
         }
-        let lanes = self.laid_rows(&board, 0..fitted.shown.len(), &fitted, frame);
+        let lanes = self.laid_rows(board, 0..fitted.shown.len(), &fitted, frame);
         self.reveals = Reveals::Nothing;
         let lit = if focused { Lit::Focused } else { Lit::Resting };
         let mut cursor = None;
@@ -591,14 +1060,15 @@ impl BoardPane {
                 ..body
             };
             let is_lit = focused && column == Some(shown.column);
-            render::draw_heading(buffer, heading, &board, shown.column, is_lit);
+            render::draw_heading(buffer, heading, board, shown.column, is_lit);
             let top = self.tops[shown.column.index()];
             let look = LaneLook {
-                board: &board,
+                board,
                 selected: selected.and_then(|at| Some((at, board.card(at)?))),
                 lit,
-                dragged: self.dragged(&board),
-                drop: self.drop_shown(&board),
+                dragged: self.dragged(board),
+                drop: self.drop_shown(board),
+                source: self.asks.source().and_then(|key| board.find(key)),
             };
             render::draw_lane(buffer, body, &lane, top, &look);
             if let Some(span) = selected.and_then(|at| lane.span_of(at))
@@ -616,10 +1086,7 @@ impl BoardPane {
                 rows: lane.rows,
             });
         }
-        if let Some(footer) = frame.footer {
-            render::draw_footer(buffer, footer, hinted(&board, selected), shortcuts);
-        }
-        cursor.or_else(|| crate::cursor::navigation_on_row(buffer, area, area.y))
+        cursor
     }
 
     fn dragged(&self, board: &Board) -> Option<At> {
@@ -635,17 +1102,43 @@ impl BoardPane {
     }
 }
 
-fn hinted(board: &Board, selected: Option<At>) -> Hinted {
-    let card = selected.and_then(|at| board.card(at));
-    let related = card.is_some_and(|card| {
+fn clears(card: &Card, waits: Waits) -> BoardAction {
+    match points::cleared(card, waits) {
+        Ok(asks) => BoardAction::Wait(Box::new(asks)),
+        Err(why) => BoardAction::Told(why),
+    }
+}
+
+const fn redrawn(changed: bool) -> BoardAction {
+    if changed {
+        BoardAction::Redraw
+    } else {
+        BoardAction::None
+    }
+}
+
+fn does(board: &Board, selected: Option<At>) -> Vec<Does> {
+    let Some((at, card)) = selected.and_then(|at| Some((at, board.card(at)?))) else {
+        return Vec::new();
+    };
+    let done = at.column == Column::Done;
+    let relates = || {
         let mut others = board.places();
         others.any(|(_, other)| other.relation_to(card).is_some())
-    });
-    Hinted {
-        ordered: selected.is_some_and(|at| at.column.is_ordered()),
-        related,
-        done: selected.is_some_and(|at| at.column == Column::Done),
-    }
+    };
+    let may = |waits| points::may_wait(card, waits).is_ok();
+    let does = [
+        (Does::Reorders, at.column.is_ordered()),
+        (Does::Relates, relates()),
+        (Does::OpensPull, done),
+        (Does::Waits, may(Waits::ToStart) || may(Waits::ToLand)),
+        (
+            Does::EndsWait,
+            !done && !points::kept_waits(card).is_empty(),
+        ),
+    ];
+    let does = does.into_iter().filter(|(_, holds)| *holds);
+    does.map(|(does, _)| does).collect()
 }
 
 fn answered(asked: Result<Option<Asks>, String>) -> BoardAction {

@@ -51,7 +51,7 @@ use crate::cadence::Cadence;
 use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane, NeedTarget};
 use crate::file_view::{self, FileAction, FilePane};
-use crate::flow_board::{self, BoardAction, BoardPane};
+use crate::flow_board::{self, BoardAction, BoardPane, BoardTab};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
 use crate::icons;
@@ -4547,9 +4547,17 @@ impl Viewed {
         !self.layout.boards.is_empty()
     }
 
-    pub fn show_flow_board(&mut self, board: &Arc<flow_board::Board>, spinner: SpinnerFrame) {
+    pub fn show_flow_board(
+        &mut self,
+        board: &Arc<flow_board::Board>,
+        tab: Option<BoardTab>,
+        spinner: SpinnerFrame,
+    ) {
         for pane in self.layout.boards.values_mut() {
             pane.show(Arc::clone(board), spinner);
+            if let Some(tab) = tab {
+                pane.turn_to(tab);
+            }
         }
     }
 

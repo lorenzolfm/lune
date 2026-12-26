@@ -6,8 +6,8 @@ use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    FlowBadgeKind, FlowPlace, FlowStageKind, FlowStatus, LandingPlace, LandingTurn, MoveTo,
-    PauseReason,
+    DependencySummary, FlowBadgeKind, FlowPlace, FlowStageKind, FlowStatus, LandingPlace,
+    LandingTurn, MoveTo, PauseReason,
 };
 use lune_domain::projects::WorktreeId;
 use lune_protocol::github::{GitHubIssuePage, PullPage};
@@ -16,11 +16,16 @@ use luned::api::JournalEvent;
 use luned::journal::Kind;
 use luned::links::PageLink;
 
+use super::chart::Chart;
 use crate::flow_moves::FlowMove;
+use crate::flow_pick::Waits;
+use crate::flow_waits::WaitChange;
 use crate::indicators;
 use crate::machines::Machine;
 use crate::menu;
-use crate::sections::{FlowEntry, OvernightOrderEntry, OvernightOrderState, Relation, one_line};
+use crate::sections::{
+    FlowEntry, LandHoldEdit, OvernightOrderEntry, OvernightOrderState, Relation, one_line,
+};
 use crate::sidebar::Place;
 
 pub const LANDED_KIND: &str = Kind::FlowLanded.name();
@@ -161,19 +166,19 @@ impl Landed {
                 .is_some_and(|folder| Path::new(folder).starts_with(dir))
     }
 
-    fn folder_name(&self) -> Option<&str> {
-        let folder = self.folder.as_deref()?;
-        let name = folder.trim_end_matches('/').rsplit('/').next()?;
-        (!name.is_empty()).then_some(name)
-    }
-
     fn headline(&self) -> String {
-        match (&self.title, self.folder_name()) {
+        match (&self.title, self.folder.as_deref().and_then(folder_name)) {
             (Some(title), _) => title.clone(),
             (None, Some(name)) => name.to_owned(),
             (None, None) => self.pr.number().to_string(),
         }
     }
+}
+
+#[must_use]
+pub fn folder_name(folder: &str) -> Option<&str> {
+    let name = folder.trim_end_matches('/').rsplit('/').next()?;
+    (!name.is_empty()).then_some(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +228,7 @@ pub struct Card {
     pub number: Option<NonZeroU32>,
     pub hue: Hue,
     pub attention: Attention,
+    pub holds_up: bool,
     pub project: Option<String>,
     pub machine: Option<String>,
     pub harness: Option<Harness>,
@@ -233,7 +239,74 @@ pub struct Card {
     pub turn: Option<LandingTurn>,
     pub folder: Option<String>,
     pub opens: Opens,
-    after: BTreeSet<WorktreeId>,
+    pub ties: Option<Ties>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    Ahead,
+    HeldByHand,
+    Underway,
+    StopsShort,
+    Over,
+    Never,
+}
+
+impl Landing {
+    fn of(flow: &FlowEntry) -> Landing {
+        if Column::of(flow) == Column::Done {
+            return Landing::Over;
+        }
+        match flow.land_hold {
+            LandHoldEdit::NothingToLand => Landing::Never,
+            LandHoldEdit::Free => Landing::Ahead,
+            LandHoldEdit::HeldByHand => Landing::HeldByHand,
+            LandHoldEdit::Fixed if flow.landing => Landing::Underway,
+            LandHoldEdit::Fixed => Landing::StopsShort,
+        }
+    }
+
+    #[must_use]
+    pub const fn may_land(self) -> bool {
+        !matches!(self, Landing::Over | Landing::Never)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ties {
+    pub label: Option<String>,
+    pub start_after: Option<DependencySummary>,
+    pub land_after: Option<DependencySummary>,
+    pub pull: Option<PullPage>,
+    pub is_queued: bool,
+    pub land: Landing,
+}
+
+impl Ties {
+    fn of(flow: &FlowEntry) -> Ties {
+        Ties {
+            label: flow.label.as_ref().map(ToString::to_string),
+            start_after: flow.start_after.clone(),
+            land_after: flow.land_after.clone(),
+            pull: flow.pull_request.clone(),
+            is_queued: flow.status == FlowStatus::Queued,
+            land: Landing::of(flow),
+        }
+    }
+
+    #[must_use]
+    pub const fn after(&self, waits: Waits) -> Option<&DependencySummary> {
+        match waits {
+            Waits::ToStart => self.start_after.as_ref(),
+            Waits::ToLand => self.land_after.as_ref(),
+        }
+    }
+
+    fn waits_on(&self, other: WorktreeId) -> bool {
+        let after = [&self.start_after, &self.land_after];
+        let mut after = after.into_iter().flatten();
+        after.any(|it| it.worktree == Some(other))
+    }
 }
 
 impl Card {
@@ -251,10 +324,17 @@ impl Card {
         if self.on != selected.on || own == other {
             return None;
         }
-        if selected.after.contains(&own) {
+        let waits = |card: &Card, on| card.ties.as_ref().is_some_and(|ties| ties.waits_on(on));
+        if waits(selected, own) {
             return Some(Relation::AwaitedBy);
         }
-        self.after.contains(&other).then_some(Relation::WaitsOn)
+        waits(self, other).then_some(Relation::WaitsOn)
+    }
+
+    #[must_use]
+    pub fn called(&self) -> &str {
+        let label = self.ties.as_ref().and_then(|ties| ties.label.as_deref());
+        label.unwrap_or(&self.title)
     }
 
     fn is_fixed(&self) -> bool {
@@ -269,6 +349,8 @@ impl Card {
     ) -> Card {
         let column = Column::of(flow);
         let attention = Attention::of(flow.status);
+        let is_held = matches!(flow.status, FlowStatus::Held { .. });
+        let waits_its_turn = is_held && flow.land_after.is_some();
         let done = column == Column::Done;
         let (glyph, _) = indicators::flow_status_glyph(flow.status.kind());
         let lands = landing_place(flow).filter(|_| column == Column::Landing);
@@ -305,8 +387,6 @@ impl Card {
             .filter(|said| !said.is_empty() && !done)
             .collect();
         let browse = pull.filter(|_| done).and_then(PageLink::of_pull);
-        let after = [&flow.start_after, &flow.land_after];
-        let after = after.into_iter().flatten().filter_map(|it| it.worktree);
         Card {
             key: CardKey::Flow(flow.on.clone(), flow.at.worktree),
             on: flow.on.clone(),
@@ -320,6 +400,7 @@ impl Card {
                 flow.status.hue()
             },
             attention,
+            holds_up: attention == Attention::NeedsYou && !waits_its_turn,
             project: Some(flow.project.clone()),
             machine: flow.order_of.clone().filter(|_| many_machines),
             harness: flow.harness,
@@ -336,7 +417,7 @@ impl Card {
                     place: flow.go.clone(),
                 },
             },
-            after: after.collect(),
+            ties: Some(Ties::of(flow)),
         }
     }
 
@@ -363,6 +444,7 @@ impl Card {
             number: None,
             hue,
             attention,
+            holds_up: false,
             project: None,
             machine: None,
             harness: None,
@@ -373,7 +455,7 @@ impl Card {
             turn: None,
             folder: None,
             opens: Opens::Browse(menu::overnight_issue_link(&order.issue)),
-            after: BTreeSet::new(),
+            ties: None,
         }
     }
 
@@ -390,6 +472,7 @@ impl Card {
             number: None,
             hue: FlowStatus::Merged.hue(),
             attention: Attention::Quiet,
+            holds_up: false,
             project: project.or_else(|| Some(landed.pr.repository().to_string())),
             machine,
             harness: None,
@@ -400,7 +483,7 @@ impl Card {
             turn: None,
             folder: landed.folder.clone(),
             opens,
-            after: BTreeSet::new(),
+            ties: None,
         })
     }
 }
@@ -417,7 +500,7 @@ fn waited_on_said(count: usize) -> Option<String> {
     }
 }
 
-fn landed_key(pr: &PullPage) -> String {
+pub fn landed_key(pr: &PullPage) -> String {
     pr.url().to_ascii_lowercase()
 }
 
@@ -466,6 +549,12 @@ pub struct Asks {
     pub asked: FlowMove,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitAsks {
+    pub on: Machine,
+    pub change: WaitChange,
+}
+
 pub struct Source<'a> {
     pub flows: Vec<&'a FlowEntry>,
     pub orders: Vec<&'a OvernightOrderEntry>,
@@ -483,6 +572,7 @@ pub struct Board {
     pub flows: usize,
     pub need_you: usize,
     pub wall: SystemTime,
+    pub chart: Chart,
     lanes: [Lane; 5],
 }
 
@@ -545,13 +635,16 @@ impl Board {
             .flat_map(Lane::cards)
             .filter(|card| card.attention == Attention::NeedsYou)
             .count();
-        Board {
+        let mut board = Board {
             project: source.project.clone(),
             flows,
             need_you,
             wall: source.wall,
+            chart: Chart::default(),
             lanes,
-        }
+        };
+        board.chart = Chart::of(&board.places().collect::<Vec<_>>());
+        board
     }
 
     #[must_use]

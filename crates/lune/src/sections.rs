@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{DependencySummary, FlowPlace, FlowStageKind, FlowStatus, FlowTitle};
+use lune_domain::flows::{
+    DependencySummary, FlowLabel, FlowPlace, FlowStageKind, FlowStatus, FlowTitle,
+};
 use lune_domain::projects::{Dir, PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::review_watch::{CycleStepReady, WatchedReviewRowState};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
-use lune_domain::rows::OrchestratorTerminal;
+use lune_domain::rows::{FlowRow, OrchestratorTerminal};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::{GitHubIssuePage, PullPage};
 use lune_protocol::program_status::Title;
@@ -1332,6 +1334,29 @@ impl FlowSection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandHoldEdit {
+    NothingToLand,
+    Fixed,
+    Free,
+    HeldByHand,
+}
+
+impl LandHoldEdit {
+    #[must_use]
+    pub fn of(flow: &FlowRow) -> LandHoldEdit {
+        if !sidebar::lands(flow) {
+            LandHoldEdit::NothingToLand
+        } else if !flow.land_hold_editable {
+            LandHoldEdit::Fixed
+        } else if flow.has_land_hold() && flow.land_after.is_none() {
+            LandHoldEdit::HeldByHand
+        } else {
+            LandHoldEdit::Free
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEntry {
     pub harness: Option<Harness>,
@@ -1356,6 +1381,8 @@ pub struct FlowEntry {
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
     pub waited_on_by: usize,
+    pub label: Option<FlowLabel>,
+    pub land_hold: LandHoldEdit,
     pub folder: Dir,
     pub stage_kind: Option<FlowStageKind>,
     pub reviews: bool,
@@ -2206,6 +2233,8 @@ mod tests {
             stage_kind: None,
             reviews: false,
             place: None,
+            label: None,
+            land_hold: LandHoldEdit::Free,
             pull_request: None,
             verdict: "2/3 review".to_owned(),
             notes: Vec::new(),

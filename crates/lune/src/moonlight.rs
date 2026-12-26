@@ -517,7 +517,12 @@ pub fn all_of(scheme: ColorScheme, contrast: Contrast) -> [Color; TOKENS_LEN] {
 #[cfg(test)]
 fn contrast_min_of(symbol: &str) -> Option<f64> {
     let drawn = symbol.trim();
-    let is_stroke = |ch| matches!(ch, '\u{2500}'..='\u{257F}' | '░' | '▏' | '▕' | '▸' | '▹');
+    let is_stroke = |ch| {
+        matches!(
+            ch,
+            '\u{2500}'..='\u{257F}' | '░' | '▏' | '▕' | '▸' | '▹' | '▶'
+        )
+    };
     let is_block = |ch| matches!(ch, '\u{2580}'..='\u{259F}');
     if drawn.is_empty() {
         None
