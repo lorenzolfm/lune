@@ -144,40 +144,6 @@ struct WorkView: View {
         }
     }
 
-    private func unavailableState(for unavailable: WorkUnavailableState) -> some View {
-        ContentUnavailableView {
-            switch unavailable {
-            case .reaching:
-                Label("Connecting to \(machine)", systemImage: "arrow.clockwise")
-            case .offline:
-                Label("\(machine) is offline", systemImage: "wifi.exclamationmark")
-            case .removed:
-                Label(
-                    "\(machine) is unavailable",
-                    systemImage: "desktopcomputer.trianglebadge.exclamationmark"
-                )
-            }
-        } description: {
-            switch unavailable {
-            case .reaching:
-                Text("Issues and pull requests will load once \(machine) connects.")
-            case .offline:
-                Text("Issues and pull requests will load when \(machine) reconnects.")
-            case .removed:
-                Text(
-                    "The phone no longer shows \(machine). Refresh to check connected machines."
-                )
-            }
-        } actions: {
-            if unavailable == .removed {
-                Button("Refresh") {
-                    Task { await luned.refresh() }
-                }
-                .touchTarget()
-            }
-        }
-    }
-
     private func emptyState(for listed: Listed) -> some View {
         switch listed {
         case .unhosted:
@@ -290,6 +256,42 @@ struct WorkView: View {
             guard request.awaits(attempt) else { return }
             let cancelled = Task.isCancelled || error is CancellationError
             request = cancelled ? .due : .failed(reason(error))
+        }
+    }
+}
+
+extension WorkView {
+    private func unavailableState(for unavailable: WorkUnavailableState) -> some View {
+        ContentUnavailableView {
+            switch unavailable {
+            case .reaching:
+                Label("Connecting to \(machine)", systemImage: "arrow.clockwise")
+            case .offline:
+                Label("\(machine) is offline", systemImage: "wifi.exclamationmark")
+            case .removed:
+                Label(
+                    "\(machine) is unavailable",
+                    systemImage: "desktopcomputer.trianglebadge.exclamationmark"
+                )
+            }
+        } description: {
+            switch unavailable {
+            case .reaching:
+                Text("Issues and pull requests will load once \(machine) connects.")
+            case .offline:
+                Text("Issues and pull requests will load when \(machine) reconnects.")
+            case .removed:
+                Text(
+                    "The phone no longer shows \(machine). Refresh to check connected machines."
+                )
+            }
+        } actions: {
+            if unavailable == .removed {
+                Button("Refresh") {
+                    Task { await luned.refresh() }
+                }
+                .touchTarget()
+            }
         }
     }
 }
