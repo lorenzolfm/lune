@@ -98,7 +98,7 @@ struct AgentView: View {
             if isActive, availability.showsWaitingContent, let waiting, acceptsWords(waiting) {
                 AskComposer(
                     outbox: outbox, dictation: dictation, prompt: "Reply",
-                    access: availability.canInteract && !answering ? .full : .locked,
+                    access: availability.composerAccess(busy: answering || outbox.locked),
                     typing: $typing,
                     send: { send(on: waiting.at) },
                     toggleDictation: {
@@ -130,8 +130,6 @@ struct AgentView: View {
             if current.clearsScreenState(after: previous) {
                 clearAgentState(invalidateLoads: !current.hasAgent)
             } else if previous.isReached, !current.isReached {
-                typing = false
-                dictation.stop()
                 confirmation = nil
             }
         }

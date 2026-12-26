@@ -254,6 +254,13 @@ struct OfflineRecoveryTests {
         #expect(!ComposerAccess.locked.canSend && !ComposerAccess.locked.canDictate)
     }
 
+    @Test func composerAccessResolvesFromBusyAndReachabilityFlags() {
+        #expect(ComposerAccess(busy: false, isReached: true) == .full)
+        #expect(ComposerAccess(busy: false, isReached: false) == .draftOnly)
+        #expect(ComposerAccess(busy: true, isReached: true) == .locked)
+        #expect(ComposerAccess(busy: true, isReached: false) == .locked)
+    }
+
     @Test func aChatDoesNotSendToAMachineThatIsNotReached() async throws {
         let away = emptyMachine("mac", reached: offline)
         try await withLuned(watching: "mac", machines: [away]) { luned in

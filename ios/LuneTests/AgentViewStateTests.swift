@@ -116,4 +116,34 @@ struct AgentViewStateTests {
         #expect(!exited.showsWaitingContent)
         #expect(exited.staleFooter == nil)
     }
+
+    @Test func composerAccessDraftsOfflineAndLocksWhenBusyOrExited() {
+        let agent = sampleAgent(machine: "vps")
+        let lost = machineState(reached: .unreached(why: Explained("offline"), since: nil))
+        let reaching = machineState(reached: .reaching)
+        let reached = machineState(reached: .reached)
+
+        let offlineState = AgentAvailability(agent: agent, machine: lost)
+        let reachingState = AgentAvailability(agent: agent, machine: reaching)
+        let unknownMachine = AgentAvailability(agent: agent, machine: nil)
+        let onlineState = AgentAvailability(agent: agent, machine: reached)
+        let exitedState = AgentAvailability(agent: nil, machine: reached)
+
+        for unreached in [offlineState, reachingState, unknownMachine] {
+            let idle = unreached.composerAccess(busy: false)
+            #expect(idle == .draftOnly)
+            #expect(!idle.canSend)
+            #expect(idle.canDictate)
+            #expect(unreached.composerAccess(busy: true) == .locked)
+        }
+
+        let onlineIdle = onlineState.composerAccess(busy: false)
+        #expect(onlineIdle == .full)
+        #expect(onlineIdle.canSend)
+        #expect(onlineIdle.canDictate)
+        #expect(onlineState.composerAccess(busy: true) == .locked)
+
+        #expect(exitedState.composerAccess(busy: false) == .locked)
+        #expect(exitedState.composerAccess(busy: true) == .locked)
+    }
 }

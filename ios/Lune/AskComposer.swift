@@ -228,14 +228,18 @@ enum ComposerAccess: Equatable {
     case draftOnly
     case full
 
-    init(busy: Bool, reach: MachineReach?) {
+    init(busy: Bool, isReached: Bool) {
         if busy {
             self = .locked
-        } else if let reach, reach.isReached {
+        } else if isReached {
             self = .full
         } else {
             self = .draftOnly
         }
+    }
+
+    init(busy: Bool, reach: MachineReach?) {
+        self.init(busy: busy, isReached: reach?.isReached ?? false)
     }
 
     var canSend: Bool { self == .full }

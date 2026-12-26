@@ -73,6 +73,11 @@ enum AgentAvailability: Equatable {
         isReached
     }
 
+    func composerAccess(busy: Bool) -> ComposerAccess {
+        guard hasAgent else { return .locked }
+        return ComposerAccess(busy: busy, isReached: canInteract)
+    }
+
     var showsWaitingContent: Bool {
         hasAgent
     }

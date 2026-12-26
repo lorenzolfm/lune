@@ -29,7 +29,7 @@ struct NewAgentStateTests {
         #expect(NewAgentReach(nil) == .offline)
     }
 
-    @Test func launchStateBlocksStartRetryAndDictationWhileReachingOrOffline() {
+    @Test func launchStateBlocksStartAndRetryButAllowsDictationWhileReachingOrOffline() {
         let hints: [(NewAgentReach, String)] = [
             (.reaching, "Reaching vps…"),
             (.offline, "vps is offline. Reconnect to start."),
@@ -47,7 +47,7 @@ struct NewAgentStateTests {
 
             #expect(!state.ready)
             #expect(!state.canStart)
-            #expect(!state.canDictate)
+            #expect(state.canDictate)
             #expect(state.bottomBarHint == hint)
         }
     }
@@ -145,6 +145,19 @@ struct NewAgentStateTests {
         #expect(!landedOnline.canStart)
         #expect(!landedOnline.canDictate)
         #expect(landedOnline.bottomBarHint == nil)
+
+        let landedOffline = NewAgentLaunchState(
+            machine: "vps",
+            reach: .offline,
+            branch: "fix-bug",
+            prompt: "Run tests",
+            isLocked: false,
+            isLanded: true
+        )
+        #expect(!landedOffline.ready)
+        #expect(!landedOffline.canStart)
+        #expect(!landedOffline.canDictate)
+        #expect(landedOffline.bottomBarHint == nil)
     }
 
     @Test func handoffStatusDistinguishesWaitingReachingAndOffline() {
