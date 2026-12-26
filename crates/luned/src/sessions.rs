@@ -4,7 +4,6 @@ use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,6 +13,7 @@ use prost_types::Timestamp;
 
 use crate::api;
 use crate::log;
+use crate::program::Wanted;
 use crate::transcripts::{
     AgyWorkspaces, AgyWorkspacesSnapshot, Folders, LineField, SessionFile, SessionId, TITLE_CHARS,
     TranscriptHarness, extract_line, extraction_rewrites, line_might_say, one_line,
@@ -526,135 +526,85 @@ impl SessionIndex {
             .len()
     }
 
-    pub fn list_sessions(
+    pub fn list_sessions_while(
         &self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &ListRequest,
-    ) -> SessionsPage {
-        let cancelled = AtomicBool::new(false);
-        self.list_sessions_cancellable(folders, ctx, req, &cancelled)
+        wanted: &Wanted,
+    ) -> Option<SessionsPage> {
+        self.list_sessions_while_at(folders, ctx, req, Instant::now(), wanted)
     }
 
-    pub fn list_sessions_cancellable(
-        &self,
-        folders: &Folders,
-        ctx: &ProjectContext,
-        req: &ListRequest,
-        cancelled: &AtomicBool,
-    ) -> SessionsPage {
-        self.list_sessions_until(folders, ctx, req, Instant::now(), cancelled)
-    }
-
-    #[cfg(test)]
-    fn list_sessions_at(
+    fn list_sessions_while_at(
         &self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &ListRequest,
         now: Instant,
-    ) -> SessionsPage {
-        let cancelled = AtomicBool::new(false);
-        self.list_sessions_until(folders, ctx, req, now, &cancelled)
-    }
-
-    fn list_sessions_until(
-        &self,
-        folders: &Folders,
-        ctx: &ProjectContext,
-        req: &ListRequest,
-        now: Instant,
-        cancelled: &AtomicBool,
-    ) -> SessionsPage {
+        wanted: &Wanted,
+    ) -> Option<SessionsPage> {
         assert!(req.limit > 0, "a list asks for at least one session");
         let mut sessions = Vec::new();
-        let truncated = self.scan_at(folders, ctx, req, now, cancelled, |file, meta, cwd| {
+        let truncated = self.scan_while_at(folders, ctx, req, now, wanted, |file, meta, cwd| {
             if sessions.len() >= req.limit {
                 return ControlFlow::Break(());
             }
             sessions.push(summary(file, meta, cwd, ctx, None));
             ControlFlow::Continue(())
-        });
+        })?;
         assert!(sessions.len() <= req.limit);
-        SessionsPage {
+        Some(SessionsPage {
             sessions,
             truncated,
-        }
+        })
     }
 
-    pub fn search_sessions(
+    pub fn search_sessions_while(
         &self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &SearchRequest,
-    ) -> SessionsPage {
-        let cancelled = AtomicBool::new(false);
-        self.search_sessions_cancellable(folders, ctx, req, &cancelled)
+        wanted: &Wanted,
+    ) -> Option<SessionsPage> {
+        self.search_sessions_while_at(folders, ctx, req, Instant::now(), wanted)
     }
 
-    pub fn search_sessions_cancellable(
-        &self,
-        folders: &Folders,
-        ctx: &ProjectContext,
-        req: &SearchRequest,
-        cancelled: &AtomicBool,
-    ) -> SessionsPage {
-        self.search_sessions_until(folders, ctx, req, Instant::now(), cancelled)
-    }
-
-    #[cfg(test)]
-    fn search_sessions_at(
+    fn search_sessions_while_at(
         &self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &SearchRequest,
         now: Instant,
-    ) -> SessionsPage {
-        let cancelled = AtomicBool::new(false);
-        self.search_sessions_until(folders, ctx, req, now, &cancelled)
-    }
-
-    fn search_sessions_until(
-        &self,
-        folders: &Folders,
-        ctx: &ProjectContext,
-        req: &SearchRequest,
-        now: Instant,
-        cancelled: &AtomicBool,
-    ) -> SessionsPage {
+        wanted: &Wanted,
+    ) -> Option<SessionsPage> {
         if req.query.is_empty() {
-            return self.list_sessions_until(folders, ctx, &req.list, now, cancelled);
+            return self.list_sessions_while_at(folders, ctx, &req.list, now, wanted);
         }
         let prefilter = QueryPrefilter::new(&req.query);
         let mut bytes_left = SEARCH_TOTAL_BYTES_MAX;
         let mut unsearched = false;
         let mut hits: Vec<(SessionMatch, SessionSummary)> = Vec::new();
-        let stopped = self.scan_at(
-            folders,
-            ctx,
-            &req.list,
-            now,
-            cancelled,
-            |file, meta, cwd| {
-                if bytes_left == 0 {
-                    return ControlFlow::Break(());
+        let list = &req.list;
+        let stopped = self.scan_while_at(folders, ctx, list, now, wanted, |file, meta, cwd| {
+            if bytes_left == 0 {
+                return ControlFlow::Break(());
+            }
+            let bytes_max = bytes_left.min(SEARCH_FILE_BYTES_MAX);
+            let Ok(tail) = read_tail(&file.path, bytes_max) else {
+                unsearched = true;
+                return ControlFlow::Continue(());
+            };
+            bytes_left -= tail.bytes_read;
+            match search_tail(file.harness, meta, cwd, &req.query, &prefilter, &tail) {
+                Some(matched) => {
+                    let found = summary(file, meta, cwd, ctx, Some(matched.clone()));
+                    hits.push((matched, found));
                 }
-                let bytes_max = bytes_left.min(SEARCH_FILE_BYTES_MAX);
-                let Ok(tail) = read_tail(&file.path, bytes_max) else {
-                    unsearched = true;
-                    return ControlFlow::Continue(());
-                };
-                bytes_left -= tail.bytes_read;
-                match search_tail(file.harness, meta, cwd, &req.query, &prefilter, &tail) {
-                    Some(matched) => {
-                        let found = summary(file, meta, cwd, ctx, Some(matched.clone()));
-                        hits.push((matched, found));
-                    }
-                    None => unsearched |= tail.cut,
-                }
-                ControlFlow::Continue(())
-            },
-        );
+                None => unsearched |= tail.cut,
+            }
+            ControlFlow::Continue(())
+        })?;
         hits.sort_by(|(left_match, left), (right_match, right)| {
             right_match
                 .count
@@ -664,10 +614,10 @@ impl SessionIndex {
         });
         let over = hits.len() > req.list.limit;
         hits.truncate(req.list.limit);
-        SessionsPage {
+        Some(SessionsPage {
             sessions: hits.into_iter().map(|(_, found)| found).collect(),
             truncated: stopped || unsearched || over,
-        }
+        })
     }
 
     fn enumeration_for(
@@ -706,30 +656,29 @@ impl SessionIndex {
         }
     }
 
-    fn scan_at(
+    fn scan_while_at(
         &self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &ListRequest,
         now: Instant,
-        cancelled: &AtomicBool,
+        wanted: &Wanted,
         mut visit: impl FnMut(&SessionFile, &SessionMeta, Option<&Dir>) -> ControlFlow<()>,
-    ) -> bool {
-        if cancelled.load(Ordering::Relaxed) {
-            return true;
+    ) -> Option<bool> {
+        if !wanted.still() {
+            return None;
         }
         let started = Instant::now();
-        let wanted = req.harness.and_then(TranscriptHarness::of);
-        let enumeration = self.enumeration_for(folders, wanted, now, started);
+        let harness = req.harness.and_then(TranscriptHarness::of);
+        let enumeration = self.enumeration_for(folders, harness, now, started);
         let mut truncated = enumeration.truncated;
         let agy_workspaces = self.agy_workspaces.refresh(folders);
         let fitting = ctx.fitting(&req.scope);
         for file in &enumeration.files {
-            if cancelled.load(Ordering::Relaxed) {
-                truncated = true;
-                break;
+            if !wanted.still() {
+                return None;
             }
-            if wanted.is_some_and(|harness| file.harness != harness) {
+            if harness.is_some_and(|harness| file.harness != harness) {
                 continue;
             }
             if started.elapsed() >= SCAN_TIME_BUDGET {
@@ -752,7 +701,7 @@ impl SessionIndex {
                 break;
             }
         }
-        truncated
+        Some(truncated)
     }
 
     fn meta(&self, file: &SessionFile) -> io::Result<Arc<SessionMeta>> {
@@ -1253,7 +1202,50 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::program;
     use crate::transcripts::Folder;
+
+    impl SessionIndex {
+        fn list_sessions(
+            &self,
+            folders: &Folders,
+            ctx: &ProjectContext,
+            req: &ListRequest,
+        ) -> SessionsPage {
+            self.list_sessions_at(folders, ctx, req, Instant::now())
+        }
+
+        fn list_sessions_at(
+            &self,
+            folders: &Folders,
+            ctx: &ProjectContext,
+            req: &ListRequest,
+            now: Instant,
+        ) -> SessionsPage {
+            self.list_sessions_while_at(folders, ctx, req, now, &Wanted::always())
+                .expect("Wanted::always never cancels")
+        }
+
+        fn search_sessions(
+            &self,
+            folders: &Folders,
+            ctx: &ProjectContext,
+            req: &SearchRequest,
+        ) -> SessionsPage {
+            self.search_sessions_at(folders, ctx, req, Instant::now())
+        }
+
+        fn search_sessions_at(
+            &self,
+            folders: &Folders,
+            ctx: &ProjectContext,
+            req: &SearchRequest,
+            now: Instant,
+        ) -> SessionsPage {
+            self.search_sessions_while_at(folders, ctx, req, now, &Wanted::always())
+                .expect("Wanted::always never cancels")
+        }
+    }
 
     fn write_lines(path: &Path, lines: &[String]) {
         if let Some(parent) = path.parent() {
@@ -2407,7 +2399,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_exits_early_when_cancelled_and_keeps_cache_bounded() {
+    fn a_search_given_up_stops_at_the_next_session_and_answers_nothing() {
         let (dir, folders) = temp_folders();
         for n in 1..=8 {
             write_lines(
@@ -2418,169 +2410,36 @@ mod tests {
         let ctx = ProjectContext::default();
         let index = SessionIndex::new();
 
-        let pre_cancelled = AtomicBool::new(true);
-        let skipped =
-            index.search_sessions_cancellable(&folders, &ctx, &searching("needle"), &pre_cancelled);
-        assert!(skipped.truncated);
-        assert_eq!(skipped.sessions.len(), 0);
+        let (cancel, wanted) = program::cancel();
+        cancel.give_up();
+        let searched = index.search_sessions_while(&folders, &ctx, &searching("needle"), &wanted);
+        assert_eq!(searched, None);
+        let listed =
+            index.list_sessions_while(&folders, &ctx, &listing(SessionScope::All), &wanted);
+        assert_eq!(listed, None);
         assert_eq!(index.cached_len(), 0);
 
-        let mid_cancelled = AtomicBool::new(false);
-        let mut visited = 0usize;
-        let truncated = index.scan_at(
+        let (cancel, wanted) = program::cancel();
+        let mut visited = 0;
+        let scanned = index.scan_while_at(
             &folders,
             &ctx,
             &listing(SessionScope::All),
             Instant::now(),
-            &mid_cancelled,
+            &wanted,
             |_, _, _| {
                 visited += 1;
-                mid_cancelled.store(true, Ordering::Relaxed);
+                cancel.give_up();
                 ControlFlow::Continue(())
             },
         );
-        assert!(truncated);
+        assert_eq!(scanned, None);
         assert_eq!(visited, 1);
-        assert!(index.cached_len() <= SESSION_CACHE_MAX);
+        assert_eq!(index.cached_len(), 1);
 
-        let not_cancelled = AtomicBool::new(false);
-        let full =
-            index.search_sessions_cancellable(&folders, &ctx, &searching("needle"), &not_cancelled);
+        let full = index.search_sessions(&folders, &ctx, &searching("needle"));
         assert!(!full.truncated);
         assert_eq!(full.sessions.len(), 8);
-    }
-
-    #[test]
-    fn cancelled_search_releases_index_mutex_promptly_over_large_corpus() {
-        use std::sync::{Arc, Barrier, Mutex};
-        use std::thread;
-
-        let (dir, folders) = temp_folders();
-        let padding = "x".repeat(64 * 1024);
-        let filler_line = claude_user("/repo", &padding);
-        let payload: Vec<String> = (0..4).map(|_| filler_line.clone()).collect();
-        for n in 1..=160u32 {
-            write_lines(&claude_file(&dir, n), &payload);
-        }
-
-        let ctx = ProjectContext::default();
-        let index = Arc::new(Mutex::new(SessionIndex::new()));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(Barrier::new(2));
-
-        let worker_index = Arc::clone(&index);
-        let worker_folders = folders.clone();
-        let worker_ctx = ctx.clone();
-        let worker_cancelled = Arc::clone(&cancelled);
-        let worker_started = Arc::clone(&started);
-        let worker = thread::spawn(move || {
-            let guard = worker_index.lock().unwrap();
-            worker_started.wait();
-            guard.search_sessions_cancellable(
-                &worker_folders,
-                &worker_ctx,
-                &searching("nonexistent_needle"),
-                &worker_cancelled,
-            )
-        });
-
-        started.wait();
-        thread::sleep(Duration::from_millis(5));
-        let cancel_at = Instant::now();
-        cancelled.store(true, Ordering::Relaxed);
-        let reacquired = index.lock().unwrap();
-        let mutex_wait = cancel_at.elapsed();
-        drop(reacquired);
-
-        let page = worker.join().unwrap();
-        assert!(page.truncated);
-        assert!(
-            mutex_wait < SCAN_TIME_BUDGET / 2,
-            "cancelled scan held SessionIndex mutex for {mutex_wait:?}"
-        );
-    }
-
-    #[test]
-    fn debounced_and_cancelled_search_reduces_rpc_count_and_latency_near_budget() {
-        use std::sync::{Arc, Barrier, Mutex};
-        use std::thread;
-
-        let (dir, folders) = temp_folders();
-        let padding = "p ".repeat(32 * 1024);
-        let filler_line = claude_user("/repo", &padding);
-        let payload: Vec<String> = (0..4).map(|_| filler_line.clone()).collect();
-        for n in 1..=63u32 {
-            write_lines(&claude_file(&dir, n), &payload);
-        }
-        write_lines(
-            &claude_file(&dir, 64),
-            &[claude_user("/repo", "final target picke session")],
-        );
-
-        let ctx = ProjectContext::default();
-        let baseline_index = SessionIndex::new();
-        let baseline_start = Instant::now();
-        let first_scan_start = Instant::now();
-        let _first_char = baseline_index.search_sessions(&folders, &ctx, &searching("p"));
-        let first_scan_elapsed = first_scan_start.elapsed();
-        let baseline_final = baseline_index.search_sessions(&folders, &ctx, &searching("picke"));
-        let baseline_elapsed = baseline_start.elapsed();
-        let baseline_rpcs = 2usize;
-
-        let debounced_index = SessionIndex::new();
-        let debounced_start = Instant::now();
-        let debounced_final = debounced_index.search_sessions(&folders, &ctx, &searching("picke"));
-        let debounced_elapsed = debounced_start.elapsed();
-        let debounced_rpcs = 1usize;
-
-        assert_eq!(baseline_final.sessions.len(), 1);
-        assert_eq!(
-            debounced_final.sessions.len(),
-            baseline_final.sessions.len()
-        );
-        assert_eq!(
-            debounced_final.sessions[0].session_id,
-            baseline_final.sessions[0].session_id
-        );
-        assert!(debounced_rpcs < baseline_rpcs);
-        assert!(
-            debounced_elapsed < baseline_elapsed,
-            "debounced ({debounced_elapsed:?}) should beat baseline ({baseline_elapsed:?})"
-        );
-
-        let shared = Arc::new(Mutex::new(SessionIndex::new()));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(Barrier::new(2));
-        let worker_shared = Arc::clone(&shared);
-        let worker_folders = folders.clone();
-        let worker_ctx = ctx.clone();
-        let worker_cancelled = Arc::clone(&cancelled);
-        let worker_started = Arc::clone(&started);
-        let worker = thread::spawn(move || {
-            let guard = worker_shared.lock().unwrap();
-            worker_started.wait();
-            guard.search_sessions_cancellable(
-                &worker_folders,
-                &worker_ctx,
-                &searching("p"),
-                &worker_cancelled,
-            )
-        });
-        started.wait();
-        thread::sleep(Duration::from_millis(5));
-        let cancel_at = Instant::now();
-        cancelled.store(true, Ordering::Relaxed);
-        let guard = shared.lock().unwrap();
-        let mutex_wait = cancel_at.elapsed();
-        let superseded_final = guard.search_sessions(&folders, &ctx, &searching("picke"));
-        drop(guard);
-        let _ = worker.join().unwrap();
-
-        assert_eq!(superseded_final.sessions.len(), 1);
-        assert!(
-            mutex_wait < first_scan_elapsed,
-            "mutex wait after cancel ({mutex_wait:?}) should beat uncancellable first scan ({first_scan_elapsed:?})"
-        );
     }
 
     #[test]
@@ -2652,13 +2511,12 @@ mod tests {
         let scan_folders = folders.clone();
         let scan_ctx = ctx.clone();
         let handle = std::thread::spawn(move || {
-            let cancelled = AtomicBool::new(false);
-            scan_index.scan_at(
+            scan_index.scan_while_at(
                 &scan_folders,
                 &scan_ctx,
                 &listing(SessionScope::All),
                 now,
-                &cancelled,
+                &Wanted::always(),
                 |_, _, _| {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
@@ -2671,7 +2529,7 @@ mod tests {
         let listed = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), now);
         assert_eq!(listed.sessions.len(), 1);
         release_tx.send(()).unwrap();
-        assert!(!handle.join().unwrap());
+        assert_eq!(handle.join().unwrap(), Some(false));
     }
 
     #[test]

@@ -1416,8 +1416,8 @@ impl Daemon for Host {
             return daemon.list_sessions(asked).await;
         }
         let page = self
-            .indexed(move |index, folders, context, cancelled| {
-                index.list_sessions_cancellable(folders, context, &parsed, cancelled)
+            .indexed(move |index, folders, context, wanted| {
+                index.list_sessions_while(folders, context, &parsed, wanted)
             })
             .await?;
         Ok(Response::new(ListSessionsResponse {
@@ -1437,8 +1437,8 @@ impl Daemon for Host {
             return daemon.search_sessions(asked).await;
         }
         let page = self
-            .indexed(move |index, folders, context, cancelled| {
-                index.search_sessions_cancellable(folders, context, &parsed, cancelled)
+            .indexed(move |index, folders, context, wanted| {
+                index.search_sessions_while(folders, context, &parsed, wanted)
             })
             .await?;
         Ok(Response::new(SearchSessionsResponse {
@@ -4759,6 +4759,14 @@ async fn blocking<T: Send + 'static>(
         .map_err(InternalError::TaskLost)
 }
 
+async fn blocking_while<T: Send + 'static>(
+    job: impl FnOnce(&program::Wanted) -> Option<T> + Send + 'static,
+) -> Result<T, InternalError> {
+    let (_cancel, wanted) = program::cancel();
+    let done = blocking(move || job(&wanted)).await?;
+    Ok(done.expect("a job is given up only once its answer is dropped"))
+}
+
 fn ask_layouts<T>(
     layouts: &SyncSender<layouts::Command>,
     question: impl FnOnce(oneshot::Sender<T>) -> layouts::Command,
@@ -4901,14 +4909,6 @@ fn terminal_named(
     Ok((key, asked))
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 impl Host {
     async fn indexed(
         &self,
@@ -4916,26 +4916,15 @@ impl Host {
             &sessions::SessionIndex,
             &transcripts::Folders,
             &sessions::ProjectContext,
-            &AtomicBool,
-        ) -> sessions::SessionsPage
+            &program::Wanted,
+        ) -> Option<sessions::SessionsPage>
         + Send
         + 'static,
     ) -> Result<sessions::SessionsPage, Status> {
         let context = self.session_context().await?;
         let folders = self.folders.clone();
         let index = Arc::clone(&self.sessions);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
-        let page = blocking(move || {
-            if cancelled.load(Ordering::Relaxed) {
-                return sessions::SessionsPage {
-                    sessions: Vec::new(),
-                    truncated: true,
-                };
-            }
-            read(&index, &folders, &context, &cancelled)
-        })
-        .await?;
+        let page = blocking_while(move |wanted| read(&index, &folders, &context, wanted)).await?;
         Ok(page)
     }
 
@@ -6263,16 +6252,27 @@ mod tests {
     }
 
     #[test]
-    fn cancel_on_drop_sets_atomic_flag_when_dropped() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn a_blocking_job_is_given_up_once_its_answer_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let answered =
+            runtime.block_on(super::blocking_while(|wanted| wanted.still().then_some(7)));
+        assert_eq!(answered.unwrap(), 7);
 
-        use super::CancelOnDrop;
-
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let guard = CancelOnDrop(Arc::clone(&cancelled));
-        assert!(!cancelled.load(Ordering::Relaxed));
-        drop(guard);
-        assert!(cancelled.load(Ordering::Relaxed));
+        let (begun, begins) = tokio::sync::oneshot::channel();
+        let (told, tells) = mpsc::channel();
+        runtime.block_on(async {
+            let asked = tokio::spawn(super::blocking_while(move |wanted| {
+                begun.send(()).unwrap();
+                told.send(wanted.wait_for(lune_waits::OUTLASTING)).unwrap();
+                None::<()>
+            }));
+            begins.await.unwrap();
+            asked.abort();
+            assert!(asked.await.unwrap_err().is_cancelled());
+        });
+        assert!(!lune_waits::heard("the job hears it was given up", &tells));
     }
 
     #[test]

@@ -4165,7 +4165,7 @@ struct Runner {
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
     ack_inspect: Option<(AckId, Asking)>,
     review_post_inspect: Option<(ReviewPostId, Asking)>,
-    sessions: Option<(u64, u64, picker::SessionsJob)>,
+    sessions: Option<picker::SessionsJob>,
     #[cfg_attr(
         not(test),
         expect(
@@ -4283,15 +4283,11 @@ impl Runner {
             {
                 self.review_post_inspect = None;
             }
-            Event::Picker {
-                number,
-                heard: picker::Heard::Sessions { ask, .. },
-            } if self
-                .sessions
-                .as_ref()
-                .is_some_and(|(held_number, held_ask, _)| {
-                    held_number == number && held_ask == ask
-                }) =>
+            Event::Picker { number, heard }
+                if self
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|held| held.answered_by(*number, heard)) =>
             {
                 self.sessions = None;
             }
@@ -4355,6 +4351,7 @@ impl Runner {
         for _ in 0..EFFECTS_PASSES_MAX {
             let effects = app.take_effects();
             if effects.is_empty() {
+                self.drop_closed_search(app);
                 return Ok(());
             }
             for effect in effects {
@@ -4366,6 +4363,17 @@ impl Runner {
             "running app effects settles within {EFFECTS_PASSES_MAX} passes"
         );
         Ok(())
+    }
+
+    fn drop_closed_search(&mut self, app: &App) {
+        let open = match &app.over {
+            Some(Over::Picker(picker)) => Some(picker.number()),
+            _ => None,
+        };
+        let held = self.sessions.as_ref().map(picker::SessionsJob::number);
+        if held.is_some() && held != open {
+            self.sessions = None;
+        }
     }
 
     fn perform_effect<W: io::Write>(
@@ -5158,23 +5166,16 @@ impl Runner {
                 }));
             }
             Effect::Picker { number, ask } => {
-                let sessions_ask = match &ask {
-                    picker::Ask::Sessions { ask, .. } => {
-                        self.sessions = None;
-                        Some(*ask)
-                    }
-                    _ => None,
-                };
+                if matches!(ask, picker::Ask::Sessions { .. }) {
+                    self.sessions = None;
+                }
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 match picker::ask(number, ask, &app.projected, luned, &self.events) {
                     picker::Asked::Immediate(heard) => {
                         app.apply_at(Event::Picker { number, heard }, now);
                     }
                     picker::Asked::Background => {}
-                    picker::Asked::Sessions(job) => {
-                        let ask = sessions_ask.expect("sessions job comes from Ask::Sessions");
-                        self.sessions = Some((number, ask, job));
-                    }
+                    picker::Asked::Sessions(job) => self.sessions = Some(job),
                 }
             }
             Effect::Work {
@@ -32729,6 +32730,53 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 .iter()
                 .any(|effect| matches!(effect, Effect::Rebase { .. })),
             "Rebase is admitted again once a tucked wait finishes"
+        );
+    }
+
+    #[test]
+    fn a_session_search_is_held_until_it_is_answered_superseded_or_its_picker_closes() {
+        let (events, _heard) = crate::host::events();
+        let none_runs = tempfile::tempdir().unwrap();
+        let luned = RuntimeFolder::new(none_runs.path().join("luned"));
+        let mut runner = Runner::new(luned, events, None, Vec::new());
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let mut out = Vec::new();
+        let key = |code| Event::Input(Input::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        let answer = |number, ask| Event::Picker {
+            number,
+            heard: picker::Heard::Sessions {
+                ask,
+                found: Err("no answer".to_owned()),
+            },
+        };
+
+        app.open_picker(List::History, now.system);
+        assert!(app.ask_picker());
+        runner.perform(&mut app, &mut out, now).unwrap();
+        let number = runner.sessions.as_ref().expect("opening searches").number();
+
+        app.handle_at(key(KeyCode::Char('p')), now);
+        app.handle_at(key(KeyCode::Enter), now);
+        runner.perform(&mut app, &mut out, now).unwrap();
+        runner.on_event(&answer(number, 1));
+        assert!(
+            runner.sessions.is_some(),
+            "a superseded search answers late and leaves the newer one held"
+        );
+        runner.on_event(&answer(number, 2));
+        assert!(runner.sessions.is_none(), "the answer ends the held search");
+
+        app.handle_at(key(KeyCode::Char('i')), now);
+        app.handle_at(key(KeyCode::Enter), now);
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert!(runner.sessions.is_some());
+        app.handle_at(key(KeyCode::Esc), now);
+        assert!(app.over.is_none());
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert!(
+            runner.sessions.is_none(),
+            "closing the picker cancels the search nobody waits for"
         );
     }
 

@@ -159,19 +159,8 @@ impl Luned {
     }
 
     pub fn at(folder: &Path, on: &Machine, patience: Answer) -> Result<Luned, String> {
-        let tasks = luned::tasks::shared();
-        let reached = daemon::running(folder);
-        let wait = patience.waits();
-        let daemon = match tasks.block_on(async { tokio::time::timeout(wait, reached).await }) {
-            Ok(reached) => reached?,
-            Err(_) => return Err(format!("luned did not answer in {}s", wait.as_secs_f32())),
-        };
-        Ok(Luned {
-            tasks,
-            daemon,
-            on: on.clone(),
-            patience,
-        })
+        Luned::at_wanted(folder, on, patience, &Wanted::always())
+            .expect("Wanted::always never cancels")
     }
 
     pub fn at_wanted(
@@ -180,33 +169,17 @@ impl Luned {
         patience: Answer,
         wanted: &Wanted,
     ) -> Option<Result<Luned, String>> {
-        if !wanted.still() {
-            return None;
-        }
         let tasks = luned::tasks::shared();
         let wait = patience.waits();
-        let reached = tasks.block_on(async {
-            let mut given_up = pin!(wanted.given_up());
-            let mut connect = pin!(tokio::time::timeout(wait, daemon::running(folder)));
-            std::future::poll_fn(|cx| {
-                if given_up.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                if let Poll::Ready(done) = connect.as_mut().poll(cx) {
-                    return Poll::Ready(Some(done));
-                }
-                Poll::Pending
-            })
-            .await
-        })?;
+        let reached = tasks.block_on(while_wanted(wanted, async {
+            timeout(wait, daemon::running(folder)).await
+        }))?;
         let daemon = match reached {
             Ok(Ok(daemon)) => daemon,
             Ok(Err(why)) => return Some(Err(why.into())),
             Err(_) => {
-                return Some(Err(format!(
-                    "luned did not answer in {}s",
-                    wait.as_secs_f32()
-                )));
+                let why = format!("luned did not answer in {}s", wait.as_secs_f32());
+                return Some(Err(why));
             }
         };
         Some(Ok(Luned {
@@ -1193,12 +1166,11 @@ impl Luned {
     where
         F: Future<Output = Result<T, Unasked>>,
     {
-        if !wanted.still() {
-            return None;
-        }
         let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
-        self.tasks
-            .block_on(unary_wanted(on, wanted, asked(daemon, patience)))
+        let answered = self
+            .tasks
+            .block_on(while_wanted(wanted, asked(daemon, patience)))?;
+        Some(answered.map_err(|unasked| unasked.said(on)))
     }
 
     fn ask_review<T, F>(
@@ -1215,30 +1187,19 @@ impl Luned {
     }
 }
 
-async fn unary_wanted<T, F>(
-    on: Option<&Destination>,
-    wanted: &Wanted,
-    asking: F,
-) -> Option<Result<T, String>>
-where
-    F: Future<Output = Result<T, Unasked>>,
-{
+async fn while_wanted<T>(wanted: &Wanted, work: impl Future<Output = T>) -> Option<T> {
     if !wanted.still() {
         return None;
     }
     let mut given_up = pin!(wanted.given_up());
-    let mut ask = pin!(asking);
-    let done = std::future::poll_fn(|cx| {
+    let mut work = pin!(work);
+    std::future::poll_fn(|cx| {
         if given_up.as_mut().poll(cx).is_ready() {
             return Poll::Ready(None);
         }
-        if let Poll::Ready(done) = ask.as_mut().poll(cx) {
-            return Poll::Ready(Some(done));
-        }
-        Poll::Pending
+        work.as_mut().poll(cx).map(Some)
     })
-    .await?;
-    Some(done.map_err(|unasked| unasked.said(on)))
+    .await
 }
 
 async fn answer_wanted<T, S, F>(
@@ -1983,59 +1944,33 @@ mod tests {
     }
 
     #[test]
-    fn unary_wanted_cancels_pre_cancelled_and_in_flight_requests_and_drops_future() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct DropFlag(Arc<AtomicBool>);
-
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
+    fn work_given_up_is_never_begun_or_is_dropped_midway() {
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
             .build()
             .unwrap();
-        let on: Destination = "nixos".parse().unwrap();
 
         let (cancel, wanted) = luned::program::cancel();
         cancel.give_up();
-        let polled = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&polled);
-        let pre_cancelled = runtime.block_on(unary_wanted(Some(&on), &wanted, async move {
-            seen.store(true, Ordering::SeqCst);
-            Ok::<_, Unasked>(42u32)
+        let unbegun = runtime.block_on(while_wanted(&wanted, async {
+            unreachable!("work given up before it begins is never polled")
         }));
-        assert_eq!(pre_cancelled, None);
-        assert!(!polled.load(Ordering::SeqCst));
+        assert_eq!(unbegun, None::<()>);
 
         let (cancel, wanted) = luned::program::cancel();
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mark_dropped = Arc::clone(&dropped);
-        let in_flight = runtime.block_on(async {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let ask = unary_wanted::<u32, _>(Some(&on), &wanted, async move {
-                let _flag = DropFlag(mark_dropped);
-                let _ = tx.send(());
-                std::future::pending().await
-            });
-            let give_up = async move {
-                let _ = rx.await;
-                cancel.give_up();
-            };
-            let (result, ()) = tokio::join!(ask, give_up);
-            result
-        });
-        assert_eq!(in_flight, None);
-        assert!(dropped.load(Ordering::SeqCst));
-
-        let delivered = runtime.block_on(unary_wanted(Some(&on), &Wanted::always(), async {
-            Ok::<_, Unasked>(7u32)
+        let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let midway = runtime.block_on(while_wanted(&wanted, async move {
+            let _held = held;
+            cancel.give_up();
+            std::future::pending::<()>().await;
         }));
-        assert_eq!(delivered, Some(Ok(7)));
+        assert_eq!(midway, None);
+        assert_eq!(
+            dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+
+        let done = runtime.block_on(while_wanted(&Wanted::always(), async { 7 }));
+        assert_eq!(done, Some(7));
     }
 
     #[test]
