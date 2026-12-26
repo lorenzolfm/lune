@@ -1,9 +1,8 @@
 use std::ops::Range;
 
+use luned::ack::NoteBuffer;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Position, Rect};
-#[cfg(test)]
-use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -118,188 +117,242 @@ pub fn box_content(bordered: Rect) -> Rect {
     bordered.inner(Margin::new(1, 1))
 }
 
-#[cfg(test)]
-#[must_use]
-pub fn wrapped_end(lines: &[Line<'_>]) -> (usize, u16) {
-    match lines.last() {
-        Some(last) => {
-            let row = lines.len() - 1;
-            let col = u16::try_from(last.width()).unwrap_or(u16::MAX);
-            (row, col)
+pub trait EditBuffer {
+    fn as_str(&self) -> &str;
+    fn remove_range(&mut self, range: Range<usize>);
+}
+
+impl EditBuffer for String {
+    fn as_str(&self) -> &str {
+        self
+    }
+
+    fn remove_range(&mut self, range: Range<usize>) {
+        self.drain(range);
+    }
+}
+
+impl EditBuffer for NoteBuffer {
+    fn as_str(&self) -> &str {
+        NoteBuffer::as_str(self)
+    }
+
+    fn remove_range(&mut self, range: Range<usize>) {
+        NoteBuffer::remove_range(self, range);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caret {
+    pub row: usize,
+    pub column: u16,
+    pub rows: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Field<B> {
+    buffer: B,
+    cursor: usize,
+}
+
+impl<B: EditBuffer> Field<B> {
+    #[must_use]
+    pub fn new(buffer: B) -> Self {
+        let cursor = buffer.as_str().len();
+        Self { buffer, cursor }
+    }
+
+    #[must_use]
+    pub fn buffer(&self) -> &B {
+        &self.buffer
+    }
+
+    #[must_use]
+    pub fn into_buffer(self) -> B {
+        self.buffer
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.buffer.as_str()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = prev_boundary(self.as_str(), self.cursor);
+    }
+
+    pub fn move_right(&mut self) {
+        self.cursor = next_boundary(self.as_str(), self.cursor);
+    }
+
+    pub fn move_up(&mut self) {
+        let text = self.as_str();
+        let start = line_start(text, self.cursor);
+        if start > 0 {
+            let above = line_start(text, start - 1);
+            self.cursor = at_column(text, above, column(text, start, self.cursor));
         }
-        None => (0, 0),
+    }
+
+    pub fn move_down(&mut self) {
+        let text = self.as_str();
+        let end = line_end(text, self.cursor);
+        if end < text.len() {
+            let start = line_start(text, self.cursor);
+            self.cursor = at_column(text, end + 1, column(text, start, self.cursor));
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = line_start(self.as_str(), self.cursor);
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = line_end(self.as_str(), self.cursor);
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        self.remove(prev_boundary(self.as_str(), self.cursor)..self.cursor)
+    }
+
+    pub fn delete(&mut self) -> bool {
+        self.remove(self.cursor..next_boundary(self.as_str(), self.cursor))
+    }
+
+    pub fn delete_to_line_start(&mut self) -> bool {
+        self.remove(line_start(self.as_str(), self.cursor)..self.cursor)
+    }
+
+    pub fn delete_prev_word(&mut self) -> bool {
+        self.remove(word_start(self.as_str(), self.cursor)..self.cursor)
+    }
+
+    fn remove(&mut self, range: Range<usize>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        self.cursor = range.start;
+        self.buffer.remove_range(range);
+        true
+    }
+
+    #[must_use]
+    pub fn caret(&self, prefix: &str, width: usize) -> Caret {
+        let text = drawn(self.as_str());
+        let mut found = None;
+        let mut rows = 0;
+        let mut start = 0;
+        for (line_index, line) in text.split('\n').enumerate() {
+            let lead = if line_index == 0 { prefix } else { "" };
+            let shown = format!("{lead}{line}");
+            let wrapped = wrapped_visual_rows(&shown, width);
+            let end = start + line.len();
+            if (start..=end).contains(&self.cursor) {
+                let target = lead.len() + self.cursor - start;
+                let (row, column) = locate_in_rows(&shown, &wrapped, target);
+                found = Some((rows + row, column));
+            }
+            rows += wrapped.len();
+            start = end + 1;
+        }
+        let (row, column) = found.expect("the cursor lies on a line of its text");
+        assert!(row < rows, "the cursor lies on a drawn row");
+        Caret { row, column, rows }
+    }
+}
+
+impl Field<String> {
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        self.insert_str(ch.encode_utf8(&mut [0; 4]))
+    }
+
+    pub fn insert_str(&mut self, inserted: &str) -> bool {
+        self.buffer.insert_str(self.cursor, inserted);
+        self.cursor += inserted.len();
+        !inserted.is_empty()
+    }
+
+    pub fn insert_dictated(&mut self, dictated: &str) -> bool {
+        if dictated.is_empty() {
+            return false;
+        }
+        let (before, after) = self.buffer.split_at(self.cursor);
+        let leads = !before.is_empty() && !before.ends_with(' ') && !dictated.starts_with(' ');
+        let trails = !after.is_empty() && !after.starts_with(' ') && !dictated.ends_with(' ');
+        if trails {
+            self.buffer.insert(self.cursor, ' ');
+        }
+        if leads {
+            self.insert_char(' ');
+        }
+        self.insert_str(dictated)
+    }
+}
+
+impl Field<NoteBuffer> {
+    pub fn insert_char(&mut self, ch: char) -> Result<(), String> {
+        self.cursor = self.buffer.insert_char(self.cursor, ch)?;
+        Ok(())
+    }
+
+    pub fn paste(&mut self, text: &str, scan_bytes_max: usize) -> bool {
+        let inserted = self.buffer.paste_at(self.cursor, text, scan_bytes_max);
+        self.cursor += inserted;
+        inserted > 0
     }
 }
 
 #[must_use]
-pub fn prev_char_boundary(text: &str, at: usize) -> usize {
-    assert!(at <= text.len());
-    assert!(text.is_char_boundary(at));
+pub fn drawn(text: &str) -> String {
+    text.replace('\t', " ")
+}
+
+fn prev_boundary(text: &str, at: usize) -> usize {
     text[..at]
-        .char_indices()
+        .grapheme_indices(true)
         .next_back()
-        .map_or(0, |(idx, _)| idx)
+        .map_or(0, |(start, _)| start)
 }
 
-#[must_use]
-pub fn next_char_boundary(text: &str, at: usize) -> usize {
-    assert!(at <= text.len());
-    assert!(text.is_char_boundary(at));
+fn next_boundary(text: &str, at: usize) -> usize {
     text[at..]
-        .chars()
+        .graphemes(true)
         .next()
-        .map_or(text.len(), |ch| at + ch.len_utf8())
+        .map_or(at, |grapheme| at + grapheme.len())
 }
 
-#[must_use]
-pub fn line_start(text: &str, at: usize) -> usize {
-    assert!(at <= text.len());
-    assert!(text.is_char_boundary(at));
-    text[..at].rfind('\n').map_or(0, |nl| nl + 1)
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |newline| newline + 1)
 }
 
-#[must_use]
-pub fn line_end(text: &str, at: usize) -> usize {
-    assert!(at <= text.len());
-    assert!(text.is_char_boundary(at));
-    text[at..].find('\n').map_or(text.len(), |rel| at + rel)
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .find('\n')
+        .map_or(text.len(), |newline| at + newline)
 }
 
-fn byte_at_char_col(line: &str, col: usize) -> usize {
-    line.char_indices()
-        .nth(col)
-        .map_or(line.len(), |(idx, _)| idx)
-}
-
-#[must_use]
-pub fn move_up(text: &str, at: usize) -> usize {
-    let cur_start = line_start(text, at);
-    if cur_start == 0 {
-        return at;
-    }
-    let col = text[cur_start..at].chars().count();
-    let prev_end = cur_start - 1;
-    let prev_start = line_start(text, prev_end);
-    prev_start + byte_at_char_col(&text[prev_start..prev_end], col)
-}
-
-#[must_use]
-pub fn move_down(text: &str, at: usize) -> usize {
-    let cur_end = line_end(text, at);
-    if cur_end == text.len() {
-        return at;
-    }
-    let cur_start = line_start(text, at);
-    let col = text[cur_start..at].chars().count();
-    let next_start = cur_end + 1;
-    let next_end = line_end(text, next_start);
-    next_start + byte_at_char_col(&text[next_start..next_end], col)
-}
-
-#[must_use]
-pub fn word_delete_start(text: &str, at: usize) -> usize {
+fn word_start(text: &str, at: usize) -> usize {
     let start = line_start(text, at);
-    let mut pos = at;
-    while pos > start {
-        let prev = prev_char_boundary(text, pos);
-        let ch = text[prev..pos].chars().next().unwrap_or(' ');
-        if !ch.is_whitespace() {
-            break;
-        }
-        pos = prev;
-    }
-    while pos > start {
-        let prev = prev_char_boundary(text, pos);
-        let ch = text[prev..pos].chars().next().unwrap_or(' ');
-        if ch.is_whitespace() {
-            break;
-        }
-        pos = prev;
-    }
-    pos
+    let kept = text[start..at]
+        .trim_end()
+        .trim_end_matches(|c: char| !c.is_whitespace());
+    start + kept.len()
 }
 
-pub fn insert_char(text: &mut String, cursor: &mut usize, ch: char) {
-    assert!(*cursor <= text.len());
-    assert!(text.is_char_boundary(*cursor));
-    text.insert(*cursor, ch);
-    *cursor += ch.len_utf8();
+fn column(text: &str, line_start: usize, at: usize) -> usize {
+    text[line_start..at].graphemes(true).count()
 }
 
-pub fn insert_str(text: &mut String, cursor: &mut usize, inserted: &str) -> bool {
-    assert!(*cursor <= text.len());
-    assert!(text.is_char_boundary(*cursor));
-    if inserted.is_empty() {
-        return false;
-    }
-    text.insert_str(*cursor, inserted);
-    *cursor += inserted.len();
-    true
-}
-
-pub fn insert_dictated(text: &mut String, cursor: &mut usize, dictated: &str) -> bool {
-    assert!(*cursor <= text.len());
-    assert!(text.is_char_boundary(*cursor));
-    if dictated.is_empty() {
-        return false;
-    }
-    let need_leading_space =
-        *cursor > 0 && !text[..*cursor].ends_with(' ') && !dictated.starts_with(' ');
-    let need_trailing_space =
-        *cursor < text.len() && !text[*cursor..].starts_with(' ') && !dictated.ends_with(' ');
-    if need_leading_space {
-        text.insert(*cursor, ' ');
-        *cursor += 1;
-    }
-    text.insert_str(*cursor, dictated);
-    *cursor += dictated.len();
-    if need_trailing_space {
-        text.insert(*cursor, ' ');
-    }
-    true
-}
-
-pub fn backspace(text: &mut String, cursor: &mut usize) -> bool {
-    assert!(*cursor <= text.len());
-    assert!(text.is_char_boundary(*cursor));
-    if *cursor == 0 {
-        return false;
-    }
-    let prev = prev_char_boundary(text, *cursor);
-    text.drain(prev..*cursor);
-    *cursor = prev;
-    true
-}
-
-pub fn delete(text: &mut String, cursor: &mut usize) -> bool {
-    assert!(*cursor <= text.len());
-    assert!(text.is_char_boundary(*cursor));
-    if *cursor >= text.len() {
-        return false;
-    }
-    let next = next_char_boundary(text, *cursor);
-    text.drain(*cursor..next);
-    true
-}
-
-pub fn delete_to_line_start(text: &mut String, cursor: &mut usize) -> bool {
-    let start = line_start(text, *cursor);
-    if start >= *cursor {
-        return false;
-    }
-    text.drain(start..*cursor);
-    *cursor = start;
-    true
-}
-
-pub fn delete_prev_word(text: &mut String, cursor: &mut usize) -> bool {
-    let start = word_delete_start(text, *cursor);
-    if start >= *cursor {
-        return false;
-    }
-    text.drain(start..*cursor);
-    *cursor = start;
-    true
+fn at_column(text: &str, line_start: usize, column: usize) -> usize {
+    let line = &text[line_start..line_end(text, line_start)];
+    line.grapheme_indices(true)
+        .nth(column)
+        .map_or(line_start + line.len(), |(at, _)| line_start + at)
 }
 
 fn wrapped_visual_rows(line: &str, width: usize) -> Vec<Range<usize>> {
@@ -368,6 +421,7 @@ fn wrapped_visual_rows(line: &str, width: usize) -> Vec<Range<usize>> {
 }
 
 fn locate_in_rows(line: &str, rows: &[Range<usize>], target: usize) -> (usize, u16) {
+    assert!(!rows.is_empty(), "a wrapped line has at least one row");
     let clamped = target.min(line.len());
     for (row_index, row) in rows.iter().enumerate() {
         let next_start = rows.get(row_index + 1).map(|next| next.start);
@@ -378,60 +432,33 @@ fn locate_in_rows(line: &str, rows: &[Range<usize>], target: usize) -> (usize, u
             return (row_index, u16::try_from(col).unwrap_or(u16::MAX));
         }
     }
-    let Some(last_index) = rows.len().checked_sub(1) else {
-        return (0, 1);
-    };
+    let last_index = rows.len() - 1;
     let last = &rows[last_index];
     let col = 1 + crate::sweep::cells(&line[last.clone()]);
     (last_index, u16::try_from(col).unwrap_or(u16::MAX))
-}
-
-#[must_use]
-pub fn wrapped_cursor(prefix: &str, text: &str, cursor: usize, width: usize) -> (usize, u16) {
-    let clamped = cursor.min(text.len());
-    assert!(text.is_char_boundary(clamped));
-    let full = format!("{prefix}{text}");
-    let rows = wrapped_visual_rows(&full, width);
-    locate_in_rows(&full, &rows, prefix.len() + clamped)
-}
-
-#[must_use]
-pub fn wrapped_paragraphs_cursor(
-    prefix: &str,
-    text: &str,
-    cursor: usize,
-    width: usize,
-) -> (usize, u16) {
-    let clamped = cursor.min(text.len());
-    assert!(text.is_char_boundary(clamped));
-    let mut line_start_byte = 0usize;
-    let mut row_offset = 0usize;
-    for (line_index, segment) in text.split('\n').enumerate() {
-        let line_end_byte = line_start_byte + segment.len();
-        let full = if line_index == 0 {
-            format!("{prefix}{segment}")
-        } else {
-            segment.to_owned()
-        };
-        let rows = wrapped_visual_rows(&full, width);
-        if clamped <= line_end_byte {
-            let offset = if line_index == 0 { prefix.len() } else { 0 };
-            let (row, col) = locate_in_rows(&full, &rows, offset + (clamped - line_start_byte));
-            return (row_offset + row, col);
-        }
-        row_offset += rows.len();
-        line_start_byte = line_end_byte + 1;
-    }
-    (row_offset, 1)
 }
 
 #[cfg(test)]
 mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::{Position, Rect};
-    use ratatui::text::Line;
+    use ratatui::style::Style;
 
     use super::*;
+
+    fn field(text: &str, cursor: usize) -> Field<String> {
+        let mut field = Field::new(text.to_owned());
+        while field.cursor > cursor {
+            field.move_left();
+        }
+        assert_eq!(field.cursor, cursor, "{text:?} has a boundary at {cursor}");
+        field
+    }
+
+    fn placed(text: &str, cursor: usize, width: usize) -> (usize, u16) {
+        let caret = field(text, cursor).caret("› ", width);
+        (caret.row, caret.column)
+    }
 
     #[test]
     fn clamps_positions_inside_rect_and_rejects_empty() {
@@ -468,90 +495,131 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_end_reports_last_line_and_width() {
-        let lines = vec![Line::raw(" › hello"), Line::raw(" world")];
-        assert_eq!(wrapped_end(&lines), (1, 6));
-        assert_eq!(wrapped_end(&[]), (0, 0));
-    }
-
-    #[test]
     fn utf8_cursor_movement_and_mid_buffer_edits() {
-        let mut text = "café 日本語".to_owned();
-        let mut cursor = text.len();
+        let mut edited = Field::new("café 日本語".to_owned());
+        edited.move_left();
+        edited.move_left();
+        edited.move_right();
+        assert_eq!(&edited.as_str()[edited.cursor..], "語");
 
-        cursor = prev_char_boundary(&text, cursor);
-        assert_eq!(&text[cursor..], "語");
-        cursor = prev_char_boundary(&text, cursor);
-        assert_eq!(&text[cursor..], "本語");
-        cursor = next_char_boundary(&text, cursor);
-        assert_eq!(&text[cursor..], "語");
+        assert!(edited.backspace());
+        assert_eq!(edited.as_str(), "café 日語");
+        assert!(edited.delete());
+        assert_eq!(edited.as_str(), "café 日");
+        assert!(!edited.delete());
 
-        assert!(backspace(&mut text, &mut cursor));
-        assert_eq!(text, "café 日語");
-        assert!(delete(&mut text, &mut cursor));
-        assert_eq!(text, "café 日");
+        edited.move_home();
+        assert!(!edited.backspace());
+        assert!(edited.insert_str("hi "));
+        assert!(!edited.insert_str(""));
+        assert_eq!((edited.as_str(), edited.cursor), ("hi café 日", 3));
 
-        cursor = line_start(&text, cursor);
-        assert_eq!(cursor, 0);
-        assert!(insert_str(&mut text, &mut cursor, "hi "));
-        assert_eq!(text, "hi café 日");
-        assert_eq!(cursor, 3);
-
-        cursor = line_end(&text, cursor);
-        assert_eq!(cursor, text.len());
-        assert!(delete_prev_word(&mut text, &mut cursor));
-        assert_eq!(text, "hi café ");
-        assert!(delete_prev_word(&mut text, &mut cursor));
-        assert_eq!(text, "hi ");
-        assert!(delete_to_line_start(&mut text, &mut cursor));
-        assert_eq!(text, "");
-        assert_eq!(cursor, 0);
+        edited.move_end();
+        assert!(edited.delete_prev_word());
+        assert_eq!(edited.as_str(), "hi café ");
+        assert!(edited.delete_prev_word());
+        assert_eq!(edited.as_str(), "hi ");
+        assert!(edited.delete_to_line_start());
+        assert!(!edited.delete_to_line_start());
+        assert_eq!((edited.as_str(), edited.cursor), ("", 0));
     }
 
     #[test]
-    fn vertical_movement_and_dictation_preserve_utf8_boundaries() {
-        let multiline = "café\nab\n日本語xyz";
-        let end_of_third = multiline.len();
-        let up_to_second = move_up(multiline, end_of_third);
-        assert_eq!(up_to_second, "café\nab".len());
-        let up_to_first = move_up(multiline, up_to_second);
-        assert_eq!(up_to_first, "ca".len());
-        let down_to_second = move_down(multiline, up_to_first);
-        assert_eq!(down_to_second, "café\nab".len());
-        let down_to_third = move_down(multiline, down_to_second);
-        assert_eq!(&multiline[down_to_third..], "語xyz");
-
-        let mut text = "fix bug".to_owned();
-        let mut cursor = 4;
-        assert!(insert_dictated(&mut text, &mut cursor, "urgent"));
-        assert_eq!(text, "fix urgent bug");
-        assert_eq!(cursor, 10);
+    fn a_step_or_a_deletion_takes_a_whole_grapheme() {
+        for grapheme in ["e\u{301}", "👩\u{200d}💻", "🇧🇷"] {
+            let mut edited = Field::new(format!("a{grapheme}b"));
+            edited.move_left();
+            edited.move_left();
+            assert_eq!(edited.cursor, 1, "{grapheme:?}");
+            edited.move_right();
+            assert_eq!(edited.cursor, 1 + grapheme.len(), "{grapheme:?}");
+            assert!(edited.backspace());
+            assert_eq!(edited.as_str(), "ab");
+            assert!(edited.insert_str(grapheme));
+            edited.move_left();
+            assert!(edited.delete());
+            assert_eq!(edited.as_str(), "ab");
+        }
     }
 
     #[test]
-    fn wrapped_cursor_tracks_multibyte_chars_and_trailing_spaces() {
-        assert_eq!(wrapped_cursor("› ", "", 0, 20), (0, 3));
-        assert_eq!(wrapped_cursor("› ", "ok ", 3, 20), (0, 6));
-        assert_eq!(wrapped_cursor("› ", "ok ", 0, 20), (0, 3));
+    fn vertical_movement_keeps_the_column_and_stops_at_the_ends() {
+        let mut edited = Field::new("café\nab\n日本語xyz".to_owned());
+        edited.move_down();
+        assert_eq!(edited.cursor, edited.as_str().len());
+        edited.move_up();
+        assert_eq!(&edited.as_str()[..edited.cursor], "café\nab");
+        edited.move_up();
+        assert_eq!(&edited.as_str()[..edited.cursor], "ca");
+        edited.move_up();
+        assert_eq!(&edited.as_str()[..edited.cursor], "ca");
+        edited.move_down();
+        assert_eq!(&edited.as_str()[..edited.cursor], "café\nab");
+        edited.move_down();
+        assert_eq!(&edited.as_str()[edited.cursor..], "語xyz");
+    }
+
+    #[test]
+    fn dictation_is_spaced_from_the_words_around_it() {
+        for (text, cursor, spaced, after) in [
+            ("fix bug", 4, "fix urgent bug", 10),
+            ("fix bug", 3, "fix urgent bug", 10),
+            ("bug", 0, "urgent bug", 6),
+            ("", 0, "urgent", 6),
+        ] {
+            let mut edited = field(text, cursor);
+            assert!(edited.insert_dictated("urgent"));
+            assert_eq!((edited.as_str(), edited.cursor), (spaced, after));
+        }
+    }
+
+    #[test]
+    fn caret_tracks_multibyte_chars_and_trailing_spaces() {
+        assert_eq!(placed("", 0, 20), (0, 3));
+        assert_eq!(placed("ok ", 3, 20), (0, 6));
+        assert_eq!(placed("ok ", 0, 20), (0, 3));
 
         let wide = "café 日本";
-        assert_eq!(wrapped_cursor("› ", wide, "café ".len(), 20), (0, 8));
-        assert_eq!(wrapped_cursor("› ", wide, "café 日".len(), 20), (0, 10));
+        assert_eq!(placed(wide, "café ".len(), 20), (0, 8));
+        assert_eq!(placed(wide, "café 日".len(), 20), (0, 10));
 
-        assert_eq!(wrapped_cursor("› ", "hello world", 5, 9), (0, 8));
-        assert_eq!(wrapped_cursor("› ", "hello world", 6, 9), (1, 1));
-        assert_eq!(wrapped_cursor("› ", "hello world", 11, 9), (1, 6));
+        assert_eq!(placed("hello world", 5, 9), (0, 8));
+        assert_eq!(placed("hello world", 6, 9), (1, 1));
+        assert_eq!(placed("hello world", 11, 9), (1, 6));
 
         let multi = "ok \n日本語\n";
-        assert_eq!(wrapped_paragraphs_cursor("› ", multi, 3, 20), (0, 6));
-        assert_eq!(wrapped_paragraphs_cursor("› ", multi, 4, 20), (1, 1));
-        assert_eq!(
-            wrapped_paragraphs_cursor("› ", multi, "ok \n日".len(), 20),
-            (1, 3)
-        );
-        assert_eq!(
-            wrapped_paragraphs_cursor("› ", multi, multi.len(), 20),
-            (2, 1)
-        );
+        assert_eq!(placed(multi, 3, 20), (0, 6));
+        assert_eq!(placed(multi, 4, 20), (1, 1));
+        assert_eq!(placed(multi, "ok \n日".len(), 20), (1, 3));
+        assert_eq!(placed(multi, multi.len(), 20), (2, 1));
+        assert_eq!(placed("a\tb", 2, 20), (0, 5));
+    }
+
+    #[test]
+    fn caret_rows_match_the_rows_the_menu_wraps() {
+        let texts = [
+            "",
+            "one",
+            "hello wide world of words",
+            "two  spaces   three    four",
+            "trailing spaces     ",
+            "averyveryverylongwordthatneverfits then short",
+            "日本語 日本語日本語日本語 café",
+            "👩\u{200d}💻 👩\u{200d}💻👩\u{200d}💻 e\u{301}e\u{301}e\u{301}e\u{301}",
+        ];
+        for text in texts {
+            let shown = format!("› {text}");
+            for width in 0..24 {
+                let drawn: Vec<String> = crate::menu::wrap(&shown, width, Style::new())
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let rows: Vec<String> = wrapped_visual_rows(&shown, width)
+                    .into_iter()
+                    .map(|row| format!(" {}", &shown[row]))
+                    .collect();
+                assert_eq!(rows, drawn, "{text:?} at {width}");
+            }
+        }
     }
 }

@@ -1736,7 +1736,9 @@ fn file_issue_picks_project_warns_on_org_and_reviews_before_filing() {
     assert_eq!(owned.host.gh.created(), None);
 
     window.send(ESC);
-    eventually_showing("Esc closes File issue", || {
+    window.spot_of("<ESC> - Press again to discard");
+    window.send(ESC);
+    eventually_showing("a second Esc closes File issue", || {
         if window.shows("─ File issue ") {
             Err(window.screen().join("\n"))
         } else {

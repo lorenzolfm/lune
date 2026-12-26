@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_protocol::github::PullPage;
@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 
 use crate::brief::{self, Asking};
 use crate::cadence::Cadence;
+use crate::cursor::{Field, drawn};
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
@@ -26,6 +27,8 @@ use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR};
 
 const TITLE: &str = "ACK pull request";
+
+const PROMPT: &str = "› ";
 
 const CHECKING: &str = "Reading pull request head from GitHub…";
 
@@ -301,8 +304,7 @@ impl AckTarget {
 struct Draft {
     target: AckTarget,
     kind: AckKind,
-    note: NoteBuffer,
-    cursor: usize,
+    note: Field<NoteBuffer>,
 }
 
 impl Draft {
@@ -310,8 +312,7 @@ impl Draft {
         Draft {
             target,
             kind: AckKind::Ack,
-            note: NoteBuffer::new(),
-            cursor: 0,
+            note: Field::default(),
         }
     }
 
@@ -323,7 +324,6 @@ impl Draft {
             draft.kind = prefill.kind;
             if let Some(text) = &prefill.note {
                 draft.note.paste(text, PASTE_SCAN_BYTES_MAX);
-                draft.cursor = draft.note.len();
             }
         }
         draft
@@ -334,13 +334,10 @@ impl Draft {
     }
 
     fn take_owned(&mut self) -> Draft {
-        let cursor = self.cursor;
-        self.cursor = 0;
         Draft {
             target: self.target.clone(),
             kind: self.kind,
             note: std::mem::take(&mut self.note),
-            cursor,
         }
     }
 }
@@ -362,12 +359,6 @@ enum Stage {
         review_url: ReviewLink,
         yanked: bool,
     },
-}
-
-#[derive(Clone, Copy)]
-enum Overflow {
-    KeepTop,
-    KeepBottom,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,7 +470,7 @@ impl Ack {
         let Stage::Compose { draft, .. } = &mut self.stage else {
             return None;
         };
-        let parsed = draft.note.to_ack_note();
+        let parsed = draft.note.buffer().to_ack_note();
         let submission =
             Submission::new(self.page.clone(), draft.head().clone(), draft.kind, parsed);
         let draft = draft.take_owned();
@@ -556,26 +547,22 @@ impl Ack {
                 error,
                 confirm_discard,
             } => {
-                let exact_bare = key.modifiers.is_empty();
-                if key.code == KeyCode::Esc && exact_bare {
+                if key.code == KeyCode::Esc && bare {
+                    if key.kind == KeyEventKind::Repeat {
+                        return Keyed::Nothing;
+                    }
                     if draft.note.is_empty() || *confirm_discard {
-                        *confirm_discard = false;
                         return Keyed::Close;
                     }
                     *confirm_discard = true;
                     return Keyed::Nothing;
                 }
                 *confirm_discard = false;
+                let exact_bare = key.modifiers.is_empty();
                 let newline_key = key.code == KeyCode::Enter
                     && (key.modifiers == KeyModifiers::SHIFT || key.modifiers == KeyModifiers::ALT);
                 if newline_key {
-                    match draft.note.insert_newline(draft.cursor) {
-                        Ok(next) => {
-                            draft.cursor = next;
-                            *error = None;
-                        }
-                        Err(why) => *error = Some(why),
-                    }
+                    *error = draft.note.insert_char('\n').err();
                     return Keyed::Nothing;
                 }
                 match key.code {
@@ -583,77 +570,32 @@ impl Ack {
                     KeyCode::Tab | KeyCode::BackTab if bare => {
                         draft.kind = draft.kind.toggle();
                     }
-                    KeyCode::Left if exact_bare => {
-                        draft.cursor =
-                            crate::cursor::prev_char_boundary(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::Right if exact_bare => {
-                        draft.cursor =
-                            crate::cursor::next_char_boundary(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::Up if exact_bare => {
-                        draft.cursor = crate::cursor::move_up(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::Down if exact_bare => {
-                        draft.cursor = crate::cursor::move_down(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::Home if exact_bare => {
-                        draft.cursor = crate::cursor::line_start(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::End if exact_bare => {
-                        draft.cursor = crate::cursor::line_end(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::Char('a') if control => {
-                        draft.cursor = crate::cursor::line_start(draft.note.as_str(), draft.cursor);
-                    }
-                    KeyCode::Char('e') if control => {
-                        draft.cursor = crate::cursor::line_end(draft.note.as_str(), draft.cursor);
-                    }
+                    KeyCode::Left if exact_bare => draft.note.move_left(),
+                    KeyCode::Right if exact_bare => draft.note.move_right(),
+                    KeyCode::Up if exact_bare => draft.note.move_up(),
+                    KeyCode::Down if exact_bare => draft.note.move_down(),
+                    KeyCode::Home if exact_bare => draft.note.move_home(),
+                    KeyCode::End if exact_bare => draft.note.move_end(),
+                    KeyCode::Char('a') if control => draft.note.move_home(),
+                    KeyCode::Char('e') if control => draft.note.move_end(),
                     KeyCode::Backspace if bare => {
-                        if draft.cursor > 0 {
-                            let prev = crate::cursor::prev_char_boundary(
-                                draft.note.as_str(),
-                                draft.cursor,
-                            );
-                            if draft.note.remove_range(prev..draft.cursor) {
-                                draft.cursor = prev;
-                            }
-                        }
+                        draft.note.backspace();
                         *error = None;
                     }
                     KeyCode::Delete if exact_bare => {
-                        if draft.cursor < draft.note.len() {
-                            let next = crate::cursor::next_char_boundary(
-                                draft.note.as_str(),
-                                draft.cursor,
-                            );
-                            draft.note.remove_range(draft.cursor..next);
-                        }
+                        draft.note.delete();
                         *error = None;
                     }
                     KeyCode::Char('u') if control => {
-                        let start = crate::cursor::line_start(draft.note.as_str(), draft.cursor);
-                        if draft.note.remove_range(start..draft.cursor) {
-                            draft.cursor = start;
-                        }
+                        draft.note.delete_to_line_start();
                         *error = None;
                     }
                     KeyCode::Char('w') if control => {
-                        let start =
-                            crate::cursor::word_delete_start(draft.note.as_str(), draft.cursor);
-                        if draft.note.remove_range(start..draft.cursor) {
-                            draft.cursor = start;
-                        }
+                        draft.note.delete_prev_word();
                         *error = None;
                     }
                     KeyCode::Char(c) if bare && is_allowed_note_char(c) => {
-                        match draft.note.insert_char(draft.cursor, c) {
-                            Ok(next) => {
-                                draft.cursor = next;
-                                *error = None;
-                            }
-                            Err(why) => *error = Some(why),
-                        }
+                        *error = draft.note.insert_char(c).err();
                     }
                     _ => {}
                 }
@@ -682,11 +624,7 @@ impl Ack {
             return;
         };
         *confirm_discard = false;
-        let inserted = draft
-            .note
-            .paste_at(draft.cursor, text, PASTE_SCAN_BYTES_MAX);
-        if inserted > 0 {
-            draft.cursor += inserted;
+        if draft.note.paste(text, PASTE_SCAN_BYTES_MAX) {
             *error = None;
         }
     }
@@ -720,13 +658,13 @@ impl Ack {
                 let header = menu::wrap(&right, inner, accent_bold);
                 let body = menu::waiting(CHECKING, inner, dim, sidebar::frame(wall));
                 let visible = is_spinner_visible(inner, &body, content_room, header.len());
-                append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
+                append_fitted(&mut lines, header, body, content_room);
                 (vec![(Hint::Esc, "Cancel")], visible)
             }
             Stage::Failed(why) => {
                 let header = menu::wrap(&right, inner, accent_bold);
                 let body = brief::paragraphs(why, inner, Style::new().fg(ERROR));
-                append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
+                append_fitted(&mut lines, header, body, content_room);
                 (vec![(Hint::Esc, "Close")], false)
             }
             Stage::HeadMoved(moved) => {
@@ -757,7 +695,7 @@ impl Ack {
                     inner,
                     Style::new(),
                 ));
-                append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
+                append_fitted(&mut lines, header, body, content_room);
                 (
                     vec![(Hint::Char('y'), "Continue"), (Hint::Esc, "Cancel")],
                     false,
@@ -789,36 +727,32 @@ impl Ack {
                 body.push(kind_selector(draft.kind));
                 body.push(Line::default());
                 let note_start = body.len();
-                let (note_cursor_row, note_cursor_col) = if draft.note.is_empty() {
+                if draft.note.is_empty() {
                     body.extend(menu::wrap("›  (optional note)", inner, dim));
-                    (0usize, 3u16)
                 } else {
-                    let wrapped =
-                        wrap_note_lines(draft.note.as_str(), inner, Style::new().fg(ACCENT));
-                    body.extend(wrapped);
-                    crate::cursor::wrapped_paragraphs_cursor(
-                        "› ",
-                        draft.note.as_str(),
-                        draft.cursor,
-                        inner,
-                    )
-                };
-                let note_body_row = note_start + note_cursor_row;
+                    let yours = Style::new().fg(ACCENT);
+                    body.extend(wrap_note_lines(draft.note.as_str(), inner, yours));
+                }
+                let caret = draft.note.caret(PROMPT, inner);
+                let caret_row = note_start + caret.row;
                 body.push(Line::default());
                 body.extend(menu::wrap("COMMENT review:", inner, dim));
-                let parsed_note = draft.note.to_ack_note();
+                let parsed_note = draft.note.buffer().to_ack_note();
                 let preview = format_body(draft.kind, draft.head(), parsed_note.as_ref());
                 body.extend(brief::paragraphs(&preview, inner, Style::new()));
+                let mut wrong = Vec::new();
                 if let Some(why) = error {
-                    body.push(Line::default());
-                    body.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
+                    wrong.push(Line::default());
+                    wrong.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
                 }
                 let header_len = header.len().min(content_room);
-                let body_room = content_room.saturating_sub(header_len);
-                let dropped = body.len().saturating_sub(body_room);
-                let note_line = header_len + note_body_row.saturating_sub(dropped);
-                text_cursor = Some((note_line, note_cursor_col));
-                append_fitted(&mut lines, header, body, content_room, Overflow::KeepBottom);
+                wrong.truncate(content_room.saturating_sub(header_len + 1));
+                let body_room = content_room - header_len - wrong.len();
+                let dropped = body.len().saturating_sub(body_room).min(caret_row);
+                body.drain(..dropped);
+                text_cursor = Some((header_len + caret_row - dropped, caret.column));
+                append_fitted(&mut lines, header, body, header_len + body_room);
+                lines.extend(wrong);
                 let keys = if *confirm_discard {
                     vec![(Hint::Esc, "Press again to discard")]
                 } else {
@@ -839,7 +773,7 @@ impl Ack {
                 let message = format!("Posting {} COMMENT review on {target}…", draft.kind);
                 let body = menu::waiting(&message, inner, dim, sidebar::frame(wall));
                 let visible = is_spinner_visible(inner, &body, content_room, header.len());
-                append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
+                append_fitted(&mut lines, header, body, content_room);
                 (vec![(Hint::Esc, "Close")], visible)
             }
             Stage::Posted {
@@ -866,7 +800,7 @@ impl Ack {
                     body.push(Line::default());
                     body.extend(menu::wrap("Link yanked to clipboard.", inner, ok_style));
                 }
-                append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
+                append_fitted(&mut lines, header, body, content_room);
                 (
                     vec![(Hint::Char('y'), "Yank link"), (Hint::Esc, "Close")],
                     false,
@@ -917,9 +851,9 @@ fn kind_selector(kind: AckKind) -> Line<'static> {
 
 fn wrap_note_lines(note: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    for (line_index, segment) in note.split('\n').enumerate() {
+    for (line_index, segment) in drawn(note).split('\n').enumerate() {
         if line_index == 0 {
-            lines.extend(menu::wrap(&format!("› {segment}"), width, style));
+            lines.extend(menu::wrap(&format!("{PROMPT}{segment}"), width, style));
         } else if segment.is_empty() {
             lines.push(Line::styled(" ", style));
         } else if segment.trim_matches(' ').is_empty() {
@@ -936,22 +870,13 @@ fn append_fitted(
     mut header: Vec<Line<'static>>,
     mut body: Vec<Line<'static>>,
     room: usize,
-    overflow: Overflow,
 ) {
     let initial_len = out.len();
     let header_room = header.len().min(room);
     header.truncate(header_room);
     assert!(header.len() <= room);
     let body_room = room.saturating_sub(header.len());
-    if body.len() > body_room {
-        match overflow {
-            Overflow::KeepTop => body.truncate(body_room),
-            Overflow::KeepBottom => {
-                let drop = body.len() - body_room;
-                body.drain(..drop);
-            }
-        }
-    }
+    body.truncate(body_room);
     out.extend(header);
     out.extend(body);
     assert!(out.len() <= initial_len + room);
@@ -1140,7 +1065,7 @@ mod tests {
         let Stage::Compose { draft, error, .. } = &ack.stage else {
             panic!("expected Stage::Compose after refusal");
         };
-        assert_eq!(draft.note.len(), NOTE_BYTES_MAX);
+        assert_eq!(draft.note.as_str().len(), NOTE_BYTES_MAX);
         assert!(error.is_none());
 
         let _ = ack.start_post().expect("starts post at NOTE_BYTES_MAX");
@@ -1149,7 +1074,7 @@ mod tests {
         let Stage::Compose { draft, error, .. } = &ack.stage else {
             panic!("expected Stage::Compose after second refusal");
         };
-        assert_eq!(draft.note.len(), NOTE_BYTES_MAX);
+        assert_eq!(draft.note.as_str().len(), NOTE_BYTES_MAX);
         assert_eq!(error.as_deref(), Some("still refused"));
     }
 
@@ -1243,6 +1168,51 @@ mod tests {
             panic!("expected Stage::Compose");
         };
         assert_eq!(draft.note.as_str(), "afé ok\n");
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_character_where_the_note_overflows() {
+        let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
+        let sha = GitOid::parse(SHA_A).unwrap();
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
+        let lines: Vec<String> = (0..30).map(|at| format!("l{at}\tnote")).collect();
+        let text = lines.join("\n");
+        ack.paste(&text);
+        let area = Rect::new(0, 0, 90, 24);
+        for (at, expected) in text.char_indices().rev() {
+            assert_eq!(ack.key(&key(KeyCode::Left)), Keyed::Nothing);
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let cursor = cursor.expect("compose reports hardware cursor");
+            let expected = match expected {
+                '\n' => continue,
+                '\t' => " ".to_owned(),
+                shown => shown.to_string(),
+            };
+            assert_eq!(buffer[cursor.position].symbol(), expected, "at {at}");
+        }
+
+        let _ = ack.start_post().expect("a composed note posts");
+        ack.posted(Err(Unposted::Refused("rate limited".to_owned())));
+        let screen = render(&ack);
+        assert!(screen.contains("l0 note"), "{screen}");
+        assert!(screen.contains("rate limited"), "{screen}");
+    }
+
+    #[test]
+    fn a_held_esc_asks_before_it_discards_and_shift_esc_does_as_esc() {
+        let held = KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
+        let sha = GitOid::parse(SHA_A).unwrap();
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
+        assert_eq!(ack.key(&key(KeyCode::Char('x'))), Keyed::Nothing);
+        assert_eq!(ack.key(&held), Keyed::Nothing);
+        assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(ack.key(&held), Keyed::Nothing);
+        assert_eq!(
+            ack.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)),
+            Keyed::Close
+        );
     }
 
     #[test]

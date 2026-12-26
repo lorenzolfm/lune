@@ -168,11 +168,6 @@ impl NoteBuffer {
         self.0.len()
     }
 
-    pub fn push_char(&mut self, c: char) -> Result<(), String> {
-        let end = self.0.len();
-        self.insert_char(end, c).map(|_| ())
-    }
-
     pub fn insert_char(&mut self, at: usize, c: char) -> Result<usize, String> {
         if !is_allowed_note_char(c) {
             return Err("note may not contain control characters".to_owned());
@@ -186,37 +181,8 @@ impl NoteBuffer {
         Ok(at + c.len_utf8())
     }
 
-    pub fn push_newline(&mut self) -> Result<(), String> {
-        self.push_char('\n')
-    }
-
-    pub fn insert_newline(&mut self, at: usize) -> Result<usize, String> {
-        self.insert_char(at, '\n')
-    }
-
-    pub fn pop(&mut self) {
-        self.0.pop();
-    }
-
-    pub fn remove_range(&mut self, range: std::ops::Range<usize>) -> bool {
-        assert!(range.start <= range.end);
-        assert!(range.end <= self.0.len());
-        assert!(self.0.is_char_boundary(range.start));
-        assert!(self.0.is_char_boundary(range.end));
-        if range.is_empty() {
-            return false;
-        }
+    pub fn remove_range(&mut self, range: std::ops::Range<usize>) {
         self.0.drain(range);
-        true
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn paste(&mut self, text: &str, scan_bytes_max: usize) -> bool {
-        let end = self.0.len();
-        self.paste_at(end, text, scan_bytes_max) > 0
     }
 
     pub fn paste_at(&mut self, at: usize, text: &str, scan_bytes_max: usize) -> usize {
@@ -1118,59 +1084,37 @@ mod tests {
     fn note_buffer_enforces_bounds_and_converts_infallibly() {
         let mut buf = NoteBuffer::new();
         assert_eq!(buf.to_ack_note(), None);
-        assert!(buf.push_char('\x1b').is_err());
-        assert!(buf.push_char('\0').is_err());
-        assert!(buf.push_char('o').is_ok());
-        assert!(buf.push_char('k').is_ok());
-        assert!(buf.push_newline().is_ok());
-        assert!(buf.paste("\r\nline\x07 2\rline 3", NOTE_BYTES_MAX * 4));
+        for control in ['\x1b', '\0', '\x07'] {
+            assert!(buf.insert_char(0, control).is_err());
+        }
+        assert!(buf.is_empty());
+        assert_eq!(buf.insert_char(0, 'k'), Ok(1));
+        assert_eq!(buf.insert_char(0, 'o'), Ok(1));
+        assert_eq!(buf.insert_char(2, '\n'), Ok(3));
+        let pasted = buf.paste_at(3, "\r\nline\x07 2\rline 3", NOTE_BYTES_MAX * 4);
+        assert_eq!(pasted, "\nline 2\nline 3".len());
         assert_eq!(buf.to_ack_note().unwrap().as_str(), "ok\n\nline 2\nline 3");
-        buf.clear();
-        assert!(buf.paste(&"z".repeat(NOTE_BYTES_MAX * 2), NOTE_BYTES_MAX * 4));
-        assert_eq!(buf.len(), NOTE_BYTES_MAX);
-        assert!(buf.push_char('x').is_err());
-        assert!(buf.push_newline().is_err());
-        assert!(!buf.paste("extra", NOTE_BYTES_MAX * 4));
     }
 
     #[test]
-    fn note_buffer_mid_buffer_edits_enforce_bounds_and_reject_controls() {
+    fn note_buffer_edits_in_place_and_stays_within_its_bytes() {
         let mut buf = NoteBuffer::new();
         assert_eq!(buf.paste_at(0, "hello world", NOTE_BYTES_MAX * 4), 11);
-        assert_eq!(buf.as_str(), "hello world");
-
-        assert!(buf.insert_char(5, '\x1b').is_err());
-        assert!(buf.insert_char(5, '\0').is_err());
-        assert!(buf.insert_char(5, '\x07').is_err());
-        assert_eq!(buf.as_str(), "hello world");
-
-        let after_comma = buf.insert_char(5, ',').unwrap();
-        assert_eq!(after_comma, 6);
+        assert_eq!(buf.insert_char(5, ','), Ok(6));
         assert_eq!(buf.as_str(), "hello, world");
-
-        let after_nl = buf.insert_newline(6).unwrap();
-        assert_eq!(after_nl, 7);
-        assert_eq!(buf.as_str(), "hello,\n world");
-
-        assert!(buf.remove_range(5..8));
+        buf.remove_range(5..7);
         assert_eq!(buf.as_str(), "helloworld");
-        assert!(!buf.remove_range(5..5));
-
         let pasted = buf.paste_at(5, " \x07café\r\n", NOTE_BYTES_MAX * 4);
         assert_eq!(pasted, " café\n".len());
         assert_eq!(buf.as_str(), "hello café\nworld");
 
         let mut full = NoteBuffer::new();
-        let payload = "a".repeat(NOTE_BYTES_MAX - 2);
-        assert_eq!(
-            full.paste_at(0, &payload, NOTE_BYTES_MAX * 4),
-            payload.len()
-        );
-        assert!(full.insert_char(1, 'é').is_ok());
-        assert_eq!(full.len(), NOTE_BYTES_MAX);
+        let over = "a".repeat(NOTE_BYTES_MAX * 2);
+        assert_eq!(full.paste_at(0, &over, NOTE_BYTES_MAX * 4), NOTE_BYTES_MAX);
         assert!(full.insert_char(1, 'x').is_err());
-        assert!(full.insert_newline(1).is_err());
         assert_eq!(full.paste_at(1, "xy", NOTE_BYTES_MAX * 4), 0);
+        full.remove_range(0..2);
+        assert_eq!(full.insert_char(1, 'é'), Ok(3));
         assert_eq!(full.len(), NOTE_BYTES_MAX);
     }
 

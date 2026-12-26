@@ -21,6 +21,7 @@ use crate::agents;
 use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
+use crate::cursor::{Caret, Field};
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -32,6 +33,8 @@ use crate::spots::Spots;
 use crate::sweep::{self, Continuation, Join, NonEmptyRect, Page, Sweep};
 
 const TITLE: &str = "Ask";
+
+const PROMPT: &str = "› ";
 
 pub const COPY_KEY: Chord = (KeyCode::Char('y'), KeyModifiers::ALT);
 
@@ -212,28 +215,24 @@ impl<const N: usize> PartialEq<[Said; N]> for Talk {
 
 #[derive(Debug, Default)]
 struct Typed {
-    text: String,
-    cursor: usize,
+    field: Field<String>,
     version: u64,
 }
 
 impl Typed {
     fn new(initial: Option<&str>) -> Self {
-        let text = initial.unwrap_or("").to_owned();
-        let cursor = text.len();
         Self {
-            text,
-            cursor,
+            field: Field::new(initial.unwrap_or("").to_owned()),
             version: 0,
         }
     }
 
     fn as_str(&self) -> &str {
-        &self.text
+        self.field.as_str()
     }
 
-    const fn cursor(&self) -> usize {
-        self.cursor
+    fn caret(&self, inner: usize) -> Caret {
+        self.field.caret(PROMPT, inner)
     }
 
     const fn version(&self) -> u64 {
@@ -247,90 +246,18 @@ impl Typed {
             .expect("typed versions do not wrap");
     }
 
-    fn insert_char(&mut self, ch: char) {
-        crate::cursor::insert_char(&mut self.text, &mut self.cursor, ch);
-        self.bump();
+    fn step(&mut self, motion: fn(&mut Field<String>)) {
+        motion(&mut self.field);
     }
 
-    fn backspace(&mut self) -> bool {
-        if crate::cursor::backspace(&mut self.text, &mut self.cursor) {
-            self.bump();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn delete(&mut self) -> bool {
-        if crate::cursor::delete(&mut self.text, &mut self.cursor) {
-            self.bump();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn delete_to_start(&mut self) -> bool {
-        if crate::cursor::delete_to_line_start(&mut self.text, &mut self.cursor) {
-            self.bump();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn delete_prev_word(&mut self) -> bool {
-        if crate::cursor::delete_prev_word(&mut self.text, &mut self.cursor) {
-            self.bump();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn move_left(&mut self) -> bool {
-        let prev = crate::cursor::prev_char_boundary(&self.text, self.cursor);
-        let moved = prev != self.cursor;
-        self.cursor = prev;
-        moved
-    }
-
-    fn move_right(&mut self) -> bool {
-        let next = crate::cursor::next_char_boundary(&self.text, self.cursor);
-        let moved = next != self.cursor;
-        self.cursor = next;
-        moved
-    }
-
-    fn move_home(&mut self) -> bool {
-        let start = crate::cursor::line_start(&self.text, self.cursor);
-        let moved = start != self.cursor;
-        self.cursor = start;
-        moved
-    }
-
-    fn move_end(&mut self) -> bool {
-        let end = crate::cursor::line_end(&self.text, self.cursor);
-        let moved = end != self.cursor;
-        self.cursor = end;
-        moved
-    }
-
-    fn insert_str(&mut self, text: &str) {
-        if crate::cursor::insert_str(&mut self.text, &mut self.cursor, text) {
-            self.bump();
-        }
-    }
-
-    fn insert_dictated(&mut self, text: &str) {
-        if crate::cursor::insert_dictated(&mut self.text, &mut self.cursor, text) {
+    fn edit(&mut self, edit: impl FnOnce(&mut Field<String>) -> bool) {
+        if edit(&mut self.field) {
             self.bump();
         }
     }
 
     fn take(&mut self) -> String {
-        let taken = std::mem::take(&mut self.text);
-        self.cursor = 0;
+        let taken = std::mem::take(&mut self.field).into_buffer();
         if !taken.is_empty() {
             self.bump();
         }
@@ -338,11 +265,9 @@ impl Typed {
     }
 
     fn restore(&mut self, text: String) {
-        if self.text == text {
-            self.cursor = self.text.len();
-        } else {
-            self.cursor = text.len();
-            self.text = text;
+        let changed = self.as_str() != text;
+        self.field = Field::new(text);
+        if changed {
             self.bump();
         }
     }
@@ -504,19 +429,13 @@ struct BodyRow {
 
 struct Body {
     rows: Vec<BodyRow>,
-    prompt_rows: usize,
 }
 
 impl Body {
-    fn truncate(&mut self, rows_max: usize) -> (bool, usize) {
-        let mut prompt_trimmed = 0usize;
+    fn truncate(&mut self, rows_max: usize) -> bool {
         if self.rows.len() > rows_max {
             let kept = rows_max.saturating_sub(1);
             let drained = self.rows.len() - kept;
-            let prompt_start_before = self.rows.len().saturating_sub(self.prompt_rows);
-            prompt_trimmed = drained
-                .saturating_sub(prompt_start_before)
-                .min(self.prompt_rows);
             self.rows.drain(..drained);
             if rows_max > 0 {
                 if let Some(first_kept) = self.rows.first_mut() {
@@ -541,7 +460,7 @@ impl Body {
             self.rows.first().is_none_or(|row| row.join.is_none()),
             "the first visible body row never joins upward"
         );
-        (self.rows.iter().any(|row| row.spinner), prompt_trimmed)
+        self.rows.iter().any(|row| row.spinner)
     }
 }
 
@@ -583,6 +502,7 @@ struct TalkCache {
 enum BodyTailKey {
     Prompt {
         typed_version: u64,
+        rows_below: usize,
     },
     Turning {
         harness: Harness,
@@ -611,9 +531,35 @@ impl BodyCacheKey {
 struct BodyCache {
     key: BodyCacheKey,
     rows: Vec<BodyRow>,
-    prompt_rows: usize,
-    prompt_trimmed: usize,
     kept_spinner: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    Turning(Harness),
+    Prompt { caret: Caret, rows_below: usize },
+}
+
+impl Tail {
+    fn of(
+        turn: Option<&ActiveTurn>,
+        talk: &Talk,
+        typed: &Typed,
+        inner: usize,
+        rows_max: usize,
+    ) -> Tail {
+        if let Some(turn) = turn {
+            return Tail::Turning(turn.harness);
+        }
+        let caret = typed.caret(inner);
+        let from_top = caret.row == 0 && talk.is_empty();
+        let mark_rows = usize::from(!from_top);
+        let room = rows_max.saturating_sub(mark_rows).max(1);
+        Tail::Prompt {
+            caret,
+            rows_below: (caret.rows - caret.row).saturating_sub(room),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -637,18 +583,19 @@ impl LayoutCache {
         &mut self,
         talk: &Talk,
         typed: &Typed,
-        turn: Option<&ActiveTurn>,
+        tail: Tail,
         inner: usize,
         rows_max: usize,
         wall: SystemTime,
     ) -> &BodyCache {
-        let tail = match turn {
-            Some(turn) => BodyTailKey::Turning {
-                harness: turn.harness,
+        let tail = match tail {
+            Tail::Turning(harness) => BodyTailKey::Turning {
+                harness,
                 frame: sidebar::frame(wall),
             },
-            None => BodyTailKey::Prompt {
+            Tail::Prompt { rows_below, .. } => BodyTailKey::Prompt {
                 typed_version: typed.version(),
+                rows_below,
             },
         };
         let key = BodyCacheKey {
@@ -669,7 +616,7 @@ impl LayoutCache {
                 typed,
                 key,
             );
-            let (kept_spinner, prompt_trimmed) = body.truncate(rows_max);
+            let kept_spinner = body.truncate(rows_max);
             #[cfg(test)]
             {
                 self.stats.body_rebuilds += 1;
@@ -677,8 +624,6 @@ impl LayoutCache {
             BodyCache {
                 key,
                 rows: body.rows,
-                prompt_rows: body.prompt_rows,
-                prompt_trimmed,
                 kept_spinner,
             }
         });
@@ -993,57 +938,57 @@ impl Ask {
             }
             KeyCode::Backspace if shift_or_bare => {
                 self.clear_selection();
-                self.typed.backspace();
+                self.typed.edit(Field::backspace);
                 Edited::Changed
             }
             KeyCode::Delete if bare => {
                 self.clear_selection();
-                self.typed.delete();
+                self.typed.edit(Field::delete);
                 Edited::Changed
             }
             KeyCode::Left if bare => {
                 self.clear_selection();
-                self.typed.move_left();
+                self.typed.step(Field::move_left);
                 Edited::Changed
             }
             KeyCode::Right if bare => {
                 self.clear_selection();
-                self.typed.move_right();
+                self.typed.step(Field::move_right);
                 Edited::Changed
             }
             KeyCode::Home if bare => {
                 self.clear_selection();
-                self.typed.move_home();
+                self.typed.step(Field::move_home);
                 Edited::Changed
             }
             KeyCode::End if bare => {
                 self.clear_selection();
-                self.typed.move_end();
+                self.typed.step(Field::move_end);
                 Edited::Changed
             }
             KeyCode::Char('a') if control => {
                 self.clear_selection();
-                self.typed.move_home();
+                self.typed.step(Field::move_home);
                 Edited::Changed
             }
             KeyCode::Char('e') if control => {
                 self.clear_selection();
-                self.typed.move_end();
+                self.typed.step(Field::move_end);
                 Edited::Changed
             }
             KeyCode::Char('u') if control => {
                 self.clear_selection();
-                self.typed.delete_to_start();
+                self.typed.edit(Field::delete_to_line_start);
                 Edited::Changed
             }
             KeyCode::Char('w') if control => {
                 self.clear_selection();
-                self.typed.delete_prev_word();
+                self.typed.edit(Field::delete_prev_word);
                 Edited::Changed
             }
             KeyCode::Char(c) if shift_or_bare && !c.is_control() => {
                 self.clear_selection();
-                self.typed.insert_char(c);
+                self.typed.edit(|field| field.insert_char(c));
                 Edited::Changed
             }
             _ => Edited::Ignored,
@@ -1111,7 +1056,7 @@ impl Ask {
         self.clear_selection();
         self.confirm_discard = false;
         if !self.turning() {
-            self.typed.insert_str(&plain(text));
+            self.typed.edit(|field| field.insert_str(&plain(text)));
         }
     }
 
@@ -1121,7 +1066,7 @@ impl Ask {
         if self.turning() {
             return;
         }
-        self.typed.insert_dictated(&plain(text));
+        self.typed.edit(|field| field.insert_dictated(&plain(text)));
     }
 
     pub fn prepare_turn(
@@ -1492,15 +1437,15 @@ impl Ask {
             }
             Works::There { on, cwd: None } => format!("~ on {on}"),
         };
-        let layout = self.layout.get_or_insert_default();
-        let body = layout.prepare_body(
+        let tail = Tail::of(
+            self.turn.as_ref(),
             &self.talk,
             &self.typed,
-            self.turn.as_ref(),
             inner,
             body_rows_max,
-            wall,
         );
+        let layout = self.layout.get_or_insert_default();
+        let body = layout.prepare_body(&self.talk, &self.typed, tail, inner, body_rows_max, wall);
         let kept_spinner = body.kept_spinner && inner > 0;
         if room >= footer.len() {
             assert!(
@@ -1516,7 +1461,7 @@ impl Ask {
         );
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
-        let cursor = cursor_placement(buffer, box_area, body, &self.typed, self.turn.is_some());
+        let cursor = cursor_placement(buffer, box_area, body, tail);
         if finish_draw(&mut self.drawn, buffer, box_area, body, footer.len(), spots) {
             #[cfg(test)]
             {
@@ -1554,15 +1499,15 @@ impl Ask {
             return (0, cadence, None);
         };
         let body_rows_max = usize::from(most.saturating_sub(3));
-        let layout = self.layout.get_or_insert_default();
-        let body = layout.prepare_body(
+        let tail = Tail::of(
+            self.turn.as_ref(),
             &self.talk,
             &self.typed,
-            self.turn.as_ref(),
             inner,
             body_rows_max,
-            wall,
         );
+        let layout = self.layout.get_or_insert_default();
+        let body = layout.prepare_body(&self.talk, &self.typed, tail, inner, body_rows_max, wall);
         let kept_spinner = body.kept_spinner;
         let (keys_line, spots) = menu::keyed(inner, hints);
         let footer = [keys_line];
@@ -1578,7 +1523,7 @@ impl Ask {
             .collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
         let placement = cursor
-            .then(|| cursor_placement(buffer, asked, body, &self.typed, self.turn.is_some()))
+            .then(|| cursor_placement(buffer, asked, body, tail))
             .flatten();
         if finish_draw(&mut self.drawn, buffer, asked, body, footer.len(), spots) {
             #[cfg(test)]
@@ -1602,17 +1547,15 @@ fn cursor_placement(
     buffer: &Buffer,
     box_area: Rect,
     body: &BodyCache,
-    typed: &Typed,
-    turning: bool,
+    tail: Tail,
 ) -> Option<crate::cursor::CursorPlacement> {
     let content_area = crate::cursor::box_content(box_area);
-    if !turning && body.prompt_rows > 0 {
-        let (wrapped_row, col) =
-            crate::cursor::wrapped_cursor("› ", typed.as_str(), typed.cursor(), body.key.inner);
-        let visible_prompt_rows = body.prompt_rows.saturating_sub(body.prompt_trimmed);
-        let prompt_start = body.rows.len().saturating_sub(visible_prompt_rows);
-        let row = prompt_start + wrapped_row.saturating_sub(body.prompt_trimmed);
-        return crate::cursor::CursorPlacement::text_input_at(content_area, row, col);
+    if let Tail::Prompt { caret, rows_below } = tail
+        && !body.rows.is_empty()
+    {
+        let rows_from_caret = caret.rows - caret.row - rows_below;
+        let row = body.rows.len().saturating_sub(rows_from_caret);
+        return crate::cursor::CursorPlacement::text_input_at(content_area, row, caret.column);
     }
     crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
 }
@@ -1693,17 +1636,14 @@ fn build_body(
     key: BodyCacheKey,
 ) -> Body {
     if key.rows_max == 0 {
-        return Body {
-            rows: Vec::new(),
-            prompt_rows: 0,
-        };
+        return Body { rows: Vec::new() };
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
     let yours = Style::new().fg(ACCENT);
-    let (tail, prompt_row_count) = match key.tail {
+    let tail = match key.tail {
         BodyTailKey::Turning { harness, frame } => {
             let asked = headless::writer(harness, asks::MODEL);
-            let rows = menu::waiting(&format!("Asking {asked}…"), key.inner, dim, frame)
+            menu::waiting(&format!("Asking {asked}…"), key.inner, dim, frame)
                 .into_iter()
                 .enumerate()
                 .map(|(index, line)| BodyRow {
@@ -1712,14 +1652,12 @@ fn build_body(
                     cut: None,
                     spinner: index == 0,
                 })
-                .collect();
-            (rows, 0)
+                .collect()
         }
-        BodyTailKey::Prompt { .. } => {
-            let after_talk = !talk.is_empty();
-            let rows = prompt_rows(typed.as_str(), after_talk, key.inner, yours);
-            let count = rows.len().saturating_sub(usize::from(after_talk));
-            (rows, count)
+        BodyTailKey::Prompt { rows_below, .. } => {
+            let mut rows = prompt_rows(typed.as_str(), !talk.is_empty(), key.inner, yours);
+            rows.truncate(rows.len() - rows_below);
+            rows
         }
     };
     let talk_rows = cached_talk_rows(
@@ -1741,10 +1679,7 @@ fn build_body(
         expected_len,
         "built ask body combines talk and tail rows"
     );
-    Body {
-        rows,
-        prompt_rows: prompt_row_count,
-    }
+    Body { rows }
 }
 
 fn cached_talk_rows<'a>(
@@ -1816,7 +1751,7 @@ fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec
             spinner: false,
         });
     }
-    let prompt = format!("› {typed}");
+    let prompt = format!("{PROMPT}{typed}");
     for (line, join) in menu::wrap_joined(&prompt, inner, style) {
         rows.push(BodyRow {
             line,
@@ -3759,6 +3694,45 @@ mod tests {
             Keyed::Nothing
         );
         assert_eq!(ask.typed.as_str(), "");
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_character_where_the_prompt_overflows() {
+        let words: Vec<String> = (0..60).map(|at| format!("w{at}")).collect();
+        let text = words.join(" ");
+        let t0 = SystemTime::UNIX_EPOCH;
+        for (talks, height, docked) in [
+            (false, 9, false),
+            (true, 9, false),
+            (true, 12, false),
+            (false, 7, true),
+            (true, 7, true),
+        ] {
+            let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+            if talks {
+                ask.talk.push(Said::Agent("a reply".to_owned()));
+            }
+            ask.paste(&text);
+            let area = Rect::new(0, 0, 40, height);
+            for (at, expected) in text.char_indices().rev() {
+                assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
+                let mut buffer = Buffer::empty(area);
+                let cursor = if docked {
+                    ask.draw_docked(&mut buffer, area, height, "home", &[], true, t0)
+                        .2
+                } else {
+                    ask.draw(&mut buffer, area, Harness::ClaudeCode, t0).1
+                };
+                let cursor = cursor.expect("prompt reports cursor");
+                if expected != ' ' {
+                    assert_eq!(
+                        buffer[cursor.position].symbol(),
+                        expected.to_string(),
+                        "at {at} in {height} rows, docked {docked}, after talk {talks}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
