@@ -651,286 +651,282 @@ let
     ] | flatten
   '';
 
-  check =
-    pkgs.runCommand "lune-ci-cache"
-      {
-        allowedReferences = [ ];
-        nativeBuildInputs = [
-          pkgs.jq
-          pkgs.remarshal
-        ];
-      }
-      (
-        builtins.seq
-          (lib.throwIfNot (sharedParityFailures == [ ]) (lib.concatStringsSep "\n" sharedParityFailures) (
-            builtins.deepSeq allSystemsCiCache null
-          ))
-          ''
-            ${lib.getExe pkgs.bash} -euo pipefail <<'EOF'
-            ci_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/${ciPath}"})"
-            audit_workflow() {
-              jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} -f ${workflowAuditJq}
-            }
-            audit_workflow_cache_writes() {
-              jq -c --arg path "$1" --arg ciPath ${lib.escapeShellArg ciPath} -f ${workflowCacheWritesAuditJq}
-            }
-            audit="$(audit_workflow <<<"$ci_json")"
-            error_count="$(jq -r '.errors | length' <<<"$audit")"
-            if (( error_count > 0 )); then
-              jq -r '.errors[]' <<<"$audit" >&2
+  check = {
+    tools = [
+      pkgs.coreutils
+      pkgs.jq
+      pkgs.remarshal
+    ];
+    text =
+      builtins.seq
+        (lib.throwIfNot (sharedParityFailures == [ ]) (lib.concatStringsSep "\n" sharedParityFailures) (
+          builtins.deepSeq allSystemsCiCache null
+        ))
+        ''
+          ${lib.getExe pkgs.bash} -euo pipefail <<'EOF'
+          ci_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/${ciPath}"})"
+          audit_workflow() {
+            jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} -f ${workflowAuditJq}
+          }
+          audit_workflow_cache_writes() {
+            jq -c --arg path "$1" --arg ciPath ${lib.escapeShellArg ciPath} -f ${workflowCacheWritesAuditJq}
+          }
+          audit="$(audit_workflow <<<"$ci_json")"
+          error_count="$(jq -r '.errors | length' <<<"$audit")"
+          if (( error_count > 0 )); then
+            jq -r '.errors[]' <<<"$audit" >&2
+            exit 1
+          fi
+
+          shopt -s nullglob
+          workflow_files=(${lib.escapeShellArg "${root}/.github/workflows"}/*.yml ${lib.escapeShellArg "${root}/.github/workflows"}/*.yaml)
+          if (( ''${#workflow_files[@]} == 0 )); then
+            echo ".github/workflows: no workflow files found" >&2
+            exit 1
+          fi
+          for workflow_file in "''${workflow_files[@]}"; do
+            rel_path=".github/workflows/$(basename "$workflow_file")"
+            wf_json="$(remarshal -if yaml -of json "$workflow_file")"
+            wf_errors="$(audit_workflow_cache_writes "$rel_path" <<<"$wf_json")"
+            wf_error_count="$(jq -r 'length' <<<"$wf_errors")"
+            if (( wf_error_count > 0 )); then
+              jq -r '.[]' <<<"$wf_errors" >&2
               exit 1
             fi
+          done
 
+          invalid_writes="$(jq '
+            (.jobs.release.steps[] | select(.id == "export-caches").if) += " || true"
+            | (.jobs.release.steps[] | select(.uses // "" | startswith("actions/cache/save")).if) |= sub(" == "; " != ")
+            | (.jobs.release.steps[] | select(.id == "cache-release").with."restore-keys") = "nix-release-v1-"
+            | (.jobs.release.steps[] | select(.id == "tailscale").with.ping) = "garimpo-cache.tail174781.ts.net"
+            | (.jobs.release.steps[] | select(.id == "nix-caches").run) += "\nurls+=(\"https://garimpo-cache.tail174781.ts.net/cache/main\")\n"
+            | (.jobs.release.steps[] | select((.uses // "") | startswith("cachix/install-nix-action@")).with.extra_nix_config) += "\nextra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main\n"
+            | (.jobs.release.steps[] | select(.id == "cache-write-window").env.MAX_SAVES) += 1
+            | .jobs.release.steps += [{
+                name: "Save cargo target",
+                uses: "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+                if: "steps.cache-write-window.outputs.open == \u0027true\u0027",
+                "continue-on-error": true,
+                "timeout-minutes": 1,
+                with: {key: "cargo-target", path: "target"}
+              }]
+            | .jobs.release.steps |= (map(select(.id == "garimpo-probe")) + map(select(.id != "garimpo-probe")))
+          ' <<<"$ci_json" | audit_workflow)"
+          jq -e '
+            any(.errors[]; endswith("cache export must require an open window")) and
+            any(.errors[]; endswith("cache save must require an open window and its restore miss")) and
+            any(.errors[]; contains("save step if must guard on steps.export-caches.outputs.save_inputs")) and
+            any(.errors[]; endswith("restore prefix must match the cache group, version and system")) and
+            any(.errors[]; endswith("tailscale/github-action must not set ping")) and
+            any(.errors[]; endswith("collect-nix-caches must not inject private cache URLs before readiness verification")) and
+            any(.errors[]; endswith("install-nix must not inject private cache URLs before readiness verification")) and
+            any(.errors[]; endswith("job release must probe Garimpo after the Tailscale and macOS DNS steps"))
+          ' <<<"$invalid_writes" >/dev/null
+
+          unprobed="$(jq '
+            .jobs.release.steps |= map(select(.id != "garimpo-probe"))
+          ' <<<"$ci_json" | audit_workflow)"
+          jq -e '
+            any(.errors[]; endswith("job release must probe Garimpo exactly once after joining the tailnet"))
+          ' <<<"$unprobed" >/dev/null
+
+          site_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/.github/workflows/site.yml"})"
+          invalid_site_writes="$(jq '
+            (.jobs.validate.steps[] | select((.uses // "") | startswith("docker/build-push-action@")).with."cache-to") = "type=gha,mode=max"
+          ' <<<"$site_json" | audit_workflow_cache_writes ".github/workflows/site.yml")"
+          jq -e '
+            any(.[]; endswith("docker/build-push-action cache-to type=gha must require github.ref == \u0027refs/heads/main\u0027"))
+          ' <<<"$invalid_site_writes" >/dev/null
+
+          invalid_other_writes="$(audit_workflow_cache_writes ".github/workflows/other.yml" <<'JSON'
+          {"jobs":{"check":{"steps":[{"name":"Save cache","uses":"actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v1","path":"tmp"}},{"name":"Combined cache","uses":"actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v2","path":"tmp2"}}]}}}
+          JSON
+          )"
+          jq -e '
+            length == 2 and
+            any(.[]; contains("check / Save cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027")) and
+            any(.[]; contains("check / Combined cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027"))
+          ' <<<"$invalid_other_writes" >/dev/null
+
+          docker_cache_errors() {
+            jq -cn --arg if "$1" --arg cacheTo "$2" '
+              {jobs: {build: {steps: [{name: "Build", if: $if, uses: "docker/build-push-action@v7", with: {"cache-to": $cacheTo}}]}}}
+            ' | audit_workflow_cache_writes ".github/workflows/other.yml" | jq -r 'length'
+          }
+          main_ref="github.ref == 'refs/heads/main'"
+          gha_cache="type=gha,mode=max"
+          for guard in \
+            "$main_ref" \
+            "\''${{ $main_ref }}" \
+            "always() && $main_ref" \
+            "$main_ref && (github.actor == 'a')"
+          do
+            if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 0 ]]; then
+              echo "cache write audit rejected a main guard: $guard" >&2
+              exit 1
+            fi
+          done
+          for guard in \
+            "" \
+            "github.ref != 'refs/heads/main'" \
+            "$main_ref || always()" \
+            "!(always() && $main_ref && success())" \
+            "\''${{ always() }} && $main_ref" \
+            "\''${{ always() }} && $main_ref && \''${{ success() }}"
+          do
+            if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 1 ]]; then
+              echo "cache write audit accepted a condition that admits other refs: $guard" >&2
+              exit 1
+            fi
+          done
+          for cache_to in \
+            "mode=max,type=gha" \
+            '"type=gha",mode=max' \
+            "\''${{ github.event_name == 'pull_request' && 'type=gha,mode=max' || ''' }}"
+          do
+            if [[ "$(docker_cache_errors "" "$cache_to")" != 1 ]]; then
+              echo "cache write audit missed an unguarded cache-to: $cache_to" >&2
+              exit 1
+            fi
+          done
+          if [[ "$(docker_cache_errors "" "type=registry,ref=ghcr.io/a/b:cache")" != 0 ]]; then
+            echo "cache write audit rejected a registry cache-to" >&2
+            exit 1
+          fi
+
+          mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
+          if (( ''${#hash_patterns[@]} == 0 )); then
+            echo "${ciPath}: no hashFiles(...) patterns extracted from nix cache keys" >&2
+            exit 1
+          fi
+
+          (
+            cd ${lib.escapeShellArg "${root}"}
             shopt -s nullglob
-            workflow_files=(${lib.escapeShellArg "${root}/.github/workflows"}/*.yml ${lib.escapeShellArg "${root}/.github/workflows"}/*.yaml)
-            if (( ''${#workflow_files[@]} == 0 )); then
-              echo ".github/workflows: no workflow files found" >&2
-              exit 1
-            fi
-            for workflow_file in "''${workflow_files[@]}"; do
-              rel_path=".github/workflows/$(basename "$workflow_file")"
-              wf_json="$(remarshal -if yaml -of json "$workflow_file")"
-              wf_errors="$(audit_workflow_cache_writes "$rel_path" <<<"$wf_json")"
-              wf_error_count="$(jq -r 'length' <<<"$wf_errors")"
-              if (( wf_error_count > 0 )); then
-                jq -r '.[]' <<<"$wf_errors" >&2
+            for pattern in "''${hash_patterns[@]}"; do
+              if [[ -z $pattern || $pattern == /* || $pattern == *..* || $pattern == *[[:space:]]* ]]; then
+                echo "${ciPath}: invalid hashFiles(...) pattern: $pattern" >&2
                 exit 1
               fi
-            done
-
-            invalid_writes="$(jq '
-              (.jobs.release.steps[] | select(.id == "export-caches").if) += " || true"
-              | (.jobs.release.steps[] | select(.uses // "" | startswith("actions/cache/save")).if) |= sub(" == "; " != ")
-              | (.jobs.release.steps[] | select(.id == "cache-release").with."restore-keys") = "nix-release-v1-"
-              | (.jobs.release.steps[] | select(.id == "tailscale").with.ping) = "garimpo-cache.tail174781.ts.net"
-              | (.jobs.release.steps[] | select(.id == "nix-caches").run) += "\nurls+=(\"https://garimpo-cache.tail174781.ts.net/cache/main\")\n"
-              | (.jobs.release.steps[] | select((.uses // "") | startswith("cachix/install-nix-action@")).with.extra_nix_config) += "\nextra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main\n"
-              | (.jobs.release.steps[] | select(.id == "cache-write-window").env.MAX_SAVES) += 1
-              | .jobs.release.steps += [{
-                  name: "Save cargo target",
-                  uses: "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
-                  if: "steps.cache-write-window.outputs.open == \u0027true\u0027",
-                  "continue-on-error": true,
-                  "timeout-minutes": 1,
-                  with: {key: "cargo-target", path: "target"}
-                }]
-              | .jobs.release.steps |= (map(select(.id == "garimpo-probe")) + map(select(.id != "garimpo-probe")))
-            ' <<<"$ci_json" | audit_workflow)"
-            jq -e '
-              any(.errors[]; endswith("cache export must require an open window")) and
-              any(.errors[]; endswith("cache save must require an open window and its restore miss")) and
-              any(.errors[]; contains("save step if must guard on steps.export-caches.outputs.save_inputs")) and
-              any(.errors[]; endswith("restore prefix must match the cache group, version and system")) and
-              any(.errors[]; endswith("tailscale/github-action must not set ping")) and
-              any(.errors[]; endswith("collect-nix-caches must not inject private cache URLs before readiness verification")) and
-              any(.errors[]; endswith("install-nix must not inject private cache URLs before readiness verification")) and
-              any(.errors[]; endswith("job release must probe Garimpo after the Tailscale and macOS DNS steps"))
-            ' <<<"$invalid_writes" >/dev/null
-
-            unprobed="$(jq '
-              .jobs.release.steps |= map(select(.id != "garimpo-probe"))
-            ' <<<"$ci_json" | audit_workflow)"
-            jq -e '
-              any(.errors[]; endswith("job release must probe Garimpo exactly once after joining the tailnet"))
-            ' <<<"$unprobed" >/dev/null
-
-            site_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/.github/workflows/site.yml"})"
-            invalid_site_writes="$(jq '
-              (.jobs.validate.steps[] | select((.uses // "") | startswith("docker/build-push-action@")).with."cache-to") = "type=gha,mode=max"
-            ' <<<"$site_json" | audit_workflow_cache_writes ".github/workflows/site.yml")"
-            jq -e '
-              any(.[]; endswith("docker/build-push-action cache-to type=gha must require github.ref == \u0027refs/heads/main\u0027"))
-            ' <<<"$invalid_site_writes" >/dev/null
-
-            invalid_other_writes="$(audit_workflow_cache_writes ".github/workflows/other.yml" <<'JSON'
-            {"jobs":{"check":{"steps":[{"name":"Save cache","uses":"actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v1","path":"tmp"}},{"name":"Combined cache","uses":"actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v2","path":"tmp2"}}]}}}
-            JSON
-            )"
-            jq -e '
-              length == 2 and
-              any(.[]; contains("check / Save cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027")) and
-              any(.[]; contains("check / Combined cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027"))
-            ' <<<"$invalid_other_writes" >/dev/null
-
-            docker_cache_errors() {
-              jq -cn --arg if "$1" --arg cacheTo "$2" '
-                {jobs: {build: {steps: [{name: "Build", if: $if, uses: "docker/build-push-action@v7", with: {"cache-to": $cacheTo}}]}}}
-              ' | audit_workflow_cache_writes ".github/workflows/other.yml" | jq -r 'length'
-            }
-            main_ref="github.ref == 'refs/heads/main'"
-            gha_cache="type=gha,mode=max"
-            for guard in \
-              "$main_ref" \
-              "\''${{ $main_ref }}" \
-              "always() && $main_ref" \
-              "$main_ref && (github.actor == 'a')"
-            do
-              if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 0 ]]; then
-                echo "cache write audit rejected a main guard: $guard" >&2
+              matches=($pattern)
+              if (( ''${#matches[@]} == 0 )); then
+                echo "${ciPath}: hashFiles(...) pattern matches no files that nix/ci-cache.nix is given: $pattern" >&2
                 exit 1
               fi
-            done
-            for guard in \
-              "" \
-              "github.ref != 'refs/heads/main'" \
-              "$main_ref || always()" \
-              "!(always() && $main_ref && success())" \
-              "\''${{ always() }} && $main_ref" \
-              "\''${{ always() }} && $main_ref && \''${{ success() }}"
-            do
-              if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 1 ]]; then
-                echo "cache write audit accepted a condition that admits other refs: $guard" >&2
-                exit 1
-              fi
-            done
-            for cache_to in \
-              "mode=max,type=gha" \
-              '"type=gha",mode=max' \
-              "\''${{ github.event_name == 'pull_request' && 'type=gha,mode=max' || ''' }}"
-            do
-              if [[ "$(docker_cache_errors "" "$cache_to")" != 1 ]]; then
-                echo "cache write audit missed an unguarded cache-to: $cache_to" >&2
-                exit 1
-              fi
-            done
-            if [[ "$(docker_cache_errors "" "type=registry,ref=ghcr.io/a/b:cache")" != 0 ]]; then
-              echo "cache write audit rejected a registry cache-to" >&2
-              exit 1
-            fi
-
-            mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
-            if (( ''${#hash_patterns[@]} == 0 )); then
-              echo "${ciPath}: no hashFiles(...) patterns extracted from nix cache keys" >&2
-              exit 1
-            fi
-
-            (
-              cd ${lib.escapeShellArg "${root}"}
-              shopt -s nullglob
-              for pattern in "''${hash_patterns[@]}"; do
-                if [[ -z $pattern || $pattern == /* || $pattern == *..* || $pattern == *[[:space:]]* ]]; then
-                  echo "${ciPath}: invalid hashFiles(...) pattern: $pattern" >&2
+              for matched in "''${matches[@]}"; do
+                if [[ ! -f $matched ]]; then
+                  echo "${ciPath}: hashFiles(...) pattern $pattern matched non-file $matched" >&2
                   exit 1
                 fi
-                matches=($pattern)
-                if (( ''${#matches[@]} == 0 )); then
-                  echo "${ciPath}: hashFiles(...) pattern matches no files: $pattern" >&2
-                  exit 1
-                fi
-                for matched in "''${matches[@]}"; do
-                  if [[ ! -f $matched ]]; then
-                    echo "${ciPath}: hashFiles(...) pattern $pattern matched non-file $matched" >&2
-                    exit 1
-                  fi
-                done
               done
-            )
+            done
+          )
 
-            runner_temp="$(mktemp -d)"
-            fake_bin="$(mktemp -d)"
-            trap 'rm -rf -- "$runner_temp" "$fake_bin"' EXIT
-            export RUNNER_TEMP="$runner_temp"
-            export GITHUB_OUTPUT="$runner_temp/github-output"
-            : > "$GITHUB_OUTPUT"
+          runner_temp="$(mktemp -d)"
+          fake_bin="$(mktemp -d)"
+          trap 'rm -rf -- "$runner_temp" "$fake_bin"' EXIT
+          export RUNNER_TEMP="$runner_temp"
+          export GITHUB_OUTPUT="$runner_temp/github-output"
+          : > "$GITHUB_OUTPUT"
 
-            if ${lib.getExe export} --group unknown 2>/dev/null; then
-              exit 1
-            fi
-            if ${lib.getExe export} 2>/dev/null; then
-              exit 1
-            fi
-            if ${lib.getExe export} --group release --target-dir "$RUNNER_TEMP/nix-cache-release" 2>/dev/null; then
-              exit 1
-            fi
-            if ${lib.getExe export} --group release --output-key save_release 2>/dev/null; then
-              exit 1
-            fi
-            if ${lib.getExe export} --group release --group release 2>/dev/null; then
-              exit 1
-            fi
-            if ${lib.getExe export} --group release --from-substituter https://cache.example/cache/main 2>/dev/null; then
-              exit 1
-            fi
-            if ${lib.getExe export} --group release --substitute 2>/dev/null; then
-              exit 1
-            fi
+          if ${lib.getExe export} --group unknown 2>/dev/null; then
+            exit 1
+          fi
+          if ${lib.getExe export} 2>/dev/null; then
+            exit 1
+          fi
+          if ${lib.getExe export} --group release --target-dir "$RUNNER_TEMP/nix-cache-release" 2>/dev/null; then
+            exit 1
+          fi
+          if ${lib.getExe export} --group release --output-key save_release 2>/dev/null; then
+            exit 1
+          fi
+          if ${lib.getExe export} --group release --group release 2>/dev/null; then
+            exit 1
+          fi
+          if ${lib.getExe export} --group release --from-substituter https://cache.example/cache/main 2>/dev/null; then
+            exit 1
+          fi
+          if ${lib.getExe export} --group release --substitute 2>/dev/null; then
+            exit 1
+          fi
 
-            skip_out="$(${lib.getExe sampleExport} --group missing)"
-            [[ $skip_out == *"skipping missing"* ]]
-            [[ ! -s $GITHUB_OUTPUT ]]
-            [[ ! -e $RUNNER_TEMP/nix-cache-missing ]]
+          skip_out="$(${lib.getExe sampleExport} --group missing)"
+          [[ $skip_out == *"skipping missing"* ]]
+          [[ ! -s $GITHUB_OUTPUT ]]
+          [[ ! -e $RUNNER_TEMP/nix-cache-missing ]]
 
-            cat > "$fake_bin/nix" <<'NIX'
-            #!${lib.getExe pkgs.bash}
-            set -euo pipefail
-            case "''${1:-}" in
-              copy)
-                shift
-                if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
-                  url="$3"
-                  shift 3
-                  target_path="''${url#file://}"
-                  target_path="''${target_path%%\?*}"
-                  mkdir -p "$target_path"
-                  if [[ ''${FAKE_NIX_OMIT_INFO:-0} != 1 ]]; then
-                    printf 'StoreDir: /nix/store\n' > "$target_path/nix-cache-info"
-                  fi
-                  if [[ ''${FAKE_NIX_OMIT_NARINFO:-0} != 1 ]]; then
-                    for store_path in "$@"; do
-                      base="''${store_path#/nix/store/}"
-                      hash="''${base%%-*}"
-                      printf 'StorePath: %s\n' "$store_path" > "$target_path/$hash.narinfo"
-                    done
-                  fi
-                  exit 0
+          cat > "$fake_bin/nix" <<'NIX'
+          #!${lib.getExe pkgs.bash}
+          set -euo pipefail
+          case "''${1:-}" in
+            copy)
+              shift
+              if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
+                url="$3"
+                shift 3
+                target_path="''${url#file://}"
+                target_path="''${target_path%%\?*}"
+                mkdir -p "$target_path"
+                if [[ ''${FAKE_NIX_OMIT_INFO:-0} != 1 ]]; then
+                  printf 'StoreDir: /nix/store\n' > "$target_path/nix-cache-info"
                 fi
-                exit 1
-                ;;
-              *)
-                exit 1
-                ;;
-            esac
-            NIX
-            chmod 0700 "$fake_bin/nix"
-
-            export PATH="$fake_bin:$PATH"
-            sample_base="${pkgs.coreutils.outPath}"
-            sample_base="''${sample_base#/nix/store/}"
-            sample_hash="''${sample_base%%-*}"
-
-            ${lib.getExe sampleExport} --group sample
-            [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
-            [[ -f $RUNNER_TEMP/nix-cache-sample/nix-cache-info ]]
-            [[ -f $RUNNER_TEMP/nix-cache-sample/$sample_hash.narinfo ]]
-            shopt -s nullglob
-            leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
-            (( ''${#leftovers[@]} == 0 ))
-
-            : > "$GITHUB_OUTPUT"
-            partial_out="$(${lib.getExe sampleExport} --group partial)"
-            [[ $partial_out == *"skipping partial (1 of 2 "* ]]
-            [[ ! -s $GITHUB_OUTPUT ]]
-
-            rm -rf -- "$RUNNER_TEMP/nix-cache-sample"
-            : > "$GITHUB_OUTPUT"
-            if FAKE_NIX_OMIT_INFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
+                if [[ ''${FAKE_NIX_OMIT_NARINFO:-0} != 1 ]]; then
+                  for store_path in "$@"; do
+                    base="''${store_path#/nix/store/}"
+                    hash="''${base%%-*}"
+                    printf 'StorePath: %s\n' "$store_path" > "$target_path/$hash.narinfo"
+                  done
+                fi
+                exit 0
+              fi
               exit 1
-            fi
-            [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
-            leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
-            (( ''${#leftovers[@]} == 0 ))
-
-            : > "$GITHUB_OUTPUT"
-            if FAKE_NIX_OMIT_NARINFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
+              ;;
+            *)
               exit 1
-            fi
-            [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
-            leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
-            (( ''${#leftovers[@]} == 0 ))
-            EOF
-            touch "$out"
-          ''
-      );
+              ;;
+          esac
+          NIX
+          chmod 0700 "$fake_bin/nix"
+
+          export PATH="$fake_bin:$PATH"
+          sample_base="${pkgs.coreutils.outPath}"
+          sample_base="''${sample_base#/nix/store/}"
+          sample_hash="''${sample_base%%-*}"
+
+          ${lib.getExe sampleExport} --group sample
+          [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
+          [[ -f $RUNNER_TEMP/nix-cache-sample/nix-cache-info ]]
+          [[ -f $RUNNER_TEMP/nix-cache-sample/$sample_hash.narinfo ]]
+          shopt -s nullglob
+          leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
+          (( ''${#leftovers[@]} == 0 ))
+
+          : > "$GITHUB_OUTPUT"
+          partial_out="$(${lib.getExe sampleExport} --group partial)"
+          [[ $partial_out == *"skipping partial (1 of 2 "* ]]
+          [[ ! -s $GITHUB_OUTPUT ]]
+
+          rm -rf -- "$RUNNER_TEMP/nix-cache-sample"
+          : > "$GITHUB_OUTPUT"
+          if FAKE_NIX_OMIT_INFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
+            exit 1
+          fi
+          [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
+          leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
+          (( ''${#leftovers[@]} == 0 ))
+
+          : > "$GITHUB_OUTPUT"
+          if FAKE_NIX_OMIT_NARINFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
+            exit 1
+          fi
+          [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
+          leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
+          (( ''${#leftovers[@]} == 0 ))
+          EOF
+        '';
+  };
 in
 {
   inherit

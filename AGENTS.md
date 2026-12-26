@@ -56,9 +56,11 @@ nix build -L -f nix/garimpo.nix smoke && ./result/bin/check-garimpo-images
 
 ## Repository Lint Rules
 
-- Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
-- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`, and `install.sh` with `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
-- Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
+`nix build -L .#checks.x86_64-linux.lint` runs every check that only reads files, side by side: `advisories`, `cached`, `ci-cache`, `code-markdown`, `comments`, `deadnix`, `deny`, `fmt-nix`, `fmt-proto`, `fmt-rust`, `ios-inputs`, `nextest-cleanup`, `profiles`, `release-eval`, `site`, `statix`, `swift`, `tla`, `typescript` and `workflows`. They all run even if one fails, and the last line of the log names the ones that failed. `nix build -L .#checks.x86_64-linux.lint.<name>` runs one alone. Add a new check of this kind to `nix/lint.nix`, with only the files it reads as its `src`.
+
+- Run `nix build .#checks.x86_64-linux.lint.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
+- Run `nix build .#checks.x86_64-linux.lint.workflows` to validate workflow files with `actionlint` and `shellcheck`, and `install.sh` with `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
+- Run `nix build .#checks.x86_64-linux.lint.comments` to verify comment and script rules enforced by `nix/comments.nix`.
 
 ## Platform Validation
 
@@ -73,7 +75,7 @@ No pull request check builds the daemon for macOS or runs the iOS tests, and no 
 
 ## `lune-comments` Guardrails
 
-`dev lint` and CI (`nix build .#checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:
+`dev lint` and CI (`nix build .#checks.x86_64-linux.lint.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:
 
 - **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including workflow `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
 - **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected, except the root `install.sh`, which must run without Nix. Other shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.

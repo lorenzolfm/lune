@@ -36,6 +36,15 @@ let
     "*.webp"
     "*.woff2"
   ];
+  skips =
+    name:
+    lib.any (
+      pattern:
+      if lib.hasPrefix "*" pattern then
+        lib.hasSuffix (lib.removePrefix "*" pattern) name
+      else
+        name == pattern
+    ) skipped;
   suppression = "ast-grep" + "-ignore";
   runBlock = {
     kind = "block_node";
@@ -97,6 +106,7 @@ let
 in
 pkgs.writeShellApplication {
   name = "lune-comments";
+  passthru.reads = name: !(skips name);
   runtimeInputs = [
     pkgs.ast-grep
     pkgs.coreutils

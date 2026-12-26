@@ -163,7 +163,8 @@ let
   cleanupInMemory = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
     cleanup_shm_tmpdir || [ "$tested" -ne 0 ] || tested=1
   '';
-  cleanupCheck = pkgs.runCommand "lune-nextest-cleanup" { allowedReferences = [ ]; } ''
+  cleanupCheck.tools = [ pkgs.coreutils ];
+  cleanupCheck.text = ''
     ${bash} -euo pipefail <<'EOF'
     ${mkCleanupFn {
       chmodBin = "true";
@@ -285,7 +286,6 @@ let
     fi
     [ ! -e "$work/other" ]
     EOF
-    touch "$out"
   '';
 in
 pkgs.writeShellApplication {
