@@ -9,7 +9,7 @@ Enter the Nix shell (`nix develop`) or invoke `dev` recipes directly:
 | Command | What it checks |
 | --- | --- |
 | `dev fmt --check` | Rust (`cargo fmt --all --check`), Nix (`nixfmt --check`), and Proto (`buf format --diff --exit-code proto`). Run `dev fmt` to apply formatting. |
-| `dev lint` | `statix`, `deadnix`, `lune-comments`, Cargo profile parity, iOS input filter paths, embedded Markdown CI parity, Swift (`swift-format` / `swiftlint`), TypeScript extensions, workflows (`actionlint` / `shellcheck`), site checks, and `buf breaking` against `origin/main` (`dev lint --breaking` runs `buf breaking` alone). |
+| `dev lint` | `statix`, `deadnix`, `lune-comments`, Cargo profile parity, the paths in `ci.toml`, embedded Markdown CI parity, Swift (`swift-format` / `swiftlint`), TypeScript extensions, workflows (`actionlint` / `shellcheck`), site checks, and `buf breaking` against `origin/main` (`dev lint --breaking` runs `buf breaking` alone). |
 | `dev clippy` | `cargo clippy --locked` across Linux and macOS targets, default and `--no-default-features`, dev and release daemon profiles, with `-D warnings`. |
 | `dev deny` | `cargo deny --locked check` over `Cargo.lock` (advisories, bans, licenses, sources). |
 | `dev test` | Workspace tests on `cargo-nextest` (with leak checks for `lune-mux`) followed by doctests. Use `dev test -P quick` to skip slow tests while iterating. |
@@ -56,7 +56,7 @@ nix build -L -f nix/garimpo.nix smoke && ./result/bin/check-garimpo-images
 
 ## Repository Lint Rules
 
-`nix build -L .#checks.x86_64-linux.lint` runs every check that only reads files, side by side: `advisories`, `cached`, `ci-cache`, `code-markdown`, `comments`, `deadnix`, `deny`, `fmt-nix`, `fmt-proto`, `fmt-rust`, `ios-inputs`, `nextest-cleanup`, `profiles`, `release-eval`, `site`, `statix`, `swift`, `tla`, `typescript` and `workflows`. They all run even if one fails, and the last line of the log names the ones that failed. `nix build -L .#checks.x86_64-linux.lint.<name>` runs one alone. Add a new check of this kind to `nix/lint.nix`, with only the files it reads as its `src`.
+`nix build -L .#checks.x86_64-linux.lint` runs every check that only reads files, side by side: `advisories`, `cached`, `ci-cache`, `ci-paths`, `code-markdown`, `comments`, `deadnix`, `deny`, `fmt-nix`, `fmt-proto`, `fmt-rust`, `nextest-cleanup`, `profiles`, `release-eval`, `site`, `statix`, `swift`, `tla`, `typescript` and `workflows`. They all run even if one fails, and the last line of the log names the ones that failed. `nix build -L .#checks.x86_64-linux.lint.<name>` runs one alone. Add a new check of this kind to `nix/lint.nix`, with only the files it reads as its `src`.
 
 - Run `nix build .#checks.x86_64-linux.lint.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
 - Run `nix build .#checks.x86_64-linux.lint.workflows` to validate workflow files with `actionlint` and `shellcheck`, and `install.sh` with `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
@@ -68,10 +68,11 @@ Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux`.
 
 No pull request check builds the daemon for macOS or runs the iOS tests, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 
-- Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds the `cargo-tests-*` checks: `cargo-tests-1` and `cargo-tests-2` each run half of the tests from one shared build, which also runs the doctests, and `cargo-tests-voiceless` runs the `lune` library's tests without default features. On macOS `cargo-tests-1` runs all of them, as the Mac builds one derivation at a time.
+- Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds two checks: `cargo-tests` runs every test, and its build runs the doctests, while `cargo-tests-voiceless` runs the `lune` library's tests without default features.
 - Run `dev ios` on macOS to verify the iOS simulator build locally.
 - Run `dev ci` to inspect `garimpo / all`, and on `main` the release build too.
-- `when.paths` of the `ios` step in `ci.toml` lists what the app is built from. `nix/ios-inputs.nix` takes the crates from the Cargo manifests and holds the other inputs. `dev lint` and the `ios-inputs` check name each path to add to or remove from `ci.toml`. Add a new input that isn't a crate to both files by hand.
+- `when.paths` of the `ios` step in `ci.toml` lists what the app is built from. `nix/ios-inputs.nix` takes the crates from the Cargo manifests and holds the other inputs. `dev lint` and the `ci-paths` lint name each path to add to or remove from `ci.toml`. Add a new input that isn't a crate to both files by hand.
+- `ci-paths` checks the paths of the `breaking` step the same way, against `nix/ci-paths.nix`.
 
 ## `lune-comments` Guardrails
 

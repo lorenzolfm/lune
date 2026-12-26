@@ -9,7 +9,7 @@ in
 {
   name = "lint";
   usage = "[--breaking [BASE]]";
-  help = "statix, deadnix, no comments, matching dev and release crate profiles, that the iOS input filter names files that exist, embedded Markdown CI parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
+  help = "statix, deadnix, no comments, matching dev and release crate profiles, that the paths in ci.toml are the ones each check reads, embedded Markdown CI parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
   tools = [
     pkgs.buf
     pkgs.coreutils
@@ -54,11 +54,11 @@ in
       }
     }
 
-    ios_inputs() {
+    ci_paths() {
       local failures
       failures="$(
         nix eval --impure --raw --expr \
-          'builtins.concatStringsSep "\n" (import ${../../ios-inputs.nix} { root = /. + builtins.getEnv "PWD"; }).errors'
+          'let root = /. + builtins.getEnv "PWD"; in builtins.concatStringsSep "\n" (import ${../../ci-paths.nix} { inherit root; iosInputs = import ${../../ios-inputs.nix} { inherit root; }; })'
       )" || return 1
       [ -z "$failures" ] || {
         printf '%s\n' "$failures" >&2
@@ -127,7 +127,7 @@ in
           xargs -0 deadnix --fail || status=1
         comments || status=1
         profiles || status=1
-        ios_inputs || status=1
+        ci_paths || status=1
         code_markdown || status=1
         git ls-files -z --cached --others --exclude-standard '*.swift' |
           xargs -0 -r swift-check || status=1

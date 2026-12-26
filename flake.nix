@@ -221,6 +221,14 @@
             ./Cargo.lock
           ];
 
+          testFolders = pkgs.lib.fileset.unions (
+            pkgs.lib.concatMap (dir: [
+              (pkgs.lib.fileset.maybeMissing (./crates + "/${dir}/examples"))
+              (pkgs.lib.fileset.maybeMissing (./crates + "/${dir}/tests"))
+            ]) crateDirs
+          );
+          programFiles = pkgs.lib.fileset.difference cargoFiles testFolders;
+
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = cargoFiles;
@@ -231,6 +239,22 @@
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
               ./clippy.toml
+            ];
+          };
+
+          programLintSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              programFiles
+              ./clippy.toml
+            ];
+          };
+
+          voicelessSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              programFiles
+              ./.config/nextest.toml
             ];
           };
 
@@ -553,27 +577,26 @@
                 done
               '';
 
-          testThreadsPerCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else 4;
-          testThreadsUncappedMax = 23 / testThreadsPerCore;
+          testArgsFor =
+            source:
+            checksArgs
+            // {
+              src = source;
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+              disallowedRequisites = [
+                toolchain
+                cargoVendorDir
+                source
+                pkgs.protobuf
+                pkgs.cmake
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
 
-          testArgs = checksArgs // {
-            src = testSrc;
-            doCheck = false;
-            doInstallCargoArtifacts = false;
-            disallowedRequisites = [
-              toolchain
-              cargoVendorDir
-              src
-              testSrc
-              pkgs.protobuf
-              pkgs.cmake
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
-
-            LUNE_BUILT = "1";
-            NEXTEST_SHOW_PROGRESS = "counter";
-            NEXTEST_DOUBLE_SPAWN = "0";
-          };
+              LUNE_BUILT = "1";
+              NEXTEST_SHOW_PROGRESS = "counter";
+              NEXTEST_DOUBLE_SPAWN = "0";
+            };
 
           testPath = ''
             export PATH="${localToolchain}/bin:${pkgs.lib.makeBinPath testTools}:$PATH"
@@ -586,23 +609,29 @@
             fi
           '';
 
-          setTestThreads = ''
-            case "''${NIX_BUILD_CORES:-}" in
-              "" | *[!0-9]* | 0*)
-                echo "lune-tests: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
-                exit 1
-                ;;
-              [1-${toString testThreadsUncappedMax}])
-                test_threads=$((NIX_BUILD_CORES * ${toString testThreadsPerCore}))
-                ;;
-              *)
-                test_threads=24
-                ;;
-            esac
-          '';
+          testThreadsMax = 24;
+          setTestThreads =
+            threadsPerCore:
+            let
+              perCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else threadsPerCore;
+            in
+            ''
+              case "''${NIX_BUILD_CORES:-}" in
+                "" | *[!0-9]* | 0*)
+                  echo "lune-tests: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
+                  exit 1
+                  ;;
+                [1-${toString ((testThreadsMax - 1) / perCore)}])
+                  test_threads=$((NIX_BUILD_CORES * ${toString perCore}))
+                  ;;
+                *)
+                  test_threads=${toString testThreadsMax}
+                  ;;
+              esac
+            '';
 
           testBuild = craneLib.mkCargoDerivation (
-            testArgs
+            testArgsFor testSrc
             // {
               pnameSuffix = "-test-build";
               cargoArtifacts = checksDeps;
@@ -624,34 +653,29 @@
             }
           );
 
-          testPartsCount = if pkgs.stdenv.hostPlatform.isDarwin then 1 else 2;
+          tested = craneLib.mkCargoDerivation (
+            testArgsFor testSrc
+            // {
+              pnameSuffix = "-tested";
+              cargoArtifacts = null;
 
-          testedPart =
-            part:
-            craneLib.mkCargoDerivation (
-              testArgs
-              // {
-                pnameSuffix = "-tested-${toString part}-of-${toString testPartsCount}";
-                cargoArtifacts = null;
-
-                buildPhaseCargoCommand = ''
-                  ${setTestThreads}
-                  ${testPath}
-                  ${pkgs.lib.getExe nextest} --built "${testBuild}" --profile ci \
-                    --partition "slice:${toString part}/${toString testPartsCount}" --test-threads "$test_threads"
-                '';
-              }
-            );
+              buildPhaseCargoCommand = ''
+                ${setTestThreads 8}
+                ${testPath}
+                ${pkgs.lib.getExe nextest} --built "${testBuild}" --profile ci --test-threads "$test_threads"
+              '';
+            }
+          );
 
           testedVoiceless = craneLib.mkCargoDerivation (
-            testArgs
+            testArgsFor voicelessSrc
             // {
               pnameSuffix = "-tested-voiceless";
               cargoArtifacts = voicelessDeps;
 
               buildPhaseCargoCommand = ''
                 ${requireChecksProfile}
-                ${setTestThreads}
+                ${setTestThreads 4}
                 ${testPath}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   -p lune --lib --no-default-features --test-threads "$test_threads"
@@ -659,16 +683,10 @@
             }
           );
 
-          testChecks =
-            pkgs.lib.listToAttrs (
-              pkgs.lib.genList (index: {
-                name = "cargo-tests-${toString (index + 1)}";
-                value = testedPart (index + 1);
-              }) testPartsCount
-            )
-            // {
-              cargo-tests-voiceless = testedVoiceless;
-            };
+          testChecks = {
+            cargo-tests = tested;
+            cargo-tests-voiceless = testedVoiceless;
+          };
 
           tests = pkgs.linkFarm "lune-tests" testChecks;
 
@@ -769,7 +787,7 @@
           clippyReleaseArgs = {
             pname = "luned-release-clippy";
             inherit version cargoVendorDir;
-            src = lintSrc;
+            src = programLintSrc;
             strictDeps = true;
 
             CARGO_PROFILE = "release";
@@ -803,7 +821,7 @@
           clippyCrossReleaseArgs = {
             pname = "luned-cross-release-clippy";
             inherit version cargoVendorDir;
-            src = lintSrc;
+            src = programLintSrc;
             strictDeps = true;
 
             CARGO_PROFILE = "release";
@@ -965,15 +983,23 @@
             check: next: nixpkgs.lib.throwIfNot check.ok check.message next
           ) rawCachedPaths cachedChecksList;
 
-          withoutReadme = pkgs.lib.fileset.toSource {
+          withoutDocs = pkgs.lib.fileset.toSource {
             root = ./.;
-            fileset = pkgs.lib.fileset.difference ./. ./README.md;
+            fileset = pkgs.lib.fileset.difference ./. (
+              pkgs.lib.fileset.unions [
+                ./AGENTS.md
+                ./README.md
+                ./docs
+                ./ios
+                ./site
+              ]
+            );
           };
-          otherCommit = (import "${withoutReadme}/flake.nix").outputs (
+          otherCommit = (import "${withoutDocs}/flake.nix").outputs (
             inputs
             // {
               self = {
-                outPath = withoutReadme;
+                outPath = withoutDocs;
                 rev = "0000000000000000000000000000000000000000";
                 lastModified = self.lastModified + 1;
               };
@@ -989,8 +1015,15 @@
               if package.compiled.drvPath == other.compiled.drvPath && package.drvPath != other.drvPath then
                 null
               else
-                "changing README.md and the commit time must change only luned packaging, not what is compiled for ${target}"
+                "changing the docs and the commit time must change only luned packaging, not what is compiled for ${target}"
             ) systems
+            ++ map (
+              name:
+              if cachedChecks.${name}.drvPath == otherCommit.checks.${system}.${name}.drvPath then
+                null
+              else
+                "changing only the docs, the site or the iOS app must not run ${name} again"
+            ) (builtins.attrNames cachedChecks)
           );
 
           lint = import ./nix/lint.nix {
@@ -1009,8 +1042,11 @@
             nextestCheck = nextest.check;
             evaluated = {
               cached = map (check: check.message) (builtins.filter (check: !check.ok) cachedChecksList);
+              ci-paths = import ./nix/ci-paths.nix {
+                root = ./.;
+                iosInputs = import ./nix/ios-inputs.nix { root = ./.; };
+              };
               code-markdown = codeMarkdownFailures;
-              ios-inputs = (import ./nix/ios-inputs.nix { root = ./.; }).errors;
               profiles = profileFailuresOfBuilds;
               release-eval = releaseEvalFailures;
             };

@@ -3,6 +3,15 @@ systems = ["x86_64-linux"]
 
 [[steps]]
 name = "breaking"
+when.paths = [
+  "proto/**",
+  "crates/protocol/src/level.rs",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "nix/dev/default.nix",
+  "nix/dev/commands/lint.nix",
+]
 command = ["nix", "run", "--inputs-from", ".", "nixpkgs#bashNonInteractive", "--", "-euc", '''
 if [ -z "${GARIMPO_BASE_SHA:-}" ]; then
   echo "Skipping protocol comparison because GARIMPO_BASE_SHA is unset or empty."
