@@ -531,6 +531,7 @@ actions! {
     FlowsSection,
     ReviewsSection,
     OrchestratorsSection,
+    InboxSection,
     ToggleMotion,
     TalkOpen,
     TalkNew,
@@ -1715,6 +1716,12 @@ impl Action {
                 'o',
                 "Orchestrators section",
                 &["sidebar", "tab", "main", "projects", "agents"],
+            ),
+            Action::InboxSection => sub(
+                Domain::Layout,
+                'i',
+                "Inbox section",
+                &["sidebar", "tab", "waiting", "needs", "finished", "feed"],
             ),
             Action::ToggleMotion => sub(
                 Domain::Layout,

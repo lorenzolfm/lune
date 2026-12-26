@@ -46,6 +46,7 @@ mod home;
 mod host;
 mod icons;
 mod images;
+mod inbox;
 mod indicators;
 mod input;
 mod issue;

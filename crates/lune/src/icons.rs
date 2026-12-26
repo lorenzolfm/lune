@@ -32,6 +32,8 @@ pub const FLOWS: &str = "\u{f0e8}";
 
 pub const REVIEWS: &str = "\u{f06e}";
 
+pub const INBOX: &str = "\u{f01c}";
+
 pub const PROJECT: &str = "\u{f07c}";
 
 pub const PROJECT_FOLDED: &str = "\u{f07b}";
@@ -61,7 +63,7 @@ pub const MEMORY: &str = "\u{efc5}";
 pub const DISK: &str = "\u{f0a0}";
 
 #[cfg(test)]
-const ROWS: [&str; 17] = [
+const ROWS: [&str; 18] = [
     PROJECT,
     PROJECT_FOLDED,
     WORKTREE,
@@ -76,6 +78,7 @@ const ROWS: [&str; 17] = [
     BOARD,
     WELCOME,
     ORCHESTRATOR,
+    INBOX,
     CPU,
     MEMORY,
     DISK,
