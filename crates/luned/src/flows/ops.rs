@@ -2099,10 +2099,6 @@ pub fn push_if_ahead_replacing(
     })
 }
 
-pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<GitOid, String> {
-    push_force_with_lease_replacing(dir, expected_head, None, false).map(|checkout| checkout.head)
-}
-
 pub fn push_force_with_lease_replacing(
     dir: &Dir,
     expected_head: &GitOid,
@@ -6282,7 +6278,12 @@ mod tests {
             panic!("a fast-forwarded branch rebases cleanly");
         };
         assert_ne!(new_head, bot_head);
-        assert_eq!(push_force_with_lease(&dir, &new_head).unwrap(), new_head);
+        assert_eq!(
+            push_force_with_lease_replacing(&dir, &new_head, None, false)
+                .unwrap()
+                .head,
+            new_head
+        );
         assert_eq!(peers.remote_feat(), new_head);
     }
 
@@ -6295,7 +6296,12 @@ mod tests {
         let RebaseOutcome::Clean { new_head } = run_rebase_checked(&dir, None).unwrap() else {
             panic!("a fast-forwarded branch rebases cleanly");
         };
-        assert_eq!(push_force_with_lease(&dir, &new_head).unwrap(), new_head);
+        assert_eq!(
+            push_force_with_lease_replacing(&dir, &new_head, None, false)
+                .unwrap()
+                .head,
+            new_head
+        );
         assert_eq!(peers.remote_feat(), new_head);
         let files = files_at_head(&dir);
         assert!(files.contains("bot.txt"), "{files}");
