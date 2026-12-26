@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
-use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, Subfolder, held_by_folder};
+use lune_domain::projects::{
+    BARE, CloneRoot, Dir, GIT, Holders, ProjectName, Subfolder, held_by_folder,
+};
 use lune_protocol::github::{
     GitHubIssuePage, GitHubOwner, GitHubPullPage, ISSUE_PREFIX, IssueNumber, IssuePage,
     NameWithOwner, PULL_PREFIX, PullNumber, PullPage, WorkNumber,
@@ -934,11 +936,38 @@ pub(crate) fn any_on_github(listed: &str) -> bool {
 }
 
 pub(crate) fn remotes(dir: &Dir) -> Result<Option<String>, String> {
-    match remotes_in(dir) {
+    remotes_result(dir, remotes_in(dir))
+}
+
+pub(crate) fn remotes_within(dir: &Dir, deadline: Instant) -> Result<Option<String>, String> {
+    if !may_hold_git_repository(dir.as_path()) {
+        return Ok(None);
+    }
+    remotes_result(
+        dir,
+        remote_keys_in_within(dir, r"^remote\..*\.url$", Some(deadline)),
+    )
+}
+
+fn remotes_result(dir: &Dir, remotes: Remotes) -> Result<Option<String>, String> {
+    match remotes {
         Remotes::Listed(listed) | Remotes::InBare(listed) => Ok(Some(listed)),
         Remotes::Unlisted => Ok(None),
         Remotes::Unsaid(why) => Err(format!("git did not say the remotes of {dir}: {why}")),
     }
+}
+
+fn may_hold_git_repository(path: &Path) -> bool {
+    let resolved = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    resolved.ancestors().any(|ancestor| {
+        fs::symlink_metadata(ancestor.join(GIT)).is_ok()
+            || ancestor.join(BARE).is_dir()
+            || (ancestor.join("HEAD").is_file() && ancestor.join("config").is_file())
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1945,9 +1974,9 @@ pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
     r"^(remote\..*\.url|include(if\..*)?\.path|extensions\.worktreeconfig)$";
 
 pub(crate) fn repository_config(dir: &Dir) -> Remotes {
-    read_remotes(dir, |mut git| {
+    read_remotes(dir, None, |mut git, limit| {
         git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
-        match Remotes::of(git.run(ANSWER)) {
+        match Remotes::of(git.run(limit)) {
             Remotes::Listed(text)
                 if !text
                     .split_terminator('\0')
@@ -1961,23 +1990,58 @@ pub(crate) fn repository_config(dir: &Dir) -> Remotes {
 }
 
 fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
-    read_remotes(dir, |mut git| {
+    remote_keys_in_within(dir, keys, None)
+}
+
+fn remote_keys_in_within(dir: &Dir, keys: &'static str, deadline: Option<Instant>) -> Remotes {
+    read_remotes(dir, deadline, |mut git, limit| {
         git.args(["--get-regexp", keys]);
-        Remotes::of(git.run(ANSWER))
+        Remotes::of(git.run(limit))
     })
 }
 
-fn read_remotes(dir: &Dir, listed: impl Fn(Git) -> Remotes) -> Remotes {
-    match listed(Git::at(dir, "config")) {
-        Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
-            Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
-                Remotes::Listed(listed) => Remotes::InBare(listed),
-                said => said,
-            },
-            Common::Of(_) | Common::NoRepository | Common::Gone | Common::Unsaid(_) => {
-                Remotes::Unlisted
+fn answer_limit(deadline: Option<Instant>) -> Option<Duration> {
+    match deadline {
+        None => Some(ANSWER),
+        Some(until) => {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                None
+            } else {
+                Some(left.min(ANSWER))
             }
-        },
+        }
+    }
+}
+
+fn read_remotes(
+    dir: &Dir,
+    deadline: Option<Instant>,
+    listed: impl Fn(Git, Duration) -> Remotes,
+) -> Remotes {
+    let Some(limit) = answer_limit(deadline) else {
+        return Remotes::Unsaid("it did not answer in time".to_owned());
+    };
+    match listed(Git::at(dir, "config"), limit) {
+        Remotes::Unlisted if dir.as_path().is_dir() => {
+            let Some(common_limit) = answer_limit(deadline) else {
+                return Remotes::Unsaid("it did not answer in time".to_owned());
+            };
+            match git::common_within(dir, common_limit) {
+                Common::BareUnread(bare) => {
+                    let Some(bare_limit) = answer_limit(deadline) else {
+                        return Remotes::Unsaid("it did not answer in time".to_owned());
+                    };
+                    match listed(Git::of(&bare, "config"), bare_limit) {
+                        Remotes::Listed(listed) => Remotes::InBare(listed),
+                        said => said,
+                    }
+                }
+                Common::Of(_) | Common::NoRepository | Common::Gone | Common::Unsaid(_) => {
+                    Remotes::Unlisted
+                }
+            }
+        }
         said => said,
     }
 }
@@ -4553,6 +4617,110 @@ mod tests {
         assert_eq!(Remotes::of(Ok(Ran::Stuck)), stuck);
         let unrun = Remotes::of(Err(io::Error::from(io::ErrorKind::NotFound)));
         assert!(matches!(unrun, Remotes::Unsaid(_)), "{unrun:?}");
+    }
+
+    #[test]
+    fn remotes_within_prefilters_non_git_dirs_and_matches_remotes_for_all_git_layouts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = |name: &str| scratch.path().join(name);
+        let as_dir = |path: &Path| directory(path.to_str().unwrap());
+        let url = "git@github.com:o/n.git";
+
+        let standard = dir("standard");
+        assert!(git(scratch.path(), &["init", "-q", "standard"]).is_some());
+        assert!(git(&standard, &["remote", "add", "origin", url]).is_some());
+        assert!(git(&standard, &["config", "user.email", "t@example.com"]).is_some());
+        assert!(git(&standard, &["config", "user.name", "Test"]).is_some());
+        assert!(git(&standard, &["commit", "-q", "--allow-empty", "-m", "init"]).is_some());
+
+        let nested = standard.join("nested/sub");
+        fs::create_dir_all(&nested).unwrap();
+
+        let worktree = dir("worktree");
+        assert!(
+            git(
+                &standard,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "wt",
+                    worktree.to_str().unwrap()
+                ]
+            )
+            .is_some()
+        );
+        assert!(worktree.join(GIT).is_file());
+
+        let bare_repo = dir("bare.git");
+        assert!(git(scratch.path(), &["init", "-q", "--bare", "bare.git"]).is_some());
+        assert!(git(&bare_repo, &["remote", "add", "origin", url]).is_some());
+
+        let bare_container = dir("bare-container");
+        fs::create_dir(&bare_container).unwrap();
+        let container_bare = bare_container.join(BARE);
+        assert!(git(&bare_container, &["init", "-q", "--bare", BARE]).is_some());
+        assert!(git(&container_bare, &["remote", "add", "origin", url]).is_some());
+        fs::write(bare_container.join(GIT), format!("gitdir: ./{BARE}\n")).unwrap();
+
+        let bare_only = dir("bare-only");
+        fs::create_dir(&bare_only).unwrap();
+        assert!(git(&bare_only, &["init", "-q", "--bare", BARE]).is_some());
+
+        let plain = dir("plain");
+        fs::create_dir(&plain).unwrap();
+        let gone = dir("gone");
+
+        assert!(!may_hold_git_repository(&plain));
+        assert!(!may_hold_git_repository(&gone));
+        for git_path in [
+            &standard,
+            &nested,
+            &worktree,
+            &bare_repo,
+            &bare_container,
+            &bare_only,
+        ] {
+            assert!(may_hold_git_repository(git_path), "{}", git_path.display());
+        }
+
+        let future = Instant::now() + Duration::from_secs(30);
+        for path in [
+            &standard,
+            &nested,
+            &worktree,
+            &bare_repo,
+            &bare_container,
+            &bare_only,
+            &plain,
+            &gone,
+        ] {
+            let parsed = as_dir(path);
+            assert_eq!(
+                remotes_within(&parsed, future),
+                remotes(&parsed),
+                "{}",
+                path.display()
+            );
+        }
+
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        assert_eq!(remotes_within(&as_dir(&plain), expired), Ok(None));
+        assert_eq!(remotes_within(&as_dir(&gone), expired), Ok(None));
+        let stopped = remotes_within(&as_dir(&standard), expired).unwrap_err();
+        assert!(stopped.contains("did not answer in time"), "{stopped}");
+
+        assert_eq!(answer_limit(None), Some(ANSWER));
+        assert_eq!(answer_limit(Some(expired)), None);
+        assert_eq!(
+            answer_limit(Some(Instant::now() + ANSWER + Duration::from_secs(60))),
+            Some(ANSWER)
+        );
+        let short = answer_limit(Some(Instant::now() + Duration::from_millis(500))).unwrap();
+        assert!(short <= Duration::from_millis(500));
     }
 
     #[test]
