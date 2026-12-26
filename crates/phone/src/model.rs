@@ -4433,6 +4433,7 @@ mod tests {
             start_after: (id == 1).then(|| api::FlowDependency {
                 target: "#7".to_owned(),
                 worktree: None,
+                pr_url: None,
             }),
             land_after: (id == 1).then(|| api::FlowDependency {
                 target: "#8".to_owned(),
@@ -4491,6 +4492,7 @@ mod tests {
                 start_after: Some(api::FlowDependency {
                     target: "#7".to_owned(),
                     worktree: None,
+                    pr_url: None,
                 }),
                 ..paused(1)
             };
