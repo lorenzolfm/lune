@@ -2335,6 +2335,7 @@ pub struct WorktreeStatus {
     pub upstream: Option<Divergence>,
     pub files: Vec<WorktreeFile>,
     pub in_progress: Option<Operation>,
+    pub head_message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2486,15 +2487,27 @@ fn parse_divergence(ab: &[u8]) -> Option<Divergence> {
     })
 }
 
+fn status_header<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    status_records(raw).find_map(|record| record.strip_prefix(name))
+}
+
+fn parse_head_oid(raw: &[u8]) -> Result<Option<GitOid>, String> {
+    let oid =
+        status_header(raw, b"# branch.oid ").ok_or_else(|| "it named no head commit".to_owned())?;
+    if oid == b"(initial)" {
+        return Ok(None);
+    }
+    GitOid::parse(&String::from_utf8_lossy(oid)).map(Some)
+}
+
 fn parse_branch(raw: &[u8]) -> Result<Option<BranchStatus>, String> {
-    let header = |name: &[u8]| status_records(raw).find_map(|record| record.strip_prefix(name));
-    let head = header(b"# branch.head ")
+    let head = status_header(raw, b"# branch.head ")
         .filter(|head| !head.is_empty())
         .ok_or_else(|| "it named no branch head".to_owned())?;
     if HEADS_WITH_NO_BRANCH.contains(&head) {
         return Ok(None);
     }
-    let upstream = header(b"# branch.ab ")
+    let upstream = status_header(raw, b"# branch.ab ")
         .map(|ab| parse_divergence(ab).ok_or_else(|| unread_record(ab)))
         .transpose()?;
     Ok(Some(BranchStatus {
@@ -2503,8 +2516,18 @@ fn parse_branch(raw: &[u8]) -> Result<Option<BranchStatus>, String> {
     }))
 }
 
-fn parse_branch_and_files(raw: &[u8]) -> Result<(Option<BranchStatus>, Vec<WorktreeFile>), String> {
-    Ok((parse_branch(raw)?, parse_files(raw)?))
+struct HeadAndFiles {
+    commit: Option<GitOid>,
+    branch: Option<BranchStatus>,
+    files: Vec<WorktreeFile>,
+}
+
+fn parse_head_and_files(raw: &[u8]) -> Result<HeadAndFiles, String> {
+    Ok(HeadAndFiles {
+        commit: parse_head_oid(raw)?,
+        branch: parse_branch(raw)?,
+        files: parse_files(raw)?,
+    })
 }
 
 fn read_status<T>(
@@ -2536,11 +2559,45 @@ fn status_files(dir: &Dir, untracked: &'static str) -> Result<Vec<WorktreeFile>,
     read_status(dir, &[untracked], parse_files)
 }
 
+const HEAD_MESSAGE_BYTES_MAX: u64 = 64 * 1024;
+
+fn whole_commit_message(dir: &Dir, commit: &GitOid) -> Result<Option<String>, String> {
+    let mut git = Git::at(dir, "log");
+    git.args([
+        "-1",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%B",
+    ]);
+    let (ran, cut_bytes) = git
+        .named([commit.as_str()])
+        .run_prefix(LIMIT, HEAD_MESSAGE_BYTES_MAX)
+        .map_err(|error| format!("git log in {dir} could not be run: {error}"))?;
+    let stdout = ran
+        .answer()
+        .map_err(|why| format!("git log in {dir}: {why}"))?;
+    if cut_bytes > 0 {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(stdout)
+        .ok()
+        .map(|message| message.trim_end_matches(['\r', '\n']).to_owned())
+        .filter(|message| !message.is_empty()))
+}
+
 pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
-    let (checked_out, files) = read_status(dir, &["--branch", "-unormal"], parse_branch_and_files)?;
-    let (branch, upstream) = match checked_out {
+    let HeadAndFiles {
+        commit,
+        branch,
+        files,
+    } = read_status(dir, &["--branch", "-unormal"], parse_head_and_files)?;
+    let (branch, upstream) = match branch {
         Some(BranchStatus { name, upstream }) => (Some(name), upstream),
         None => (None, None),
+    };
+    let head_message = match commit {
+        Some(commit) => whole_commit_message(dir, &commit)?,
+        None => None,
     };
     Ok(WorktreeStatus {
         branch,
@@ -2550,6 +2607,7 @@ pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
         upstream,
         files,
         in_progress: in_progress_operation(dir)?,
+        head_message,
     })
 }
 
@@ -2683,14 +2741,28 @@ fn draft_patch(
     Ok(String::from_utf8_lossy(&patch).into_owned())
 }
 
-pub fn diff_for_commit_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
-    let head = commit_oid(dir, "HEAD")?;
-    let tree = [head.as_ref().map_or(EMPTY_TREE, GitOid::as_str)];
+fn staged_or_changed_since(
+    dir: &Dir,
+    base: Option<&GitOid>,
+    bytes_max: u64,
+) -> Result<String, String> {
+    let tree = [base.map_or(EMPTY_TREE, GitOid::as_str)];
     let staged = draft_patch(dir, "diff-index", &["--cached"], &tree, bytes_max)?;
     if !staged.is_empty() {
         return Ok(staged);
     }
     draft_patch(dir, "diff-index", &[], &tree, bytes_max)
+}
+
+pub fn diff_for_commit_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
+    staged_or_changed_since(dir, commit_oid(dir, "HEAD")?.as_ref(), bytes_max)
+}
+
+pub fn diff_for_amend_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
+    let head =
+        commit_oid(dir, "HEAD")?.ok_or_else(|| format!("HEAD in {dir} has no commit to amend"))?;
+    let parent = commit_oid(dir, &format!("{head}~1"))?;
+    staged_or_changed_since(dir, parent.as_ref(), bytes_max)
 }
 
 pub fn diff_for_pr_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
@@ -14687,7 +14759,15 @@ mod tests {
         }
         raw.extend_from_slice(b"? raw/\xffbytes.txt\0");
 
-        let (branch, files) = super::parse_branch_and_files(&raw).unwrap();
+        let super::HeadAndFiles {
+            commit,
+            branch,
+            files,
+        } = super::parse_head_and_files(&raw).unwrap();
+        assert_eq!(
+            commit.as_ref().map(super::GitOid::as_str),
+            Some(old.as_str())
+        );
         assert_eq!(
             branch,
             Some(super::BranchStatus {
@@ -14729,11 +14809,19 @@ mod tests {
             "# branch.head main\x001 M. N... 100644 100644 100644 1111 a.rs\0",
             "# branch.head main\x002 R. N... 100644 100644 100644 1111 2222 R100 b.rs\0a.rs\0",
         ] {
+            let unread = format!("# branch.oid (initial)\0{unread}");
             assert!(
-                super::parse_branch_and_files(unread.as_bytes()).is_err(),
+                super::parse_head_and_files(unread.as_bytes()).is_err(),
                 "{unread:?}"
             );
         }
+        let on_main = |oid: &str| {
+            let raw = format!("{oid}# branch.head main\0");
+            super::parse_head_and_files(raw.as_bytes()).map(|read| read.commit)
+        };
+        assert_eq!(on_main("# branch.oid (initial)\0"), Ok(None));
+        assert!(on_main("").is_err());
+        assert!(on_main("# branch.oid 1111\0").is_err());
     }
 
     #[test]

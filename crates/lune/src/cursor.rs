@@ -178,6 +178,11 @@ impl<B: EditBuffer> Field<B> {
     }
 
     #[must_use]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.as_str().is_empty()
     }
