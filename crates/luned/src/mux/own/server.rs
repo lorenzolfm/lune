@@ -1681,7 +1681,7 @@ impl Terminals {
                     Unchanged::InDoubt(_) => {
                         let id = key.id;
                         let called = Failure::Called(said);
-                        Err(Failure::Own(format!(
+                        Err(Failure::InDoubt(format!(
                             "{called}, and terminal {id} may close still"
                         )))
                     }

@@ -15,6 +15,7 @@ pub use own::OwnMade;
 #[derive(Debug)]
 pub enum Failure {
     Own(String),
+    InDoubt(String),
     Called(own::server::Reply),
     Unread(String),
 }
@@ -22,7 +23,7 @@ pub enum Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Failure::Own(why) | Failure::Unread(why) => f.write_str(why),
+            Failure::Own(why) | Failure::InDoubt(why) | Failure::Unread(why) => f.write_str(why),
             Failure::Called(said) => write!(f, "lune-mux: {said}"),
         }
     }

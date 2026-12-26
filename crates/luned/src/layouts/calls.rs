@@ -16,8 +16,8 @@ use super::{Command, tag, tagged};
 use crate::config_file::{self, ConfigStamp};
 use crate::log;
 use crate::mcp::{EphemeralFile, McpRegistry, ProjectName};
-use crate::mux::Runs;
 use crate::mux::own::server::Terminals;
+use crate::mux::{Failure, Runs};
 use crate::shells::Shell;
 
 pub const CALLS_MAX: usize = 64;
@@ -132,8 +132,14 @@ pub enum Answer {
     Closed(CloseCall, Result<bool, Unclosed>),
     Shut(ShutCall, Closed),
     Reaped(ReapCall, Result<(), String>),
-    Slept(SleepCall, Result<(), String>),
+    Slept(SleepCall, Slept),
     Tags(TagsCall, Result<Vec<(Tag, TerminalKey)>, String>),
+}
+
+pub enum Slept {
+    Stopped,
+    Refused(String),
+    InDoubt(String),
 }
 
 pub enum Unclosed {
@@ -610,7 +616,11 @@ fn answer(id: CallId, call: Call, mcp_cache: &mut McpCache) -> Answer {
             Answer::Reaped(ReapCall(id), reaped)
         }
         Call::Sleep(key) => {
-            let slept = Terminals.closed(key).map_err(|failure| failure.to_string());
+            let slept = match Terminals.closed(key) {
+                Ok(()) => Slept::Stopped,
+                Err(Failure::InDoubt(why)) => Slept::InDoubt(why),
+                Err(failure) => Slept::Refused(failure.to_string()),
+            };
             Answer::Slept(SleepCall(id), slept)
         }
         Call::Tags => {
