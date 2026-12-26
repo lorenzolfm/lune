@@ -10,6 +10,7 @@ use luned::ack::{
     AckKind, CheckedWorktree, InspectedAck, Inspection, MovedHead, NOTE_BYTES_MAX, NoteBuffer,
     ReviewLink, Submission, Unposted, format_body, is_allowed_note_char, short_sha,
 };
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -21,7 +22,7 @@ use crate::cursor::{Field, drawn};
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
-use crate::menu::{self, Hint};
+use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR};
@@ -505,29 +506,30 @@ impl Ack {
         };
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> Keyed {
         let bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         let control = key.modifiers == KeyModifiers::CONTROL;
+        let pane_key = PaneKey::of(key, shortcuts);
         if key.code == KeyCode::Char('c') && control {
             return Keyed::Close;
         }
         match &mut self.stage {
             Stage::Checking | Stage::Posting(_) => {
-                if key.code == KeyCode::Esc && bare {
+                if pane_key == PaneKey::Bare(KeyCode::Esc) {
                     Keyed::Close
                 } else {
                     Keyed::Nothing
                 }
             }
             Stage::Failed(_) => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) && bare {
+                if matches!(pane_key, PaneKey::Bare(KeyCode::Esc | KeyCode::Enter)) {
                     Keyed::Close
                 } else {
                     Keyed::Nothing
                 }
             }
-            Stage::HeadMoved(moved) => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => {
+            Stage::HeadMoved(moved) => match pane_key {
+                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
                     let moved = moved.clone();
                     self.stage = Stage::Compose {
                         draft: Draft::with_prefill(
@@ -539,7 +541,7 @@ impl Ack {
                     };
                     Keyed::Nothing
                 }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc if bare => Keyed::Close,
+                PaneKey::Shortcut('n' | 'N') | PaneKey::Bare(KeyCode::Esc) => Keyed::Close,
                 _ => Keyed::Nothing,
             },
             Stage::Compose {
@@ -603,12 +605,12 @@ impl Ack {
             }
             Stage::Posted {
                 review_url, yanked, ..
-            } => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => {
+            } => match pane_key {
+                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
                     *yanked = true;
                     Keyed::Yank(review_url.url().to_owned())
                 }
-                KeyCode::Enter | KeyCode::Esc if bare => Keyed::Close,
+                PaneKey::Bare(KeyCode::Enter | KeyCode::Esc) => Keyed::Close,
                 _ => Keyed::Nothing,
             },
         }
@@ -634,6 +636,7 @@ impl Ack {
         buffer: &mut Buffer,
         over: Rect,
         wall: SystemTime,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
@@ -697,7 +700,13 @@ impl Ack {
                 ));
                 append_fitted(&mut lines, header, body, content_room);
                 (
-                    vec![(Hint::Char('y'), "Continue"), (Hint::Esc, "Cancel")],
+                    vec![
+                        (
+                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                            "Continue",
+                        ),
+                        (Hint::Esc, "Cancel"),
+                    ],
                     false,
                 )
             }
@@ -802,7 +811,13 @@ impl Ack {
                 }
                 append_fitted(&mut lines, header, body, content_room);
                 (
-                    vec![(Hint::Char('y'), "Yank link"), (Hint::Esc, "Close")],
+                    vec![
+                        (
+                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                            "Yank link",
+                        ),
+                        (Hint::Esc, "Close"),
+                    ],
                     false,
                 )
             }
@@ -904,7 +919,12 @@ mod tests {
     fn render(ack: &Ack) -> String {
         let area = Rect::new(0, 0, 90, 24);
         let mut buffer = Buffer::empty(area);
-        let _ = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let _ = ack.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -927,15 +947,30 @@ mod tests {
         assert!(screen.contains(&format!("ACK {SHA_A}")), "{screen}");
         assert!(!screen.contains("reviewed one commit"), "{screen}");
 
-        assert_eq!(ack.key(&key(KeyCode::Tab)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(&key(KeyCode::Tab), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         for ch in "read diff".chars() {
-            assert_eq!(ack.key(&key(KeyCode::Char(ch))), Keyed::Nothing);
+            assert_eq!(
+                ack.key(
+                    &key(KeyCode::Char(ch)),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
         }
         let screen = render(&ack);
         assert!(screen.contains("read diff"), "{screen}");
         assert!(screen.contains(&format!("utACK {SHA_A}")), "{screen}");
 
-        assert_eq!(ack.key(&key(KeyCode::Enter)), Keyed::Post);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Post
+        );
         let submitting = ack.start_post().expect("starts post");
         assert_eq!(submitting.kind(), AckKind::UtAck);
         assert_eq!(
@@ -959,13 +994,31 @@ mod tests {
         );
         assert!(screen.contains(short_sha(&remote)), "{screen}");
 
-        assert_eq!(ack.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         assert!(ack.start_post().is_none());
 
-        assert_eq!(ack.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('y')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let screen = render(&ack);
         assert!(screen.contains(&format!("ACK {SHA_B}")), "{screen}");
-        assert_eq!(ack.key(&key(KeyCode::Enter)), Keyed::Post);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Post
+        );
         let submitting = ack.start_post().expect("starts post after confirmation");
         assert_eq!(submitting.submission.body(), format!("ACK {SHA_B}"));
     }
@@ -982,12 +1035,18 @@ mod tests {
         let screen = render(&ack);
         assert!(screen.contains(review_url), "{screen}");
         assert_eq!(
-            ack.key(&key(KeyCode::Char('y'))),
+            ack.key(
+                &key(KeyCode::Char('y')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Yank(review_url.to_owned())
         );
         let screen = render(&ack);
         assert!(screen.contains("Link yanked"), "{screen}");
-        assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            ack.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -998,12 +1057,23 @@ mod tests {
         let area = Rect::new(0, 0, 90, 24);
         let column = |ack: &Ack| {
             let mut buffer = Buffer::empty(area);
-            let (_, cursor) = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let (_, cursor) = ack.draw(
+                &mut buffer,
+                area,
+                SystemTime::UNIX_EPOCH,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             cursor.expect("a note takes typing").position.x
         };
         let empty = column(&ack);
         for (count, typed) in (1..).zip("ok ".chars()) {
-            assert_eq!(ack.key(&key(KeyCode::Char(typed))), Keyed::Nothing);
+            assert_eq!(
+                ack.key(
+                    &key(KeyCode::Char(typed)),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
             assert_eq!(column(&ack), empty + count);
         }
     }
@@ -1014,10 +1084,34 @@ mod tests {
         let sha = GitOid::parse(SHA_A).unwrap();
         assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
 
-        assert_eq!(ack.key(&key(KeyCode::Char('\x1b'))), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Char('o'))), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Char('\0'))), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Char('k'))), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('\x1b')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('o')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('\0')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('k')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         ack.paste("\r\nline\x07 2\rline 3");
 
         let screen = render(&ack);
@@ -1028,17 +1122,30 @@ mod tests {
         assert!(!screen.contains("line 3_"), "{screen}");
         let area = Rect::new(0, 0, 90, 24);
         let mut before_buf = Buffer::empty(area);
-        let (_, before_cursor) = ack.draw(&mut before_buf, area, SystemTime::UNIX_EPOCH);
+        let (_, before_cursor) = ack.draw(
+            &mut before_buf,
+            area,
+            SystemTime::UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let before_cursor = before_cursor.expect("typing note reports hardware cursor");
         assert_eq!(before_cursor.role, crate::cursor::CursorRole::TextInput);
         assert_eq!(
-            ack.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            ack.key(
+                &KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         let after_newline = render(&ack);
         assert!(!after_newline.contains("│ _"), "{after_newline}");
         let mut after_buf = Buffer::empty(area);
-        let (_, after_cursor) = ack.draw(&mut after_buf, area, SystemTime::UNIX_EPOCH);
+        let (_, after_cursor) = ack.draw(
+            &mut after_buf,
+            area,
+            SystemTime::UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let after_cursor = after_cursor.expect("trailing newline reports hardware cursor");
         assert_eq!(after_cursor.role, crate::cursor::CursorRole::TextInput);
         let row_at = |y: u16| -> String {
@@ -1088,7 +1195,12 @@ mod tests {
 
         let area = Rect::new(0, 0, 90, 10);
         let mut buffer = Buffer::empty(area);
-        let _ = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let _ = ack.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let screen: String = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -1110,58 +1222,126 @@ mod tests {
         assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
 
         for ch in "café".chars() {
-            assert_eq!(ack.key(&key(KeyCode::Char(ch))), Keyed::Nothing);
+            assert_eq!(
+                ack.key(
+                    &key(KeyCode::Char(ch)),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
         }
         assert_eq!(
-            ack.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            ack.key(
+                &KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         for ch in "second".chars() {
-            assert_eq!(ack.key(&key(KeyCode::Char(ch))), Keyed::Nothing);
+            assert_eq!(
+                ack.key(
+                    &key(KeyCode::Char(ch)),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
         }
 
         let area = Rect::new(0, 0, 90, 24);
         let cursor_at = |ack: &Ack| {
             let mut buffer = Buffer::empty(area);
-            let (_, cursor) = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let (_, cursor) = ack.draw(
+                &mut buffer,
+                area,
+                SystemTime::UNIX_EPOCH,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             cursor.expect("compose reports hardware cursor")
         };
         let line2_end = cursor_at(&ack);
 
-        assert_eq!(ack.key(&key(KeyCode::Left)), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let line2_mid = cursor_at(&ack);
         assert_eq!(line2_mid.position.y, line2_end.position.y);
         assert_eq!(line2_mid.position.x, line2_end.position.x - 2);
 
-        assert_eq!(ack.key(&key(KeyCode::Up)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(&key(KeyCode::Up), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         let line1_cursor = cursor_at(&ack);
         assert_eq!(line1_cursor.position.y, line2_end.position.y - 1);
 
         ack.paste(" ok");
-        assert_eq!(ack.key(&key(KeyCode::Home)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Home),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let line1_home = cursor_at(&ack);
         assert_eq!(line1_home.position.y, line1_cursor.position.y);
         assert!(line1_home.position.x < line1_cursor.position.x);
 
-        assert_eq!(ack.key(&key(KeyCode::Delete)), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Down)), Keyed::Nothing);
         assert_eq!(
-            ack.key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            ack.key(
+                &key(KeyCode::Delete),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(
-            ack.key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            ack.key(
+                &key(KeyCode::Down),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
-        assert_eq!(ack.key(&key(KeyCode::Char('2'))), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('2')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let Stage::Compose { draft, .. } = &ack.stage else {
             panic!("expected Stage::Compose");
         };
         assert_eq!(draft.note.as_str(), "afé ok\n2");
 
         assert_eq!(
-            ack.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            ack.key(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         let Stage::Compose { draft, .. } = &ack.stage else {
@@ -1180,9 +1360,20 @@ mod tests {
         ack.paste(&text);
         let area = Rect::new(0, 0, 90, 24);
         for (at, expected) in text.char_indices().rev() {
-            assert_eq!(ack.key(&key(KeyCode::Left)), Keyed::Nothing);
+            assert_eq!(
+                ack.key(
+                    &key(KeyCode::Left),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
             let mut buffer = Buffer::empty(area);
-            let (_, cursor) = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let (_, cursor) = ack.draw(
+                &mut buffer,
+                area,
+                SystemTime::UNIX_EPOCH,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             let cursor = cursor.expect("compose reports hardware cursor");
             let expected = match expected {
                 '\n' => continue,
@@ -1205,12 +1396,30 @@ mod tests {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
         assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
-        assert_eq!(ack.key(&key(KeyCode::Char('x'))), Keyed::Nothing);
-        assert_eq!(ack.key(&held), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Nothing);
-        assert_eq!(ack.key(&held), Keyed::Nothing);
         assert_eq!(
-            ack.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)),
+            ack.key(
+                &key(KeyCode::Char('x')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(&held, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(&held, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(
+                &KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
     }
@@ -1220,34 +1429,134 @@ mod tests {
         let (mut empty, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
         assert!(empty.inspected(Ok(CheckedWorktree::Matched(sha.clone())), None));
-        assert_eq!(empty.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            empty.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
 
         let (mut ack, _) = Ack::new(AckId::of(2), Machine::Local, page(), dir());
         assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha.clone())), None));
-        assert_eq!(ack.key(&key(KeyCode::Char('x'))), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Char('x')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         let armed = render(&ack);
         assert!(
             armed.contains("Press again to discard"),
             "footer hint should ask for second Esc:\n{armed}"
         );
 
-        assert_eq!(ack.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(
+            ack.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let disarmed = render(&ack);
         assert!(
             !disarmed.contains("Press again to discard"),
             "another key disarms confirmation:\n{disarmed}"
         );
 
-        assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Nothing);
-        assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            ack.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ack.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
 
         let (mut ctrl_c, _) = Ack::new(AckId::of(3), Machine::Local, page(), dir());
         assert!(ctrl_c.inspected(Ok(CheckedWorktree::Matched(sha)), None));
-        assert_eq!(ctrl_c.key(&key(KeyCode::Char('x'))), Keyed::Nothing);
         assert_eq!(
-            ctrl_c.key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ctrl_c.key(
+                &key(KeyCode::Char('x')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ctrl_c.key(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
+        );
+    }
+
+    #[test]
+    fn ack_respects_single_key_shortcuts_and_preserves_compose_typing() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let render_in = |ack: &Ack, mode| {
+            let area = Rect::new(0, 0, 90, 20);
+            let mut buffer = Buffer::empty(area);
+            let _ = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, mode);
+            let mut text = String::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    text.push_str(buffer[(x, y)].symbol());
+                }
+                text.push('\n');
+            }
+            text
+        };
+
+        let sha_a = GitOid::parse(SHA_A).unwrap();
+        let sha_b = GitOid::parse(SHA_B).unwrap();
+        let moved_head = MovedHead::compare(sha_b.clone(), sha_a.clone()).unwrap_err();
+        let (mut moved, _) = Ack::new(AckId::of(10), Machine::Local, page(), dir());
+        assert!(moved.inspected(Ok(CheckedWorktree::Moved(moved_head)), None));
+        assert_eq!(
+            moved.key(&key(KeyCode::Char('y')), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            moved.key(&key(KeyCode::Char('n')), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(moved.key(&key(KeyCode::Char('y')), Alt), Keyed::Nothing);
+        assert!(render_in(&moved, Alt).contains("<Alt y>"));
+        assert!(render_in(&moved, Disabled).contains("<Ctrl y>"));
+        assert_eq!(
+            moved.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                Disabled
+            ),
+            Keyed::Nothing
+        );
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(moved.key(&key(KeyCode::Char('y')), mode), Keyed::Nothing);
+        }
+        assert!(render_in(&moved, Disabled).contains("yyy"));
+
+        let (mut posted, _) = Ack::new(AckId::of(11), Machine::Local, page(), dir());
+        assert!(posted.inspected(Ok(CheckedWorktree::Matched(sha_a)), None));
+        assert_eq!(posted.key(&key(KeyCode::Enter), Disabled), Keyed::Post);
+        let _ = posted.start_post().unwrap();
+        let url = "https://github.com/owner/repo/pull/42#pullrequestreview-77";
+        posted.posted(Ok(ReviewLink::parse_for_pull(url, &page()).unwrap()));
+        assert!(render_in(&posted, Alt).contains("<Alt y>"));
+        assert!(render_in(&posted, Disabled).contains("<Ctrl y>"));
+        assert_eq!(
+            posted.key(&key(KeyCode::Char('y')), Disabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            posted.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                Disabled
+            ),
+            Keyed::Yank(url.to_owned())
         );
     }
 }

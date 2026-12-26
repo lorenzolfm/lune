@@ -14,6 +14,7 @@ use luned::issues::{
     self, Creation, DraftIssue, Filed, Filing, ListedRemotes, NonEmptyRemotes, OnGitHub, Remote,
     Unfiled,
 };
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -25,7 +26,7 @@ use crate::cursor::Field;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
-use crate::menu::{self, Hint};
+use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::review_findings::ReviewSource;
@@ -879,16 +880,17 @@ impl Issue {
         }
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> Keyed {
         let bare = key.modifiers.is_empty();
         let shift_or_bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         let control = key.modifiers == KeyModifiers::CONTROL;
+        let pane_key = PaneKey::of(key, shortcuts);
         if key.code == KeyCode::Char('c') && control {
             return Keyed::Close;
         }
         match &mut self.stage {
             Stage::Listing { .. } | Stage::Nowhere(_) => {
-                if key.code == KeyCode::Esc && shift_or_bare {
+                if pane_key == PaneKey::Bare(KeyCode::Esc) {
                     return Keyed::Close;
                 }
                 Keyed::Nothing
@@ -897,19 +899,21 @@ impl Issue {
                 let Found { remotes, step, .. } = found.as_mut();
                 match step {
                     FoundStep::Picking => {
-                        if key.code == KeyCode::Esc && shift_or_bare {
+                        if pane_key == PaneKey::Bare(KeyCode::Esc) {
                             return Keyed::Close;
                         }
                         let mut picked = false;
-                        match key.code {
-                            KeyCode::Up | KeyCode::Char('k') if shift_or_bare => remotes.step_up(),
-                            KeyCode::Char('p') if control => remotes.step_up(),
-                            KeyCode::Down | KeyCode::Char('j') if shift_or_bare => {
+                        match pane_key {
+                            PaneKey::Bare(KeyCode::Up)
+                            | PaneKey::Shortcut('k')
+                            | PaneKey::Ctrl('p') => remotes.step_up(),
+                            PaneKey::Bare(KeyCode::Down)
+                            | PaneKey::Shortcut('j')
+                            | PaneKey::Ctrl('n') => {
                                 remotes.step_down();
                             }
-                            KeyCode::Char('n') if control => remotes.step_down(),
-                            KeyCode::Enter if shift_or_bare => picked = true,
-                            KeyCode::Char(digit @ '1'..='9') if shift_or_bare => {
+                            PaneKey::Bare(KeyCode::Enter) => picked = true,
+                            PaneKey::Shortcut(digit @ '1'..='9') => {
                                 let number = digit
                                     .to_digit(10)
                                     .and_then(|digit| usize::try_from(digit).ok());
@@ -984,26 +988,26 @@ impl Issue {
                         Keyed::Nothing
                     }
                     FoundStep::Review(review) => {
-                        if key.code == KeyCode::Esc && shift_or_bare {
+                        if pane_key == PaneKey::Bare(KeyCode::Esc) {
                             *step = FoundStep::typing(None);
                             return Keyed::Nothing;
                         }
-                        if key.code == KeyCode::Enter && shift_or_bare {
+                        if pane_key == PaneKey::Bare(KeyCode::Enter) {
                             return Keyed::File;
                         }
-                        handle_review_scroll_key(review, key, shift_or_bare, control);
+                        handle_review_scroll_key(review, pane_key);
                         Keyed::Nothing
                     }
                 }
             }
             Stage::FollowUp(modal) => {
-                if key.code == KeyCode::Esc && shift_or_bare {
+                if pane_key == PaneKey::Bare(KeyCode::Esc) {
                     return Keyed::Close;
                 }
-                if key.code == KeyCode::Enter && shift_or_bare {
+                if pane_key == PaneKey::Bare(KeyCode::Enter) {
                     return Keyed::File;
                 }
-                handle_review_scroll_key(&mut modal.review, key, shift_or_bare, control);
+                handle_review_scroll_key(&mut modal.review, pane_key);
                 Keyed::Nothing
             }
         }
@@ -1353,22 +1357,24 @@ impl Issue {
     }
 }
 
-fn handle_review_scroll_key(review: &mut ReviewState, key: &KeyEvent, bare: bool, control: bool) {
+fn handle_review_scroll_key(review: &mut ReviewState, pane_key: PaneKey) {
     let half_page = review.half_page_lines();
     let page = review.page_lines();
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') if bare => review.scroll_up(1),
-        KeyCode::Char('p') if control => review.scroll_up(1),
-        KeyCode::Down | KeyCode::Char('j') if bare => review.scroll_down(1),
-        KeyCode::Char('n') if control => review.scroll_down(1),
-        KeyCode::PageUp if bare => review.scroll_up(page),
-        KeyCode::PageDown if bare => review.scroll_down(page),
-        KeyCode::Char('u') if control => review.scroll_up(half_page),
-        KeyCode::Char('d') if control => review.scroll_down(half_page),
-        KeyCode::Home | KeyCode::Char('g') if bare => {
+    match pane_key {
+        PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') | PaneKey::Ctrl('p') => {
+            review.scroll_up(1);
+        }
+        PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') | PaneKey::Ctrl('n') => {
+            review.scroll_down(1);
+        }
+        PaneKey::Bare(KeyCode::PageUp) => review.scroll_up(page),
+        PaneKey::Bare(KeyCode::PageDown) => review.scroll_down(page),
+        PaneKey::Ctrl('u') => review.scroll_up(half_page),
+        PaneKey::Ctrl('d') => review.scroll_down(half_page),
+        PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
             review.scroll = ReviewScroll::FromTop(0);
         }
-        KeyCode::End | KeyCode::Char('G') if bare => {
+        PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
             review.scroll = ReviewScroll::FromBottom(0);
         }
         _ => {}
@@ -1560,7 +1566,13 @@ mod tests {
 
     fn typed(issue: &mut Issue, text: &str) {
         for c in text.chars() {
-            assert_eq!(issue.key(&key(KeyCode::Char(c))), Keyed::Nothing);
+            assert_eq!(
+                issue.key(
+                    &key(KeyCode::Char(c)),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
         }
     }
 
@@ -1651,7 +1663,13 @@ mod tests {
             fork(),
             Some("Me"),
         );
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let buffer = draw_buffer(&mut issue, 60, 11);
         let lines = lines_of(&buffer);
         let top = lines.iter().position(|line| line.starts_with('╭')).unwrap();
@@ -1664,7 +1682,10 @@ mod tests {
         );
         assert_eq!(row_fg(&buffer, warn_row, "Warning:"), moonlight::YELLOW);
 
-        assert_eq!(issue.key(&key(KeyCode::Tab)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&key(KeyCode::Tab), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         typed(&mut issue, "2");
         let own_lines = shown(&mut issue, 60, 11);
         assert!(
@@ -1683,17 +1704,41 @@ mod tests {
             only,
             Some("lorenzolfm"),
         );
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         typed(&mut issue, "a red button x");
-        assert_eq!(issue.key(&key(KeyCode::Backspace)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Backspace),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         issue.paste("that\n is\x1b[31m");
         issue.dictated("too red.");
         assert_eq!(issue.typed.as_str(), "a red button that is [31m too red.");
         let line_back = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(issue.key(&line_back), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&line_back, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         issue.dictated("A red button.");
-        assert_eq!(issue.key(&key(KeyCode::Tab)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Draft);
+        assert_eq!(
+            issue.key(&key(KeyCode::Tab), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Draft
+        );
 
         let drafting = issue
             .start_draft()
@@ -1766,15 +1811,30 @@ mod tests {
             "{review_lines:?}"
         );
 
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         assert_eq!(issue.typed.as_str(), "A red button.");
         assert!(issue.ready());
 
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Draft);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Draft
+        );
         let second = issue.start_draft().unwrap();
         assert!(!issue.drafted(drafting.attempt(), Ok(sample_draft())));
         assert!(issue.drafted(second.attempt(), Ok(sample_draft())));
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::File);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::File
+        );
         let prepared = issue
             .prepare(&mut Kept::default())
             .expect("review prepares creation for filing");
@@ -1792,7 +1852,7 @@ mod tests {
         typed(&mut issue, "keep these words");
         let first = issue.start_draft().unwrap();
         assert_eq!(
-            issue.key(&key(KeyCode::Esc)),
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
             Keyed::CancelDraft(first.attempt())
         );
         assert!(!issue.writing());
@@ -1845,7 +1905,13 @@ mod tests {
         assert!(first.iter().any(|line| line.contains("Long title")));
         assert!(first.iter().any(|line| line.contains("Scroll")));
 
-        assert_eq!(issue.key(&key(KeyCode::Char('G'))), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Char('G')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let bottom = shown(&mut issue, 54, 10);
         let top = bottom
             .iter()
@@ -1880,9 +1946,24 @@ mod tests {
         typed(&mut issue, "kjjk");
         assert_eq!((issue.typed.as_str(), issue.picked()), ("", None));
         let down = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
-        assert_eq!(issue.key(&down), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Down)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&down, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Down),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         assert_eq!(issue.picked(), Some(&github("me/lune")));
         typed(&mut issue, "red");
         let lines = shown(&mut issue, 64, 10);
@@ -1892,19 +1973,40 @@ mod tests {
         );
         let keys = "│ <ENTER> Draft  <Alt r> Dictate  <TAB> Remote  <ESC> Close│";
         assert!(lines.iter().any(|line| line.contains(keys)), "{lines:?}");
-        assert_eq!(issue.key(&key(KeyCode::Tab)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&key(KeyCode::Tab), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         assert_eq!(issue.picked(), None);
         assert!(!issue.ready());
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Tab)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(&key(KeyCode::Tab), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         let up = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-        assert_eq!(issue.key(&up), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&up, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         typed(&mut issue, "9");
         assert_eq!(issue.picked(), None);
         typed(&mut issue, "1");
         assert_eq!(issue.picked(), Some(&github("cashubtc/lune")));
         assert_eq!(issue.typed.as_str(), "red");
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Draft);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Draft
+        );
     }
 
     #[test]
@@ -1917,7 +2019,13 @@ mod tests {
         );
         assert!(issue.turning());
         typed(&mut issue, "red");
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         issue.paste("a red button");
         let lines = shown(&mut issue, 50, 8);
         assert_eq!(
@@ -1948,8 +2056,17 @@ mod tests {
             "│ lune has no remote on GitHub.                  │"
         );
         typed(&mut issue, "x");
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
         issue.listed(Ok(listed(fork(), None)));
         assert_eq!(issue.picked(), None);
 
@@ -2021,7 +2138,10 @@ mod tests {
         let mut kept = Kept::default();
         let picked = |number, repository: &Repository, kept: &Kept| {
             let mut issue = open(number, repository, kept, fork());
-            issue.key(&key(KeyCode::Enter));
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             issue
         };
 
@@ -2044,7 +2164,13 @@ mod tests {
         }
         let mut edited = open(5, &in_worktree(Machine::Local, "feat"), &kept, fork());
         assert_eq!(typed_in(&edited), "first");
-        assert_eq!(edited.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            edited.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         assert_eq!(edited.picked(), Some(&github("me/lune")));
         typed(&mut edited, " again");
         edited.close(&mut kept);
@@ -2068,7 +2194,10 @@ mod tests {
         let mut cleared = picked(9, &here, &kept);
         assert_eq!(typed_in(&cleared), "second");
         let line_back = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(cleared.key(&line_back), Keyed::Nothing);
+        assert_eq!(
+            cleared.key(&line_back, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         cleared.close(&mut kept);
         assert_eq!(typed_in(&open(10, &here, &kept, fork())), "");
     }
@@ -2086,7 +2215,13 @@ mod tests {
         let draft = DraftIssue::new("Title", &long_body, None).unwrap();
         assert!(issue.drafted(attempt, Ok(draft)));
 
-        assert_eq!(issue.key(&key(KeyCode::Char('G'))), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Char('G')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let bottom = shown(&mut issue, 54, 10);
         assert!(
             bottom.iter().any(|line| line.contains("Body line 20")),
@@ -2100,8 +2235,20 @@ mod tests {
         let draft = DraftIssue::new("Title", &long_body, None).unwrap();
         assert!(up_from_bottom.drafted(attempt, Ok(draft)));
 
-        assert_eq!(up_from_bottom.key(&key(KeyCode::Char('G'))), Keyed::Nothing);
-        assert_eq!(up_from_bottom.key(&key(KeyCode::Char('k'))), Keyed::Nothing);
+        assert_eq!(
+            up_from_bottom.key(
+                &key(KeyCode::Char('G')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            up_from_bottom.key(
+                &key(KeyCode::Char('k')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let near_bottom = shown(&mut up_from_bottom, 54, 10);
         assert!(
             near_bottom.iter().any(|line| line.contains("Body line 19"))
@@ -2147,7 +2294,13 @@ mod tests {
             "dictated words should remain visible while picking a remote: {picking_lines:?}"
         );
 
-        assert_eq!(issue.key(&key(KeyCode::Char('1'))), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Char('1')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         assert!(issue.ready());
         let drafting = issue.start_draft().unwrap();
         assert_eq!(drafting.words(), "spoken while remotes loadedand pasted");
@@ -2198,7 +2351,10 @@ mod tests {
             "{warned}"
         );
 
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
         let mut kept = Kept::default();
         issue.close(&mut kept);
         assert!(kept.0.is_empty());
@@ -2211,7 +2367,13 @@ mod tests {
             draft.clone(),
             target.clone(),
         );
-        assert_eq!(confirm.key(&key(KeyCode::Enter)), Keyed::File);
+        assert_eq!(
+            confirm.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::File
+        );
         let prepared = confirm.prepare(&mut kept).unwrap();
         assert_eq!(prepared.followup(), Some(&target));
         assert_eq!(prepared.to(), &github("cashubtc/lune"));
@@ -2325,7 +2487,13 @@ mod tests {
             &Kept::default(),
         );
         issue.listed(Ok(listed(fork(), None)));
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         typed(&mut issue, "café bug");
 
         let area = Rect::new(0, 0, 50, 14);
@@ -2336,18 +2504,48 @@ mod tests {
         };
         let end_cursor = cursor_at(&mut issue);
 
-        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let left_cursor = cursor_at(&mut issue);
         assert_eq!(left_cursor.position.y, end_cursor.position.y);
         assert_eq!(left_cursor.position.x, end_cursor.position.x - 3);
 
         issue.paste("red");
-        assert_eq!(issue.key(&key(KeyCode::Char(' '))), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Char(' ')),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         assert_eq!(issue.typed.as_str(), "café red bug");
 
-        assert_eq!(issue.key(&key(KeyCode::Home)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Home),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let home_cursor = cursor_at(&mut issue);
         assert_eq!(home_cursor.position.y, end_cursor.position.y);
         assert_eq!(home_cursor.position.x, end_cursor.position.x - 8);
@@ -2355,24 +2553,45 @@ mod tests {
         issue.dictated("fix");
         assert_eq!(issue.typed.as_str(), "fix café red bug");
 
-        assert_eq!(issue.key(&key(KeyCode::End)), Keyed::Nothing);
         assert_eq!(
-            issue.key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            issue.key(&key(KeyCode::End), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(issue.typed.as_str(), "fix café red ");
         assert_eq!(
-            issue.key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            issue.key(
+                &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
-        assert_eq!(issue.key(&key(KeyCode::Delete)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Delete),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         assert_eq!(issue.typed.as_str(), "ix café red ");
         assert_eq!(
-            issue.key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            issue.key(
+                &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(
-            issue.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            issue.key(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(issue.typed.as_str(), "");
@@ -2391,7 +2610,13 @@ mod tests {
         issue.paste(&text);
         let area = Rect::new(0, 0, 40, 12);
         for (at, expected) in text.char_indices().rev() {
-            assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+            assert_eq!(
+                issue.key(
+                    &key(KeyCode::Left),
+                    luned::keys::SingleKeyShortcuts::Enabled
+                ),
+                Keyed::Nothing
+            );
             let mut buffer = Buffer::empty(area);
             let (_, cursor) = issue.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
             let cursor = cursor.expect("typing reports hardware cursor");
@@ -2415,11 +2640,23 @@ mod tests {
             fork()[..1].to_vec(),
         );
         typed(&mut issue, "draft");
-        assert_eq!(issue.key(&held), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
-        assert_eq!(issue.key(&held), Keyed::Nothing);
         assert_eq!(
-            issue.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)),
+            issue.key(&held, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(&held, luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(
+                &KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
     }
@@ -2433,8 +2670,17 @@ mod tests {
             &Kept::default(),
         );
         empty.listed(Ok(listed(fork(), None)));
-        assert_eq!(empty.key(&key(KeyCode::Enter)), Keyed::Nothing);
-        assert_eq!(empty.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            empty.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            empty.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
 
         let mut issue = Issue::new(
             IssueId::of(2),
@@ -2443,9 +2689,18 @@ mod tests {
             &Kept::default(),
         );
         issue.listed(Ok(listed(fork(), None)));
-        assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         typed(&mut issue, "draft");
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
         let armed = shown(&mut issue, 50, 12);
         assert!(
             armed
@@ -2454,7 +2709,13 @@ mod tests {
             "footer hint should ask for second Esc: {armed:#?}"
         );
 
-        assert_eq!(issue.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(
+            issue.key(
+                &key(KeyCode::Left),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         let disarmed = shown(&mut issue, 50, 12);
         assert!(
             !disarmed
@@ -2463,8 +2724,14 @@ mod tests {
             "another key disarms confirmation: {disarmed:#?}"
         );
 
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Nothing);
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Close);
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc), luned::keys::SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
 
         let mut ctrl_c = Issue::new(
             IssueId::of(3),
@@ -2473,10 +2740,19 @@ mod tests {
             &Kept::default(),
         );
         ctrl_c.listed(Ok(listed(fork(), None)));
-        assert_eq!(ctrl_c.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(
+            ctrl_c.key(
+                &key(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Nothing
+        );
         typed(&mut ctrl_c, "draft");
         assert_eq!(
-            ctrl_c.key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ctrl_c.key(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
     }

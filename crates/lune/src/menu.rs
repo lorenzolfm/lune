@@ -41,6 +41,7 @@ use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
 use crate::diff_panel::{DiffPanelCommand, DiffPanelContext};
+use crate::file_view::{FileCommand, FilePaneContext};
 use crate::flash;
 use crate::flow::FlowStart;
 use crate::flow_board::BoardTab;
@@ -2399,6 +2400,9 @@ impl Chain {
             | Offer::SourceControl(..)
             | Offer::Dashboard(_)
             | Offer::DashboardResolveNeed
+            | Offer::DashboardToggleAutomationPause
+            | Offer::DashboardRunAutomationNow
+            | Offer::FileCommand(_)
             | Offer::ClearOvernightOrders
             | Offer::ScrollbackCommand(_)
             | Offer::Board(..)
@@ -2525,19 +2529,17 @@ enum Answer {
     Nothing,
 }
 
-fn answer(key: &KeyEvent, again: Option<char>) -> Answer {
+fn answer(key: &KeyEvent, again: Option<char>, shortcuts: SingleKeyShortcuts) -> Answer {
     if key.kind == KeyEventKind::Repeat {
         return Answer::Nothing;
     }
     if closes(key) {
         return Answer::Close;
     }
-    if !bare(key) {
-        return Answer::Nothing;
-    }
-    match key.code {
-        KeyCode::Char(c) if c == 'y' || Some(c) == again => Answer::Yes,
-        KeyCode::Char('n') | KeyCode::Backspace => Answer::Back,
+    match PaneKey::of(key, shortcuts) {
+        PaneKey::Ctrl('y') => Answer::Yes,
+        PaneKey::Shortcut(c) if c == 'y' || Some(c) == again => Answer::Yes,
+        PaneKey::Shortcut('n') | PaneKey::Bare(KeyCode::Backspace) => Answer::Back,
         _ => Answer::Nothing,
     }
 }
@@ -2597,6 +2599,8 @@ pub enum ActivePane {
     Findings(ReviewFindingsContext),
     DiffPanel(DiffPanelContext),
     DashboardNeed,
+    DashboardAutomation,
+    File(FilePaneContext),
     WaitingOrders,
     Scrollback(ScrollbackContext),
 }
@@ -2776,6 +2780,9 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceControlIntent {
     Inspect,
+    StageAll,
+    UnstageAll,
+    Refresh,
     Commit,
     Push,
     CreatePull,
@@ -2801,6 +2808,9 @@ enum Offer<'t> {
     SourceControl(WorktreeId, SourceControlIntent),
     Dashboard(Option<WorktreeId>),
     DashboardResolveNeed,
+    DashboardToggleAutomationPause,
+    DashboardRunAutomationNow,
+    FileCommand(FileCommand),
     ClearOvernightOrders,
     ScrollbackCommand(ScrollbackCommand),
     Board(Option<WorktreeId>, BoardTab),
@@ -3235,6 +3245,8 @@ impl Context {
             | ActivePane::Findings(_)
             | ActivePane::DiffPanel(_)
             | ActivePane::DashboardNeed
+            | ActivePane::DashboardAutomation
+            | ActivePane::File(_)
             | ActivePane::WaitingOrders
             | ActivePane::Scrollback(_) => ReviewFindingsContext::None,
         }
@@ -3887,6 +3899,18 @@ impl Context {
                 self.worktree_row()?.place.worktree,
                 SourceControlIntent::Inspect,
             ),
+            Action::StageAll => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::StageAll,
+            ),
+            Action::UnstageAll => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::UnstageAll,
+            ),
+            Action::RefreshGitStatus => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Refresh,
+            ),
             Action::Commit => Offer::SourceControl(
                 self.worktree_row()?.place.worktree,
                 SourceControlIntent::Commit,
@@ -3992,6 +4016,15 @@ impl Context {
             Action::DashboardResolveNeed => {
                 (self.pane == ActivePane::DashboardNeed).then_some(Offer::DashboardResolveNeed)?
             }
+            Action::DashboardToggleAutomationPause => (self.pane
+                == ActivePane::DashboardAutomation)
+                .then_some(Offer::DashboardToggleAutomationPause)?,
+            Action::DashboardRunAutomationNow => (self.pane == ActivePane::DashboardAutomation)
+                .then_some(Offer::DashboardRunAutomationNow)?,
+            Action::FileEdit => self.file_offer(FileCommand::Edit)?,
+            Action::FileSearch => self.file_offer(FileCommand::Search)?,
+            Action::FileNextMatch => self.file_offer(FileCommand::NextMatch)?,
+            Action::FilePrevMatch => self.file_offer(FileCommand::PrevMatch)?,
             Action::Board => Offer::Board(self.worktree_id(), BoardTab::Board),
             Action::Dependencies => Offer::Board(self.worktree_id(), BoardTab::Dependencies),
             Action::WorkSection => Offer::Section(Showing::Work),
@@ -4030,6 +4063,13 @@ impl Context {
             | Action::Palette => return None,
         };
         Some(offer)
+    }
+
+    fn file_offer(&self, command: FileCommand) -> Option<Offer<'_>> {
+        match self.pane {
+            ActivePane::File(file) if file.fits(command) => Some(Offer::FileCommand(command)),
+            _ => None,
+        }
     }
 
     fn rebase_offer(&self) -> Option<Rebases<'_>> {
@@ -4653,6 +4693,9 @@ pub enum Done {
         worktree: Option<WorktreeId>,
     },
     DashboardResolveNeed,
+    DashboardToggleAutomationPause,
+    DashboardRunAutomationNow,
+    FileCommand(FileCommand),
     ScrollbackCommand(ScrollbackCommand),
     Board {
         on: Machine,
@@ -5376,6 +5419,7 @@ enum InteractiveStage {
         worktree: WorktreeId,
         action: FlowHarnessAction,
         state: FlowHarnessState,
+        selected: usize,
     },
     OvernightOrder {
         order: OvernightOrderEntry,
@@ -5502,9 +5546,15 @@ impl Menu {
     }
 
     #[must_use]
-    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
+    pub fn lines(
+        &self,
+        width: usize,
+        room: usize,
+        frame: SpinnerFrame,
+        shortcuts: SingleKeyShortcuts,
+    ) -> MenuLines {
         match self {
-            Menu::Interactive(menu) => menu.lines(width, room, frame),
+            Menu::Interactive(menu) => menu.lines(width, room, frame, shortcuts),
             Menu::Waiting(menu) => menu.lines(width, room, frame),
         }
     }
@@ -5810,6 +5860,13 @@ impl InteractiveMenu {
                 worktree,
             }),
             Offer::DashboardResolveNeed => InteractiveDid::Closed(Done::DashboardResolveNeed),
+            Offer::DashboardToggleAutomationPause => {
+                InteractiveDid::Closed(Done::DashboardToggleAutomationPause)
+            }
+            Offer::DashboardRunAutomationNow => {
+                InteractiveDid::Closed(Done::DashboardRunAutomationNow)
+            }
+            Offer::FileCommand(command) => InteractiveDid::Closed(Done::FileCommand(command)),
             Offer::ClearOvernightOrders => InteractiveDid::ClearOvernightOrders,
             Offer::ScrollbackCommand(command) => {
                 InteractiveDid::Closed(Done::ScrollbackCommand(command))
@@ -5960,6 +6017,10 @@ impl InteractiveMenu {
                     keys,
                     worktree,
                     action,
+                    selected: FlowHarness::ALL
+                        .iter()
+                        .position(|harness| state.allows(*harness))
+                        .unwrap_or(0),
                     state,
                 },
                 InteractiveWants::Nothing,
@@ -6015,7 +6076,7 @@ impl InteractiveMenu {
         }
     }
 
-    pub fn key(self, key: &KeyEvent) -> InteractiveDid {
+    pub fn key(self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> InteractiveDid {
         let InteractiveMenu {
             number,
             context,
@@ -6243,7 +6304,7 @@ impl InteractiveMenu {
                 }
             }
             InteractiveStage::Swept { keys, dir, plan } => {
-                match answer(key, Some(yes_key(Action::DeleteMerged))) {
+                match answer(key, Some(yes_key(Action::DeleteMerged)), shortcuts) {
                     Answer::Yes if !plan.goes.is_empty() => {
                         let agreed = plan.deletes();
                         let count = NonZeroUsize::new(agreed.len())
@@ -6277,7 +6338,7 @@ impl InteractiveMenu {
                 close,
                 plan,
                 asks,
-            } => match answer(key, close.again()) {
+            } => match answer(key, close.again(), shortcuts) {
                 Answer::Yes => InteractiveDid::Plan(PlanningMenu {
                     number,
                     context,
@@ -6308,39 +6369,132 @@ impl InteractiveMenu {
                 worktree,
                 action,
                 state,
+                mut selected,
             } => {
                 if closes(key) {
                     InteractiveDid::Closed(Done::Nothing)
-                } else if bare(key) && key.code == KeyCode::Backspace {
-                    stays(
-                        InteractiveStage::Choosing(keys),
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    )
-                } else if bare(key)
-                    && let KeyCode::Char(c) = key.code
-                    && let Some(harness) = FlowHarness::ALL
-                        .into_iter()
-                        .find(|harness| flow_harness_key(*harness) == c)
-                    && state.allows(harness)
-                {
-                    InteractiveDid::Closed(Done::ControlFlow {
-                        on: context.machine().clone(),
-                        worktree,
-                        control: action.control(),
-                        harness: Some(harness),
-                    })
                 } else {
-                    stays(
-                        InteractiveStage::FlowHarness {
-                            keys,
-                            worktree,
-                            action,
-                            state,
-                        },
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    )
+                    match PaneKey::of(key, shortcuts) {
+                        PaneKey::Bare(KeyCode::Backspace) => stays(
+                            InteractiveStage::Choosing(keys),
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        ),
+                        PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
+                            if let Some(next) = ((selected + 1)..FlowHarness::ALL.len())
+                                .find(|&idx| state.allows(FlowHarness::ALL[idx]))
+                            {
+                                selected = next;
+                            }
+                            stays(
+                                InteractiveStage::FlowHarness {
+                                    keys,
+                                    worktree,
+                                    action,
+                                    state,
+                                    selected,
+                                },
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            )
+                        }
+                        PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
+                            if let Some(prev) = (0..selected)
+                                .rev()
+                                .find(|&idx| state.allows(FlowHarness::ALL[idx]))
+                            {
+                                selected = prev;
+                            }
+                            stays(
+                                InteractiveStage::FlowHarness {
+                                    keys,
+                                    worktree,
+                                    action,
+                                    state,
+                                    selected,
+                                },
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            )
+                        }
+                        PaneKey::Bare(KeyCode::Home) => {
+                            if let Some(first) = FlowHarness::ALL
+                                .iter()
+                                .position(|harness| state.allows(*harness))
+                            {
+                                selected = first;
+                            }
+                            stays(
+                                InteractiveStage::FlowHarness {
+                                    keys,
+                                    worktree,
+                                    action,
+                                    state,
+                                    selected,
+                                },
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            )
+                        }
+                        PaneKey::Bare(KeyCode::End) => {
+                            if let Some(last) = FlowHarness::ALL
+                                .iter()
+                                .rposition(|harness| state.allows(*harness))
+                            {
+                                selected = last;
+                            }
+                            stays(
+                                InteractiveStage::FlowHarness {
+                                    keys,
+                                    worktree,
+                                    action,
+                                    state,
+                                    selected,
+                                },
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            )
+                        }
+                        PaneKey::Bare(KeyCode::Enter)
+                            if FlowHarness::ALL
+                                .get(selected)
+                                .is_some_and(|harness| state.allows(*harness)) =>
+                        {
+                            InteractiveDid::Closed(Done::ControlFlow {
+                                on: context.machine().clone(),
+                                worktree,
+                                control: action.control(),
+                                harness: Some(FlowHarness::ALL[selected]),
+                            })
+                        }
+                        PaneKey::Shortcut(c)
+                            if FlowHarness::ALL.into_iter().any(|harness| {
+                                flow_harness_key(harness) == c && state.allows(harness)
+                            }) =>
+                        {
+                            let harness = FlowHarness::ALL
+                                .into_iter()
+                                .find(|harness| flow_harness_key(*harness) == c)
+                                .expect("matched allowed harness above");
+                            InteractiveDid::Closed(Done::ControlFlow {
+                                on: context.machine().clone(),
+                                worktree,
+                                control: action.control(),
+                                harness: Some(harness),
+                            })
+                        }
+                        _ => stays(
+                            InteractiveStage::FlowHarness {
+                                keys,
+                                worktree,
+                                action,
+                                state,
+                                selected,
+                            },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        ),
+                    }
                 }
             }
             InteractiveStage::OvernightOrder { order } => {
@@ -6352,35 +6506,42 @@ impl InteractiveMenu {
                     )
                 } else if closes(key) {
                     InteractiveDid::Closed(Done::Nothing)
-                } else if bare(key) && matches!(key.code, KeyCode::Char('o') | KeyCode::Enter) {
-                    InteractiveDid::Closed(Done::Browse(overnight_issue_link(&order.issue)))
-                } else if bare(key) && key.code == KeyCode::Char('y') {
-                    InteractiveDid::Closed(Done::Copy(overnight_issue_link(&order.issue)))
-                } else if bare(key)
-                    && matches!(key.code, KeyCode::Char('d') | KeyCode::Delete)
-                    && !order.is_starting()
-                {
-                    stays(
-                        InteractiveStage::OvernightConfirm(OvernightConfirmStage::from_order(
-                            order,
-                        )),
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    )
-                } else if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
-                    && key.code == KeyCode::Char('P')
-                    && context.pane == ActivePane::WaitingOrders
-                {
-                    InteractiveDid::ClearOvernightOrders
                 } else {
-                    stays(
-                        InteractiveStage::OvernightOrder { order },
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    )
+                    match PaneKey::of(key, shortcuts) {
+                        PaneKey::Bare(KeyCode::Enter) | PaneKey::Shortcut('o') => {
+                            InteractiveDid::Closed(Done::Browse(overnight_issue_link(&order.issue)))
+                        }
+                        PaneKey::Shortcut('p') if shortcuts == SingleKeyShortcuts::Alt => {
+                            InteractiveDid::Closed(Done::Browse(overnight_issue_link(&order.issue)))
+                        }
+                        PaneKey::Ctrl('y') | PaneKey::Shortcut('y') => {
+                            InteractiveDid::Closed(Done::Copy(overnight_issue_link(&order.issue)))
+                        }
+                        PaneKey::Bare(KeyCode::Delete) | PaneKey::Shortcut('d')
+                            if !order.is_starting() =>
+                        {
+                            stays(
+                                InteractiveStage::OvernightConfirm(
+                                    OvernightConfirmStage::from_order(order),
+                                ),
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            )
+                        }
+                        PaneKey::Ctrl('p') | PaneKey::Shortcut('P')
+                            if context.pane == ActivePane::WaitingOrders =>
+                        {
+                            InteractiveDid::ClearOvernightOrders
+                        }
+                        _ => stays(
+                            InteractiveStage::OvernightOrder { order },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        ),
+                    }
                 }
             }
-            InteractiveStage::OvernightConfirm(stage) => match answer(key, None) {
+            InteractiveStage::OvernightConfirm(stage) => match answer(key, None, shortcuts) {
                 Answer::Yes => InteractiveDid::Closed(stage.done()),
                 Answer::Back => match stage {
                     OvernightConfirmStage::FromOrder(order) => stays(
@@ -6436,12 +6597,18 @@ impl InteractiveMenu {
     }
 
     #[must_use]
-    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
+    pub fn lines(
+        &self,
+        width: usize,
+        room: usize,
+        frame: SpinnerFrame,
+        shortcuts: SingleKeyShortcuts,
+    ) -> MenuLines {
         render_lines(
             self.lists(),
             width,
             room,
-            self.shown(width, room.saturating_sub(2), frame),
+            self.shown(width, room.saturating_sub(2), frame, shortcuts),
         )
     }
 
@@ -6455,6 +6622,7 @@ impl InteractiveMenu {
         buffer: &mut Buffer,
         over: Rect,
         wall: SystemTime,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let frame = sidebar::frame(wall);
         render_draw(
@@ -6462,7 +6630,7 @@ impl InteractiveMenu {
             self.searching(),
             buffer,
             over,
-            |width, body| self.shown(width, body, frame),
+            |width, body| self.shown(width, body, frame, shortcuts),
         )
     }
 
@@ -6480,7 +6648,13 @@ impl InteractiveMenu {
         }
     }
 
-    fn shown(&self, width: usize, body_room: usize, _frame: SpinnerFrame) -> Shown {
+    fn shown(
+        &self,
+        width: usize,
+        body_room: usize,
+        _frame: SpinnerFrame,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Shown {
         let inner = width.saturating_sub(1);
         let shown_group = match &self.stage {
             InteractiveStage::Choosing(keys) => keys.open_group(),
@@ -6555,22 +6729,26 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(keys) => {
                 return shown_keys(keys, true, right, width);
             }
-            InteractiveStage::Asking { keys, asks, .. } => (
-                title(keys),
-                right,
-                wrap(asks, width, Style::new().fg(NAME)),
-                keyed(
-                    width,
-                    &[
-                        (Hint::Char('y'), "Yes"),
-                        (Hint::Backspace, "Back"),
-                        (Hint::Esc, "Close"),
-                    ],
-                ),
-            ),
+            InteractiveStage::Asking { keys, asks, .. } => {
+                let yes = pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'));
+                (
+                    title(keys),
+                    right,
+                    wrap(asks, width, Style::new().fg(NAME)),
+                    keyed(
+                        width,
+                        &[
+                            (yes, "Yes"),
+                            (Hint::Backspace, "Back"),
+                            (Hint::Esc, "Close"),
+                        ],
+                    ),
+                )
+            }
             InteractiveStage::Swept { keys, plan, .. } => {
+                let yes_hint = pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'));
                 let back = [(Hint::Backspace, "Back"), (Hint::Esc, "Close")];
-                let yes = [(Hint::Char('y'), "Yes"), back[0], back[1]];
+                let yes = [(yes_hint, "Yes"), back[0], back[1]];
                 let hints: &[(Hint, &str)] = if plan.goes.is_empty() { &back } else { &yes };
                 let body = swept_lines(plan, width, body_room);
                 (
@@ -6640,9 +6818,34 @@ impl InteractiveMenu {
                     keyed(width, &moves),
                 )
             }
-            InteractiveStage::FlowHarness { action, state, .. } => {
+            InteractiveStage::FlowHarness {
+                action,
+                state,
+                selected,
+                ..
+            } => {
+                let key_labels: Vec<String> = FlowHarness::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row, harness)| {
+                        let key = flow_harness_key(harness);
+                        match pane_key_label(key, shortcuts) {
+                            Some(label) => label,
+                            None if row == *selected => GROUP.to_owned(),
+                            None => String::new(),
+                        }
+                    })
+                    .collect();
+                let column = key_labels
+                    .iter()
+                    .map(|label| label.width())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
                 let mut body = Vec::with_capacity(FlowHarness::ALL.len());
-                for (row, harness) in FlowHarness::ALL.into_iter().enumerate() {
+                for (row, (harness, key_label)) in
+                    FlowHarness::ALL.into_iter().zip(key_labels).enumerate()
+                {
                     let key = flow_harness_key(harness);
                     let target = harness.harness();
                     let allowed = state.allows(harness);
@@ -6650,40 +6853,69 @@ impl InteractiveMenu {
                     let label =
                         format!("{} {}{note}", icons::harness(target), agents::name(target));
                     if allowed {
-                        spots.add(
-                            row,
-                            0..width,
-                            Choice::Key(KeyEvent::from(KeyCode::Char(key))),
-                        );
-                        body.push(keys_line_of(&key.to_string(), 1, &label, inner));
+                        if let Some(event) = pane_hint(key, shortcuts).and_then(Hint::key) {
+                            spots.add(row, 0..width, Choice::Key(event));
+                        }
+                        let mut line = keys_line_of(&key_label, column, &label, inner);
+                        if row == *selected {
+                            line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                        }
+                        body.push(line);
                     } else {
-                        body.push(muted_keys_line_of(&key.to_string(), 1, &label, inner));
+                        body.push(muted_keys_line_of(&key_label, column, &label, inner));
                     }
                 }
                 (
                     action.title().to_owned(),
                     right,
                     body,
-                    keyed(width, &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]),
+                    keyed(
+                        width,
+                        &[
+                            (Hint::Moves, "Move"),
+                            (Hint::Enter, "Select"),
+                            (Hint::Backspace, "Back"),
+                            (Hint::Esc, "Close"),
+                        ],
+                    ),
                 )
             }
             InteractiveStage::OvernightOrder { order } => {
-                let mut items: Vec<(char, &str)> =
-                    vec![('o', "Open issue"), ('y', "Copy issue URL")];
+                let mut items: Vec<(String, KeyEvent, &str)> = vec![
+                    (
+                        pane_key_label('o', shortcuts).unwrap_or_else(|| "Enter".to_owned()),
+                        KeyEvent::from(KeyCode::Enter),
+                        "Open issue",
+                    ),
+                    (
+                        pane_key_label('y', shortcuts).unwrap_or_else(|| "Ctrl y".to_owned()),
+                        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                        "Copy issue URL",
+                    ),
+                ];
                 if !order.is_starting() {
-                    items.push(('d', "Remove order"));
+                    items.push((
+                        pane_key_label('d', shortcuts).unwrap_or_else(|| "Del".to_owned()),
+                        KeyEvent::from(KeyCode::Delete),
+                        "Remove order",
+                    ));
                 }
                 if self.context.pane == ActivePane::WaitingOrders {
-                    items.push(('P', "Clear orders that need you"));
+                    items.push((
+                        pane_key_label('P', shortcuts).unwrap_or_else(|| "Ctrl p".to_owned()),
+                        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                        "Clear orders that need you",
+                    ));
                 }
+                let column = items
+                    .iter()
+                    .map(|(key_label, _, _)| key_label.width())
+                    .max()
+                    .unwrap_or(1);
                 let mut body = Vec::with_capacity(items.len());
-                for (row, (key, label)) in items.into_iter().enumerate() {
-                    spots.add(
-                        row,
-                        0..width,
-                        Choice::Key(KeyEvent::from(KeyCode::Char(key))),
-                    );
-                    body.push(keys_line_of(&key.to_string(), 1, label, inner));
+                for (row, (key_label, event, label)) in items.into_iter().enumerate() {
+                    spots.add(row, 0..width, Choice::Key(event));
+                    body.push(keys_line_of(&key_label, column, label, inner));
                 }
                 let title = format!(
                     "{} #{}",
@@ -6698,14 +6930,15 @@ impl InteractiveMenu {
                 (title, right, body, keyed(width, &[(Hint::Esc, "Close")]))
             }
             InteractiveStage::OvernightConfirm(stage) => {
+                let yes = pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'));
                 let hints: &[(Hint, &str)] = if stage.has_back() {
                     &[
-                        (Hint::Char('y'), "Yes"),
+                        (yes, "Yes"),
                         (Hint::Backspace, "Back"),
                         (Hint::Esc, "Cancel"),
                     ]
                 } else {
-                    &[(Hint::Char('y'), "Yes"), (Hint::Esc, "Cancel")]
+                    &[(yes, "Yes"), (Hint::Esc, "Cancel")]
                 };
                 (
                     stage.title().to_owned(),
@@ -8327,7 +8560,20 @@ fn visual_key_has_menu_fallback(label: Label) -> bool {
 }
 
 fn dashboard_key_has_menu_fallback(label: Label) -> bool {
-    matches!(label, Label::Key(KeyCode::Char('r'), KeyModifiers::NONE))
+    matches!(
+        label,
+        Label::Key(KeyCode::Char('r' | 'p' | 'x'), KeyModifiers::NONE)
+    )
+}
+
+fn file_key_has_menu_fallback(label: Label) -> bool {
+    matches!(
+        label,
+        Label::Key(KeyCode::Char('/' | 'e'), KeyModifiers::NONE)
+    ) || matches!(
+        label,
+        Label::Two(first, second) if first.get() == 'n' && second.get() == 'N'
+    )
 }
 
 impl AllKeys {
@@ -8411,7 +8657,7 @@ impl AllKeys {
         ];
         let visual = named_pane(&VISUAL_KEYS, visual_key_has_menu_fallback);
         let review = named_pane(&REVIEW_KEYS, |_| true);
-        let file = named_pane(&FILE_KEYS, |_| false);
+        let file = named_pane(&FILE_KEYS, file_key_has_menu_fallback);
         let dashboard = named_pane(&DASHBOARD_KEYS, dashboard_key_has_menu_fallback);
         let related = |awaited: &str, waits: &str| {
             [(Relation::AWAITED_BY, awaited), (Relation::WAITS_ON, waits)].map(|(mark, does)| {
@@ -9138,7 +9384,7 @@ mod tests {
     fn open_menu(context: Context, key: Option<char>, agent: Picked) -> InteractiveDid {
         let menu = InteractiveMenu::new(id(), context, agent);
         match key {
-            Some(key) => menu.key(&char(key)),
+            Some(key) => menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled),
             None => InteractiveDid::Interactive(menu, InteractiveWants::Nothing),
         }
     }
@@ -9339,7 +9585,16 @@ mod tests {
         let (menu, wants) = stays(opened(own_view(), Some('t')));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Terminal ──────── lune/main ─",
                 " s  Split",
@@ -9361,7 +9616,7 @@ mod tests {
             ('t', Placing::Tab),
         ] {
             let (menu, _) = stays(opened(own_view(), Some('t')));
-            let done = closed(menu.key(&char(key)));
+            let done = closed(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled));
             let opens = Opens::Shell;
             let (session, view) = (project().listed().clone(), ViewKey::terminal(4));
             assert_eq!(
@@ -9377,7 +9632,10 @@ mod tests {
         }
         let (menu, _) = stays(opened(own_view(), Some('t')));
         assert_eq!(
-            closed(menu.key(&KeyEvent::from(KeyCode::Esc))),
+            closed(menu.key(
+                &KeyEvent::from(KeyCode::Esc),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             Done::Nothing
         );
     }
@@ -9386,15 +9644,19 @@ mod tests {
     fn w_n_asks_for_a_branch_and_makes_its_worktree_in_the_row_s_project_on_its_machine() {
         let enter = KeyEvent::from(KeyCode::Enter);
         let asked = |context: Context| {
-            let (menu, cloned) = check_cloned(stays(opened(context, Some('w'))).0.key(&char('n')));
+            let (menu, cloned) = check_cloned(
+                stays(opened(context, Some('w')))
+                    .0
+                    .key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled),
+            );
             assert_eq!(cloned, project().id());
             menu
         };
         let made = |context: Context, typed: &str| {
-            let menu = typed
-                .chars()
-                .fold(asked(context), |menu, c| stays(menu.key(&char(c))).0);
-            closed(menu.key(&enter))
+            let menu = typed.chars().fold(asked(context), |menu, c| {
+                stays(menu.key(&char(c), luned::keys::SingleKeyShortcuts::Enabled)).0
+            });
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled))
         };
         let (id, here) = (project().id(), || Machine::Local);
         let branch = || Branch::parse("feat/x").unwrap();
@@ -9423,7 +9685,16 @@ mod tests {
         );
         let menu = asked(own_view());
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[..3],
             [
                 "─ New worktree ────────────────",
                 " ",
@@ -9431,10 +9702,10 @@ mod tests {
             ]
         );
         let refused = |typed: &str| {
-            let menu = typed
-                .chars()
-                .fold(asked(own_view()), |menu, c| stays(menu.key(&char(c))).0);
-            let (menu, _) = stays(menu.key(&enter));
+            let menu = typed.chars().fold(asked(own_view()), |menu, c| {
+                stays(menu.key(&char(c), luned::keys::SingleKeyShortcuts::Enabled)).0
+            });
+            let (menu, _) = stays(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled));
             let InteractiveStage::Typing { prompt, .. } = &menu.stage else {
                 panic!("{typed:?} keeps the box open, saying why");
             };
@@ -9449,7 +9720,11 @@ mod tests {
             wrong,
             "#12 names an issue or a pull request: paste its link"
         );
-        let back = stays(menu.key(&KeyEvent::from(KeyCode::Esc))).0;
+        let back = stays(menu.key(
+            &KeyEvent::from(KeyCode::Esc),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ))
+        .0;
         assert!(
             matches!(back.stage, InteractiveStage::Choosing(_)),
             "Esc goes back to the keys"
@@ -9465,8 +9740,19 @@ mod tests {
             Context::of_worktree(Machine::Local, directory("/w/lune"), row, Origin::Sidebar)
         };
         let whole = worktree_at(71, "/w/lune/main").with_ship(worktree_at(72, "/w/lune/card"));
-        let title =
-            |menu: &InteractiveMenu| text(&menu.lines(40, 20, SpinnerFrame::REST).0)[0].clone();
+        let title = |menu: &InteractiveMenu| {
+            text(
+                &menu
+                    .lines(
+                        40,
+                        20,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            )[0]
+            .clone()
+        };
         let started = |done: Done| match done {
             Done::StartFlow { worktree, .. } => worktree.get(),
             done => panic!("a flow starts: {done:?}"),
@@ -9474,13 +9760,24 @@ mod tests {
 
         let (menu, _) = stays(opened(whole.clone(), Some('s')));
         assert!(title(&menu).contains(" lune/card "), "{}", title(&menu));
-        assert_eq!(started(closed(menu.key(&char('a')))), 72);
+        assert_eq!(
+            started(closed(
+                menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled)
+            )),
+            72
+        );
 
         let (menu, _) = stays(opened(whole.clone(), Some('s')));
-        let (menu, _) = stays(menu.key(&char('l')));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Esc),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert!(title(&menu).contains(" lune/card "), "{}", title(&menu));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert!(title(&menu).contains(" lune/main "), "{}", title(&menu));
         assert_eq!(menu.context(), &whole);
     }
@@ -9489,7 +9786,16 @@ mod tests {
     fn the_first_group_has_all_eighteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
-            text(&menu.lines(31, 20, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        20,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ lune ──────────── lune/main ─",
                 " t  Terminal ▸",
@@ -9513,28 +9819,56 @@ mod tests {
                 " <ESC> - Close",
             ]
         );
-        let (menu, _) = stays(menu.key(&char('t')));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[0],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[0],
             "─ lune ──────────── lune/main ─"
         );
         assert_eq!(
-            closed(menu.key(&KeyEvent::from(KeyCode::Backspace))),
+            closed(menu.key(
+                &KeyEvent::from(KeyCode::Backspace),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             Done::Nothing
         );
         let (menu, _) = stays(opened(view_row(), None));
-        let (menu, wants) = stays(menu.key(&char('x')));
+        let (menu, wants) = stays(menu.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[0],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[0],
             "─ lune ──────────── lune/main ─"
         );
     }
 
     #[test]
     fn an_own_session_s_view_opens_its_agents_beside_it() {
-        let done = closed(stays(opened(own_view(), Some('r'))).0.key(&char('t')));
+        let done = closed(
+            stays(opened(own_view(), Some('r')))
+                .0
+                .key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled),
+        );
         let opens = agent(
             ["claude", "/thermo-nuclear-review"]
                 .map(str::to_owned)
@@ -9615,11 +9949,19 @@ mod tests {
         };
         let (tabs, panes) = (Some(Grouped::Tabs), Some(Grouped::Panes));
         assert_eq!(
-            closed(stays(opened(on(tabs), Some('l'))).0.key(&char('p'))),
+            closed(
+                stays(opened(on(tabs), Some('l')))
+                    .0
+                    .key(&char('p'), luned::keys::SingleKeyShortcuts::Enabled)
+            ),
             arrange(Arranged::Panes)
         );
         assert_eq!(
-            closed(stays(opened(on(panes), Some('l'))).0.key(&char('t'))),
+            closed(
+                stays(opened(on(panes), Some('l')))
+                    .0
+                    .key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled)
+            ),
             arrange(Arranged::Tabs)
         );
         assert!(!on(tabs).fits(Action::ShowTabs));
@@ -9800,6 +10142,11 @@ mod tests {
             worktree_on(Machine::Local).with_pane(full_diff_panel()),
             worktree_on(Machine::Local).with_pane(full_review_diff()),
             worktree_on(Machine::Local).with_pane(ActivePane::DashboardNeed),
+            worktree_on(Machine::Local).with_pane(ActivePane::DashboardAutomation),
+            worktree_on(Machine::Local).with_pane(ActivePane::File(FilePaneContext {
+                can_search: true,
+                has_matches: true,
+            })),
             Context::of_machine(Machine::Local, Origin::Sidebar)
                 .with_pane(ActivePane::WaitingOrders),
             own_view().with_pane(ActivePane::Scrollback(ScrollbackContext {
@@ -9831,7 +10178,16 @@ mod tests {
         let (menu, wants) = stays(opened(view_row(), Some('c')));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            ),
             [
                 "─ Agent ─────────── lune/main ─",
                 " n  New",
@@ -9847,14 +10203,26 @@ mod tests {
                 " <BS> - Back, <ESC> - Close",
             ]
         );
-        let done = closed(menu.key(&char('t')));
+        let done = closed(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
         let command = ["claude", "/tigerstyle"].map(str::to_owned);
         assert_eq!(done, beside_row(command.to_vec()));
 
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        let lines = text(&menu.lines(31, 13, SpinnerFrame::REST).0);
+        let lines = text(
+            &menu
+                .lines(
+                    31,
+                    13,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert_eq!(
             [lines[0].as_str(), lines[10].as_str()],
             [
@@ -9862,7 +10230,7 @@ mod tests {
                 " \u{f03ff} pi  <TAB> another agent",
             ]
         );
-        let done = closed(menu.key(&char('t')));
+        let done = closed(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
         let command = ["pi", "/skill:tigerstyle"].map(str::to_owned);
         assert_eq!(done, beside_row(command.to_vec()));
     }
@@ -9879,20 +10247,29 @@ mod tests {
 
         let enter = KeyEvent::from(KeyCode::Enter);
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, _) = stays(menu.key(&char('n')));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             beside_row(vec!["claude".to_owned()])
         );
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('c')));
-        let (menu, _) = stays(menu.key(&char('n')));
-        assert_eq!(closed(menu.key(&enter)), in_worktree(bare("claude")));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
+        assert_eq!(
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
+            in_worktree(bare("claude"))
+        );
 
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('c')));
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        let (menu, _) = stays(menu.key(&char('n')));
-        assert_eq!(closed(menu.key(&enter)), in_worktree(bare("pi")));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
+        assert_eq!(
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
+            in_worktree(bare("pi"))
+        );
 
         let codex = Picked::ByYou(Harness::Codex);
         let palette = |context: &Context| {
@@ -9903,7 +10280,7 @@ mod tests {
                 codex,
                 Begun::Menu,
             ));
-            closed(menu.key(&enter))
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled))
         };
         assert_eq!(palette(&view_row()), beside_row(vec!["codex".to_owned()]));
         assert_eq!(
@@ -9918,13 +10295,16 @@ mod tests {
         let opened_by = |group: char, key: char| {
             let unsaid = view_context_of(Machine::Local, unshelved_row());
             let (menu, _) = stays(opened(unsaid, Some(group)));
-            closed(menu.key(&char(key)))
+            closed(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled))
         };
         let unsaid = view_context_of(Machine::Local, unshelved_row());
         let (menu, _) = stays(opened(unsaid, Some('c')));
-        let (menu, _) = stays(menu.key(&char('n')));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            closed(menu.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(menu.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             beside_row(vec!["claude".to_owned()])
         );
         for (key, placing) in [('s', Placing::Split), ('t', Placing::Tab)] {
@@ -9945,7 +10325,7 @@ mod tests {
     fn copy_suggested_command_is_offered_on_a_view_and_emits_done() {
         let (menu, _) = stays(opened(view_row(), Some('c')));
         assert_eq!(
-            closed(menu.key(&char('y'))),
+            closed(menu.key(&char('y'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::CopySuggestedCommand(Machine::Local, ViewKey::terminal(4).key())
         );
         assert!(!worktree_on(Machine::Local).fits(Action::CopySuggestedCommand));
@@ -9957,7 +10337,17 @@ mod tests {
         let pi = Picked::ByView(Harness::Pi);
         let (menu, _) = stays(open_menu(view_row(), Some('c'), pi));
         let line = |menu: &InteractiveMenu, width| {
-            text(&menu.lines(width, 13, SpinnerFrame::REST).0)[10].clone()
+            text(
+                &menu
+                    .lines(
+                        width,
+                        13,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            )[10]
+                .clone()
         };
         assert_eq!(
             line(&menu, 42),
@@ -9970,13 +10360,22 @@ mod tests {
         assert_eq!(line(&menu, 31), " \u{f03ff} pi, the terminal's  <TAB>");
         assert_eq!(line(&menu, 23), " \u{f03ff} pi  <TAB>");
         assert_eq!(line(&menu, 11), " \u{f03ff} pi");
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Antigravity));
         assert_eq!(line(&menu, 31), " \u{f1a0} agy  <TAB> another agent");
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Codex));
         assert_eq!(line(&menu, 31), " \u{ec81} codex  <TAB> another agent");
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Keep(CLAUDE));
         assert_eq!(line(&menu, 31), " \u{ec82} claude  <TAB> another agent");
     }
@@ -9984,11 +10383,17 @@ mod tests {
     #[test]
     fn tab_does_nothing_where_the_menu_starts_no_agent() {
         let (menu, _) = stays(opened(view_row(), None));
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let (menu, wants) = stays(menu.key(&char('t')));
+        let (menu, wants) = stays(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let (_, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (_, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Nothing);
     }
 
@@ -10009,7 +10414,7 @@ mod tests {
     fn a_key_for_the_last_command_holds_to_the_run_it_was_pressed_on() {
         let went = |ran: Ran| {
             let (menu, _) = stays(opened(ended_row(), Some('c')));
-            let (menu, _) = waits(menu.key(&char('f')));
+            let (menu, _) = waits(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled));
             menu.into_reading()
                 .ok()
                 .unwrap()
@@ -10036,7 +10441,7 @@ mod tests {
         );
         let (mut menu, _) = stays(opened(busy, Some('c')));
         menu.reran(Ran::Ended(cargo_test()));
-        let (_, wants) = waits(menu.key(&char('f')));
+        let (_, wants) = waits(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             WaitingWants::Printed {
@@ -10051,7 +10456,7 @@ mod tests {
     fn a_key_for_the_last_command_starts_an_agent_on_what_it_printed() {
         let current = Ran::Ended(cargo_test());
         let (menu, _) = stays(opened(ended_row(), Some('c')));
-        let (menu, wants) = waits(menu.key(&char('e')));
+        let (menu, wants) = waits(menu.key(&char('e'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             WaitingWants::Printed {
@@ -10078,7 +10483,7 @@ mod tests {
 
         let pi = Picked::ByView(Harness::Pi);
         let (menu, _) = stays(open_menu(ended_row(), Some('c'), pi));
-        let (menu, _) = waits(menu.key(&char('e')));
+        let (menu, _) = waits(menu.key(&char('e'), luned::keys::SingleKeyShortcuts::Enabled));
         let kept = Kept {
             file: "/run/lune/printed/1.txt".to_owned(),
             lines: 3,
@@ -10095,7 +10500,7 @@ mod tests {
         for (harness, flag) in [(Harness::Antigravity, "-i"), (Harness::Codex, "--")] {
             let picked = Picked::ByView(harness);
             let (menu, _) = stays(open_menu(ended_row(), Some('c'), picked));
-            let (menu, _) = waits(menu.key(&char('e')));
+            let (menu, _) = waits(menu.key(&char('e'), luned::keys::SingleKeyShortcuts::Enabled));
             let kept = Kept {
                 file: "/run/lune/printed/1.txt".to_owned(),
                 lines: 3,
@@ -10115,7 +10520,7 @@ mod tests {
         }
 
         let (menu, _) = stays(opened(ended_row(), Some('c')));
-        let (menu, _) = waits(menu.key(&char('f')));
+        let (menu, _) = waits(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled));
         let done = menu
             .into_reading()
             .ok()
@@ -10127,7 +10532,7 @@ mod tests {
         assert_eq!(done, beside_row(command));
 
         let (menu, _) = stays(opened(ended_row(), Some('c')));
-        let (menu, _) = waits(menu.key(&char('f')));
+        let (menu, _) = waits(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled));
         let done = menu
             .into_reading()
             .ok()
@@ -10188,7 +10593,7 @@ mod tests {
     #[test]
     fn a_key_for_the_checks_starts_an_agent_on_those_that_failed() {
         let (menu, _) = stays(opened(pull_row(open_state(true)), Some('g')));
-        let (menu, wants) = waits(menu.key(&char('c')));
+        let (menu, wants) = waits(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             WaitingWants::Checks {
@@ -10213,7 +10618,7 @@ mod tests {
 
         let fetched = |checks: Result<Failing, String>| {
             let (menu, _) = stays(opened(pull_row(open_state(false)), Some('g')));
-            let (menu, _) = waits(menu.key(&char('c')));
+            let (menu, _) = waits(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
             menu.into_fetching().ok().unwrap().checked(checks)
         };
         let wrong = |why: &str| Done::Wrong(why.to_owned());
@@ -10253,7 +10658,7 @@ mod tests {
 
     fn rebasing(context: Context) -> WaitingMenu {
         let (menu, _) = stays(opened(context, Some('g')));
-        let (menu, wants) = waits(menu.key(&char('r')));
+        let (menu, wants) = waits(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             WaitingWants::Rebase {
@@ -10340,7 +10745,7 @@ mod tests {
             (Harness::Pi, "--"),
         ] {
             let (menu, _) = stays(open_menu(view_row(), Some('g'), Picked::ByView(harness)));
-            let (menu, _) = waits(menu.key(&char('r')));
+            let (menu, _) = waits(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
             let done = menu
                 .into_rebasing()
                 .ok()
@@ -10408,7 +10813,7 @@ mod tests {
     fn a_key_for_the_checks_needs_an_open_pull_request() {
         let refused = |context: Context| {
             let (menu, _) = stays(opened(context, Some('g')));
-            closed(menu.key(&char('c')))
+            closed(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled))
         };
         let wrong = |why: &str| Done::Wrong(why.to_owned());
         let none = "menu: gh has found no pull request of terminal 4's branch";
@@ -10429,7 +10834,7 @@ mod tests {
     fn a_key_for_the_last_command_needs_a_shell_at_its_prompt_after_one() {
         let refused = |context: Context| {
             let (menu, _) = stays(opened(context, Some('c')));
-            match closed(menu.key(&char('f'))) {
+            match closed(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled)) {
                 Done::Wrong(why) => why,
                 done => panic!("it did {done:?}"),
             }
@@ -10480,7 +10885,10 @@ mod tests {
                 Done::Ask(Box::new(row.clone()))
             );
             let (menu, _) = stays(opened(row.clone(), None));
-            assert_eq!(closed(menu.key(&char('a'))), Done::Ask(Box::new(row)));
+            assert_eq!(
+                closed(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled)),
+                Done::Ask(Box::new(row))
+            );
         }
     }
 
@@ -10490,7 +10898,10 @@ mod tests {
         for on in [Machine::Local, vps] {
             let row = view_context_of(on.clone(), row());
             let (menu, _) = stays(opened(row, Some('i')));
-            assert_eq!(closed(menu.key(&char('f'))), Done::FileIssue(on));
+            assert_eq!(
+                closed(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled)),
+                Done::FileIssue(on)
+            );
         }
         let unrepositoried = view_context_of(
             Machine::Local,
@@ -10513,10 +10924,19 @@ mod tests {
                     if *chain == Chain::PickProject(ProjectPurpose::FileIssue)
             ));
             let (menu, _) = stays(opened(row, Some('i')));
-            let lines = text(&menu.lines(31, 12, SpinnerFrame::REST).0);
+            let lines = text(
+                &menu
+                    .lines(
+                        31,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            );
             assert!(lines.contains(&" f  File…".to_owned()), "{lines:?}");
             assert_eq!(
-                closed(menu.key(&char('f'))),
+                closed(menu.key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled)),
                 Done::FileIssue(Machine::Local)
             );
         }
@@ -10526,7 +10946,16 @@ mod tests {
     fn the_brief_group_briefs_you_by_the_row_the_menu_is_for() {
         let (menu, _) = stays(opened(session_row(), Some('b')));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Brief ───────────────────────",
                 " e  Every session",
@@ -10551,7 +10980,11 @@ mod tests {
             ),
         ] {
             let (menu, _) = stays(opened(row, Some('b')));
-            assert_eq!(closed(menu.key(&char(key))), Done::Brief(briefed), "{key}");
+            assert_eq!(
+                closed(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled)),
+                Done::Brief(briefed),
+                "{key}"
+            );
         }
     }
 
@@ -10589,9 +11022,11 @@ mod tests {
         let enter = KeyEvent::from(KeyCode::Enter);
         let renamed = |context: Context, domain: char, to: &str| {
             let (menu, _) = stays(opened(context, Some(domain)));
-            let (menu, _) = stays(menu.key(&char('r')));
-            let menu = to.chars().fold(menu, |menu, c| stays(menu.key(&char(c))).0);
-            menu.key(&enter)
+            let (menu, _) = stays(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
+            let menu = to.chars().fold(menu, |menu, c| {
+                stays(menu.key(&char(c), luned::keys::SingleKeyShortcuts::Enabled)).0
+            });
+            menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)
         };
         let logs = || projects::Name::parse("logs").unwrap();
         let to = || Some(logs());
@@ -10616,7 +11051,16 @@ mod tests {
         assert_eq!(done, Done::Rename(Machine::Local, project));
         let (menu, _) = stays(renamed(session_row(), 'p', " "));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[..3],
             [
                 "─ Rename ──────────────────────",
                 "  ",
@@ -10648,9 +11092,18 @@ mod tests {
             Done::Rename(Machine::Local, Rename::Worktree(worktree(), api))
         );
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let (menu, _) = stays(menu.key(&char('r')));
+        let (menu, _) = stays(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[1..3],
             [" ", " its new name; with none, it"]
         );
         let unshelved = view_context_of(Machine::Local, unshelved_row());
@@ -10664,14 +11117,26 @@ mod tests {
     fn m_a_opens_a_box_for_a_machine_s_destination() {
         for context in [view_row(), session_row(), local_header(), remote_header()] {
             let (menu, wants) = stays(opened(context, Some('m')));
-            let (menu, _) = stays(menu.key(&char('a')));
+            let (menu, _) = stays(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled));
             assert_eq!(wants, InteractiveWants::Nothing);
-            let menu = "me x"
-                .chars()
-                .fold(menu, |menu, c| stays(menu.key(&char(c))).0);
-            let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Enter)));
+            let menu = "me x".chars().fold(menu, |menu, c| {
+                stays(menu.key(&char(c), luned::keys::SingleKeyShortcuts::Enabled)).0
+            });
+            let (menu, _) = stays(menu.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled,
+            ));
             assert_eq!(
-                text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+                text(
+                    &menu
+                        .lines(
+                            31,
+                            9,
+                            SpinnerFrame::REST,
+                            luned::keys::SingleKeyShortcuts::Enabled
+                        )
+                        .0
+                ),
                 [
                     "─ ssh ─────────────────────────",
                     " me x",
@@ -10681,20 +11146,42 @@ mod tests {
                 ]
             );
             let menu = (0..2).fold(menu, |menu, _| {
-                stays(menu.key(&KeyEvent::from(KeyCode::Backspace))).0
+                stays(menu.key(
+                    &KeyEvent::from(KeyCode::Backspace),
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                ))
+                .0
             });
-            let (menu, _) = stays(menu.key(&char('@')));
-            let (menu, _) = stays(menu.key(&char('v')));
-            let lines = text(&menu.lines(31, 9, SpinnerFrame::REST).0);
+            let (menu, _) = stays(menu.key(&char('@'), luned::keys::SingleKeyShortcuts::Enabled));
+            let (menu, _) = stays(menu.key(&char('v'), luned::keys::SingleKeyShortcuts::Enabled));
+            let lines = text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            );
             assert_eq!(lines[1..3], [" me@v", " what you type ssh to it: a"]);
-            let added = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
+            let added = closed(menu.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled,
+            ));
             assert_eq!(added, Done::Ssh("me@v".parse().unwrap()));
         }
         let (menu, _) = stays(opened(view_row(), Some('m')));
-        let (menu, _) = stays(menu.key(&char('a')));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert!(matches!(menu.stage, InteractiveStage::Typing { .. }));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Esc),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(
             title(match &menu.stage {
                 InteractiveStage::Choosing(keys) => keys,
@@ -10708,7 +11195,11 @@ mod tests {
     fn another_machine_s_row_lists_what_works_there_and_does_it_there() {
         let vps = || Machine::Remote("me@vps".parse().unwrap());
         let view = own_view_on(vps());
-        let done = closed(stays(opened(view.clone(), Some('r'))).0.key(&char('t')));
+        let done = closed(
+            stays(opened(view.clone(), Some('r')))
+                .0
+                .key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled),
+        );
         let opens = agent(
             ["claude", "/thermo-nuclear-review"]
                 .map(str::to_owned)
@@ -10726,7 +11217,7 @@ mod tests {
             }
         );
         let (menu, _) = stays(opened(view.clone(), Some('t')));
-        let plan_view = planning(menu.key(&char('d')));
+        let plan_view = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let (session, scope) = (
             project().listed().clone(),
             Scope::View(ViewKey::terminal(4)),
@@ -10734,7 +11225,8 @@ mod tests {
         assert_eq!((plan_view.session(), plan_view.scope()), (&session, scope));
 
         let (menu, _) = stays(opened(worktree_on(vps()), Some('w')));
-        let plan_worktree = planning(menu.key(&char('d')));
+        let plan_worktree =
+            planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
         assert_eq!(
             (plan_worktree.session(), plan_worktree.scope()),
@@ -10754,7 +11246,11 @@ mod tests {
                 ('h', highlighted),
             ] {
                 let (menu, _) = stays(opened(row.clone(), Some('b')));
-                assert_eq!(closed(menu.key(&char(key))), Done::Brief(briefed), "{key}");
+                assert_eq!(
+                    closed(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled)),
+                    Done::Brief(briefed),
+                    "{key}"
+                );
             }
             assert_eq!(
                 closed(opened(row.clone(), Some('a'))),
@@ -10793,7 +11289,7 @@ mod tests {
     #[test]
     fn the_merged_worktrees_key_is_on_a_row_in_a_repository_alone() {
         let (menu, _) = stays(opened(view_row(), Some('w')));
-        let (menu, wants) = waits(menu.key(&char('m')));
+        let (menu, wants) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, WaitingWants::Prunes { dir: main_dir() });
         assert!(menu.turning() && menu.into_sweeping().is_ok());
 
@@ -10829,10 +11325,19 @@ mod tests {
             why: "it has a view".to_owned(),
         });
         let (menu, _) = stays(opened(view_row(), Some('w')));
-        let (menu, _) = waits(menu.key(&char('m')));
+        let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = swept_menu(menu.into_sweeping().ok().unwrap().swept(Ok(plan)));
         assert_eq!(
-            text(&menu.lines(33, 20, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        33,
+                        20,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Worktree ─────────────── lune ─",
                 " Delete 3 merged worktrees?",
@@ -10845,7 +11350,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            text(&menu.lines(33, 7, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        33,
+                        7,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Worktree ─────────────── lune ─",
                 " Delete 3 merged worktrees?",
@@ -10857,7 +11371,7 @@ mod tests {
             ]
         );
         let (menu, _) = stays(opened(view_row(), Some('w')));
-        let (menu, _) = waits(menu.key(&char('m')));
+        let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let mut plan = merged_plan(&[]);
         for name in ["k1", "k2", "k3"] {
             plan.kept.push(prunes::Kept {
@@ -10868,7 +11382,16 @@ mod tests {
         }
         let menu = swept_menu(menu.into_sweeping().ok().unwrap().swept(Ok(plan)));
         assert_eq!(
-            text(&menu.lines(33, 6, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        33,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Worktree ─────────────── lune ─",
                 " No merged worktree to delete",
@@ -10884,10 +11407,10 @@ mod tests {
     fn the_list_goes_ahead_on_yes_with_what_it_listed_alone() {
         let (one, two) = (("one", 1, 5), ("two", 2, 5));
         let (menu, _) = stays(opened(view_row(), Some('w')));
-        let (menu, _) = waits(menu.key(&char('m')));
+        let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         for key in ['y', 'm'] {
             let (asked, _) = stays(opened(view_row(), Some('w')));
-            let (asked, _) = waits(asked.key(&char('m')));
+            let (asked, _) = waits(asked.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
             let asked = swept_menu(
                 asked
                     .into_sweeping()
@@ -10895,7 +11418,8 @@ mod tests {
                     .unwrap()
                     .swept(Ok(merged_plan(&[one, two]))),
             );
-            let (asked, wants) = waits(asked.key(&char(key)));
+            let (asked, wants) =
+                waits(asked.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled));
             let agreed = merged_plan(&[two, one]).deletes();
             assert_eq!(
                 wants,
@@ -10920,36 +11444,66 @@ mod tests {
                 .unwrap()
                 .swept(Ok(merged_plan(&[one, two]))),
         );
-        let (menu, wants) = stays(menu.key(&char('x')));
+        let (menu, wants) = stays(menu.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let (menu, _) = waits(menu.key(&char('y')));
+        let (menu, _) = waits(menu.key(&char('y'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = menu
             .into_pruning()
             .ok()
             .unwrap()
             .changed(merged_plan(&[one]));
         assert_eq!(
-            text(&menu.lines(40, 9, SpinnerFrame::REST).0)[1],
+            text(
+                &menu
+                    .lines(
+                        40,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[1],
             " Delete 1 merged worktree?"
         );
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[1],
             " s  Switch"
         );
-        let (menu, _) = waits(menu.key(&char('m')));
+        let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = swept_menu(
             menu.into_sweeping()
                 .ok()
                 .unwrap()
                 .swept(Ok(merged_plan(&[one]))),
         );
-        let (menu, _) = stays(menu.key(&char('n')));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[1],
             " s  Switch"
         );
-        let (menu, _) = waits(menu.key(&char('m')));
+        let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = swept_menu(
             menu.into_sweeping()
                 .ok()
@@ -10957,7 +11511,10 @@ mod tests {
                 .swept(Ok(merged_plan(&[one]))),
         );
         assert_eq!(
-            closed(menu.key(&KeyEvent::from(KeyCode::Esc))),
+            closed(menu.key(
+                &KeyEvent::from(KeyCode::Esc),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             Done::Nothing
         );
     }
@@ -10966,9 +11523,19 @@ mod tests {
     fn the_list_asks_of_the_branches_that_go_on_a_remote_too() {
         let asked = |plan: prunes::Plan| {
             let (menu, _) = stays(opened(view_row(), Some('w')));
-            let (menu, _) = waits(menu.key(&char('m')));
+            let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
             let menu = swept_menu(menu.into_sweeping().ok().unwrap().swept(Ok(plan)));
-            text(&menu.lines(33, 20, SpinnerFrame::REST).0)[1..3].to_vec()
+            text(
+                &menu
+                    .lines(
+                        33,
+                        20,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            )[1..3]
+                .to_vec()
         };
         let on_origin = |branch: &str| {
             prunes::Pushed::Goes(prunes::RemoteBranch {
@@ -10993,7 +11560,7 @@ mod tests {
     #[test]
     fn nothing_to_delete_asks_nothing() {
         let (menu, _) = stays(opened(view_row(), Some('w')));
-        let (waiting, _) = waits(menu.key(&char('m')));
+        let (waiting, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let listed = swept_menu(
             waiting
                 .into_sweeping()
@@ -11002,7 +11569,16 @@ mod tests {
                 .swept(Ok(merged_plan(&[]))),
         );
         assert_eq!(
-            text(&listed.lines(33, 9, SpinnerFrame::REST).0),
+            text(
+                &listed
+                    .lines(
+                        33,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Worktree ─────────────── lune ─",
                 " No merged worktree to delete",
@@ -11010,15 +11586,19 @@ mod tests {
                 " <BS> - Back, <ESC> - Close",
             ]
         );
-        let (listed, wants) = stays(listed.key(&char('y')));
+        let (listed, wants) =
+            stays(listed.key(&char('y'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            closed(listed.key(&KeyEvent::from(KeyCode::Esc))),
+            closed(listed.key(
+                &KeyEvent::from(KeyCode::Esc),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             Done::Nothing
         );
 
         let (menu, _) = stays(opened(view_row(), Some('w')));
-        let (menu, _) = waits(menu.key(&char('m')));
+        let (menu, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let wrong = swept_closed(
             menu.into_sweeping()
                 .ok()
@@ -11035,7 +11615,16 @@ mod tests {
     fn a_machine_s_header_has_the_menu_forget_it() {
         let (menu, _) = stays(opened(remote_header(), Some('m')));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Machine ─────────────────────",
                 " a  Add…",
@@ -11044,18 +11633,25 @@ mod tests {
             ]
         );
         assert_eq!(
-            closed(menu.key(&char('d'))),
+            closed(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Forget("me@vps".parse().unwrap())
         );
 
         let vps = || Machine::Remote("me@vps".parse().unwrap());
         for (header, machine) in [(local_header(), Machine::Local), (remote_header(), vps())] {
             let (menu, _) = stays(opened(header.clone(), Some('b')));
-            assert_eq!(closed(menu.key(&char('e'))), Done::Brief(Briefed::Every));
+            assert_eq!(
+                closed(menu.key(&char('e'), luned::keys::SingleKeyShortcuts::Enabled)),
+                Done::Brief(Briefed::Every)
+            );
             for key in ['t', 'h'] {
                 let (menu, _) = stays(opened(header.clone(), Some('b')));
                 let briefed = Briefed::Machine(machine.clone());
-                assert_eq!(closed(menu.key(&char(key))), Done::Brief(briefed), "{key}");
+                assert_eq!(
+                    closed(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled)),
+                    Done::Brief(briefed),
+                    "{key}"
+                );
             }
         }
     }
@@ -11064,7 +11660,17 @@ mod tests {
     fn the_menu_lists_only_the_keys_that_work_on_its_context() {
         let at = |context: Context, group: Option<char>| {
             let (menu, _) = stays(opened(context, group));
-            text(&menu.lines(40, 18, SpinnerFrame::REST).0)[1..].to_vec()
+            text(
+                &menu
+                    .lines(
+                        40,
+                        18,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            )[1..]
+                .to_vec()
         };
         assert_eq!(
             at(project_on(Machine::Local), Some('p')),
@@ -11116,7 +11722,7 @@ mod tests {
     fn a_menu_that_cannot_open_beside_its_row_says_why() {
         let unsaid = view_context_of(Machine::Local, unshelved_row());
         let (menu, _) = stays(opened(unsaid, Some('c')));
-        let done = closed(menu.key(&char('/')));
+        let done = closed(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(matches!(done, Done::Wrong(why) if why.contains("where terminal 4 works")));
     }
 
@@ -11133,7 +11739,8 @@ mod tests {
     fn slash_searches_the_skills_and_enter_starts_an_agent_on_the_one_picked() {
         let first = skills::AskId::first();
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (mut menu, wants) = stays(menu.key(&char('/')));
+        let (mut menu, wants) =
+            stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::Skills {
@@ -11143,26 +11750,64 @@ mod tests {
             }
         );
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[..3],
             ["─ Skills ────────── lune/main ─", " ", " finding skills…"]
         );
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
-        let lit: Vec<_> = menu.lines(31, 6, SpinnerFrame::REST).0[2..4]
+        let lit: Vec<_> = menu
+            .lines(
+                31,
+                6,
+                SpinnerFrame::REST,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            )
+            .0[2..4]
             .iter()
             .map(|line| line.style.bg)
             .collect();
         assert_eq!(lit, [Some(BOX_HIGHLIGHT), None]);
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[4],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[4],
             " \u{ec82} claude  <TAB> another agent"
         );
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[0],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[0],
             "─ Agent ─────────── lune/main ─"
         );
         let second = first.next();
-        let (mut menu, wants) = stays(menu.key(&char('/')));
+        let (mut menu, wants) =
+            stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::Skills {
@@ -11173,21 +11818,42 @@ mod tests {
         );
         menu.found(CLAUDE, first, Err("stale timeout".to_owned()));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             " finding skills…",
             "stale reply from before Backspace does not fill the reopened search"
         );
         menu.found(CLAUDE, second, Ok(skills(&["code-review", "tigerstyle"])));
         assert!(menu.paste("ti\n"));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[..3],
             [
                 "─ Skills ────────── lune/main ─".to_owned(),
                 " ti".to_owned(),
                 "▸ /tigerstyle  tigerstyle it".to_owned(),
             ]
         );
-        let done = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
+        let done = closed(menu.key(
+            &KeyEvent::from(KeyCode::Enter),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         let command = agents::on_skill(CLAUDE, NameRef::from_static("tigerstyle"), None)
             .unwrap()
             .words()
@@ -11213,10 +11879,13 @@ mod tests {
         let first = skills::AskId::first();
         let second = first.next();
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (mut menu, _) = stays(menu.key(&char('/')));
+        let (mut menu, _) = stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
-        let (menu, _) = stays(menu.key(&char('t')));
-        let (mut menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, _) = stays(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (mut menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(
             wants,
             InteractiveWants::Refind {
@@ -11226,24 +11895,63 @@ mod tests {
             }
         );
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[..3],
             ["─ Skills ────────── lune/main ─", " t", " finding skills…",]
         );
         menu.found(CLAUDE, first, Ok(skills(&["tigerstyle"])));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             " finding skills…"
         );
         menu.found(Harness::Pi, second, Ok(skills(&["tdd", "code-review"])));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             "▸ /tdd  tdd it"
         );
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[4],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[4],
             " \u{f03ff} pi  <TAB> another agent"
         );
-        let done = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
+        let done = closed(menu.key(
+            &KeyEvent::from(KeyCode::Enter),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         let command = agents::on_skill(Harness::Pi, NameRef::from_static("tdd"), None)
             .unwrap()
             .words()
@@ -11255,11 +11963,23 @@ mod tests {
     fn tab_cycling_back_to_the_same_harness_ignores_stale_skills_replies() {
         let first = skills::AskId::first();
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, _) = stays(menu.key(&char('/')));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        let (mut menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        let (menu, _) = stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (mut menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Tab),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         let fifth = skills::AskId::of(5).unwrap();
         assert_eq!(
             wants,
@@ -11271,12 +11991,30 @@ mod tests {
         );
         menu.found(CLAUDE, first, Err("stale claude reply".to_owned()));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             " finding skills…"
         );
         menu.found(CLAUDE, fifth, Ok(skills(&["tigerstyle"])));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             "▸ /tigerstyle  tigerstyle it"
         );
     }
@@ -11289,7 +12027,7 @@ mod tests {
         let (one, two) = (("one", 1, 5), ("two", 2, 5));
 
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, wants) = stays(menu.key(&char('/')));
+        let (menu, wants) = stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::Skills {
@@ -11299,10 +12037,16 @@ mod tests {
             }
         );
 
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
-        let (menu, _) = stays(menu.key(&char('w')));
-        let (waiting, _) = waits(menu.key(&char('m')));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Esc),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(&char('w'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (waiting, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = swept_menu(
             waiting
                 .into_sweeping()
@@ -11310,10 +12054,17 @@ mod tests {
                 .unwrap()
                 .swept(Ok(merged_plan(&[one, two]))),
         );
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
-        let (menu, _) = stays(menu.key(&char('c')));
-        let (mut menu, wants) = stays(menu.key(&char('/')));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (mut menu, wants) =
+            stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::Skills {
@@ -11325,14 +12076,29 @@ mod tests {
         );
         menu.found(CLAUDE, first, Err("stale before sweep".to_owned()));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             " finding skills…"
         );
 
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
-        let (menu, _) = stays(menu.key(&char('w')));
-        let (waiting, _) = waits(menu.key(&char('m')));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Esc),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(&char('w'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (waiting, _) = waits(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = swept_menu(
             waiting
                 .into_sweeping()
@@ -11340,16 +12106,23 @@ mod tests {
                 .unwrap()
                 .swept(Ok(merged_plan(&[one, two]))),
         );
-        let (waiting, _) = waits(menu.key(&char('y')));
+        let (waiting, _) = waits(menu.key(&char('y'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = waiting
             .into_pruning()
             .ok()
             .unwrap()
             .changed(merged_plan(&[one]));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
-        let (menu, _) = stays(menu.key(&char('c')));
-        let (mut menu, wants) = stays(menu.key(&char('/')));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let (menu, _) = stays(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (mut menu, wants) =
+            stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::Skills {
@@ -11362,12 +12135,30 @@ mod tests {
         menu.found(CLAUDE, first, Err("stale before prune".to_owned()));
         menu.found(CLAUDE, second, Err("stale from before prune".to_owned()));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             " finding skills…"
         );
         menu.found(CLAUDE, third, Ok(skills(&["tigerstyle"])));
         assert_eq!(
-            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        6,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[2],
             "▸ /tigerstyle  tigerstyle it"
         );
     }
@@ -11376,10 +12167,15 @@ mod tests {
     fn a_click_on_a_skill_starts_an_agent_on_it_as_enter_does() {
         let first = skills::AskId::first();
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (mut menu, _) = stays(menu.key(&char('/')));
+        let (mut menu, _) = stays(menu.key(&char('/'), luned::keys::SingleKeyShortcuts::Enabled));
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
         let skill = |name: &str| Name::new(name.to_owned()).expect("a name");
-        let (_, spots, _, _) = menu.lines(31, 6, SpinnerFrame::REST);
+        let (_, spots, _, _) = menu.lines(
+            31,
+            6,
+            SpinnerFrame::REST,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(spots.at(Position::new(4, 1)), None);
         assert_eq!(
             spots.at(Position::new(4, 2)),
@@ -11390,15 +12186,25 @@ mod tests {
             Some(&Choice::Skill(skill("tigerstyle")))
         );
         menu.scroll(1);
-        let lit: Vec<_> = menu.lines(31, 6, SpinnerFrame::REST).0[2..4]
+        let lit: Vec<_> = menu
+            .lines(
+                31,
+                6,
+                SpinnerFrame::REST,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            )
+            .0[2..4]
             .iter()
             .map(|line| line.style.bg)
             .collect();
         assert_eq!(lit, [None, Some(BOX_HIGHLIGHT)]);
-        let (menu, _) = stays(menu.key(&char('g')));
+        let (menu, _) = stays(menu.key(&char('g'), luned::keys::SingleKeyShortcuts::Enabled));
         let (menu, wants) = stays(menu.pick(&skill("code-review")));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Backspace),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         let done = closed(menu.pick(&skill("code-review")));
         let command = agents::on_skill(CLAUDE, NameRef::from_static("code-review"), None)
             .unwrap()
@@ -11461,7 +12267,7 @@ mod tests {
     #[test]
     fn a_close_with_no_agent_at_work_to_end_goes_ahead_at_once() {
         let (menu, _) = stays(opened(view_row(), Some('t')));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let scope = Scope::View(ViewKey::terminal(4));
         assert_eq!((menu.session(), menu.scope()), (&listed(), scope));
         let done = planned_closed(menu.planned(Ok(plan(vec![(4, Doing::Idle)]))));
@@ -11470,7 +12276,7 @@ mod tests {
             Done::Act(Machine::Local, Act::View(ViewKey::terminal(4)))
         );
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
         assert_eq!((menu.session(), menu.scope()), (&session, scope));
     }
@@ -11479,10 +12285,19 @@ mod tests {
     fn a_close_that_would_end_an_agent_at_work_asks_first() {
         let busy = || vec![(4, Doing::Busy)];
         let (menu, _) = stays(opened(view_row(), Some('t')));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = planned_asks(menu.planned(Ok(plan(busy()))));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Terminal ──────── lune/main ─",
                 " Close the view? 1 agent, 1",
@@ -11490,17 +12305,26 @@ mod tests {
                 " <y> Yes <BS> Back <ESC> Close",
             ]
         );
-        let (menu, _) = stays(menu.key(&char('n')));
-        let menu = planning(menu.key(&char('d')));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = planned_asks(menu.planned(Ok(plan(busy()))));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let scope = Scope::View(ViewKey::terminal(4));
         assert_eq!((menu.session(), menu.scope()), (&listed(), scope));
         let waiting = || vec![(4, Doing::Waiting)];
         let menu = planned_asks(menu.planned(Ok(plan(waiting()))));
-        let asking = text(&menu.lines(31, 9, SpinnerFrame::REST).0);
+        let asking = text(
+            &menu
+                .lines(
+                    31,
+                    9,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert_eq!(asking[1..3], [" Close the view? 1 agent, 1", " waiting"]);
-        let menu = planning(menu.key(&char('y')));
+        let menu = planning(menu.key(&char('y'), luned::keys::SingleKeyShortcuts::Enabled));
         let act = Act::View(ViewKey::terminal(4));
         assert_eq!(
             planned_closed(menu.planned(Ok(plan(waiting())))),
@@ -11520,29 +12344,42 @@ mod tests {
         };
         let plans = (listed(), Scope::View(ViewKey::terminal(4)));
         for begun in [Begun::Menu, Begun::Chord] {
-            let (menu, wants) = stays(asking(begun).key(&held));
+            let (menu, wants) =
+                stays(asking(begun).key(&held, luned::keys::SingleKeyShortcuts::Enabled));
             assert_eq!(wants, InteractiveWants::Nothing, "a held d says no yes");
-            let plan_menu = planning(menu.key(&char('y')));
+            let plan_menu =
+                planning(menu.key(&char('y'), luned::keys::SingleKeyShortcuts::Enabled));
             assert_eq!(
                 (plan_menu.session(), plan_menu.scope()),
                 (&plans.0, plans.1),
                 "y says yes to {begun:?}"
             );
         }
-        let plan_menu = planning(asking(Begun::Menu).key(&char('d')));
+        let plan_menu =
+            planning(asking(Begun::Menu).key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             (plan_menu.session(), plan_menu.scope()),
             (&plans.0, plans.1),
             "Space t d d says yes with the key again"
         );
-        let (menu, wants) = stays(asking(Begun::Chord).key(&char('d')));
+        let (menu, wants) =
+            stays(asking(Begun::Chord).key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::Nothing,
             "a third d after d d says no yes"
         );
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[1..3],
             [" Close the view? 1 agent, 1", " busy"],
             "the question stays"
         );
@@ -11568,23 +12405,32 @@ mod tests {
     #[test]
     fn a_close_of_a_worktree_whose_terminals_hold_unread_files_asks_first() {
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = planned_asks(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..4],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[1..4],
             [
                 " Close the worktree? 1 agent,",
                 " 1 unknown",
                 " <y> Yes <BS> Back <ESC> Close",
             ]
         );
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
         assert_eq!((menu.session(), menu.scope()), (&session, scope));
         let done = planned_closed(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
         assert_eq!(done, Done::Act(Machine::Local, worktree_act()));
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let done = planned_closed(menu.planned(Ok(worktree_plan(vec![(9, Doing::Busy)]))));
         assert_eq!(done, Done::Act(Machine::Local, worktree_act()));
     }
@@ -11601,21 +12447,40 @@ mod tests {
         let planned = |agents: Vec<(u32, Doing)>| planned(act.clone(), agents);
         for on in [Machine::Local, vps()] {
             let (menu, _) = stays(opened(project_on(on.clone()), Some('p')));
-            let menu = planning(menu.key(&char('d')));
+            let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
             let (session, scope) = (project().listed().clone(), Scope::Project);
             assert_eq!((menu.session(), menu.scope()), (&session, scope));
             let menu = planned_asks(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
             assert_eq!(
-                text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
+                text(
+                    &menu
+                        .lines(
+                            31,
+                            9,
+                            SpinnerFrame::REST,
+                            luned::keys::SingleKeyShortcuts::Enabled
+                        )
+                        .0
+                )[1..3],
                 [" Close project lune? 1 agent,", " 1 busy",]
             );
-            let menu = planning(menu.key(&char('d')));
+            let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
             let done = planned_closed(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
             assert_eq!(done, Done::Act(on.clone(), act.clone()));
             let (menu, _) = stays(opened(project_on(on.clone()), Some('p')));
-            let menu = planning(menu.key(&char('d')));
+            let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
             let menu = planned_asks(menu.planned(Ok(planned(Vec::new()))));
-            let asks = text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3].to_vec();
+            let asks = text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            )[1..3]
+                .to_vec();
             assert_eq!(
                 asks,
                 [
@@ -11623,7 +12488,7 @@ mod tests {
                     " <y> Yes <BS> Back <ESC> Close"
                 ]
             );
-            let menu = planning(menu.key(&char('d')));
+            let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
             assert_eq!(
                 planned_closed(menu.planned(Ok(planned(Vec::new())))),
                 Done::Act(on, act.clone())
@@ -11661,7 +12526,15 @@ mod tests {
     }
 
     fn drawing(menu: &InteractiveMenu) -> impl FnOnce(&mut Buffer, Rect) -> Drawn + '_ {
-        move |buffer, over| menu.draw(buffer, over, UNIX_EPOCH).0
+        move |buffer, over| {
+            menu.draw(
+                buffer,
+                over,
+                UNIX_EPOCH,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            )
+            .0
+        }
     }
 
     #[test]
@@ -11695,7 +12568,7 @@ mod tests {
             ]
         );
 
-        let (menu, _) = stays(menu.key(&char('c')));
+        let (menu, _) = stays(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
         let right = "z".repeat(7);
         let rule = format!("─ Agent {} lune/main ─", "─".repeat(21));
         assert_eq!(
@@ -11736,7 +12609,12 @@ mod tests {
 
     fn clicked(menu: &InteractiveMenu, text: &str) -> Option<Choice> {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 20));
-        let (drawn, _, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 20), UNIX_EPOCH);
+        let (drawn, _, _) = menu.draw(
+            &mut buffer,
+            Rect::new(10, 0, 50, 20),
+            UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let at = drawn_at(&buffer, text).expect("drawn");
         assert!(
             drawn.boxed().is_some_and(|area| area.contains(at)),
@@ -11765,7 +12643,7 @@ mod tests {
         assert_eq!(clicked(&menu, "Ask"), Some(pressed(KeyCode::Char('a'))));
         assert_eq!(clicked(&menu, "─ lune"), None);
 
-        let (menu, _) = stays(menu.key(&char('c')));
+        let (menu, _) = stays(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             clicked(&menu, "/tigerstyle"),
             Some(pressed(KeyCode::Char('t')))
@@ -11780,7 +12658,7 @@ mod tests {
     fn a_click_on_a_close_asks_first_as_its_key_does() {
         let (menu, _) = stays(opened(view_row(), Some('t')));
         assert_eq!(clicked(&menu, "Close"), Some(pressed(KeyCode::Char('d'))));
-        let menu = planning(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let busy = vec![(4, Doing::Busy)];
         let menu = planned_asks(menu.planned(Ok(plan(busy))));
         assert_eq!(clicked(&menu, "<y>"), Some(pressed(KeyCode::Char('y'))));
@@ -11796,7 +12674,10 @@ mod tests {
     }
 
     fn pulling_on(row: Context, key: char) -> PullingMenu {
-        let (menu, wants) = pulls(InteractiveMenu::pull(id(), row, link(), CLAUDE).key(&char(key)));
+        let (menu, wants) = pulls(
+            InteractiveMenu::pull(id(), row, link(), CLAUDE)
+                .key(&char(key), luned::keys::SingleKeyShortcuts::Enabled),
+        );
         let wanted = if key == 'r' {
             Wanted::AtHead
         } else {
@@ -11830,7 +12711,16 @@ mod tests {
     fn the_menu_for_a_pull_request_has_a_key_for_a_worktree_and_one_for_a_review() {
         let menu = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         assert_eq!(
-            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ !2736 ──────── cashubtc/cdk ─",
                 " r  Review",
@@ -11840,16 +12730,17 @@ mod tests {
                 " <ESC> - Close",
             ]
         );
-        let (menu, wants) = stays(menu.key(&char('x')));
+        let (menu, wants) = stays(menu.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
         let syncing = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
-        let (syncing, wants) = pulls(syncing.key(&char('r')));
+        let (syncing, wants) =
+            pulls(syncing.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AtHead));
         assert_eq!(
             text(&syncing.lines(31, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Syncing !2736…"
         );
-        let (menu, wants) = pulls(menu.key(&char('w')));
+        let (menu, wants) = pulls(menu.key(&char('w'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
@@ -11950,18 +12841,32 @@ mod tests {
         let menu = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         let tab = KeyEvent::from(KeyCode::Tab);
         assert_eq!(
-            menu.lines(31, 9, SpinnerFrame::REST)
-                .1
-                .at(Position::new(5, 4)),
+            menu.lines(
+                31,
+                9,
+                SpinnerFrame::REST,
+                luned::keys::SingleKeyShortcuts::Enabled
+            )
+            .1
+            .at(Position::new(5, 4)),
             Some(&Choice::Key(tab))
         );
-        let (menu, wants) = stays(menu.key(&tab));
+        let (menu, wants) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[4],
+            text(
+                &menu
+                    .lines(
+                        31,
+                        9,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            )[4],
             " \u{f03ff} pi  <TAB> another agent"
         );
-        let (menu, _) = pulls(menu.key(&char('r')));
+        let (menu, _) = pulls(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         let folder = "/w/cdk/feat-x".to_owned();
         let work = Readied::Link(pull_request());
         let branch = Said::new("feat/x".to_owned());
@@ -12002,7 +12907,16 @@ mod tests {
         let issue = Work::Link(link.clone());
         let menu = InteractiveMenu::pull(id(), view_row(), issue.clone(), CLAUDE);
         assert_eq!(
-            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ #2736 ──────── cashubtc/cdk ─",
                 " t  Tackle",
@@ -12015,9 +12929,9 @@ mod tests {
                 " <ESC> - Close",
             ]
         );
-        let (menu, wants) = stays(menu.key(&char('r')));
+        let (menu, wants) = stays(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let (menu, wants) = pulls(menu.key(&char('t')));
+        let (menu, wants) = pulls(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(issue, Wanted::AsItIs));
         let folder = "/w/cdk/issue-2736".to_owned();
         let ready = Ready {
@@ -12079,7 +12993,8 @@ mod tests {
                 work: Readied::Link(link.clone()),
             };
             let (menu, _) = pulls(
-                InteractiveMenu::pull(id(), view_row(), Work::Link(link), harness).key(&char('t')),
+                InteractiveMenu::pull(id(), view_row(), Work::Link(link), harness)
+                    .key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled),
             );
             let (_, wants) = pulled_opens(
                 menu.into_pulling()
@@ -12103,8 +13018,10 @@ mod tests {
     fn t_on_a_worktree_that_moved_off_stays_open_saying_why_and_w_goes_on_from_there() {
         let link = Link::parse("https://github.com/cashubtc/cdk/issues/2736").expect("a link");
         let issue = Work::Link(link.clone());
-        let (menu, _) =
-            pulls(InteractiveMenu::pull(id(), view_row(), issue.clone(), CLAUDE).key(&char('t')));
+        let (menu, _) = pulls(
+            InteractiveMenu::pull(id(), view_row(), issue.clone(), CLAUDE)
+                .key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled),
+        );
         let ready = Ready {
             at: At::Unopened,
             folder: directory("/w/cdk/issue-2736"),
@@ -12134,18 +13051,35 @@ mod tests {
             " opens it",
             " <ESC> - Close",
         ];
-        let (lines, spots, _, _) = menu.lines(31, 14, SpinnerFrame::REST);
+        let (lines, spots, _, _) = menu.lines(
+            31,
+            14,
+            SpinnerFrame::REST,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(text(&lines), refused);
         assert_eq!(
             spots.at(Position::new(4, 3)),
             Some(&pressed(KeyCode::Char('w')))
         );
 
-        let (menu, wants) = stays(menu.key(&char('x')));
+        let (menu, wants) = stays(menu.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
-        assert_eq!(text(&menu.lines(31, 14, SpinnerFrame::REST).0), refused);
+        assert_eq!(
+            text(
+                &menu
+                    .lines(
+                        31,
+                        14,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
+            refused
+        );
 
-        let (menu, wants) = pulls(menu.key(&char('w')));
+        let (menu, wants) = pulls(menu.key(&char('w'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(issue, Wanted::AsItIs));
         assert!(menu.pulling());
     }
@@ -12162,7 +13096,16 @@ mod tests {
         };
         let menu = pulled_asks(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
         assert_eq!(
-            text(&menu.lines(31, 15, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        31,
+                        15,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ !2736 ──────── cashubtc/cdk ─",
                 " r  Review",
@@ -12177,7 +13120,7 @@ mod tests {
             ]
         );
 
-        let (menu, wants) = pulls(menu.key(&char('w')));
+        let (menu, wants) = pulls(menu.key(&char('w'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         let menu = menu.into_pulling().ok().unwrap();
         let found = Ok(here(ready));
@@ -12207,7 +13150,8 @@ mod tests {
             work: Readied::Link(pull_request()),
         };
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
-        let (menu, wants) = pulls(shipping(Harness::Pi).key(&char('s')));
+        let (menu, wants) =
+            pulls(shipping(Harness::Pi).key(&char('s'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         let (_, wants) = pulled_opens(
             menu.into_pulling()
@@ -12229,7 +13173,8 @@ mod tests {
                 },
             }
         );
-        let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
+        let (menu, _) =
+            pulls(shipping(Harness::Pi).key(&char('s'), luned::keys::SingleKeyShortcuts::Enabled));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let done = pulled_closed(
             menu.into_pulling()
@@ -12242,7 +13187,8 @@ mod tests {
         };
         assert_eq!(harness, FlowHarness::Pi);
         assert_eq!(go, Some(Place::View(ViewPlace::new_in("cdk", 2, 1, 9))));
-        let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
+        let (menu, _) =
+            pulls(shipping(Harness::Pi).key(&char('s'), luned::keys::SingleKeyShortcuts::Enabled));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let (_, wants) = pulled_opens(
             menu.into_pulling()
@@ -12256,10 +13202,15 @@ mod tests {
         );
 
         for flow_key in ['s', 'r'] {
-            let (menu, _) = pulls(shipping(Harness::Codex).key(&char(flow_key)));
+            let (menu, _) = pulls(
+                shipping(Harness::Codex)
+                    .key(&char(flow_key), luned::keys::SingleKeyShortcuts::Enabled),
+            );
             assert!(menu.pulling(), "Codex pulls and starts flow ({flow_key})");
         }
-        let (menu, _) = pulls(shipping(Harness::Codex).key(&char('w')));
+        let (menu, _) = pulls(
+            shipping(Harness::Codex).key(&char('w'), luned::keys::SingleKeyShortcuts::Enabled),
+        );
         assert!(menu.pulling(), "w asks no flow of Codex");
     }
 
@@ -12271,7 +13222,16 @@ mod tests {
         };
         let menu = InteractiveMenu::pull(id(), view_row(), file(), CLAUDE);
         assert_eq!(
-            text(&menu.lines(38, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        38,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ sync-rework ─ plans/sync-rework.md ─",
                 " t  Tackle",
@@ -12284,9 +13244,9 @@ mod tests {
                 " <ESC> - Close",
             ]
         );
-        let (menu, wants) = stays(menu.key(&char('r')));
+        let (menu, wants) = stays(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let (menu, wants) = pulls(menu.key(&char('t')));
+        let (menu, wants) = pulls(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, PullWants::Pull(file(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(38, 9, SpinnerFrame::REST).0)[1],
@@ -12343,8 +13303,10 @@ mod tests {
                 vec!["pi", "--", "Tackle /w/cdk/main/docs/plans/sync-rework.md"],
             ),
         ] {
-            let (menu, _) =
-                pulls(InteractiveMenu::pull(id(), view_row(), file(), harness).key(&char('t')));
+            let (menu, _) = pulls(
+                InteractiveMenu::pull(id(), view_row(), file(), harness)
+                    .key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled),
+            );
             let (_, wants) = pulled_opens(
                 menu.into_pulling()
                     .ok()
@@ -12361,11 +13323,14 @@ mod tests {
         }
 
         let pressed = |key: char| {
-            pulls(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key)))
-                .0
-                .into_pulling()
-                .ok()
-                .unwrap()
+            pulls(
+                InteractiveMenu::pull(id(), view_row(), file(), CLAUDE)
+                    .key(&char(key), luned::keys::SingleKeyShortcuts::Enabled),
+            )
+            .0
+            .into_pulling()
+            .ok()
+            .unwrap()
         };
         let (_, wants) = pulled_opens(pressed('w').pulled(Ok(here(ready())), Watched::Shown));
         assert_eq!(wants, made(None));
@@ -12499,7 +13464,16 @@ mod tests {
     fn ship_menu_offers_start_when_idle_and_contextual_controls_when_active() {
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('s')));
         assert_eq!(
-            text(&menu.lines(40, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        40,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Ship ───────────────────── lune/main ─",
                 " l  From link…",
@@ -12513,7 +13487,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            closed(menu.key(&char('a'))),
+            closed(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::StartFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -12530,7 +13504,7 @@ mod tests {
         let on_codex = Picked::ByYou(Harness::Codex);
         let (menu, _) = stays(open_menu(worktree_on(Machine::Local), Some('s'), on_codex));
         assert_eq!(
-            closed(menu.key(&char('a'))),
+            closed(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::StartFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -12599,7 +13573,16 @@ mod tests {
         );
         let (menu, _) = stays(opened(paused_target.clone(), Some('s')));
         assert_eq!(
-            text(&menu.lines(40, 12, SpinnerFrame::REST).0),
+            text(
+                &menu
+                    .lines(
+                        40,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled
+                    )
+                    .0
+            ),
             [
                 "─ Ship ───────────────────── lune/main ─",
                 " l  From link…",
@@ -12615,7 +13598,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            closed(menu.key(&char('o'))),
+            closed(menu.key(&char('o'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::ControlFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -12625,7 +13608,7 @@ mod tests {
         );
         let (menu, _) = stays(opened(paused_target, Some('s')));
         assert_eq!(
-            closed(menu.key(&char('d'))),
+            closed(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::ControlFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -12676,7 +13659,12 @@ mod tests {
             Origin::Sidebar,
         );
         let (menu, _) = stays(opened(settling_target, Some('s')));
-        let (lines, spots, _, _) = menu.lines(56, 12, SpinnerFrame::REST);
+        let (lines, spots, _, _) = menu.lines(
+            56,
+            12,
+            SpinnerFrame::REST,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let rendered = text(&lines);
         assert!(
             rendered
@@ -12694,9 +13682,9 @@ mod tests {
                 .is_none(),
             "wait note is not clickable"
         );
-        let (menu, _) = stays(menu.key(&char('r')));
+        let (menu, _) = stays(menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            closed(menu.key(&char('x'))),
+            closed(menu.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::ControlFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -12847,7 +13835,7 @@ mod tests {
 
         let (menu, _) = stays(opened(running_with_hold, Some('s')));
         assert_eq!(
-            closed(menu.key(&char('c'))),
+            closed(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::SetFlowHold {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -12935,7 +13923,7 @@ mod tests {
 
         let second = || stays(opened(context_for(Some(2), Some("#7")), Some('s'))).0;
         assert_eq!(
-            closed(second().key(&char('f'))),
+            closed(second().key(&char('f'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::MoveFlow {
                 on: Machine::Local,
                 asked: FlowMove {
@@ -12945,12 +13933,17 @@ mod tests {
             }
         );
         assert_eq!(
-            closed(second().key(&char('C'))),
+            closed(second().key(&char('C'), luned::keys::SingleKeyShortcuts::Enabled)),
             set(HoldChange::Start(None))
         );
 
-        let (picker, _) = stays(second().key(&char('A')));
-        let (lines, spots, _, _) = picker.lines(56, 12, SpinnerFrame::REST);
+        let (picker, _) = stays(second().key(&char('A'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (lines, spots, _, _) = picker.lines(
+            56,
+            12,
+            SpinnerFrame::REST,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let shown = text(&lines);
         let at = shown
             .iter()
@@ -12960,24 +13953,44 @@ mod tests {
         let at = Position::new(3, u16::try_from(at).unwrap());
         assert_eq!(spots.at(at), Some(&Choice::Flow(other)));
         assert_eq!(
-            closed(picker.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(picker.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             set(HoldChange::Start(Some(after_other())))
         );
 
         let (mut lands, _) = stays(opened(running, Some('s')));
-        (lands, _) = stays(lands.key(&char('L')));
+        (lands, _) = stays(lands.key(&char('L'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(lands.paste("#1602"));
         assert_eq!(
-            closed(lands.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(lands.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             set(HoldChange::Land(Some(StartLandHold::After(
                 lune_domain::flows::AskedDependency::PrNumber(NonZeroU32::new(1602).unwrap())
             ))))
         );
 
-        let (mut nothing, _) = stays(second().key(&char('A')));
+        let (mut nothing, _) =
+            stays(second().key(&char('A'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(nothing.paste("no such flow"));
-        let (nothing, _) = stays(nothing.key(&KeyEvent::from(KeyCode::Enter)));
-        let shown = text(&nothing.lines(56, 12, SpinnerFrame::REST).0).join(" ");
+        let (nothing, _) = stays(nothing.key(
+            &KeyEvent::from(KeyCode::Enter),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
+        let shown = text(
+            &nothing
+                .lines(
+                    56,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        )
+        .join(" ");
         assert!(shown.contains("no active flow matches"), "{shown}");
     }
 
@@ -13030,8 +14043,18 @@ mod tests {
             Some("wait for QA"),
         );
         let (menu, _) = stays(opened(pending_ctx, Some('s')));
-        let (prompt, _) = stays(menu.key(&char('m')));
-        let shown = text(&prompt.lines(80, 12, SpinnerFrame::REST).0).join("\n");
+        let (prompt, _) = stays(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
+        let shown = text(
+            &prompt
+                .lines(
+                    80,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        )
+        .join("\n");
         assert!(
             shown.contains("replaces current hold: wait for QA"),
             "{shown}"
@@ -13045,8 +14068,18 @@ mod tests {
             Some("lands after #42"),
         );
         let (menu, _) = stays(opened(held_ctx, Some('s')));
-        let (prompt, _) = stays(menu.key(&char('m')));
-        let shown = text(&prompt.lines(80, 12, SpinnerFrame::REST).0).join("\n");
+        let (prompt, _) = stays(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
+        let shown = text(
+            &prompt
+                .lines(
+                    80,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        )
+        .join("\n");
         assert!(
             shown.contains("replaces current hold: lands after #42"),
             "{shown}"
@@ -13086,37 +14119,52 @@ mod tests {
         };
 
         let (menu, _) = stays(opened(make_ctx(), Some('s')));
-        let (mut prompt, _) = stays(menu.key(&char('H')));
+        let (mut prompt, _) = stays(menu.key(&char('H'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            closed(prompt.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(prompt.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             expected(StartLandHold::Manual(None))
         );
 
         let (menu, _) = stays(opened(make_ctx(), Some('s')));
-        (prompt, _) = stays(menu.key(&char('H')));
+        (prompt, _) = stays(menu.key(&char('H'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(prompt.paste("wait for deploy"));
         assert_eq!(
-            closed(prompt.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(prompt.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             expected(StartLandHold::Manual(Some(
                 lune_domain::flows::HoldReason::parse("wait for deploy").unwrap()
             )))
         );
 
         let (menu, _) = stays(opened(make_ctx(), Some('s')));
-        (prompt, _) = stays(menu.key(&char('H')));
+        (prompt, _) = stays(menu.key(&char('H'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(prompt.paste("#1606"));
         assert_eq!(
-            closed(prompt.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(prompt.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             expected(StartLandHold::After(
                 lune_domain::flows::AskedDependency::PrNumber(NonZeroU32::new(1606).unwrap())
             ))
         );
 
         let (menu, _) = stays(opened(make_ctx(), Some('s')));
-        (prompt, _) = stays(menu.key(&char('H')));
-        (prompt, _) = stays(prompt.key(&KeyEvent::from(KeyCode::Down)));
+        (prompt, _) = stays(menu.key(&char('H'), luned::keys::SingleKeyShortcuts::Enabled));
+        (prompt, _) = stays(prompt.key(
+            &KeyEvent::from(KeyCode::Down),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(
-            closed(prompt.key(&KeyEvent::from(KeyCode::Enter))),
+            closed(prompt.key(
+                &KeyEvent::from(KeyCode::Enter),
+                luned::keys::SingleKeyShortcuts::Enabled
+            )),
             expected(StartLandHold::After(
                 lune_domain::flows::AskedDependency::Worktree(other)
             ))
@@ -13175,7 +14223,7 @@ mod tests {
 
         let (menu, _) = stays(opened(target.clone(), Some('s')));
         assert_eq!(
-            closed(menu.key(&char('t'))),
+            closed(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::ControlFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -13192,9 +14240,12 @@ mod tests {
                 ('x', FlowHarness::Codex),
             ] {
                 let (menu, _) = stays(opened(target.clone(), Some('s')));
-                let (picker, _) = stays(menu.key(&char(action_key)));
+                let (picker, _) =
+                    stays(menu.key(&char(action_key), luned::keys::SingleKeyShortcuts::Enabled));
                 assert_eq!(
-                    closed(picker.key(&char(harness_key))),
+                    closed(
+                        picker.key(&char(harness_key), luned::keys::SingleKeyShortcuts::Enabled)
+                    ),
                     Done::ControlFlow {
                         on: Machine::Local,
                         worktree: worktree(),
@@ -13260,8 +14311,17 @@ mod tests {
         ] {
             let target = make_target(status, landing, Some(FlowHarness::Codex), false);
             let (menu, _) = stays(opened(target, Some('s')));
-            let (picker, _) = stays(menu.key(&char('h')));
-            let shown = text(&picker.lines(56, 10, SpinnerFrame::REST).0);
+            let (picker, _) = stays(menu.key(&char('h'), luned::keys::SingleKeyShortcuts::Enabled));
+            let shown = text(
+                &picker
+                    .lines(
+                        56,
+                        10,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            );
             assert!(shown[0].contains("Switch harness"), "{shown:?}");
             assert!(
                 shown
@@ -13274,7 +14334,7 @@ mod tests {
                 "{shown:?}"
             );
             assert_eq!(
-                closed(picker.key(&char('c'))),
+                closed(picker.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled)),
                 Done::ControlFlow {
                     on: Machine::Local,
                     worktree: worktree(),
@@ -13286,8 +14346,17 @@ mod tests {
 
         let overnight = make_target(lune_domain::flows::FlowStatus::Running, false, None, true);
         let (menu, _) = stays(opened(overnight, Some('s')));
-        let (picker, _) = stays(menu.key(&char('h')));
-        let shown = text(&picker.lines(56, 10, SpinnerFrame::REST).0);
+        let (picker, _) = stays(menu.key(&char('h'), luned::keys::SingleKeyShortcuts::Enabled));
+        let shown = text(
+            &picker
+                .lines(
+                    56,
+                    10,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(
             shown.iter().any(|line| line.contains("claude · current")),
             "{shown:?}"
@@ -13304,10 +14373,10 @@ mod tests {
                 .any(|line| line.contains("codex · unavailable overnight")),
             "{shown:?}"
         );
-        let (picker, _) = stays(picker.key(&char('p')));
-        let (picker, _) = stays(picker.key(&char('x')));
+        let (picker, _) = stays(picker.key(&char('p'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (picker, _) = stays(picker.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
-            closed(picker.key(&char('a'))),
+            closed(picker.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::ControlFlow {
                 on: Machine::Local,
                 worktree: worktree(),
@@ -13409,7 +14478,7 @@ mod tests {
         let tab = KeyEvent::from(KeyCode::Tab);
         let type_in = |mut menu: InteractiveMenu, input: &str| {
             for c in input.chars() {
-                menu = stays(menu.key(&char(c))).0;
+                menu = stays(menu.key(&char(c), luned::keys::SingleKeyShortcuts::Enabled)).0;
             }
             menu
         };
@@ -13423,9 +14492,9 @@ mod tests {
         }
 
         let (menu, _) = stays(opened(view_row(), Some('r')));
-        let (menu, _) = stays(menu.key(&char('l')));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = type_in(menu, "https://github.com/cashubtc/cdk/issues/42");
-        let (menu, _) = stays(menu.key(&enter));
+        let (menu, _) = stays(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled));
         assert!(
             matches!(
                 &menu.stage,
@@ -13436,12 +14505,12 @@ mod tests {
         );
 
         let (menu, _) = stays(opened(view_row(), Some('r')));
-        let (menu, _) = stays(menu.key(&char('l')));
-        let (menu, wants) = stays(menu.key(&tab));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, wants) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
         let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Pull {
                 on: Machine::Local,
                 project: view_row().project().map(|project| project.id()),
@@ -13451,9 +14520,9 @@ mod tests {
         );
 
         let (menu, _) = stays(opened(view_row(), Some('i')));
-        let (menu, _) = stays(menu.key(&char('l')));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
+        let (menu, _) = stays(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled));
         assert!(
             matches!(
                 &menu.stage,
@@ -13464,10 +14533,10 @@ mod tests {
         );
 
         let (menu, _) = stays(opened(view_row(), Some('i')));
-        let (menu, _) = stays(menu.key(&char('l')));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = type_in(menu, "#892");
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Pull {
                 on: Machine::Local,
                 project: view_row().project().map(|project| project.id()),
@@ -13480,9 +14549,9 @@ mod tests {
         );
 
         let (menu, _) = stays(opened(local_header(), Some('w')));
-        let (menu, _) = stays(menu.key(&char('l')));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = type_in(menu, "#892");
-        let (menu, _) = stays(menu.key(&enter));
+        let (menu, _) = stays(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled));
         assert!(
             matches!(
                 &menu.stage,
@@ -13493,10 +14562,10 @@ mod tests {
         );
 
         let (menu, _) = stays(opened(view_row(), Some('s')));
-        let (menu, _) = stays(menu.key(&char('l')));
+        let (menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Pull {
                 on: Machine::Local,
                 project: view_row().project().map(|project| project.id()),
@@ -13514,10 +14583,10 @@ mod tests {
             Some('r'),
             Picked::ByYou(Harness::Codex),
         ));
-        let (mut menu, _) = stays(menu.key(&char('l')));
+        let (mut menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Pull {
                 on: Machine::Local,
                 project: view_row().project().map(|project| project.id()),
@@ -13532,7 +14601,7 @@ mod tests {
             Picked::ByYou(Harness::ClaudeCode),
         ));
         assert_eq!(
-            closed(menu.key(&char('t'))),
+            closed(menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Open {
                 on: Machine::Local,
                 placing: Placing::Tab,
@@ -13560,10 +14629,10 @@ mod tests {
             Some('s'),
             Picked::ByYou(Harness::Codex),
         ));
-        let (mut menu, _) = stays(menu.key(&char('l')));
+        let (mut menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Pull {
                 on: Machine::Local,
                 project: view_row().project().map(|project| project.id()),
@@ -13577,12 +14646,12 @@ mod tests {
             Some('s'),
             Picked::ByYou(Harness::Codex),
         ));
-        let (mut menu, _) = stays(menu.key(&char('l')));
+        let (mut menu, _) = stays(menu.key(&char('l'), luned::keys::SingleKeyShortcuts::Enabled));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, wants) = stays(menu.key(&tab));
+        let (menu, wants) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
         assert_eq!(
-            closed(menu.key(&enter)),
+            closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Pull {
                 on: Machine::Local,
                 project: view_row().project().map(|project| project.id()),
@@ -13598,7 +14667,12 @@ mod tests {
         let draw_text = |menu: &InteractiveMenu| {
             let area = Rect::new(0, 0, 72, 16);
             let mut buffer = Buffer::empty(area);
-            let _ = menu.draw(&mut buffer, area, UNIX_EPOCH);
+            let _ = menu.draw(
+                &mut buffer,
+                area,
+                UNIX_EPOCH,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             (0..area.height)
                 .map(|y| {
                     (0..area.width)
@@ -13614,15 +14688,16 @@ mod tests {
                 Some(lead),
                 Picked::ByYou(Harness::Codex),
             ));
-            let (menu, _) = stays(menu.key(&char(key)));
+            let (menu, _) = stays(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled));
             let rendered = draw_text(&menu);
             assert!(
                 !rendered.contains("no flow runs on codex"),
                 "({lead} {key}) should allow Codex upfront:\n{rendered}"
             );
-            let (mut menu, _) = stays(menu.key(&char('a')));
+            let (mut menu, _) =
+                stays(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled));
             menu.paste("bc");
-            let (menu, wants) = stays(menu.key(&tab));
+            let (menu, wants) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
             assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
             assert!(
                 matches!(
@@ -13641,7 +14716,7 @@ mod tests {
 
         let (menu, _) = stays(opened(local_header(), Some('w')));
         assert_eq!(
-            closed(menu.key(&char('i'))),
+            closed(menu.key(&char('i'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::NewWorktreeIn(Machine::Local)
         );
 
@@ -14073,10 +15148,12 @@ mod tests {
             open_ctx.clone(),
             Picked::ByYou(Harness::ClaudeCode),
         );
-        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+        let InteractiveDid::Interactive(menu, _) =
+            menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled)
+        else {
             panic!("r opens Review group");
         };
-        let did = menu.key(&char('a'));
+        let did = menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled);
         assert_eq!(
             closed(did),
             Done::AckPull {
@@ -14102,10 +15179,12 @@ mod tests {
             open_ctx,
             Picked::ByYou(Harness::ClaudeCode),
         );
-        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+        let InteractiveDid::Interactive(menu, _) =
+            menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled)
+        else {
             panic!("r opens Review group");
         };
-        let did = menu.key(&char('c'));
+        let did = menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled);
         assert_eq!(
             closed(did),
             Done::PostReviewComments {
@@ -14130,10 +15209,12 @@ mod tests {
             watched_ctx.clone(),
             Picked::ByYou(Harness::ClaudeCode),
         );
-        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+        let InteractiveDid::Interactive(menu, _) =
+            menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled)
+        else {
             panic!("r opens Review group");
         };
-        let did = menu.key(&char('u'));
+        let did = menu.key(&char('u'), luned::keys::SingleKeyShortcuts::Enabled);
         assert_eq!(
             closed(did),
             Done::UnwatchReview {
@@ -14147,11 +15228,13 @@ mod tests {
             watched_ctx,
             Picked::ByYou(Harness::ClaudeCode),
         );
-        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+        let InteractiveDid::Interactive(menu, _) =
+            menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled)
+        else {
             panic!("r opens Review group");
         };
         assert_eq!(
-            closed(menu.key(&char('H'))),
+            closed(menu.key(&char('H'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::SetReviewHidden {
                 on: Machine::Local,
                 page: watched_page.clone(),
@@ -14178,11 +15261,13 @@ mod tests {
             hidden_review_ctx.clone(),
             Picked::ByYou(Harness::ClaudeCode),
         );
-        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+        let InteractiveDid::Interactive(menu, _) =
+            menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled)
+        else {
             panic!("r opens Review group");
         };
         assert_eq!(
-            closed(menu.key(&char('H'))),
+            closed(menu.key(&char('H'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::SetReviewHidden {
                 on: Machine::Local,
                 page: watched_page,
@@ -14194,11 +15279,13 @@ mod tests {
             hidden_review_ctx,
             Picked::ByYou(Harness::ClaudeCode),
         );
-        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+        let InteractiveDid::Interactive(menu, _) =
+            menu.key(&char('r'), luned::keys::SingleKeyShortcuts::Enabled)
+        else {
             panic!("r opens Review group");
         };
         assert!(matches!(
-            menu.key(&char('v')),
+            menu.key(&char('v'), luned::keys::SingleKeyShortcuts::Enabled),
             InteractiveDid::ToggleHiddenReviews
         ));
 
@@ -14410,7 +15497,7 @@ mod tests {
                 Some('l'),
             ));
             assert_eq!(
-                closed(menu.key(&char(key))),
+                closed(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled)),
                 Done::Shortcut(shortcut),
                 "Layout menu key {key:?} maps to {shortcut:?}"
             );
@@ -14832,16 +15919,17 @@ mod tests {
         let tab = KeyEvent::from(KeyCode::Tab);
 
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, wants) = stays(menu.key(&char('n')));
+        let (menu, wants) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
 
-        let (mut menu, wants) = stays(menu.key(&char('m')));
+        let (mut menu, wants) =
+            stays(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert!(menu.searching());
         for ch in "opus".chars() {
-            menu = stays(menu.key(&char(ch))).0;
+            menu = stays(menu.key(&char(ch), luned::keys::SingleKeyShortcuts::Enabled)).0;
         }
-        let (menu, wants) = stays(menu.key(&enter));
+        let (menu, wants) = stays(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::KeepLaunch(
@@ -14854,7 +15942,7 @@ mod tests {
             )
         );
 
-        let (menu, wants) = stays(menu.key(&char('e')));
+        let (menu, wants) = stays(menu.key(&char('e'), luned::keys::SingleKeyShortcuts::Enabled));
         let expected_effort = Effort::next_for_harness(None, Harness::ClaudeCode);
         assert_eq!(
             wants,
@@ -14868,7 +15956,7 @@ mod tests {
             )
         );
 
-        let (menu, wants) = stays(menu.key(&char('p')));
+        let (menu, wants) = stays(menu.key(&char('p'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::KeepLaunch(
@@ -14881,17 +15969,35 @@ mod tests {
             )
         );
 
-        let (menu, wants) = stays(menu.key(&tab));
+        let (menu, wants) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        let pi_lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        let pi_lines = text(
+            &menu
+                .lines(
+                    40,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(pi_lines.iter().any(|line| line.contains("Model: default")));
         assert!(pi_lines.iter().any(|line| line.contains("Mode: default")));
 
-        let (menu, _) = stays(menu.key(&tab));
-        let (menu, _) = stays(menu.key(&tab));
-        let (menu, wants) = stays(menu.key(&tab));
+        let (menu, _) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, _) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
+        let (menu, wants) = stays(menu.key(&tab, luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
-        let claude_lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        let claude_lines = text(
+            &menu
+                .lines(
+                    40,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(claude_lines.iter().any(|line| line.contains("Model: opus")));
         assert!(
             claude_lines
@@ -14899,7 +16005,7 @@ mod tests {
                 .any(|line| line.contains("Mode: Supervised"))
         );
 
-        let done = closed(menu.key(&enter));
+        let done = closed(menu.key(&enter, luned::keys::SingleKeyShortcuts::Enabled));
         let Done::Open {
             opens: Opens::Command(argv),
             ..
@@ -14940,12 +16046,22 @@ mod tests {
             Harness::ClaudeCode,
             choices,
         );
-        let pull_lines = text(&pull_menu.lines(40, 14, SpinnerFrame::REST).0);
+        let pull_lines = text(
+            &pull_menu
+                .lines(
+                    40,
+                    14,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(pull_lines.iter().any(|line| line.contains("Model: sonnet")));
         assert!(pull_lines.iter().any(|line| line.contains("Effort: high")));
         assert!(pull_lines.iter().any(|line| line.contains("Mode: Auto")));
 
-        let (pull_menu, wants) = stays(pull_menu.key(&char('p')));
+        let (pull_menu, wants) =
+            stays(pull_menu.key(&char('p'), luned::keys::SingleKeyShortcuts::Enabled));
         assert_eq!(
             wants,
             InteractiveWants::KeepLaunch(
@@ -14957,7 +16073,8 @@ mod tests {
                 }
             )
         );
-        let (making, _) = pulls(pull_menu.key(&char('t')));
+        let (making, _) =
+            pulls(pull_menu.key(&char('t'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(making.pulling());
     }
 
@@ -14982,10 +16099,19 @@ mod tests {
             (40, " p  Mode: Full access (default)"),
             (31, " p  Mode: Full access"),
         ] {
-            let lines = text(&menu.lines(width, 12, SpinnerFrame::REST).0);
+            let lines = text(
+                &menu
+                    .lines(
+                        width,
+                        12,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            );
             assert!(lines.iter().any(|line| line == shown), "{lines:?}");
         }
-        let (menu, wants) = stays(menu.key(&char('p')));
+        let (menu, wants) = stays(menu.key(&char('p'), luned::keys::SingleKeyShortcuts::Enabled));
         let supervised = LaunchOptions {
             permission_mode: Some(PermissionMode::Supervised),
             ..LaunchOptions::default()
@@ -14997,7 +16123,10 @@ mod tests {
         let Done::Open {
             opens: Opens::Command(argv),
             ..
-        } = closed(menu.key(&KeyEvent::from(KeyCode::Enter)))
+        } = closed(menu.key(
+            &KeyEvent::from(KeyCode::Enter),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ))
         else {
             panic!("the agent opens beside the view");
         };
@@ -15008,7 +16137,8 @@ mod tests {
     fn a_pull_request_offers_no_launch_options_as_no_agent_of_yours_starts_on_it() {
         let mut menu = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         for key in ['m', 'e', 'p'] {
-            let (next, wants) = stays(menu.key(&char(key)));
+            let (next, wants) =
+                stays(menu.key(&char(key), luned::keys::SingleKeyShortcuts::Enabled));
             assert_eq!(wants, InteractiveWants::Nothing);
             assert!(!next.searching());
             menu = next;
@@ -15018,13 +16148,18 @@ mod tests {
     #[test]
     fn a_typed_model_places_the_hardware_cursor_after_it() {
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, _) = stays(menu.key(&char('n')));
-        let (mut menu, _) = stays(menu.key(&char('m')));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (mut menu, _) = stays(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         for typed in ["opus", &"x".repeat(80)] {
             assert!(menu.paste(typed));
             let area = Rect::new(0, 0, 60, 20);
             let mut buffer = Buffer::empty(area);
-            let (_, _, cursor) = menu.draw(&mut buffer, area, UNIX_EPOCH);
+            let (_, _, cursor) = menu.draw(
+                &mut buffer,
+                area,
+                UNIX_EPOCH,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             let cursor = cursor.expect("a typed model has a caret");
             assert_eq!(cursor.role, crate::cursor::CursorRole::TextInput);
             let Position { x, y } = cursor.position;
@@ -15037,18 +16172,33 @@ mod tests {
     #[test]
     fn a_pasted_model_too_long_to_hold_is_refused_and_not_cut() {
         let (menu, _) = stays(opened(view_row(), Some('c')));
-        let (menu, _) = stays(menu.key(&char('n')));
-        let (mut menu, _) = stays(menu.key(&char('m')));
+        let (menu, _) = stays(menu.key(&char('n'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (mut menu, _) = stays(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled));
         assert!(menu.paste(&"a".repeat(MODEL_BYTES_MAX * 2)));
-        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Enter)));
+        let (menu, wants) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Enter),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert!(menu.searching(), "the name stays to be mended");
-        let lines = text(&menu.lines(60, 14, SpinnerFrame::REST).0);
+        let lines = text(
+            &menu
+                .lines(
+                    60,
+                    14,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(
             lines.iter().any(|line| line.contains("model exceeds")),
             "{lines:?}"
         );
-        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
+        let (menu, _) = stays(menu.key(
+            &KeyEvent::from(KeyCode::Esc),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ));
         assert!(!menu.searching());
     }
 
@@ -15186,7 +16336,16 @@ mod tests {
         let without_target = view_row();
         assert!(without_target.offer(Action::Dictate).is_none());
         let (menu, _) = stays(opened(without_target, Some('v')));
-        let hidden = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        let hidden = text(
+            &menu
+                .lines(
+                    40,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(
             !hidden.iter().any(|line| line.contains(" d  Dictate")),
             "{hidden:?}"
@@ -15196,13 +16355,22 @@ mod tests {
         assert_eq!(context.action_label(Action::Dictate), "Dictate");
         let (menu, wants) = stays(opened(context, Some('v')));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        let lines = text(
+            &menu
+                .lines(
+                    40,
+                    12,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(
             lines.iter().any(|line| line.contains(" d  Dictate")),
             "{lines:?}"
         );
         assert_eq!(
-            closed(menu.key(&char('d'))),
+            closed(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::Shortcut(Shortcut::Dictate)
         );
     }
@@ -15222,7 +16390,16 @@ mod tests {
         ] {
             let on = context.machine().clone();
             let (menu, _) = stays(opened(context, Some('n')));
-            let lines = text(&menu.lines(40, 14, SpinnerFrame::REST).0);
+            let lines = text(
+                &menu
+                    .lines(
+                        40,
+                        14,
+                        SpinnerFrame::REST,
+                        luned::keys::SingleKeyShortcuts::Enabled,
+                    )
+                    .0,
+            );
             assert!(
                 lines
                     .iter()
@@ -15230,7 +16407,7 @@ mod tests {
                 "{lines:?}"
             );
             assert_eq!(
-                closed(menu.key(&char('m'))),
+                closed(menu.key(&char('m'), luned::keys::SingleKeyShortcuts::Enabled)),
                 Done::ToggleMute { on, within }
             );
         }
@@ -15242,13 +16419,22 @@ mod tests {
         assert!(context.offer(Action::SourceControl).is_some());
         let (menu, wants) = stays(opened(context, Some('g')));
         assert_eq!(wants, InteractiveWants::Nothing);
-        let lines = text(&menu.lines(40, 14, SpinnerFrame::REST).0);
+        let lines = text(
+            &menu
+                .lines(
+                    40,
+                    14,
+                    SpinnerFrame::REST,
+                    luned::keys::SingleKeyShortcuts::Enabled,
+                )
+                .0,
+        );
         assert!(
             lines.iter().any(|line| line.contains(" s  Source control")),
             "{lines:?}"
         );
         assert!(matches!(
-            closed(menu.key(&char('s'))),
+            closed(menu.key(&char('s'), luned::keys::SingleKeyShortcuts::Enabled)),
             Done::SourceControl {
                 on: Machine::Local,
                 intent: SourceControlIntent::Inspect,
@@ -15263,7 +16449,7 @@ mod tests {
         ] {
             let (git_menu, _) = stays(opened(view_row(), Some('g')));
             assert!(matches!(
-                closed(git_menu.key(&char(key_ch))),
+                closed(git_menu.key(&char(key_ch), luned::keys::SingleKeyShortcuts::Enabled)),
                 Done::SourceControl {
                     on: Machine::Local,
                     intent,
@@ -15338,16 +16524,26 @@ mod tests {
         assert_eq!(prompt.typed_row(40).1, 12);
 
         let (menu, _) = stays(opened(view_row(), Some('m')));
-        let (menu, _) = stays(menu.key(&char('a')));
-        let (mut menu, _) = stays(menu.key(&bs));
+        let (menu, _) = stays(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled));
+        let (mut menu, _) = stays(menu.key(&bs, luned::keys::SingleKeyShortcuts::Enabled));
         assert!(matches!(menu.stage, InteractiveStage::Typing { .. }));
         assert!(menu.paste("abcdefghijkl"));
-        let (lines_end, _, _, cursor_end) = menu.lines(10, 6, SpinnerFrame::REST);
+        let (lines_end, _, _, cursor_end) = menu.lines(
+            10,
+            6,
+            SpinnerFrame::REST,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(text(&lines_end)[1], " efghijkl");
         assert_eq!(cursor_end, Some((1, 9)));
 
-        let (menu, _) = stays(menu.key(&home));
-        let (lines_home, _, _, cursor_home) = menu.lines(10, 6, SpinnerFrame::REST);
+        let (menu, _) = stays(menu.key(&home, luned::keys::SingleKeyShortcuts::Enabled));
+        let (lines_home, _, _, cursor_home) = menu.lines(
+            10,
+            6,
+            SpinnerFrame::REST,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(text(&lines_home)[1], " abcdefghi");
         assert_eq!(cursor_home, Some((1, 1)));
     }
@@ -15560,6 +16756,11 @@ mod tests {
             ("Visual", "Search scrollback"),
             ("Review", "Explain selected lines"),
             ("Dashboard", "Resolve open need"),
+            ("Dashboard", "Pause or resume automation"),
+            ("Dashboard", "Run automation now"),
+            ("File", "Search the file"),
+            ("File", "Next match, match before"),
+            ("File", "Edit at this line in $EDITOR"),
         ] {
             let rows = &disabled_groups
                 .iter()
@@ -15572,5 +16773,147 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {expected_desc} in {group_name}"));
             assert_eq!(row.keys, "Space / palette", "{group_name}: {}", row.does);
         }
+    }
+
+    #[test]
+    fn flow_harness_and_overnight_order_respect_single_key_shortcuts_modes() {
+        use crate::sections::OvernightOrderState;
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let mut worktree = worktree_row_data();
+        worktree.flow = Some(Box::new(FlowRow {
+            stage_kind: None,
+            place: None,
+            label: None,
+            title: None,
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
+            flow_name: label("default"),
+            mode: FlowMode::Unattended,
+            step: StepAt::of(1, 4).unwrap(),
+            stage_label: label("implement"),
+            stage_skills: None,
+            badge: "1/4 implement".to_owned(),
+            status: lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            detail: None,
+            awaiting_idle: None,
+            limit_resets_at: None,
+            active_view: None,
+            resume_session: None,
+            controls: vec![FlowControl::Resume],
+            step_limits: None,
+            landing: false,
+            overnight: true,
+            since: None,
+            pending_land_hold: None,
+            land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
+        }));
+        let ctx = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            worktree,
+            Origin::Sidebar,
+        );
+        let InteractiveDid::Interactive(menu, _) = Menu::acting(
+            MenuId::of(1),
+            &ctx,
+            Action::FlowResumeWithHarness,
+            Picked::ByYou(Harness::ClaudeCode),
+            Begun::Menu,
+        ) else {
+            panic!("expected FlowHarness menu");
+        };
+
+        let alt_lines = text(&menu.lines(56, 12, SpinnerFrame::REST, Alt).0).join("\n");
+        assert!(alt_lines.contains("Alt c"), "{alt_lines}");
+        assert!(alt_lines.contains("Alt o"), "{alt_lines}");
+        let disabled_lines = text(&menu.lines(56, 12, SpinnerFrame::REST, Disabled).0).join("\n");
+        assert!(disabled_lines.contains("<ENTER>"), "{disabled_lines}");
+
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Char('c')), Disabled));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Char('c')), Alt));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Down), Disabled));
+        let InteractiveDid::Closed(Done::ControlFlow {
+            harness: Some(picked),
+            ..
+        }) = menu.key(&KeyEvent::from(KeyCode::Enter), Disabled)
+        else {
+            panic!("Enter picks selected allowed harness in Disabled mode");
+        };
+        assert_ne!(picked, FlowHarness::ClaudeCode);
+        assert!(picked.allowed_for_overnight());
+
+        let make_order = || OvernightOrderEntry {
+            on: Machine::Local,
+            repo: "acme/widget".to_owned(),
+            issue: GitHubIssuePage::parse("https://github.com/acme/widget/issues/7").unwrap(),
+            night: "2026-04-12".to_owned(),
+            state: OvernightOrderState::Left("stopped".to_owned()),
+        };
+        let waiting_ctx = Context::of_machine(Machine::Local, Origin::Sidebar)
+            .with_pane(ActivePane::WaitingOrders);
+        let order_menu = InteractiveMenu::overnight_order(MenuId::of(2), waiting_ctx, make_order());
+
+        let disabled_order =
+            text(&order_menu.lines(60, 12, SpinnerFrame::REST, Disabled).0).join("\n");
+        assert!(disabled_order.contains("Enter"), "{disabled_order}");
+        assert!(disabled_order.contains("Ctrl y"), "{disabled_order}");
+        assert!(disabled_order.contains("Del"), "{disabled_order}");
+        assert!(disabled_order.contains("Ctrl p"), "{disabled_order}");
+
+        let (order_menu, _) = stays(order_menu.key(&KeyEvent::from(KeyCode::Char('o')), Disabled));
+        let (order_menu, _) = stays(order_menu.key(&KeyEvent::from(KeyCode::Char('y')), Disabled));
+        let (order_menu, _) = stays(order_menu.key(&KeyEvent::from(KeyCode::Char('d')), Disabled));
+        let (order_menu, _) = stays(order_menu.key(
+            &KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT),
+            Disabled,
+        ));
+        let (confirm_menu, _) = stays(order_menu.key(&KeyEvent::from(KeyCode::Delete), Disabled));
+        let confirm_text =
+            text(&confirm_menu.lines(60, 12, SpinnerFrame::REST, Disabled).0).join("\n");
+        assert!(confirm_text.contains("<Ctrl y>"), "{confirm_text}");
+        let (confirm_menu, _) =
+            stays(confirm_menu.key(&KeyEvent::from(KeyCode::Char('y')), Disabled));
+        assert!(matches!(
+            confirm_menu.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                Disabled,
+            ),
+            InteractiveDid::Closed(Done::RemoveOvernightOrder { .. })
+        ));
+
+        let alt_menu = InteractiveMenu::overnight_order(
+            MenuId::of(3),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_pane(ActivePane::WaitingOrders),
+            make_order(),
+        );
+        assert!(matches!(
+            alt_menu.key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT), Alt),
+            InteractiveDid::Closed(Done::Browse(_))
+        ));
+
+        let ctrl_menu = InteractiveMenu::overnight_order(
+            MenuId::of(4),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_pane(ActivePane::WaitingOrders),
+            make_order(),
+        );
+        assert!(matches!(
+            ctrl_menu.key(
+                &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                Disabled
+            ),
+            InteractiveDid::ClearOvernightOrders
+        ));
+        let _ = Enabled;
     }
 }
