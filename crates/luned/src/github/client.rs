@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -17,7 +18,7 @@ use crate::log;
 use crate::program::{self, Ran, Wanted};
 
 use super::{
-    Closes, GhMergeState, GhMergeability, GhReviewDecision, Pulled, RepositoryName,
+    Based, Closes, GhMergeState, GhMergeability, GhReviewDecision, Pulled, RepositoryName,
     flow_merge_state, flow_mergeable,
 };
 
@@ -45,8 +46,8 @@ pub const ACQUIRE_WAIT_MAX: Duration = Duration::from_secs(10);
 const BATCH_PULLS_MAX: usize = 50;
 const BATCH_REPOS_MAX: usize = 256;
 const UNSUPPORTED_HOSTS_MAX: usize = 64;
-pub const PRUNE_BATCH_PAGE_SIZE: usize = 100;
-pub const PRUNE_BATCH_PAGES_MAX: usize = 10;
+pub const BRANCHES_PER_BATCH_MAX: usize = 25;
+const HEADS_PER_BRANCH_MAX: usize = 30;
 
 const _: () = assert!(CONCURRENT_MAX > 0);
 const _: () = assert!(REST_CAPACITY > 0);
@@ -62,8 +63,8 @@ const _: () = assert!(ETAG_BODY_MAX > 0);
 const _: () = assert!(BATCH_PULLS_MAX > 0);
 const _: () = assert!(BATCH_REPOS_MAX > 0);
 const _: () = assert!(UNSUPPORTED_HOSTS_MAX > 0);
-const _: () = assert!(PRUNE_BATCH_PAGE_SIZE > 0);
-const _: () = assert!(PRUNE_BATCH_PAGES_MAX > 0);
+const _: () = assert!(BRANCHES_PER_BATCH_MAX > 0);
+const _: () = assert!(HEADS_PER_BRANCH_MAX > 0);
 
 const RATE_LIMIT_MARKERS: [&str; 10] = [
     "api rate limit already exceeded",
@@ -143,25 +144,50 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
     } \
 }";
 
-const BATCH_PRUNE_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!, $after: String) { \
-    rateLimit { limit remaining resetAt cost } \
-    repository(owner: $owner, name: $name) { \
-        pullRequests(first: $first, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) { \
-            pageInfo { hasNextPage endCursor } \
-            nodes { \
-                number \
-                state \
-                url \
-                baseRefName \
-                headRefName \
-                headRefOid \
-                author { login } \
-                headRepository { name } \
-                headRepositoryOwner { login } \
-            } \
-        } \
-    } \
-}";
+fn branch_pulls_query(aliases: &[String]) -> String {
+    let variables = aliases
+        .iter()
+        .map(|alias| format!(", ${alias}: String!"))
+        .collect::<Vec<_>>()
+        .concat();
+    let newest = "orderBy: {field: CREATED_AT, direction: DESC}";
+    let branches = aliases
+        .iter()
+        .map(|alias| {
+            format!(
+                "{alias}: repository(owner: $owner, name: $name) {{ \
+                    heads: pullRequests(headRefName: ${alias}, first: {HEADS_PER_BRANCH_MAX}, {newest}) {{ \
+                        nodes {{ ...Head }} \
+                    }} \
+                    open: pullRequests(baseRefName: ${alias}, states: [OPEN], first: 1, {newest}) {{ \
+                        nodes {{ number }} \
+                    }} \
+                    merged: pullRequests(baseRefName: ${alias}, states: [MERGED], first: 1, {newest}) {{ \
+                        nodes {{ number }} \
+                    }} \
+                }} "
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    format!(
+        "query($owner: String!, $name: String!{variables}) {{ \
+            rateLimit {{ limit remaining resetAt cost }} \
+            {branches}\
+        }} \
+        fragment Head on PullRequest {{ \
+            state \
+            isDraft \
+            url \
+            baseRefName \
+            headRefName \
+            headRefOid \
+            author {{ login }} \
+            headRepository {{ name }} \
+            headRepositoryOwner {{ login }} \
+        }}"
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
@@ -364,6 +390,12 @@ pub enum RestRequest<'a> {
     },
 }
 
+struct Batch<'a> {
+    cost: u32,
+    query: &'a str,
+    fields: Vec<(&'a str, GraphQlField)>,
+}
+
 pub trait Transport: Send + Sync {
     fn execute(&self, request: &RestRequest<'_>, limit: Duration) -> Result<RawResponse, String>;
 }
@@ -456,132 +488,37 @@ pub enum BatchOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrunePull {
-    pub pull_request: PullRequest,
-    pub base_name: String,
-    pub head_name: String,
-    pub head: GitOid,
-    pub author: Option<String>,
-    pub head_repository: Option<RepositoryName>,
+pub struct BranchPulls {
+    heads: Vec<Pulled>,
+    based: Based,
 }
 
-impl PrunePull {
+impl BranchPulls {
     #[must_use]
-    pub fn into_pulled(self) -> Pulled {
-        Pulled {
-            pull_request: self.pull_request,
-            base_name: self.base_name,
-            head_name: self.head_name,
-            head: self.head,
-            author: self.author,
-            head_repository: self.head_repository,
-            mergeable: lune_domain::flows::Mergeable::Unknown,
-            merge_state: lune_domain::flows::MergeStateStatus::Unknown,
-            closes: Closes::default(),
-            statuses_pending: false,
-            title: None,
-        }
-    }
-
-    #[must_use]
-    fn head_matches(&self, expected_head_repo: &RepositoryName, allow_missing_head: bool) -> bool {
-        match &self.head_repository {
-            Some(head_repo) => repo_name_key(head_repo) == repo_name_key(expected_head_repo),
-            None => allow_missing_head,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PruneBatch {
-    pub pulls: Vec<PrunePull>,
-    pub complete: bool,
-    pub pages_fetched: usize,
-}
-
-impl PruneBatch {
-    #[must_use]
-    pub fn pull_for_branch(
-        &self,
-        expected_head_repo: &RepositoryName,
-        branch: &str,
-        allow_missing_head: bool,
-    ) -> Option<Pulled> {
-        let pick = |exact_head: bool, want_open: bool| {
-            self.pulls
-                .iter()
-                .find(|pull| {
-                    pull.head_name == branch
-                        && pull.pull_request.is_open() == want_open
-                        && if exact_head {
-                            pull.head_matches(expected_head_repo, false)
-                        } else {
-                            allow_missing_head && pull.head_repository.is_none()
-                        }
-                })
-                .cloned()
-                .map(PrunePull::into_pulled)
+    pub fn pull_from(&self, head: &RepositoryName) -> Option<&Pulled> {
+        let head = repo_name_key(head);
+        let from = |pulled: &&Pulled| {
+            pulled
+                .head_repository
+                .as_ref()
+                .is_some_and(|repository| repo_name_key(repository) == head)
         };
-        pick(true, true)
-            .or_else(|| pick(false, true))
-            .or_else(|| pick(true, false))
-            .or_else(|| pick(false, false))
+        let mut newest = self.heads.iter().filter(from);
+        newest
+            .clone()
+            .find(|pulled| pulled.pull_request.is_open())
+            .or_else(|| newest.next())
     }
 
     #[must_use]
-    pub fn open_for_branch(
-        &self,
-        expected_head_repo: &RepositoryName,
-        branch: &str,
-    ) -> Option<PullNumber> {
-        self.pulls
-            .iter()
-            .find(|pull| {
-                pull.head_name == branch
-                    && pull.pull_request.is_open()
-                    && pull.head_matches(expected_head_repo, false)
-            })
-            .map(|pull| pull.pull_request.number())
-    }
-
-    #[must_use]
-    pub fn based_on(&self, branch: &str) -> super::Based {
-        let open = self
-            .pulls
-            .iter()
-            .find(|pull| pull.base_name == branch && pull.pull_request.is_open());
-        if let Some(open) = open {
-            return super::Based::Open(open.pull_request.number());
-        }
-        let merged = self
-            .pulls
-            .iter()
-            .find(|pull| pull.base_name == branch && pull.pull_request.is_merged());
-        match merged {
-            Some(merged) => super::Based::Merged(merged.pull_request.number()),
-            None => super::Based::Neither,
-        }
-    }
-
-    #[must_use]
-    fn covers_all(
-        &self,
-        expected_head_repo: &RepositoryName,
-        candidates: &HashSet<String>,
-        allow_missing_head: bool,
-    ) -> bool {
-        candidates.iter().all(|branch| {
-            self.pulls.iter().any(|pull| {
-                pull.head_name == *branch
-                    && pull.head_matches(expected_head_repo, allow_missing_head)
-            })
-        })
+    pub fn based(&self) -> Based {
+        self.based
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PruneBatchOutcome {
-    Fetched(PruneBatch),
+pub enum BranchPullsOutcome {
+    Fetched(HashMap<String, BranchPulls>),
     Unsupported,
 }
 
@@ -1025,52 +962,6 @@ impl PrCache {
     }
 }
 
-#[derive(Clone)]
-struct CachedPruneBatch {
-    batch: PruneBatch,
-    fetched_at: Instant,
-}
-
-#[derive(Default)]
-struct PruneBatchCache {
-    entries: HashMap<String, CachedPruneBatch>,
-}
-
-impl PruneBatchCache {
-    fn get(&self, repo_key: &str, now: Instant, max_age: Duration) -> Option<&PruneBatch> {
-        if max_age.is_zero() {
-            return None;
-        }
-        let entry = self.entries.get(repo_key)?;
-        (now.saturating_duration_since(entry.fetched_at) <= max_age).then_some(&entry.batch)
-    }
-
-    fn insert(&mut self, repo_key: String, batch: PruneBatch, now: Instant) {
-        if !self.entries.contains_key(&repo_key)
-            && self.entries.len() >= BATCH_REPOS_MAX
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.fetched_at)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(
-            repo_key,
-            CachedPruneBatch {
-                batch,
-                fetched_at: now,
-            },
-        );
-        assert!(self.entries.len() <= BATCH_REPOS_MAX);
-    }
-
-    fn invalidate_repo(&mut self, repo_key: &str) {
-        self.entries.remove(repo_key);
-    }
-}
-
 pub struct Permit<'a> {
     client: &'a GitHubClient,
 }
@@ -1092,7 +983,6 @@ pub struct GitHubClient {
     ready: Arc<Condvar>,
     etags: Mutex<EtagCache>,
     pulls: Mutex<PrCache>,
-    prune_batches: Mutex<PruneBatchCache>,
     streams_listening: Mutex<HashSet<String>>,
     jitter_counter: AtomicU64,
 }
@@ -1121,7 +1011,6 @@ impl GitHubClient {
             ready: Arc::new(Condvar::new()),
             etags: Mutex::new(EtagCache::default()),
             pulls: Mutex::new(PrCache::default()),
-            prune_batches: Mutex::new(PruneBatchCache::default()),
             streams_listening: Mutex::new(HashSet::new()),
             jitter_counter: AtomicU64::new(1),
         }
@@ -1474,117 +1363,26 @@ impl GitHubClient {
     fn fetch_batch(
         &self,
         repo: &RepositoryName,
+        batch: Batch<'_>,
         caller: &str,
         limit: Duration,
     ) -> Result<RawResponse, GitHubError> {
         let _permit = self
-            .acquire(Resource::GraphQl, 5, caller, self.config.acquire_wait_max)
-            .map_err(GitHubError::RateLimited)?;
-        let first = u32::try_from(BATCH_PULLS_MAX).expect("batch pull bound fits u32");
-        let req = RestRequest::GraphQl {
-            host: repo.host(),
-            query: BATCH_OPEN_PULLS_QUERY,
-            fields: vec![
-                ("owner", GraphQlField::String(repo.owner().to_owned())),
-                ("name", GraphQlField::String(repo.name().to_owned())),
-                ("first", GraphQlField::Int(first)),
-            ],
-        };
-        let response = self
-            .transport
-            .execute(&req, limit)
-            .map_err(GitHubError::Failed)?;
-
-        if let Some(why) = detect_rate_limit(Resource::GraphQl, &response) {
-            return Err(GitHubError::RateLimited(self.record_rate_limit(
+            .acquire(
                 Resource::GraphQl,
+                batch.cost,
                 caller,
-                &response.headers,
-                why,
-            )));
-        }
-        if !response.success && response.status != Some(200) {
-            return Err(GitHubError::Failed(format!(
-                "gh api --hostname {} graphql: {}",
-                repo.host(),
-                response_error_line(&response)
-            )));
-        }
-        Ok(response)
-    }
-
-    pub fn batch_open_pulls(
-        &self,
-        repo: &RepositoryName,
-        caller: &str,
-        limit: Duration,
-    ) -> Result<BatchOutcome, GitHubError> {
-        let host_lower = repo.host().to_ascii_lowercase();
-        if locked(&self.budget)
-            .batch_unsupported_hosts
-            .contains(&host_lower)
-        {
-            return Ok(BatchOutcome::Unsupported);
-        }
-        let repo_key = repo_name_key(repo);
-        let response = match self.fetch_batch(repo, caller, limit) {
-            Ok(response) => response,
-            Err(GitHubError::RateLimited(hit)) => return Err(GitHubError::RateLimited(hit)),
-            Err(GitHubError::Failed(why)) => {
-                if looks_unsupported_graphql(&why) {
-                    locked(&self.budget).record_batch_unsupported(host_lower);
-                    return Ok(BatchOutcome::Unsupported);
-                }
-                return Err(GitHubError::Failed(why));
-            }
-        };
-        let parsed = parse_batch_open_pulls(&response).map_err(GitHubError::Failed)?;
-        self.record_success(Resource::GraphQl, &response.headers);
-        if let Some(quota) = parsed.quota {
-            locked(&self.budget).graphql_quota = Some(quota);
-        }
-        let now = Instant::now();
-        {
-            let mut cache = locked(&self.pulls);
-            cache.evict_open_and_missing_for_repo(&repo_key);
-            for item in &parsed.pulls {
-                cache.insert_pulled(&item.pulled, item.suites_checked, now);
-            }
-            cache.mark_batch_fresh(repo_key, now);
-        }
-        Ok(BatchOutcome::Fetched {
-            pulls: parsed.pulls,
-            has_more: parsed.has_more,
-        })
-    }
-
-    pub fn batch_is_fresh(&self, repo: &RepositoryName, max_age: Duration) -> bool {
-        let repo_key = repo_name_key(repo);
-        locked(&self.pulls).batch_is_fresh(&repo_key, Instant::now(), max_age)
-    }
-
-    fn fetch_prune_batch_page(
-        &self,
-        repo: &RepositoryName,
-        after: Option<&str>,
-        caller: &str,
-        limit: Duration,
-    ) -> Result<RawResponse, GitHubError> {
-        let _permit = self
-            .acquire(Resource::GraphQl, 1, caller, self.config.acquire_wait_max)
+                self.config.acquire_wait_max,
+            )
             .map_err(GitHubError::RateLimited)?;
-        let first = u32::try_from(PRUNE_BATCH_PAGE_SIZE).expect("prune batch page size fits u32");
         let mut fields = vec![
             ("owner", GraphQlField::String(repo.owner().to_owned())),
             ("name", GraphQlField::String(repo.name().to_owned())),
-            ("first", GraphQlField::Int(first)),
         ];
-        if let Some(cursor) = after {
-            fields.push(("after", GraphQlField::String(cursor.to_owned())));
-        }
+        fields.extend(batch.fields);
         let req = RestRequest::GraphQl {
             host: repo.host(),
-            query: BATCH_PRUNE_PULLS_QUERY,
+            query: batch.query,
             fields,
         };
         let response = self
@@ -1610,99 +1408,106 @@ impl GitHubClient {
         Ok(response)
     }
 
-    pub fn batch_prune_pulls(
+    fn supported_batch(
         &self,
         repo: &RepositoryName,
-        match_head: &RepositoryName,
-        candidates: &HashSet<String>,
+        batch: Batch<'_>,
         caller: &str,
         limit: Duration,
-    ) -> Result<PruneBatchOutcome, GitHubError> {
-        if candidates.is_empty() {
-            return Ok(PruneBatchOutcome::Fetched(PruneBatch {
-                pulls: Vec::new(),
-                complete: true,
-                pages_fetched: 0,
-            }));
-        }
+    ) -> Result<Option<RawResponse>, GitHubError> {
         let host_lower = repo.host().to_ascii_lowercase();
         if locked(&self.budget)
             .batch_unsupported_hosts
             .contains(&host_lower)
         {
-            return Ok(PruneBatchOutcome::Unsupported);
+            return Ok(None);
         }
-        let repo_key = repo_name_key(repo);
-        let allow_missing_head = repo_key == repo_name_key(match_head);
-        let now = Instant::now();
-        if let Some(cached) = locked(&self.prune_batches)
-            .get(&repo_key, now, self.config.pr_cache_ttl)
-            .filter(|batch| {
-                batch.complete
-                    || batch.pages_fetched >= PRUNE_BATCH_PAGES_MAX
-                    || batch.covers_all(match_head, candidates, allow_missing_head)
-            })
-            .cloned()
-        {
-            let mut state = locked(&self.budget);
-            state.cache_hits = state.cache_hits.saturating_add(1);
-            return Ok(PruneBatchOutcome::Fetched(cached));
+        match self.fetch_batch(repo, batch, caller, limit) {
+            Ok(response) => Ok(Some(response)),
+            Err(GitHubError::Failed(why)) if looks_unsupported_graphql(&why) => {
+                locked(&self.budget).record_batch_unsupported(host_lower);
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
+    }
 
-        let mut pulls = Vec::new();
-        let mut matched: HashSet<String> = HashSet::new();
-        let mut cursor: Option<String> = None;
-        let mut complete = false;
-        let mut pages_fetched = 0;
-
-        for _ in 0..PRUNE_BATCH_PAGES_MAX {
-            let response = match self.fetch_prune_batch_page(repo, cursor.as_deref(), caller, limit)
-            {
-                Ok(response) => response,
-                Err(GitHubError::RateLimited(hit)) => return Err(GitHubError::RateLimited(hit)),
-                Err(GitHubError::Failed(why)) => {
-                    if looks_unsupported_graphql(&why) {
-                        locked(&self.budget).record_batch_unsupported(host_lower);
-                        return Ok(PruneBatchOutcome::Unsupported);
-                    }
-                    return Err(GitHubError::Failed(why));
-                }
-            };
-            let parsed = parse_batch_prune_pulls(&response).map_err(GitHubError::Failed)?;
-            self.record_success(Resource::GraphQl, &response.headers);
-            if let Some(quota) = parsed.quota {
-                locked(&self.budget).graphql_quota = Some(quota);
-            }
-            pages_fetched += 1;
-            for pull in parsed.pulls {
-                if candidates.contains(&pull.head_name)
-                    && pull.head_matches(match_head, allow_missing_head)
-                {
-                    matched.insert(pull.head_name.clone());
-                }
-                pulls.push(pull);
-            }
-            if !parsed.has_next_page {
-                complete = !parsed.dropped_any;
-                break;
-            }
-            if matched.len() >= candidates.len() {
-                break;
-            }
-            let Some(next) = parsed.end_cursor.filter(|value| !value.is_empty()) else {
-                break;
-            };
-            cursor = Some(next);
-        }
-
-        assert!(pages_fetched <= PRUNE_BATCH_PAGES_MAX);
-        let batch = PruneBatch {
-            pulls,
-            complete,
-            pages_fetched,
+    pub fn batch_open_pulls(
+        &self,
+        repo: &RepositoryName,
+        caller: &str,
+        limit: Duration,
+    ) -> Result<BatchOutcome, GitHubError> {
+        let first = u32::try_from(BATCH_PULLS_MAX).expect("batch pull bound fits u32");
+        let batch = Batch {
+            cost: 5,
+            query: BATCH_OPEN_PULLS_QUERY,
+            fields: vec![("first", GraphQlField::Int(first))],
         };
-        locked(&self.prune_batches).insert(repo_key, batch.clone(), Instant::now());
-        Ok(PruneBatchOutcome::Fetched(batch))
+        let Some(response) = self.supported_batch(repo, batch, caller, limit)? else {
+            return Ok(BatchOutcome::Unsupported);
+        };
+        let repo_key = repo_name_key(repo);
+        let parsed = parse_batch_open_pulls(&response).map_err(GitHubError::Failed)?;
+        self.record_success(Resource::GraphQl, &response.headers);
+        if let Some(quota) = parsed.quota {
+            locked(&self.budget).graphql_quota = Some(quota);
+        }
+        let now = Instant::now();
+        {
+            let mut cache = locked(&self.pulls);
+            cache.evict_open_and_missing_for_repo(&repo_key);
+            for item in &parsed.pulls {
+                cache.insert_pulled(&item.pulled, item.suites_checked, now);
+            }
+            cache.mark_batch_fresh(repo_key, now);
+        }
+        Ok(BatchOutcome::Fetched {
+            pulls: parsed.pulls,
+            has_more: parsed.has_more,
+        })
+    }
+
+    pub fn branch_pulls(
+        &self,
+        repo: &RepositoryName,
+        branches: &[&str],
+        caller: &str,
+        limit: Duration,
+    ) -> Result<BranchPullsOutcome, GitHubError> {
+        assert!((1..=BRANCHES_PER_BATCH_MAX).contains(&branches.len()));
+        let aliases: Vec<String> = (0..branches.len()).map(|at| format!("b{at}")).collect();
+        let named = aliases.iter().map(String::as_str).zip(branches);
+        let batch = Batch {
+            cost: 1,
+            query: &branch_pulls_query(&aliases),
+            fields: named
+                .clone()
+                .map(|(alias, branch)| (alias, GraphQlField::String((*branch).to_owned())))
+                .collect(),
+        };
+        let Some(response) = self.supported_batch(repo, batch, caller, limit)? else {
+            return Ok(BranchPullsOutcome::Unsupported);
+        };
+        let mut parsed = parse_branch_pulls(&response).map_err(GitHubError::Failed)?;
+        self.record_success(Resource::GraphQl, &response.headers);
+        if let Some(quota) = parsed.quota {
+            locked(&self.budget).graphql_quota = Some(quota);
+        }
+        named
+            .map(|(alias, branch)| {
+                let said = parsed.branches.remove(alias).flatten();
+                let said = said.ok_or_else(|| format!("GitHub said nothing of {branch}"))?;
+                Ok(((*branch).to_owned(), said.into_pulls(branch)?))
+            })
+            .collect::<Result<_, String>>()
+            .map(BranchPullsOutcome::Fetched)
+            .map_err(GitHubError::Failed)
+    }
+
+    pub fn batch_is_fresh(&self, repo: &RepositoryName, max_age: Duration) -> bool {
+        let repo_key = repo_name_key(repo);
+        locked(&self.pulls).batch_is_fresh(&repo_key, Instant::now(), max_age)
     }
 
     #[must_use]
@@ -1787,15 +1592,12 @@ impl GitHubClient {
     }
 
     pub fn invalidate_pull(&self, page: &PullPage) {
-        let repo_key = page_repo_key(page);
         locked(&self.pulls).invalidate_pull(page);
-        locked(&self.prune_batches).invalidate_repo(&repo_key);
     }
 
     pub fn invalidate_repo(&self, repo: &RepositoryName) {
         let repo_key = repo_name_key(repo);
         locked(&self.pulls).invalidate_repo(&repo_key);
-        locked(&self.prune_batches).invalidate_repo(&repo_key);
     }
 
     pub fn run_gh(
@@ -2165,6 +1967,14 @@ struct BatchRateLimit {
     reset_at: String,
 }
 
+impl BatchRateLimit {
+    fn quota(self) -> Option<QuotaInfo> {
+        let reset = parse_rfc3339_utc(&self.reset_at)?;
+        let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        QuotaInfo::try_new(self.limit, self.remaining, reset_secs)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchRepository {
@@ -2331,11 +2141,7 @@ fn parse_batch_open_pulls(response: &RawResponse) -> Result<ParsedBatch, String>
             |err| err.message,
         ));
     };
-    let quota = data.rate_limit.and_then(|rl| {
-        let reset = parse_rfc3339_utc(&rl.reset_at)?;
-        let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        QuotaInfo::try_new(rl.limit, rl.remaining, reset_secs)
-    });
+    let quota = data.rate_limit.and_then(BatchRateLimit::quota);
     let Some(mut conn) = data.repository.and_then(|repo| repo.pull_requests) else {
         return Err(envelope.errors.into_iter().next().map_or_else(
             || "batch GraphQL response omitted repository pullRequests".to_owned(),
@@ -2379,6 +2185,14 @@ fn parse_batch_open_pulls(response: &RawResponse) -> Result<ParsedBatch, String>
         pulls,
         quota,
     })
+}
+
+fn batch_head_repository(
+    page: &PullPage,
+    owner: Option<BatchActor>,
+    repository: Option<BatchHeadRepo>,
+) -> Option<RepositoryName> {
+    RepositoryName::parse(page.host(), &owner?.login, &repository?.name).ok()
 }
 
 fn convert_batch_node(node: BatchPullNode) -> Option<CachedPagePull> {
@@ -2430,13 +2244,8 @@ fn convert_batch_node(node: BatchPullNode) -> Option<CachedPagePull> {
         BatchPrState::Closed => State::Closed,
     };
     let page = PullPage::parse(&node.url).ok()?;
-    let host = page.host();
-    let owner = node.head_repository_owner.map(|o| o.login);
-    let name = node.head_repository.map(|r| r.name);
-    let head_repository = match (owner, name) {
-        (Some(owner), Some(name)) => RepositoryName::parse(host, &owner, &name).ok(),
-        _ => None,
-    };
+    let head_repository =
+        batch_head_repository(&page, node.head_repository_owner, node.head_repository);
     let mergeable = flow_mergeable(node.mergeable);
     let merge_state = flow_merge_state(node.merge_state_status, node.review_decision);
     let closing_urls: Vec<String> = node
@@ -2496,47 +2305,42 @@ fn normalize_graphql_contexts(nodes: Vec<serde_json::Value>) -> serde_json::Valu
 }
 
 #[derive(Deserialize)]
-struct PruneBatchEnvelope {
-    data: Option<PruneBatchData>,
+struct BranchPullsEnvelope {
+    data: Option<BranchPullsData>,
     #[serde(default)]
     errors: Vec<GraphQlErrorItem>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PruneBatchData {
+struct BranchPullsData {
+    #[serde(rename = "rateLimit")]
     rate_limit: Option<BatchRateLimit>,
-    repository: Option<PruneBatchRepository>,
+    #[serde(flatten)]
+    branches: HashMap<String, Option<SaidOfBranch>>,
+}
+
+#[derive(Deserialize)]
+struct SaidOfBranch {
+    heads: Nodes<HeadNode>,
+    open: Nodes<NumberNode>,
+    merged: Nodes<NumberNode>,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct NumberNode {
+    number: NonZeroU32,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PruneBatchRepository {
-    pull_requests: Option<PruneBatchPullConnection>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct PruneBatchPageInfo {
-    #[serde(default)]
-    has_next_page: bool,
-    #[serde(default)]
-    end_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PruneBatchPullConnection {
-    #[serde(default)]
-    page_info: PruneBatchPageInfo,
-    #[serde(default)]
-    nodes: Vec<Option<PruneBatchPullNode>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PruneBatchPullNode {
+struct HeadNode {
     state: BatchPrState,
+    is_draft: bool,
     url: String,
     base_ref_name: String,
     head_ref_name: String,
@@ -2547,93 +2351,91 @@ struct PruneBatchPullNode {
     head_repository_owner: Option<BatchActor>,
 }
 
-struct ParsedPruneBatchPage {
-    pulls: Vec<PrunePull>,
-    has_next_page: bool,
-    end_cursor: Option<String>,
-    dropped_any: bool,
+impl HeadNode {
+    fn into_pulled(self) -> Result<Pulled, String> {
+        let page = PullPage::parse(&self.url)?;
+        let head_repository =
+            batch_head_repository(&page, self.head_repository_owner, self.head_repository);
+        let state = match self.state {
+            BatchPrState::Open => State::Open {
+                draft: self.is_draft,
+                checks: None,
+                mergeability: None,
+            },
+            BatchPrState::Merged => State::Merged,
+            BatchPrState::Closed => State::Closed,
+        };
+        Ok(Pulled {
+            pull_request: PullRequest {
+                page,
+                state,
+                stale: false,
+            },
+            base_name: self.base_ref_name,
+            head_name: self.head_ref_name,
+            head: self.head_ref_oid,
+            author: self
+                .author
+                .map(|author| author.login)
+                .filter(|login| !login.is_empty()),
+            head_repository,
+            mergeable: flow_mergeable(None),
+            merge_state: flow_merge_state(None, None),
+            closes: Closes::default(),
+            statuses_pending: true,
+            title: None,
+        })
+    }
+}
+
+impl SaidOfBranch {
+    fn into_pulls(self, branch: &str) -> Result<BranchPulls, String> {
+        let first = |pulls: Nodes<NumberNode>| {
+            let pull = pulls.nodes.into_iter().next()?;
+            Some(PullNumber::new(pull.number))
+        };
+        let based = match (first(self.open), first(self.merged)) {
+            (Some(open), _) => Based::Open(open),
+            (None, Some(merged)) => Based::Merged(merged),
+            (None, None) => Based::Neither,
+        };
+        let heads = self
+            .heads
+            .nodes
+            .into_iter()
+            .filter(|head| head.head_ref_name == branch)
+            .map(HeadNode::into_pulled)
+            .collect::<Result<_, String>>()?;
+        Ok(BranchPulls { heads, based })
+    }
+}
+
+struct ParsedBranchPulls {
+    branches: HashMap<String, Option<SaidOfBranch>>,
     quota: Option<QuotaInfo>,
 }
 
-fn parse_batch_prune_pulls(response: &RawResponse) -> Result<ParsedPruneBatchPage, String> {
-    let envelope: PruneBatchEnvelope = serde_json::from_slice(&response.body).map_err(|error| {
-        if response.success {
-            format!("invalid prune batch GraphQL JSON: {error}")
-        } else {
-            response_error_line(response)
-        }
-    })?;
-    if !response.success && envelope.errors.is_empty() {
-        return Err(response_error_line(response));
-    }
+fn parse_branch_pulls(response: &RawResponse) -> Result<ParsedBranchPulls, String> {
+    let envelope: BranchPullsEnvelope =
+        serde_json::from_slice(&response.body).map_err(|error| {
+            if response.success {
+                format!("invalid branch pulls GraphQL JSON: {error}")
+            } else {
+                response_error_line(response)
+            }
+        })?;
     if let Some(error) = envelope.errors.into_iter().next() {
         return Err(error.message);
     }
-    let Some(data) = envelope.data else {
-        return Err("prune batch GraphQL response omitted data".to_owned());
-    };
-    let quota = data.rate_limit.and_then(|rl| {
-        let reset = parse_rfc3339_utc(&rl.reset_at)?;
-        let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        QuotaInfo::try_new(rl.limit, rl.remaining, reset_secs)
-    });
-    let Some(conn) = data.repository.and_then(|repo| repo.pull_requests) else {
-        return Err("prune batch GraphQL response omitted repository pullRequests".to_owned());
-    };
-    let returned = conn.nodes.len();
-    if returned > PRUNE_BATCH_PAGE_SIZE {
-        return Err(format!(
-            "prune batch returned {returned} pull requests, above the {PRUNE_BATCH_PAGE_SIZE} limit"
-        ));
+    if !response.success {
+        return Err(response_error_line(response));
     }
-    let pulls: Vec<PrunePull> = conn
-        .nodes
-        .into_iter()
-        .flatten()
-        .filter_map(convert_prune_batch_node)
-        .collect();
-    let dropped_any = pulls.len() < returned;
-    Ok(ParsedPruneBatchPage {
-        pulls,
-        has_next_page: conn.page_info.has_next_page,
-        end_cursor: conn.page_info.end_cursor,
-        dropped_any,
-        quota,
-    })
-}
-
-fn convert_prune_batch_node(node: PruneBatchPullNode) -> Option<PrunePull> {
-    let state = match node.state {
-        BatchPrState::Open => State::Open {
-            draft: false,
-            checks: None,
-            mergeability: None,
-        },
-        BatchPrState::Merged => State::Merged,
-        BatchPrState::Closed => State::Closed,
+    let Some(data) = envelope.data else {
+        return Err("branch pulls GraphQL response omitted data".to_owned());
     };
-    let page = PullPage::parse(&node.url).ok()?;
-    let host = page.host();
-    let owner = node.head_repository_owner.map(|o| o.login);
-    let name = node.head_repository.map(|r| r.name);
-    let head_repository = match (owner, name) {
-        (Some(owner), Some(name)) => RepositoryName::parse(host, &owner, &name).ok(),
-        _ => None,
-    };
-    Some(PrunePull {
-        pull_request: PullRequest {
-            page,
-            state,
-            stale: false,
-        },
-        base_name: node.base_ref_name,
-        head_name: node.head_ref_name,
-        head: node.head_ref_oid,
-        author: node
-            .author
-            .map(|a| a.login)
-            .filter(|login| !login.is_empty()),
-        head_repository,
+    Ok(ParsedBranchPulls {
+        quota: data.rate_limit.and_then(BatchRateLimit::quota),
+        branches: data.branches,
     })
 }
 
@@ -2674,12 +2476,12 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use lune_protocol::github::{PullPage, State};
+    use lune_protocol::github::{PullNumber, PullPage, State};
 
     use super::{
-        BatchOutcome, BudgetConfig, CachedPull, GitHubClient, GitHubError, RawResponse,
-        RepositoryName, Resource, ResponseHeaders, RestRequest, Transport, parse_http_include,
-        unix_now_secs,
+        Based, BatchOutcome, BranchPullsOutcome, BudgetConfig, CachedPull, GitHubClient,
+        GitHubError, GraphQlField, RawResponse, RepositoryName, Resource, ResponseHeaders,
+        RestRequest, Transport, parse_http_include, unix_now_secs,
     };
 
     type Handler = Box<dyn Fn(&RestRequest<'_>) -> Result<RawResponse, String> + Send + Sync>;
@@ -3793,151 +3595,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn batch_prune_pulls_paginates_stops_early_and_uses_short_cache() {
-        use std::collections::HashSet;
-
-        use serde_json::json;
-
-        use super::{GraphQlField, PruneBatchOutcome};
-
-        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
-        let page1 = json!({
-            "data": {
-                "rateLimit": { "limit": 5000, "remaining": 4999, "resetAt": "2030-01-01T00:00:00Z", "cost": 1 },
-                "repository": {
-                    "pullRequests": {
-                        "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
-                        "nodes": [{
-                            "number": 10,
-                            "state": "MERGED",
-                            "url": "https://github.com/acme/widget/pull/10",
-                            "baseRefName": "main",
-                            "headRefName": "one",
-                            "headRefOid": "1111111111111111111111111111111111111111",
-                            "author": { "login": "me" },
-                            "headRepository": { "name": "widget" },
-                            "headRepositoryOwner": { "login": "acme" }
-                        }]
-                    }
-                }
-            }
+    fn head_node(
+        number: u32,
+        state: &str,
+        branch: &str,
+        repository: (&str, &str),
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/acme/widget/pull/{number}"),
+            "baseRefName": "main",
+            "headRefName": branch,
+            "headRefOid": "1".repeat(40),
+            "author": { "login": "me" },
+            "headRepository": { "name": repository.1 },
+            "headRepositoryOwner": { "login": repository.0 },
         })
-        .to_string();
-        let page2 = json!({
-            "data": {
-                "rateLimit": { "limit": 5000, "remaining": 4998, "resetAt": "2030-01-01T00:00:00Z", "cost": 1 },
-                "repository": {
-                    "pullRequests": {
-                        "pageInfo": { "hasNextPage": true, "endCursor": "c2" },
-                        "nodes": [{
-                            "number": 9,
-                            "state": "MERGED",
-                            "url": "https://github.com/acme/widget/pull/9",
-                            "baseRefName": "main",
-                            "headRefName": "two",
-                            "headRefOid": "2222222222222222222222222222222222222222",
-                            "author": { "login": "me" },
-                            "headRepository": { "name": "widget" },
-                            "headRepositoryOwner": { "login": "acme" }
-                        }]
-                    }
-                }
-            }
-        })
-        .to_string();
-        let transport = ScriptedTransport::new(vec![
-            Box::new(move |req| {
-                let RestRequest::GraphQl { fields, .. } = req else {
-                    panic!("expected GraphQL request");
-                };
-                assert!(!fields.iter().any(|(k, _)| *k == "after"));
-                Ok(ok_response(&page1, ResponseHeaders::default()))
-            }),
-            Box::new(move |req| {
-                let RestRequest::GraphQl { fields, .. } = req else {
-                    panic!("expected GraphQL request");
-                };
-                assert!(fields.iter().any(|(k, v)| {
-                    *k == "after" && *v == GraphQlField::String("c1".to_owned())
-                }));
-                Ok(ok_response(&page2, ResponseHeaders::default()))
-            }),
-        ]);
-        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
-        let candidates = HashSet::from(["one".to_owned(), "two".to_owned()]);
+    }
 
-        let first = client
-            .batch_prune_pulls(&repo, &repo, &candidates, "test", Duration::from_secs(5))
-            .unwrap();
-        let PruneBatchOutcome::Fetched(batch) = first else {
-            panic!("expected fetched batch");
+    fn said_of_branch(
+        heads: &[serde_json::Value],
+        open: &[u32],
+        merged: &[u32],
+    ) -> serde_json::Value {
+        let numbers = |numbers: &[u32]| -> Vec<serde_json::Value> {
+            let node = |number: &u32| serde_json::json!({ "number": number });
+            numbers.iter().map(node).collect()
         };
-        assert_eq!(batch.pages_fetched, 2);
-        assert!(!batch.complete);
-        assert_eq!(batch.pulls.len(), 2);
-        assert_eq!(transport.calls(), 2);
-
-        let second = client
-            .batch_prune_pulls(&repo, &repo, &candidates, "test", Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(second, PruneBatchOutcome::Fetched(batch));
-        assert_eq!(transport.calls(), 2);
-        assert_eq!(client.snapshot().cache_hits, 1);
+        serde_json::json!({
+            "heads": { "nodes": heads },
+            "open": { "nodes": numbers(open) },
+            "merged": { "nodes": numbers(merged) },
+        })
     }
 
     #[test]
-    fn batch_prune_pulls_respects_page_cap_and_unsupported_hosts() {
-        use std::collections::HashSet;
-
-        use serde_json::json;
-
-        use super::{PRUNE_BATCH_PAGES_MAX, PruneBatchOutcome};
-
-        let repo = RepositoryName::parse("github.com", "acme", "huge").unwrap();
-        let mut handlers: Vec<Handler> = Vec::new();
-        for page in 0..PRUNE_BATCH_PAGES_MAX {
-            let payload = json!({
-                "data": {
-                    "repository": {
-                        "pullRequests": {
-                            "pageInfo": { "hasNextPage": true, "endCursor": format!("c{page}") },
-                            "nodes": [{
-                                "number": page + 1,
-                                "state": "MERGED",
-                                "url": format!("https://github.com/acme/huge/pull/{}", page + 1),
-                                "baseRefName": "main",
-                                "headRefName": format!("other-{page}"),
-                                "headRefOid": "3333333333333333333333333333333333333333",
-                                "author": { "login": "me" },
-                                "headRepository": { "name": "huge" },
-                                "headRepositoryOwner": { "login": "acme" }
-                            }]
-                        }
-                    }
-                }
-            })
-            .to_string();
-            handlers.push(Box::new(move |_| {
-                Ok(ok_response(&payload, ResponseHeaders::default()))
-            }));
-        }
-        let transport = ScriptedTransport::new(handlers);
+    fn branch_pulls_answers_every_branch_it_names_in_one_request() {
+        let repo = RepositoryName::parse("github.com", "Acme", "widget").unwrap();
+        let ours = ("acme", "widget");
+        let mut gone = head_node(6, "MERGED", "reused", ours);
+        gone["headRepository"] = serde_json::Value::Null;
+        gone["headRepositoryOwner"] = serde_json::Value::Null;
+        let body = serde_json::json!({
+            "data": {
+                "rateLimit": { "limit": 5000, "remaining": 4999, "resetAt": "2030-01-01T00:00:00Z", "cost": 1 },
+                "b0": said_of_branch(
+                    &[
+                        gone,
+                        head_node(5, "OPEN", "reused", ("stranger", "widget")),
+                        head_node(4, "MERGED", "reused", ours),
+                        head_node(3, "OPEN", "reused", ours),
+                    ],
+                    &[],
+                    &[8],
+                ),
+                "b1": said_of_branch(
+                    &[
+                        head_node(2, "CLOSED", "done", ours),
+                        head_node(1, "MERGED", "done", ours),
+                    ],
+                    &[7],
+                    &[8],
+                ),
+                "b2": said_of_branch(&[], &[], &[]),
+            }
+        })
+        .to_string();
+        let transport = ScriptedTransport::new(vec![Box::new(move |req| {
+            let RestRequest::GraphQl { query, fields, .. } = req else {
+                panic!("expected GraphQL request");
+            };
+            for (alias, branch) in [("b0", "reused"), ("b1", "done"), ("b2", "none")] {
+                let named = GraphQlField::String(branch.to_owned());
+                assert!(fields.contains(&(alias, named)), "{fields:?}");
+                assert!(query.contains(&format!("${alias}: String!")), "{query}");
+                assert!(
+                    query.contains(&format!("headRefName: ${alias},")),
+                    "{query}"
+                );
+            }
+            Ok(ok_response(&body, ResponseHeaders::default()))
+        })]);
         let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
-        let candidates = HashSet::from(["ancient".to_owned()]);
-        let outcome = client
-            .batch_prune_pulls(&repo, &repo, &candidates, "test", Duration::from_secs(5))
-            .unwrap();
-        let PruneBatchOutcome::Fetched(batch) = outcome else {
-            panic!("expected fetched batch");
-        };
-        assert_eq!(batch.pages_fetched, PRUNE_BATCH_PAGES_MAX);
-        assert!(!batch.complete);
-        assert_eq!(transport.calls(), PRUNE_BATCH_PAGES_MAX);
-        assert!(batch.pull_for_branch(&repo, "ancient", true).is_none());
 
-        let old_host = RepositoryName::parse("ghe.local", "acme", "widget").unwrap();
-        let transport_404 = ScriptedTransport::new(vec![Box::new(|_| {
+        let said = client
+            .branch_pulls(
+                &repo,
+                &["reused", "done", "none"],
+                "test",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let BranchPullsOutcome::Fetched(said) = said else {
+            panic!("expected fetched branches");
+        };
+        let read = |branch: &str| {
+            let pulls = &said[branch];
+            let pull = pulls.pull_from(&repo);
+            let number = pull.map(|pull| pull.pull_request.number().get().get());
+            (number, pulls.based())
+        };
+        let number = |number: u32| PullNumber::new(number.try_into().unwrap());
+        assert_eq!(read("reused"), (Some(3), Based::Merged(number(8))));
+        assert_eq!(read("done"), (Some(2), Based::Open(number(7))));
+        assert_eq!(read("none"), (None, Based::Neither));
+        assert_eq!(said.len(), 3);
+        assert_eq!(transport.calls(), 1);
+        assert_eq!(client.snapshot().graphql.unwrap().remaining, 4999);
+    }
+
+    #[test]
+    fn branch_pulls_says_nothing_where_github_left_something_out() {
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+        let whole = said_of_branch(&[], &[], &[]);
+        let nameless = said_of_branch(&[serde_json::Value::Null], &[], &[]);
+        for body in [
+            serde_json::json!({ "data": { "b0": whole } }),
+            serde_json::json!({ "data": { "b0": whole, "b1": null } }),
+            serde_json::json!({ "data": { "b0": whole, "b1": nameless } }),
+            serde_json::json!({ "data": { "b0": whole, "b1": { "heads": { "nodes": [] } } } }),
+            serde_json::json!({ "data": { "b0": whole, "b1": whole }, "errors": [{ "message": "partly" }] }),
+            serde_json::json!({ "data": null }),
+        ] {
+            let body = body.to_string();
+            let said = body.clone();
+            let transport = ScriptedTransport::new(vec![Box::new(move |_| {
+                Ok(ok_response(&body, ResponseHeaders::default()))
+            })]);
+            let client = GitHubClient::new(BudgetConfig::default(), transport);
+            let read = client.branch_pulls(&repo, &["one", "two"], "test", Duration::from_secs(5));
+            assert!(
+                matches!(read, Err(GitHubError::Failed(_))),
+                "{said}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_pulls_asks_a_host_without_graphql_only_once() {
+        let repo = RepositoryName::parse("ghe.local", "acme", "widget").unwrap();
+        let transport = ScriptedTransport::new(vec![Box::new(|_| {
             Ok(RawResponse {
                 status: Some(404),
                 headers: ResponseHeaders::default(),
@@ -3946,31 +3744,11 @@ mod tests {
                 success: false,
             })
         })]);
-        let client_404 = GitHubClient::new(BudgetConfig::default(), transport_404.clone());
-        assert_eq!(
-            client_404
-                .batch_prune_pulls(
-                    &old_host,
-                    &old_host,
-                    &candidates,
-                    "test",
-                    Duration::from_secs(5)
-                )
-                .unwrap(),
-            PruneBatchOutcome::Unsupported
-        );
-        assert_eq!(
-            client_404
-                .batch_prune_pulls(
-                    &old_host,
-                    &old_host,
-                    &candidates,
-                    "test",
-                    Duration::from_secs(5)
-                )
-                .unwrap(),
-            PruneBatchOutcome::Unsupported
-        );
-        assert_eq!(transport_404.calls(), 1);
+        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
+        for _ in 0..2 {
+            let read = client.branch_pulls(&repo, &["one"], "test", Duration::from_secs(5));
+            assert_eq!(read, Ok(BranchPullsOutcome::Unsupported));
+        }
+        assert_eq!(transport.calls(), 1);
     }
 }

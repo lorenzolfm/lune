@@ -39,7 +39,8 @@ pub mod quota;
 mod streams;
 
 pub use client::{
-    BatchOutcome, GitHubClient, GitHubError, PruneBatch, PruneBatchOutcome, RateLimitHit, Resource,
+    BatchOutcome, BranchPulls, BranchPullsOutcome, GitHubClient, GitHubError, RateLimitHit,
+    Resource,
 };
 pub use streams::Listeners;
 
@@ -395,7 +396,6 @@ struct Owner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fork {
     pub(crate) parent: RepositoryName,
-    pub(crate) default_branch: String,
 }
 
 impl Fork {
@@ -417,23 +417,19 @@ pub(crate) struct ViewedRepository {
 fn repository_of(said: &[u8]) -> Result<ViewedRepository, String> {
     let repository: Repository = serde_json::from_slice(said).map_err(|error| error.to_string())?;
     let own = repository_of_url(&repository.url)?;
-    let default_branch = repository.default_branch_ref.name;
     let fork = match repository.parent {
         Some(Parent {
             name,
             owner: Owner { login },
         }) => {
             let parent = RepositoryName::parse(own.host(), &login, &name)?;
-            Some(Fork {
-                parent,
-                default_branch: default_branch.clone(),
-            })
+            Some(Fork { parent })
         }
         None => None,
     };
     Ok(ViewedRepository {
         own,
-        default_branch,
+        default_branch: repository.default_branch_ref.name,
         fork,
     })
 }
@@ -1357,7 +1353,7 @@ fn in_parent(
         }
     };
     let done = |found: &Pulled| !found.pull_request.is_open();
-    let stale = |found: &Pulled| done(found) && target.remote_branch() == fork.default_branch;
+    let stale = |found: &Pulled| done(found) && target.remote_branch() == viewed.default_branch;
     let branch_hint = Some(target.remote_branch());
     Ok(
         match run_query(
@@ -1567,12 +1563,25 @@ impl Asker {
     }
 }
 
-pub(crate) fn batch_prune_pulls(
-    repo: &RepositoryName,
-    match_head: &RepositoryName,
-    candidates: &std::collections::HashSet<String>,
-) -> Result<PruneBatchOutcome, GitHubError> {
-    client().batch_prune_pulls(repo, match_head, candidates, "prunes::batch_pulls", LIMIT)
+pub(crate) fn pushes_by_name_to(
+    repository: &RepositoryName,
+    dir: &Dir,
+    branch: &said::Said,
+) -> Result<bool, String> {
+    Ok(match git::branch_push(dir, branch)? {
+        BranchPush::PullRef { .. } => false,
+        BranchPush::Branch {
+            remote_branch,
+            remote_url,
+        } => remote_branch == *branch && remote_url.is_none_or(|url| repository.is_at(&url)),
+    })
+}
+
+pub(crate) fn branch_pulls(
+    repository: &RepositoryName,
+    branches: &[&str],
+) -> Result<BranchPullsOutcome, GitHubError> {
+    client().branch_pulls(repository, branches, "github::branch_pulls", LIMIT)
 }
 
 pub fn default_branch(dir: &Dir) -> Result<String, String> {
@@ -4053,9 +4062,10 @@ mod tests {
             parent_of(&forked("https://git.example.com/lorenzolfm/cdk")),
             on("git.example.com")
         );
-        let default_branch = read(&forked("https://github.com/lorenzolfm/cdk"))
-            .map(|fork| fork.map(|fork| fork.default_branch));
-        assert_eq!(default_branch, Ok(Some("trunk".to_owned())));
+        let default_branch =
+            super::repository_of(forked("https://github.com/lorenzolfm/cdk").as_bytes())
+                .map(|viewed| viewed.default_branch);
+        assert_eq!(default_branch, Ok("trunk".to_owned()));
         let none =
             format!(r#"{{{default},"parent":null,"url":"https://github.com/lorenzolfm/lune"}}"#);
         assert_eq!(read(&none), Ok(None));
