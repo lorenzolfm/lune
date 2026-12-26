@@ -24,6 +24,7 @@ const PYTHON: &str = "\u{e73c}";
 pub const GIT: &str = "\u{e702}";
 
 pub const DASHBOARD: &str = "\u{f0e4}";
+pub const BOARD: &str = "\u{f0db}";
 
 pub const WORK: &str = "\u{f07c}";
 
@@ -60,7 +61,7 @@ pub const MEMORY: &str = "\u{efc5}";
 pub const DISK: &str = "\u{f0a0}";
 
 #[cfg(test)]
-const ROWS: [&str; 16] = [
+const ROWS: [&str; 17] = [
     PROJECT,
     PROJECT_FOLDED,
     WORKTREE,
@@ -72,6 +73,7 @@ const ROWS: [&str; 16] = [
     FILE,
     FINDINGS,
     DASHBOARD,
+    BOARD,
     WELCOME,
     ORCHESTRATOR,
     CPU,

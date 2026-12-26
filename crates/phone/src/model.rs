@@ -2034,6 +2034,9 @@ mod tests {
             up_next: None,
             start_after: None,
             land_after: None,
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             since_secs: None,
         }
     }
@@ -3414,6 +3417,9 @@ mod tests {
             up_next: None,
             start_after: None,
             land_after: None,
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             since_secs: None,
         };
         let confirming = flow_of(

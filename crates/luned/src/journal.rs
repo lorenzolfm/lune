@@ -31,7 +31,7 @@ pub const KINDS_MAX: usize = Kind::ALL.len();
 const PLACES_MAX: usize =
     lune_domain::projects::PROJECTS_MAX * lune_domain::projects::WORKTREES_MAX;
 
-const _: () = assert!(TEXT_MAX * 14 < LINE_MAX);
+const _: () = assert!(TEXT_MAX * 15 < LINE_MAX);
 
 static STARTED: OnceLock<Journal> = OnceLock::new();
 
@@ -225,6 +225,8 @@ pub struct Noted {
     pub need: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl Noted {
@@ -243,6 +245,7 @@ impl Noted {
             detail: None,
             need: None,
             action: None,
+            title: None,
         }
     }
 
@@ -312,6 +315,12 @@ impl Noted {
         self
     }
 
+    #[must_use]
+    pub fn title(mut self, title: &str) -> Noted {
+        self.title = Some(title.to_owned());
+        self
+    }
+
     fn placed(mut self, places: &BTreeMap<Dir, String>) -> Noted {
         if self.project.is_some() {
             return self;
@@ -341,6 +350,7 @@ impl Noted {
             detail: text(self.detail),
             need: text(self.need),
             action: text(self.action),
+            title: text(self.title),
         }
     }
 }
@@ -377,6 +387,7 @@ impl Event {
             detail: noted.detail.clone(),
             need: noted.need.clone(),
             action: noted.action.clone(),
+            title: noted.title.clone(),
         }
     }
 }

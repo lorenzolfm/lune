@@ -482,6 +482,11 @@ and `Space l d`. When they ask you for one, tell them which:
   every terminal, asks first and can wait until no agent works. The status bar
   shows `⇡ update <count>` while anything is behind, red when two builds
   cannot work together, and a toast says each new build found.
+- **Layout** => "Board" (`Space l b`) opens the Board in a tab of its own: every
+  ship flow as a card in Up next, Building, Review, Landing or Done today.
+  `h/l` and `j/k` or the arrows move, `J/K` or a drag reorders Up next and
+  Landing (the order is the priority), `Enter` goes to the flow's worktree or
+  opens a done card's pull request, and the Ship menu acts on the selected card.
 - **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with six
   urgency-ranked sections (Needs you, Flows, Agents, Pull requests, Usage with
   quota pace markers and project spend bars, and Machines) showing each item in

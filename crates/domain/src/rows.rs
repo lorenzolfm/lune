@@ -10,8 +10,9 @@ use lune_protocol::v1::{self as api, terminal};
 use crate::agent::{FlowHarness, Harness};
 
 use crate::flows::{
-    BADGE_BYTES_MAX, DependencySummary, FlowControl, FlowLabel, FlowMode, FlowStatus, FlowTitle,
-    REASON_BYTES_MAX, ReviewSkills, SessionId, StepAt, StepLimits,
+    BADGE_BYTES_MAX, DependencySummary, FlowControl, FlowLabel, FlowMode, FlowStageKind,
+    FlowStatus, FlowTitle, LandingPlace, REASON_BYTES_MAX, ReviewSkills, SessionId, StepAt,
+    StepLimits,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -49,6 +50,9 @@ pub struct FlowRow {
     pub up_next: Option<NonZeroU32>,
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
+    pub stage_kind: Option<FlowStageKind>,
+    pub landing_place: Option<LandingPlace>,
+    pub start_place: Option<NonZeroU32>,
 }
 
 impl FlowRow {
@@ -151,6 +155,17 @@ impl FlowRow {
         if up_next.is_some() && status != FlowStatus::Queued {
             return Err("only a queued flow has a number in the order".to_owned());
         }
+        let landing_place = said.landing_place.as_ref();
+        let landing_place = landing_place.map(LandingPlace::of_api).transpose()?;
+        let start_place = said
+            .start_place
+            .map(|place| {
+                NonZeroU32::new(place).ok_or_else(|| "a flow starts at place 0".to_owned())
+            })
+            .transpose()?;
+        if start_place.is_some() && landing_place.is_some() {
+            return Err("a flow that has not started has a place in a landing line".to_owned());
+        }
         let after = |said: &Option<api::FlowDependency>| {
             let said = said.as_ref();
             said.map(DependencySummary::of_api).transpose()
@@ -212,6 +227,9 @@ impl FlowRow {
             up_next,
             start_after,
             land_after: after(&said.land_after)?,
+            stage_kind: said.stage_kind.and_then(FlowStageKind::of_api),
+            landing_place,
+            start_place,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
@@ -314,6 +332,7 @@ pub enum NonTerminalKind {
     Findings,
     Dashboard,
     File,
+    Board,
 }
 
 impl NonTerminalKind {
@@ -325,6 +344,7 @@ impl NonTerminalKind {
             NonTerminalKind::Findings => "Findings",
             NonTerminalKind::Dashboard => "Dashboard",
             NonTerminalKind::File => "File",
+            NonTerminalKind::Board => "Board",
         }
     }
 }
@@ -899,6 +919,10 @@ fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, Strin
                     id,
                     kind: NonTerminalKind::File,
                 },
+                Some(api::listed_view::Kind::Board(())) => View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Board,
+                },
                 None => {
                     return Err(format!("view {id} of worktree {named} says no view kind"));
                 }
@@ -1043,7 +1067,7 @@ fn project(project: &api::Project) -> Result<Project, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flows::PauseReason;
+    use crate::flows::{LandingTurn, PauseReason};
 
     fn key(id: u32) -> api::TerminalKey {
         api::TerminalKey {
@@ -1651,6 +1675,71 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_row_reads_its_stage_kind_and_places_and_refuses_places_that_cannot_be() {
+        let said = |start_place, landing: Option<(&str, u32, i32)>, stage_kind| {
+            FlowRow::of_api(&api::FlowSummary {
+                worktree: 11,
+                flow_name: "default".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                step_number: 1,
+                step_total: 4,
+                stage_label: "ship it".to_owned(),
+                badge: "1/4 ship it".to_owned(),
+                status: Some(api::flow_summary::Status::Running(())),
+                stage_kind,
+                start_place,
+                landing_place: landing.map(|(line, number, turn)| api::FlowLandingPlace {
+                    line: line.to_owned(),
+                    number,
+                    turn,
+                }),
+                ..api::FlowSummary::default()
+            })
+        };
+        let old = said(None, None, None).unwrap();
+        assert_eq!(
+            (old.stage_kind, &old.landing_place, old.start_place),
+            (None, &None, None),
+            "a luned that sends none of them is read"
+        );
+        for (kind, read) in [
+            (api::FlowStageKind::Implement, FlowStageKind::Implement),
+            (api::FlowStageKind::Review, FlowStageKind::Review),
+            (api::FlowStageKind::Land, FlowStageKind::Land),
+        ] {
+            let row = said(None, None, Some(kind.into())).unwrap();
+            assert_eq!(row.stage_kind, Some(read));
+        }
+        for unknown in [0, 99] {
+            assert_eq!(said(None, None, Some(unknown)).unwrap().stage_kind, None);
+        }
+        let holds = api::FlowLandingTurn::Holds.into();
+        let row = said(None, Some(("acme/widget", 1, holds)), None).unwrap();
+        assert_eq!(
+            row.landing_place,
+            Some(LandingPlace {
+                line: "acme/widget".to_owned(),
+                number: NonZeroU32::MIN,
+                turn: LandingTurn::Holds,
+            })
+        );
+        let row = said(None, Some(("acme/widget", 2, 99)), None).unwrap();
+        let turn = row.landing_place.map(|place| place.turn);
+        assert_eq!(turn, Some(LandingTurn::Waits), "an unknown turn waits");
+        assert_eq!(
+            said(Some(3), None, None).unwrap().start_place,
+            NonZeroU32::new(3)
+        );
+
+        assert!(said(Some(0), None, None).is_err());
+        assert!(said(None, Some(("acme/widget", 0, holds)), None).is_err());
+        assert!(said(None, Some((" ", 1, holds)), None).is_err());
+        let long = "x".repeat(crate::flows::LANDING_LINE_BYTES_MAX + 1);
+        assert!(said(None, Some((&long, 1, holds)), None).is_err());
+        assert!(said(Some(1), Some(("acme/widget", 1, holds)), None).is_err());
+    }
+
+    #[test]
     fn flow_row_accepts_valid_summary_and_rejects_illegal_wire_values() {
         let valid = || api::FlowSummary {
             worktree: 11,
@@ -1683,6 +1772,9 @@ mod tests {
             up_next: None,
             start_after: None,
             land_after: None,
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
@@ -2160,6 +2252,7 @@ mod tests {
             lv(91, Some(Kind::Welcome(()))),
             lv(22, Some(Kind::Terminal(()))),
             lv(92, Some(Kind::Dashboard(()))),
+            lv(93, Some(Kind::Board(()))),
         ];
         let project = read(&mixed).unwrap();
         let wt = &project.worktrees()[0];
@@ -2188,6 +2281,10 @@ mod tests {
                     id,
                     kind: NonTerminalKind::File,
                 } => (id.get(), "file"),
+                View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Board,
+                } => (id.get(), "board"),
             })
             .collect();
         assert_eq!(
@@ -2198,6 +2295,7 @@ mod tests {
                 (91, "welcome"),
                 (22, "terminal"),
                 (92, "dashboard"),
+                (93, "board"),
             ]
         );
         let terminal_ids: Vec<u64> = wt.terminals().map(|t| t.id.get()).collect();

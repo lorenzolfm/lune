@@ -3436,7 +3436,8 @@ impl Projects {
             | View::Review(_)
             | View::Findings(_)
             | View::Dashboard(_)
-            | View::File { .. } => {
+            | View::File { .. }
+            | View::Board(_) => {
                 return Err(format!("view {view} cannot show a ship's log"));
             }
         };
@@ -4330,7 +4331,7 @@ mod tests {
         assert_eq!(log.id().view(), held);
         assert_eq!(log.folder(), &dir("/w/lune/topic"));
         assert_eq!(parse(&written(&logged)).unwrap(), logged);
-        let earlier = written(&logged).replace("\"version\": 22", "\"version\": 19");
+        let earlier = written(&logged).replace("\"version\": 23", "\"version\": 19");
         assert!(parse(&earlier).unwrap_err().contains("no ship's log"));
         for refused in [held, terminal_view(101).view(), terminal_view(999).view()] {
             assert!(change(&logged, turn(refused)).is_err());

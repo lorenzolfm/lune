@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{DependencySummary, FlowStatus, FlowTitle};
-use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
+use lune_domain::flows::{DependencySummary, FlowStageKind, FlowStatus, FlowTitle, LandingPlace};
+use lune_domain::projects::{Dir, PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::review_watch::{CycleStepReady, WatchedReviewRowState};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
 use lune_domain::rows::OrchestratorTerminal;
 use lune_protocol::agent_status::AgentStatus;
-use lune_protocol::github::GitHubIssuePage;
+use lune_protocol::github::{GitHubIssuePage, PullPage};
 use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
 use luned::keys::SingleKeyShortcuts;
@@ -950,7 +950,7 @@ fn empty_lines(empty: &str, width: usize) -> Vec<Line<'static>> {
     )
 }
 
-fn one_line(said: &str) -> String {
+pub(crate) fn one_line(said: &str) -> String {
     let spaced: String = said
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -1054,7 +1054,7 @@ fn pieced(
     lines
 }
 
-fn wrapped(text: &str, room: usize) -> Vec<String> {
+pub(crate) fn wrapped(text: &str, room: usize) -> Vec<String> {
     let room = room.max(1);
     let mut lines = vec![String::new()];
     let mut taken = 0;
@@ -1356,6 +1356,14 @@ pub struct FlowEntry {
     pub start_after: Option<DependencySummary>,
     pub land_after: Option<DependencySummary>,
     pub waited_on_by: usize,
+    pub folder: Dir,
+    pub stage_kind: Option<FlowStageKind>,
+    pub reviews: bool,
+    pub start_place: Option<NonZeroU32>,
+    pub landing_place: Option<LandingPlace>,
+    pub pull_request: Option<PullPage>,
+    pub verdict: String,
+    pub notes: Vec<String>,
 }
 
 impl FlowEntry {
@@ -1373,15 +1381,23 @@ impl FlowEntry {
             })
     }
 
-    fn headline(&self) -> &str {
+    pub(crate) fn headline(&self) -> &str {
         self.title.as_ref().map_or(&self.name, FlowTitle::as_str)
     }
 
-    fn told(&self) -> String {
+    pub(crate) fn told(&self) -> String {
         if self.badge.starts_with(&self.step) {
             self.badge.clone()
         } else {
             format!("{} {}{DOT}{}", self.step, self.stage, self.badge)
+        }
+    }
+
+    pub(crate) fn doing(&self) -> String {
+        if self.verdict.starts_with(&self.step) {
+            self.verdict.clone()
+        } else {
+            format!("{} {}{DOT}{}", self.step, self.stage, self.verdict)
         }
     }
 
@@ -2187,6 +2203,14 @@ mod tests {
             start_after: None,
             land_after: None,
             waited_on_by: 0,
+            folder: Dir::parse(&format!("/w/{name}")).unwrap(),
+            stage_kind: None,
+            reviews: false,
+            start_place: None,
+            landing_place: None,
+            pull_request: None,
+            verdict: "2/3 review".to_owned(),
+            notes: Vec::new(),
         }
     }
 

@@ -444,6 +444,8 @@ struct Line<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pr: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
@@ -468,6 +470,7 @@ impl<'a> Line<'a> {
             agent: event.agent.as_deref(),
             issue: event.issue.as_deref(),
             pr: event.pr.as_deref(),
+            title: event.title.as_deref(),
             reason: event.reason.as_deref(),
             detail: event.detail.as_deref(),
             need: event.need.as_deref(),
@@ -485,6 +488,7 @@ impl<'a> Line<'a> {
             ("step ", self.step),
             ("agent ", self.agent),
             ("", self.pr),
+            ("", self.title),
             ("", self.issue),
             ("need ", self.need),
         ];

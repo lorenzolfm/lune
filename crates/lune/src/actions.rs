@@ -522,6 +522,7 @@ actions! {
     NarrowSidebar,
     Dashboard,
     DashboardResolveNeed,
+    Board,
     WorkSection,
     FlowsSection,
     ReviewsSection,
@@ -1653,6 +1654,15 @@ impl Action {
                 'R',
                 "Resolve need",
                 &["dashboard", "ask", "clear", "done", "open"],
+            ),
+            Action::Board => sub(
+                Domain::Layout,
+                'b',
+                "Board",
+                &[
+                    "kanban", "flows", "ship", "columns", "cards", "queue", "landing", "order",
+                    "priority", "overview",
+                ],
             ),
             Action::WorkSection => sub(
                 Domain::Layout,

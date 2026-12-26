@@ -96,6 +96,7 @@ use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_board::{self, BoardAction, LANDED_KIND, LANDED_MAX, Landed};
 use crate::flow_moves::FlowMove;
 use crate::flow_pick::HoldChange;
 use crate::folder_watch;
@@ -108,6 +109,7 @@ use crate::images::{self, Went};
 use crate::input;
 use crate::issue::{self, Issue, IssueId};
 use crate::jobs::{self, Job};
+use crate::local_time;
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
@@ -230,6 +232,7 @@ const REVIEWS_PANICKED: ActionKind = ActionKind::ListReviews;
 
 const REVIEWS_EVERY: Duration = Duration::from_secs(10);
 const OVERNIGHT_EVERY: Duration = Duration::from_secs(10);
+const LANDED_EVERY: Duration = Duration::from_mins(1);
 
 const DIFF_PANICKED: ActionKind = ActionKind::LoadChanges;
 
@@ -391,6 +394,10 @@ pub enum Event {
     OvernightQueueChanged {
         on: Machine,
         changed: Result<String, String>,
+    },
+    Landed {
+        on: Machine,
+        landed: Result<Vec<Landed>, String>,
     },
     AutomationDetailLoaded {
         target: dashboard::AutomationTarget,
@@ -1925,6 +1932,7 @@ impl Right {
             | viewed::FocusedKind::Findings { .. }
             | viewed::FocusedKind::File { .. }
             | viewed::FocusedKind::Dashboard
+            | viewed::FocusedKind::Board
             | viewed::FocusedKind::Sleeping => None,
         }
     }
@@ -3258,6 +3266,9 @@ enum Effect {
     ListOvernightQueue {
         on: Machine,
     },
+    ListLanded {
+        on: Machine,
+    },
     RemoveOvernightOrder {
         on: Machine,
         issue: GitHubIssuePage,
@@ -3562,6 +3573,18 @@ struct CachedBoard {
     board: Arc<dashboard::Board>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlowBoardKey {
+    flows_revision: u64,
+    landed_revision: u64,
+    wall_secs: i128,
+}
+
+struct CachedFlowBoard {
+    key: FlowBoardKey,
+    board: Arc<flow_board::Board>,
+}
+
 #[derive(Default)]
 struct WorkSnapshot {
     work: dashboard::Work,
@@ -3581,6 +3604,20 @@ impl WorkSnapshot {
         self.work = work;
         self.revision = self.revision.wrapping_add(1);
     }
+}
+
+fn is_merged(status: flows::FlowStatus) -> bool {
+    status == flows::FlowStatus::Merged
+}
+
+fn is_board(view: &rows::View) -> bool {
+    matches!(
+        view,
+        rows::View::NonTerminal {
+            kind: rows::NonTerminalKind::Board,
+            ..
+        }
+    )
 }
 
 fn wall_secs(wall: SystemTime) -> i128 {
@@ -3629,6 +3666,8 @@ pub struct App {
     mux_when_idle: Option<(Machine, update::Plan)>,
     work: WorkSnapshot,
     cached_board: Option<CachedBoard>,
+    cached_flow_board: Option<CachedFlowBoard>,
+    landed: LandedToday,
     here_name: String,
     pointer: Option<Position>,
     clip_pending: Option<Clip>,
@@ -4022,6 +4061,39 @@ struct OvernightListing {
     asked: Option<Instant>,
     answer: OvernightAnswer,
     failed: Option<String>,
+}
+
+#[derive(Default)]
+struct LandedToday {
+    listings: BTreeMap<Machine, OvernightListing>,
+    heard: BTreeMap<Machine, Vec<Landed>>,
+    revision: u64,
+    merged: BTreeMap<(Machine, WorktreeId), bool>,
+}
+
+impl LandedToday {
+    fn heard(&mut self, on: &Machine, landed: Vec<Landed>) -> bool {
+        if self.heard.get(on) == Some(&landed) {
+            return false;
+        }
+        self.heard.insert(on.clone(), landed);
+        self.revision += 1;
+        true
+    }
+
+    fn forget(&mut self, is_kept: impl Fn(&Machine) -> bool) {
+        let before = self.heard.len();
+        self.heard.retain(|on, _| is_kept(on));
+        self.listings
+            .retain(|on, listing| listing.answer != OvernightAnswer::Heard || is_kept(on));
+        self.revision += u64::from(self.heard.len() != before);
+    }
+}
+
+fn landed_of_api(response: &luned::api::JournalResponse) -> Vec<Landed> {
+    let events = &response.events;
+    let from = events.len().saturating_sub(LANDED_MAX);
+    events[from..].iter().filter_map(Landed::of_api).collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5376,6 +5448,22 @@ impl Runner {
                     },
                 );
             }
+            Effect::ListLanded { on } => {
+                let since = local_time::day_start(now.system);
+                self.ask_overnight(
+                    app,
+                    now,
+                    on,
+                    ActionKind::ListLanded,
+                    |on, landed| Event::Landed { on, landed },
+                    move |luned, on| {
+                        let kinds = vec![LANDED_KIND.to_owned()];
+                        let response =
+                            Luned::at(luned, on, reach::ANSWER)?.journal(since, kinds)?;
+                        Ok(landed_of_api(&response))
+                    },
+                );
+            }
             Effect::RemoveOvernightOrder { on, issue } => {
                 self.ask_overnight(
                     app,
@@ -6533,6 +6621,8 @@ impl App {
             mux_when_idle: None,
             work: WorkSnapshot::default(),
             cached_board: None,
+            cached_flow_board: None,
+            landed: LandedToday::default(),
             here_name: machines::local_name(),
             pointer: None,
             clip_pending: None,
@@ -7115,6 +7205,10 @@ impl App {
             Effect::KeepWidth => self.effects.keep_width = true,
             Effect::KeepSection => self.effects.keep_section = true,
             Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
+            Effect::ListLanded { on } => {
+                let landed = Err(why);
+                self.apply_at(Event::Landed { on, landed }, now);
+            }
             Effect::ListOvernightQueue { on } => {
                 if let Some(listing) = self.overnight_listings.get_mut(&on)
                     && listing.answer == OvernightAnswer::Outdated
@@ -8001,6 +8095,8 @@ impl App {
                     listing.answer != OvernightAnswer::Heard
                         || overnight_machine_in(on, configured_remotes)
                 });
+                self.landed
+                    .forget(|on| overnight_machine_in(on, configured_remotes));
                 let previous_forwards = std::mem::replace(
                     &mut self.active_forwards,
                     forwards::parse_active_forwards(&host.forwards),
@@ -8017,9 +8113,10 @@ impl App {
                 let launch_warnings = collect_launch_warnings(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
-                if self.sidebar.showing() == Showing::Flows {
+                if self.shows_overnight_queue() {
                     self.ask_overnight_queue(now.steady, false);
                 }
+                self.ask_landed_after_merges(now.steady);
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_launch_warnings(launch_warnings);
                 changed |= self.hear_orchestrator_ends(now.system);
@@ -8303,6 +8400,7 @@ impl App {
             }
             Event::Reviews(listed) => self.heard_reviews(listed),
             Event::OvernightQueue { on, listed } => self.heard_overnight_queue(on, listed, now),
+            Event::Landed { on, landed } => self.heard_landed(on, landed, now),
             Event::OvernightQueueChanged { on, changed } => {
                 match changed {
                     Ok(notice) => self.sidebar.notify(Level::Info, notice),
@@ -9357,10 +9455,115 @@ impl App {
         self.ask_hardware(now);
         self.ask_builds(now);
         self.ask_reviews(now, false);
-        if self.sidebar.showing() == Showing::Flows {
+        if self.shows_overnight_queue() {
             self.ask_overnight_queue(now, false);
         }
+        if self.has_flow_board() {
+            self.ask_landed(now, false);
+        }
         dirty
+    }
+
+    fn has_flow_board(&self) -> bool {
+        self.viewed().is_some_and(Viewed::has_board)
+    }
+
+    fn shows_overnight_queue(&self) -> bool {
+        self.sidebar.showing() == Showing::Flows || self.has_flow_board()
+    }
+
+    fn ask_landed(&mut self, now: Instant, at_once: bool) {
+        for on in self.overnight_machines() {
+            self.ask_landed_on(on, now, at_once);
+        }
+    }
+
+    fn ask_landed_on(&mut self, on: Machine, now: Instant, at_once: bool) {
+        let listing = self.landed.listings.entry(on.clone()).or_default();
+        if listing.answer != OvernightAnswer::Heard {
+            if at_once {
+                listing.answer = OvernightAnswer::Outdated;
+            }
+            return;
+        }
+        let recent = listing
+            .asked
+            .is_some_and(|asked| now.saturating_duration_since(asked) < LANDED_EVERY);
+        if recent && !at_once {
+            return;
+        }
+        listing.asked = Some(now);
+        listing.answer = OvernightAnswer::Awaited;
+        self.queue_effect(Effect::ListLanded { on });
+    }
+
+    fn ask_landed_after_merges(&mut self, now: Instant) {
+        let flows = self.projected.flow_worktrees();
+        let merged: BTreeMap<_, _> = flows
+            .into_iter()
+            .map(|(on, worktree, _, flow)| ((on, worktree), is_merged(flow.status)))
+            .collect();
+        let before = mem::replace(&mut self.landed.merged, merged);
+        let left = |held: &&(Machine, WorktreeId)| !self.landed.merged.contains_key(*held);
+        let landed = self.landed.merged.iter();
+        let landed = landed
+            .filter(|(held, merged)| **merged && before.get(*held) != Some(&true))
+            .map(|(held, _)| held);
+        let changed: BTreeSet<Machine> = before
+            .keys()
+            .filter(left)
+            .chain(landed)
+            .map(|(on, _)| on.clone())
+            .filter(|on| self.overnight_machine_configured(on))
+            .collect();
+        let shown = self.has_flow_board();
+        for on in changed {
+            if shown {
+                self.ask_landed_on(on, now, true);
+            } else if let Some(listing) = self.landed.listings.get_mut(&on) {
+                listing.asked = None;
+            }
+        }
+    }
+
+    fn heard_landed(
+        &mut self,
+        on: Machine,
+        landed: Result<Vec<Landed>, String>,
+        now: Moment,
+    ) -> bool {
+        let configured = self.overnight_machine_configured(&on);
+        let listing = self.landed.listings.entry(on.clone()).or_default();
+        let answer = mem::take(&mut listing.answer);
+        assert_ne!(
+            answer,
+            OvernightAnswer::Heard,
+            "only asked landings are heard"
+        );
+        if !configured {
+            let _ = self.landed.listings.remove(&on);
+            return false;
+        }
+        let changed = match landed {
+            Ok(landed) => {
+                listing.failed = None;
+                self.landed.heard(&on, landed)
+            }
+            Err(why) if listing.failed.as_ref() == Some(&why) => false,
+            Err(why) => {
+                listing.failed = Some(why.clone());
+                let notice = match on.destination() {
+                    Some(dest) => format!("what landed today on {dest} is not listed: {why}"),
+                    None => format!("what landed today is not listed: {why}"),
+                };
+                self.sidebar.notify(Level::Warn, notice);
+                true
+            }
+        };
+        if answer == OvernightAnswer::Outdated {
+            self.ask_landed_on(on, now.steady, true);
+        }
+        changed
     }
 
     fn ask_builds(&mut self, now: Instant) {
@@ -9473,7 +9676,7 @@ impl App {
         overnight_machine_in(on, &self.configured_remotes)
     }
 
-    fn ask_overnight_queue(&mut self, now: Instant, at_once: bool) {
+    fn overnight_machines(&self) -> Vec<Machine> {
         let mut wanted = vec![Machine::Local];
         let reached = self.work.get().reached().into_iter();
         wanted.extend(reached.filter(|on| *on != Machine::Local));
@@ -9481,7 +9684,11 @@ impl App {
             wanted.len() <= hardware::MACHINES_MAX,
             "polled overnight machines stay within machine polling bound"
         );
-        for on in wanted {
+        wanted
+    }
+
+    fn ask_overnight_queue(&mut self, now: Instant, at_once: bool) {
+        for on in self.overnight_machines() {
             self.ask_overnight_queue_on(on, now, at_once);
         }
     }
@@ -10202,6 +10409,7 @@ impl App {
                 if self.viewed().is_some_and(|right| {
                     right.welcomes()
                         || right.showing_dashboard()
+                        || right.showing_board()
                         || right.focused_sleeping().is_some()
                 }) || matches!(self.pane.right(), Some(Right::Making(_)))
                 {
@@ -10211,7 +10419,9 @@ impl App {
                         self.open_flash(now.system);
                         return true;
                     }
-                    if self.viewed().is_some_and(Viewed::showing_dashboard)
+                    if self
+                        .viewed()
+                        .is_some_and(|right| right.showing_dashboard() || right.showing_board())
                         && self.single_key_matches(key.modifiers, true)
                         && key.code == KeyCode::Char(menu::ALL_KEYS)
                     {
@@ -10596,7 +10806,10 @@ impl App {
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
-                    if viewed.reviews()
+                    if viewed.showing_board() {
+                        let context = self.sidebar.worktree_context();
+                        context.with_ship(self.card_context(viewed.selected_card()))
+                    } else if viewed.reviews()
                         || viewed.showing_findings()
                         || viewed.welcomes()
                         || viewed.showing_dashboard()
@@ -10643,6 +10856,14 @@ impl App {
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
             .with_aloud_active(self.aloud_active())
+    }
+
+    fn card_context(&self, card: Option<&flow_board::Card>) -> menu::Context {
+        let flow = card.and_then(|card| self.sidebar.flow_context(&card.on, card.worktree()?));
+        flow.unwrap_or_else(|| {
+            let on = card.map_or(Machine::Local, |card| card.on.clone());
+            menu::Context::of_machine(on, Origin::Views)
+        })
     }
 
     fn drive_diff_panel(
@@ -10976,7 +11197,96 @@ impl App {
                 }
                 true
             }
+            ReviewAction::Board(action) => self.handle_board_action(action, now),
         }
+    }
+
+    fn handle_board_action(&mut self, action: BoardAction, wall: SystemTime) -> bool {
+        match action {
+            BoardAction::None => return false,
+            BoardAction::Redraw => {}
+            BoardAction::Open(flow_board::Opens::Browse(link)) => {
+                self.queue_effect(Effect::BrowseLink(link));
+            }
+            BoardAction::Open(flow_board::Opens::Go { on, place }) => {
+                self.go_in(&on, &place, wall);
+                self.leave_flow_board();
+            }
+            BoardAction::Move(asks) => self.move_flow(asks.on, asks.asked, wall),
+            BoardAction::Told(why) => self.sidebar.notify(Level::Info, why),
+        }
+        true
+    }
+
+    fn leave_flow_board(&mut self) {
+        let Some(shown) = self.viewed().filter(|right| right.showing_board()) else {
+            return;
+        };
+        let held = self.projected.holding(shown.machine(), shown.worktree());
+        let beside = held.and_then(|(_, worktree)| {
+            let mut views = worktree.views.iter();
+            views.find(|view| !is_board(view)).map(rows::View::id)
+        });
+        match beside {
+            Some(view) => self.with_shown(|right| right.focus_view(view)),
+            None => self.sidebar.notify(
+                Level::Info,
+                "the board is the only view open in this flow's worktree".to_owned(),
+            ),
+        }
+    }
+
+    fn go_in(&mut self, on: &Machine, place: &Place, wall: SystemTime) {
+        match self.go(on, place, wall) {
+            Navigated::Shown => self.enter_insert(wall),
+            Navigated::Refused => {
+                if self.pane.side().is_flash_peek() {
+                    let next = self.pane.side().session(ViewMode::Normal);
+                    self.give(next, None, wall);
+                    assert!(
+                        self.pane.collapsed(),
+                        "refused collapsed flash collapses the sidebar"
+                    );
+                }
+            }
+        }
+    }
+
+    fn move_flow(&mut self, on: Machine, asked: FlowMove, wall: SystemTime) {
+        let moved = self.sidebar.move_flow(&on, asked, wall);
+        self.pacing.mark_dirty();
+        let Some(ticket) = moved else {
+            return;
+        };
+        let queued = self.effects.has_room();
+        let target = on.clone();
+        self.queue_effect(Effect::MoveFlow { on, ticket, asked });
+        if queued {
+            self.retire_unconfigured_remote(&target);
+        }
+    }
+
+    fn show_flow_board(&mut self, wall: SystemTime) {
+        if !self.has_flow_board() {
+            self.cached_flow_board = None;
+            return;
+        }
+        let key = FlowBoardKey {
+            flows_revision: self.sidebar.flows_revision(),
+            landed_revision: self.landed.revision,
+            wall_secs: wall_secs(wall),
+        };
+        let board = match &self.cached_flow_board {
+            Some(cached) if cached.key == key => Arc::clone(&cached.board),
+            _ => Arc::new(self.sidebar.flow_board(&self.landed.heard, wall)),
+        };
+        self.cached_flow_board = Some(CachedFlowBoard {
+            key,
+            board: Arc::clone(&board),
+        });
+        let _ = self
+            .pane
+            .with_viewed_mut(|right| right.show_flow_board(&board, SpinnerFrame::at(wall)));
     }
 
     fn show_board(&mut self, wall: SystemTime) {
@@ -11728,7 +12038,7 @@ impl App {
                 if let MouseEventKind::Up(_) = mouse.kind {
                     self.held = Held::Nothing;
                 }
-                self.session_mouse(mouse, now.system);
+                self.session_mouse(mouse, now);
             }
             return;
         }
@@ -11927,7 +12237,7 @@ impl App {
                         MouseEventKind::Up(_) => self.held = Held::Nothing,
                         _ => {}
                     }
-                    self.session_mouse(mouse, now.system);
+                    self.session_mouse(mouse, now);
                     return;
                 }
                 None => return,
@@ -11982,16 +12292,21 @@ impl App {
         }
     }
 
-    fn session_mouse(&mut self, mouse: MouseEvent, now: SystemTime) {
+    fn session_mouse(&mut self, mouse: MouseEvent, now: Moment) {
         let at = self.session_cell(mouse);
         let width = self.areas().1.width;
-        let navigated = self.pane.with_viewed_mut(|right| {
-            right
-                .mouse(mouse, at, width)
-                .map(|worktree| (right.machine().clone(), worktree))
+        let clicked = self.pane.with_viewed_mut(|right| {
+            let clicked = right.mouse(mouse, at, width, now.steady);
+            (right.machine().clone(), clicked)
         });
-        if let Some(Some((on, worktree))) = navigated {
-            self.go_worktree(&on, worktree, None, now);
+        match clicked {
+            Some((on, viewed::Clicked::Go(worktree))) => {
+                self.go_worktree(&on, worktree, None, now.system);
+            }
+            Some((_, viewed::Clicked::Board(action))) => {
+                let _ = self.handle_board_action(action, now.system);
+            }
+            Some((_, viewed::Clicked::Nothing)) | None => {}
         }
     }
 
@@ -12185,19 +12500,7 @@ impl App {
                     self.sidebar.light_place(&on, &place, wall);
                 }
             }
-            Asked::Go { on, place } => match self.go(&on, &place, wall) {
-                Navigated::Shown => self.enter_insert(wall),
-                Navigated::Refused => {
-                    if self.pane.side().is_flash_peek() {
-                        let next = self.pane.side().session(ViewMode::Normal);
-                        self.give(next, None, wall);
-                        assert!(
-                            self.pane.collapsed(),
-                            "refused collapsed flash collapses the sidebar"
-                        );
-                    }
-                }
-            },
+            Asked::Go { on, place } => self.go_in(&on, &place, wall),
             Asked::Flash => self.open_flash(wall),
             Asked::FocusTile {
                 on,
@@ -12299,6 +12602,9 @@ impl App {
             }
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
+            }
+            Asked::Board { on, worktree } => {
+                self.open_flow_board(&on, worktree, wall);
             }
             Asked::ToggleMotion => {
                 let reduced = self.motion.toggle();
@@ -12645,19 +12951,7 @@ impl App {
                     self.retire_unconfigured_remote(&target);
                 }
             }
-            Asked::MoveFlow { on, asked } => {
-                let moved = self.sidebar.move_flow(&on, asked, wall);
-                self.pacing.mark_dirty();
-                let Some(ticket) = moved else {
-                    return;
-                };
-                let queued = self.effects.has_room();
-                let target = on.clone();
-                self.queue_effect(Effect::MoveFlow { on, ticket, asked });
-                if queued {
-                    self.retire_unconfigured_remote(&target);
-                }
-            }
+            Asked::MoveFlow { on, asked } => self.move_flow(on, asked, wall),
             Asked::Quit => {
                 assert!(!self.quit_asked, "lune follows nothing once asked to quit");
                 self.ask_to_quit(None, wall);
@@ -14041,6 +14335,75 @@ impl App {
     }
 
     fn open_dashboard(&mut self, on: &Machine, worktree: Option<WorktreeId>, wall: SystemTime) {
+        let Some((on, worktree)) = self.held_worktree(on, worktree) else {
+            let why = "the dashboard opens in a worktree, and none is open";
+            return self.sidebar.notify(Level::Info, why.to_owned());
+        };
+        self.go_worktree(&on, worktree, None, wall);
+        self.with_shown(Viewed::dashboard);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+        self.show_board(wall);
+    }
+
+    fn listed_flow_board(&self, on: &Machine) -> Option<(Machine, WorktreeId, ViewId)> {
+        let shown = self.viewed().map(|right| right.machine().clone());
+        let near = [shown, Some(on.clone()), Some(Machine::Local)];
+        let mut machines: Vec<Machine> = near.into_iter().flatten().collect();
+        machines.extend(self.overnight_machines());
+        machines.into_iter().find_map(|machine| {
+            let projects = self.projected.projects(&machine).iter();
+            let mut worktrees = projects.flat_map(rows::Project::worktrees);
+            worktrees.find_map(|worktree| {
+                let board = worktree.views.iter().find(|view| is_board(view))?;
+                Some((machine.clone(), worktree.id, board.id()))
+            })
+        })
+    }
+
+    fn open_flow_board(&mut self, on: &Machine, worktree: Option<WorktreeId>, wall: SystemTime) {
+        if !self.has_flow_board()
+            && let Some((on, worktree, view)) = self.listed_flow_board(on)
+        {
+            self.go_worktree(&on, worktree, Some(view), wall);
+            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+            return;
+        }
+        let shown = self
+            .viewed()
+            .filter(|right| right.has_board())
+            .map(|right| (right.machine().clone(), right.worktree()));
+        let asked = || {
+            let (on, worktree) = self.held_worktree(on, worktree)?;
+            let lasting = self.beside_a_ship(&on, worktree);
+            Some((on, lasting.unwrap_or(worktree)))
+        };
+        let Some((on, worktree)) = shown.or_else(asked) else {
+            let why = "the board opens in a worktree, and none is open";
+            return self.sidebar.notify(Level::Info, why.to_owned());
+        };
+        self.go_worktree(&on, worktree, None, wall);
+        self.with_shown(Viewed::board);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+    }
+
+    fn beside_a_ship(&self, on: &Machine, worktree: WorktreeId) -> Option<WorktreeId> {
+        let mut projects = self.projected.projects(on).iter();
+        let beside = projects.find_map(|project| {
+            let held = project.worktrees();
+            held.iter().any(|it| it.id == worktree).then_some(held)
+        })?;
+        let ships = |it: &&rows::Worktree| it.flow.is_some();
+        beside.iter().find(|it| it.id == worktree && ships(it))?;
+        let stays = beside.iter().filter(|it| !ships(it));
+        let stays = stays.min_by_key(|it| it.views.is_empty())?;
+        Some(stays.id)
+    }
+
+    fn held_worktree(
+        &self,
+        on: &Machine,
+        worktree: Option<WorktreeId>,
+    ) -> Option<(Machine, WorktreeId)> {
         let shown = self
             .viewed()
             .map(|right| (right.machine().clone(), right.worktree()));
@@ -14052,19 +14415,11 @@ impl App {
                 .find(|it| !it.views.is_empty())
                 .map(|it| (machine.clone(), it.id))
         };
-        let held = worktree
+        worktree
             .map(|worktree| (on.clone(), worktree))
             .or(shown)
             .or_else(|| open_on(on))
-            .or_else(|| open_on(&Machine::Local));
-        let Some((on, worktree)) = held else {
-            let why = "the dashboard opens in a worktree, and none is open";
-            return self.sidebar.notify(Level::Info, why.to_owned());
-        };
-        self.go_worktree(&on, worktree, None, wall);
-        self.with_shown(Viewed::dashboard);
-        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-        self.show_board(wall);
+            .or_else(|| open_on(&Machine::Local))
     }
 
     fn open_talk(&mut self, asked: talk::Asked, wall: SystemTime) {
@@ -17043,6 +17398,10 @@ impl App {
             "the app's layout matches the frame it paints"
         );
         self.show_board(now.system);
+        self.show_flow_board(now.system);
+        if let Some(right) = self.viewed() {
+            cadence.merge(right.board_cadence());
+        }
         let layout = self.layout();
         let flash_tiles = self.sync_flash_tiles(layout.views);
         let (top_clean, bar) = attached::Clean::of_frame(frame).trim_bottom(layout.bar.height);
@@ -22227,6 +22586,9 @@ mod tests {
     fn take_over_notice_names_the_step_and_skill() {
         let summary =
             |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
+                stage_kind: None,
+                landing_place: None,
+                start_place: None,
                 title: None,
                 worktree: 1,
                 flow_name: "default".to_owned(),
@@ -22449,6 +22811,9 @@ mod tests {
     #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -30138,6 +30503,403 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 assert!(resolved.is_empty(), "{effects:?}");
             }
         }
+    }
+
+    fn flow_board_laid(worktree: u64) -> luned::Laid {
+        use luned::api::{show_request, show_response};
+
+        luned::Laid::heard(show_response::Laid {
+            worktree,
+            size: Some(show_request::Size {
+                columns: 170,
+                rows: 37,
+            }),
+            views: vec![show_response::View {
+                id: 9,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 170,
+                    rows: 37,
+                }),
+                found: Some(show_response::view::Found::Board(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(9)),
+            version: None,
+            owns_size: None,
+            tabs: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    fn shipping_in(id: u64, title: &str, folder: &str) -> luned::api::Worktree {
+        use luned::api;
+
+        api::Worktree {
+            id,
+            name: format!("issue-{id}"),
+            folder: folder.to_owned(),
+            seen: Some(api::worktree::Seen::Unread(())),
+            flow: Some(api::FlowSummary {
+                worktree: id,
+                title: Some(title.to_owned()),
+                flow_name: "ship".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                harness: api::Harness::ClaudeCode.into(),
+                step_number: 1,
+                step_total: 4,
+                stage_label: "build it".to_owned(),
+                badge: "1/4 build it".to_owned(),
+                status: Some(api::flow_summary::Status::Running(())),
+                stage_kind: Some(api::FlowStageKind::Implement.into()),
+                ..api::FlowSummary::default()
+            }),
+            ..api::Worktree::default()
+        }
+    }
+
+    fn shipping_host() -> Host {
+        use luned::api;
+
+        let queued = |id: u64, title: &str, place: u32| {
+            let mut worktree = shipping_in(id, title, &format!("/w/lune-{id}"));
+            let flow = worktree.flow.as_mut().unwrap();
+            flow.status = Some(api::flow_summary::Status::Queued(()));
+            "queued".clone_into(&mut flow.badge);
+            flow.up_next = Some(place);
+            flow.start_place = Some(place);
+            flow.controls = vec![api::FlowControl::Abort.into()];
+            worktree
+        };
+        let mut paused = shipping_in(303, "Paused card", "/w/lune-303");
+        let flow = paused.flow.as_mut().unwrap();
+        flow.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: false,
+            limit_resets_at_secs: None,
+            awaiting_idle: None,
+        }));
+        flow.controls = vec![
+            api::FlowControl::Resume.into(),
+            api::FlowControl::Abort.into(),
+        ];
+        let lands = shipping_in(401, "Landing card", "/w/mux-401");
+        let mut host = two_project_host();
+        let Some(api::projects::Held::Kept(kept)) =
+            host.projects.as_mut().and_then(|it| it.held.as_mut())
+        else {
+            panic!("two_project_host keeps its projects");
+        };
+        let mut worktrees_of = |at: usize, more: Vec<api::Worktree>| {
+            let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[at].holds else {
+                panic!("a clone");
+            };
+            clone.worktrees.extend(more);
+        };
+        worktrees_of(
+            0,
+            vec![
+                queued(301, "First card", 1),
+                queued(302, "Second card", 2),
+                paused,
+            ],
+        );
+        worktrees_of(1, vec![lands]);
+        host
+    }
+
+    fn flow_board_open(columns: u16, rows: u16) -> (App, Inbox, tempfile::TempDir, Moment) {
+        let (mut app, inbox, state) = test_app(columns, rows);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(shipping_host())), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let action = crate::actions::Action::Board;
+        let asked = app.sidebar.act_in_menu(&context, action, agent, now.system);
+        assert_eq!(
+            asked,
+            Asked::Board {
+                on: Machine::Local,
+                worktree: Some(worktree),
+            }
+        );
+        app.follow(asked, now);
+        lay_flow_board(&mut app, now);
+        (app, inbox, state, now)
+    }
+
+    fn lay_flow_board(app: &mut App, now: Moment) {
+        let shown = app.viewed().unwrap();
+        let (number, worktree) = (shown.number(), shown.worktree());
+        let laid = luned::Heard::Laid {
+            laid: flow_board_laid(worktree.get()),
+            heard: luned::Echoed::Unnumbered,
+        };
+        app.handle_at(Event::Shown(number, laid), now);
+        assert!(app.viewed().is_some_and(Viewed::showing_board));
+        let _ = app.take_effects();
+    }
+
+    fn board_text(app: &mut App, now: Moment) -> String {
+        painted_text(&painted_buffer(app, 200, 40, now)).join("\n")
+    }
+
+    fn typed(app: &mut App, c: char, now: Moment) {
+        let modifiers = if c.is_ascii_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        let key = KeyEvent::new(KeyCode::Char(c), modifiers);
+        app.handle_at(Event::Input(Input::Key(key)), now);
+    }
+
+    fn move_asked(app: &mut App) -> Option<(u64, FlowMove)> {
+        app.take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::MoveFlow { ticket, asked, .. } => Some((ticket, asked)),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn the_board_shows_every_project_s_flows_and_a_refused_move_goes_back_with_a_toast() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let shown = board_text(&mut app, now);
+        for said in [
+            "Board  all projects",
+            "4 flows · 1 needs you",
+            "Up next 2",
+            "Building 2",
+            "1 First card",
+            "2 Second card",
+            "Paused card",
+            "Landing card",
+        ] {
+            assert!(shown.contains(said), "{said:?}: {shown}");
+        }
+        typed(&mut app, 'J', now);
+        let (ticket, asked) = move_asked(&mut app).expect("the move goes to luned");
+        assert_eq!(asked.worktree.get(), 301);
+        let moved = board_text(&mut app, now);
+        assert!(moved.contains("1 Second card"), "it moves at once: {moved}");
+        assert!(moved.contains("2 First card"), "{moved}");
+        let why = "luned says no".to_owned();
+        app.handle_at(Event::FlowUnmoved { ticket, why }, now);
+        let back = board_text(&mut app, now);
+        assert!(back.contains("1 First card"), "{back}");
+        assert!(back.contains("luned says no"), "a toast says why: {back}");
+        typed(&mut app, 'l', now);
+        typed(&mut app, 'J', now);
+        assert_eq!(move_asked(&mut app), None);
+        let newest = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(newest.contains("Up next and Landing"), "{newest}");
+    }
+
+    #[test]
+    fn a_drag_on_the_board_moves_a_card_even_when_it_ends_outside_its_view() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let buffer = painted_buffer(&mut app, 200, 40, now);
+        let from = find_text(&buffer, "2 Second card");
+        let event = |kind, (column, row)| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let left = MouseButton::Left;
+        app.mouse(event(MouseEventKind::Down(left), from), now);
+        assert_eq!(
+            app.viewed().unwrap().selected_card().unwrap().title,
+            "Second card"
+        );
+        app.mouse(event(MouseEventKind::Drag(left), (from.0, from.1 - 2)), now);
+        let _ = painted_buffer(&mut app, 200, 40, now);
+        app.mouse(event(MouseEventKind::Drag(left), (from.0, 0)), now);
+        app.mouse(event(MouseEventKind::Up(left), (from.0, 0)), now);
+        let (_, asked) = move_asked(&mut app).expect("the drop moves the card");
+        let first = WorktreeId::of(301).unwrap();
+        assert_eq!(asked.worktree.get(), 302);
+        assert_eq!(asked.to, lune_domain::flows::MoveTo::Before(first));
+    }
+
+    #[test]
+    fn the_ship_menu_and_enter_act_on_the_selected_card_of_the_board() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let _ = painted_buffer(&mut app, 200, 40, now);
+        let context = app.palette().context;
+        assert!(
+            context.fits(Action::FlowStartAfter),
+            "the first card is queued"
+        );
+        assert!(!context.fits(Action::FlowResume));
+        assert_eq!(
+            context.worktree_row().map(|row| row.place.worktree.get()),
+            Some(100),
+            "every other menu still acts on the board's own worktree"
+        );
+        typed(&mut app, 'l', now);
+        assert_eq!(
+            app.viewed().unwrap().selected_card().unwrap().title,
+            "Paused card"
+        );
+        let context = app.palette().context;
+        assert!(context.fits(Action::FlowResume));
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::FlowResume, agent, now.system);
+        assert!(
+            matches!(&asked, Asked::ControlFlow { worktree, .. } if worktree.get() == 303),
+            "{asked:?}"
+        );
+        for key in [' ', 's'] {
+            typed(&mut app, key, now);
+        }
+        let menu = board_text(&mut app, now);
+        assert!(menu.contains("Resume"), "{menu}");
+        let titled = menu.lines().find(|line| line.contains("─ Ship ─")).unwrap();
+        assert!(
+            titled.contains("w/lune-303 "),
+            "the menu names the card's worktree: {titled}"
+        );
+        app.sidebar.close_menu();
+
+        let enter = KeyEvent::from(KeyCode::Enter);
+        app.handle_at(Event::Input(Input::Key(enter)), now);
+        assert_eq!(app.viewed().map(|it| it.worktree().get()), Some(303));
+    }
+
+    #[test]
+    fn what_landed_is_listed_for_an_open_board_again_after_a_merge_and_a_failure_is_told_once() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        let asked = |app: &mut App| {
+            let effects = app.take_effects();
+            let of_landed = |it: &&Effect| matches!(it, Effect::ListLanded { on: Machine::Local });
+            effects.iter().filter(of_landed).count()
+        };
+        app.tick(now);
+        assert_eq!(asked(&mut app), 1);
+        app.tick(now);
+        assert_eq!(asked(&mut app), 0, "one listing is on its way");
+        let landed = Landed {
+            at: now.system,
+            pr: PullPage::parse("https://github.com/acme/lune/pull/80").unwrap(),
+            title: Some("Its worktree is gone".to_owned()),
+            project: Some("lune".to_owned()),
+            folder: Some("/w/lune-80".to_owned()),
+        };
+        let heard = |landed| Event::Landed {
+            on: Machine::Local,
+            landed,
+        };
+        app.handle_at(heard(Ok(vec![landed.clone()])), now);
+        let shown = board_text(&mut app, now);
+        assert!(shown.contains("Done today 1"), "{shown}");
+        assert!(shown.contains("Its worktree is gone"), "{shown}");
+
+        let mut merged = shipping_host();
+        let Some(luned::api::projects::Held::Kept(kept)) =
+            merged.projects.as_mut().and_then(|it| it.held.as_mut())
+        else {
+            panic!("kept projects");
+        };
+        let Some(luned::api::project::Holds::Clone(clone)) = &mut kept.projects[1].holds else {
+            panic!("a clone");
+        };
+        clone.worktrees.pop();
+        app.handle_at(Event::Daemon(Ok(merged)), now);
+        assert_eq!(asked(&mut app), 1, "a flow that left may have landed");
+        let notices = |app: &App| app.sidebar.notices().log().len();
+        let before = notices(&app);
+        app.handle_at(heard(Err("no journal".to_owned())), now);
+        app.tick(now + LANDED_EVERY);
+        app.handle_at(heard(Err("no journal".to_owned())), now);
+        assert_eq!(notices(&app), before + 1, "one failure is told once");
+        let shown = board_text(&mut app, now);
+        assert!(shown.contains("Its worktree is gone"), "{shown}");
+    }
+
+    #[test]
+    fn the_project_filter_scopes_the_board_and_its_landed_cards() {
+        let (mut app, _inbox, _state, now) = flow_board_open(200, 40);
+        app.tick(now);
+        let landed = |number: u32, project: &str| Landed {
+            at: now.system,
+            pr: PullPage::parse(&format!("https://github.com/acme/{project}/pull/{number}"))
+                .unwrap(),
+            title: Some(format!("Landed in {project}")),
+            project: Some(project.to_owned()),
+            folder: None,
+        };
+        let landed = Ok(vec![landed(1, "lune"), landed(2, "mux")]);
+        let on = Machine::Local;
+        app.handle_at(Event::Landed { on, landed }, now);
+        let project = ProjectId::of(2).unwrap();
+        app.sidebar
+            .filter_project(Machine::Local, project, now.system);
+        let shown = board_text(&mut app, now);
+        assert!(shown.contains("Board  mux"), "{shown}");
+        assert!(shown.contains("Landing card"), "{shown}");
+        assert!(shown.contains("Landed in mux"), "{shown}");
+        for hidden in ["First card", "Paused card", "Landed in lune"] {
+            assert!(!shown.contains(hidden), "{hidden:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_board_asked_for_in_a_shipping_worktree_opens_in_one_that_outlives_the_ship() {
+        let (mut app, _inbox, _state) = test_app(200, 40);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(shipping_host())), now);
+        let ships = WorktreeId::of(401).unwrap();
+        app.go_worktree(&Machine::Local, ships, None, now.system);
+        assert_eq!(app.viewed().map(|it| it.worktree().get()), Some(401));
+        let asked = Asked::Board {
+            on: Machine::Local,
+            worktree: Some(ships),
+        };
+        app.follow(asked, now);
+        assert_eq!(app.viewed().map(|it| it.worktree().get()), Some(200));
+    }
+
+    #[test]
+    fn opening_the_board_again_goes_to_the_one_that_is_open_in_another_worktree() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(200, 40);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let Some(api::projects::Held::Kept(kept)) =
+            host.projects.as_mut().and_then(|it| it.held.as_mut())
+        else {
+            panic!("kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[1].holds else {
+            panic!("a clone");
+        };
+        clone.worktrees[0].listed_views.push(api::ListedView {
+            id: 9,
+            kind: Some(api::listed_view::Kind::Board(())),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let here = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, here, None, now.system);
+        app.follow(
+            Asked::Board {
+                on: Machine::Local,
+                worktree: Some(here),
+            },
+            now,
+        );
+        assert_eq!(app.viewed().map(|it| it.worktree().get()), Some(200));
     }
 
     #[test]
@@ -38434,7 +39196,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
     #[test]
     fn alt_pane_shortcuts_cover_every_pane_action_without_shadowing_voice_or_navigation() {
-        let panes: [(&str, &[char]); 6] = [
+        let panes: [(&str, &[char]); 7] = [
             (
                 "diff_panel",
                 &[
@@ -38463,6 +39225,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
             ),
             ("dashboard", &['j', 'k', 'g', 'G', 'r', 'p', 'x', 'q']),
+            ("board", &['h', 'l', 'j', 'k', 'g', 'G', 'J', 'K']),
             (
                 "findings",
                 &['j', 'k', 'g', 'G', 'x', 't', 'e', 'i', 'a', 'f'],

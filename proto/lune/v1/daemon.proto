@@ -1105,6 +1105,7 @@ message ListedView {
     google.protobuf.Empty findings = 5;
     google.protobuf.Empty dashboard = 6;
     google.protobuf.Empty file = 7;
+    google.protobuf.Empty board = 8;
   }
 }
 
@@ -1456,6 +1457,7 @@ message ShowRequest {
     OpenIn open_in = 20;
     google.protobuf.Empty take_size = 21;
     File file = 22;
+    google.protobuf.Empty board = 23;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1624,6 +1626,7 @@ message ShowResponse {
       google.protobuf.Empty findings = 11;
       google.protobuf.Empty dashboard = 12;
       File file = 13;
+      google.protobuf.Empty board = 14;
     }
     optional ShowRequest.Size phone_size = 9;
     reserved 8;
@@ -1949,8 +1952,31 @@ message FlowSummary {
   optional uint32 up_next = 40;
   optional FlowDependency start_after = 41;
   optional FlowDependency land_after = 42;
+  optional FlowStageKind stage_kind = 43;
+  optional FlowLandingPlace landing_place = 44;
+  optional uint32 start_place = 45;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
+}
+
+enum FlowStageKind {
+  FLOW_STAGE_KIND_UNSPECIFIED = 0;
+  FLOW_STAGE_KIND_IMPLEMENT = 1;
+  FLOW_STAGE_KIND_REVIEW = 2;
+  FLOW_STAGE_KIND_LAND = 3;
+}
+
+enum FlowLandingTurn {
+  FLOW_LANDING_TURN_UNSPECIFIED = 0;
+  FLOW_LANDING_TURN_WAITS = 1;
+  FLOW_LANDING_TURN_HOLDS = 2;
+  FLOW_LANDING_TURN_WITH_HOLDER = 3;
+}
+
+message FlowLandingPlace {
+  string line = 1;
+  uint32 number = 2;
+  FlowLandingTurn turn = 3;
 }
 
 message FlowPastStep {
@@ -2202,6 +2228,7 @@ message JournalEvent {
   optional string detail = 12;
   optional string need = 13;
   optional string action = 14;
+  optional string title = 15;
 }
 
 message JournalResponse {

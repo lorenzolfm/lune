@@ -47,9 +47,11 @@ use crate::attached::{
     mouse_said, on_views, screen_rect, selects, span_under, spot_in, tab_columns_max, tab_spans,
     tab_spans_capped, text, within,
 };
+use crate::cadence::Cadence;
 use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane, NeedTarget};
 use crate::file_view::{self, FileAction, FilePane};
+use crate::flow_board::{self, BoardAction, BoardPane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
 use crate::icons;
@@ -64,7 +66,7 @@ use crate::review_findings::{
     self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
     ReviewMutation, ReviewMutationOrigin, ReviewSource,
 };
-use crate::sidebar::colour_of;
+use crate::sidebar::{SpinnerFrame, colour_of};
 use crate::statusbar::ForeignSize;
 use crate::visual::{
     self, BorderBounds, BorderStatus, CACHED_PAGES_MAX, FlashOutcome, Motion, MoveOutcome,
@@ -181,6 +183,7 @@ pub enum FocusedView {
     File {
         title: String,
     },
+    Board,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +207,14 @@ enum Moused {
     Unzoom,
     TakeBack(ViewId),
     Sent(TerminalKey, api::Mouse),
+    Board(ViewId, Position),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Clicked {
+    Nothing,
+    Go(WorktreeId),
+    Board(BoardAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +537,13 @@ fn axis_offset(layout: u16, viewport: u16, view_start: u16, cursor: Option<u16>)
         assert!(at < offset.saturating_add(viewport));
     }
     offset
+}
+
+fn clamped_in(seen: Rect, spot: Position) -> Position {
+    assert!(!seen.is_empty(), "a spot is clamped into a drawn area");
+    let column = spot.x.clamp(seen.left(), seen.right() - 1);
+    let row = spot.y.clamp(seen.top(), seen.bottom() - 1);
+    Position::new(column - seen.x, row - seen.y)
 }
 
 fn placed_rect(rect: Placed) -> Rect {
@@ -894,6 +912,7 @@ struct Layout {
     findings: BTreeMap<ViewId, FindingsPane>,
     dashboards: BTreeMap<ViewId, DashboardPane>,
     files: BTreeMap<ViewId, FilePane>,
+    boards: BTreeMap<ViewId, BoardPane>,
     pointer: Pointer,
     visual: Option<VisualSession>,
     go_prefix: GoPrefix,
@@ -913,6 +932,7 @@ pub enum FocusedKind {
     Findings { capturing: bool },
     Dashboard,
     File { capturing: bool },
+    Board,
     Sleeping,
     Unlaid,
 }
@@ -1131,6 +1151,7 @@ impl Layout {
             findings: BTreeMap::new(),
             dashboards: BTreeMap::new(),
             files: BTreeMap::new(),
+            boards: BTreeMap::new(),
             pointer: Pointer::Free,
             visual: None,
             go_prefix: GoPrefix::Idle,
@@ -1288,6 +1309,14 @@ impl Layout {
                 .is_some_and(|view| matches!(view.found, Found::File(_)))
     }
 
+    fn showing_board(&self) -> bool {
+        self.awaiting.is_none()
+            && self
+                .laid()
+                .and_then(Laid::focused)
+                .is_some_and(|view| view.found == Found::Board)
+    }
+
     fn has_review(&self) -> bool {
         !self.reviews.is_empty()
     }
@@ -1343,6 +1372,7 @@ impl Layout {
                     .get(&view.id)
                     .is_some_and(FilePane::is_capturing_keys),
             },
+            Found::Board => FocusedKind::Board,
         }
     }
 
@@ -1360,6 +1390,7 @@ impl Layout {
                     | FocusedKind::Findings { .. }
                     | FocusedKind::Dashboard
                     | FocusedKind::File { .. }
+                    | FocusedKind::Board
                     | FocusedKind::Sleeping
             ),
             "only a focused view without a running terminal handles d d"
@@ -1427,7 +1458,8 @@ impl Layout {
             | Found::Review
             | Found::Findings
             | Found::Dashboard
-            | Found::File(_) => None,
+            | Found::File(_)
+            | Found::Board => None,
         }
     }
 
@@ -1459,7 +1491,8 @@ impl Layout {
             | Found::Review
             | Found::Findings
             | Found::Dashboard
-            | Found::File(_) => Typing::Never,
+            | Found::File(_)
+            | Found::Board => Typing::Never,
         }
     }
 
@@ -1719,6 +1752,15 @@ impl Layout {
         self.files.retain(|id, _| file_paths.contains_key(id));
         for (id, path) in file_paths {
             self.files.entry(id).or_insert_with(|| FilePane::new(path));
+        }
+        let board_ids: BTreeSet<ViewId> = laid
+            .views()
+            .filter(|view| view.found == Found::Board)
+            .map(|view| view.id)
+            .collect();
+        self.boards.retain(|id, _| board_ids.contains(id));
+        for id in board_ids {
+            self.boards.entry(id).or_default();
         }
         self.laid = Some(laid);
         let wanted = self.wanted();
@@ -2102,6 +2144,7 @@ impl Layout {
         match &view.found {
             Found::Welcome => WELCOME_TAB.to_owned(),
             Found::Dashboard => dashboard::TAB.to_owned(),
+            Found::Board => flow_board::TAB.to_owned(),
             Found::Review => self
                 .titles
                 .get(&view.id)
@@ -2164,6 +2207,10 @@ impl Layout {
             }
             self.pointer = Pointer::Free;
         }
+        if !down && let Some((view, seen)) = self.board_dragging(width) {
+            let spot = on_views(at).unwrap_or(Position::new(at.column, 0));
+            return Moused::Board(view, clamped_in(seen, spot));
+        }
         let Some(spot) = on_views(at) else {
             let spans = tab_spans(self.named_tabs(), width);
             let tab = down.then(|| span_under(&spans, at.column)).flatten();
@@ -2207,6 +2254,14 @@ impl Layout {
             }
             return Moused::Nothing;
         }
+        if self.showing_board() {
+            return match self.focused_seen(width) {
+                Some((view, seen)) if seen.contains(spot) => {
+                    Moused::Board(view, clamped_in(seen, spot))
+                }
+                Some(_) | None => Moused::Nothing,
+            };
+        }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
             && matches!(
                 view.found,
@@ -2241,6 +2296,19 @@ impl Layout {
             return Moused::Nothing;
         }
         self.sent(mouse, spot)
+    }
+
+    fn focused_seen(&self, width: u16) -> Option<(ViewId, Rect)> {
+        let (view, placed) = self.laid().and_then(Laid::focused_at)?;
+        let inner_layout = screen_rect(placed_rect(placed));
+        let (seen, _, _) = self.viewport_crop(Some(width)).clip_rect(inner_layout)?;
+        (!seen.is_empty()).then_some((view.id, seen))
+    }
+
+    fn board_dragging(&self, width: u16) -> Option<(ViewId, Rect)> {
+        let (view, seen) = self.focused_seen(width)?;
+        let dragging = self.boards.get(&view).is_some_and(BoardPane::is_dragging);
+        dragging.then_some((view, seen))
     }
 
     fn sent(&mut self, mouse: MouseEvent, at: Position) -> Moused {
@@ -2457,6 +2525,7 @@ impl Layout {
             let tabs = self.view_tabs(view_id, outer_layout);
             let titled = match &view_found {
                 Found::Dashboard => dashboard::TAB.to_owned(),
+                Found::Board => flow_board::TAB.to_owned(),
                 Found::Review => self
                     .titles
                     .get(&view_id)
@@ -2661,6 +2730,15 @@ impl Layout {
                         let file_cursor = pane.draw(buffer, seen, mine, shortcuts);
                         if mine {
                             cursor = file_cursor;
+                        }
+                    }
+                    continue;
+                }
+                Found::Board => {
+                    if let Some(pane) = self.boards.get_mut(&view_id) {
+                        let board_cursor = pane.draw(buffer, seen, mine, shortcuts);
+                        if mine {
+                            cursor = board_cursor;
                         }
                     }
                     continue;
@@ -3375,6 +3453,10 @@ impl Viewed {
         self.layout.showing_file()
     }
 
+    pub fn showing_board(&self) -> bool {
+        self.layout.showing_board()
+    }
+
     pub fn has_review(&self) -> bool {
         self.layout.has_review()
     }
@@ -3905,6 +3987,7 @@ impl Viewed {
             Found::File(path) => FocusedView::File {
                 title: path.to_string(),
             },
+            Found::Board => FocusedView::Board,
         })
     }
 
@@ -4175,7 +4258,8 @@ impl Viewed {
             | FocusAsked::Review
             | FocusAsked::Findings
             | FocusAsked::Dashboard
-            | FocusAsked::File(_) => WaitKind::NonTerminal,
+            | FocusAsked::File(_)
+            | FocusAsked::Board => WaitKind::NonTerminal,
             FocusAsked::Go(_)
             | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
@@ -4453,6 +4537,40 @@ impl Viewed {
         !self.layout.dashboards.is_empty()
     }
 
+    pub fn board(&mut self) {
+        self.mark_opening();
+        self.ask_focus(FocusAsked::Board);
+    }
+
+    #[must_use]
+    pub fn has_board(&self) -> bool {
+        !self.layout.boards.is_empty()
+    }
+
+    pub fn show_flow_board(&mut self, board: &Arc<flow_board::Board>, spinner: SpinnerFrame) {
+        for pane in self.layout.boards.values_mut() {
+            pane.show(Arc::clone(board), spinner);
+        }
+    }
+
+    #[must_use]
+    pub fn selected_card(&self) -> Option<&flow_board::Card> {
+        if !self.layout.showing_board() {
+            return None;
+        }
+        let focused = self.layout.focused()?;
+        self.layout.boards.get(&focused)?.selected()
+    }
+
+    #[must_use]
+    pub fn board_cadence(&self) -> Cadence {
+        let mut cadence = Cadence::default();
+        for pane in self.layout.boards.values() {
+            cadence.merge(pane.cadence());
+        }
+        cadence
+    }
+
     pub fn show_board(&mut self, board: &Arc<Board>) {
         for pane in self.layout.dashboards.values_mut() {
             pane.show(Arc::clone(board));
@@ -4695,6 +4813,22 @@ impl Viewed {
                 }
             };
         }
+        if self.layout.showing_board() {
+            if let Some(view) = self.layout.closes(key, input, shortcuts) {
+                self.ask_focus(FocusAsked::Close(view));
+                return (plain, ReviewAction::None);
+            }
+            let action = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.boards.get_mut(&view))
+                .map_or(BoardAction::None, |pane| pane.key(key, shortcuts));
+            return match action {
+                BoardAction::None => (plain, ReviewAction::None),
+                BoardAction::Redraw => (Heeded::Changed, ReviewAction::None),
+                action => (Heeded::Changed, ReviewAction::Board(action)),
+            };
+        }
         if self.layout.showing_findings() {
             let Some(view) = self.layout.focused() else {
                 return (plain, ReviewAction::None);
@@ -4912,13 +5046,17 @@ impl Viewed {
             .unwrap_or_default()
     }
 
-    pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16) -> Option<WorktreeId> {
+    pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16, now: Instant) -> Clicked {
         match self.layout.moused(mouse, at, width) {
-            Moused::Nothing => None,
-            Moused::Go(worktree) => Some(worktree),
+            Moused::Nothing => Clicked::Nothing,
+            Moused::Go(worktree) => Clicked::Go(worktree),
+            Moused::Board(view, local) => {
+                let pane = self.layout.boards.get_mut(&view);
+                Clicked::Board(pane.map_or(BoardAction::None, |it| it.mouse(mouse, local, now)))
+            }
             Moused::Focus(terminal) => {
                 self.focus_view(terminal);
-                None
+                Clicked::Nothing
             }
             Moused::Unzoom => {
                 let refused = self.zoom_pane();
@@ -4926,15 +5064,15 @@ impl Viewed {
                     refused.is_none(),
                     "clicking the zoom badge always unzooms a zoomed pane"
                 );
-                None
+                Clicked::Nothing
             }
             Moused::TakeBack(view) => {
                 self.take_back(view);
-                None
+                Clicked::Nothing
             }
             Moused::Sent(key, said) => {
                 self.type_in(key, typed::Event::Mouse(said));
-                None
+                Clicked::Nothing
             }
         }
     }
@@ -6247,7 +6385,8 @@ pub(crate) mod tests {
             | Moused::Go(_)
             | Moused::Focus(_)
             | Moused::Unzoom
-            | Moused::TakeBack(_) => None,
+            | Moused::TakeBack(_)
+            | Moused::Board(..) => None,
         };
         assert_eq!(
             layout.moused(down, spot(2, 14), 22),

@@ -56,6 +56,26 @@ and on the others you watch, and what the agent in each terminal is doing.
   `j`/`k` and `PgUp`/`PgDn` to move and scroll, and `Enter` to open an item or
   unfold `+ N` rows. On an automation, `Enter` shows its details and recent
   runs, `p` pauses or resumes it and `x` runs it now.
+- **Board**: `Layout` › `Board` (`Space l b`) shows every ship flow as a card in
+  the column it is in, in a tab of its own at full size: Up next, Building,
+  Review, Landing and Done today. Up next numbers the queued flows, with the
+  overnight queue after them; Landing numbers each repository's own line and
+  says which card holds the landing turn; Done today keeps what landed today
+  after its worktree is gone. A card says its title, its project and agent, what
+  it is doing and for how long, and what it waits for. One that needs you or is
+  paused stays where it stopped, stands out with its reason, and the header
+  counts how many need you. `h`/`l` and `j`/`k` or the arrows move between
+  columns and cards, the wheel scrolls the column under the pointer, and the
+  selected card marks what goes before it (`↑`) and what waits on it (`↓`).
+  `J`/`K`, `Shift ↓`/`Shift ↑` or a drag moves a card in Up next and Landing,
+  where the order is the priority: a move never takes the landing turn from the
+  card that holds it, and each machine orders its own flows. `Enter` or a double
+  click goes to the flow's worktree, or opens the pull request of a done card,
+  and `Space s` acts on the selected card. The board follows the sidebar's
+  project filter, shrinks empty columns first, and scrolls sideways where the
+  columns still don't fit. Opening it again goes to the one that is open. Asked
+  for in a worktree that ships, it opens in one beside it that doesn't, so it is
+  still there once the ship lands.
 - **Status bar**: the bottom line tells you about the view you are on (its
   project, worktree, branch, pull request and agent), the machine's hardware,
   and how much of each AI subscription you have used: the focused agent's
@@ -102,7 +122,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   queued flows and says what each waits for; `v`, then `J`/`K`, moves one, and
   `Space s f` moves it to the top. `lune flow move --first`, `--last` or
   `--before <worktree dir>` does the same, and `--first` on a start puts the new
-  flow on top. A move never stops a running step.
+  flow on top. On the Board, `J`/`K` or a drag moves queued and landing flows.
+  A move never stops a running step.
   Pass `--start-after <PR URL | #N | worktree dir>` on a start, or `lune flow
   hold --start-after` on a queued flow (`Space s A`), to keep it queued until
   that pull request merges or that flow lands. It takes no slot while it waits,
@@ -350,7 +371,7 @@ single_key_shortcuts = "alt"
 
 - `"enabled"` is the default. The keys below work as written.
 - `"disabled"` turns off character shortcuts in the sidebar, scrollback, reviews,
-  findings, file views, the diff panel and the dashboard, along with flash jump,
+  findings, file views, the diff panel, the dashboard and the board, along with flash jump,
   `d d` and `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`, `Esc`, the `Space`
   menu or the command palette. Click **Keys** in the sidebar or press `Space ?`
   there to see the available bindings.

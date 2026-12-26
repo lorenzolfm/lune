@@ -2461,6 +2461,7 @@ impl Known {
                         View::Findings(_) => api::listed_view::Kind::Findings(()),
                         View::Dashboard(_) => api::listed_view::Kind::Dashboard(()),
                         View::File { .. } => api::listed_view::Kind::File(()),
+                        View::Board(_) => api::listed_view::Kind::Board(()),
                     };
                     api::ListedView {
                         id: view.id().get(),

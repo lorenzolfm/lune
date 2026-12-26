@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::ptr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -367,6 +368,30 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 10] = [
     (Label::char('r'), "Resolve open need"),
     (Label::char('p'), "Pause or resume automation"),
     (Label::char('x'), "Run automation now"),
+];
+
+pub(crate) const BOARD_KEYS: [(Label, &str); 9] = [
+    (Label::two('h', 'l'), "Column before, next column"),
+    (Label::two('j', 'k'), "Next card, card before"),
+    (Label::two('g', 'G'), "First, last card"),
+    (Label::code(KeyCode::PageUp), "Four cards up"),
+    (Label::code(KeyCode::PageDown), "Four cards down"),
+    (
+        Label::two('J', 'K'),
+        "Move the card down, up (Up next, Landing)",
+    ),
+    (
+        Label::Key(KeyCode::Down, KeyModifiers::SHIFT),
+        "Move the card down",
+    ),
+    (
+        Label::Key(KeyCode::Up, KeyModifiers::SHIFT),
+        "Move the card up",
+    ),
+    (
+        Label::code(KeyCode::Enter),
+        "Go to its worktree, or its PR once done",
+    ),
 ];
 
 pub const TITLE: &str = "lune";
@@ -2198,7 +2223,10 @@ impl Chain {
         next_ask: impl FnOnce() -> skills::AskId,
     ) -> ChainOffer {
         match context.offer(action) {
-            Some(offer) => Chain::offered(context.machine(), &offer, agent, next_ask),
+            Some(offer) => {
+                let on = context.acted_on(action).machine();
+                Chain::offered(on, &offer, agent, next_ask)
+            }
             None => ChainOffer::None,
         }
     }
@@ -2327,6 +2355,7 @@ impl Chain {
             | Offer::DashboardResolveNeed
             | Offer::ClearOvernightOrders
             | Offer::ScrollbackCommand(_)
+            | Offer::Board(_)
             | Offer::Section(_)
             | Offer::ToggleMotion
             | Offer::Talk(_)
@@ -2580,6 +2609,8 @@ pub struct Context {
     pane_layout: PaneLayout,
     aloud_active: bool,
     active_flows: Arc<[ActiveFlow]>,
+    ship: Option<Box<Context>>,
+    whole: Option<Box<Context>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2766,6 +2797,7 @@ enum Offer<'t> {
     DashboardResolveNeed,
     ClearOvernightOrders,
     ScrollbackCommand(ScrollbackCommand),
+    Board(Option<WorktreeId>),
     Section(Showing),
     ToggleMotion,
     Talk(talk::Asked),
@@ -2887,6 +2919,8 @@ impl Context {
             pane_layout: PaneLayout::Single,
             aloud_active: false,
             active_flows: Arc::default(),
+            ship: None,
+            whole: None,
         }
     }
 
@@ -2904,6 +2938,8 @@ impl Context {
             pane_layout: PaneLayout::Single,
             aloud_active: false,
             active_flows: Arc::default(),
+            ship: None,
+            whole: None,
         }
     }
 
@@ -2929,6 +2965,8 @@ impl Context {
             pane_layout: PaneLayout::Single,
             aloud_active: false,
             active_flows: Arc::default(),
+            ship: None,
+            whole: None,
         }
     }
 
@@ -2956,6 +2994,8 @@ impl Context {
             pane_layout: PaneLayout::Single,
             aloud_active: false,
             active_flows: Arc::default(),
+            ship: None,
+            whole: None,
         }
     }
 
@@ -2985,6 +3025,8 @@ impl Context {
             pane_layout: PaneLayout::Single,
             aloud_active: false,
             active_flows: Arc::default(),
+            ship: None,
+            whole: None,
         }
     }
 
@@ -3014,6 +3056,8 @@ impl Context {
             pane_layout: PaneLayout::Single,
             aloud_active: false,
             active_flows: Arc::default(),
+            ship: None,
+            whole: None,
         }
     }
 
@@ -3048,6 +3092,39 @@ impl Context {
     }
 
     #[must_use]
+    pub fn with_ship(mut self, ship: Context) -> Context {
+        assert!(
+            ship.ship.is_none() && ship.whole.is_none(),
+            "the Ship menu acts on one place"
+        );
+        assert_eq!(ship.origin, self.origin, "one menu opens from one place");
+        self.ship = Some(Box::new(ship));
+        self
+    }
+
+    fn acted_on(&self, action: Action) -> &Context {
+        match &self.ship {
+            Some(ship) if action.domain() == Some(Domain::Ship) => ship,
+            Some(_) | None => self,
+        }
+    }
+
+    fn acting(&self, action: Action) -> Context {
+        let acted = self.acted_on(action);
+        if ptr::eq(acted, self) {
+            return self.clone();
+        }
+        Context {
+            whole: Some(Box::new(self.clone())),
+            ..acted.clone()
+        }
+    }
+
+    fn choosing(&self) -> Context {
+        self.whole.as_deref().unwrap_or(self).clone()
+    }
+
+    #[must_use]
     pub fn with_aloud_active(mut self, aloud_active: bool) -> Context {
         self.aloud_active = aloud_active;
         self
@@ -3061,6 +3138,10 @@ impl Context {
 
     #[must_use]
     pub fn action_label(&self, action: Action) -> &'static str {
+        self.acted_on(action).own_action_label(action)
+    }
+
+    fn own_action_label(&self, action: Action) -> &'static str {
         match action {
             Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
             Action::TalkHandsFree => "Hands-free (off)",
@@ -3310,6 +3391,10 @@ impl Context {
     }
 
     fn offer(&self, action: Action) -> Option<Offer<'_>> {
+        self.acted_on(action).own_offer(action)
+    }
+
+    fn own_offer(&self, action: Action) -> Option<Offer<'_>> {
         let offer = match action {
             Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
             Action::SplitRight => {
@@ -3850,6 +3935,7 @@ impl Context {
             Action::DashboardResolveNeed => {
                 (self.pane == ActivePane::DashboardNeed).then_some(Offer::DashboardResolveNeed)?
             }
+            Action::Board => Offer::Board(self.worktree_id()),
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
@@ -4507,6 +4593,10 @@ pub enum Done {
     },
     DashboardResolveNeed,
     ScrollbackCommand(ScrollbackCommand),
+    Board {
+        on: Machine,
+        worktree: Option<WorktreeId>,
+    },
     ToggleMotion,
     Talk(talk::Asked),
     TalkSpeaks,
@@ -5315,12 +5405,13 @@ impl Menu {
         begun: Begun,
         launch: LaunchChoices,
     ) -> InteractiveDid {
-        let offer = context
-            .offer(action)
+        let acting = context.acting(action);
+        let offer = acting
+            .own_offer(action)
             .expect("the palette lists only actions its context fits");
         InteractiveMenu::act(
             number,
-            context,
+            &acting,
             Keys::with_launch(context, agent, launch),
             offer,
             begun,
@@ -5657,6 +5748,10 @@ impl InteractiveMenu {
             Offer::ScrollbackCommand(command) => {
                 InteractiveDid::Closed(Done::ScrollbackCommand(command))
             }
+            Offer::Board(worktree) => InteractiveDid::Closed(Done::Board {
+                on: context.machine().clone(),
+                worktree,
+            }),
             Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::ToggleMotion => InteractiveDid::Closed(Done::ToggleMotion),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
@@ -5856,10 +5951,15 @@ impl InteractiveMenu {
         let stays = |stage: InteractiveStage,
                      wants: InteractiveWants,
                      skills_asked: Option<skills::AskId>| {
+            let context = if matches!(stage, InteractiveStage::Choosing(_)) {
+                context.choosing()
+            } else {
+                context.clone()
+            };
             InteractiveDid::Interactive(
                 InteractiveMenu {
                     number,
-                    context: context.clone(),
+                    context,
                     stage,
                     skills_asked,
                 },
@@ -5892,21 +5992,24 @@ impl InteractiveMenu {
                     InteractiveWants::Nothing,
                     skills_asked,
                 ),
-                Pressed::Act(action) => match context.offer(action) {
-                    Some(offer) => InteractiveMenu::act(
-                        number,
-                        &context,
-                        keys,
-                        offer,
-                        Begun::Menu,
-                        skills_asked,
-                    ),
-                    None => stays(
-                        InteractiveStage::Choosing(keys),
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    ),
-                },
+                Pressed::Act(action) => {
+                    let acting = context.acting(action);
+                    match acting.own_offer(action) {
+                        Some(offer) => InteractiveMenu::act(
+                            number,
+                            &acting,
+                            keys,
+                            offer,
+                            Begun::Menu,
+                            skills_asked,
+                        ),
+                        None => stays(
+                            InteractiveStage::Choosing(keys),
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        ),
+                    }
+                }
             },
             InteractiveStage::Typing { mut keys, prompt } => {
                 match prompt.key(key, context.machine(), &mut keys.agent) {
@@ -6298,8 +6401,15 @@ impl InteractiveMenu {
 
     fn shown(&self, width: usize, body_room: usize, _frame: SpinnerFrame) -> Shown {
         let inner = width.saturating_sub(1);
-        let right = self
-            .context
+        let shown_group = match &self.stage {
+            InteractiveStage::Choosing(keys) => keys.open_group(),
+            _ => None,
+        };
+        let about = match (shown_group, &self.context.ship) {
+            (Some((Domain::Ship, ..)), Some(ship)) => ship,
+            _ => &self.context,
+        };
+        let right = about
             .cwd()
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let mut spots = Spots::default();
@@ -8140,7 +8250,7 @@ fn dashboard_key_has_menu_fallback(label: Label) -> bool {
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 14] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 15] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -8222,19 +8332,32 @@ impl AllKeys {
         let review = named_pane(&REVIEW_KEYS, |_| true);
         let file = named_pane(&FILE_KEYS, |_| false);
         let dashboard = named_pane(&DASHBOARD_KEYS, dashboard_key_has_menu_fallback);
+        let related = |awaited: &str, waits: &str| {
+            [(Relation::AWAITED_BY, awaited), (Relation::WAITS_ON, waits)].map(|(mark, does)| {
+                KeysRow {
+                    keys: mark.to_owned(),
+                    does: does.to_owned(),
+                }
+            })
+        };
+        let mut board = named_pane(&BOARD_KEYS, |_| false);
+        board.push(KeysRow {
+            keys: format!("Space {}", Domain::Ship.key()),
+            does: "Ship menu of the card".to_owned(),
+        });
+        board.extend(related(
+            "The selected card waits for it",
+            "It waits on the selected card",
+        ));
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
         });
         let mut flows = named_normal(&FLOWS_SECTION_KEYS);
-        let related = [
-            (Relation::AWAITED_BY, "The selected flow waits for it"),
-            (Relation::WAITS_ON, "It waits on the selected flow"),
-        ];
-        flows.extend(related.map(|(mark, does)| KeysRow {
-            keys: mark.to_owned(),
-            does: does.to_owned(),
-        }));
+        flows.extend(related(
+            "The selected flow waits for it",
+            "It waits on the selected flow",
+        ));
         let mut commands = Vec::new();
         for domain in Domain::ALL {
             for action in domain.actions() {
@@ -8273,6 +8396,7 @@ impl AllKeys {
             ("Review", review),
             ("File", file),
             ("Dashboard", dashboard),
+            ("Board", board),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
             ("Anywhere", anywhere.collect()),
@@ -9251,6 +9375,36 @@ mod tests {
     }
 
     #[test]
+    fn the_ship_menu_of_a_card_names_and_acts_on_its_worktree_and_back_leaves_the_rest_alone() {
+        let worktree_at = |id: u64, folder: &str| {
+            let mut row = worktree_row_data();
+            row.place.worktree = WorktreeId::of(id).unwrap();
+            row.folder = directory(folder);
+            Context::of_worktree(Machine::Local, directory("/w/lune"), row, Origin::Sidebar)
+        };
+        let whole = worktree_at(71, "/w/lune/main").with_ship(worktree_at(72, "/w/lune/card"));
+        let title =
+            |menu: &InteractiveMenu| text(&menu.lines(40, 20, SpinnerFrame::REST).0)[0].clone();
+        let started = |done: Done| match done {
+            Done::StartFlow { worktree, .. } => worktree.get(),
+            done => panic!("a flow starts: {done:?}"),
+        };
+
+        let (menu, _) = stays(opened(whole.clone(), Some('s')));
+        assert!(title(&menu).contains(" lune/card "), "{}", title(&menu));
+        assert_eq!(started(closed(menu.key(&char('a')))), 72);
+
+        let (menu, _) = stays(opened(whole.clone(), Some('s')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let back = KeyEvent::from(KeyCode::Backspace);
+        let (menu, _) = stays(menu.key(&back));
+        assert!(title(&menu).contains(" lune/card "), "{}", title(&menu));
+        let (menu, _) = stays(menu.key(&back));
+        assert!(title(&menu).contains(" lune/main "), "{}", title(&menu));
+        assert_eq!(menu.context(), &whole);
+    }
+
+    #[test]
     fn the_first_group_has_all_eighteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
@@ -9409,6 +9563,9 @@ mod tests {
         let mut flowing = worktree_row_data();
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -9459,6 +9616,9 @@ mod tests {
         );
         let mut active_flowing = worktree_row_data();
         active_flowing.flow = Some(Box::new(FlowRow {
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12290,6 +12450,9 @@ mod tests {
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12375,6 +12538,9 @@ mod tests {
 
         let mut settling_wt = worktree_row_data();
         settling_wt.flow = Some(Box::new(FlowRow {
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12448,6 +12614,9 @@ mod tests {
         let context_for = |status| {
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                stage_kind: None,
+                landing_place: None,
+                start_place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12508,6 +12677,9 @@ mod tests {
             );
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                stage_kind: None,
+                landing_place: None,
+                start_place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12594,6 +12766,9 @@ mod tests {
             let queued = up_next.is_some();
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                stage_kind: None,
+                landing_place: None,
+                start_place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -12711,6 +12886,9 @@ mod tests {
     fn flow_control_harness_picker_selects_any_flow_harness_for_resume_and_retry() {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            stage_kind: None,
+            landing_place: None,
+            start_place: None,
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
@@ -12795,6 +12973,9 @@ mod tests {
                            harness_next: Option<FlowHarness>,
                            overnight: bool| {
             let flow = FlowRow {
+                stage_kind: None,
+                landing_place: None,
+                start_place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next,
@@ -12900,6 +13081,9 @@ mod tests {
         let make_with_controls = |status: lune_domain::flows::FlowStatus,
                                   controls: Vec<FlowControl>| {
             let flow = FlowRow {
+                stage_kind: None,
+                landing_place: None,
+                start_place: None,
                 title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
@@ -14266,6 +14450,7 @@ mod tests {
             ("Review", "Space / palette"),
             ("File", "off"),
             ("Dashboard", "Space / palette"),
+            ("Board", "off"),
         ] {
             let rows = &disabled_groups
                 .iter()
@@ -14277,7 +14462,8 @@ mod tests {
                 "{group_name} shows {disabled} in Disabled mode"
             );
             for row in rows {
-                let is_single_char = row.keys.chars().count() == 1;
+                let is_mark = [Relation::AWAITED_BY, Relation::WAITS_ON].contains(&&*row.keys);
+                let is_single_char = !is_mark && row.keys.chars().count() == 1;
                 assert!(
                     !is_single_char,
                     "{group_name} must not show bare char key {:?} in Disabled mode",

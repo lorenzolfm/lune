@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use lune_waits::{eventually, eventually_or_stalled, eventually_showing};
+use luned::api;
 use luned::program;
 use serde_json::json;
 
@@ -649,6 +650,24 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
         )),
         "{listed}"
     );
+    let running = flow_in(&owned.host, &first);
+    let land = api::FlowStageKind::Land.into();
+    assert_eq!(
+        (running.stage_kind, running.start_place),
+        (Some(land), None)
+    );
+    let place = running.landing_place.expect("a landing flow has its place");
+    let holds = api::FlowLandingTurn::Holds.into();
+    assert_eq!(
+        (place.line.as_str(), place.number, place.turn),
+        ("owner/repo", 1, holds)
+    );
+    let waiting = flow_in(&owned.host, &second);
+    assert_eq!(
+        (waiting.stage_kind, waiting.start_place),
+        (Some(land), Some(1))
+    );
+    assert_eq!(waiting.landing_place, None, "it has not started");
 
     said(&lune(&owned.host, &first, &["flow", "abort"]));
     ready(&second);
@@ -661,6 +680,20 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
         logged(&owned.host)
     );
     said(&lune(&owned.host, &second, &["flow", "abort"]));
+}
+
+fn flow_in(host: &Host, dir: &Path) -> api::FlowSummary {
+    let folder = dir.display().to_string();
+    eventually("luned lists the flow", || {
+        let api::projects::Held::Kept(kept) = host.host().projects?.held? else {
+            return None;
+        };
+        let mut projects = kept.projects.iter();
+        projects.find_map(|project| {
+            let mut rows = project.worktrees()?.iter();
+            rows.find(|row| row.folder == folder)?.flow.clone()
+        })
+    })
 }
 
 pub(crate) fn github_clone(scratch: &Path) -> (PathBuf, PathBuf, PathBuf) {
