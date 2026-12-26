@@ -423,6 +423,7 @@ impl CommentDialog {
         key: &KeyEvent,
         comments: &mut CommentBuffer,
         has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
     ) -> CommentOutcome {
         match self {
             Self::Draft(editor) => editor.local_key(key, comments, has_capacity),
@@ -431,27 +432,31 @@ impl CommentDialog {
                     return CommentOutcome::Cancel;
                 }
                 assert!(*cursor < snapshot.len());
-                if !key.modifiers.is_empty() || key.kind == KeyEventKind::Release {
-                    return CommentOutcome::Continue;
-                }
                 let selected = &snapshot.comments()[*cursor];
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return CommentOutcome::Cancel,
-                    KeyCode::Char('j') | KeyCode::Down => {
+                match PaneKey::of(key, shortcuts) {
+                    PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('q') => {
+                        return CommentOutcome::Cancel;
+                    }
+                    PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => {
                         *cursor = (*cursor + 1).min(snapshot.len() - 1);
                     }
-                    KeyCode::Char('k') | KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Enter | KeyCode::Char('i') => {
+                    PaneKey::Shortcut('k') | PaneKey::Bare(KeyCode::Up) => {
+                        *cursor = cursor.saturating_sub(1);
+                    }
+                    PaneKey::Bare(KeyCode::Enter) | PaneKey::Shortcut('i') => {
                         *self = Self::draft(LocalDraft::Edit(selected.clone()));
                     }
-                    KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                    PaneKey::Shortcut('d')
+                    | PaneKey::Bare(KeyCode::Delete | KeyCode::Backspace)
                         if key.kind == KeyEventKind::Press =>
                     {
                         let removed = comments.delete(selected.id());
                         assert!(removed);
                         return CommentOutcome::Deleted;
                     }
-                    KeyCode::Char('u') if key.kind == KeyEventKind::Press => {
+                    PaneKey::Shortcut('u') | PaneKey::Ctrl('u')
+                        if key.kind == KeyEventKind::Press =>
+                    {
                         match comments.undo_delete() {
                             Ok(Some(id)) => {
                                 *snapshot = comments.clone();
@@ -477,6 +482,7 @@ impl CommentDialog {
         &mut self,
         buffer: &mut Buffer,
         area: Rect,
+        shortcuts: SingleKeyShortcuts,
     ) -> Option<crate::cursor::CursorPlacement> {
         match self {
             Self::Draft(editor) => editor.draw(buffer, area),
@@ -509,19 +515,23 @@ impl CommentDialog {
                         state.box_ground(),
                     ));
                 }
+                let delete_hint = menu::pane_hint('d', shortcuts).unwrap_or(Hint::Delete);
+                let undo_hint = menu::pane_hint('u', shortcuts).unwrap_or(Hint::Ctrl('u'));
+                let with_undo = [
+                    (Hint::Enter, "Edit"),
+                    (delete_hint, "Delete"),
+                    (undo_hint, "Undo"),
+                    (Hint::Esc, "Cancel"),
+                ];
+                let without_undo = [
+                    (Hint::Enter, "Edit"),
+                    (delete_hint, "Delete"),
+                    (Hint::Esc, "Cancel"),
+                ];
                 let hints: &[(Hint, &str)] = if snapshot.can_undo() {
-                    &[
-                        (Hint::Enter, "Edit"),
-                        (Hint::Char('d'), "Delete"),
-                        (Hint::Char('u'), "Undo"),
-                        (Hint::Esc, "Cancel"),
-                    ]
+                    &with_undo
                 } else {
-                    &[
-                        (Hint::Enter, "Edit"),
-                        (Hint::Char('d'), "Delete"),
-                        (Hint::Esc, "Cancel"),
-                    ]
+                    &without_undo
                 };
                 lines.push(menu::keys_line(room.inner(), hints));
                 let box_area = room.draw(
@@ -2959,15 +2969,11 @@ impl PastReviewsPicker {
         self.scroll = 0;
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> PastReviewsOutcome {
-        if key.kind == KeyEventKind::Release {
-            return PastReviewsOutcome::Continue;
-        }
-        let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> PastReviewsOutcome {
+        let pane_key = PaneKey::of(key, shortcuts);
         if self.loading {
-            return match key.code {
-                KeyCode::Esc | KeyCode::Char('q') if bare => PastReviewsOutcome::Close,
+            return match pane_key {
+                PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('q') => PastReviewsOutcome::Close,
                 _ => PastReviewsOutcome::Continue,
             };
         }
@@ -2977,35 +2983,29 @@ impl PastReviewsPicker {
         } else {
             self.cursor = 0;
         }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if bare => PastReviewsOutcome::Close,
-            KeyCode::Char('j') | KeyCode::Down if bare => {
+        match pane_key {
+            PaneKey::Bare(KeyCode::Esc) | PaneKey::Shortcut('q') => PastReviewsOutcome::Close,
+            PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => {
                 if len > 0 {
                     self.cursor = (self.cursor + 1).min(len - 1);
                 }
                 PastReviewsOutcome::Continue
             }
-            KeyCode::Char('k') | KeyCode::Up if bare => {
+            PaneKey::Shortcut('k') | PaneKey::Bare(KeyCode::Up) => {
                 self.cursor = self.cursor.saturating_sub(1);
                 PastReviewsOutcome::Continue
             }
-            KeyCode::Char('g') | KeyCode::Home if bare => {
+            PaneKey::Shortcut('g') | PaneKey::Bare(KeyCode::Home) => {
                 self.cursor = 0;
                 PastReviewsOutcome::Continue
             }
-            KeyCode::Char('G') if shift || bare => {
+            PaneKey::Shortcut('G') | PaneKey::Bare(KeyCode::End) => {
                 if len > 0 {
                     self.cursor = len - 1;
                 }
                 PastReviewsOutcome::Continue
             }
-            KeyCode::End if bare => {
-                if len > 0 {
-                    self.cursor = len - 1;
-                }
-                PastReviewsOutcome::Continue
-            }
-            KeyCode::Enter if bare => self
+            PaneKey::Bare(KeyCode::Enter) => self
                 .reviews
                 .get(self.cursor)
                 .cloned()
@@ -3702,7 +3702,10 @@ mod tests {
         });
         let mut picker =
             PastReviewsPicker::open(vec![saved_other, saved_current.clone()], Some(&pr_current));
-        let outcome = picker.key(&KeyEvent::from(KeyCode::Enter));
+        let outcome = picker.key(
+            &KeyEvent::from(KeyCode::Enter),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(outcome, PastReviewsOutcome::Open(Box::new(saved_current)));
     }
 
@@ -4079,7 +4082,7 @@ mod tests {
         let mut dialog = CommentDialog::browse(&comments).unwrap();
         let area = Rect::new(0, 0, 80, 12);
         let mut buffer = Buffer::empty(area);
-        dialog.draw(&mut buffer, area);
+        dialog.draw(&mut buffer, area, luned::keys::SingleKeyShortcuts::Enabled);
         let screen: String = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -4099,21 +4102,36 @@ mod tests {
         );
 
         assert!(matches!(
-            dialog.key(&KeyEvent::from(KeyCode::Char('d')), &mut comments, true),
+            dialog.key(
+                &KeyEvent::from(KeyCode::Char('d')),
+                &mut comments,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             CommentOutcome::Deleted
         ));
         assert_eq!(comments.len(), 2);
 
         let mut dialog = CommentDialog::browse(&comments).unwrap();
         assert!(matches!(
-            dialog.key(&KeyEvent::from(KeyCode::Backspace), &mut comments, true),
+            dialog.key(
+                &KeyEvent::from(KeyCode::Backspace),
+                &mut comments,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             CommentOutcome::Deleted
         ));
         assert_eq!(comments.len(), 1);
 
         let mut dialog = CommentDialog::browse(&comments).unwrap();
         assert!(matches!(
-            dialog.key(&KeyEvent::from(KeyCode::Char('u')), &mut comments, true),
+            dialog.key(
+                &KeyEvent::from(KeyCode::Char('u')),
+                &mut comments,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             CommentOutcome::Restored
         ));
         assert_eq!(comments.len(), 2);
@@ -4122,7 +4140,12 @@ mod tests {
             "the cursor lands on the restored comment"
         );
         assert!(matches!(
-            dialog.key(&KeyEvent::from(KeyCode::Delete), &mut comments, true),
+            dialog.key(
+                &KeyEvent::from(KeyCode::Delete),
+                &mut comments,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             CommentOutcome::Deleted
         ));
         assert_eq!(comments.len(), 1);
@@ -4475,5 +4498,120 @@ mod tests {
                 "Disabled mode must omit bare r footer hint:\n{disabled_text}"
             );
         }
+    }
+
+    #[test]
+    fn comment_dialog_and_past_reviews_picker_respect_single_key_shortcuts() {
+        use lune_diff::patch::FilePath;
+        use lune_diff::viewer::{CommentSide, ExcerptText, LineRange};
+
+        let mut comments = CommentBuffer::new();
+        for (line, body) in [(10, "first"), (20, "second")] {
+            let anchor = CommentAnchor::new(
+                FilePath::parse("src/lib.rs").unwrap(),
+                LineRange::single(line),
+                CommentSide::Right,
+                ExcerptText::new(format!("let x = {line};")).unwrap(),
+            );
+            comments.add(anchor, body).unwrap();
+        }
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        for ch in ['q', 'j', 'k', 'i', 'd', 'u'] {
+            assert!(
+                matches!(
+                    dialog.key(
+                        &KeyEvent::from(KeyCode::Char(ch)),
+                        &mut comments,
+                        true,
+                        SingleKeyShortcuts::Disabled,
+                    ),
+                    CommentOutcome::Continue
+                ),
+                "bare {ch} ignored in Disabled mode"
+            );
+        }
+        assert!(matches!(
+            dialog.key(
+                &KeyEvent::from(KeyCode::Delete),
+                &mut comments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 1);
+        dialog = CommentDialog::browse(&comments).unwrap();
+
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        let _ = dialog.draw(&mut buf, area, SingleKeyShortcuts::Disabled);
+        let disabled_text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(disabled_text.contains("<Del>"), "{disabled_text}");
+        assert!(disabled_text.contains("<Ctrl u>"), "{disabled_text}");
+
+        assert!(matches!(
+            dialog.key(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                &mut comments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            CommentOutcome::Restored
+        ));
+        assert_eq!(comments.len(), 2);
+
+        assert!(matches!(
+            dialog.key(
+                &KeyEvent::from(KeyCode::Enter),
+                &mut comments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            CommentOutcome::Continue
+        ));
+        assert!(matches!(
+            dialog.key(
+                &KeyEvent::from(KeyCode::Char('q')),
+                &mut comments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            CommentOutcome::Continue
+        ));
+
+        let mut picker = PastReviewsPicker::loading(NonZeroU64::new(1).unwrap(), None);
+        for ch in ['q', 'j', 'k', 'g', 'G'] {
+            let mods = if ch.is_ascii_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            assert!(matches!(
+                picker.key(
+                    &KeyEvent::new(KeyCode::Char(ch), mods),
+                    SingleKeyShortcuts::Disabled
+                ),
+                PastReviewsOutcome::Continue
+            ));
+        }
+        assert!(matches!(
+            picker.key(
+                &KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt,
+            ),
+            PastReviewsOutcome::Close
+        ));
+        assert!(matches!(
+            picker.key(&KeyEvent::from(KeyCode::Esc), SingleKeyShortcuts::Disabled),
+            PastReviewsOutcome::Close
+        ));
     }
 }

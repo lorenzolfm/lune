@@ -539,6 +539,19 @@ impl SourceControlDrawer {
             SourceControlIntent::Push => {
                 return self.begin(SourceControlAsk::Push(ManualPush::FastForward));
             }
+            SourceControlIntent::StageAll => {
+                return self.begin(SourceControlAsk::Stage {
+                    target: StageTarget::All,
+                    change: StageChange::Stage,
+                });
+            }
+            SourceControlIntent::UnstageAll => {
+                return self.begin(SourceControlAsk::Stage {
+                    target: StageTarget::All,
+                    change: StageChange::Unstage,
+                });
+            }
+            SourceControlIntent::Refresh => return self.read_status(),
         }
         DrawerAction::None
     }
@@ -811,7 +824,7 @@ impl SourceControlDrawer {
             return DrawerAction::None;
         }
         if self.modal.is_some() {
-            return self.modal_key(key);
+            return self.modal_key(key, shortcuts);
         }
         let files = self.status.as_ref().map_or(0, |s| s.files.len());
         let pane_key = PaneKey::of(key, shortcuts);
@@ -878,7 +891,7 @@ impl SourceControlDrawer {
         }
     }
 
-    fn modal_key(&mut self, key: &KeyEvent) -> DrawerAction {
+    fn modal_key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> DrawerAction {
         let bare = key.modifiers.is_empty();
         let pressed = key.kind == KeyEventKind::Press;
         if bare && key.code == KeyCode::Esc {
@@ -893,6 +906,22 @@ impl SourceControlDrawer {
         let Some(modal) = self.modal.as_mut() else {
             return DrawerAction::None;
         };
+        if let Modal::ConfirmForcePush { local_head, .. } = modal {
+            if !pressed {
+                return DrawerAction::None;
+            }
+            let push = match PaneKey::of(key, shortcuts) {
+                PaneKey::Shortcut('y') | PaneKey::Ctrl('y') => Some(ManualPush::ForceWithLease {
+                    confirmed_head: Some(local_head.clone()),
+                }),
+                PaneKey::Shortcut('n') => None,
+                _ => return DrawerAction::None,
+            };
+            self.modal = None;
+            return push.map_or(DrawerAction::None, |push| {
+                self.begin(SourceControlAsk::Push(push))
+            });
+        }
         if let Some(edit) = field_edit(key) {
             if let Some((field, _)) = modal.edited() {
                 edit(field);
@@ -904,19 +933,6 @@ impl SourceControlDrawer {
                 KeyCode::Char(ch) if pressed => self.modal_ctrl(ch),
                 _ => DrawerAction::None,
             };
-        }
-        if let Modal::ConfirmForcePush { local_head, .. } = modal {
-            let push = match key.code {
-                KeyCode::Char('y') if bare && pressed => Some(ManualPush::ForceWithLease {
-                    confirmed_head: Some(local_head.clone()),
-                }),
-                KeyCode::Char('n') if bare && pressed => None,
-                _ => return DrawerAction::None,
-            };
-            self.modal = None;
-            return push.map_or(DrawerAction::None, |push| {
-                self.begin(SourceControlAsk::Push(push))
-            });
         }
         match (key.code, &mut *modal) {
             (KeyCode::Tab, Modal::CreatePull { focus, .. }) if bare => *focus = focus.next(),
@@ -1139,6 +1155,7 @@ impl SourceControlDrawer {
         buffer: &mut Buffer,
         area: Rect,
         has_free_agent: bool,
+        shortcuts: SingleKeyShortcuts,
     ) -> Option<CursorPlacement> {
         let modal = self.modal.as_mut()?;
         let box_room = BoxRoom::of(area)?;
@@ -1188,7 +1205,7 @@ impl SourceControlDrawer {
                 ("Push with --force-with-lease?", lines, None)
             }
         };
-        let footer = modal_footer(modal, inner, room, has_free_agent);
+        let footer = modal_footer(modal, inner, room, has_free_agent, shortcuts);
         let content_room = room.saturating_sub(footer.len()).max(1);
         let start = match (modal.scroll_mut(), caret) {
             (Some(scroll), Some(caret)) => {
@@ -1310,7 +1327,15 @@ fn modal_footer(
     inner: usize,
     room: usize,
     has_free_agent: bool,
+    shortcuts: SingleKeyShortcuts,
 ) -> Vec<Line<'static>> {
+    let confirm_push_keys = [
+        (
+            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+            "Push",
+        ),
+        (Hint::Esc, "Cancel"),
+    ];
     let (trouble, keys): (Option<&str>, &[(Hint, &str)]) = match modal {
         Modal::Commit {
             trouble: Some(trouble @ Trouble::Commit(_)),
@@ -1356,9 +1381,7 @@ fn modal_footer(
                 (Hint::Esc, "Cancel"),
             ],
         ),
-        Modal::ConfirmForcePush { .. } => {
-            (None, &[(Hint::Char('y'), "Push"), (Hint::Esc, "Cancel")])
-        }
+        Modal::ConfirmForcePush { .. } => (None, &confirm_push_keys),
     };
     let mut lines = vec![Line::default()];
     if let Some(why) = trouble {
@@ -1481,7 +1504,12 @@ mod tests {
     fn shown_modal(drawer: &mut SourceControlDrawer, area: Rect, has_free_agent: bool) -> String {
         let mut buffer = Buffer::empty(area);
         drawer.draw_drawer(&mut buffer, area, ON);
-        drawer.draw_modal(&mut buffer, area, has_free_agent);
+        drawer.draw_modal(
+            &mut buffer,
+            area,
+            has_free_agent,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         text_of(&buffer)
     }
 
@@ -1750,7 +1778,14 @@ mod tests {
         assert!(drawer.paste("the\x1b end"));
         let area = Rect::new(0, 0, 60, 12);
         let mut buffer = Buffer::empty(area);
-        let cursor = drawer.draw_modal(&mut buffer, area, true).unwrap();
+        let cursor = drawer
+            .draw_modal(
+                &mut buffer,
+                area,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            )
+            .unwrap();
         assert_eq!(cursor.role, cursor::CursorRole::TextInput);
         let text = shown(&mut drawer, area);
         assert!(text.contains("the end"), "{text}");
@@ -2073,7 +2108,14 @@ mod tests {
         drawer.key(&press(KeyCode::Left), ON);
         let area = Rect::new(0, 0, 60, 12);
         let mut buffer = Buffer::empty(area);
-        let cursor = drawer.draw_modal(&mut buffer, area, true).unwrap();
+        let cursor = drawer
+            .draw_modal(
+                &mut buffer,
+                area,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            )
+            .unwrap();
         assert_eq!(buffer[cursor.position].symbol(), "👩\u{200d}💻");
         drawer.key(&press(KeyCode::Delete), ON);
         assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("ab"));
@@ -2174,11 +2216,21 @@ mod tests {
             );
             let mut buffer = Buffer::empty(Rect::new(0, 0, 72, 20));
             let area = buffer.area;
-            drawer.draw_modal(&mut buffer, area, true);
+            drawer.draw_modal(
+                &mut buffer,
+                area,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             assert!(!text_of(&buffer).contains("staged"), "{state:?}");
 
             assert!(!drawer.answered(SourceControlAnswer::Status(Ok(status(state)))));
-            drawer.draw_modal(&mut buffer, area, true);
+            drawer.draw_modal(
+                &mut buffer,
+                area,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             let text = text_of(&buffer);
             assert!(text.contains(count), "{state:?}: {text}");
         }
@@ -2349,7 +2401,12 @@ mod tests {
         let check = |drawer: &mut SourceControlDrawer, label: &str| {
             let mut buffer = Buffer::empty(area);
             drawer.draw_drawer(&mut buffer, area, ON);
-            drawer.draw_modal(&mut buffer, area, true);
+            drawer.draw_modal(
+                &mut buffer,
+                area,
+                true,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             moonlight::assert_buffer_contrast(&buffer, label);
         };
 
@@ -2384,5 +2441,95 @@ mod tests {
         };
         assert!(push.answered(SourceControlAnswer::Pushed(Ok(needs))));
         check(&mut push, "source control force push confirmation modal");
+    }
+
+    #[test]
+    fn confirm_force_push_and_intents_respect_single_key_shortcuts_modes() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let mut drawer = opened();
+        assert_eq!(
+            drawer.start(SourceControlIntent::StageAll),
+            DrawerAction::Ask(SourceControlAsk::Stage {
+                target: StageTarget::All,
+                change: StageChange::Stage,
+            })
+        );
+        let mut drawer = opened();
+        assert_eq!(
+            drawer.start(SourceControlIntent::UnstageAll),
+            DrawerAction::Ask(SourceControlAsk::Stage {
+                target: StageTarget::All,
+                change: StageChange::Unstage,
+            })
+        );
+        let mut drawer = opened();
+        assert_eq!(
+            drawer.start(SourceControlIntent::Refresh),
+            DrawerAction::Ask(SourceControlAsk::Status)
+        );
+
+        let mut commit = opened();
+        assert_eq!(
+            commit.start(SourceControlIntent::Commit),
+            DrawerAction::None
+        );
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(
+                commit.key(&press(KeyCode::Char('y')), mode),
+                DrawerAction::None
+            );
+        }
+        assert_eq!(commit.key(&ctrl('s'), Disabled), commit_of("yyy"));
+
+        let mut push = opened();
+        let _ = push.key(&press(KeyCode::Char('p')), ON);
+        let needs = PushOutcome::NeedsForceWithLease {
+            branch: feat(),
+            local_head: oid(),
+            reason: "diverged after rebase".to_owned(),
+        };
+        assert!(push.answered(SourceControlAnswer::Pushed(Ok(needs))));
+
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(
+                push.key(&press(KeyCode::Enter), mode),
+                DrawerAction::None,
+                "bare Enter never confirms force push"
+            );
+        }
+        assert_eq!(
+            push.key(&press(KeyCode::Char('y')), Disabled),
+            DrawerAction::None
+        );
+        assert_eq!(
+            push.key(&press(KeyCode::Char('n')), Disabled),
+            DrawerAction::None
+        );
+        assert_eq!(
+            push.key(&press(KeyCode::Char('y')), Alt),
+            DrawerAction::None
+        );
+
+        let render_modal = |drawer: &mut SourceControlDrawer, mode| {
+            let area = Rect::new(0, 0, 72, 20);
+            let mut buffer = Buffer::empty(area);
+            drawer.draw_modal(&mut buffer, area, true, mode);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(render_modal(&mut push, Alt).contains("<Alt y>"));
+        assert!(render_modal(&mut push, Disabled).contains("<Ctrl y>"));
+
+        assert!(matches!(
+            push.key(&ctrl('y'), Disabled),
+            DrawerAction::Ask(SourceControlAsk::Push { .. })
+        ));
     }
 }

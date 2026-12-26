@@ -831,11 +831,13 @@ fn draw_footer(
         Some(Offered::Need(_)) | None => None,
     };
     let wide = area.width >= if automation.is_some() { 106 } else { 90 };
-    let resolve_keys = if shortcuts == SingleKeyShortcuts::Disabled {
-        menu::space_keys(crate::actions::Action::DashboardResolveNeed)
-    } else {
-        "r".to_owned()
-    };
+    let resolve_keys = menu::pane_keys("r", shortcuts)
+        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::DashboardResolveNeed));
+    let pause_keys = menu::pane_keys("p", shortcuts).unwrap_or_else(|| {
+        menu::space_keys(crate::actions::Action::DashboardToggleAutomationPause)
+    });
+    let run_keys = menu::pane_keys("x", shortcuts)
+        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::DashboardRunAutomationNow));
     let enter_desc = if automation.is_some() {
         " details"
     } else {
@@ -856,8 +858,8 @@ fn draw_footer(
             " resolve",
             matches!(offered, Some(Offered::Need(_))),
         ),
-        ("p", pause_desc, automation.is_some()),
-        ("x", " run", automation.is_some()),
+        (&pause_keys, pause_desc, automation.is_some()),
+        (&run_keys, " run", automation.is_some()),
         ("g/G", " first/last", wide),
         ("?", " keys", true),
     ];
