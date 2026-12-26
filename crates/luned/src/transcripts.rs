@@ -170,7 +170,7 @@ impl Folders {
         let Some(root) = self.folder(harness) else {
             return Ok(None);
         };
-        let looked = lookup(harness, root, std::slice::from_ref(id));
+        let looked = lookup(harness, root, std::slice::from_ref(id), runs_in);
         let found = looked
             .path(id)
             .map_err(|why| io::Error::other(why.to_owned()))?
@@ -1159,7 +1159,7 @@ impl Reading {
                 .map(|(id, _)| id.clone())
                 .collect();
             let root = folders.folder(harness).filter(|_| !unnamed.is_empty());
-            let looked = root.map(|root| lookup(harness, root, &unnamed));
+            let looked = root.map(|root| lookup(harness, root, &unnamed, runs_in));
             for (id, located) in wanted {
                 let found = match located {
                     Located::Named(path) => Ok(Some(path)),
@@ -1226,7 +1226,7 @@ impl Holds {
 
 #[derive(Clone, Copy)]
 enum HarnessRun<'a> {
-    Claude,
+    Claude(&'a Cwd),
     Antigravity,
     Pi(Option<&'a TranscriptFile>),
     Codex,
@@ -1235,7 +1235,7 @@ enum HarnessRun<'a> {
 impl HarnessRun<'_> {
     const fn harness(&self) -> TranscriptHarness {
         match self {
-            HarnessRun::Claude => TranscriptHarness::Claude,
+            HarnessRun::Claude(_) => TranscriptHarness::Claude,
             HarnessRun::Antigravity => TranscriptHarness::Antigravity,
             HarnessRun::Pi(_) => TranscriptHarness::Pi,
             HarnessRun::Codex => TranscriptHarness::Codex,
@@ -1245,7 +1245,7 @@ impl HarnessRun<'_> {
 
 #[derive(Debug, Default)]
 struct Runs {
-    claude: bool,
+    claude: Vec<Cwd>,
     antigravity: bool,
     pi: Holds,
     codex: bool,
@@ -1255,7 +1255,11 @@ impl Runs {
     fn run(&mut self, run: HarnessRun<'_>) {
         let reader = run.harness();
         match run {
-            HarnessRun::Claude => self.claude = true,
+            HarnessRun::Claude(cwd) => {
+                if !self.claude.contains(cwd) {
+                    self.claude.push(cwd.clone());
+                }
+            }
             HarnessRun::Antigravity => self.antigravity = true,
             HarnessRun::Pi(transcript) => self.pi.run(transcript),
             HarnessRun::Codex => self.codex = true,
@@ -1268,7 +1272,7 @@ impl Runs {
 
     fn runs_in(&self, harness: TranscriptHarness) -> bool {
         match harness {
-            TranscriptHarness::Claude => self.claude,
+            TranscriptHarness::Claude => !self.claude.is_empty(),
             TranscriptHarness::Antigravity => self.antigravity,
             TranscriptHarness::Pi => self.pi != Holds::NotRun,
             TranscriptHarness::Codex => self.codex,
@@ -1314,7 +1318,7 @@ impl RunsIn {
                 "only pi names its transcript"
             );
             let run = match reader {
-                TranscriptHarness::Claude => HarnessRun::Claude,
+                TranscriptHarness::Claude => HarnessRun::Claude(&agent.cwd),
                 TranscriptHarness::Antigravity => HarnessRun::Antigravity,
                 TranscriptHarness::Pi => HarnessRun::Pi(agent.transcript.as_ref()),
                 TranscriptHarness::Codex => HarnessRun::Codex,
@@ -1323,6 +1327,13 @@ impl RunsIn {
         }
         assert!(known.len() <= agents.len(), "at most one entry per agent");
         RunsIn { known }
+    }
+
+    #[must_use]
+    pub fn claude_cwds(&self, id: &SessionId) -> &[Cwd] {
+        self.known
+            .get(id)
+            .map_or(&[], |runs| runs.claude.as_slice())
     }
 
     #[must_use]
@@ -1391,16 +1402,43 @@ impl Lookup {
     }
 }
 
-fn lookup(harness: TranscriptHarness, root: &Folder, ids: &[SessionId]) -> Lookup {
+fn lookup(
+    harness: TranscriptHarness,
+    root: &Folder,
+    ids: &[SessionId],
+    runs_in: &RunsIn,
+) -> Lookup {
     match harness {
-        TranscriptHarness::Claude => {
-            let dirs = project_dirs(&root.join("projects"));
-            Lookup::each(ids, |id| found_in(&dirs, id))
-        }
+        TranscriptHarness::Claude => claude_sessions(root, ids, runs_in),
         TranscriptHarness::Antigravity => Lookup::each(ids, |id| agy_file(root, id)),
         TranscriptHarness::Pi => pi_sessions(root, ids, PI_ENTRIES_MAX),
         TranscriptHarness::Codex => codex_sessions(root, ids),
     }
+}
+
+fn claude_sessions(claude: &Folder, ids: &[SessionId], runs_in: &RunsIn) -> Lookup {
+    assert!(ids.len() <= IDS_MAX, "a claude lookup stays within IDS_MAX");
+    let projects = claude.join("projects");
+    let mut dirs = None;
+    let mut entries = HashMap::new();
+    for id in ids {
+        if entries.contains_key(id) {
+            continue;
+        }
+        let expected = runs_in
+            .claude_cwds(id)
+            .iter()
+            .find_map(|cwd| find_in_expected_dir(&projects, cwd, id));
+        let found = expected.or_else(|| {
+            let scanned = dirs.get_or_insert_with(|| project_dirs(&projects));
+            found_in(scanned, id)
+        });
+        if let Some(path) = found {
+            entries.insert(id.clone(), Ok(path));
+        }
+    }
+    assert!(entries.len() <= ids.len());
+    Lookup::Resolved(entries)
 }
 
 fn codex_sessions(codex: &Folder, ids: &[SessionId]) -> Lookup {
@@ -4966,5 +5004,218 @@ mod tests {
             &mut codex_overflow
         ));
         assert_eq!(codex_overflow.len(), 1);
+    }
+
+    #[test]
+    fn runs_in_records_and_deduplicates_claude_cwds() {
+        let id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let pi_id = SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let unknown = SessionId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+        let first_cwd = Cwd::parse("/work/alpha").unwrap();
+        let second_cwd = Cwd::parse("/work/beta").unwrap();
+
+        let mut first = agent(&id, Harness::ClaudeCode, None);
+        first.cwd = first_cwd.clone();
+        let mut duplicate = agent(&id, Harness::ClaudeCode, None);
+        duplicate.cwd = first_cwd.clone();
+        let mut second = agent(&id, Harness::ClaudeCode, None);
+        second.cwd = second_cwd.clone();
+        let pi = agent(&pi_id, Harness::Pi, None);
+
+        let runs_in = RunsIn::of(&[first, duplicate, second, pi]);
+        assert_eq!(runs_in.claude_cwds(&id), &[first_cwd, second_cwd]);
+        assert_eq!(runs_in.claude_cwds(&pi_id), &[]);
+        assert_eq!(runs_in.claude_cwds(&unknown), &[]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_lookup_probes_expected_dir_without_scanning_projects() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let projects = claude.join("projects");
+        let id_a = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let id_b = SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let cwd_a = Cwd::parse("/work/repo-a").unwrap();
+        let cwd_b_miss = Cwd::parse("/work/repo-b-old").unwrap();
+        let cwd_b_hit = Cwd::parse("/work/repo-b-new").unwrap();
+
+        let dir_a = projects.join(claude_project_dir_name(&cwd_a));
+        let dir_b = projects.join(claude_project_dir_name(&cwd_b_hit));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let line_a = json!({"type": "user", "message": {"role": "user", "content": "from a"}});
+        let line_b = json!({"type": "user", "message": {"role": "user", "content": "from b"}});
+        let path_a = dir_a.join(format!("{}.jsonl", id_a.as_str()));
+        let path_b = dir_b.join(format!("{}.jsonl", id_b.as_str()));
+        fs::write(&path_a, format!("{line_a}\n")).unwrap();
+        fs::write(&path_b, format!("{line_b}\n")).unwrap();
+
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            ..Folders::default()
+        };
+        let mut agent_a = agent(&id_a, Harness::ClaudeCode, None);
+        agent_a.cwd = cwd_a;
+        let mut agent_b_miss = agent(&id_b, Harness::ClaudeCode, None);
+        agent_b_miss.cwd = cwd_b_miss;
+        let mut agent_b_hit = agent(&id_b, Harness::ClaudeCode, None);
+        agent_b_hit.cwd = cwd_b_hit;
+        let runs_in = RunsIn::of(&[agent_a, agent_b_miss, agent_b_hit]);
+
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &id_a, &runs_in)
+                .unwrap(),
+            Some(path_a)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &id_b, &runs_in)
+                .unwrap(),
+            Some(path_b)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &id_a, &RunsIn::default())
+                .unwrap(),
+            None
+        );
+
+        let ends = Reading::new(vec![id_a.clone(), id_b.clone()], 4096)
+            .unwrap()
+            .ends(&folders, &runs_in);
+        assert_eq!(
+            ends.get(&id_a),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(line_a.to_string()).unwrap()
+            )))
+        );
+        assert_eq!(
+            ends.get(&id_b),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(line_b.to_string()).unwrap()
+            )))
+        );
+
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn claude_lookup_falls_back_to_project_scan_on_cwd_miss_and_mixed_batches() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let projects = claude.join("projects");
+
+        let hit_id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let moved_id = SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let historical_id = SessionId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+        let missing_id = SessionId::parse("44444444-4444-4444-8444-444444444444").unwrap();
+
+        let hit_cwd = Cwd::parse("/work/hit").unwrap();
+        let moved_actual_cwd = Cwd::parse("/work/moved-origin").unwrap();
+        let moved_running_cwd = Cwd::parse("/work/moved-resumed").unwrap();
+        let historical_cwd = Cwd::parse("/work/historical").unwrap();
+
+        let hit_dir = projects.join(claude_project_dir_name(&hit_cwd));
+        let moved_dir = projects.join(claude_project_dir_name(&moved_actual_cwd));
+        let historical_dir = projects.join(claude_project_dir_name(&historical_cwd));
+        fs::create_dir_all(&hit_dir).unwrap();
+        fs::create_dir_all(&moved_dir).unwrap();
+        fs::create_dir_all(&historical_dir).unwrap();
+
+        let hit_line = json!({"type": "user", "message": {"role": "user", "content": "hit"}});
+        let moved_line = json!({"type": "user", "message": {"role": "user", "content": "moved"}});
+        let historical_line =
+            json!({"type": "user", "message": {"role": "user", "content": "historical"}});
+
+        let hit_path = hit_dir.join(format!("{}.jsonl", hit_id.as_str()));
+        let moved_path = moved_dir.join(format!("{}.jsonl", moved_id.as_str()));
+        let historical_path = historical_dir.join(format!("{}.jsonl", historical_id.as_str()));
+        fs::write(&hit_path, format!("{hit_line}\n")).unwrap();
+        fs::write(&moved_path, format!("{moved_line}\n")).unwrap();
+        fs::write(&historical_path, format!("{historical_line}\n")).unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            ..Folders::default()
+        };
+        let mut hit_agent = agent(&hit_id, Harness::ClaudeCode, None);
+        hit_agent.cwd = hit_cwd;
+        let mut moved_agent = agent(&moved_id, Harness::ClaudeCode, None);
+        moved_agent.cwd = moved_running_cwd;
+        let runs_in = RunsIn::of(&[hit_agent, moved_agent]);
+
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &hit_id, &runs_in)
+                .unwrap(),
+            Some(hit_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &moved_id, &runs_in)
+                .unwrap(),
+            Some(moved_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &historical_id, &runs_in)
+                .unwrap(),
+            Some(historical_path.clone())
+        );
+        assert_eq!(
+            folders
+                .find(
+                    TranscriptHarness::Claude,
+                    &historical_id,
+                    &RunsIn::default()
+                )
+                .unwrap(),
+            Some(historical_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &missing_id, &runs_in)
+                .unwrap(),
+            None
+        );
+
+        let ends = Reading::new(
+            vec![
+                hit_id.clone(),
+                moved_id.clone(),
+                historical_id.clone(),
+                missing_id.clone(),
+            ],
+            4096,
+        )
+        .unwrap()
+        .ends(&folders, &runs_in);
+        assert_eq!(ends.len(), 3);
+        assert_eq!(
+            ends.get(&hit_id),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(hit_line.to_string()).unwrap()
+            )))
+        );
+        assert_eq!(
+            ends.get(&moved_id),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(moved_line.to_string()).unwrap()
+            )))
+        );
+        assert_eq!(
+            ends.get(&historical_id),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(historical_line.to_string()).unwrap()
+            )))
+        );
+        assert!(!ends.contains_key(&missing_id));
     }
 }
