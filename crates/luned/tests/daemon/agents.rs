@@ -25,7 +25,7 @@ use luned::{SETTLE, SWEEP, TORN};
 use serde_json::json;
 use tempfile::TempDir;
 
-use crate::host::{LUNE, PATIENT, Running, Vars, start};
+use crate::host::{LUNE, PATIENT, Running, Vars, keep_from_ending_alone, start};
 
 pub struct Host {
     runtime: TempDir,
@@ -96,6 +96,7 @@ impl Host {
             .unwrap();
         runtime.block_on(async {
             let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+            keep_from_ending_alone(&mut daemon).await;
             daemon.list_agents(()).await.unwrap().into_inner()
         })
     }

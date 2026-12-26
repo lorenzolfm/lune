@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
@@ -1082,20 +1083,22 @@ impl Host {
             .unwrap();
         runtime.block_on(async {
             let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
-            let asked = api::WatchChangesRequest {
-                after: None,
-                waiter: api::ClientWaiter::Client.into(),
-            };
-            daemon
-                .watch_changes(asked)
-                .await
-                .unwrap()
-                .into_inner()
-                .read_host()
-                .unwrap()
-                .into_host()
+            let changes = watched_as_a_client(&mut daemon).await;
+            changes.read_host().unwrap().into_host()
         })
     }
+}
+
+async fn watched_as_a_client(daemon: &mut luned::Daemon) -> api::WatchResponse {
+    let asked = api::WatchChangesRequest {
+        after: None,
+        waiter: api::ClientWaiter::Client.into(),
+    };
+    daemon.watch_changes(asked).await.unwrap().into_inner()
+}
+
+pub async fn keep_from_ending_alone(daemon: &mut luned::Daemon) {
+    let _host = watched_as_a_client(daemon).await;
 }
 
 const LET_GO: &str = "no child forked by the luned that ended still holds its folder";
@@ -1205,6 +1208,31 @@ impl Daemon {
 
     pub fn says(&mut self, what: &str, said: impl Fn(&str) -> bool) -> &[String] {
         self.says_at_least(what, 1, said)
+    }
+
+    pub fn says_when_told(
+        &mut self,
+        what: &str,
+        count_min: usize,
+        said: impl Fn(&str) -> bool,
+        mut change_again: impl FnMut(),
+    ) {
+        assert!(count_min > 0);
+        let daemon = RefCell::new(self);
+        lune_waits::eventually_told(
+            what,
+            || {
+                eprintln!("luned said {:?}", daemon.borrow_mut().said());
+                change_again();
+            },
+            || {
+                let mut daemon = daemon.borrow_mut();
+                let times = daemon.said().iter().filter(|line| said(line)).count();
+                let runs = daemon.exit_status().is_none();
+                assert!(runs, "luned ended before {what}, after {:?}", daemon.said());
+                (times >= count_min).then_some(())
+            },
+        );
     }
 
     pub fn says_at_least(

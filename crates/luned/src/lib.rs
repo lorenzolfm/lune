@@ -140,4 +140,4 @@ pub use shows::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
     Order, Rect, Show, Shows, Sides, SizeOwnership, Step, Tab, Towards, View, Where, show,
 };
-pub use watch::{FolderMark, FolderNames, FolderWatch, SETTLE, Troubles};
+pub use watch::{FolderMark, FolderNames, FolderWatch, RECONCILE, SETTLE, Troubles};

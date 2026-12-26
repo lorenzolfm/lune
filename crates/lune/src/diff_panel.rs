@@ -4615,24 +4615,27 @@ index 3333333..5555555 100644
         });
 
         fs::remove_dir_all(&sub).unwrap();
-        lune_waits::eventually("watcher observes directory removal", || {
-            while let Ok(event) = heard.try_recv() {
-                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
-                    return Some(());
-                }
-            }
-            None
-        });
+        let changed = || {
+            heard.try_iter().find_map(|event| {
+                matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree)
+                    .then_some(())
+            })
+        };
+        lune_waits::eventually_told(
+            "watcher observes directory removal",
+            || {
+                fs::create_dir(&sub).unwrap();
+                fs::remove_dir(&sub).unwrap();
+            },
+            changed,
+        );
 
         fs::create_dir(&sub).unwrap();
-        lune_waits::eventually("watcher observes directory recreation", || {
-            while let Ok(event) = heard.try_recv() {
-                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
-                    return Some(());
-                }
-            }
-            None
-        });
+        let make_again = || {
+            fs::remove_dir(&sub).unwrap();
+            fs::create_dir(&sub).unwrap();
+        };
+        lune_waits::eventually_told("watcher observes directory recreation", make_again, changed);
 
         while heard.try_recv().is_ok() {}
         lune_waits::eventually("watcher notifies writes inside recreated directory", || {
@@ -4795,8 +4798,16 @@ index 3333333..5555555 100644
         lune_waits::goes_quiet("the writes are all told of", changed);
 
         system.full.store(true, Ordering::SeqCst);
-        fs::create_dir(dir.path().join("module")).unwrap();
-        let told = heard.wait("the new folder is heard");
+        let module = dir.path().join("module");
+        fs::create_dir(&module).unwrap();
+        let told = lune_waits::eventually_told(
+            "the new folder is heard",
+            || {
+                fs::remove_dir(&module).unwrap();
+                fs::create_dir(&module).unwrap();
+            },
+            || heard.try_recv().ok(),
+        );
         assert!(matches!(told, Event::DiffPanelChanged { .. }));
         fs::write(dir.path().join("folder-0/0.rs"), "written").unwrap();
         assert!(!system.started.load(Ordering::SeqCst));

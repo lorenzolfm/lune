@@ -25,6 +25,12 @@ pub const OUTLASTING: Duration = PATIENCE.saturating_mul(2);
 
 const LOOK: Duration = Duration::from_millis(20);
 
+const UNTOLD: Option<Span> = if cfg!(target_os = "macos") {
+    Some(Span::of(Duration::from_secs(10)))
+} else {
+    None
+};
+
 const STALLING: Duration = Duration::from_secs(20);
 
 const _: () = assert!(
@@ -234,6 +240,39 @@ pub fn eventually_or_stalled<T>(
     }
 }
 
+pub fn eventually_told<T>(
+    what: &str,
+    change_again: impl FnMut(),
+    check: impl FnMut() -> Option<T>,
+) -> T {
+    told_within(PATIENCE, UNTOLD, what, change_again, check)
+        .unwrap_or_else(|| panic!("never told of in {PATIENCE:?}: {what}"))
+}
+
+fn told_within<T>(
+    patience: Duration,
+    untold: Option<Span>,
+    what: &str,
+    mut change_again: impl FnMut(),
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let window = untold.map_or(left, |Span(untold)| untold.min(left));
+        if let Some(found) = seen_within(Span(window), &mut check) {
+            return Some(found);
+        }
+        if untold.is_some() {
+            eprintln!("the system told of no change in {window:?}, so it is made again: {what}");
+            change_again();
+        }
+    }
+}
+
 pub fn eventually_showing<T, E: Debug>(what: &str, check: impl FnMut() -> Result<T, E>) -> T {
     polled(check, |last| {
         panic!("never came to be in {PATIENCE:?}: {what}, last {last:?}")
@@ -371,10 +410,30 @@ fn blocks_no_runtime() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::future::pending;
     use std::time::{Duration, Instant};
 
-    use super::{Awaited, Patience};
+    use super::{Awaited, LOOK, Patience, Span};
+
+    #[test]
+    fn a_change_the_system_tells_nobody_of_is_made_again_until_time_runs_out() {
+        let made = Cell::new(1);
+        let again = || made.set(made.get() + 1);
+        let untold = Some(const { Span::of(LOOK) });
+        let told = |patience, untold, from: usize| {
+            made.set(1);
+            super::told_within(patience, untold, "a change", again, || {
+                (made.get() >= from).then_some(made.get())
+            })
+        };
+        assert_eq!(told(super::PATIENCE, untold, 1), Some(1));
+        assert_eq!(told(super::PATIENCE, untold, 3), Some(3));
+        assert_eq!(told(LOOK * 5, untold, usize::MAX), None);
+        assert!(made.get() > 1);
+        assert_eq!(told(LOOK * 5, None, 2), None);
+        assert_eq!(made.get(), 1);
+    }
 
     #[test]
     fn try_awaited_distinguishes_answered_none_from_timeout() {

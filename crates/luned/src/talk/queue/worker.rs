@@ -31,6 +31,7 @@ const _: () = assert!(MIN_WAIT.as_secs() > 0);
 const _: () = assert!(POLL.as_secs() >= MIN_WAIT.as_secs());
 const _: () = assert!(RETRY.as_secs() >= POLL.as_secs());
 const _: () = assert!(WINDOW_WAIT_MAX.as_secs() >= RETRY.as_secs());
+const _: () = assert!(WINDOW_WAIT_MAX.as_secs() >= crate::watch::RECONCILE.as_secs());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
@@ -138,7 +139,6 @@ struct FollowState {
 struct DirIdentity {
     link: (u64, u64),
     target: (u64, u64),
-    is_symlink: bool,
 }
 
 struct DirWatch {
@@ -231,17 +231,6 @@ impl WatchSlot {
         self.state = SlotState::Failed(message);
     }
 
-    fn is_covered(&self, dir: &Path, target: &OsStr) -> bool {
-        let SlotState::Watching(current) = &self.state else {
-            return false;
-        };
-        current.dir == dir
-            && current.target == target
-            && !current.identity.is_symlink
-            && !current.invalid.load(Ordering::Acquire)
-            && !is_symlink_file(&dir.join(target))
-    }
-
     fn mark_unchanged(&mut self) {
         self.events.mark_unchanged();
     }
@@ -270,20 +259,6 @@ impl QueueWatches {
         self.queue
             .sync(queue_dir.map(|dir| (dir, OsStr::new(FILE))));
         self.config.sync(config_path.and_then(watch_target));
-    }
-
-    fn queue_covered(&self, queue_dir: &Path) -> bool {
-        self.queue.is_covered(queue_dir, OsStr::new(FILE))
-    }
-
-    fn config_covered(&self, config_path: Option<&Path>) -> bool {
-        match config_path {
-            None => true,
-            Some(path) => match watch_target(path) {
-                Some((dir, name)) => self.config.is_covered(dir, name),
-                None => false,
-            },
-        }
     }
 
     fn mark_unchanged(&mut self) {
@@ -315,10 +290,6 @@ fn watch_target(path: &Path) -> Option<(&Path, &OsStr)> {
     Some((dir, name))
 }
 
-fn is_symlink_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
 fn dir_identity(path: &Path) -> io::Result<Option<DirIdentity>> {
     let link_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -326,8 +297,7 @@ fn dir_identity(path: &Path) -> io::Result<Option<DirIdentity>> {
         Err(error) => return Err(error),
     };
     let link = (link_meta.dev(), link_meta.ino());
-    let is_symlink = link_meta.file_type().is_symlink();
-    let target = if is_symlink {
+    let target = if link_meta.file_type().is_symlink() {
         let target_meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -343,11 +313,7 @@ fn dir_identity(path: &Path) -> io::Result<Option<DirIdentity>> {
         }
         link
     };
-    Ok(Some(DirIdentity {
-        link,
-        target,
-        is_symlink,
-    }))
+    Ok(Some(DirIdentity { link, target }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,7 +445,7 @@ impl FollowHooks {
             config_path: Arc::new(config::config_path),
             now: Arc::new(now),
             read_orders: Arc::new(read),
-            fallback: RETRY,
+            fallback: crate::watch::RECONCILE,
         }
     }
 }
@@ -530,8 +496,6 @@ async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHook
             let queue_dir = queue_root.as_ref().ok().map(PathBuf::as_path);
             watches.sync(queue_dir, config_path.as_deref());
             watches.mark_unchanged();
-            let queue_covered = queue_dir.is_some_and(|dir| watches.queue_covered(dir));
-            let config_covered = watches.config_covered(config_path.as_deref());
             let outcome = follow_step(
                 &worker,
                 &mut state,
@@ -540,24 +504,24 @@ async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHook
                 config_path.as_deref(),
                 &hooks_step,
             );
-            (state, watches, queue_covered, config_covered, outcome)
+            (state, watches, outcome)
         })
         .await;
-        let (queue_covered, config_covered, wait) = match result {
-            Ok((next_state, next_watches, queue_covered, config_covered, Ok(wait))) => {
+        let wait = match result {
+            Ok((next_state, next_watches, Ok(wait))) => {
                 state = next_state;
                 watches = next_watches;
                 last_error = None;
-                (queue_covered, config_covered, wait)
+                wait
             }
-            Ok((next_state, next_watches, queue_covered, config_covered, Err(why))) => {
+            Ok((next_state, next_watches, Err(why))) => {
                 state = next_state;
                 watches = next_watches;
                 if last_error.as_ref() != Some(&why) {
                     log::say(&format!("Talk queue: {why}"));
                     last_error = Some(why);
                 }
-                (queue_covered, config_covered, Wait::Error)
+                Wait::Error
             }
             Err(error) => {
                 log::say(&format!("Talk queue stopped: {error}"));
@@ -565,9 +529,6 @@ async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHook
             }
         };
         match wait {
-            Wait::Idle if queue_covered => {
-                watches.queue_changed().await;
-            }
             Wait::Idle => {
                 tokio::select! {
                     () = watches.queue_changed() => {}
@@ -577,14 +538,9 @@ async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHook
             Wait::Window(delay) => {
                 assert!(delay >= MIN_WAIT);
                 assert!(delay <= WINDOW_WAIT_MAX);
-                let delay = if queue_covered && config_covered {
-                    delay
-                } else {
-                    delay.min(hooks.fallback)
-                };
                 tokio::select! {
                     () = watches.any_changed() => {}
-                    () = tokio::time::sleep(delay) => {}
+                    () = tokio::time::sleep(delay.min(hooks.fallback)) => {}
                 }
             }
             Wait::RetryOnChange(delay) => {
@@ -1202,6 +1158,18 @@ mod tests {
     const BEYOND_POLL: lune_waits::Span = lune_waits::Span::of(Duration::from_secs(6));
     const SHORT_QUIET: lune_waits::Span = lune_waits::Span::of(Duration::from_millis(500));
 
+    const UNTOLD: Duration = if cfg!(target_os = "macos") {
+        RETRY
+    } else {
+        WINDOW_WAIT_MAX
+    };
+
+    const _: () = assert!(
+        UNTOLD.as_secs() < lune_waits::PATIENCE.as_secs()
+            || UNTOLD.as_secs() > lune_waits::OUTLASTING.as_secs(),
+        "a queue is read again well before a wait runs out, or not at all in a test"
+    );
+
     #[test]
     fn queue_cache_skips_redundant_reads_and_recovers_after_errors() {
         let root = tempfile::tempdir().unwrap();
@@ -1307,7 +1275,7 @@ mod tests {
                 parses_hook.fetch_add(1, Ordering::AcqRel);
                 read(dir)
             }),
-            fallback: RETRY,
+            fallback: UNTOLD,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1389,7 +1357,7 @@ mod tests {
                 parses_hook.fetch_add(1, Ordering::AcqRel);
                 read(dir)
             }),
-            fallback: RETRY,
+            fallback: UNTOLD,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1450,7 +1418,7 @@ mod tests {
                 parses_hook.fetch_add(1, Ordering::AcqRel);
                 read(dir)
             }),
-            fallback: WINDOW_WAIT_MAX,
+            fallback: UNTOLD,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1567,7 +1535,7 @@ mod tests {
                 parses_hook.fetch_add(1, Ordering::AcqRel);
                 read(dir)
             }),
-            fallback: RETRY,
+            fallback: UNTOLD,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1679,20 +1647,6 @@ mod tests {
         link
     }
 
-    #[test]
-    fn a_watch_covers_the_queue_but_no_symlinked_config() {
-        let base = tempfile::tempdir().unwrap();
-        let queue_dir = crate::watch::told_folder(base.path());
-        let config_dir = tempfile::tempdir().unwrap();
-        let target_dir = tempfile::tempdir().unwrap();
-        let config_link = symlinked_config(config_dir.path(), target_dir.path());
-
-        let mut watches = QueueWatches::new();
-        watches.sync(Some(&queue_dir), Some(&config_link));
-        assert!(watches.queue_covered(&queue_dir));
-        assert!(!watches.config_covered(Some(&config_link)));
-    }
-
     #[tokio::test]
     async fn symlinked_config_falls_back_to_polling_for_target_edits() {
         let root = tempfile::tempdir().unwrap();
@@ -1760,7 +1714,7 @@ mod tests {
             }),
             now: Arc::new(|| local_at(12, 0, 0)),
             read_orders: Arc::new(read),
-            fallback: RETRY,
+            fallback: UNTOLD,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
