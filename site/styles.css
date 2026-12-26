@@ -2,7 +2,7 @@
 @font-face{font-family:"Zen Kaku Gothic New";font-weight:500;font-display:swap;src:url("assets/fonts/zen-kaku-gothic-new/500.woff2") format("woff2")}
 @font-face{font-family:"Zen Kaku Gothic New";font-weight:700;font-display:swap;src:url("assets/fonts/zen-kaku-gothic-new/700.woff2") format("woff2")}
 @font-face{font-family:"JetBrains Mono";font-weight:400 700;font-display:swap;src:url("assets/fonts/jetbrains-mono/variable.woff2") format("woff2")}
-:root{--paper:#f8edd6;--ink:#0a2136;--night:#0b2a43;--lamp:#ffc45e;--sun:#f0563c;
+:root{--paper:#f8edd6;--ink:#0a2136;--night:#0b2a43;--lamp:#ffc45e;--sun:#f0563c;--scrim-dark:rgb(10 33 54/.8);--scrim-light:rgb(248 237 214/.82);
 --far:#2f6780;--snow:#7fa9b4;--mid:#1d4d68;--shore:#123a53;--house:#0f3249;--roof:#0a2438;--water:#1f5670;--water2:#174760;--near:#081c2d;--wall:#17394f;--earth:#164868;
 --title:"Kaisei Tokumin",Georgia,serif;--text:"Zen Kaku Gothic New",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
 --side:max(5vw,20px);color-scheme:dark}
@@ -41,10 +41,10 @@ main:focus{outline:0}
 .w{fill:var(--lamp);opacity:0;transition:opacity .5s}.w.on{opacity:1}.w .r{opacity:.3}.w circle{opacity:.16}
 .pane{fill:var(--lamp);transition:fill .45s}.dark .pane{fill:#0d2a40}
 
-header{position:absolute;z-index:5;inset:0 0 auto;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:18px var(--side);transition:color .5s}
+header{position:absolute;z-index:5;inset:0 0 auto;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:18px var(--side)}
 .live header{position:fixed}
-.live header::before{content:"";position:absolute;z-index:-1;inset:0 0 -24px;background:linear-gradient(var(--sky,var(--night)) 66%,transparent);opacity:0;transition:opacity .3s;pointer-events:none}
-.live.under header::before{opacity:1}
+header::before{content:"";position:absolute;z-index:-1;inset:0;background:var(--scrim-dark);pointer-events:none}
+.lightsky header::before{background:var(--scrim-light)}
 .brand{font:800 30px/1 var(--title);text-decoration:none;justify-self:start;padding-block:8px}
 #clock{font:800 24px/1 var(--title);font-variant-numeric:tabular-nums}
 nav{display:flex;gap:26px;justify-self:end}
@@ -53,6 +53,10 @@ nav a{text-decoration:none;padding-block:10px;font-weight:700}nav a:hover{text-d
 .lightsky header,.lightsky .morning,html:not(.live) .morning{color:var(--ink)}
 .lightsky header :focus-visible{outline-color:var(--ink)}
 
+.hero .copy,.issue .copy,.issue .typed,.window .copy,.flow .stage>h2,.flow #steps,.morning .copy{background:var(--scrim-dark);padding:clamp(16px,2.2vw,26px) clamp(18px,2.6vw,30px);border-radius:14px}
+.lightsky .morning .copy,html:not(.live) .morning .copy{background:var(--scrim-light)}
+.issue .typed{padding:12px 18px;justify-self:start;align-self:start;max-width:100%;overflow-x:auto}
+.window .copy,.flow .stage>h2{justify-self:start}
 .hero{min-height:100svh;padding:clamp(104px,17vh,200px) var(--side) 40px}
 .hero .copy{max-width:min(54vw,860px)}
 .hero p{margin-top:22px;font-size:clamp(18px,1.5vw,22px);max-width:27em}
@@ -97,8 +101,8 @@ html:not(.live) .window h2{font-size:clamp(34px,3.6vw,58px)}
 .live .window .copy{opacity:0;will-change:opacity,transform}
 .live .flow .stage{align-content:start;padding-top:14vh}
 .live .flow h2{max-width:9em}
-.live #steps{display:block;position:relative;height:210px;max-width:620px}
-.live #steps li{position:absolute;inset:0;opacity:0;transition:opacity .35s,transform .35s;transform:translateY(18px)}
+.live #steps{display:block;position:relative;height:240px;max-width:620px}
+.live #steps li{position:absolute;inset:0;padding:inherit;opacity:0;transition:opacity .35s,transform .35s;transform:translateY(18px)}
 .live #steps li.on{opacity:1;transform:none}
 .live .crop{position:absolute;left:var(--side);bottom:6vh;width:min(760px,calc(100% - 2*var(--side)));box-shadow:14px 14px 0 rgb(4 16 30/.45)}
 .live .crop b{display:block;position:absolute;left:0;right:0;top:0;height:20.5%;background:rgb(255 196 94/.2);box-shadow:inset 6px 0 var(--lamp);transition:transform .35s}
@@ -131,6 +135,10 @@ footer nav{margin-left:auto;flex-wrap:wrap}
 h1{font-size:clamp(44px,5vw,64px)}
 .hero{padding-top:92px}.hero .cmd{margin-top:20px}
 .live .issue .stage{grid-template-rows:auto 1fr}
+.live .flow .stage{padding-top:86px;gap:14px}
+.flow .stage>h2{padding:12px 18px;font-size:clamp(34px,4vw,52px)}
+.live #steps{height:164px;padding:14px 18px}
+.live .morning .stage{padding-top:96px;gap:18px}
 }
 @media(max-width:800px){
 body{font-size:17px}
@@ -146,7 +154,7 @@ header{padding-block:10px}nav{gap:16px}#clock{font-size:20px}
 .live .crop{bottom:4vh}
 .crop div{aspect-ratio:500/112}.crop img{width:330%;left:-1.6%;top:-128%}
 .live .morning .stage{padding-top:84px;padding-inline:0;gap:16px}
-.live .morning .copy{display:block;padding-inline:var(--side)}.live #caps{height:112px;margin-top:12px}.live #caps li{inset:0 0 auto}
+.live .morning .copy{display:block;padding:16px var(--side);border-radius:0}.live #caps{height:112px;margin-top:12px}.live #caps li{inset:0 0 auto}
 .live .pan{width:100%;height:100%;aspect-ratio:auto}
 .live .pan img{width:auto;height:100%;max-width:none}
 .more dl{grid-template-columns:1fr;gap:30px;margin-top:36px}
@@ -158,5 +166,12 @@ h1{max-width:none}
 }
 @media(max-width:380px){
 h2{font-size:32px}.issue h2{max-width:6em}#steps h3{font-size:26px}
+.hero .copy,.issue .copy,.window .copy,.flow .stage>h2,.flow #steps{padding:14px 16px}
+.issue .typed{padding:10px 14px}
 .live .stage{gap:14px}.live .stage p{font-size:16px}
+}
+@media(forced-colors:active){
+header::before,.hero .copy,.issue .copy,.issue .typed,.window .copy,.flow .stage>h2,.flow #steps,.morning .copy{background:Canvas}
+header::before{border-bottom:1px solid CanvasText}
+.hero .copy,.issue .copy,.issue .typed,.window .copy,.flow .stage>h2,.flow #steps,.morning .copy{border:1px solid CanvasText}
 }

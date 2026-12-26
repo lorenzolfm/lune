@@ -134,7 +134,7 @@
       const minutes = Math.floor(t) % 1440;
       clock.textContent = `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
       const landed = y >= arrival, day = y > sections.at(-1).top - bar;
-      root.classList.toggle("lightsky", t > 1768 && !landed);
+      root.classList.toggle("lightsky", t >= 1779 && !landed);
       root.classList.toggle("under", day || veils.some(([from, to]) => y > from && y < to));
       header.style.setProperty("--sky", landed ? "var(--ink)" : day ? "var(--sun)" : veil);
 
