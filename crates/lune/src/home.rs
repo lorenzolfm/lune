@@ -944,6 +944,17 @@ impl Home {
         matches!(&self.named, Named::As { ask, .. } if ask.has_reply())
     }
 
+    pub fn offers_read_aloud(&self) -> bool {
+        matches!(&self.named, Named::As { ask, .. } if ask.offers_read_aloud())
+    }
+
+    pub fn read_aloud(&mut self) -> ask::ReadAloud {
+        match &mut self.named {
+            Named::As { ask, .. } => ask.read_aloud(),
+            Named::Not { .. } => ask::ReadAloud::Nothing,
+        }
+    }
+
     pub fn turning_ask_turn(&self) -> Option<ask::TurnId> {
         match &self.named {
             Named::As { ask, .. } => ask.turning_turn(),
@@ -986,6 +997,7 @@ impl Home {
         area: Rect,
         focus: Focus,
         wall: SystemTime,
+        reads: bool,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         for y in area.top()..area.bottom() {
@@ -999,7 +1011,7 @@ impl Home {
             self.unshown();
             return (cadence, None);
         }
-        let hints = self.hints(focus);
+        let hints = self.hints(focus, reads);
         let on = &self.on;
         let Named::As { dir, ask, .. } = &mut self.named else {
             let cursor = self.draw_lists(buffer, area);
@@ -1021,7 +1033,7 @@ impl Home {
         (cadence, ask_cursor.or(list_cursor))
     }
 
-    fn hints(&self, focus: Focus) -> Vec<(Hint, &'static str)> {
+    fn hints(&self, focus: Focus, reads: bool) -> Vec<(Hint, &'static str)> {
         let mut hints = match focus {
             Focus::Unfocused => Vec::new(),
             Focus::Normal(shortcuts) => {
@@ -1045,6 +1057,9 @@ impl Home {
         };
         if focus != Focus::Unfocused && self.has_reply() {
             hints.push((Hint::Alt('y'), "Copy"));
+        }
+        if focus != Focus::Unfocused && reads && self.offers_read_aloud() {
+            hints.push((Hint::Alt(ask::READ_KEY), "Read aloud"));
         }
         hints
     }
@@ -1373,7 +1388,7 @@ mod tests {
     fn shown_with(home: &mut Home, width: u16, height: u16, focus: Focus) -> Vec<String> {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
-        home.draw(&mut buffer, area, focus, SystemTime::UNIX_EPOCH);
+        home.draw(&mut buffer, area, focus, SystemTime::UNIX_EPOCH, false);
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != " ") {
             assert!(moonlight::all().contains(&cell.fg) || cell.fg == ratatui::style::Color::Reset);
         }
@@ -1851,7 +1866,13 @@ mod tests {
         asked.heard(turn, ask::Heard::Ended(Ok(())));
         let area = Rect::new(10, 0, 50, 16);
         let mut buffer = Buffer::empty(area);
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         let left = MouseButton::Left;
         assert_eq!(
             home.mouse(event(MouseEventKind::Down(left), 12, 0)),
@@ -1885,7 +1906,13 @@ mod tests {
         assert_eq!(&*excerpt, "Ready to merge #524.");
 
         let mut redrawn = Buffer::empty(area);
-        home.draw(&mut redrawn, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut redrawn,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert!(
             redrawn[(start_x, answer_y)]
                 .modifier
@@ -1898,7 +1925,13 @@ mod tests {
         );
         home.unsweep();
         let mut cleared = Buffer::empty(area);
-        home.draw(&mut cleared, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut cleared,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert!(
             !cleared[(start_x, answer_y)]
                 .modifier
@@ -1935,7 +1968,13 @@ mod tests {
         );
         let area = Rect::new(0, 0, 90, 10);
         let mut buffer = Buffer::empty(area);
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         let line = |y: u16| {
             let text: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
             text.trim_end().to_owned()
@@ -1966,6 +2005,7 @@ mod tests {
             narrow,
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         let narrow_line: String = (0..narrow.width)
             .map(|x| narrow_buffer[(x, 3)].symbol())
@@ -1983,6 +2023,7 @@ mod tests {
             tight,
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         let tight_line: String = (0..tight.width)
             .map(|x| tight_buffer[(x, 3)].symbol())
@@ -2020,7 +2061,13 @@ mod tests {
 
         let area = Rect::new(10, 0, 64, 16);
         let mut before = Buffer::empty(area);
-        home.draw(&mut before, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut before,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         let before_text: String = (area.top()..area.bottom())
             .map(|y| {
                 (area.left()..area.right())
@@ -2048,7 +2095,13 @@ mod tests {
         assert_eq!(&*excerpt, "Docked reply text.");
 
         let mut after = Buffer::empty(area);
-        home.draw(&mut after, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut after,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         let (copy_x, copy_y) = (area.top()..area.bottom())
             .find_map(|y| {
                 let cells: Vec<&str> = (area.left()..area.right())
@@ -2337,13 +2390,25 @@ mod tests {
         let area = Rect::new(0, 0, 60, 24);
         let mut buffer = Buffer::empty(area);
 
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(home.list.list_rebuilds(), 1);
         let first_rows = home.list.rows_formatted();
         assert!(first_rows > 0 && first_rows < 24, "formatted {first_rows}");
 
         for _ in 0..10 {
-            home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+            home.draw(
+                &mut buffer,
+                area,
+                Focus::Insert,
+                SystemTime::UNIX_EPOCH,
+                false,
+            );
         }
         assert_eq!(home.list.list_rebuilds(), 1);
         assert_eq!(home.list.rows_formatted(), first_rows);
@@ -2358,7 +2423,13 @@ mod tests {
             1,
             "zero-row list viewports do not rebuild or evict the cache"
         );
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(
             home.list.list_rebuilds(),
             1,
@@ -2366,7 +2437,13 @@ mod tests {
         );
 
         press(&mut home, KeyCode::Up);
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(
             home.list.list_rebuilds(),
             1,
@@ -2374,20 +2451,44 @@ mod tests {
         );
 
         press(&mut home, KeyCode::Down);
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(home.list.list_rebuilds(), 2);
 
         press(&mut home, KeyCode::Up);
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(home.list.list_rebuilds(), 3);
 
         home.mark();
-        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut buffer,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(home.list.list_rebuilds(), 4);
 
         let wider = Rect::new(0, 0, 80, 24);
         let mut wider_buf = Buffer::empty(wider);
-        home.draw(&mut wider_buf, wider, Focus::Insert, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut wider_buf,
+            wider,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
         assert_eq!(home.list.list_rebuilds(), 5);
 
         let taller = Rect::new(0, 0, 80, 30);
@@ -2397,6 +2498,7 @@ mod tests {
             taller,
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         assert_eq!(home.list.list_rebuilds(), 6);
 
@@ -2406,6 +2508,7 @@ mod tests {
             taller,
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         assert_eq!(
             home.list.list_rebuilds(),
@@ -2419,6 +2522,7 @@ mod tests {
             taller,
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         assert_eq!(home.list.list_rebuilds(), 7);
 
@@ -2429,6 +2533,7 @@ mod tests {
             taller,
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         assert_eq!(home.list.list_rebuilds(), 8);
     }
@@ -2440,10 +2545,104 @@ mod tests {
         let area = Rect::new(0, 0, 60, 24);
         let mut buffer = Buffer::empty(area);
         for _ in 0..1000 {
-            home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+            home.draw(
+                &mut buffer,
+                area,
+                Focus::Insert,
+                SystemTime::UNIX_EPOCH,
+                false,
+            );
         }
         assert_eq!(home.list.list_rebuilds(), 1);
         assert_eq!(home.list.rows_formatted(), 17);
         assert_eq!(buffer[(1, 0)].symbol(), "l");
+    }
+
+    #[test]
+    fn docked_ask_offers_read_aloud_when_focused_and_readable_and_clicks_it() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut home = home();
+        assert!(!home.offers_read_aloud());
+        assert_eq!(home.read_aloud(), ask::ReadAloud::Nothing);
+
+        let area = Rect::new(0, 0, 80, 16);
+        let render = |home: &mut Home, focus: Focus, reads: bool| {
+            let mut buffer = Buffer::empty(area);
+            home.draw(&mut buffer, area, focus, SystemTime::UNIX_EPOCH, reads);
+            let text: String = (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (buffer, text)
+        };
+
+        let asked = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask");
+        let turn = asked.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(
+            asked.heard(
+                turn,
+                ask::Heard::Step(luned::asks::Step::Said("Docked answer.".to_owned())),
+            ),
+            None
+        );
+        assert_eq!(asked.heard(turn, ask::Heard::Ended(Ok(()))), None);
+        assert!(home.offers_read_aloud());
+
+        assert!(
+            !render(&mut home, Focus::Unfocused, true)
+                .1
+                .contains("Read aloud")
+        );
+        assert!(
+            !render(&mut home, Focus::Insert, false)
+                .1
+                .contains("Read aloud")
+        );
+        let (buffer, focused_text) = render(&mut home, Focus::Insert, true);
+        assert!(focused_text.contains("<Alt y> Copy"), "{focused_text}");
+        assert!(
+            focused_text.contains("<Alt u> Read aloud"),
+            "{focused_text}"
+        );
+
+        let (read_x, read_y) = (area.top()..area.bottom())
+            .find_map(|y| {
+                let cells: Vec<&str> = (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                cells
+                    .windows(10)
+                    .position(|window| window == ["R", "e", "a", "d", " ", "a", "l", "o", "u", "d"])
+                    .map(|col| (area.left() + u16::try_from(col).unwrap(), y))
+            })
+            .expect("docked Ask footer draws Read aloud hint");
+        assert_eq!(
+            home.mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: read_x,
+                row: read_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            ask::Mouse::ReadAloud
+        );
+
+        assert_eq!(
+            home.read_aloud(),
+            ask::ReadAloud::Now("Docked answer.".to_owned())
+        );
+        assert!(!home.offers_read_aloud());
+        assert_eq!(home.read_aloud(), ask::ReadAloud::AskedBefore);
+        assert!(
+            !render(&mut home, Focus::Insert, true)
+                .1
+                .contains("Read aloud")
+        );
     }
 }
