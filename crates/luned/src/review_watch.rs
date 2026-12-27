@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
+use std::hash::BuildHasher as _;
 use std::io::{self, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -905,8 +906,8 @@ pub fn start_at(
         watched_shared,
         last_poll: HashMap::new(),
         cycle_workers: 0,
-        poll_due_now: BTreeSet::new(),
-        in_flight_polls: BTreeSet::new(),
+        poll_due_now: HashSet::new(),
+        in_flight_polls: HashMap::new(),
         told_core: None,
         dirty: false,
     };
@@ -920,8 +921,18 @@ const POLL_RETRY_MAX: Duration = Duration::from_mins(30);
 
 struct LastPoll {
     completed: Instant,
+    failure: Option<PollFailure>,
+}
+
+struct PollFailure {
     delay: Duration,
-    failure: Option<String>,
+    reason_hash: u64,
+}
+
+#[derive(PartialEq, Eq)]
+enum PollStatus {
+    Current,
+    Superseded,
 }
 
 struct Actor {
@@ -933,10 +944,10 @@ struct Actor {
     flows: SyncSender<flows::Command>,
     wake_github: SyncSender<()>,
     watched_shared: Arc<Mutex<Vec<PullPage>>>,
-    last_poll: HashMap<String, LastPoll>,
+    last_poll: HashMap<GitHubPullPage, LastPoll>,
     cycle_workers: usize,
-    poll_due_now: BTreeSet<String>,
-    in_flight_polls: BTreeSet<String>,
+    poll_due_now: HashSet<GitHubPullPage>,
+    in_flight_polls: HashMap<GitHubPullPage, PollStatus>,
     told_core: Option<Vec<api::WatchedReview>>,
     dirty: bool,
 }
@@ -982,13 +993,13 @@ impl Actor {
                 dir,
                 answer,
             } => {
-                let key = pr.url().to_owned();
                 let harness = harness_to_record(&self.state_dir);
                 let result = self
                     .registry
                     .on_user_posted(pr.clone(), reviewed_head, dir, harness);
                 if result.is_ok() {
-                    self.poll_due_now.insert(key);
+                    self.supersede_poll(&pr);
+                    self.poll_due_now.insert(pr.clone());
                     self.dirty = true;
                     log::say(&format!("review watch: watching {}", pr.url()));
                 }
@@ -997,10 +1008,9 @@ impl Actor {
             Command::Unwatch { pr, answer } => {
                 let removed = self.registry.unwatch(&pr);
                 if removed {
-                    let key = pr.url().to_owned();
-                    self.last_poll.remove(&key);
-                    self.poll_due_now.remove(&key);
-                    self.in_flight_polls.remove(&key);
+                    self.last_poll.remove(&pr);
+                    self.poll_due_now.remove(&pr);
+                    self.supersede_poll(&pr);
                     self.dirty = true;
                     log::say(&format!("review watch: unwatched {}", pr.url()));
                 }
@@ -1045,55 +1055,64 @@ impl Actor {
             }
             Command::EventOn(pr) => {
                 if self.registry.get(&pr).is_some() {
-                    self.poll_due_now.insert(pr.url().to_owned());
+                    self.poll_due_now.insert(pr);
                 }
             }
         }
     }
 
-    fn record_poll(&mut self, key: String, now: Instant, failure: Option<String>) {
+    fn supersede_poll(&mut self, pr: &GitHubPullPage) {
+        if let Some(status) = self.in_flight_polls.get_mut(pr) {
+            *status = PollStatus::Superseded;
+        }
+    }
+
+    fn record_poll(&mut self, pr: &GitHubPullPage, now: Instant, error: Option<&str>) {
+        assert!(self.registry.get(pr).is_some());
+        assert!(!self.in_flight_polls.contains_key(pr));
         let previous = self
             .last_poll
-            .get(&key)
-            .filter(|poll| poll.failure.is_some());
+            .get(pr)
+            .and_then(|poll| poll.failure.as_ref());
         let interval = self.config.poll_interval;
-        let delay = if let Some(why) = &failure {
-            if previous.and_then(|poll| poll.failure.as_ref()) != Some(why) {
-                log::say(&format!("review watch poll failed for {key}: {why}"));
+        let failure = if let Some(why) = error {
+            let reason_hash = self.last_poll.hasher().hash_one(why);
+            if previous.is_none_or(|failure| failure.reason_hash != reason_hash) {
+                log::say(&format!("review watch poll failed for {pr}: {why}"));
             }
-            previous.map_or(interval, |poll| {
-                poll.delay
+            let delay = previous.map_or(interval, |failure| {
+                failure
+                    .delay
                     .saturating_mul(2)
                     .min(POLL_RETRY_MAX)
                     .max(interval)
-            })
+            });
+            Some(PollFailure { delay, reason_hash })
         } else {
             if previous.is_some() {
-                log::say(&format!("review watch poll recovered for {key}"));
+                log::say(&format!("review watch poll recovered for {pr}"));
             }
-            interval
+            None
         };
         self.last_poll.insert(
-            key,
+            pr.clone(),
             LastPoll {
                 completed: now,
-                delay,
                 failure,
             },
         );
+        assert!(self.last_poll.len() <= WATCHED_PRS_MAX);
     }
 
     fn handle_worker(&mut self, done: WorkerDone, now: Instant) {
         match done {
             WorkerDone::Polled { pr, result } => {
-                let key = pr.url().to_owned();
-                self.in_flight_polls.remove(&key);
-                if self.registry.get(&pr).is_none() {
+                if self.in_flight_polls.remove(&pr) != Some(PollStatus::Current) {
                     return;
                 }
                 match result {
                     Ok(snapshot) => {
-                        self.record_poll(key, now, None);
+                        self.record_poll(&pr, now, None);
                         let (effects, changed) =
                             self.registry
                                 .observe_snapshot(&pr, snapshot, unix_now_secs());
@@ -1102,9 +1121,8 @@ impl Actor {
                         }
                         for effect in effects {
                             if let WatchEffect::Unwatched { pr, reason } = effect {
-                                let removed_key = pr.url().to_owned();
-                                self.last_poll.remove(&removed_key);
-                                self.poll_due_now.remove(&removed_key);
+                                self.last_poll.remove(&pr);
+                                self.poll_due_now.remove(&pr);
                                 log::say(&format!(
                                     "review watch: unwatched {} ({reason})",
                                     pr.url()
@@ -1112,7 +1130,7 @@ impl Actor {
                             }
                         }
                     }
-                    Err(why) => self.record_poll(key, now, Some(why)),
+                    Err(why) => self.record_poll(&pr, now, Some(&why)),
                 }
             }
             WorkerDone::CycleStarted { pr, dir } => {
@@ -1134,13 +1152,15 @@ impl Actor {
         }
     }
 
-    fn poll_wait(&self, key: &str, now: Instant, backoff: Duration) -> Option<Duration> {
-        if self.in_flight_polls.len() >= WORKERS_MAX || self.in_flight_polls.contains(key) {
+    fn poll_wait(&self, pr: &GitHubPullPage, now: Instant, backoff: Duration) -> Option<Duration> {
+        if self.in_flight_polls.len() >= WORKERS_MAX || self.in_flight_polls.contains_key(pr) {
             return None;
         }
-        let remaining = match self.last_poll.get(key) {
-            Some(poll) if !self.poll_due_now.contains(key) => poll
-                .delay
+        let remaining = match self.last_poll.get(pr) {
+            Some(poll) if !self.poll_due_now.contains(pr) => poll
+                .failure
+                .as_ref()
+                .map_or(self.config.poll_interval, |failure| failure.delay)
                 .saturating_sub(now.saturating_duration_since(poll.completed)),
             _ => Duration::ZERO,
         };
@@ -1153,17 +1173,22 @@ impl Actor {
         now: Instant,
         backoff: Duration,
     ) {
-        let mut due: Vec<(GitHubPullPage, Option<Dir>)> = Vec::new();
-        for item in self.registry.iter() {
-            if self.poll_wait(item.pr().url(), now, backoff) == Some(Duration::ZERO) {
-                due.push((item.pr().clone(), item.worktree_dir().cloned()));
-            }
-        }
-        let room = WORKERS_MAX.saturating_sub(self.in_flight_polls.len());
-        for (pr, dir) in due.into_iter().take(room) {
-            let key = pr.url().to_owned();
+        assert!(self.in_flight_polls.len() <= WORKERS_MAX);
+        let room = WORKERS_MAX - self.in_flight_polls.len();
+        let due: Vec<_> = self
+            .registry
+            .iter()
+            .filter(|item| self.poll_wait(item.pr(), now, backoff) == Some(Duration::ZERO))
+            .take(room)
+            .map(|item| (item.pr().clone(), item.worktree_dir().cloned()))
+            .collect();
+        for (key, dir) in due {
             self.poll_due_now.remove(&key);
-            self.in_flight_polls.insert(key.clone());
+            let previous = self
+                .in_flight_polls
+                .insert(key.clone(), PollStatus::Current);
+            assert!(previous.is_none());
+            let pr = key.clone();
             let tx = worker_tx.clone();
             let gh_program = self.config.gh_program.clone();
             let spawned = thread::Builder::new()
@@ -1178,7 +1203,7 @@ impl Actor {
                 });
             if let Err(error) = spawned {
                 self.in_flight_polls.remove(&key);
-                self.record_poll(key, now, Some(format!("could not spawn poll: {error}")));
+                self.record_poll(&key, now, Some(&format!("could not spawn poll: {error}")));
             }
         }
     }
@@ -1243,7 +1268,7 @@ impl Actor {
         let mut wait = self
             .registry
             .iter()
-            .filter_map(|item| self.poll_wait(item.pr().url(), now, backoff))
+            .filter_map(|item| self.poll_wait(item.pr(), now, backoff))
             .min()
             .unwrap_or(self.config.poll_interval);
         if self.dirty || self.cycle_workers > 0 || !self.in_flight_polls.is_empty() {
@@ -1521,8 +1546,8 @@ mod tests {
             watched_shared: Arc::default(),
             last_poll: HashMap::new(),
             cycle_workers: 0,
-            poll_due_now: BTreeSet::new(),
-            in_flight_polls: BTreeSet::new(),
+            poll_due_now: HashSet::new(),
+            in_flight_polls: HashMap::new(),
             told_core: None,
             dirty: false,
         };
@@ -1608,6 +1633,65 @@ mod tests {
             actor.next_wait(recovered + 2 * normal_delay, Duration::ZERO),
             2 * normal_delay
         );
+    }
+
+    #[test]
+    fn rewatch_waits_for_the_old_worker_and_discards_its_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut actor, pr, head) = watch_for_polling(temp.path());
+        let now = Instant::now();
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::fs::write(
+            temp.path().join("response"),
+            graphql_payload("CLOSED", &head, &[], &[], false),
+        )
+        .unwrap();
+        actor.dispatch_due_polls(&tx, now, Duration::ZERO);
+        let done = lune_waits::heard("old watch poll completes", &rx);
+        actor.handle_command(Command::Unwatch {
+            pr: pr.clone(),
+            answer: oneshot::channel().0,
+        });
+        actor.handle_command(Command::UserPosted {
+            pr: pr.clone(),
+            reviewed_head: head,
+            dir: None,
+            answer: oneshot::channel().0,
+        });
+        assert_eq!(actor.poll_wait(&pr, now, Duration::ZERO), None);
+        actor.handle_worker(done, now);
+        assert!(actor.registry.get(&pr).unwrap().needs_baseline());
+        assert!(actor.last_poll.is_empty());
+        assert_eq!(
+            actor.poll_wait(&pr, now, Duration::ZERO),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn watch_commands_share_retry_state_across_repository_spellings() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut actor, pr, head) = watch_for_polling(temp.path());
+        let alias = GitHubPullPage::parse("https://github.com/Acme/Widget/pull/42").unwrap();
+        let now = Instant::now();
+        assert!(poll_at(&mut actor, now, Duration::ZERO));
+        actor.handle_command(Command::EventOn(alias.clone()));
+        assert!(poll_at(&mut actor, now, Duration::ZERO));
+        actor.handle_command(Command::UserPosted {
+            pr: alias.clone(),
+            reviewed_head: head,
+            dir: None,
+            answer: oneshot::channel().0,
+        });
+        assert!(poll_at(&mut actor, now, Duration::ZERO));
+        assert_eq!(actor.last_poll.len(), 1);
+        actor.handle_command(Command::Unwatch {
+            pr: alias,
+            answer: oneshot::channel().0,
+        });
+        assert!(actor.registry.get(&pr).is_none());
+        assert!(actor.last_poll.is_empty());
+        assert!(actor.poll_due_now.is_empty());
     }
 
     #[test]
