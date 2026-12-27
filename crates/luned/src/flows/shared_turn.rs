@@ -1,10 +1,14 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher as _, Hasher as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lune_domain::flows::{FLOWS_MAX, GitOid, SharedAsk, TurnHolder, TurnStanding, TurnWait};
+use lune_domain::flows::{
+    FLOWS_MAX, GitOid, SharedAsk, SharedRepository, TurnHolder, TurnStanding, TurnWait,
+};
 use lune_domain::git::{OsDir, ShortBranch};
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::github::{PullNumber, PullPage};
@@ -12,6 +16,7 @@ use lune_protocol::machine::MachineId;
 
 use crate::flows::ops;
 use crate::git::{self, ClaimRef, Lease, RemoteName};
+use crate::log;
 
 pub const SHARED_TURN_LEASE: Duration = Duration::from_secs(180);
 
@@ -21,7 +26,11 @@ pub const SHARED_TURN_POLL_MIN: Duration = Duration::from_secs(8);
 
 pub const SHARED_TURN_POLL_MAX: Duration = Duration::from_secs(16);
 
+const WORKER_RETRY_WAIT: Duration = Duration::from_secs(1);
+
 const MACHINE_NAME_BYTES_MAX: usize = 64;
+
+const CLAIM_NOTE_LINES_MAX: usize = 64;
 
 const UNKNOWN_MACHINE: &str = "another machine";
 
@@ -32,14 +41,16 @@ const _: () = assert!(SHARED_TURN_RENEW.as_secs() * 3 <= SHARED_TURN_LEASE.as_se
 const _: () = assert!(SHARED_TURN_POLL_MIN.as_secs() > 0);
 const _: () = assert!(SHARED_TURN_POLL_MIN.as_secs() <= SHARED_TURN_POLL_MAX.as_secs());
 const _: () = assert!(SHARED_TURN_POLL_MAX.as_secs() < SHARED_TURN_LEASE.as_secs());
+const _: () = assert!(WORKER_RETRY_WAIT.as_secs() > 0);
 const _: () = assert!(MACHINE_NAME_BYTES_MAX > 0);
+const _: () = assert!(CLAIM_NOTE_LINES_MAX >= 8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
-    pub lease: Duration,
-    pub renew: Duration,
-    pub poll_min: Duration,
-    pub poll_max: Duration,
+    lease: Duration,
+    renew: Duration,
+    poll_min: Duration,
+    poll_max: Duration,
 }
 
 impl Timing {
@@ -50,33 +61,98 @@ impl Timing {
         poll_max: SHARED_TURN_POLL_MAX,
     };
 
+    pub fn new(
+        lease: Duration,
+        renew: Duration,
+        poll_min: Duration,
+        poll_max: Duration,
+    ) -> Result<Timing, String> {
+        if lease.is_zero() {
+            return Err("shared turn lease must be positive".to_owned());
+        }
+        if renew.is_zero() || renew >= lease {
+            return Err("shared turn renewal must be positive and shorter than lease".to_owned());
+        }
+        if poll_min.is_zero() || poll_min > poll_max {
+            return Err("shared turn poll range must be positive and ordered".to_owned());
+        }
+        if poll_max >= lease {
+            return Err("shared turn maximum poll wait must be shorter than lease".to_owned());
+        }
+        Ok(Timing {
+            lease,
+            renew,
+            poll_min,
+            poll_max,
+        })
+    }
+
+    #[must_use]
+    pub const fn lease(self) -> Duration {
+        self.lease
+    }
+
+    #[must_use]
+    pub const fn renew(self) -> Duration {
+        self.renew
+    }
+
+    #[must_use]
+    pub const fn poll_min(self) -> Duration {
+        self.poll_min
+    }
+
+    #[must_use]
+    pub const fn poll_max(self) -> Duration {
+        self.poll_max
+    }
+
     fn assert_valid(self) {
         assert!(!self.lease.is_zero(), "shared turn lease is positive");
         assert!(!self.renew.is_zero(), "shared turn renewal is positive");
         assert!(self.renew < self.lease, "renewal is shorter than lease");
+        assert!(!self.poll_min.is_zero(), "minimum poll wait is positive");
         assert!(
             self.poll_min <= self.poll_max,
             "minimum poll wait does not exceed maximum"
+        );
+        assert!(
+            self.poll_max < self.lease,
+            "maximum poll wait is shorter than lease"
         );
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnIdentity {
-    pub machine: String,
-    pub machine_id: MachineId,
+    machine: String,
+    machine_id: MachineId,
 }
 
 impl TurnIdentity {
     #[must_use]
     pub fn local() -> TurnIdentity {
-        let machine_id = crate::machine::kept()
-            .ok()
-            .or_else(|| crate::projects::random(MachineId::of).ok())
-            .unwrap_or_else(|| {
-                let seed = mix_u64(random_seed());
-                MachineId::of(seed.max(1)).expect("non-zero u64 makes a MachineId")
-            });
+        TurnIdentity::local_in(None)
+    }
+
+    #[must_use]
+    pub fn local_in(state_dir: Option<&Path>) -> TurnIdentity {
+        let kept = match state_dir {
+            Some(dir) => crate::machine::kept_in(dir),
+            None => crate::machine::kept(),
+        };
+        let machine_id = match kept {
+            Ok(id) => id,
+            Err(why) => {
+                log::say(&format!(
+                    "flows shared turn: could not read machine id, using an ephemeral id: {why}"
+                ));
+                crate::projects::random(MachineId::of).unwrap_or_else(|_| {
+                    let seed = mix_u64(random_seed());
+                    MachineId::of(seed.max(1)).expect("non-zero u64 makes a MachineId")
+                })
+            }
+        };
         let raw_node = rustix::system::uname()
             .nodename()
             .to_string_lossy()
@@ -92,16 +168,28 @@ impl TurnIdentity {
         } else {
             cleaned
         };
+        assert_ne!(machine, "");
+        assert!(!machine.chars().any(char::is_control));
         TurnIdentity {
             machine,
             machine_id,
         }
     }
+
+    #[must_use]
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    #[must_use]
+    pub const fn machine_id(&self) -> MachineId {
+        self.machine_id
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TurnKey {
-    pub repository: String,
+    pub repository: SharedRepository,
     pub base: String,
 }
 
@@ -125,10 +213,10 @@ pub struct TurnLocation {
 impl TurnLocation {
     pub fn resolve(dir: &Dir, pull: &PullPage, base: &str) -> Result<TurnLocation, String> {
         let common = git::common_dir(dir)?;
-        let remote_name = ops::remote_for_pull(dir, pull)?;
+        let remote_name = ops::remote_for_shared_turn(dir, pull)?;
         let remote = RemoteName::parse(&remote_name)?;
         let base_branch = ShortBranch::parse(base)?;
-        let claim_ref = ClaimRef::landing_on(&base_branch);
+        let claim_ref = ClaimRef::landing_on(&base_branch)?;
         Ok(TurnLocation {
             common,
             remote,
@@ -154,12 +242,16 @@ impl ClaimNote {
         since_secs: u64,
         renewal: u64,
     ) -> String {
-        format!(
+        assert_ne!(identity.machine(), "");
+        assert!(!identity.machine().chars().any(char::is_control));
+        let formatted = format!(
             "{CLAIM_HEADER}\n\nmachine: {}\nmachine_id: {}\npull: {}\nsince: {since_secs}\nrenewal: {renewal}\n",
-            identity.machine,
-            identity.machine_id,
+            identity.machine(),
+            identity.machine_id(),
             pull.get(),
-        )
+        );
+        assert!(!formatted.contains('\0'));
+        formatted
     }
 
     #[must_use]
@@ -169,7 +261,7 @@ impl ClaimNote {
         let mut pull = None;
         let mut since_secs = None;
         let mut renewal = 0;
-        for line in message.lines() {
+        for line in message.lines().take(CLAIM_NOTE_LINES_MAX) {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
             };
@@ -219,12 +311,20 @@ fn parse_pull_number(value: &str) -> Option<PullNumber> {
 }
 
 fn sanitize_machine_name(raw: &str) -> String {
-    let cleaned: String = raw.trim().chars().filter(|ch| !ch.is_control()).collect();
-    let mut end = cleaned.len().min(MACHINE_NAME_BYTES_MAX);
-    while end > 0 && !cleaned.is_char_boundary(end) {
-        end -= 1;
+    let mut out = String::with_capacity(MACHINE_NAME_BYTES_MAX);
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MACHINE_NAME_BYTES_MAX {
+            break;
+        }
+        out.push(ch);
     }
-    cleaned[..end].trim().to_owned()
+    let trimmed = out.trim().to_owned();
+    assert!(trimmed.len() <= MACHINE_NAME_BYTES_MAX);
+    assert!(!trimmed.chars().any(char::is_control));
+    trimmed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,21 +336,43 @@ struct HeldLease {
     renewal: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct LeaseSlot {
-    held: Option<HeldLease>,
+    active: AtomicBool,
+    held: Mutex<Option<HeldLease>>,
+}
+
+impl LeaseSlot {
+    fn revoke(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct TurnGuard {
     worktree: WorktreeId,
-    slot: Arc<Mutex<LeaseSlot>>,
+    slot: Arc<LeaseSlot>,
 }
 
 impl TurnGuard {
     pub fn confirm(&self) -> Result<(), TurnWait> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(held) = slot.held.clone() else {
+        if !self.slot.is_active() {
+            return Err(TurnWait::Asked);
+        }
+        let mut slot = self
+            .slot
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.slot.is_active() {
+            *slot = None;
+            return Err(TurnWait::Asked);
+        }
+        let Some(held) = slot.clone() else {
             return Err(TurnWait::Asked);
         };
         if held.worktree != self.worktree {
@@ -263,12 +385,16 @@ impl TurnGuard {
         ) {
             Ok(Some(remote_oid)) if remote_oid == held.oid => Ok(()),
             Ok(Some(remote_oid)) => {
-                slot.held = None;
-                let holder = read_holder(&held.location, &remote_oid);
+                *slot = None;
+                self.slot.revoke();
+                drop(slot);
+                let holder =
+                    read_holder(&held.location, &remote_oid).unwrap_or_else(unknown_holder);
                 Err(TurnWait::TakenBy(holder))
             }
             Ok(None) => {
-                slot.held = None;
+                *slot = None;
+                self.slot.revoke();
                 Err(TurnWait::Asked)
             }
             Err(why) => Err(TurnWait::Unreached(why)),
@@ -290,126 +416,136 @@ struct HeldTrack {
 struct ObservedClaim {
     oid: GitOid,
     first_seen: Instant,
-    holder: TurnHolder,
+    holder: Option<TurnHolder>,
+}
+
+impl ObservedClaim {
+    fn displayed_holder(&self) -> TurnHolder {
+        self.holder.clone().unwrap_or_else(unknown_holder)
+    }
+}
+
+enum TurnEntryState {
+    Idle,
+    Held {
+        track: HeldTrack,
+        unreached: Option<String>,
+    },
+    Waiting {
+        observed: Option<ObservedClaim>,
+        wait: TurnWait,
+    },
 }
 
 struct TurnEntry {
-    slot: Arc<Mutex<LeaseSlot>>,
+    slot: Arc<LeaseSlot>,
     in_flight: bool,
-    held: Option<HeldTrack>,
-    observed: Option<ObservedClaim>,
-    last_wait: Option<TurnWait>,
+    deferred_until: Option<Instant>,
+    state: TurnEntryState,
     next_at: Instant,
 }
 
 impl TurnEntry {
     fn new(now: Instant) -> TurnEntry {
         TurnEntry {
-            slot: Arc::new(Mutex::new(LeaseSlot::default())),
+            slot: Arc::new(LeaseSlot::default()),
             in_flight: false,
-            held: None,
-            observed: None,
-            last_wait: None,
+            deferred_until: None,
+            state: TurnEntryState::Idle,
             next_at: now,
+        }
+    }
+
+    fn held_track(&self) -> Option<&HeldTrack> {
+        match &self.state {
+            TurnEntryState::Held { track, .. } => Some(track),
+            TurnEntryState::Idle | TurnEntryState::Waiting { .. } => None,
+        }
+    }
+
+    fn observed(&self) -> Option<&ObservedClaim> {
+        match &self.state {
+            TurnEntryState::Waiting { observed, .. } => observed.as_ref(),
+            TurnEntryState::Idle | TurnEntryState::Held { .. } => None,
+        }
+    }
+
+    fn wait_reason(&self) -> TurnWait {
+        match &self.state {
+            TurnEntryState::Held {
+                unreached: Some(why),
+                ..
+            } => TurnWait::Unreached(why.clone()),
+            TurnEntryState::Idle
+            | TurnEntryState::Held {
+                unreached: None, ..
+            } => TurnWait::Asked,
+            TurnEntryState::Waiting { wait, .. } => wait.clone(),
         }
     }
 }
 
 pub struct TurnJob(TurnJobKind);
 
+struct AskJob {
+    key: TurnKey,
+    ask: SharedAsk,
+    slot: Arc<LeaseSlot>,
+    identity: TurnIdentity,
+    location: TurnLocation,
+    observed: Option<ObservedClaim>,
+    lease: Duration,
+}
+
+struct RenewJob {
+    key: TurnKey,
+    ask: SharedAsk,
+    slot: Arc<LeaseSlot>,
+    identity: TurnIdentity,
+    location: TurnLocation,
+    expected_oid: GitOid,
+    since_secs: u64,
+    next_renewal: u64,
+}
+
+struct ReleaseJob {
+    key: TurnKey,
+    slot: Arc<LeaseSlot>,
+    location: TurnLocation,
+    expected_oid: GitOid,
+}
+
 enum TurnJobKind {
-    Ask {
-        key: TurnKey,
-        ask: SharedAsk,
-        slot: Arc<Mutex<LeaseSlot>>,
-        identity: TurnIdentity,
-        location: TurnLocation,
-        observed: Option<ObservedClaim>,
-        lease: Duration,
-    },
-    Renew {
-        key: TurnKey,
-        ask: SharedAsk,
-        slot: Arc<Mutex<LeaseSlot>>,
-        identity: TurnIdentity,
-        location: TurnLocation,
-        expected_oid: GitOid,
-        since_secs: u64,
-        next_renewal: u64,
-    },
-    Release {
-        key: TurnKey,
-        slot: Arc<Mutex<LeaseSlot>>,
-        location: TurnLocation,
-        expected_oid: GitOid,
-    },
+    Ask(AskJob),
+    Renew(RenewJob),
+    Release(ReleaseJob),
 }
 
 impl TurnJob {
     #[must_use]
     pub fn key(&self) -> &TurnKey {
         match &self.0 {
-            TurnJobKind::Ask { key, .. }
-            | TurnJobKind::Renew { key, .. }
-            | TurnJobKind::Release { key, .. } => key,
+            TurnJobKind::Ask(job) => &job.key,
+            TurnJobKind::Renew(job) => &job.key,
+            TurnJobKind::Release(job) => &job.key,
         }
     }
 
     #[must_use]
     pub fn worktree(&self) -> Option<WorktreeId> {
         match &self.0 {
-            TurnJobKind::Ask { ask, .. } | TurnJobKind::Renew { ask, .. } => Some(ask.worktree),
-            TurnJobKind::Release { .. } => None,
+            TurnJobKind::Ask(job) => Some(job.ask.worktree),
+            TurnJobKind::Renew(job) => Some(job.ask.worktree),
+            TurnJobKind::Release(_) => None,
         }
     }
 
     #[must_use]
     pub fn run(self, now: Instant, now_secs: u64) -> TurnResult {
         match self.0 {
-            TurnJobKind::Ask {
-                key,
-                ask,
-                slot,
-                identity,
-                location,
-                observed,
-                lease,
-            } => run_ask(
-                key,
-                ask,
-                &slot,
-                &identity,
-                location,
-                observed.as_ref(),
-                lease,
-                now,
-                now_secs,
-            ),
-            TurnJobKind::Renew {
-                key,
-                ask,
-                slot,
-                identity,
-                location,
-                expected_oid,
-                since_secs,
-                next_renewal,
-            } => run_renew(
-                key,
-                ask,
-                &slot,
-                &identity,
-                &location,
-                &expected_oid,
-                since_secs,
-                next_renewal,
-            ),
-            TurnJobKind::Release {
-                key,
-                slot,
-                location,
-                expected_oid,
-            } => run_release(key, &slot, &location, expected_oid),
+            TurnJobKind::Ask(job) => job.run(now, now_secs),
+            TurnJobKind::Renew(job) => job.run(),
+            TurnJobKind::Release(job) => job.run(),
         }
     }
 }
@@ -434,19 +570,19 @@ pub enum TurnResult {
         key: TurnKey,
         ask: SharedAsk,
         wait: TurnWait,
-        observed: Option<(GitOid, TurnHolder)>,
+        observed: Option<(GitOid, Option<TurnHolder>)>,
     },
     Occupied {
         key: TurnKey,
         ask: SharedAsk,
         oid: GitOid,
-        holder: TurnHolder,
+        holder: Option<TurnHolder>,
     },
     StillOccupied {
         key: TurnKey,
         ask: SharedAsk,
         oid: GitOid,
-        holder: TurnHolder,
+        holder: Option<TurnHolder>,
     },
     FreeAgain {
         key: TurnKey,
@@ -461,6 +597,9 @@ pub enum TurnResult {
     Released {
         key: TurnKey,
         error: Option<String>,
+    },
+    Panicked {
+        key: TurnKey,
     },
 }
 
@@ -488,7 +627,7 @@ impl SharedTurns {
     #[must_use]
     pub fn new(identity: TurnIdentity, timing: Timing) -> SharedTurns {
         timing.assert_valid();
-        let seed = mix_u64(random_seed() ^ identity.machine_id.get());
+        let seed = mix_u64(random_seed() ^ identity.machine_id().get());
         SharedTurns {
             identity,
             timing,
@@ -500,6 +639,11 @@ impl SharedTurns {
     #[must_use]
     pub fn local() -> SharedTurns {
         SharedTurns::new(TurnIdentity::local(), Timing::DEFAULT)
+    }
+
+    #[must_use]
+    pub fn local_in(state_dir: Option<&Path>) -> SharedTurns {
+        SharedTurns::new(TurnIdentity::local_in(state_dir), Timing::DEFAULT)
     }
 
     #[cfg(test)]
@@ -529,7 +673,13 @@ impl SharedTurns {
         self.entries
             .values()
             .filter(|entry| !entry.in_flight)
-            .map(|entry| entry.next_at.saturating_duration_since(now))
+            .map(|entry| {
+                let due = match entry.deferred_until {
+                    Some(until) if until > entry.next_at => until,
+                    _ => entry.next_at,
+                };
+                due.saturating_duration_since(now)
+            })
             .min()
     }
 
@@ -538,9 +688,12 @@ impl SharedTurns {
         self.entries.values().any(|entry| entry.in_flight)
     }
 
-    pub fn cancel_in_flight(&mut self, key: &TurnKey) {
+    pub fn cancel_in_flight(&mut self, key: &TurnKey, now: Instant) {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.in_flight = false;
+            let retry_at = now + WORKER_RETRY_WAIT;
+            entry.deferred_until = Some(retry_at);
+            entry.next_at = retry_at;
         }
     }
 
@@ -548,15 +701,15 @@ impl SharedTurns {
     pub fn guard_for(
         &self,
         worktree: WorktreeId,
-        repository: &str,
+        repository: &SharedRepository,
         base: &str,
     ) -> Option<TurnGuard> {
         let key = TurnKey {
-            repository: repository.to_owned(),
+            repository: repository.clone(),
             base: base.to_owned(),
         };
         let entry = self.entries.get(&key)?;
-        let held = entry.held.as_ref()?;
+        let held = entry.held_track()?;
         (held.worktree == worktree).then(|| TurnGuard {
             worktree,
             slot: Arc::clone(&entry.slot),
@@ -564,42 +717,43 @@ impl SharedTurns {
     }
 
     #[must_use]
-    pub fn wait_for(&self, repository: &str, base: &str) -> TurnWait {
+    pub fn wait_for(&self, repository: &SharedRepository, base: &str) -> TurnWait {
         let key = TurnKey {
-            repository: repository.to_owned(),
+            repository: repository.clone(),
             base: base.to_owned(),
         };
         let Some(entry) = self.entries.get(&key) else {
             return TurnWait::Asked;
         };
-        if let Some(observed) = entry.observed.as_ref() {
-            return TurnWait::TakenBy(observed.holder.clone());
-        }
-        entry.last_wait.clone().unwrap_or(TurnWait::Asked)
+        entry.wait_reason()
     }
 
     pub fn on_turn_lost(&mut self, worktree: WorktreeId, wait: &TurnWait, now: Instant) {
         let delay = self.jitter();
         for entry in self.entries.values_mut() {
-            if entry
-                .held
-                .as_ref()
-                .is_some_and(|held| held.worktree == worktree)
-            {
-                entry.last_wait = Some(wait.clone());
-                if !matches!(wait, TurnWait::Unreached(_)) {
-                    entry.held = None;
-                    let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    if slot
-                        .held
-                        .as_ref()
-                        .is_some_and(|held| held.worktree == worktree)
-                    {
-                        slot.held = None;
+            let matches_worktree = entry
+                .held_track()
+                .is_some_and(|held| held.worktree == worktree);
+            if !matches_worktree {
+                continue;
+            }
+            match wait {
+                TurnWait::Unreached(why) => {
+                    if let TurnEntryState::Held { unreached, .. } = &mut entry.state {
+                        *unreached = Some(why.clone());
                     }
                 }
-                entry.next_at = now + delay;
+                TurnWait::Asked | TurnWait::TakenBy(_) => {
+                    entry.slot.revoke();
+                    entry.slot = Arc::new(LeaseSlot::default());
+                    entry.state = TurnEntryState::Waiting {
+                        observed: None,
+                        wait: wait.clone(),
+                    };
+                }
             }
+            entry.deferred_until = None;
+            entry.next_at = now + delay;
         }
     }
 
@@ -616,7 +770,7 @@ impl SharedTurns {
         }
         let wanted_keys: BTreeSet<TurnKey> = ask_by_key.keys().cloned().collect();
         self.entries.retain(|key, entry| {
-            entry.in_flight || entry.held.is_some() || wanted_keys.contains(key)
+            entry.in_flight || entry.held_track().is_some() || wanted_keys.contains(key)
         });
 
         let mut jobs = Vec::new();
@@ -626,20 +780,27 @@ impl SharedTurns {
             if entry.in_flight {
                 continue;
             }
-            let Some(held) = entry.held.as_ref() else {
+            if entry.deferred_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            entry.deferred_until = None;
+            let Some((location, expected_oid, held_worktree)) = entry
+                .held_track()
+                .map(|held| (held.location.clone(), held.oid.clone(), held.worktree))
+            else {
                 continue;
             };
             let still_wanted = ask_by_key
                 .get(key)
-                .is_some_and(|ask| ask.worktree == held.worktree);
+                .is_some_and(|ask| ask.worktree == held_worktree);
             if !still_wanted {
                 entry.in_flight = true;
-                jobs.push(TurnJob(TurnJobKind::Release {
+                jobs.push(TurnJob(TurnJobKind::Release(ReleaseJob {
                     key: key.clone(),
                     slot: Arc::clone(&entry.slot),
-                    location: held.location.clone(),
-                    expected_oid: held.oid.clone(),
-                }));
+                    location,
+                    expected_oid,
+                })));
             }
         }
 
@@ -651,37 +812,56 @@ impl SharedTurns {
             if entry.in_flight || now < entry.next_at {
                 continue;
             }
-            if let Some(held) = entry.held.as_ref() {
-                assert_eq!(held.worktree, ask.worktree);
+            if entry.deferred_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            entry.deferred_until = None;
+            if let Some((held_worktree, location, expected_oid, since_secs, next_renewal)) =
+                entry.held_track().map(|held| {
+                    (
+                        held.worktree,
+                        held.location.clone(),
+                        held.oid.clone(),
+                        held.since_secs,
+                        held.renewal.saturating_add(1),
+                    )
+                })
+            {
+                assert_eq!(held_worktree, ask.worktree);
                 entry.in_flight = true;
-                jobs.push(TurnJob(TurnJobKind::Renew {
+                jobs.push(TurnJob(TurnJobKind::Renew(RenewJob {
                     key,
                     ask: ask.clone(),
                     slot: Arc::clone(&entry.slot),
                     identity: self.identity.clone(),
-                    location: held.location.clone(),
-                    expected_oid: held.oid.clone(),
-                    since_secs: held.since_secs,
-                    next_renewal: held.renewal.saturating_add(1),
-                }));
+                    location,
+                    expected_oid,
+                    since_secs,
+                    next_renewal,
+                })));
                 continue;
             }
             match resolve(ask) {
                 Ok(location) => {
                     entry.in_flight = true;
-                    jobs.push(TurnJob(TurnJobKind::Ask {
+                    jobs.push(TurnJob(TurnJobKind::Ask(AskJob {
                         key,
                         ask: ask.clone(),
                         slot: Arc::clone(&entry.slot),
                         identity: self.identity.clone(),
                         location,
-                        observed: entry.observed.clone(),
+                        observed: entry.observed().cloned(),
                         lease: self.timing.lease,
-                    }));
+                    })));
                 }
                 Err(why) => {
                     let delay = self.jitter();
                     if let Some(entry) = self.entries.get_mut(&key) {
+                        let prior_observed = entry.observed().cloned();
+                        entry.state = TurnEntryState::Waiting {
+                            observed: prior_observed,
+                            wait: TurnWait::Unreached(why.clone()),
+                        };
                         entry.next_at = now + delay;
                     }
                     immediate.push(TurnUpdate {
@@ -712,16 +892,18 @@ impl SharedTurns {
                     .entry(key)
                     .or_insert_with(|| TurnEntry::new(now));
                 entry.in_flight = false;
-                entry.observed = None;
-                entry.last_wait = None;
-                entry.held = Some(HeldTrack {
-                    worktree: ask.worktree,
-                    location,
-                    oid,
-                    since_secs,
-                    renewal,
-                    last_renewed: now,
-                });
+                entry.deferred_until = None;
+                entry.state = TurnEntryState::Held {
+                    track: HeldTrack {
+                        worktree: ask.worktree,
+                        location,
+                        oid,
+                        since_secs,
+                        renewal,
+                        last_renewed: now,
+                    },
+                    unreached: None,
+                };
                 entry.next_at = now + renew;
                 TurnApplied {
                     update: Some(TurnUpdate {
@@ -738,20 +920,35 @@ impl SharedTurns {
                 oid,
                 renewal,
             } => {
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.in_flight = false;
-                    if let Some(held) = entry.held.as_mut() {
-                        held.oid = oid;
-                        held.renewal = renewal;
-                        held.last_renewed = now;
-                    }
+                let Some(entry) = self.entries.get_mut(&key) else {
+                    return TurnApplied {
+                        update: None,
+                        acquired: false,
+                        note: None,
+                    };
+                };
+                entry.in_flight = false;
+                entry.deferred_until = None;
+                if let TurnEntryState::Held { track, unreached } = &mut entry.state
+                    && track.worktree == ask.worktree
+                {
+                    track.oid = oid;
+                    track.renewal = renewal;
+                    track.last_renewed = now;
+                    *unreached = None;
                     entry.next_at = now + renew;
+                    return TurnApplied {
+                        update: Some(TurnUpdate {
+                            ask,
+                            standing: TurnStanding::Held,
+                        }),
+                        acquired: false,
+                        note: None,
+                    };
                 }
+                entry.next_at = now + jitter;
                 TurnApplied {
-                    update: Some(TurnUpdate {
-                        ask,
-                        standing: TurnStanding::Held,
-                    }),
+                    update: None,
                     acquired: false,
                     note: None,
                 }
@@ -764,12 +961,17 @@ impl SharedTurns {
             } => {
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = false;
-                    entry.held = None;
-                    entry.observed = observed.map(|(oid, holder)| ObservedClaim {
-                        oid,
-                        first_seen: now,
-                        holder,
-                    });
+                    entry.deferred_until = None;
+                    entry.slot.revoke();
+                    entry.slot = Arc::new(LeaseSlot::default());
+                    entry.state = TurnEntryState::Waiting {
+                        observed: observed.map(|(oid, holder)| ObservedClaim {
+                            oid,
+                            first_seen: now,
+                            holder,
+                        }),
+                        wait: wait.clone(),
+                    };
                     entry.next_at = now + jitter;
                 }
                 TurnApplied {
@@ -787,25 +989,28 @@ impl SharedTurns {
                 oid,
                 holder,
             } => {
+                let displayed = holder.clone().unwrap_or_else(unknown_holder);
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = false;
-                    entry.held = None;
+                    entry.deferred_until = None;
                     let first_seen = entry
-                        .observed
-                        .as_ref()
+                        .observed()
                         .filter(|existing| existing.oid == oid)
                         .map_or(now, |existing| existing.first_seen);
-                    entry.observed = Some(ObservedClaim {
-                        oid,
-                        first_seen,
-                        holder: holder.clone(),
-                    });
+                    entry.state = TurnEntryState::Waiting {
+                        observed: Some(ObservedClaim {
+                            oid,
+                            first_seen,
+                            holder,
+                        }),
+                        wait: TurnWait::TakenBy(displayed.clone()),
+                    };
                     entry.next_at = now + jitter;
                 }
                 TurnApplied {
                     update: Some(TurnUpdate {
                         ask,
-                        standing: TurnStanding::Waits(TurnWait::TakenBy(holder)),
+                        standing: TurnStanding::Waits(TurnWait::TakenBy(displayed)),
                     }),
                     acquired: false,
                     note: None,
@@ -817,22 +1022,33 @@ impl SharedTurns {
                 oid,
                 holder,
             } => {
+                let mut displayed = holder.clone().unwrap_or_else(unknown_holder);
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = false;
-                    entry.held = None;
-                    if entry.observed.as_ref().is_none_or(|obs| obs.oid != oid) {
-                        entry.observed = Some(ObservedClaim {
+                    entry.deferred_until = None;
+                    let observed = match entry.observed() {
+                        Some(existing) if existing.oid == oid => ObservedClaim {
+                            oid,
+                            first_seen: existing.first_seen,
+                            holder: holder.or_else(|| existing.holder.clone()),
+                        },
+                        _ => ObservedClaim {
                             oid,
                             first_seen: now,
-                            holder: holder.clone(),
-                        });
-                    }
+                            holder,
+                        },
+                    };
+                    displayed = observed.displayed_holder();
+                    entry.state = TurnEntryState::Waiting {
+                        observed: Some(observed),
+                        wait: TurnWait::TakenBy(displayed.clone()),
+                    };
                     entry.next_at = now + jitter;
                 }
                 TurnApplied {
                     update: Some(TurnUpdate {
                         ask,
-                        standing: TurnStanding::Waits(TurnWait::TakenBy(holder)),
+                        standing: TurnStanding::Waits(TurnWait::TakenBy(displayed)),
                     }),
                     acquired: false,
                     note: None,
@@ -841,8 +1057,11 @@ impl SharedTurns {
             TurnResult::FreeAgain { key, ask } => {
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = false;
-                    entry.held = None;
-                    entry.observed = None;
+                    entry.deferred_until = None;
+                    entry.state = TurnEntryState::Waiting {
+                        observed: None,
+                        wait: TurnWait::Asked,
+                    };
                     entry.next_at = now + jitter;
                 }
                 TurnApplied {
@@ -860,13 +1079,41 @@ impl SharedTurns {
                 why,
                 kept_hold,
             } => {
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.in_flight = false;
-                    if !kept_hold {
-                        entry.held = None;
+                let Some(entry) = self.entries.get_mut(&key) else {
+                    return TurnApplied {
+                        update: None,
+                        acquired: false,
+                        note: None,
+                    };
+                };
+                entry.in_flight = false;
+                entry.deferred_until = None;
+                entry.next_at = now + jitter;
+                if kept_hold {
+                    if let TurnEntryState::Held { track, unreached } = &mut entry.state
+                        && track.worktree == ask.worktree
+                    {
+                        *unreached = Some(why.clone());
+                        return TurnApplied {
+                            update: Some(TurnUpdate {
+                                ask,
+                                standing: TurnStanding::Waits(TurnWait::Unreached(why)),
+                            }),
+                            acquired: false,
+                            note: None,
+                        };
                     }
-                    entry.next_at = now + jitter;
+                    return TurnApplied {
+                        update: None,
+                        acquired: false,
+                        note: None,
+                    };
                 }
+                let prior_observed = entry.observed().cloned();
+                entry.state = TurnEntryState::Waiting {
+                    observed: prior_observed,
+                    wait: TurnWait::Unreached(why.clone()),
+                };
                 TurnApplied {
                     update: Some(TurnUpdate {
                         ask,
@@ -879,8 +1126,10 @@ impl SharedTurns {
             TurnResult::Released { key, error } => {
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = false;
-                    entry.held = None;
-                    entry.observed = None;
+                    entry.deferred_until = None;
+                    entry.slot.revoke();
+                    entry.slot = Arc::new(LeaseSlot::default());
+                    entry.state = TurnEntryState::Idle;
                     entry.next_at = now + jitter;
                 }
                 let note =
@@ -891,18 +1140,34 @@ impl SharedTurns {
                     note,
                 }
             }
+            TurnResult::Panicked { key } => {
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.in_flight = false;
+                    entry.deferred_until = None;
+                    entry.next_at = now + jitter;
+                }
+                TurnApplied {
+                    update: None,
+                    acquired: false,
+                    note: Some("shared landing turn worker panicked".to_owned()),
+                }
+            }
         }
     }
 
     fn jitter(&mut self) -> Duration {
         let min_ms = u64::try_from(self.timing.poll_min.as_millis()).unwrap_or(u64::MAX);
         let max_ms = u64::try_from(self.timing.poll_max.as_millis()).unwrap_or(u64::MAX);
-        if max_ms <= min_ms {
-            return self.timing.poll_min;
-        }
-        let span = max_ms - min_ms + 1;
-        let pick = self.next_u64() % span;
-        Duration::from_millis(min_ms + pick)
+        let delay = if max_ms <= min_ms {
+            self.timing.poll_min
+        } else {
+            let span = max_ms - min_ms + 1;
+            let pick = self.next_u64() % span;
+            Duration::from_millis(min_ms + pick)
+        };
+        assert!(delay >= self.timing.poll_min);
+        assert!(delay <= self.timing.poll_max);
+        delay
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -911,313 +1176,334 @@ impl SharedTurns {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "ask worker receives key, ask, lease slot, identity, location, prior observation, lease duration, and timestamps"
-)]
-fn run_ask(
-    key: TurnKey,
-    ask: SharedAsk,
-    slot: &Arc<Mutex<LeaseSlot>>,
-    identity: &TurnIdentity,
-    location: TurnLocation,
-    observed: Option<&ObservedClaim>,
-    lease: Duration,
-    now: Instant,
-    now_secs: u64,
-) -> TurnResult {
-    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    let remote = match git::claim_at(&location.common, &location.remote, &location.claim_ref) {
-        Ok(remote) => remote,
-        Err(why) => {
-            return TurnResult::Unreached {
-                key,
-                ask,
-                why,
-                kept_hold: false,
-            };
-        }
-    };
-    let Some(remote_oid) = remote else {
-        return try_take_or_probe(
-            key,
-            ask,
-            &mut guard,
-            identity,
-            location,
-            Lease::Absent,
-            now_secs,
-            0,
-        );
-    };
-    if let Some(obs) = observed
-        && obs.oid == remote_oid
-    {
-        if now.saturating_duration_since(obs.first_seen) < lease {
+impl AskJob {
+    fn run(self, now: Instant, now_secs: u64) -> TurnResult {
+        let remote = match git::claim_at(
+            &self.location.common,
+            &self.location.remote,
+            &self.location.claim_ref,
+        ) {
+            Ok(remote) => remote,
+            Err(why) => {
+                return TurnResult::Unreached {
+                    key: self.key,
+                    ask: self.ask,
+                    why,
+                    kept_hold: false,
+                };
+            }
+        };
+        let Some(remote_oid) = remote else {
+            return self.try_take_or_probe(Lease::Absent, now_secs, 0);
+        };
+        if let Some(obs) = self.observed.as_ref()
+            && obs.oid == remote_oid
+        {
+            if now.saturating_duration_since(obs.first_seen) >= self.lease {
+                return self.try_take_or_probe(Lease::At(&remote_oid), now_secs, 0);
+            }
+            if let Some(holder) = obs.holder.as_ref() {
+                return TurnResult::StillOccupied {
+                    key: self.key,
+                    ask: self.ask,
+                    oid: remote_oid,
+                    holder: Some(holder.clone()),
+                };
+            }
+            let note = git::read_claim(
+                &self.location.common,
+                &self.location.remote,
+                &self.location.claim_ref,
+                &remote_oid,
+            )
+            .ok()
+            .map(|message| ClaimNote::parse(&message));
+            if let Some(note) = note.as_ref()
+                && note.machine_id == Some(self.identity.machine_id())
+            {
+                let (since_secs, next_renewal) = self.reclaim_params(note, now_secs);
+                return self.try_take_or_probe(Lease::At(&remote_oid), since_secs, next_renewal);
+            }
             return TurnResult::StillOccupied {
-                key,
-                ask,
+                key: self.key,
+                ask: self.ask,
                 oid: remote_oid,
-                holder: obs.holder.clone(),
+                holder: note.map(ClaimNote::into_holder),
             };
         }
-        return try_take_or_probe(
-            key,
-            ask,
-            &mut guard,
-            identity,
-            location,
-            Lease::At(&remote_oid),
-            now_secs,
-            0,
-        );
+        let note = git::read_claim(
+            &self.location.common,
+            &self.location.remote,
+            &self.location.claim_ref,
+            &remote_oid,
+        )
+        .ok()
+        .map(|message| ClaimNote::parse(&message));
+        if let Some(note) = note.as_ref()
+            && note.machine_id == Some(self.identity.machine_id())
+        {
+            let (since_secs, next_renewal) = self.reclaim_params(note, now_secs);
+            return self.try_take_or_probe(Lease::At(&remote_oid), since_secs, next_renewal);
+        }
+        TurnResult::Occupied {
+            key: self.key,
+            ask: self.ask,
+            oid: remote_oid,
+            holder: note.map(ClaimNote::into_holder),
+        }
     }
-    let note = match git::read_claim(
-        &location.common,
-        &location.remote,
-        &location.claim_ref,
-        &remote_oid,
-    ) {
-        Ok(message) => Some(ClaimNote::parse(&message)),
-        Err(_) => None,
-    };
-    if let Some(note) = note.as_ref()
-        && note.machine_id == Some(identity.machine_id)
-    {
-        let since_secs = if note.pull == Some(ask.pull.number()) {
+
+    fn reclaim_params(&self, note: &ClaimNote, now_secs: u64) -> (u64, u64) {
+        let since_secs = if note.pull == Some(self.ask.pull.number()) {
             note.since_secs.unwrap_or(now_secs)
         } else {
             now_secs
         };
-        let next_renewal = note.renewal.saturating_add(1);
-        return try_take_or_probe(
-            key,
-            ask,
-            &mut guard,
-            identity,
-            location,
-            Lease::At(&remote_oid),
-            since_secs,
-            next_renewal,
-        );
+        (since_secs, note.renewal.saturating_add(1))
     }
-    let holder = note.map_or_else(
-        || TurnHolder {
-            machine: UNKNOWN_MACHINE.to_owned(),
-            pull: None,
-        },
-        ClaimNote::into_holder,
-    );
-    TurnResult::Occupied {
-        key,
-        ask,
-        oid: remote_oid,
-        holder,
-    }
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "atomic claim swap needs key, ask, lease slot, identity, location, expected lease, start timestamp, and renewal count"
-)]
-fn try_take_or_probe(
-    key: TurnKey,
-    ask: SharedAsk,
-    slot: &mut LeaseSlot,
-    identity: &TurnIdentity,
-    location: TurnLocation,
-    expected: Lease<'_>,
-    since_secs: u64,
-    renewal: u64,
-) -> TurnResult {
-    let message = ClaimNote::format(identity, ask.pull.number(), since_secs, renewal);
-    let new_oid = match git::make_claim(&location.common, &message) {
-        Ok(oid) => oid,
-        Err(why) => {
-            return TurnResult::Unreached {
-                key,
-                ask,
-                why,
-                kept_hold: false,
-            };
-        }
-    };
-    match git::swap_claim(
-        &location.common,
-        &location.remote,
-        &location.claim_ref,
-        expected,
-        Some(&new_oid),
-    ) {
-        Ok(()) => {
-            slot.held = Some(HeldLease {
-                worktree: ask.worktree,
-                location: location.clone(),
-                oid: new_oid.clone(),
-                since_secs,
-                renewal,
-            });
-            TurnResult::Acquired {
-                key,
-                ask,
-                location,
-                oid: new_oid,
-                since_secs,
-                renewal,
-            }
-        }
-        Err(push_err) => {
-            match git::claim_at(&location.common, &location.remote, &location.claim_ref) {
-                Ok(Some(winner_oid)) => {
-                    let holder = read_holder(&location, &winner_oid);
-                    TurnResult::Occupied {
-                        key,
-                        ask,
-                        oid: winner_oid,
-                        holder,
-                    }
-                }
-                Ok(None) => TurnResult::FreeAgain { key, ask },
-                Err(_) => TurnResult::Unreached {
-                    key,
-                    ask,
-                    why: push_err,
+    fn try_take_or_probe(self, expected: Lease<'_>, since_secs: u64, renewal: u64) -> TurnResult {
+        let message =
+            ClaimNote::format(&self.identity, self.ask.pull.number(), since_secs, renewal);
+        let new_oid = match git::make_claim(&self.location.common, &message) {
+            Ok(oid) => oid,
+            Err(why) => {
+                return TurnResult::Unreached {
+                    key: self.key,
+                    ask: self.ask,
+                    why,
                     kept_hold: false,
-                },
+                };
+            }
+        };
+        match git::swap_claim(
+            &self.location.common,
+            &self.location.remote,
+            &self.location.claim_ref,
+            expected,
+            Some(&new_oid),
+        ) {
+            Ok(()) => {
+                let mut guard = self
+                    .slot
+                    .held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = Some(HeldLease {
+                    worktree: self.ask.worktree,
+                    location: self.location.clone(),
+                    oid: new_oid.clone(),
+                    since_secs,
+                    renewal,
+                });
+                self.slot.active.store(true, Ordering::Release);
+                drop(guard);
+                TurnResult::Acquired {
+                    key: self.key,
+                    ask: self.ask,
+                    location: self.location,
+                    oid: new_oid,
+                    since_secs,
+                    renewal,
+                }
+            }
+            Err(push_err) => {
+                match git::claim_at(
+                    &self.location.common,
+                    &self.location.remote,
+                    &self.location.claim_ref,
+                ) {
+                    Ok(Some(winner_oid)) => {
+                        if matches!(expected, Lease::At(exp) if *exp == winner_oid) {
+                            return TurnResult::Unreached {
+                                key: self.key,
+                                ask: self.ask,
+                                why: push_err,
+                                kept_hold: false,
+                            };
+                        }
+                        let holder = read_holder(&self.location, &winner_oid);
+                        TurnResult::Occupied {
+                            key: self.key,
+                            ask: self.ask,
+                            oid: winner_oid,
+                            holder,
+                        }
+                    }
+                    Ok(None) => {
+                        if matches!(expected, Lease::At(_)) || git::is_claim_race(&push_err) {
+                            TurnResult::FreeAgain {
+                                key: self.key,
+                                ask: self.ask,
+                            }
+                        } else {
+                            TurnResult::Unreached {
+                                key: self.key,
+                                ask: self.ask,
+                                why: push_err,
+                                kept_hold: false,
+                            }
+                        }
+                    }
+                    Err(_) => TurnResult::Unreached {
+                        key: self.key,
+                        ask: self.ask,
+                        why: push_err,
+                        kept_hold: false,
+                    },
+                }
             }
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renewal worker receives key, ask, lease slot, identity, location, expected oid, start timestamp, and next renewal"
-)]
-fn run_renew(
-    key: TurnKey,
-    ask: SharedAsk,
-    slot: &Arc<Mutex<LeaseSlot>>,
-    identity: &TurnIdentity,
-    location: &TurnLocation,
-    expected_oid: &GitOid,
-    since_secs: u64,
-    next_renewal: u64,
-) -> TurnResult {
-    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    let still_matches = guard
-        .held
-        .as_ref()
-        .is_some_and(|held| held.worktree == ask.worktree && held.oid == *expected_oid);
-    if !still_matches {
-        return TurnResult::Lost {
-            key,
-            ask,
-            wait: TurnWait::Asked,
-            observed: None,
-        };
-    }
-    let message = ClaimNote::format(identity, ask.pull.number(), since_secs, next_renewal);
-    let new_oid = match git::make_claim(&location.common, &message) {
-        Ok(oid) => oid,
-        Err(why) => {
-            return TurnResult::Unreached {
-                key,
-                ask,
-                why,
-                kept_hold: true,
+impl RenewJob {
+    fn run(self) -> TurnResult {
+        if !self.slot.is_active() {
+            return TurnResult::Lost {
+                key: self.key,
+                ask: self.ask,
+                wait: TurnWait::Asked,
+                observed: None,
             };
         }
-    };
-    match git::swap_claim(
-        &location.common,
-        &location.remote,
-        &location.claim_ref,
-        Lease::At(expected_oid),
-        Some(&new_oid),
-    ) {
-        Ok(()) => {
-            if let Some(held) = guard.held.as_mut() {
-                held.oid = new_oid.clone();
-                held.renewal = next_renewal;
-            }
-            TurnResult::Renewed {
-                key,
-                ask,
-                oid: new_oid,
-                renewal: next_renewal,
-            }
+        let mut guard = self
+            .slot
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let still_matches = self.slot.is_active()
+            && guard.as_ref().is_some_and(|held| {
+                held.worktree == self.ask.worktree && held.oid == self.expected_oid
+            });
+        if !still_matches {
+            return TurnResult::Lost {
+                key: self.key,
+                ask: self.ask,
+                wait: TurnWait::Asked,
+                observed: None,
+            };
         }
-        Err(push_err) => {
-            match git::claim_at(&location.common, &location.remote, &location.claim_ref) {
-                Ok(Some(remote_oid)) if remote_oid != *expected_oid => {
-                    guard.held = None;
-                    let holder = read_holder(location, &remote_oid);
-                    TurnResult::Lost {
-                        key,
-                        ask,
-                        wait: TurnWait::TakenBy(holder.clone()),
-                        observed: Some((remote_oid, holder)),
-                    }
-                }
-                Ok(None) => {
-                    guard.held = None;
-                    TurnResult::Lost {
-                        key,
-                        ask,
-                        wait: TurnWait::Asked,
-                        observed: None,
-                    }
-                }
-                Ok(Some(_)) => TurnResult::Unreached {
-                    key,
-                    ask,
-                    why: push_err,
+        let message = ClaimNote::format(
+            &self.identity,
+            self.ask.pull.number(),
+            self.since_secs,
+            self.next_renewal,
+        );
+        let new_oid = match git::make_claim(&self.location.common, &message) {
+            Ok(oid) => oid,
+            Err(why) => {
+                return TurnResult::Unreached {
+                    key: self.key,
+                    ask: self.ask,
+                    why,
                     kept_hold: true,
-                },
-                Err(ls_err) => TurnResult::Unreached {
-                    key,
-                    ask,
-                    why: ls_err,
-                    kept_hold: true,
-                },
+                };
+            }
+        };
+        match git::swap_claim(
+            &self.location.common,
+            &self.location.remote,
+            &self.location.claim_ref,
+            Lease::At(&self.expected_oid),
+            Some(&new_oid),
+        ) {
+            Ok(()) => {
+                if let Some(held) = guard.as_mut() {
+                    held.oid = new_oid.clone();
+                    held.renewal = self.next_renewal;
+                }
+                TurnResult::Renewed {
+                    key: self.key,
+                    ask: self.ask,
+                    oid: new_oid,
+                    renewal: self.next_renewal,
+                }
+            }
+            Err(push_err) => {
+                match git::claim_at(
+                    &self.location.common,
+                    &self.location.remote,
+                    &self.location.claim_ref,
+                ) {
+                    Ok(Some(remote_oid)) if remote_oid != self.expected_oid => {
+                        *guard = None;
+                        self.slot.revoke();
+                        drop(guard);
+                        let holder = read_holder(&self.location, &remote_oid);
+                        let displayed = holder.clone().unwrap_or_else(unknown_holder);
+                        TurnResult::Lost {
+                            key: self.key,
+                            ask: self.ask,
+                            wait: TurnWait::TakenBy(displayed),
+                            observed: Some((remote_oid, holder)),
+                        }
+                    }
+                    Ok(None) => {
+                        *guard = None;
+                        self.slot.revoke();
+                        TurnResult::Lost {
+                            key: self.key,
+                            ask: self.ask,
+                            wait: TurnWait::Asked,
+                            observed: None,
+                        }
+                    }
+                    Ok(Some(_)) => TurnResult::Unreached {
+                        key: self.key,
+                        ask: self.ask,
+                        why: push_err,
+                        kept_hold: true,
+                    },
+                    Err(ls_err) => TurnResult::Unreached {
+                        key: self.key,
+                        ask: self.ask,
+                        why: ls_err,
+                        kept_hold: true,
+                    },
+                }
             }
         }
     }
 }
 
-fn run_release(
-    key: TurnKey,
-    slot: &Arc<Mutex<LeaseSlot>>,
-    location: &TurnLocation,
-    expected_oid: GitOid,
-) -> TurnResult {
-    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    let current_oid = guard
-        .held
-        .as_ref()
-        .map_or(expected_oid, |held| held.oid.clone());
-    let outcome = git::swap_claim(
-        &location.common,
-        &location.remote,
-        &location.claim_ref,
-        Lease::At(&current_oid),
-        None,
-    );
-    guard.held = None;
-    TurnResult::Released {
-        key,
-        error: outcome.err(),
+impl ReleaseJob {
+    fn run(self) -> TurnResult {
+        self.slot.revoke();
+        let mut guard = self
+            .slot
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current_oid = guard
+            .as_ref()
+            .map_or(self.expected_oid, |held| held.oid.clone());
+        let outcome = git::swap_claim(
+            &self.location.common,
+            &self.location.remote,
+            &self.location.claim_ref,
+            Lease::At(&current_oid),
+            None,
+        );
+        *guard = None;
+        TurnResult::Released {
+            key: self.key,
+            error: outcome.err(),
+        }
     }
 }
 
-fn read_holder(location: &TurnLocation, oid: &GitOid) -> TurnHolder {
-    match git::read_claim(&location.common, &location.remote, &location.claim_ref, oid) {
-        Ok(message) => ClaimNote::parse(&message).into_holder(),
-        Err(_) => TurnHolder {
-            machine: UNKNOWN_MACHINE.to_owned(),
-            pull: None,
-        },
+fn unknown_holder() -> TurnHolder {
+    TurnHolder {
+        machine: UNKNOWN_MACHINE.to_owned(),
+        pull: None,
     }
+}
+
+fn read_holder(location: &TurnLocation, oid: &GitOid) -> Option<TurnHolder> {
+    git::read_claim(&location.common, &location.remote, &location.claim_ref, oid)
+        .ok()
+        .map(|message| ClaimNote::parse(&message).into_holder())
 }
 
 fn random_seed() -> u64 {
@@ -1254,6 +1540,11 @@ mod tests {
     use super::*;
 
     const REPO: &str = "github.com/acme/widget";
+    const REPO_URL: &str = "https://github.com/acme/widget";
+
+    fn shared_repo() -> SharedRepository {
+        SharedRepository::parse(REPO).unwrap()
+    }
 
     fn wt(id: u64) -> WorktreeId {
         WorktreeId::of(id).unwrap()
@@ -1268,12 +1559,13 @@ mod tests {
     }
 
     fn fast_timing() -> Timing {
-        Timing {
-            lease: Duration::from_secs(60),
-            renew: Duration::from_secs(15),
-            poll_min: Duration::from_secs(2),
-            poll_max: Duration::from_secs(4),
-        }
+        Timing::new(
+            Duration::from_secs(60),
+            Duration::from_secs(15),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        )
+        .unwrap()
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -1281,8 +1573,17 @@ mod tests {
         String::from_utf8_lossy(&out).trim().to_owned()
     }
 
+    fn point_origin_via_instead_of(clone: &Path, bare: &Path, url: &str) {
+        let bare_target = format!("file://{}", bare.display());
+        run_git(clone, &["remote", "set-url", "origin", url]);
+        run_git(
+            clone,
+            &["config", &format!("url.{bare_target}.insteadOf"), url],
+        );
+    }
+
     struct BareRig {
-        _temp: tempfile::TempDir,
+        temp: tempfile::TempDir,
         bare: OsDir,
         alpha_dir: Dir,
         beta_dir: Dir,
@@ -1318,18 +1619,20 @@ mod tests {
                     alpha.to_str().unwrap(),
                 ],
             );
+            point_origin_via_instead_of(&alpha, &bare_path, REPO_URL);
             let beta = temp.path().join("beta");
             run_git(
                 temp.path(),
                 &["clone", bare_path.to_str().unwrap(), beta.to_str().unwrap()],
             );
+            point_origin_via_instead_of(&beta, &bare_path, REPO_URL);
 
             BareRig {
                 bare: OsDir::parse(bare_path.to_str().unwrap()).unwrap(),
                 alpha_dir: Dir::parse(alpha.to_str().unwrap()).unwrap(),
                 beta_dir: Dir::parse(beta.to_str().unwrap()).unwrap(),
                 base_oid: GitOid::parse(&head).unwrap(),
-                _temp: temp,
+                temp,
             }
         }
 
@@ -1381,7 +1684,7 @@ mod tests {
             id: u64,
             dir: Dir,
             worktree: WorktreeId,
-            shared_repos: BTreeSet<String>,
+            shared_repos: BTreeSet<SharedRepository>,
             seed: u64,
         ) -> MachineNode {
             let mut registry = FlowRegistry::default();
@@ -1420,7 +1723,10 @@ mod tests {
                 matches!(effects.as_slice(), [FlowEffect::PushIfAhead { .. }]),
                 "{effects:?}"
             );
-            let shares_widget = self.registry.repositories_sharing_turns().contains(REPO);
+            let shares_widget = self
+                .registry
+                .repositories_sharing_turns()
+                .contains(&shared_repo());
             if shares_widget {
                 assert_eq!(
                     self.registry.handle(
@@ -1523,7 +1829,7 @@ mod tests {
         }
 
         fn guard(&self, base: &str) -> Option<TurnGuard> {
-            self.turns.guard_for(self.worktree, REPO, base)
+            self.turns.guard_for(self.worktree, &shared_repo(), base)
         }
 
         fn advance_to_merge(&mut self, pr_num: u32, base: &str, head: &GitOid, now_secs: u64) {
@@ -1600,7 +1906,7 @@ mod tests {
     #[test]
     fn two_machines_on_one_bare_repo_land_one_at_a_time_and_second_goes_after_merge() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1643,7 +1949,7 @@ mod tests {
     #[test]
     fn two_machines_racing_at_the_same_moment_pick_one_winner() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1704,7 +2010,7 @@ mod tests {
     fn holder_stops_renewing_and_waiter_takes_over_after_full_lease_while_renewal_prevents_takeover()
      {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1742,7 +2048,7 @@ mod tests {
     #[test]
     fn stale_holder_returning_after_takeover_refuses_to_push_or_merge_and_returns_in_line() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1803,7 +2109,7 @@ mod tests {
     #[test]
     fn holder_renewal_after_takeover_puts_waiting_ci_ship_back_in_line() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1851,7 +2157,7 @@ mod tests {
     fn holder_releases_turn_on_pause_ci_failure_or_abort() {
         for action in ["pause", "ci_fail", "abort"] {
             let rig = BareRig::new();
-            let shared = BTreeSet::from([REPO.to_owned()]);
+            let shared = BTreeSet::from([shared_repo()]);
             let mut alpha =
                 MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
             let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1933,7 +2239,7 @@ mod tests {
     #[test]
     fn unreachable_remote_keeps_ship_in_line_and_refuses_merge() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -1972,7 +2278,8 @@ mod tests {
     #[test]
     fn unlisted_repository_writes_no_ref_and_lands_unchanged() {
         let rig = BareRig::new();
-        let other_only = BTreeSet::from(["github.com/acme/other".to_owned()]);
+        let other_only =
+            BTreeSet::from([SharedRepository::parse("github.com/acme/other").unwrap()]);
         let mut alpha = MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), other_only, 1);
         let t0 = Instant::now();
 
@@ -1990,7 +2297,7 @@ mod tests {
     #[test]
     fn turn_survives_luned_restart_and_continues_without_waiting_for_lease() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared.clone(), 2);
@@ -2057,7 +2364,7 @@ mod tests {
     #[test]
     fn different_base_branches_on_same_repo_do_not_block_each_other() {
         let rig = BareRig::new();
-        let shared = BTreeSet::from([REPO.to_owned()]);
+        let shared = BTreeSet::from([shared_repo()]);
         let mut alpha =
             MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared.clone(), 1);
         let mut beta = MachineNode::new("beta", 2, rig.beta_dir.clone(), wt(2), shared, 2);
@@ -2075,5 +2382,219 @@ mod tests {
             rig.claim_refs(),
             ["refs/lune/landing/main", "refs/lune/landing/release"]
         );
+    }
+
+    #[test]
+    fn fork_remote_is_refused_and_never_receives_a_claim_ref() {
+        let rig = BareRig::new();
+        let fork_bare = rig.temp.path().join("fork.git");
+        fs::create_dir_all(&fork_bare).unwrap();
+        run_git(&fork_bare, &["init", "--bare", "-b", "main"]);
+        let fork_clone = rig.temp.path().join("fork-work");
+        run_git(
+            rig.temp.path(),
+            &["clone", rig.bare.as_str(), fork_clone.to_str().unwrap()],
+        );
+        point_origin_via_instead_of(&fork_clone, &fork_bare, "https://github.com/forker/widget");
+        let fork_dir = Dir::parse(fork_clone.to_str().unwrap()).unwrap();
+
+        let err = TurnLocation::resolve(&fork_dir, &pull(1), "main").unwrap_err();
+        assert!(err.contains("has no remote matching"), "{err}");
+        let listed = run_git(
+            &fork_bare,
+            &[
+                "--git-dir",
+                ".",
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/lune/",
+            ],
+        );
+        assert!(
+            listed.is_empty(),
+            "fork must never receive a claim ref: {listed}"
+        );
+    }
+
+    #[test]
+    fn non_race_push_rejection_surfaces_as_unreached_instead_of_silently_retrying() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let rig = BareRig::new();
+        let hook = rig.bare.as_path().join("hooks/pre-receive");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'refs/lune/ protected' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shared = BTreeSet::from([shared_repo()]);
+        let mut alpha = MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared, 1);
+        let t0 = Instant::now();
+        alpha.start_landing(1, "main", &rig.base_oid, 1000);
+
+        alpha.step_turns(t0, 1005);
+        assert_eq!(rig.claim_refs(), Vec::<String>::new());
+        assert!(
+            alpha
+                .detail()
+                .as_deref()
+                .is_some_and(|d| d.contains("could not ask for the shared turn")),
+            "{:?}",
+            alpha.detail()
+        );
+    }
+
+    #[test]
+    fn stale_renewed_after_turn_lost_does_not_regress_standing_to_held() {
+        let rig = BareRig::new();
+        let shared = BTreeSet::from([shared_repo()]);
+        let mut alpha = MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared, 1);
+        let t0 = Instant::now();
+        alpha.start_landing(1, "main", &rig.base_oid, 1000);
+        alpha.step_turns(t0, 1005);
+        assert!(alpha.guard("main").is_some());
+
+        let ask = alpha.registry.shared_asks().pop().unwrap();
+        let key = TurnKey::of(&ask);
+        let beta_wait = TurnWait::TakenBy(TurnHolder {
+            machine: "beta".to_owned(),
+            pull: PullNumber::of(9),
+        });
+        alpha
+            .turns
+            .on_turn_lost(wt(1), &beta_wait, t0 + Duration::from_secs(10));
+        assert!(alpha.guard("main").is_none());
+
+        let stale_renewed = alpha.turns.apply(
+            TurnResult::Renewed {
+                key: key.clone(),
+                ask: ask.clone(),
+                oid: rig.base_oid.clone(),
+                renewal: 2,
+            },
+            t0 + Duration::from_secs(11),
+        );
+        assert!(stale_renewed.update.is_none());
+        assert!(alpha.guard("main").is_none());
+        assert_eq!(alpha.turns.wait_for(&shared_repo(), "main"), beta_wait);
+        assert!(
+            alpha.turns.next_due(t0 + Duration::from_secs(11)).unwrap() <= fast_timing().poll_max()
+        );
+
+        let stale_unreached = alpha.turns.apply(
+            TurnResult::Unreached {
+                key,
+                ask,
+                why: "old timeout".to_owned(),
+                kept_hold: true,
+            },
+            t0 + Duration::from_secs(12),
+        );
+        assert!(stale_unreached.update.is_none());
+        assert_eq!(alpha.turns.wait_for(&shared_repo(), "main"), beta_wait);
+    }
+
+    #[test]
+    fn cancel_in_flight_backs_off_and_panicked_worker_clears_in_flight() {
+        let rig = BareRig::new();
+        let shared = BTreeSet::from([shared_repo()]);
+        let mut alpha = MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared, 1);
+        let t0 = Instant::now();
+        alpha.start_landing(1, "main", &rig.base_oid, 1000);
+
+        let job = alpha.plan_jobs(t0).pop().unwrap();
+        let key = job.key().clone();
+        assert!(alpha.turns.has_in_flight());
+
+        alpha.turns.cancel_in_flight(&key, t0);
+        assert!(!alpha.turns.has_in_flight());
+        assert_eq!(alpha.turns.next_due(t0), Some(WORKER_RETRY_WAIT));
+        assert!(alpha.plan_jobs(t0).is_empty());
+
+        let job = alpha.plan_jobs(t0 + WORKER_RETRY_WAIT).pop().unwrap();
+        assert!(alpha.turns.has_in_flight());
+        let applied = alpha.turns.apply(
+            TurnResult::Panicked {
+                key: job.key().clone(),
+            },
+            t0 + WORKER_RETRY_WAIT,
+        );
+        assert!(!alpha.turns.has_in_flight());
+        assert!(applied.note.is_some());
+        assert!(alpha.turns.next_due(t0 + WORKER_RETRY_WAIT).unwrap() >= fast_timing().poll_min());
+    }
+
+    #[test]
+    fn invalid_base_branch_names_and_timings_are_rejected() {
+        for bad_base in [
+            "../../heads/main",
+            "a..b",
+            "a@{0}",
+            "a*",
+            "a.lock",
+            "/main",
+            "main/",
+            "main.",
+            "@",
+        ] {
+            let branch = ShortBranch::parse(bad_base).unwrap();
+            assert!(
+                ClaimRef::landing_on(&branch).is_err(),
+                "{bad_base:?} must be rejected"
+            );
+        }
+        assert!(ClaimRef::landing_on(&ShortBranch::parse("release/v1.0").unwrap()).is_ok());
+
+        let s = Duration::from_secs;
+        assert!(Timing::new(s(0), s(1), s(1), s(2)).is_err());
+        assert!(Timing::new(s(60), s(0), s(1), s(2)).is_err());
+        assert!(Timing::new(s(60), s(60), s(1), s(2)).is_err());
+        assert!(Timing::new(s(60), s(15), s(0), s(2)).is_err());
+        assert!(Timing::new(s(60), s(15), s(5), s(4)).is_err());
+        assert!(Timing::new(s(60), s(15), s(5), s(60)).is_err());
+    }
+
+    #[test]
+    fn unresolved_holder_retries_read_claim_and_reclaims_own_turn_before_lease() {
+        let rig = BareRig::new();
+        let shared = BTreeSet::from([shared_repo()]);
+        let mut alpha = MachineNode::new("alpha", 1, rig.alpha_dir.clone(), wt(1), shared, 1);
+        let t0 = Instant::now();
+        alpha.start_landing(1, "main", &rig.base_oid, 1000);
+
+        let common = git::common_dir(&rig.alpha_dir).unwrap();
+        let remote = RemoteName::parse("origin").unwrap();
+        let claim_ref = ClaimRef::landing_on(&ShortBranch::parse("main").unwrap()).unwrap();
+        let note = ClaimNote::format(
+            &TurnIdentity::of("alpha", machine(1)),
+            PullNumber::of(1).unwrap(),
+            1000,
+            0,
+        );
+        let oid = git::make_claim(&common, &note).unwrap();
+        git::swap_claim(&common, &remote, &claim_ref, Lease::Absent, Some(&oid)).unwrap();
+
+        let ask = alpha.registry.shared_asks().pop().unwrap();
+        let key = TurnKey::of(&ask);
+        let _ = alpha.plan_jobs(t0);
+        alpha.turns.apply(
+            TurnResult::Occupied {
+                key,
+                ask,
+                oid: oid.clone(),
+                holder: None,
+            },
+            t0,
+        );
+        assert!(alpha.guard("main").is_none());
+
+        alpha.step_turns(t0 + Duration::from_secs(5), 1005);
+        assert!(
+            alpha.guard("main").is_some(),
+            "unresolved observation retries read_claim and reclaims own turn immediately"
+        );
+        assert_ne!(rig.claim_oid("main"), Some(oid));
     }
 }

@@ -3600,10 +3600,42 @@ const CLAIM_LIMIT: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimRef(String);
 
+fn valid_claim_branch(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch == "@"
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+        || branch
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | '?' | '*' | '[' | '\\' | ':') || c.is_control())
+    {
+        return false;
+    }
+    branch.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !std::path::Path::new(part)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+    })
+}
+
 impl ClaimRef {
-    #[must_use]
-    pub fn landing_on(base: &ShortBranch) -> ClaimRef {
-        ClaimRef(format!("{CLAIMS}{base}"))
+    pub fn landing_on(base: &ShortBranch) -> Result<ClaimRef, String> {
+        let name = base.as_str();
+        if !valid_claim_branch(name) {
+            return Err(format!(
+                "{name:?} is not a valid base branch for a shared turn"
+            ));
+        }
+        let full = format!("{CLAIMS}{name}");
+        assert!(full.starts_with(CLAIMS));
+        assert!(!full.contains('\0'));
+        Ok(ClaimRef(full))
     }
 }
 
@@ -3613,6 +3645,16 @@ impl fmt::Display for ClaimRef {
     }
 }
 
+#[must_use]
+pub fn is_claim_race(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("(stale info)")
+        || lower.contains("(fetch first)")
+        || lower.contains("(non-fast-forward)")
+        || lower.contains("(already exists)")
+        || lower.contains("cannot lock ref")
+}
+
 fn claim_oid(ran: Ran, what: &str) -> Result<GitOid, String> {
     let said = ran.answer().map_err(|why| format!("{what}: {why}"))?;
     let said = String::from_utf8_lossy(&said);
@@ -3620,14 +3662,19 @@ fn claim_oid(ran: Ran, what: &str) -> Result<GitOid, String> {
 }
 
 pub fn make_claim(common: &OsDir, message: &str) -> Result<GitOid, String> {
+    assert!(!message.contains('\0'));
     let unrun = |error: io::Error| format!("git could not be run in {common}: {error}");
-    let tree = Git::of(common, "mktree")
+    let mut tree_git = Git::of(common, "mktree");
+    tree_git.configured(&NO_WORKTREE_SIDE_EFFECTS);
+    let tree = tree_git
         .named(std::iter::empty::<&str>())
         .run_reading(LIMIT, Stdio::null())
         .map_err(unrun)?;
     let tree = claim_oid(tree, "git mktree")?;
     let mut git = Git::of(common, "commit-tree");
-    git.written_by_lune().root_commit_args(&tree, message);
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .written_by_lune()
+        .root_commit_args(&tree, message);
     claim_oid(git.run(LIMIT).map_err(unrun)?, "git commit-tree")
 }
 
@@ -3637,13 +3684,18 @@ pub fn claim_at(
     claim: &ClaimRef,
 ) -> Result<Option<GitOid>, String> {
     let name = claim.to_string();
+    assert!(name.starts_with(CLAIMS));
     let mut git = Git::of(common, "ls-remote");
-    git.saying_in_english().arg("--refs");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .arg("--refs");
     let ran = git
         .named([remote.as_str(), name.as_str()])
         .run_alone(CLAIM_LIMIT)
         .map_err(|error| format!("git ls-remote could not be run: {error}"))?;
     let said = remote_answer(ran).map_err(|why| format!("git ls-remote {remote}: {why}"))?;
+    let said_bytes = u64::try_from(said.len()).expect("stdout byte length fits u64");
+    assert!(said_bytes <= program::SAID_MAX);
     let said = String::from_utf8_lossy(&said);
     let of = |line: &str| {
         let (oid, listed) = line.split_once('\t')?;
@@ -3663,6 +3715,7 @@ pub fn read_claim(
     oid: &GitOid,
 ) -> Result<String, String> {
     let name = claim.to_string();
+    assert!(name.starts_with(CLAIMS));
     let mut git = Git::of(common, "fetch");
     git.configured(&NO_WORKTREE_SIDE_EFFECTS)
         .saying_in_english()
@@ -3679,7 +3732,9 @@ pub fn read_claim(
         .map_err(|error| format!("git fetch could not be run: {error}"))?;
     remote_answer(ran).map_err(|why| format!("git fetch {remote}: {why}"))?;
     let mut git = Git::of(common, "cat-file");
-    git.fetching_nothing_lazily().arg("commit");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .fetching_nothing_lazily()
+        .arg("commit");
     let said = git
         .named([oid.as_str()])
         .run(LIMIT)
@@ -3699,6 +3754,7 @@ pub fn swap_claim(
     next: Option<&GitOid>,
 ) -> Result<(), String> {
     let refspec = format!("{}:{claim}", next.map_or("", GitOid::as_str));
+    assert!(!refspec.contains('\0'));
     let mut git = Git::of(common, "push");
     git.configured(&[("color.ui", "false"), ("color.push", "false")])
         .configured(&NO_WORKTREE_SIDE_EFFECTS)

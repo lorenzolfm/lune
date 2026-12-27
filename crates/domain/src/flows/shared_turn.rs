@@ -1,12 +1,91 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use lune_protocol::github::{PullNumber, PullPage};
 
 use super::{
     FLOWS_MAX, FlowPhase, FlowRegistry, FlowRun, LandState, PrSnapshot, PushPlace, PushTurn,
-    same_pull,
+    RebaseResume, WaitTurn, same_pull,
 };
 use crate::projects::WorktreeId;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedRepository {
+    key: String,
+    host_end: usize,
+    owner_end: usize,
+}
+
+impl SharedRepository {
+    pub fn parse(raw: &str) -> Result<SharedRepository, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("shared_turns entry must not be empty".to_owned());
+        }
+        let without_scheme = trimmed.strip_prefix("https://").unwrap_or(trimmed);
+        let without_slash = without_scheme.trim_end_matches('/');
+        let parts: Vec<&str> = without_slash.split('/').collect();
+        let (host, owner, name) = match parts.as_slice() {
+            [owner, name] if !trimmed.starts_with("https://") => ("github.com", *owner, *name),
+            [host, owner, name] => (*host, *owner, *name),
+            _ => {
+                return Err(format!(
+                    "shared_turns entry {raw:?} must be \"owner/repo\" or \"host/owner/repo\""
+                ));
+            }
+        };
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        let page =
+            PullPage::parse(&format!("https://{host}/{owner}/{name}/pull/1")).map_err(|_| {
+                format!("shared_turns entry {raw:?} must be \"owner/repo\" or \"host/owner/repo\"")
+            })?;
+        Ok(SharedRepository::of_page(&page))
+    }
+
+    #[must_use]
+    pub fn of_page(page: &PullPage) -> SharedRepository {
+        let key = page.repository_key();
+        let host_end = key.find('/').expect("repository_key has host/owner/name");
+        let owner_rel = key[host_end + 1..]
+            .find('/')
+            .expect("repository_key has owner/name");
+        let owner_end = host_end + 1 + owner_rel;
+        assert!(host_end > 0);
+        assert!(owner_end > host_end + 1);
+        assert!(owner_end + 1 < key.len());
+        SharedRepository {
+            key,
+            host_end,
+            owner_end,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.key
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.key[..self.host_end]
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.key[self.host_end + 1..self.owner_end]
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.key[self.owner_end + 1..]
+    }
+}
+
+impl fmt::Display for SharedRepository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.key)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnHolder {
@@ -42,7 +121,7 @@ pub enum TurnNeed {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedAsk {
-    pub repository: String,
+    pub repository: SharedRepository,
     pub base: String,
     pub worktree: WorktreeId,
     pub pull: PullPage,
@@ -58,9 +137,9 @@ struct SharedTurn {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SharedLines {
-    repositories: BTreeSet<String>,
+    repositories: BTreeSet<SharedRepository>,
     bases: BTreeMap<WorktreeId, (PullPage, String)>,
-    turns: BTreeMap<String, SharedTurn>,
+    turns: BTreeMap<SharedRepository, SharedTurn>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +150,7 @@ pub enum TurnHeard {
 }
 
 impl FlowRegistry {
-    pub fn share_turns_in(&mut self, repositories: BTreeSet<String>) -> bool {
+    pub fn share_turns_in(&mut self, repositories: BTreeSet<SharedRepository>) -> bool {
         if self.shared.repositories == repositories {
             return false;
         }
@@ -79,17 +158,21 @@ impl FlowRegistry {
             .turns
             .retain(|repository, _| repositories.contains(repository));
         self.shared.repositories = repositories;
+        assert!(self.shared.turns.len() <= self.shared.repositories.len());
         true
     }
 
     #[must_use]
-    pub fn repositories_sharing_turns(&self) -> &BTreeSet<String> {
+    pub fn repositories_sharing_turns(&self) -> &BTreeSet<SharedRepository> {
         &self.shared.repositories
     }
 
     pub(super) fn shares_turn(&self, page: &PullPage) -> bool {
         !self.shared.repositories.is_empty()
-            && self.shared.repositories.contains(&page.repository_key())
+            && self
+                .shared
+                .repositories
+                .contains(&SharedRepository::of_page(page))
     }
 
     #[must_use]
@@ -116,7 +199,7 @@ impl FlowRegistry {
     pub(super) fn holds_shared_turn(&self, worktree: WorktreeId, page: &PullPage) -> bool {
         self.shared
             .turns
-            .get(&page.repository_key())
+            .get(&SharedRepository::of_page(page))
             .is_some_and(|turn| {
                 turn.worktree == worktree
                     && turn.standing == TurnStanding::Held
@@ -147,10 +230,11 @@ impl FlowRegistry {
 
     #[must_use]
     pub fn shared_asks(&self) -> Vec<SharedAsk> {
+        assert!(self.flows.len() <= FLOWS_MAX);
         if self.shared.repositories.is_empty() {
             return Vec::new();
         }
-        let mut asks: BTreeMap<String, (u64, SharedAsk)> = BTreeMap::new();
+        let mut asks: BTreeMap<SharedRepository, (u64, SharedAsk)> = BTreeMap::new();
         for (&worktree, run) in &self.flows {
             let Some(page) = run.own_pull().filter(|page| self.shares_turn(page)) else {
                 continue;
@@ -165,7 +249,7 @@ impl FlowRegistry {
             let Some(base) = self.base_of(worktree, page) else {
                 continue;
             };
-            let repository = page.repository_key();
+            let repository = SharedRepository::of_page(page);
             if asks
                 .get(&repository)
                 .is_some_and(|(first, _)| *first <= place)
@@ -181,6 +265,8 @@ impl FlowRegistry {
             };
             asks.insert(repository, (place, ask));
         }
+        assert!(asks.len() <= self.shared.repositories.len());
+        assert!(asks.len() <= FLOWS_MAX);
         asks.into_values().map(|(_, ask)| ask).collect()
     }
 
@@ -246,13 +332,14 @@ impl FlowRegistry {
             return;
         };
         self.shared.turns.insert(
-            page.repository_key(),
+            SharedRepository::of_page(&page),
             SharedTurn {
                 worktree,
                 base,
                 standing: TurnStanding::Waits(wait),
             },
         );
+        assert!(self.shared.turns.len() <= self.shared.repositories.len());
     }
 
     fn waits_on_a_held_turn(run: &FlowRun) -> bool {
@@ -270,21 +357,45 @@ impl FlowRegistry {
         let Some(run) = self.flows.get_mut(&worktree) else {
             return false;
         };
-        let place = match &run.phase {
+        let next_phase = match &run.phase {
             FlowPhase::Landing(LandState::Pushing {
                 turn: PushTurn::Unasked,
-            }) => PushPlace::Unplaced { since_secs: None },
+            }) => FlowPhase::Landing(LandState::WaitingPush {
+                place: PushPlace::Unplaced { since_secs: None },
+            }),
             FlowPhase::Landing(LandState::Pushing {
-                turn: PushTurn::Placed(ticket),
-            }) => PushPlace::Placed(ticket.clone()),
-            phase => match phase.held_turn() {
-                Some(ticket) => PushPlace::Placed(ticket.clone()),
-                None => return false,
-            },
+                turn: PushTurn::Placed(ticket) | PushTurn::Held(ticket),
+            }) => FlowPhase::Landing(LandState::WaitingPush {
+                place: PushPlace::Placed(ticket.clone()),
+            }),
+            FlowPhase::Landing(LandState::PushingRebase {
+                expected_head,
+                turn,
+            }) => FlowPhase::Landing(LandState::WaitingTurn {
+                resumes: RebaseResume::PushRebase {
+                    expected_head: expected_head.clone(),
+                },
+                turn: turn.clone(),
+            }),
+            FlowPhase::ConfirmingMerge { turn, .. }
+            | FlowPhase::Landing(
+                LandState::WaitingPr {
+                    turn: WaitTurn::Held(turn),
+                    ..
+                }
+                | LandState::StackingBatch { turn, .. }
+                | LandState::WaitingBatchPr { turn, .. }
+                | LandState::MergingBatch { turn, .. }
+                | LandState::Merging { turn, .. },
+            ) => FlowPhase::Landing(LandState::WaitingPush {
+                place: PushPlace::Placed(turn.clone()),
+            }),
+            _ => return false,
         };
         let riders = Self::batch_riders_of_phase(&run.phase);
         run.network_wait = None;
-        run.phase = FlowPhase::Landing(LandState::WaitingPush { place });
+        run.phase = next_phase;
+        assert!(run.awaits_turn());
         run.assert_invariants();
         self.release_batch_riders(worktree, &riders);
         true
@@ -292,7 +403,21 @@ impl FlowRegistry {
 
     pub(super) fn shared_turn_said(&self, run: &FlowRun, ahead_count: usize) -> Option<String> {
         let page = run.own_pull().filter(|page| self.shares_turn(page))?;
-        let turn = self.shared.turns.get(&page.repository_key())?;
+        let repository = SharedRepository::of_page(page);
+        let turn = self.shared.turns.get(&repository)?;
+        let active_holder = self
+            .flows
+            .get(&turn.worktree)
+            .is_some_and(|holder| holder.awaits_turn() || holder.phase.held_turn().is_some());
+        if !active_holder {
+            return None;
+        }
+        if ahead_count == 0
+            && (turn.worktree != run.worktree
+                || self.base_of(run.worktree, page) != Some(turn.base.as_str()))
+        {
+            return None;
+        }
         match &turn.standing {
             TurnStanding::Held | TurnStanding::Waits(TurnWait::Asked) => None,
             TurnStanding::Waits(TurnWait::Unreached(why)) => {

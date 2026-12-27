@@ -5,10 +5,9 @@ use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, Effort, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
     FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
     REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills, STAGE_SKILLS_MAX, STAGES_MAX,
-    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName, StageKind, StageSpec, StepIdle,
-    StepTimeout, default_review_skills, default_skill_label,
+    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SharedRepository, SkillName, StageKind,
+    StageSpec, StepIdle, StepTimeout, default_review_skills, default_skill_label,
 };
-use lune_protocol::github::PullPage;
 use serde::Deserialize;
 use toml::Value;
 
@@ -75,13 +74,13 @@ impl Default for ReviewConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadedSharedTurns {
-    Resolved(BTreeSet<String>),
+    Resolved(BTreeSet<SharedRepository>),
     Fallback,
 }
 
 impl LoadedSharedTurns {
     #[must_use]
-    pub fn effective(&self) -> BTreeSet<String> {
+    pub fn effective(&self) -> BTreeSet<SharedRepository> {
         match self {
             LoadedSharedTurns::Resolved(repos) => repos.clone(),
             LoadedSharedTurns::Fallback => BTreeSet::new(),
@@ -89,7 +88,7 @@ impl LoadedSharedTurns {
     }
 
     #[must_use]
-    pub fn or_keep(&self, previous: &BTreeSet<String>) -> BTreeSet<String> {
+    pub fn or_keep(&self, previous: &BTreeSet<SharedRepository>) -> BTreeSet<SharedRepository> {
         match self {
             LoadedSharedTurns::Resolved(repos) => repos.clone(),
             LoadedSharedTurns::Fallback => previous.clone(),
@@ -324,7 +323,7 @@ fn parse_slots(value: &Value) -> Result<FlowSlots, String> {
     FlowSlots::of(machine, project)
 }
 
-fn parse_landing_shared_turns(value: &Value) -> Result<BTreeSet<String>, String> {
+fn parse_landing_shared_turns(value: &Value) -> Result<BTreeSet<SharedRepository>, String> {
     let table = value
         .as_table()
         .ok_or_else(|| "must be a table".to_owned())?;
@@ -351,34 +350,10 @@ fn parse_landing_shared_turns(value: &Value) -> Result<BTreeSet<String>, String>
         let entry = item
             .as_str()
             .ok_or_else(|| "shared_turns entries must be strings".to_owned())?;
-        repositories.insert(parse_shared_turn_repository(entry)?);
+        repositories.insert(SharedRepository::parse(entry)?);
     }
     assert!(repositories.len() <= SHARED_TURNS_REPOS_MAX);
     Ok(repositories)
-}
-
-fn parse_shared_turn_repository(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("shared_turns entry must not be empty".to_owned());
-    }
-    let without_scheme = trimmed.strip_prefix("https://").unwrap_or(trimmed);
-    let without_slash = without_scheme.trim_end_matches('/');
-    let parts: Vec<&str> = without_slash.split('/').collect();
-    let (host, owner, name) = match parts.as_slice() {
-        [owner, name] if !trimmed.starts_with("https://") => ("github.com", *owner, *name),
-        [host, owner, name] => (*host, *owner, *name),
-        _ => {
-            return Err(format!(
-                "shared_turns entry {raw:?} must be \"owner/repo\" or \"host/owner/repo\""
-            ));
-        }
-    };
-    let name = name.strip_suffix(".git").unwrap_or(name);
-    let page = PullPage::parse(&format!("https://{host}/{owner}/{name}/pull/1")).map_err(|_| {
-        format!("shared_turns entry {raw:?} must be \"owner/repo\" or \"host/owner/repo\"")
-    })?;
-    Ok(page.repository_key())
 }
 
 fn parse_review_config(value: &Value) -> Result<ReviewConfig, String> {
@@ -1013,9 +988,9 @@ shared_turns = [
         assert_eq!(
             loaded.shared_turns,
             LoadedSharedTurns::Resolved(BTreeSet::from([
-                "github.com/lorenzolfm/lune".to_owned(),
-                "github.com/acme/widget".to_owned(),
-                "git.example.com/team/app".to_owned(),
+                SharedRepository::parse("github.com/lorenzolfm/lune").unwrap(),
+                SharedRepository::parse("github.com/acme/widget").unwrap(),
+                SharedRepository::parse("git.example.com/team/app").unwrap(),
             ]))
         );
 

@@ -31,10 +31,10 @@ use lune_domain::flows::{
     Handoff, HarnessSwitch, LandHold, LandHoldChange, LateView, MergeMethod, MergeOutcome, MoveTo,
     PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed,
     RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
-    ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember,
-    StartGate, StartTerms, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid,
-    StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, TurnHeard, TurnNeed, TurnStanding,
-    TurnWait, UnattendedStage, review_stages_for, step_and_skill,
+    ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, SharedRepository, ShipReviewSkills,
+    StackedMember, StartGate, StartTerms, StepFailure, StepLimits, StepLimitsUpdate,
+    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, TurnHeard,
+    TurnNeed, TurnStanding, TurnWait, UnattendedStage, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -532,7 +532,7 @@ enum ActionGuard {
     NotNeeded,
     MustConfirm(shared_turn::TurnGuard),
     Refused(TurnWait),
-    CheckLocalRepo(BTreeSet<String>),
+    CheckLocalRepo(BTreeSet<SharedRepository>),
 }
 
 impl ActionGuard {
@@ -541,13 +541,14 @@ impl ActionGuard {
             ActionGuard::NotNeeded => Ok(()),
             ActionGuard::MustConfirm(guard) => guard.confirm(),
             ActionGuard::Refused(wait) => Err(wait.clone()),
-            ActionGuard::CheckLocalRepo(shared) => {
-                if dir.is_some_and(|dir| ops::matches_shared_repository(dir, shared)) {
-                    Err(TurnWait::Asked)
-                } else {
-                    Ok(())
-                }
-            }
+            ActionGuard::CheckLocalRepo(shared) => match dir {
+                None => Ok(()),
+                Some(dir) => match ops::matches_shared_repository(dir, shared) {
+                    Ok(true) => Err(TurnWait::Asked),
+                    Ok(false) => Ok(()),
+                    Err(why) => Err(TurnWait::Unreached(why)),
+                },
+            },
         }
     }
 }
@@ -830,7 +831,9 @@ impl Actor {
     ) -> Actor {
         registry.set_slots(config.loaded.slots.effective());
         registry.share_turns_in(config.loaded.shared_turns.effective());
-        let ship_logs = ShipLogs::in_state(store.state_dir());
+        let state_dir = store.state_dir();
+        let ship_logs = ShipLogs::in_state(state_dir.clone());
+        let shared_turns = shared_turn::SharedTurns::local_in(state_dir.as_deref());
         Actor {
             registry: Tracked::of(registry),
             store,
@@ -845,7 +848,7 @@ impl Actor {
             active_review_cycles: BTreeMap::new(),
             pending_watch_notices: Vec::new(),
             cleaning: cleanup::Cleanups::default(),
-            shared_turns: shared_turn::SharedTurns::local(),
+            shared_turns,
             worktrees: Tracked::default(),
             generations: Tracked::default(),
             generation_cells: BTreeMap::new(),
@@ -2025,6 +2028,7 @@ impl Actor {
         }
         if shared != previous_shared {
             self.registry.change().share_turns_in(shared);
+            self.last_pr_poll.clear();
         }
     }
 
@@ -2056,7 +2060,7 @@ impl Actor {
                 let Some((page, base)) = self.registry.shared_base(worktree) else {
                     return ActionGuard::Refused(TurnWait::Asked);
                 };
-                let repository = page.repository_key();
+                let repository = SharedRepository::of_page(&page);
                 match self.shared_turns.guard_for(worktree, &repository, &base) {
                     Some(guard) => ActionGuard::MustConfirm(guard),
                     None => ActionGuard::Refused(self.shared_turns.wait_for(&repository, &base)),
@@ -2096,7 +2100,7 @@ impl Actor {
     ) {
         let key = job.key().clone();
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            self.shared_turns.cancel_in_flight(&key);
+            self.shared_turns.cancel_in_flight(&key, Instant::now());
             return;
         };
         let worktree = job
@@ -2104,24 +2108,27 @@ impl Actor {
             .unwrap_or_else(|| WorktreeId::of(1).expect("1 is a valid WorktreeId"));
         let generation = NonZeroU64::MIN;
         let tx = worker_tx.clone();
+        let panic_key = key.clone();
         let spawned = thread::Builder::new()
             .name("flow-shared-turn".to_owned())
             .spawn(move || {
-                let result = panics::contained(|| job.run(Instant::now(), unix_now_secs()));
-                if let Ok(turn_result) = result {
-                    let _ = tx.send(WorkerDone {
-                        worktree,
-                        generation,
-                        report: WorkerReport::SharedTurn(turn_result),
-                        slot: Some(slot),
-                    });
+                let turn_result = if let Ok(turn_result) =
+                    panics::contained(|| job.run(Instant::now(), unix_now_secs()))
+                {
+                    turn_result
                 } else {
                     log::say("flow shared turn worker panicked");
-                    drop(slot);
-                }
+                    shared_turn::TurnResult::Panicked { key: panic_key }
+                };
+                let _ = tx.send(WorkerDone {
+                    worktree,
+                    generation,
+                    report: WorkerReport::SharedTurn(turn_result),
+                    slot: Some(slot),
+                });
             });
         if let Err(error) = spawned {
-            self.shared_turns.cancel_in_flight(&key);
+            self.shared_turns.cancel_in_flight(&key, Instant::now());
             log::say(&format!("flow shared turn worker could not start: {error}"));
         }
     }
@@ -4759,11 +4766,13 @@ impl Actor {
                                 });
                             }
                         };
-                        if let Err(wait) = guard.check(Some(&dir)) {
-                            return Ok(FlowEvent::LandingTurnLost(wait));
-                        }
+                        let mut lost_turn = None;
                         let mut result = ops::retried_while_transient(
                             || {
+                                if let Err(wait) = guard.check(Some(&dir)) {
+                                    lost_turn = Some(wait);
+                                    return Err("shared landing turn lost before push".to_owned());
+                                }
                                 ops::push_if_ahead_replacing(
                                     &dir,
                                     replacing.as_ref(),
@@ -4772,6 +4781,9 @@ impl Actor {
                             },
                             thread::sleep,
                         );
+                        if let Some(wait) = lost_turn {
+                            return Ok(FlowEvent::LandingTurnLost(wait));
+                        }
                         if result.is_ok()
                             && let Some(repo) = github::local_repository(&dir)
                         {
@@ -4816,12 +4828,16 @@ impl Actor {
                     WorkerReport::Operation,
                     worker_tx,
                     move || {
-                        if let Err(wait) = guard.check(dir.as_ref().ok()) {
-                            return FlowEvent::LandingTurnLost(wait);
-                        }
+                        let mut lost_turn = None;
                         let result = dir.and_then(|dir| {
                             let pushed = ops::retried_while_transient(
                                 || {
+                                    if let Err(wait) = guard.check(Some(&dir)) {
+                                        lost_turn = Some(wait);
+                                        return Err(
+                                            "shared landing turn lost before lease push".to_owned()
+                                        );
+                                    }
                                     ops::push_force_with_lease_replacing(
                                         &dir,
                                         &expected_head,
@@ -4838,6 +4854,9 @@ impl Actor {
                             }
                             pushed
                         });
+                        if let Some(wait) = lost_turn {
+                            return FlowEvent::LandingTurnLost(wait);
+                        }
                         FlowEvent::LeasePushFinished {
                             result,
                             now_secs: unix_now_secs(),
@@ -13642,7 +13661,7 @@ mod tests {
         h.actor.load_config();
         assert_eq!(
             h.actor.registry.repositories_sharing_turns(),
-            &BTreeSet::from(["github.com/acme/widget".to_owned()])
+            &BTreeSet::from([SharedRepository::parse("github.com/acme/widget").unwrap()])
         );
 
         let repo_root = h.folder.path().join("bare-test");
@@ -13654,6 +13673,24 @@ mod tests {
         run_git(
             &repo_root,
             &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+        );
+        let bare_url = format!("file://{}", bare.display());
+        run_git(
+            &clone,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/acme/widget",
+            ],
+        );
+        run_git(
+            &clone,
+            &[
+                "config",
+                &format!("url.{bare_url}.insteadOf"),
+                "https://github.com/acme/widget",
+            ],
         );
         fs::write(clone.join("f.txt"), "base\n").unwrap();
         run_git(&clone, &["add", "f.txt"]);
@@ -13754,7 +13791,8 @@ mod tests {
         );
         let other_oid = crate::git::make_claim(&common_dir, &other_note).unwrap();
         let claim_ref =
-            crate::git::ClaimRef::landing_on(&crate::git::ShortBranch::parse("main").unwrap());
+            crate::git::ClaimRef::landing_on(&crate::git::ShortBranch::parse("main").unwrap())
+                .unwrap();
         let remote = crate::git::RemoteName::parse("origin").unwrap();
         let current_oid = crate::git::claim_at(&common_dir, &remote, &claim_ref)
             .unwrap()
@@ -13824,6 +13862,20 @@ mod tests {
                 if holder.machine == "beta"
         ));
 
+        let broken_repo = h.folder.path().join("broken-git");
+        fs::create_dir_all(&broken_repo).unwrap();
+        run_git(&broken_repo, &["init", "-q", "-b", "main"]);
+        fs::write(broken_repo.join(".git/config"), "[remote \"origin\"\n").unwrap();
+        let broken_dir = Dir::parse(broken_repo.to_str().unwrap()).unwrap();
+        let check_local = ActionGuard::CheckLocalRepo(BTreeSet::from([SharedRepository::parse(
+            "github.com/acme/widget",
+        )
+        .unwrap()]));
+        assert!(matches!(
+            check_local.check(Some(&broken_dir)),
+            Err(TurnWait::Unreached(_))
+        ));
+
         let broken = h.folder.path().join("config.toml.broken");
         fs::write(&broken, "[landing]\nshared_turns = 123\n").unwrap();
         fs::set_permissions(&broken, fs::Permissions::from_mode(0o600)).unwrap();
@@ -13831,7 +13883,7 @@ mod tests {
         h.actor.reload_config_if_changed();
         assert_eq!(
             h.actor.registry.repositories_sharing_turns(),
-            &BTreeSet::from(["github.com/acme/widget".to_owned()])
+            &BTreeSet::from([SharedRepository::parse("github.com/acme/widget").unwrap()])
         );
     }
 }
