@@ -16,7 +16,7 @@ use super::{Command, tag, tagged};
 use crate::config_file::{self, ConfigStamp};
 use crate::log;
 use crate::mcp::{EphemeralFile, McpRegistry, ProjectName};
-use crate::mux::own::server::{MuxInstance, Terminals};
+use crate::mux::own::server::{ListedTags, MuxInstance, Terminals};
 use crate::mux::{Failure, Runs};
 use crate::shells::Shell;
 
@@ -134,7 +134,7 @@ pub enum Answer {
     Shut(ShutCall, Closed),
     Reaped(ReapCall, Result<(), String>),
     Slept(SleepCall, Slept),
-    Tags(TagsCall, Result<Vec<(Tag, TerminalKey)>, String>),
+    Tags(TagsCall, Result<ListedTags, String>),
 }
 
 pub enum Slept {
@@ -634,7 +634,7 @@ fn answer(id: CallId, call: Call, mcp_cache: &mut McpCache) -> Answer {
             Answer::Slept(SleepCall(id), slept)
         }
         Call::Tags => {
-            let tags = Terminals.tags().map_err(|failure| failure.to_string());
+            let tags = Terminals::tags_with_mux().map_err(|failure| failure.to_string());
             Answer::Tags(TagsCall(id), tags)
         }
     }

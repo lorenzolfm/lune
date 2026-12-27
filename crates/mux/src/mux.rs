@@ -215,10 +215,14 @@ impl Mux {
 
     fn unreserve_terminal(&self, terminal: TerminalId) {
         let mut model = self.model.write();
+        let placed_before = model.placed_up_to();
         if model.unreserve(terminal) {
             self.publish_ended(Ending::Emptied);
-        } else if model.ended_state().is_none() {
-            self.publish_placed_up_to(model.placed_up_to());
+        } else if let (Some(before), Some(after)) = (placed_before, model.placed_up_to()) {
+            assert!(before <= after, "placed_up_to watermark never decreases");
+            if after != before {
+                self.publish_placed_up_to(after);
+            }
         }
     }
 
@@ -233,6 +237,7 @@ impl Mux {
     ) -> T {
         let mut model = self.model.write();
         let was_bounded = model.is_bounded();
+        let placed_before = model.placed_up_to();
         let (answer, changed) = change(&mut model);
         if changed {
             let viewer_updates = model.settle();
@@ -241,8 +246,11 @@ impl Mux {
                 "a change to terminal {terminal} moves no viewer count"
             );
             self.publish_terminal(&model, terminal, was_bounded);
-        } else if model.ended_state().is_none() {
-            self.publish_placed_up_to(model.placed_up_to());
+        } else if let (Some(before), Some(after)) = (placed_before, model.placed_up_to()) {
+            assert!(before <= after, "placed_up_to watermark never decreases");
+            if after != before {
+                self.publish_placed_up_to(after);
+            }
         }
         assert!(
             model.is_settled(),
@@ -270,9 +278,15 @@ impl Mux {
         } else if was_bounded || model.is_bounded() {
             self.publish_listed(model.listed());
         } else if let Some(entry) = model.terminal_said(terminal) {
-            self.publish_upsert(terminal, entry, model.placed_up_to());
+            let placed_up_to = model
+                .placed_up_to()
+                .expect("a non-ended model has a placed_up_to watermark");
+            self.publish_upsert(terminal, entry, placed_up_to);
         } else {
-            self.publish_remove(terminal, model.placed_up_to());
+            let placed_up_to = model
+                .placed_up_to()
+                .expect("a non-ended model has a placed_up_to watermark");
+            self.publish_remove(terminal, placed_up_to);
         }
     }
 
@@ -282,6 +296,12 @@ impl Mux {
 
     fn publish_listed(&self, listed: Listed) {
         self.listing.send_if_modified(|said| {
+            if let (Listed::Holds(current), Listed::Holds(next)) = (&*said, &listed) {
+                assert!(
+                    current.placed_up_to <= next.placed_up_to,
+                    "placed_up_to watermark never decreases"
+                );
+            }
             let modified = *said != listed;
             *said = listed;
             modified
@@ -1186,10 +1206,10 @@ mod model {
             }
         }
 
-        pub(super) fn placed_up_to(&self) -> u32 {
+        pub(super) fn placed_up_to(&self) -> Option<u32> {
             match self {
-                Model::Holds(holding) => holding.terminals.placed_up_to(),
-                Model::Ended(_) => 0,
+                Model::Holds(holding) => Some(holding.terminals.placed_up_to()),
+                Model::Ended(_) => None,
             }
         }
 
@@ -1625,8 +1645,19 @@ mod model {
             let Some(placed) = self.placed else {
                 return 0;
             };
+            assert!(
+                self.last.is_some_and(|last| placed <= last),
+                "placed watermark never exceeds the highest issued terminal id"
+            );
             match self.slots.lowest_starting() {
-                Some(starting) => placed.said().min(starting.said() - 1),
+                Some(starting) => {
+                    let watermark = placed.said().min(starting.said() - 1);
+                    assert!(
+                        watermark < starting.said(),
+                        "placed_up_to watermark stays strictly below any starting slot"
+                    );
+                    watermark
+                }
                 None => placed.said(),
             }
         }
