@@ -149,6 +149,7 @@ pub struct ChangedRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct GridDelta {
+    pub scroll_by: i32,
     pub rows: Vec<ChangedRow>,
     pub cursor: Option<Cursor>,
     pub scrolled_back: u32,
@@ -570,7 +571,7 @@ fn shown_size(grid: &Grid) -> Size {
 enum Pending {
     None,
     Whole,
-    Changed { dirty: Vec<bool> },
+    Changed { scroll_by: i32, dirty: Vec<bool> },
 }
 
 struct Shown {
@@ -660,9 +661,12 @@ impl Painter {
                         for (at, row) in painted {
                             shown.grid.rows[at] = row;
                         }
-                        shown.pending = Pending::Changed { dirty: changed };
+                        shown.pending = Pending::Changed {
+                            scroll_by: 0,
+                            dirty: changed,
+                        };
                     }
-                    Pending::Changed { dirty } => {
+                    Pending::Changed { dirty, .. } => {
                         assert_eq!(dirty.len(), shown.grid.rows.len());
                         for (at, row) in painted {
                             shown.grid.rows[at] = row;
@@ -687,15 +691,47 @@ impl Painter {
                 };
                 let shift =
                     RowShift::within(by, size.rows.cells()).map_err(|error| error.to_string())?;
-                let ChangedRows { painted, .. } = changed_rows(rows, size)?;
+                let ChangedRows {
+                    dirty: changed,
+                    painted,
+                } = changed_rows(rows, size)?;
                 shift
                     .said_by(painted.iter().map(|(at, _)| *at), usize::from(height))
                     .map_err(|error| error.to_string())?;
                 shift.rotate(&mut shown.grid.rows);
-                for (at, row) in painted {
-                    shown.grid.rows[at] = row;
+                match &mut shown.pending {
+                    Pending::Whole => {
+                        for (at, row) in painted {
+                            shown.grid.rows[at] = row;
+                        }
+                    }
+                    Pending::None => {
+                        for (at, row) in painted {
+                            shown.grid.rows[at] = row;
+                        }
+                        shown.pending = Pending::Changed {
+                            scroll_by: shift.by(),
+                            dirty: changed,
+                        };
+                    }
+                    Pending::Changed { scroll_by, dirty } => {
+                        let combined = *scroll_by + shift.by();
+                        if combined.unsigned_abs() >= u32::from(height) {
+                            for (at, row) in painted {
+                                shown.grid.rows[at] = row;
+                            }
+                            shown.pending = Pending::Whole;
+                        } else {
+                            assert_eq!(dirty.len(), shown.grid.rows.len());
+                            *scroll_by = combined;
+                            shift.rotate(dirty);
+                            for (at, row) in painted {
+                                shown.grid.rows[at] = row;
+                                dirty[at] = true;
+                            }
+                        }
+                    }
                 }
-                shown.pending = Pending::Whole;
                 (
                     shown.grid.cursor,
                     shown.grid.scrolled_back,
@@ -963,8 +999,12 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
             Pending::Whole => Some(Framed::Shown {
                 grid: shown.grid.clone(),
             }),
-            Pending::Changed { dirty } => {
+            Pending::Changed { scroll_by, dirty } => {
                 assert_eq!(dirty.len(), shown.grid.rows.len());
+                assert!(
+                    usize::try_from(scroll_by.unsigned_abs())
+                        .is_ok_and(|shift| shift < shown.grid.rows.len())
+                );
                 assert!(shown.grid.scrolled_back <= shown.grid.scrollback);
                 let dirty_count = dirty.iter().filter(|is_dirty| **is_dirty).count();
                 let mut rows = Vec::with_capacity(dirty_count);
@@ -981,6 +1021,7 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
                 assert_eq!(rows.len(), dirty_count);
                 Some(Framed::Changed {
                     delta: GridDelta {
+                        scroll_by,
                         rows,
                         cursor: shown.grid.cursor,
                         scrolled_back: shown.grid.scrolled_back,
@@ -2167,22 +2208,29 @@ mod tests {
         };
 
         shown(&tell_seen, &painter, scrolled_frame(1, vec![(3, r("e"))])).unwrap();
-        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
-            panic!("scrolled frame emits Framed::Shown");
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("scrolled frame emits Framed::Changed");
         };
-        let texts: Vec<&str> = grid.rows.iter().map(|row| row.text.as_str()).collect();
-        assert_eq!(texts, vec!["b", "c", "d", "e"]);
-        assert_eq!((grid.scrolled_back, grid.scrollback), (0, 12));
+        assert_eq!(delta.scroll_by, 1);
+        assert_eq!(delta.rows.len(), 1);
+        assert_eq!(delta.rows[0].index, 3);
+        assert_eq!(delta.rows[0].row.text, "e");
+        assert_eq!((delta.scrolled_back, delta.scrollback), (0, 12));
 
         let mut down = scrolled_frame(-2, vec![(0, r("x")), (1, r("y"))]);
         down.scrolled_back = 2;
         shown(&tell_seen, &painter, down).unwrap();
-        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
-            panic!("downward scrolled frame emits Framed::Shown");
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("downward scrolled frame emits Framed::Changed");
         };
-        let texts: Vec<&str> = grid.rows.iter().map(|row| row.text.as_str()).collect();
-        assert_eq!(texts, vec!["x", "y", "b", "c"]);
-        assert_eq!((grid.scrolled_back, grid.scrollback), (2, 12));
+        assert_eq!(delta.scroll_by, -2);
+        let changed_rows: Vec<(u16, &str)> = delta
+            .rows
+            .iter()
+            .map(|row| (row.index, row.row.text.as_str()))
+            .collect();
+        assert_eq!(changed_rows, vec![(0, "x"), (1, "y")]);
+        assert_eq!((delta.scrolled_back, delta.scrollback), (2, 12));
 
         shown(&tell_seen, &painter, changed(3, 4, vec![(0, r("k"))])).unwrap();
         assert_eq!(
@@ -2218,9 +2266,256 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("failed Scrolled must leave prior pending delta intact");
         };
+        assert_eq!(delta.scroll_by, 0);
         assert_eq!(delta.rows.len(), 1);
         assert_eq!(delta.rows[0].index, 0);
         assert_eq!(delta.rows[0].row.text, "k");
+    }
+
+    fn apply_delta(grid: &mut Grid, delta: GridDelta) {
+        if delta.scroll_by > 0 {
+            let shift = usize::try_from(delta.scroll_by).unwrap();
+            assert!(shift < grid.rows.len());
+            for index in 0..(grid.rows.len() - shift) {
+                grid.rows[index] = grid.rows[index + shift].clone();
+            }
+        } else if delta.scroll_by < 0 {
+            let shift = usize::try_from(-delta.scroll_by).unwrap();
+            assert!(shift < grid.rows.len());
+            for index in (shift..grid.rows.len()).rev() {
+                grid.rows[index] = grid.rows[index - shift].clone();
+            }
+        }
+        for changed in delta.rows {
+            grid.rows[usize::from(changed.index)] = changed.row;
+        }
+        grid.cursor = delta.cursor;
+        grid.scrolled_back = delta.scrolled_back;
+        grid.scrollback = delta.scrollback;
+    }
+
+    fn scrolled(cols: u32, rows: u32, by: i32, updates: Vec<(u32, mux::Line)>) -> mux::Frame {
+        mux::Frame {
+            terminal: Some(key_of()),
+            size: Some(mux::Size {
+                columns: cols,
+                rows,
+            }),
+            rows: Some(mux::frame::Rows::Scrolled(mux::Scrolled {
+                by,
+                rows: updates
+                    .into_iter()
+                    .map(|(index, row_line)| mux::Row {
+                        index,
+                        line: Some(row_line),
+                    })
+                    .collect(),
+            })),
+            cursor: None,
+            clusters: true,
+            mouse_tracking: false,
+            scrolled_back: 0,
+            scrollback: 20,
+        }
+    }
+
+    #[test]
+    fn coalesced_scrolls_and_mixed_frames_preserve_grid_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let r = |ch: &str| line(vec![narrow(ch), blank(), blank()]);
+        let row_texts =
+            |grid: &Grid| -> Vec<String> { grid.rows.iter().map(|row| row.text.clone()).collect() };
+
+        shown(
+            &tell_seen,
+            &painter,
+            whole(3, vec![r("a"), r("b"), r("c"), r("d")]),
+        )
+        .unwrap();
+        shown(&tell_seen, &painter, scrolled(3, 4, 1, vec![(3, r("e"))])).unwrap();
+        let Framed::Shown { grid: mut client } = runtime.block_on(view.next()) else {
+            panic!("unread Whole followed by Scrolled must stay Framed::Shown");
+        };
+        assert_eq!(row_texts(&client), vec!["b", "c", "d", "e"]);
+
+        shown(&tell_seen, &painter, scrolled(3, 4, 1, vec![(3, r("f"))])).unwrap();
+        shown(&tell_seen, &painter, scrolled(3, 4, 1, vec![(3, r("g"))])).unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("two coalesced single-row scrolls must emit Framed::Changed");
+        };
+        assert_eq!(delta.scroll_by, 2);
+        let pairs: Vec<(u16, String)> = delta
+            .rows
+            .iter()
+            .map(|changed| (changed.index, changed.row.text.clone()))
+            .collect();
+        assert_eq!(pairs, vec![(2, "f".to_owned()), (3, "g".to_owned())]);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["d", "e", "f", "g"]);
+
+        shown(&tell_seen, &painter, changed(3, 4, vec![(1, r("E"))])).unwrap();
+        shown(&tell_seen, &painter, scrolled(3, 4, 1, vec![(3, r("h"))])).unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("Changed followed by Scrolled must coalesce into Framed::Changed");
+        };
+        assert_eq!(delta.scroll_by, 1);
+        let pairs: Vec<(u16, String)> = delta
+            .rows
+            .iter()
+            .map(|changed| (changed.index, changed.row.text.clone()))
+            .collect();
+        assert_eq!(pairs, vec![(0, "E".to_owned()), (3, "h".to_owned())]);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["E", "f", "g", "h"]);
+
+        shown(&tell_seen, &painter, scrolled(3, 4, -1, vec![(0, r("D"))])).unwrap();
+        shown(&tell_seen, &painter, changed(3, 4, vec![(2, r("F"))])).unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("Scrolled followed by Changed must coalesce into Framed::Changed");
+        };
+        assert_eq!(delta.scroll_by, -1);
+        let pairs: Vec<(u16, String)> = delta
+            .rows
+            .iter()
+            .map(|changed| (changed.index, changed.row.text.clone()))
+            .collect();
+        assert_eq!(pairs, vec![(0, "D".to_owned()), (2, "F".to_owned())]);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["D", "E", "F", "g"]);
+    }
+
+    #[test]
+    fn opposite_direction_scrolls_coalesce_to_net_shift() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let r = |ch: &str| line(vec![narrow(ch), blank(), blank()]);
+        let row_texts =
+            |grid: &Grid| -> Vec<String> { grid.rows.iter().map(|row| row.text.clone()).collect() };
+
+        shown(
+            &tell_seen,
+            &painter,
+            whole(3, vec![r("a"), r("b"), r("c"), r("d")]),
+        )
+        .unwrap();
+        let Framed::Shown { grid: mut client } = runtime.block_on(view.next()) else {
+            panic!("initial whole frame");
+        };
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(2, r("e")), (3, r("f"))]),
+        )
+        .unwrap();
+        shown(&tell_seen, &painter, scrolled(3, 4, -1, vec![(0, r("x"))])).unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("opposite-direction scrolls with positive net shift must emit Framed::Changed");
+        };
+        assert_eq!(delta.scroll_by, 1);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["x", "c", "d", "e"]);
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(2, r("m")), (3, r("n"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, -2, vec![(0, r("p")), (1, r("q"))]),
+        )
+        .unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("opposite-direction scrolls cancelling to zero must emit Framed::Changed");
+        };
+        assert_eq!(delta.scroll_by, 0);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["p", "q", "d", "e"]);
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(2, r("r")), (3, r("s"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, -3, vec![(0, r("u")), (1, r("v")), (2, r("w"))]),
+        )
+        .unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("opposite-direction scrolls with negative net shift must emit Framed::Changed");
+        };
+        assert_eq!(delta.scroll_by, -1);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["u", "v", "w", "d"]);
+    }
+
+    #[test]
+    fn coalesced_scroll_reaching_or_exceeding_height_promotes_to_shown() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let r = |ch: &str| line(vec![narrow(ch), blank(), blank()]);
+        let row_texts =
+            |grid: &Grid| -> Vec<String> { grid.rows.iter().map(|row| row.text.clone()).collect() };
+
+        shown(
+            &tell_seen,
+            &painter,
+            whole(3, vec![r("a"), r("b"), r("c"), r("d")]),
+        )
+        .unwrap();
+        let Framed::Shown { .. } = runtime.block_on(view.next()) else {
+            panic!("initial whole frame");
+        };
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(2, r("e")), (3, r("f"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(2, r("g")), (3, r("h"))]),
+        )
+        .unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("coalesced upward scroll reaching height must promote to Framed::Shown");
+        };
+        assert_eq!(row_texts(&grid), vec!["e", "f", "g", "h"]);
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, -2, vec![(0, r("w")), (1, r("x"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, -3, vec![(0, r("p")), (1, r("q")), (2, r("r"))]),
+        )
+        .unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("coalesced downward scroll exceeding height must promote to Framed::Shown");
+        };
+        assert_eq!(row_texts(&grid), vec!["p", "q", "r", "w"]);
     }
 
     #[test]
@@ -2489,5 +2784,90 @@ mod tests {
         }
         assert_eq!(multi_rows, iterations * 10);
         assert!(multi_bytes > single_bytes);
+    }
+
+    #[test]
+    fn scrolled_delta_harness_100x200_marshals_only_revealed_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let rows: u16 = 100;
+        let cols: u16 = 200;
+        let initial_lines: Vec<mux::Line> = (0..usize::from(rows))
+            .map(|i| bench_line(usize::from(cols), i))
+            .collect();
+        shown(&tell_seen, &painter, whole(u32::from(cols), initial_lines)).unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("initial frame must be Framed::Shown");
+        };
+        let whole_grid_bytes: usize = grid.rows.iter().map(row_bytes).sum();
+        assert_eq!(grid.rows.len(), usize::from(rows));
+
+        let iterations: usize = 1000;
+        let rows_u32 = u32::from(rows);
+        let cols_u32 = u32::from(cols);
+
+        let single_scroll_frames: Vec<mux::Frame> = (0..iterations)
+            .map(|i| {
+                scrolled(
+                    cols_u32,
+                    rows_u32,
+                    1,
+                    vec![(rows_u32 - 1, bench_line(usize::from(cols), i))],
+                )
+            })
+            .collect();
+        let mut single_rows = 0usize;
+        let mut single_bytes = 0usize;
+        for frame in single_scroll_frames {
+            shown(&tell_seen, &painter, frame).unwrap();
+            let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+                panic!("single-row scroll must emit Framed::Changed");
+            };
+            assert_eq!(delta.scroll_by, 1);
+            single_rows += delta.rows.len();
+            single_bytes += delta
+                .rows
+                .iter()
+                .map(|changed| row_bytes(&changed.row))
+                .sum::<usize>();
+        }
+        assert_eq!(single_rows, iterations);
+        assert!(single_bytes > 0);
+        assert!(single_bytes * 50 < whole_grid_bytes * iterations);
+
+        let multi_scroll_frames: Vec<mux::Frame> = (0..iterations)
+            .map(|i| {
+                let updates = (0..5u32)
+                    .map(|k| {
+                        (
+                            k,
+                            bench_line(usize::from(cols), i + usize::try_from(k).unwrap()),
+                        )
+                    })
+                    .collect();
+                scrolled(cols_u32, rows_u32, -5, updates)
+            })
+            .collect();
+        let mut multi_rows = 0usize;
+        let mut multi_bytes = 0usize;
+        for frame in multi_scroll_frames {
+            shown(&tell_seen, &painter, frame).unwrap();
+            let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+                panic!("5-row scroll must emit Framed::Changed");
+            };
+            assert_eq!(delta.scroll_by, -5);
+            multi_rows += delta.rows.len();
+            multi_bytes += delta
+                .rows
+                .iter()
+                .map(|changed| row_bytes(&changed.row))
+                .sum::<usize>();
+        }
+        assert_eq!(multi_rows, iterations * 5);
+        assert!(multi_bytes > single_bytes);
+        assert!(multi_bytes * 10 < whole_grid_bytes * iterations);
     }
 }

@@ -26,6 +26,19 @@ extension TerminalGrid {
                 cursor.column < width,
                 "delta cursor column out of bounds")
         }
+        if delta.scrollBy > 0 {
+            let shift = Int(delta.scrollBy)
+            precondition(shift < rows.count, "delta scrollBy out of bounds")
+            for index in 0..<(rows.count - shift) {
+                rows[index] = rows[index + shift]
+            }
+        } else if delta.scrollBy < 0 {
+            let shift = -Int(delta.scrollBy)
+            precondition(shift < rows.count, "delta scrollBy out of bounds")
+            for index in stride(from: rows.count - 1, through: shift, by: -1) {
+                rows[index] = rows[index - shift]
+            }
+        }
         for changed in delta.rows {
             let index = Int(changed.index)
             precondition(
