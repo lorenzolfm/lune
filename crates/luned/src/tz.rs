@@ -15,6 +15,13 @@ const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: i64 = 24 * SECONDS_PER_HOUR;
 const EPOCH_THURSDAY: i64 = 4;
 
+const LOCALTIME_PATH: &str = "/etc/localtime";
+const ZONEINFO_DIRS: [&str; 3] = [
+    "/usr/share/zoneinfo",
+    "/etc/zoneinfo",
+    "/var/db/timezone/zoneinfo",
+];
+
 const TZIF_BYTES_MAX: usize = 512 * 1024;
 const TZIF_HEADER_BYTES: usize = 44;
 const TZIF_MAX_TRANSITIONS: usize = 65_536;
@@ -259,17 +266,31 @@ pub fn unix_secs_to_system_time(unix_secs: i64) -> SystemTime {
 }
 
 #[must_use]
-pub fn local_offset_secs(unix_secs: i64) -> i64 {
-    if let Ok(tz) = env::var("TZ") {
+pub fn try_local_offset_secs(unix_secs: i64) -> Option<i64> {
+    try_local_offset_secs_with(
+        env::var("TZ").ok().as_deref(),
+        Path::new(LOCALTIME_PATH),
+        unix_secs,
+    )
+}
+
+fn try_local_offset_secs_with(
+    tz_env: Option<&str>,
+    localtime: &Path,
+    unix_secs: i64,
+) -> Option<i64> {
+    if let Some(tz) = tz_env {
         let trimmed = tz.trim();
         if !trimmed.is_empty() {
-            if let Some(offset) = offset_from_tz_env(trimmed, unix_secs) {
-                return offset;
-            }
-            return 0;
+            return offset_from_tz_env(trimmed, localtime, unix_secs);
         }
     }
-    offset_from_tzif_file(Path::new("/etc/localtime"), unix_secs).unwrap_or(0)
+    offset_from_tzif_file(localtime, unix_secs)
+}
+
+#[must_use]
+pub fn local_offset_secs(unix_secs: i64) -> i64 {
+    try_local_offset_secs(unix_secs).unwrap_or(0)
 }
 
 #[must_use]
@@ -376,6 +397,32 @@ pub fn local_to_unix_secs_in_zone(zone: &str, date: LocalDate, time: TimeOfDay) 
     best
 }
 
+fn offset_from_zoneinfo_dirs(zone: &str, unix_secs: i64) -> Option<i64> {
+    let tzdir = env::var_os("TZDIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    offset_from_zoneinfo_dirs_in(zone, tzdir.as_deref(), &ZONEINFO_DIRS, unix_secs)
+}
+
+fn offset_from_zoneinfo_dirs_in(
+    zone: &str,
+    tzdir: Option<&Path>,
+    dirs: &[&str],
+    unix_secs: i64,
+) -> Option<i64> {
+    if let Some(dir) = tzdir
+        && let Some(offset) = offset_from_tzif_file(&dir.join(zone), unix_secs)
+    {
+        return Some(offset);
+    }
+    for dir in dirs {
+        if let Some(offset) = offset_from_tzif_file(&Path::new(dir).join(zone), unix_secs) {
+            return Some(offset);
+        }
+    }
+    None
+}
+
 fn offset_from_zone_name(tz: &str, unix_secs: i64) -> Option<i64> {
     assert!(is_safe_zone_name(tz));
     if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
@@ -384,43 +431,36 @@ fn offset_from_zone_name(tz: &str, unix_secs: i64) -> Option<i64> {
     if let Some(offset) = parse_posix_tz_offset(tz, unix_secs) {
         return Some(offset);
     }
-    let candidates = [
-        env::var_os("TZDIR").map(|dir| PathBuf::from(dir).join(tz)),
-        Some(PathBuf::from("/usr/share/zoneinfo").join(tz)),
-        Some(PathBuf::from("/etc/zoneinfo").join(tz)),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        if let Some(offset) = offset_from_tzif_file(&candidate, unix_secs) {
-            return Some(offset);
-        }
-    }
-    None
+    offset_from_zoneinfo_dirs(tz, unix_secs)
 }
 
-fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
-    if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
+fn offset_from_tz_env(tz: &str, localtime: &Path, unix_secs: i64) -> Option<i64> {
+    if tz.eq_ignore_ascii_case("UTC")
+        || tz.eq_ignore_ascii_case("GMT")
+        || tz.eq_ignore_ascii_case("Z")
+    {
         return Some(0);
     }
-    let path_spec = tz.strip_prefix(':').unwrap_or(tz);
-    if path_spec.starts_with('/') {
-        return offset_from_tzif_file(Path::new(path_spec), unix_secs);
+    if let Some(path_spec) = tz.strip_prefix(':') {
+        if path_spec.is_empty() {
+            return offset_from_tzif_file(localtime, unix_secs);
+        }
+        if path_spec.starts_with('/') {
+            return offset_from_tzif_file(Path::new(path_spec), unix_secs);
+        }
+        if !path_spec.contains("..") {
+            return offset_from_zoneinfo_dirs(path_spec, unix_secs);
+        }
+        return None;
     }
-    if !tz.starts_with(':')
-        && let Some(offset) = parse_posix_tz_offset(tz, unix_secs)
-    {
+    if tz.starts_with('/') {
+        return offset_from_tzif_file(Path::new(tz), unix_secs);
+    }
+    if let Some(offset) = parse_posix_tz_offset(tz, unix_secs) {
         return Some(offset);
     }
-    if !path_spec.contains("..") {
-        let candidates = [
-            env::var_os("TZDIR").map(|dir| PathBuf::from(dir).join(path_spec)),
-            Some(PathBuf::from("/usr/share/zoneinfo").join(path_spec)),
-            Some(PathBuf::from("/etc/zoneinfo").join(path_spec)),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if let Some(offset) = offset_from_tzif_file(&candidate, unix_secs) {
-                return Some(offset);
-            }
-        }
+    if !tz.contains("..") {
+        return offset_from_zoneinfo_dirs(tz, unix_secs);
     }
     None
 }
@@ -1311,6 +1351,113 @@ mod tests {
         assert_eq!(
             format_in_zone(winter, "Invalid/Zone"),
             "2026-01-15T14:00:00+00:00"
+        );
+    }
+
+    fn build_fixed_tzif(offset_secs: i32, footer: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32| {
+            out.extend_from_slice(b"TZif2");
+            out.extend_from_slice(&[0u8; 15]);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&timecnt.to_be_bytes());
+            out.extend_from_slice(&typecnt.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+        };
+        push_header(&mut buf, 0, 1);
+        buf.extend_from_slice(&offset_secs.to_be_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        push_header(&mut buf, 0, 1);
+        buf.extend_from_slice(&offset_secs.to_be_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(footer);
+        buf
+    }
+
+    #[test]
+    fn try_local_offset_secs_handles_z_colon_and_unresolved_zones() {
+        let dir = tempfile::tempdir().unwrap();
+        let localtime = dir.path().join("localtime");
+        let missing = dir.path().join("missing");
+        let ts = utc(2026, 7, 15, 12, 0, 0);
+        fs::write(&localtime, build_fixed_tzif(-18_000, b"\nEST5\n")).unwrap();
+
+        assert_eq!(try_local_offset_secs_with(Some("Z"), &missing, ts), Some(0));
+        assert_eq!(try_local_offset_secs_with(Some("z"), &missing, ts), Some(0));
+        assert_eq!(
+            try_local_offset_secs_with(Some("UTC"), &missing, ts),
+            Some(0)
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some("UTC0"), &missing, ts),
+            Some(0)
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some(":"), &localtime, ts),
+            Some(-5 * 3600)
+        );
+        assert_eq!(try_local_offset_secs_with(Some(":"), &missing, ts), None);
+        assert_eq!(
+            try_local_offset_secs_with(None, &localtime, ts),
+            Some(-5 * 3600)
+        );
+        assert_eq!(try_local_offset_secs_with(None, &missing, ts), None);
+        assert_eq!(try_local_offset_secs_with(Some(""), &missing, ts), None);
+        assert_eq!(
+            try_local_offset_secs_with(Some("Invalid/Zone"), &localtime, ts),
+            None
+        );
+        assert_eq!(
+            local_offset_secs(ts),
+            try_local_offset_secs(ts).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn zoneinfo_search_includes_macos_dir_and_respects_order() {
+        assert_eq!(
+            ZONEINFO_DIRS,
+            [
+                "/usr/share/zoneinfo",
+                "/etc/zoneinfo",
+                "/var/db/timezone/zoneinfo",
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tzdir = dir.path().join("tzdir");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let third = dir.path().join("third");
+        fs::create_dir_all(third.join("Test")).unwrap();
+        let ts = utc(2026, 7, 15, 12, 0, 0);
+        fs::write(
+            third.join("Test/Zone"),
+            build_fixed_tzif(32_400, b"\nJST-9\n"),
+        )
+        .unwrap();
+
+        let search = [
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            third.to_str().unwrap(),
+        ];
+        assert_eq!(
+            offset_from_zoneinfo_dirs_in("Test/Zone", Some(&tzdir), &search, ts),
+            Some(9 * 3600)
+        );
+
+        fs::create_dir_all(tzdir.join("Test")).unwrap();
+        fs::write(
+            tzdir.join("Test/Zone"),
+            build_fixed_tzif(-10_800, b"\n<-03>3\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            offset_from_zoneinfo_dirs_in("Test/Zone", Some(&tzdir), &search, ts),
+            Some(-3 * 3600)
         );
     }
 }
