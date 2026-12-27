@@ -794,17 +794,49 @@ fn spelled(url: &str) -> Option<Spelled<'_>> {
     })
 }
 
-pub(crate) fn ssh_host(host: &str) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SshHostWithin {
+    Resolved(Option<String>),
+    TimedOut,
+}
+
+fn valid_ssh_host(host: &str) -> bool {
     let spelled = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
-    if host.is_empty() || host.starts_with('-') || !host.chars().all(spelled) {
+    !host.is_empty() && !host.starts_with('-') && host.chars().all(spelled)
+}
+
+fn parse_ssh_hostname(ran: Ran) -> Option<String> {
+    let said = String::from_utf8(ran.answer().ok()?).ok()?;
+    said.lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .map(str::to_owned)
+}
+
+pub(crate) fn ssh_host(host: &str) -> Option<String> {
+    if !valid_ssh_host(host) {
         return None;
     }
     let mut ssh = Command::new("ssh");
     ssh.args(["-G", host]);
-    let said = String::from_utf8(program::run(&mut ssh, ANSWER).ok()?.answer().ok()?).ok()?;
-    said.lines()
-        .find_map(|line| line.strip_prefix("hostname "))
-        .map(str::to_owned)
+    parse_ssh_hostname(program::run(&mut ssh, ANSWER).ok()?)
+}
+
+pub(crate) fn ssh_host_within(host: &str, deadline: Instant) -> SshHostWithin {
+    if !valid_ssh_host(host) {
+        return SshHostWithin::Resolved(None);
+    }
+    let Some(limit) = answer_limit(deadline) else {
+        return SshHostWithin::TimedOut;
+    };
+    let mut ssh = Command::new("ssh");
+    ssh.args(["-G", host]);
+    let Ok(ran) = program::run(&mut ssh, limit) else {
+        return SshHostWithin::Resolved(None);
+    };
+    if matches!(ran, Ran::Stuck) && Instant::now() >= deadline {
+        return SshHostWithin::TimedOut;
+    }
+    SshHostWithin::Resolved(parse_ssh_hostname(ran))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -935,25 +967,31 @@ pub(crate) fn any_on_github(listed: &str) -> bool {
     first_remote(listed, |url| github_repository_of(url, ssh_host).is_some()).is_some()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemotesWithin {
+    Listed(String),
+    Unlisted,
+    TimedOut,
+    Unsaid(String),
+}
+
 pub(crate) fn remotes(dir: &Dir) -> Result<Option<String>, String> {
-    remotes_result(dir, remotes_in(dir))
-}
-
-pub(crate) fn remotes_within(dir: &Dir, deadline: Instant) -> Result<Option<String>, String> {
-    if !may_hold_git_repository(dir.as_path()) {
-        return Ok(None);
-    }
-    remotes_result(
-        dir,
-        remote_keys_in_within(dir, r"^remote\..*\.url$", Some(deadline)),
-    )
-}
-
-fn remotes_result(dir: &Dir, remotes: Remotes) -> Result<Option<String>, String> {
-    match remotes {
+    match remotes_in(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => Ok(Some(listed)),
         Remotes::Unlisted => Ok(None),
         Remotes::Unsaid(why) => Err(format!("git did not say the remotes of {dir}: {why}")),
+    }
+}
+
+pub(crate) fn remotes_within(dir: &Dir, deadline: Instant) -> RemotesWithin {
+    if !may_hold_git_repository(dir.as_path()) {
+        return RemotesWithin::Unlisted;
+    }
+    match read_remotes_within(dir, deadline, r"^remote\..*\.url$") {
+        RemotesWithin::Unsaid(why) => {
+            RemotesWithin::Unsaid(format!("git did not say the remotes of {dir}: {why}"))
+        }
+        other => other,
     }
 }
 
@@ -1974,9 +2012,9 @@ pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
     r"^(remote\..*\.url|include(if\..*)?\.path|extensions\.worktreeconfig)$";
 
 pub(crate) fn repository_config(dir: &Dir) -> Remotes {
-    read_remotes(dir, None, |mut git, limit| {
+    read_remotes(dir, |mut git| {
         git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
-        match Remotes::of(git.run(limit)) {
+        match Remotes::of(git.run(ANSWER)) {
             Remotes::Listed(text)
                 if !text
                     .split_terminator('\0')
@@ -1990,55 +2028,65 @@ pub(crate) fn repository_config(dir: &Dir) -> Remotes {
 }
 
 fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
-    remote_keys_in_within(dir, keys, None)
-}
-
-fn remote_keys_in_within(dir: &Dir, keys: &'static str, deadline: Option<Instant>) -> Remotes {
-    read_remotes(dir, deadline, |mut git, limit| {
+    read_remotes(dir, |mut git| {
         git.args(["--get-regexp", keys]);
-        Remotes::of(git.run(limit))
+        Remotes::of(git.run(ANSWER))
     })
 }
 
-fn answer_limit(deadline: Option<Instant>) -> Option<Duration> {
-    match deadline {
-        None => Some(ANSWER),
-        Some(until) => {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                None
-            } else {
-                Some(left.min(ANSWER))
-            }
-        }
+fn answer_limit(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        None
+    } else {
+        Some(left.min(ANSWER))
     }
 }
 
-fn read_remotes(
-    dir: &Dir,
-    deadline: Option<Instant>,
-    listed: impl Fn(Git, Duration) -> Remotes,
-) -> Remotes {
+fn read_remotes(dir: &Dir, listed: impl Fn(Git) -> Remotes) -> Remotes {
+    match listed(Git::at(dir, "config")) {
+        Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
+            Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
+                Remotes::Listed(listed) => Remotes::InBare(listed),
+                said => said,
+            },
+            Common::Of(_) | Common::NoRepository | Common::Gone | Common::Unsaid(_) => {
+                Remotes::Unlisted
+            }
+        },
+        said => said,
+    }
+}
+
+fn run_remote_keys_within(mut git: Git, keys: &'static str, deadline: Instant) -> RemotesWithin {
     let Some(limit) = answer_limit(deadline) else {
-        return Remotes::Unsaid("it did not answer in time".to_owned());
+        return RemotesWithin::TimedOut;
     };
-    match listed(Git::at(dir, "config"), limit) {
-        Remotes::Unlisted if dir.as_path().is_dir() => {
+    git.args(["--get-regexp", keys]);
+    let ran = git.run(limit);
+    if matches!(ran, Ok(Ran::Stuck)) && Instant::now() >= deadline {
+        return RemotesWithin::TimedOut;
+    }
+    match Remotes::of(ran) {
+        Remotes::Listed(listed) | Remotes::InBare(listed) => RemotesWithin::Listed(listed),
+        Remotes::Unlisted => RemotesWithin::Unlisted,
+        Remotes::Unsaid(why) => RemotesWithin::Unsaid(why),
+    }
+}
+
+fn read_remotes_within(dir: &Dir, deadline: Instant, keys: &'static str) -> RemotesWithin {
+    match run_remote_keys_within(Git::at(dir, "config"), keys, deadline) {
+        RemotesWithin::Unlisted if dir.as_path().is_dir() => {
             let Some(common_limit) = answer_limit(deadline) else {
-                return Remotes::Unsaid("it did not answer in time".to_owned());
+                return RemotesWithin::TimedOut;
             };
             match git::common_within(dir, common_limit) {
                 Common::BareUnread(bare) => {
-                    let Some(bare_limit) = answer_limit(deadline) else {
-                        return Remotes::Unsaid("it did not answer in time".to_owned());
-                    };
-                    match listed(Git::of(&bare, "config"), bare_limit) {
-                        Remotes::Listed(listed) => Remotes::InBare(listed),
-                        said => said,
-                    }
+                    run_remote_keys_within(Git::of(&bare, "config"), keys, deadline)
                 }
+                Common::Unsaid(_) if Instant::now() >= deadline => RemotesWithin::TimedOut,
                 Common::Of(_) | Common::NoRepository | Common::Gone | Common::Unsaid(_) => {
-                    Remotes::Unlisted
+                    RemotesWithin::Unlisted
                 }
             }
         }
@@ -4697,9 +4745,14 @@ mod tests {
             &gone,
         ] {
             let parsed = as_dir(path);
+            let expected = match remotes(&parsed) {
+                Ok(Some(listed)) => RemotesWithin::Listed(listed),
+                Ok(None) => RemotesWithin::Unlisted,
+                Err(why) => RemotesWithin::Unsaid(why),
+            };
             assert_eq!(
                 remotes_within(&parsed, future),
-                remotes(&parsed),
+                expected,
                 "{}",
                 path.display()
             );
@@ -4708,18 +4761,37 @@ mod tests {
         let expired = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
-        assert_eq!(remotes_within(&as_dir(&plain), expired), Ok(None));
-        assert_eq!(remotes_within(&as_dir(&gone), expired), Ok(None));
-        let stopped = remotes_within(&as_dir(&standard), expired).unwrap_err();
-        assert!(stopped.contains("did not answer in time"), "{stopped}");
-
-        assert_eq!(answer_limit(None), Some(ANSWER));
-        assert_eq!(answer_limit(Some(expired)), None);
         assert_eq!(
-            answer_limit(Some(Instant::now() + ANSWER + Duration::from_secs(60))),
+            remotes_within(&as_dir(&plain), expired),
+            RemotesWithin::Unlisted
+        );
+        assert_eq!(
+            remotes_within(&as_dir(&gone), expired),
+            RemotesWithin::Unlisted
+        );
+        assert_eq!(
+            remotes_within(&as_dir(&standard), expired),
+            RemotesWithin::TimedOut
+        );
+        assert_eq!(
+            remotes_within(&as_dir(&bare_repo), expired),
+            RemotesWithin::TimedOut
+        );
+        assert_eq!(
+            ssh_host_within("github-work", expired),
+            SshHostWithin::TimedOut
+        );
+        assert_eq!(
+            ssh_host_within("-bad", expired),
+            SshHostWithin::Resolved(None)
+        );
+
+        assert_eq!(answer_limit(expired), None);
+        assert_eq!(
+            answer_limit(Instant::now() + ANSWER + Duration::from_secs(60)),
             Some(ANSWER)
         );
-        let short = answer_limit(Some(Instant::now() + Duration::from_millis(500))).unwrap();
+        let short = answer_limit(Instant::now() + Duration::from_millis(500)).unwrap();
         assert!(short <= Duration::from_millis(500));
     }
 
