@@ -1735,6 +1735,46 @@ impl Numbered {
 }
 
 impl Row {
+    fn machine(&self) -> &Machine {
+        match self {
+            Row::Machine { machine, .. }
+            | Row::Project { machine, .. }
+            | Row::Worktree { machine, .. }
+            | Row::View { machine, .. }
+            | Row::Sleeping { machine, .. }
+            | Row::NonTerminal { machine, .. }
+            | Row::Making { machine, .. } => machine,
+        }
+    }
+
+    fn movable_view_id(&self) -> Option<ViewId> {
+        match self {
+            Row::View {
+                view_id,
+                orchestrator: None,
+                ..
+            } => Some(*view_id),
+            Row::Sleeping {
+                place,
+                orchestrator: None,
+                ..
+            } => Some(place.view),
+            Row::NonTerminal { place, .. } => Some(place.view),
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::View {
+                orchestrator: Some(_),
+                ..
+            }
+            | Row::Sleeping {
+                orchestrator: Some(_),
+                ..
+            }
+            | Row::Making { .. } => None,
+        }
+    }
+
     fn spot(&self) -> Spot {
         match self {
             Row::Machine { machine, .. } => Spot::Machine(machine.clone()),
@@ -3140,6 +3180,11 @@ pub enum Asked {
     WakeView {
         on: Machine,
         view: ViewId,
+    },
+    MoveView {
+        on: Machine,
+        view: ViewId,
+        worktree: WorktreeId,
     },
     Welcome {
         asking: Held,
@@ -4839,6 +4884,13 @@ enum Spans {
     Projects(Machine, Vec<(ProjectId, Range<usize>)>),
     Worktrees(Machine, ProjectRow, Vec<(WorktreeId, Range<usize>)>),
     Views(Machine, WorktreePlace, Vec<(ViewId, Range<usize>)>),
+    MoveView {
+        machine: Machine,
+        view: ViewId,
+        from_row: usize,
+        target: WorktreeId,
+        insert_after: usize,
+    },
 }
 
 impl Spans {
@@ -4847,6 +4899,7 @@ impl Spans {
             Spans::Projects(_, projects) => projects.len(),
             Spans::Worktrees(_, _, worktrees) => worktrees.len(),
             Spans::Views(_, _, views) => views.len(),
+            Spans::MoveView { .. } => 1,
         }
     }
 
@@ -4855,6 +4908,7 @@ impl Spans {
             Spans::Projects(_, projects) => spanned_rows(projects),
             Spans::Worktrees(_, _, worktrees) => spanned_rows(worktrees),
             Spans::Views(_, _, views) => spanned_rows(views),
+            Spans::MoveView { from_row, .. } => std::iter::once(*from_row..*from_row + 1).collect(),
         }
     }
 
@@ -4871,6 +4925,7 @@ impl Spans {
             Spans::Views(machine, worktree, views) => {
                 Spans::Views(machine.clone(), worktree.clone(), moved(views, taken, to))
             }
+            Spans::MoveView { .. } => self.clone(),
         }
     }
 }
@@ -9703,22 +9758,19 @@ impl SidebarState {
                 Row::Worktree { machine, place, .. }
                     if machine == of && place.project.id() == held.project.id()
             ),
-            Mode::Reorder(Movable::View(of, held)) => match row {
-                Row::View {
+            Mode::Reorder(Movable::View(of, _)) => match row {
+                Row::Worktree { machine, .. }
+                | Row::View {
                     machine,
-                    place,
                     orchestrator: None,
                     ..
-                } => machine == of && place.worktree.same(held.worktree()),
-                Row::Sleeping {
-                    machine,
-                    place,
-                    orchestrator: None,
-                    ..
-                } => machine == of && place.worktree.same(held.worktree()),
-                Row::NonTerminal { machine, place, .. } => {
-                    machine == of && place.worktree.same(held.worktree())
                 }
+                | Row::Sleeping {
+                    machine,
+                    orchestrator: None,
+                    ..
+                }
+                | Row::NonTerminal { machine, .. } => machine == of,
                 _ => false,
             },
             Mode::Idle
@@ -10714,6 +10766,30 @@ impl SidebarState {
         let Some((spans, held)) = self.selected() else {
             return Asked::Nothing;
         };
+        if let Spans::Views(machine, worktree, views) = &spans
+            && held.len() == 1
+            && ((by > 0 && held.end == views.len()) || (by < 0 && held.start == 0))
+        {
+            let worktrees = self.worktree_row_spans(machine);
+            if let Some(from_wt) = worktrees
+                .iter()
+                .position(|(id, _)| *id == worktree.worktree)
+                && let Some(target_idx) = from_wt.checked_add_signed(by)
+                && let Some(&(target, ref range)) = worktrees.get(target_idx)
+            {
+                let (view, ref from_rows) = views[held.start];
+                let target_span = Spans::MoveView {
+                    machine: machine.clone(),
+                    view,
+                    from_row: from_rows.start,
+                    target,
+                    insert_after: range.end - 1,
+                };
+                let _ = self.unselect();
+                return self.keep(&target_span, now);
+            }
+            return Asked::Nothing;
+        }
         let to = held
             .start
             .saturating_add_signed(by)
@@ -10731,11 +10807,54 @@ impl SidebarState {
         let spans = self.spans(anchor);
         let rows = spans.rows();
         let index = |at: usize| rows.iter().position(|span| span.contains(&at));
-        let (from, to) = (
-            index(self.row_of(&anchor.spot())?)?,
-            index(self.lit_index()?)?,
-        );
+        let from = index(self.row_of(&anchor.spot())?)?;
+        let to = self.lit_index().and_then(index).unwrap_or(from);
         Some((spans, from.min(to)..from.max(to) + 1))
+    }
+
+    fn worktree_row_spans(&self, machine: &Machine) -> Vec<(WorktreeId, Range<usize>)> {
+        let mut out = Vec::new();
+        for (start, row) in self.rows.iter().enumerate() {
+            let Row::Worktree {
+                machine: of, place, ..
+            } = row
+            else {
+                continue;
+            };
+            if of != machine {
+                continue;
+            }
+            let mut end = start + 1;
+            while let Some(child) = self.rows.get(end) {
+                let belongs = match child {
+                    Row::View {
+                        machine: m,
+                        place: p,
+                        orchestrator: None,
+                        ..
+                    } => m == machine && p.worktree.same(place),
+                    Row::Sleeping {
+                        machine: m,
+                        place: p,
+                        orchestrator: None,
+                        ..
+                    } => m == machine && p.worktree.same(place),
+                    Row::NonTerminal {
+                        machine: m,
+                        place: p,
+                        ..
+                    } => m == machine && p.worktree.same(place),
+                    _ => false,
+                };
+                if belongs {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push((place.worktree, start..end));
+        }
+        out
     }
 
     fn spans(&self, movable: &Movable) -> Spans {
@@ -10840,7 +10959,22 @@ impl SidebarState {
     }
 
     fn keep(&mut self, spans: &Spans, now: SystemTime) -> Asked {
+        if let Spans::MoveView {
+            machine,
+            view,
+            target,
+            ..
+        } = spans
+        {
+            self.settle(None, false);
+            return Asked::MoveView {
+                on: machine.clone(),
+                view: *view,
+                worktree: *target,
+            };
+        }
         let (on, order) = match spans {
+            Spans::MoveView { .. } => unreachable!("MoveView returns early"),
             Spans::Projects(machine, spans) => {
                 let kept = self.shelves.iter().find(|it| it.machine == *machine);
                 let seen = kept.map_or_else(Vec::new, Shelf::order);
@@ -10949,10 +11083,26 @@ impl SidebarState {
         Asked::Move { on, order, ticket }
     }
 
-    fn landed(&self, spans: &[Range<usize>]) -> Vec<usize> {
-        let start = spans.iter().map(|span| span.start).min().unwrap_or(0);
-        let end = spans.iter().map(|span| span.end).max().unwrap_or(0);
-        let moved = spans.iter().flat_map(Clone::clone);
+    fn landed(&self, spans: &Spans) -> Vec<usize> {
+        if let Spans::MoveView {
+            from_row,
+            insert_after,
+            ..
+        } = spans
+        {
+            let mut order: Vec<usize> =
+                (0..self.rows.len()).filter(|&at| at != *from_row).collect();
+            let pos = order
+                .iter()
+                .position(|&at| at == *insert_after)
+                .map_or(order.len(), |at| at + 1);
+            order.insert(pos, *from_row);
+            return order;
+        }
+        let rows = spans.rows();
+        let start = rows.iter().map(|span| span.start).min().unwrap_or(0);
+        let end = rows.iter().map(|span| span.end).max().unwrap_or(0);
+        let moved = rows.iter().flat_map(Clone::clone);
         (0..start)
             .chain(moved)
             .chain(end..self.rows.len())
@@ -10975,8 +11125,45 @@ impl SidebarState {
         if !over {
             return Some((spans, lifted));
         }
-        let lines = |span: Range<usize>| self.rows.span_lines(span);
         let pointer = (top + usize::from(line)) as isize - HEADER as isize;
+        if let Movable::View(machine, held) = movable {
+            let hovered = self
+                .rows
+                .placed()
+                .min_by_key(|placed| {
+                    let first = placed.first as isize;
+                    let last = placed.end.saturating_sub(1) as isize;
+                    if pointer < first {
+                        first.abs_diff(pointer)
+                    } else if pointer > last {
+                        pointer.abs_diff(last)
+                    } else {
+                        0
+                    }
+                })
+                .map(|placed| placed.at);
+            if let Some(hovered) = hovered {
+                if self.rows[hovered].machine() != machine {
+                    return Some((spans, lifted));
+                }
+                for (target, range) in self.worktree_row_spans(machine) {
+                    if range.contains(&hovered) && target != held.worktree().worktree {
+                        let view = self.rows[at].movable_view_id()?;
+                        return Some((
+                            Spans::MoveView {
+                                machine: machine.clone(),
+                                view,
+                                from_row: at,
+                                target,
+                                insert_after: range.end - 1,
+                            },
+                            lifted,
+                        ));
+                    }
+                }
+            }
+        }
+        let lines = |span: Range<usize>| self.rows.span_lines(span);
         let mut above = rows[0].start.checked_sub(1);
         let mut end = self.rows.line_of(rows[0].start);
         let mut firsts = Vec::with_capacity(rows.len());
@@ -11012,7 +11199,12 @@ impl SidebarState {
     }
 
     fn alone(&self, movable: &Movable) -> bool {
-        matches!(movable, Movable::View(..)) && self.spans(movable).len() < 2
+        match movable {
+            Movable::View(machine, _) => {
+                self.spans(movable).len() < 2 && self.worktree_row_spans(machine).len() < 2
+            }
+            Movable::Project(..) | Movable::Worktree(..) => false,
+        }
     }
 
     fn lit_closable(&self) -> Option<(Closable, Context)> {
@@ -13914,9 +14106,7 @@ impl SidebarState {
             }
             Highlight::Resting(_) | Highlight::Off => {}
         }
-        let mut landed = landing
-            .as_ref()
-            .map(|(spans, _)| self.landed(&spans.rows()));
+        let mut landed = landing.as_ref().map(|(spans, _)| self.landed(spans));
         top = top.min(
             self.rows
                 .total_lines_in(landed.as_deref())
@@ -13924,9 +14114,7 @@ impl SidebarState {
         );
         if top != top_before && lifted {
             landing = self.lifted_landing_at(top);
-            landed = landing
-                .as_ref()
-                .map(|(spans, _)| self.landed(&spans.rows()));
+            landed = landing.as_ref().map(|(spans, _)| self.landed(spans));
             top = top.min(
                 self.rows
                     .total_lines_in(landed.as_deref())
@@ -14040,9 +14228,7 @@ impl SidebarState {
             )),
             (None, Highlight::Off) => None,
         };
-        let landed = landing
-            .as_ref()
-            .map(|(spans, _)| self.landed(&spans.rows()));
+        let landed = landing.as_ref().map(|(spans, _)| self.landed(spans));
         let count = landed.as_ref().map_or(self.rows.len(), Vec::len);
         assert_eq!(
             laid.rows.len(),
@@ -26855,7 +27041,7 @@ mod tests {
     fn v_selects_worktrees_that_shifted_j_and_k_move() {
         let mut sidebar = searched();
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "jvjjk");
+        type_in(&mut sidebar, "jvvjjk");
         let (_, lit) = drawn_rows(&mut sidebar);
         assert_eq!(lit, [1, 2, 3, 4]);
         sidebar.mouse_rows(
@@ -27228,7 +27414,14 @@ mod tests {
         assert_eq!(swept(&mut sidebar, area, (12, 6), (13, 6)), api());
         assert_eq!(swept(&mut sidebar, area, (12, 6), (11, 6)), api());
         assert_eq!(swept(&mut sidebar, area, (12, 6), (14, 6)), copied("-i-"));
-        assert_eq!(swept(&mut sidebar, area, (12, 6), (13, 7)), Asked::Nothing);
+        assert_eq!(
+            swept(&mut sidebar, area, (12, 6), (13, 7)),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(10, 1),
+                worktree: tab_of(10, 1),
+            }
+        );
     }
 
     #[test]
@@ -28913,7 +29106,7 @@ mod tests {
             worktree: tab_of(10, 0),
         };
         sidebar.light(Spot::Local(view_of("older", 10, 1)));
-        type_in(&mut sidebar, "v");
+        type_in(&mut sidebar, "vv");
         assert_eq!(
             sidebar.lit_spot().cloned(),
             Some(Spot::Local(Place::Worktree(first)))
@@ -28939,14 +29132,26 @@ mod tests {
     #[test]
     fn a_drag_off_a_lone_view_s_row_sweeps_and_off_one_beside_others_moves_it() {
         let area = Rect::new(0, 0, 32, 26);
-        let mut lone = searched();
+        let mut lone = fresh();
+        lone.hear(host(
+            vec![session("only", 10, vec![view(1, 0, "/w/a", "claude")])],
+            Vec::new(),
+        ));
+        let lone_lines = screen(&mut lone, true, 32, 26);
+        let lone_y = u16::try_from(
+            lone_lines
+                .iter()
+                .position(|line| line.contains("claude"))
+                .unwrap(),
+        )
+        .unwrap();
         framed(&mut lone, area);
-        dragged(&mut lone, area, (7, 6), (9, 7));
+        dragged(&mut lone, area, (7, lone_y), (9, lone_y + 1));
         assert!(
             !matches!(lone.viewport.moving(), Some(Moving::Lifted(_))),
-            "a view alone in its worktree has nowhere to go"
+            "a view alone in the only worktree on its machine has nowhere to go"
         );
-        let up = mouse(MouseEventKind::Up(MouseButton::Left), 9, 7);
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 9, lone_y + 1);
         let up = lone.mouse_rows(up, area, test_wall());
         assert!(matches!(up, Asked::CopyText(_)), "{up:?}");
 
@@ -36451,6 +36656,141 @@ mod tests {
         assert_eq!(
             sidebar.key(&alt_key(crate::inbox::REFRESH), now),
             Asked::Nothing
+        );
+    }
+
+    #[test]
+    fn dragging_a_view_to_another_worktree_on_the_same_machine_emits_move_view() {
+        let area = Rect::new(0, 0, 36, 36);
+        let mut sidebar = fresh();
+        let mut built = machines_with(
+            vec![
+                session(
+                    "alpha",
+                    30,
+                    vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+                ),
+                session("beta", 40, vec![view(3, 0, "/w/b", "nvim")]),
+            ],
+            vec![session("remote-b", 60, vec![view(5, 0, "/r/b", "cargo")])],
+        );
+        if let Some(api::Projects {
+            held: Some(api::projects::Held::Kept(kept)),
+        }) = built.projects.as_mut()
+        {
+            kept.projects.push(api::Project {
+                id: 50,
+                name: "empty".to_owned(),
+                dir: "/w/empty".to_owned(),
+                holds: Some(api::project::Holds::Folder(clone_worktree(
+                    50,
+                    0,
+                    "empty",
+                    "/w/empty",
+                    Vec::new(),
+                ))),
+                ..api::Project::default()
+            });
+        }
+        sidebar.hear(built);
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        let row_of = |needle: &str| {
+            let at = lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", lines.join("\n")));
+            u16::try_from(at).unwrap()
+        };
+        let claude_y = row_of("claude");
+        let nvim_y = row_of("nvim");
+        let empty_y = row_of("empty") + 1;
+        let remote_a_y = row_of("fix");
+        let cargo_y = row_of("cargo");
+
+        framed(&mut sidebar, area);
+        dragged(&mut sidebar, area, (7, claude_y), (7, nvim_y));
+        assert!(matches!(sidebar.viewport.moving(), Some(Moving::Lifted(_))));
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 7, nvim_y);
+        assert_eq!(
+            sidebar.mouse_rows(up, area, test_wall()),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(30, 1),
+                worktree: tab_of(40, 0),
+            }
+        );
+
+        framed(&mut sidebar, area);
+        dragged(&mut sidebar, area, (7, nvim_y), (7, empty_y));
+        assert!(matches!(sidebar.viewport.moving(), Some(Moving::Lifted(_))));
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 7, empty_y);
+        assert_eq!(
+            sidebar.mouse_rows(up, area, test_wall()),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(40, 3),
+                worktree: tab_of(50, 0),
+            }
+        );
+
+        framed(&mut sidebar, area);
+        dragged(&mut sidebar, area, (7, claude_y), (7, cargo_y));
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 7, cargo_y);
+        assert_eq!(
+            sidebar.mouse_rows(up, area, test_wall()),
+            Asked::Nothing,
+            "cross-machine view drags must be rejected"
+        );
+
+        framed(&mut sidebar, area);
+        dragged(&mut sidebar, area, (7, remote_a_y), (7, cargo_y));
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 7, cargo_y);
+        assert_eq!(
+            sidebar.mouse_rows(up, area, test_wall()),
+            Asked::MoveView {
+                on: Machine::Remote(nixos()),
+                view: view_id_in(20, 1),
+                worktree: tab_of(60, 0),
+            }
+        );
+    }
+
+    #[test]
+    fn keyboard_reorder_moves_a_view_across_workstreams_with_j_and_k() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![
+                session(
+                    "alpha",
+                    10,
+                    vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+                ),
+                session("beta", 20, vec![view(3, 0, "/w/b", "nvim")]),
+            ],
+            Vec::new(),
+        ));
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 2)));
+        type_in(&mut sidebar, "v");
+        assert_eq!(
+            sidebar.key(&char('J'), moment(160_000)),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(10, 2),
+                worktree: tab_of(20, 0),
+            }
+        );
+
+        sidebar.light(Spot::Local(view_of("beta", 20, 3)));
+        type_in(&mut sidebar, "v");
+        assert_eq!(
+            sidebar.key(&char('K'), moment(160_000)),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(20, 3),
+                worktree: tab_of(10, 0),
+            }
         );
     }
 }

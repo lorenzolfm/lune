@@ -1303,6 +1303,12 @@ pub struct ReviveGitWorktree {
     pub view: View,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovePlacement {
+    FitOrTab,
+    TabOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveTo {
     Worktree(WorktreeId),
@@ -1368,6 +1374,10 @@ pub enum Ask {
     ReviveView,
     SleepView(ViewId),
     WakeView(ViewId),
+    MoveView {
+        view: ViewId,
+        worktree: WorktreeId,
+    },
 }
 
 impl Ask {
@@ -1589,6 +1599,11 @@ impl Ask {
             }
             Asked::WakeView(asked::WakeView { view }) => {
                 return id("view", view).map(ViewId).map(Ask::WakeView);
+            }
+            Asked::MoveView(asked::MoveView { view, worktree }) => {
+                let view = id("view", view).map(ViewId)?;
+                let worktree = id("worktree", worktree).map(WorktreeId)?;
+                return Ok(Ask::MoveView { view, worktree });
             }
         };
         Ok(Ask::Change(change))
@@ -2362,10 +2377,11 @@ impl Projects {
 
     pub fn moved(
         &self,
-        terminal: TerminalViewId,
+        view: ViewId,
         to: MoveTo,
         size: Size,
         focused: bool,
+        placement: MovePlacement,
         mut draw: impl FnMut() -> io::Result<Id>,
     ) -> Result<(Projects, WorktreeId), String> {
         enum Destination {
@@ -2374,8 +2390,8 @@ impl Projects {
             UnmadeGit(ProjectId, Dir),
         }
         let (held_in, moved) = self
-            .holding_terminal(terminal.view())
-            .ok_or_else(|| unknown("terminal", terminal))?;
+            .holding_view(view)
+            .ok_or_else(|| unknown("view", view))?;
         let from = held_in.id();
         let (from_project, _) = self.find(from).ok_or_else(|| unknown("worktree", from))?;
         let from_project = from_project.id();
@@ -2413,31 +2429,32 @@ impl Projects {
             }
             Destination::Unmade(project, _) | Destination::UnmadeGit(project, _) => *project,
         };
-        if let Some(role) = moved.role() {
+        if let Some(role) = moved.terminal().and_then(Terminal::role) {
             if dest_project != from_project {
                 return Err(format!(
-                    "orchestrator terminal {terminal} cannot move to another project"
+                    "orchestrator terminal {view} cannot move to another project"
                 ));
             }
-            self.role_allowed(dest_project, Some(terminal.view()), role)?;
+            self.role_allowed(dest_project, Some(view), role)?;
         }
         let to = match destination {
             Destination::Existing(to) => {
                 if from == to {
-                    return Err(format!("terminal {terminal} is in worktree {to} already"));
+                    return Err(format!("view {view} is in worktree {to} already"));
                 }
                 let (_, target) = changed.find(to).ok_or_else(|| unknown("worktree", to))?;
-                let placed = match target.layout.laid() {
-                    None => Placed::Alone,
-                    Some(laid) => laid
-                        .room_for(terminal.view(), None, size)
+                let placed = match (target.layout.laid(), placement) {
+                    (None, _) => Placed::Alone,
+                    (Some(_), MovePlacement::TabOnly) => Placed::Tab,
+                    (Some(laid), MovePlacement::FitOrTab) => laid
+                        .room_for(view, None, size)
                         .map_or(Placed::Tab, SplitAt::placed),
                 };
-                changed.remove_view(terminal.view())?;
+                changed.remove_view(view)?;
                 let mut landed = changed.worktree_mut(to)?;
-                landed.opened(View::Terminal(moved), placed, size)?;
+                landed.opened(moved, placed, size)?;
                 if focused {
-                    landed.focused(terminal.view());
+                    landed.focused(view);
                 }
                 to
             }
@@ -2445,14 +2462,13 @@ impl Projects {
                 let _folder = changed.project(project)?.dir.try_at(&subfolder)?;
                 let made = changed.drawn(&mut draw)?;
                 assert_ne!(
-                    made.0,
-                    terminal.view().0,
-                    "moved terminal and new worktree have distinct ids"
+                    made.0, view.0,
+                    "moved view and new worktree have distinct ids"
                 );
-                changed.remove_view(terminal.view())?;
-                let mut layout = Laid::first(View::Terminal(moved));
+                changed.remove_view(view)?;
+                let mut layout = Laid::first(moved);
                 if focused {
-                    layout.focused(terminal.view());
+                    layout.focused(view);
                 }
                 changed
                     .rows(project)?
@@ -2467,14 +2483,13 @@ impl Projects {
             Destination::UnmadeGit(project, folder) => {
                 let made = changed.drawn(&mut draw)?;
                 assert_ne!(
-                    made.0,
-                    terminal.view().0,
-                    "moved terminal and new worktree have distinct ids"
+                    made.0, view.0,
+                    "moved view and new worktree have distinct ids"
                 );
-                changed.remove_view(terminal.view())?;
-                let mut layout = Laid::first(View::Terminal(moved));
+                changed.remove_view(view)?;
+                let mut layout = Laid::first(moved);
                 if focused {
-                    layout.focused(terminal.view());
+                    layout.focused(view);
                 }
                 changed
                     .git_rows(project)?
@@ -2487,14 +2502,8 @@ impl Projects {
                 made
             }
         };
-        let held_in = changed
-            .holding_terminal(terminal.view())
-            .map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(to),
-            "terminal {terminal} moved to worktree {to}"
-        );
+        let held_in = changed.holding_view(view).map(|(it, _)| it.id());
+        assert_eq!(held_in, Some(to), "view {view} moved to worktree {to}");
         Projects::kept_as(&changed);
         Ok((changed, to))
     }
@@ -5289,10 +5298,11 @@ mod tests {
         let moving = |projects: &Projects, terminal: ViewId, size| {
             projects
                 .moved(
-                    TerminalViewId::new(terminal),
+                    terminal,
                     MoveTo::Worktree(feat),
                     size,
                     false,
+                    MovePlacement::FitOrTab,
                     counting(),
                 )
                 .unwrap()
@@ -5336,7 +5346,7 @@ mod tests {
         let mut drawn = counting();
         let mut moving = |projects: &Projects, terminal: ViewId, to| {
             let taken = |id: &Id| projects.holds(*id);
-            projects.moved(TerminalViewId::new(terminal), to, size, false, || {
+            projects.moved(terminal, to, size, false, MovePlacement::FitOrTab, || {
                 loop {
                     let id = drawn()?;
                     if !taken(&id) {
@@ -5439,7 +5449,14 @@ mod tests {
         let size = Size::of(80, 24).unwrap();
         let (terminal, to) = (TerminalViewId::new(three), MoveTo::Worktree(feat));
         (projects, _) = projects
-            .moved(terminal, to, size, false, counting())
+            .moved(
+                terminal.view(),
+                to,
+                size,
+                false,
+                MovePlacement::FitOrTab,
+                counting(),
+            )
             .unwrap();
         assert_eq!(
             last_focus(&projects, main),
@@ -5453,7 +5470,14 @@ mod tests {
         );
         projects = projects.relaid(Relaid::Focus { view: four }).unwrap();
         (projects, _) = projects
-            .moved(terminal, MoveTo::Worktree(main), size, true, counting())
+            .moved(
+                terminal.view(),
+                MoveTo::Worktree(main),
+                size,
+                true,
+                MovePlacement::FitOrTab,
+                counting(),
+            )
             .unwrap();
         let both = (last_focus(&projects, main), last_focus(&projects, feat));
         assert_eq!(
@@ -6741,10 +6765,11 @@ mod tests {
         );
 
         let cross_project = projects.moved(
-            alpha_orch,
+            alpha_orch.view(),
             MoveTo::Worktree(beta_main),
             screen,
             false,
+            MovePlacement::FitOrTab,
             counting(),
         );
         assert!(
@@ -6755,10 +6780,11 @@ mod tests {
         );
 
         let within_project = projects.moved(
-            alpha_orch,
+            alpha_orch.view(),
             MoveTo::Worktree(alpha_feat),
             screen,
             false,
+            MovePlacement::FitOrTab,
             counting(),
         );
         assert!(within_project.is_ok());
@@ -6787,5 +6813,109 @@ mod tests {
             "reviving a duplicate orchestrator returns Err instead of panicking"
         );
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn move_view_tab_only_lands_as_tab_collapses_split_and_moves_non_terminal_views() {
+        let mut projects = Projects::default();
+        let lune = clone(&mut projects, "/w/lune", &[]);
+        let main = worktree(&mut projects, lune, "/w/lune/main");
+        let feat = worktree(&mut projects, lune, "/w/lune/feat");
+        let empty_folder = project(&mut projects, "/w/empty");
+        let empty_wt = projects
+            .project_of(empty_folder)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let one = first(&projects, main);
+        let right = Placed::Beside {
+            at: one,
+            towards: layout::Towards::Right,
+        };
+        let split_mate = opened(&mut projects, main, 101, right);
+        let file_view = ViewId::of(102).unwrap();
+        let file_path = lune_protocol::diff::RelativePath::parse("src/lib.rs".to_owned()).unwrap();
+        (projects, _) = change(
+            &projects,
+            Change::Open {
+                worktree: main,
+                view: View::File {
+                    id: file_view,
+                    path: file_path,
+                },
+                placed: Placed::Tab,
+                size: Size::of(120, 40).unwrap(),
+            },
+        )
+        .unwrap();
+        assert_eq!(layout(&projects, main).tabs()[0].views().count(), 2);
+        let room = Size::of(120, 40).unwrap();
+
+        let (moved, landed) = projects
+            .moved(
+                split_mate,
+                MoveTo::Worktree(feat),
+                room,
+                false,
+                MovePlacement::TabOnly,
+                counting(),
+            )
+            .unwrap();
+        assert_eq!(landed, feat);
+        assert_eq!(
+            layout(&moved, main).tabs()[0].views().count(),
+            1,
+            "vacated split in source worktree collapses"
+        );
+        assert_eq!(
+            layout(&moved, feat).tabs().len(),
+            2,
+            "tab-only move opens a new tab even when target has room to split"
+        );
+        assert_eq!(layout(&moved, feat).tabs()[0].views().count(), 1);
+        assert_eq!(layout(&moved, feat).tabs()[1].views().count(), 1);
+
+        let (moved, landed) = moved
+            .moved(
+                file_view,
+                MoveTo::Worktree(empty_wt),
+                room,
+                true,
+                MovePlacement::TabOnly,
+                counting(),
+            )
+            .unwrap();
+        assert_eq!(landed, empty_wt);
+        assert_eq!(views_of(&moved, empty_wt), [file_view]);
+        assert_eq!(layout(&moved, empty_wt).tabs().len(), 1);
+        assert_eq!(layout(&moved, empty_wt).last_focus(), Some(file_view));
+
+        let parsed = Ask::of_api(
+            api::change_projects_request::Change::MoveView(
+                api::change_projects_request::MoveView {
+                    view: file_view.get(),
+                    worktree: feat.get(),
+                },
+            ),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            Ask::MoveView { view, worktree } if view == file_view && worktree == feat
+        ));
+
+        let zero_view = Ask::of_api(
+            api::change_projects_request::Change::MoveView(
+                api::change_projects_request::MoveView {
+                    view: 0,
+                    worktree: feat.get(),
+                },
+            ),
+            |_| unreachable!(),
+        );
+        assert!(zero_view.is_err());
     }
 }

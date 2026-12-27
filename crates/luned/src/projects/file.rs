@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{
-    Change, Closing, Made, MoveTo, ProjectId, Projects, ReviveWorktree, parse, written,
+    Change, Closing, Made, MovePlacement, MoveTo, ProjectId, Projects, ReviveWorktree, parse,
+    written,
 };
 use lune_domain::projects::{FILE_BYTES_MAX, PATH_BYTES_MAX, VIEWS_MAX};
 use lune_domain::projects::{Refused, Relaid, Size, TerminalViewId, ViewId, WorktreeId};
@@ -388,19 +389,20 @@ impl Store {
 
     pub fn moved(
         &mut self,
-        terminal: TerminalViewId,
+        view: ViewId,
         to: MoveTo,
         size: Size,
         focused: bool,
+        placement: MovePlacement,
     ) -> Result<WorktreeId, Failed> {
         let (changed, to) = self
             .kept()?
-            .moved(terminal, to, size, focused, random_id)
+            .moved(view, to, size, focused, placement, random_id)
             .map_err(Failed::Refused)?;
         assert_ne!(
             self.projects(),
             Some(&changed),
-            "a terminal moved changes the projects"
+            "a view moved changes the projects"
         );
         self.written_as(&changed)?;
         self.took(changed)?;

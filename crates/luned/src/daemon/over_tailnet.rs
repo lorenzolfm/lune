@@ -56,7 +56,8 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
             | Change::ReorderWorktrees(_)
             | Change::ReorderTerminals(_)
             | Change::SleepView(_)
-            | Change::WakeView(_),
+            | Change::WakeView(_)
+            | Change::MoveView(_),
         ) => Ok(()),
         None => Err(unserved("ChangeProjects with no change")),
         Some(Change::AddProject(_)) => unserved_change("AddProject"),
@@ -1034,6 +1035,7 @@ mod tests {
             Change::ReorderProjects(change::ReorderProjects::default()),
             Change::ReorderWorktrees(change::ReorderWorktrees::default()),
             Change::ReorderTerminals(change::ReorderTerminals::default()),
+            Change::MoveView(change::MoveView::default()),
         ];
         for change in &served {
             assert!(served_change(Some(change)).is_ok(), "{change:?}");
