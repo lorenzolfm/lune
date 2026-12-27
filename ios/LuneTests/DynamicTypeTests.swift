@@ -1,5 +1,6 @@
 import SwiftUI
 import Testing
+import UIKit
 
 @testable import Lune
 
@@ -32,6 +33,45 @@ struct DynamicTypeTests {
         for size in accessibilitySizes {
             #expect(AdaptiveLineLimit.resolved(2, for: size) == nil)
             #expect(AdaptiveLineLimit.resolved(1, for: size) == nil)
+        }
+    }
+
+    @Test func dictationStatusStripRejectsIdleAndMapsActiveStates() {
+        #expect(DictationStatusStrip.Activity(.idle) == nil)
+        #expect(DictationStatusStrip.Activity(.starting) == .starting)
+        #expect(DictationStatusStrip.Activity(.listening) == .listening)
+        #expect(DictationStatusStrip.Activity(.finishing) == .finishing)
+    }
+
+    @Test func dictationListeningDotScalesWithDynamicType() {
+        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let standardHost = UIHostingController(
+            rootView: DictationListeningDot().dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: DictationListeningDot().dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: bounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: bounds)
+
+        #expect(standardSize.width > 0)
+        #expect(standardSize.height > 0)
+        #expect(accessibilitySize.width > standardSize.width)
+        #expect(accessibilitySize.height > standardSize.height)
+    }
+
+    @Test func agentScreenWrapToggleMeetsMinimumTouchTarget() {
+        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let sizes: [DynamicTypeSize] = [.xSmall, .large, .accessibility5]
+
+        for isWrapped in [false, true] {
+            for typeSize in sizes {
+                let host = UIHostingController(
+                    rootView: AgentScreenWrapToggle(isWrapped: .constant(isWrapped))
+                        .dynamicTypeSize(typeSize))
+                let fitted = host.sizeThatFits(in: bounds)
+                #expect(fitted.width >= Palette.Spacing.touchTarget)
+                #expect(fitted.height >= Palette.Spacing.touchTarget)
+            }
         }
     }
 }
