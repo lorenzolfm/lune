@@ -36,7 +36,7 @@ use rustix::io::Errno;
 
 use crate::core::{self, FOLLOW_DIRS_MAX, FollowDirs, GitStatusStored};
 use crate::log;
-use crate::program::{self, Ran};
+use crate::program::{self, Ran, Wanted};
 use crate::watch::{self, Troubles};
 
 const LIMIT: Duration = Duration::from_mins(1);
@@ -328,6 +328,12 @@ impl Named {
         #[cfg(test)]
         record_git_spawn(&self.0);
         program::run(read_by_luned(&mut self.0), limit)
+    }
+
+    pub fn run_while(mut self, limit: Duration, wanted: &Wanted) -> io::Result<Option<Ran>> {
+        #[cfg(test)]
+        record_git_spawn(&self.0);
+        program::run_while(read_by_luned(&mut self.0), limit, wanted)
     }
 
     pub fn run_prefix(mut self, limit: Duration, most: u64) -> io::Result<(Ran, u64)> {
@@ -2322,11 +2328,80 @@ pub struct WorktreeFile {
     pub state: FileState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackedChange {
+    Unstaged,
+    Staged,
+    PartlyStaged,
+}
+
+impl TrackedChange {
+    const fn state(self) -> FileState {
+        match self {
+            TrackedChange::Unstaged => FileState::Unstaged,
+            TrackedChange::Staged => FileState::Staged,
+            TrackedChange::PartlyStaged => FileState::PartlyStaged,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreePresence {
+    RegularFile,
+    NotRegularFile,
+    NeedsStat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeListingEntry {
+    Untracked,
+    StagedRegular,
+    NotRegularFile(TrackedChange),
+    NeedsStat(TrackedChange),
+}
+
+impl WorktreeListingEntry {
+    const fn state(self) -> FileState {
+        match self {
+            WorktreeListingEntry::Untracked => FileState::Untracked,
+            WorktreeListingEntry::StagedRegular => FileState::Staged,
+            WorktreeListingEntry::NotRegularFile(change)
+            | WorktreeListingEntry::NeedsStat(change) => change.state(),
+        }
+    }
+
+    const fn presence(self) -> WorktreePresence {
+        match self {
+            WorktreeListingEntry::StagedRegular => WorktreePresence::RegularFile,
+            WorktreeListingEntry::NotRegularFile(_) => WorktreePresence::NotRegularFile,
+            WorktreeListingEntry::Untracked | WorktreeListingEntry::NeedsStat(_) => {
+                WorktreePresence::NeedsStat
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorktreeListingStatus {
-    pub states: HashMap<String, FileState>,
-    pub absent: HashSet<String>,
-    pub needs_stat: HashSet<String>,
+    entries: HashMap<String, WorktreeListingEntry>,
+}
+
+impl WorktreeListingStatus {
+    #[must_use]
+    pub fn state(&self, path: &str) -> Option<FileState> {
+        self.entries
+            .get(path)
+            .copied()
+            .map(WorktreeListingEntry::state)
+    }
+
+    #[must_use]
+    pub fn presence(&self, path: &str) -> Option<WorktreePresence> {
+        self.entries
+            .get(path)
+            .copied()
+            .map(WorktreeListingEntry::presence)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2442,34 +2517,35 @@ fn unread_record(record: &[u8]) -> String {
 }
 
 struct ChangedRecord<'a> {
-    state: FileState,
-    worktree_mode: &'a [u8],
+    entry: WorktreeListingEntry,
     path: &'a [u8],
 }
 
 fn parse_changed_record(record: &[u8]) -> Option<ChangedRecord<'_>> {
-    let (worktree_mode_field, path_field, changed) = match record {
-        [b'1', b' ', changed @ ..] => (3, 6, changed),
-        [b'u', b' ', changed @ ..] => (4, 8, changed),
+    let (ordinary, worktree_mode_field, path_field, changed) = match record {
+        [b'1', b' ', changed @ ..] => (true, 3, 6, changed),
+        [b'u', b' ', changed @ ..] => (false, 4, 8, changed),
         _ => return None,
     };
     let [index, worktree, b' ', rest @ ..] = changed else {
         return None;
     };
-    let state = match (index, worktree) {
+    let change = match (index, worktree) {
         (b'.', b'.') => return None,
-        (b'.', _) => FileState::Unstaged,
-        (_, b'.') => FileState::Staged,
-        _ => FileState::PartlyStaged,
+        (b'.', _) => TrackedChange::Unstaged,
+        (_, b'.') => TrackedChange::Staged,
+        _ => TrackedChange::PartlyStaged,
     };
     let mut fields = rest.splitn(path_field + 1, |&byte| byte == b' ');
     let worktree_mode = fields.nth(worktree_mode_field)?;
     let path = fields.nth(path_field - worktree_mode_field - 1)?;
-    Some(ChangedRecord {
-        state,
-        worktree_mode,
-        path,
-    })
+    let entry = match (ordinary, index, worktree, worktree_mode) {
+        (true, b'D', b'.', _) => WorktreeListingEntry::NeedsStat(TrackedChange::Staged),
+        (_, _, _, b"000000" | b"160000") => WorktreeListingEntry::NotRegularFile(change),
+        (true, _, b'.', b"100644" | b"100755") => WorktreeListingEntry::StagedRegular,
+        _ => WorktreeListingEntry::NeedsStat(change),
+    };
+    Some(ChangedRecord { entry, path })
 }
 
 fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
@@ -2477,7 +2553,7 @@ fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
         (FileState::Untracked, path)
     } else {
         let changed = parse_changed_record(record).ok_or_else(|| unread_record(record))?;
-        (changed.state, changed.path)
+        (changed.entry.state(), changed.path)
     };
     if path.is_empty() {
         return Err("a status record names no path".to_owned());
@@ -2491,27 +2567,19 @@ fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
 fn parse_worktree_listing_status(raw: &[u8]) -> Result<WorktreeListingStatus, String> {
     let mut listing = WorktreeListingStatus::default();
     for record in status_records(raw).filter(|record| !record.starts_with(b"# ")) {
-        if let Some(path) = record.strip_prefix(b"? ") {
-            if path.is_empty() {
-                return Err("a status record names no path".to_owned());
-            }
-            listing.states.insert(
-                String::from_utf8_lossy(path).into_owned(),
-                FileState::Untracked,
-            );
-            continue;
-        }
-        let changed = parse_changed_record(record).ok_or_else(|| unread_record(record))?;
-        if changed.path.is_empty() {
+        let (path, entry) = if let Some(path) = record.strip_prefix(b"? ") {
+            (path, WorktreeListingEntry::Untracked)
+        } else {
+            let changed = parse_changed_record(record).ok_or_else(|| unread_record(record))?;
+            (changed.path, changed.entry)
+        };
+        if path.is_empty() {
             return Err("a status record names no path".to_owned());
         }
-        let path = String::from_utf8_lossy(changed.path).into_owned();
-        if changed.worktree_mode == b"000000" {
-            listing.absent.insert(path.clone());
-        } else if changed.worktree_mode == b"120000" {
-            listing.needs_stat.insert(path.clone());
-        }
-        listing.states.insert(path, changed.state);
+        let Ok(path) = std::str::from_utf8(path) else {
+            continue;
+        };
+        listing.entries.insert(path.to_owned(), entry);
     }
     Ok(listing)
 }
@@ -2577,15 +2645,19 @@ fn parse_head_and_files(raw: &[u8]) -> Result<HeadAndFiles, String> {
     })
 }
 
+fn status_command(dir: &Dir, words: &[&'static str]) -> Git {
+    let mut git = Git::at(dir, "status");
+    git.args(["--porcelain=v2", "-z", "--no-renames"])
+        .args(words.iter().copied());
+    git
+}
+
 fn read_status<T>(
     dir: &Dir,
     words: &[&'static str],
     parse: impl FnOnce(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut git = Git::at(dir, "status");
-    git.args(["--porcelain=v2", "-z", "--no-renames"])
-        .args(words.iter().copied());
-    let ran = git
+    let ran = status_command(dir, words)
         .run(LIMIT)
         .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
     ran.answer()
@@ -2597,8 +2669,18 @@ pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
     status_files(dir, "-unormal")
 }
 
-pub fn worktree_listing_status(dir: &Dir) -> Result<WorktreeListingStatus, String> {
-    read_status(dir, &["-unormal"], parse_worktree_listing_status)
+pub fn worktree_listing_status(
+    dir: &Dir,
+    wanted: &Wanted,
+) -> Result<WorktreeListingStatus, String> {
+    let ran = status_command(dir, &["-unormal"])
+        .named(std::iter::empty::<&str>())
+        .run_while(LIMIT, wanted)
+        .map_err(|error| format!("git status in {dir} could not be run: {error}"))?
+        .ok_or_else(|| format!("git status in {dir}: cancelled"))?;
+    ran.answer()
+        .and_then(|stdout| parse_worktree_listing_status(&stdout))
+        .map_err(|why| format!("git status in {dir}: {why}"))
 }
 
 fn has_staged(dir: &Dir) -> Result<bool, String> {
@@ -15094,10 +15176,11 @@ mod tests {
     }
 
     #[test]
-    fn worktree_listing_status_records_absent_and_symlink_worktree_modes() {
+    fn worktree_listing_status_records_presence_and_ignores_non_utf8_collisions() {
         use std::os::unix::fs::symlink;
 
-        use super::FileState::{PartlyStaged, Unstaged, Untracked};
+        use super::FileState::{PartlyStaged, Staged, Unstaged, Untracked};
+        use super::WorktreePresence::{NeedsStat, NotRegularFile, RegularFile};
 
         let holder = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(holder.path()).unwrap();
@@ -15107,6 +15190,9 @@ mod tests {
         fs::write(root.join("typechange.rs"), "base\n").unwrap();
         fs::write(root.join("conflict.rs"), "base\n").unwrap();
         fs::write(root.join("target.rs"), "target\n").unwrap();
+        fs::write(root.join("rm_cached.rs"), "cached\n").unwrap();
+        fs::create_dir(root.join("onlydir")).unwrap();
+        fs::write(root.join("onlydir/inner.rs"), "inner\n").unwrap();
         scratch(&root, &["add", "."]).unwrap();
         scratch(&root, &["commit", "-q", "-m", "base"]).unwrap();
 
@@ -15123,25 +15209,43 @@ mod tests {
         fs::remove_file(root.join("gone.rs")).unwrap();
         fs::remove_file(root.join("typechange.rs")).unwrap();
         symlink("target.rs", root.join("typechange.rs")).unwrap();
+        fs::write(root.join("staged_only.rs"), "staged\n").unwrap();
+        scratch(&root, &["add", "staged_only.rs"]).unwrap();
         fs::write(root.join("staged_then_gone.rs"), "new\n").unwrap();
         scratch(&root, &["add", "staged_then_gone.rs"]).unwrap();
         fs::remove_file(root.join("staged_then_gone.rs")).unwrap();
+        scratch(&root, &["rm", "-q", "--cached", "rm_cached.rs"]).unwrap();
+        scratch(&root, &["rm", "-q", "--cached", "onlydir/inner.rs"]).unwrap();
         fs::write(root.join("fresh.rs"), "untracked\n").unwrap();
 
-        let status = super::worktree_listing_status(&dir).unwrap();
-        assert_eq!(status.states.get("gone.rs"), Some(&Unstaged));
-        assert_eq!(
-            status.states.get("staged_then_gone.rs"),
-            Some(&PartlyStaged)
-        );
-        assert_eq!(status.states.get("conflict.rs"), Some(&PartlyStaged));
-        assert_eq!(status.states.get("typechange.rs"), Some(&Unstaged));
-        assert_eq!(status.states.get("fresh.rs"), Some(&Untracked));
-        assert!(status.absent.contains("gone.rs"));
-        assert!(status.absent.contains("staged_then_gone.rs"));
-        assert!(status.absent.contains("conflict.rs"));
-        assert!(!status.absent.contains("typechange.rs"));
-        assert!(status.needs_stat.contains("typechange.rs"));
-        assert!(!status.needs_stat.contains("gone.rs"));
+        let status =
+            super::worktree_listing_status(&dir, &crate::program::Wanted::always()).unwrap();
+        assert_eq!(status.state("gone.rs"), Some(Unstaged));
+        assert_eq!(status.presence("gone.rs"), Some(NotRegularFile));
+        assert_eq!(status.state("staged_only.rs"), Some(Staged));
+        assert_eq!(status.presence("staged_only.rs"), Some(RegularFile));
+        assert_eq!(status.state("staged_then_gone.rs"), Some(PartlyStaged));
+        assert_eq!(status.presence("staged_then_gone.rs"), Some(NotRegularFile));
+        assert_eq!(status.state("conflict.rs"), Some(PartlyStaged));
+        assert_eq!(status.presence("conflict.rs"), Some(NotRegularFile));
+        assert_eq!(status.state("typechange.rs"), Some(Unstaged));
+        assert_eq!(status.presence("typechange.rs"), Some(NeedsStat));
+        assert_eq!(status.state("rm_cached.rs"), Some(Untracked));
+        assert_eq!(status.presence("rm_cached.rs"), Some(NeedsStat));
+        assert_eq!(status.state("onlydir/inner.rs"), Some(Staged));
+        assert_eq!(status.presence("onlydir/inner.rs"), Some(NeedsStat));
+        assert_eq!(status.state("onlydir/"), Some(Untracked));
+        assert_eq!(status.presence("onlydir/"), Some(NeedsStat));
+        assert_eq!(status.state("fresh.rs"), Some(Untracked));
+        assert_eq!(status.presence("fresh.rs"), Some(NeedsStat));
+
+        let (cancel, wanted) = crate::program::cancel();
+        cancel.give_up();
+        let cancelled = super::worktree_listing_status(&dir, &wanted).unwrap_err();
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
+
+        let raw = b"1 .D N... 100644 100644 000000 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 a\xffb\0";
+        let parsed = super::parse_worktree_listing_status(raw).unwrap();
+        assert_eq!(parsed.presence("a\u{FFFD}b"), None);
     }
 }
