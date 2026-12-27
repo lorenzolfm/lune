@@ -2871,21 +2871,21 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
     Said::new(body).expect("a CI fix is asked for in words")
 }
 
-pub fn merge_pr_checked(
+fn run_pr_merge_checked(
     dir: &Dir,
     page: &PullPage,
     merge_method: MergeMethod,
     expected_head: &GitOid,
+    extra_args: &[String],
+    metric_label: &'static str,
     check_arrived: bool,
     still_current: impl Fn() -> bool,
+    on_merged: impl FnOnce(),
 ) -> Result<MergeOutcome, RateLimitHit> {
     if check_arrived {
         match github::confirm_merge(page, expected_head) {
             Ok(github::MergeConfirmation::Merged) => {
-                github::client().invalidate_pull(page);
-                if let Some(repo) = github::local_repository(dir) {
-                    github::client().invalidate_repo(&repo);
-                }
+                on_merged();
                 return Ok(MergeOutcome::Merged);
             }
             Ok(github::MergeConfirmation::Pending | github::MergeConfirmation::NotMerged) => {}
@@ -2897,27 +2897,26 @@ pub fn merge_pr_checked(
         return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
     }
     let mut gh = Command::new("gh");
-    let args = [
+    let mut args = Vec::with_capacity(6 + extra_args.len());
+    args.extend_from_slice(&[
         "pr",
         "merge",
         merge_method.gh_flag(),
         "--match-head-commit",
         expected_head.as_str(),
-        page.url(),
-    ];
+    ]);
+    args.extend(extra_args.iter().map(String::as_str));
+    args.push(page.url());
     git::local(gh.args(args).current_dir(dir));
     match github::client().run_gh(
         Resource::GraphQl,
-        "flows::merge_pr",
+        metric_label,
         &mut gh,
         "gh pr merge",
         MERGE_LIMIT,
     ) {
         Ok(_) => {
-            github::client().invalidate_pull(page);
-            if let Some(repo) = github::local_repository(dir) {
-                github::client().invalidate_repo(&repo);
-            }
+            on_merged();
             Ok(MergeOutcome::Merged)
         }
         Err(GitHubError::RateLimited(hit)) => Err(hit),
@@ -2929,6 +2928,32 @@ pub fn merge_pr_checked(
             }
         }
     }
+}
+
+pub fn merge_pr_checked(
+    dir: &Dir,
+    page: &PullPage,
+    merge_method: MergeMethod,
+    expected_head: &GitOid,
+    check_arrived: bool,
+    still_current: impl Fn() -> bool,
+) -> Result<MergeOutcome, RateLimitHit> {
+    run_pr_merge_checked(
+        dir,
+        page,
+        merge_method,
+        expected_head,
+        &[],
+        "flows::merge_pr",
+        check_arrived,
+        still_current,
+        || {
+            github::client().invalidate_pull(page);
+            if let Some(repo) = github::local_repository(dir) {
+                github::client().invalidate_repo(&repo);
+            }
+        },
+    )
 }
 
 fn batch_commit_message(dir: &Dir, head: &GitOid, pr: &PullPage) -> String {
@@ -3354,57 +3379,23 @@ pub fn merge_batch_checked(
         riders.len() < LAND_BATCH_MAX,
         "a batch merge stays within LAND_BATCH_MAX"
     );
-    if check_arrived {
-        match github::confirm_merge(leader_pr, expected_head) {
-            Ok(github::MergeConfirmation::Merged) => {
-                close_batch_riders(dir, leader_pr, riders);
-                return Ok(MergeOutcome::Merged);
-            }
-            Ok(github::MergeConfirmation::Pending | github::MergeConfirmation::NotMerged) => {}
-            Err(GitHubError::RateLimited(hit)) => return Err(hit),
-            Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
-        }
-    }
-    if !still_current() {
-        return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
-    }
-    let mut gh = Command::new("gh");
-    let mut args = vec![
-        "pr".to_owned(),
-        "merge".to_owned(),
-        merge_method.gh_flag().to_owned(),
-        "--match-head-commit".to_owned(),
-        expected_head.as_str().to_owned(),
-    ];
-    if merge_method == MergeMethod::Squash {
+    let extra_args = if merge_method == MergeMethod::Squash {
         let (subject, body) = batch_squash_subject_and_body(leader_pr, riders);
-        args.push("--subject".to_owned());
-        args.push(subject);
-        args.push("--body".to_owned());
-        args.push(body);
-    }
-    args.push(leader_pr.url().to_owned());
-    git::local(gh.args(&args).current_dir(dir));
-    match github::client().run_gh(
-        Resource::GraphQl,
+        vec!["--subject".to_owned(), subject, "--body".to_owned(), body]
+    } else {
+        Vec::new()
+    };
+    run_pr_merge_checked(
+        dir,
+        leader_pr,
+        merge_method,
+        expected_head,
+        &extra_args,
         "flows::merge_batch",
-        &mut gh,
-        "gh pr merge",
-        MERGE_LIMIT,
-    ) {
-        Ok(_) => {
-            close_batch_riders(dir, leader_pr, riders);
-            Ok(MergeOutcome::Merged)
-        }
-        Err(GitHubError::RateLimited(hit)) => Err(hit),
-        Err(GitHubError::Failed(why)) => {
-            if is_merge_race(&why) {
-                Ok(MergeOutcome::BaseUpdatedRace)
-            } else {
-                Ok(MergeOutcome::Failed(why))
-            }
-        }
-    }
+        check_arrived,
+        still_current,
+        || close_batch_riders(dir, leader_pr, riders),
+    )
 }
 
 #[must_use]
@@ -7671,6 +7662,172 @@ mod tests {
         assert_eq!(
             diff.err().as_deref(),
             Some("fetching incremental review changes panicked")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_pr_checked_and_merge_batch_checked_share_outcomes_and_args() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_SHARED_PR_MERGE_INNER";
+
+        if let Ok(packed) = env::var(INNER) {
+            let mut lines = packed.lines();
+            let dir = Dir::parse(lines.next().unwrap()).unwrap();
+            let log_path = lines.next().unwrap();
+            let mode_path = lines.next().unwrap();
+            let pr1 = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
+            let pr2 = PullPage::parse("https://github.com/owner/repo/pull/2").unwrap();
+            let head = GitOid::parse(&"c".repeat(40)).unwrap();
+            let riders = vec![StackedMember {
+                worktree: WorktreeId::of(2).unwrap(),
+                pr: pr2,
+            }];
+
+            std::fs::write(mode_path, "arrived\n").unwrap();
+            let arrived =
+                merge_pr_checked(&dir, &pr1, MergeMethod::Squash, &head, true, || true).unwrap();
+            assert_eq!(arrived, MergeOutcome::Merged);
+            let log = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                !log.contains("pr merge"),
+                "confirmed single PR merge must skip gh pr merge:\n{log}"
+            );
+
+            std::fs::write(log_path, "").unwrap();
+            std::fs::write(mode_path, "ok\n").unwrap();
+            let single =
+                merge_pr_checked(&dir, &pr1, MergeMethod::Squash, &head, false, || true).unwrap();
+            assert_eq!(single, MergeOutcome::Merged);
+            let log = std::fs::read_to_string(log_path).unwrap();
+            assert_eq!(
+                log.trim(),
+                format!(
+                    "pr merge --squash --match-head-commit {} {}",
+                    head.as_str(),
+                    pr1.url()
+                )
+            );
+
+            std::fs::write(log_path, "").unwrap();
+            let batch_rebase = merge_batch_checked(
+                &dir,
+                &pr1,
+                MergeMethod::Rebase,
+                &head,
+                &riders,
+                false,
+                || true,
+            )
+            .unwrap();
+            assert_eq!(batch_rebase, MergeOutcome::Merged);
+            let log = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                log.contains(&format!(
+                    "pr merge --rebase --match-head-commit {} {}",
+                    head.as_str(),
+                    pr1.url()
+                )),
+                "non-squash batch merge must omit --subject and --body:\n{log}"
+            );
+            assert!(
+                !log.contains("--subject"),
+                "non-squash batch merge must not pass --subject:\n{log}"
+            );
+            assert!(
+                log.contains("pr close https://github.com/owner/repo/pull/2"),
+                "non-squash batch merge must close riders:\n{log}"
+            );
+
+            std::fs::write(mode_path, "race\n").unwrap();
+            let race =
+                merge_pr_checked(&dir, &pr1, MergeMethod::Squash, &head, false, || true).unwrap();
+            assert_eq!(race, MergeOutcome::BaseUpdatedRace);
+            let batch_race = merge_batch_checked(
+                &dir,
+                &pr1,
+                MergeMethod::Squash,
+                &head,
+                &riders,
+                false,
+                || true,
+            )
+            .unwrap();
+            assert_eq!(batch_race, MergeOutcome::BaseUpdatedRace);
+
+            std::fs::write(mode_path, "rate_limit\n").unwrap();
+            let limited = merge_pr_checked(&dir, &pr1, MergeMethod::Squash, &head, false, || true);
+            assert!(
+                limited.is_err(),
+                "rate limit error must surface as Err(RateLimitHit): {limited:?}"
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log_path = root.join("gh.log");
+        let mode_path = root.join("gh.mode");
+        std::fs::write(&log_path, "").unwrap();
+        std::fs::write(&mode_path, "ok\n").unwrap();
+        let head = "c".repeat(40);
+        let gh_script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             IFS= read -r mode < '{mode}' || mode=ok\n\
+             if [ \"$1 $2 $3\" = 'pr view --json' ]; then\n\
+                 printf '%s\\n' '{{\"state\":\"MERGED\",\"url\":\"https://github.com/owner/repo/pull/1\",\"headRefOid\":\"{head}\"}}'\n\
+                 exit 0\n\
+             fi\n\
+             if [ \"$1 $2\" = 'pr close' ]; then\n\
+                 exit 0\n\
+             fi\n\
+             if [ \"$1 $2\" = 'pr merge' ]; then\n\
+                 case \"$mode\" in\n\
+                     ok) exit 0 ;;\n\
+                     race) printf 'Pull request head branch is out of date\\n' >&2; exit 1 ;;\n\
+                     rate_limit) printf 'GraphQL: API rate limit exceeded for user\\n' >&2; exit 1 ;;\n\
+                     *) printf 'unknown mode: %s\\n' \"$mode\" >&2; exit 2 ;;\n\
+                 esac\n\
+             fi\n\
+             printf 'unexpected gh args: %s\\n' \"$*\" >&2\n\
+             exit 2\n",
+            log = log_path.display(),
+            mode = mode_path.display(),
+            head = head,
+        );
+        let gh = bin.join("gh");
+        std::fs::write(&gh, gh_script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let current_path = env::var_os("PATH").unwrap_or_default();
+        let path =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&current_path))).unwrap();
+        let name =
+            "flows::ops::tests::merge_pr_checked_and_merge_batch_checked_share_outcomes_and_args";
+        let ran = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("PATH", path)
+            .env(
+                INNER,
+                format!(
+                    "{}\n{}\n{}",
+                    root.display(),
+                    log_path.display(),
+                    mode_path.display()
+                ),
+            )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
