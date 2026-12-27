@@ -22,7 +22,6 @@ pub fn process(pid: ProcessId) -> Option<Process> {
         parent: ProcessId::new(info.pbi_ppid),
         group,
         name: lune_macos_proc::c_char_array_to_string(&info.pbi_comm),
-        sleeps: String::new(),
         stopped: info.pbi_status == libc::SSTOP,
         terminal,
     })

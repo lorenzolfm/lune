@@ -12,13 +12,15 @@ const TASKS_MAX: usize = 256;
 
 pub fn process(pid: ProcessId) -> Option<Process> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let mut read = stat_of(&stat)?;
+    let read = stat_of(&stat)?;
     assert_eq!(read.pid, pid, "/proc/{pid}/stat is another's");
-    let sleeps = fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
-    if sleeps != "0" {
-        sleeps.trim().clone_into(&mut read.sleeps);
-    }
     Some(read)
+}
+
+pub fn sleeps(pid: ProcessId) -> Option<String> {
+    let sleeps = fs::read_to_string(format!("/proc/{pid}/wchan")).ok()?;
+    let trimmed = sleeps.trim();
+    (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
 }
 
 fn stat_of(stat: &[u8]) -> Option<Process> {
@@ -48,7 +50,6 @@ fn stat_of(stat: &[u8]) -> Option<Process> {
         parent,
         group,
         name,
-        sleeps: String::new(),
         stopped: state == "T",
         terminal,
     })
