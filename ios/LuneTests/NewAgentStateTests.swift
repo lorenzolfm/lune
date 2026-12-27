@@ -46,6 +46,7 @@ struct NewAgentStateTests {
                 isLanded: false
             )
 
+            #expect(state.composerAccess == .draftOnly)
             #expect(!state.ready)
             #expect(!state.canStart)
             #expect(state.canDictate)
@@ -54,53 +55,40 @@ struct NewAgentStateTests {
     }
 
     @Test func launchStateShowsMissingFieldHintsWhenOnlineAndAllowsLaunchWhenReady() {
-        let empty = NewAgentLaunchState(
-            machine: "vps",
-            reach: .reached,
-            branch: "   ",
-            prompt: "\n",
-            isLocked: false,
-            isLanded: false
-        )
+        func online(branch: String, prompt: String) -> NewAgentLaunchState {
+            NewAgentLaunchState(
+                machine: "vps",
+                reach: .reached,
+                branch: branch,
+                prompt: prompt,
+                isLocked: false,
+                isLanded: false
+            )
+        }
+
+        let empty = online(branch: "   ", prompt: "\n")
+        #expect(empty.composerAccess == .full)
         #expect(!empty.ready)
         #expect(!empty.canStart)
         #expect(empty.canDictate)
         #expect(empty.bottomBarHint == "Enter a branch name and prompt to start.")
 
-        let promptOnly = NewAgentLaunchState(
-            machine: "vps",
-            reach: .reached,
-            branch: "",
-            prompt: "Run tests",
-            isLocked: false,
-            isLanded: false
-        )
+        let promptOnly = online(branch: "", prompt: "Run tests")
+        #expect(promptOnly.composerAccess == .full)
         #expect(!promptOnly.ready)
         #expect(!promptOnly.canStart)
         #expect(promptOnly.canDictate)
         #expect(promptOnly.bottomBarHint == "Enter a branch name to start.")
 
-        let branchOnly = NewAgentLaunchState(
-            machine: "vps",
-            reach: .reached,
-            branch: "fix-bug",
-            prompt: "",
-            isLocked: false,
-            isLanded: false
-        )
+        let branchOnly = online(branch: "fix-bug", prompt: "")
+        #expect(branchOnly.composerAccess == .full)
         #expect(branchOnly.ready)
         #expect(!branchOnly.canStart)
         #expect(branchOnly.canDictate)
         #expect(branchOnly.bottomBarHint == "Enter or dictate a prompt to start.")
 
-        let ready = NewAgentLaunchState(
-            machine: "vps",
-            reach: .reached,
-            branch: "fix-bug",
-            prompt: "Run tests",
-            isLocked: false,
-            isLanded: false
-        )
+        let ready = online(branch: "fix-bug", prompt: "Run tests")
+        #expect(ready.composerAccess == .full)
         #expect(ready.ready)
         #expect(ready.canStart)
         #expect(ready.canDictate)
@@ -108,57 +96,23 @@ struct NewAgentStateTests {
     }
 
     @Test func launchStateGatesDictationAndHidesHintsWhileLockedOrLanded() {
-        let lockedOnline = NewAgentLaunchState(
-            machine: "vps",
-            reach: .reached,
-            branch: "fix-bug",
-            prompt: "Run tests",
-            isLocked: true,
-            isLanded: false
-        )
-        #expect(lockedOnline.ready)
-        #expect(!lockedOnline.canStart)
-        #expect(!lockedOnline.canDictate)
-        #expect(lockedOnline.bottomBarHint == nil)
-
-        let lockedOffline = NewAgentLaunchState(
-            machine: "vps",
-            reach: .offline,
-            branch: "fix-bug",
-            prompt: "Run tests",
-            isLocked: true,
-            isLanded: false
-        )
-        #expect(!lockedOffline.ready)
-        #expect(!lockedOffline.canStart)
-        #expect(!lockedOffline.canDictate)
-        #expect(lockedOffline.bottomBarHint == nil)
-
-        let landedOnline = NewAgentLaunchState(
-            machine: "vps",
-            reach: .reached,
-            branch: "fix-bug",
-            prompt: "Run tests",
-            isLocked: false,
-            isLanded: true
-        )
-        #expect(!landedOnline.ready)
-        #expect(!landedOnline.canStart)
-        #expect(!landedOnline.canDictate)
-        #expect(landedOnline.bottomBarHint == nil)
-
-        let landedOffline = NewAgentLaunchState(
-            machine: "vps",
-            reach: .offline,
-            branch: "fix-bug",
-            prompt: "Run tests",
-            isLocked: false,
-            isLanded: true
-        )
-        #expect(!landedOffline.ready)
-        #expect(!landedOffline.canStart)
-        #expect(!landedOffline.canDictate)
-        #expect(landedOffline.bottomBarHint == nil)
+        for reach in [NewAgentReach.reached, .reaching, .offline] {
+            for (isLocked, isLanded) in [(true, false), (false, true)] {
+                let state = NewAgentLaunchState(
+                    machine: "vps",
+                    reach: reach,
+                    branch: "fix-bug",
+                    prompt: "Run tests",
+                    isLocked: isLocked,
+                    isLanded: isLanded
+                )
+                #expect(state.composerAccess == .locked)
+                #expect(!state.ready)
+                #expect(!state.canStart)
+                #expect(!state.canDictate)
+                #expect(state.bottomBarHint == nil)
+            }
+        }
     }
 
     @Test func handoffStatusDistinguishesWaitingReachingAndOffline() {

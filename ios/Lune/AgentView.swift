@@ -178,7 +178,11 @@ struct AgentView: View {
             answers(to: waiting, disabled: disabled)
             if !acceptsWords(waiting), hasOutboxNote {
                 Section {
-                    OutboxNote(outbox: outbox, enabled: availability.canInteract && !answering) {
+                    OutboxNote(
+                        outbox: outbox,
+                        enabled: availability.composerAccess(busy: answering || outbox.locked)
+                            .canSend
+                    ) {
                         send(on: waiting.at)
                     }
                 }
