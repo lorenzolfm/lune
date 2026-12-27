@@ -54,6 +54,15 @@ enum ChangedSide {
     Added,
 }
 
+impl ChangedSide {
+    const fn ref_name(self) -> &'static str {
+        match self {
+            ChangedSide::Deleted => "DeletedRef",
+            ChangedSide::Added => "AddedRef",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChangedRef {
     file: usize,
@@ -63,15 +72,6 @@ struct ChangedRef {
 }
 
 impl ChangedRef {
-    const fn new(file: usize, hunk: usize, block: usize, line: usize) -> ChangedRef {
-        ChangedRef {
-            file,
-            hunk,
-            block,
-            line,
-        }
-    }
-
     const fn file(self) -> usize {
         self.file
     }
@@ -83,14 +83,9 @@ impl ChangedRef {
     fn block(self, patch: &Patch, side: ChangedSide) -> &ChangedBlock {
         match &patch.files[self.file].hunks()[self.hunk].blocks[self.block] {
             Block::Changed(changed) => changed,
-            Block::Context(_) => match side {
-                ChangedSide::Deleted => {
-                    unreachable!("DeletedRef is only constructed for Changed blocks")
-                }
-                ChangedSide::Added => {
-                    unreachable!("AddedRef is only constructed for Changed blocks")
-                }
-            },
+            Block::Context(_) => {
+                unreachable!("{} is only constructed for Changed blocks", side.ref_name())
+            }
         }
     }
 
@@ -542,22 +537,22 @@ impl SplitLayout {
                                 Block::Changed(changed) => {
                                     let left_start = rows.len() + pending_left.len();
                                     for (line_index, del) in changed.deleted().iter().enumerate() {
-                                        let at = DeletedRef(ChangedRef::new(
-                                            file_index,
-                                            hunk_index,
-                                            block_index,
-                                            line_index,
-                                        ));
+                                        let at = DeletedRef(ChangedRef {
+                                            file: file_index,
+                                            hunk: hunk_index,
+                                            block: block_index,
+                                            line: line_index,
+                                        });
                                         pending_left.push(LeftRow::Deleted { line: del.line, at });
                                     }
                                     let right_start = rows.len() + pending_right.len();
                                     for (line_index, add) in changed.added().iter().enumerate() {
-                                        let at = AddedRef(ChangedRef::new(
-                                            file_index,
-                                            hunk_index,
-                                            block_index,
-                                            line_index,
-                                        ));
+                                        let at = AddedRef(ChangedRef {
+                                            file: file_index,
+                                            hunk: hunk_index,
+                                            block: block_index,
+                                            line: line_index,
+                                        });
                                         pending_right.push(RightRow::Added { line: add.line, at });
                                     }
                                     let shape = match changed {
@@ -590,7 +585,7 @@ impl SplitLayout {
             }
             push_file_span(&mut files, file_index, start_row, rows.len());
         }
-        assert_layout_invariants(patch, &files, &hunks, rows.len(), "split");
+        assert_layout_invariants(patch, &files, &hunks, rows.len(), LayoutKind::Split);
         for ribbon in &ribbons {
             let (left, right) = ribbon.shape.spans();
             assert!(left.end <= rows.len(), "ribbon left end fits layout");
@@ -607,6 +602,21 @@ impl SplitLayout {
     #[must_use]
     pub fn row_count(&self) -> usize {
         self.rows.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutKind {
+    Split,
+    Unified,
+}
+
+impl LayoutKind {
+    const fn label(self) -> &'static str {
+        match self {
+            LayoutKind::Split => "split",
+            LayoutKind::Unified => "unified",
+        }
     }
 }
 
@@ -627,15 +637,16 @@ fn assert_layout_invariants(
     files: &[FileSpan],
     hunks: &[HunkAnchor],
     row_count: usize,
-    layout: &str,
+    layout: LayoutKind,
 ) {
+    let label = layout.label();
     assert_eq!(
         files.len(),
         patch.files.len(),
-        "every patch file has a {layout} span"
+        "every patch file has a {label} span"
     );
     for anchor in hunks {
-        assert!(anchor.row < row_count, "{layout} hunk anchor fits layout");
+        assert!(anchor.row < row_count, "{label} hunk anchor fits layout");
     }
 }
 
@@ -798,24 +809,24 @@ impl UnifiedLayout {
                                 }
                                 Block::Changed(changed) => {
                                     for (line_index, del) in changed.deleted().iter().enumerate() {
-                                        let at = DeletedRef(ChangedRef::new(
-                                            file_index,
-                                            hunk_index,
-                                            block_index,
-                                            line_index,
-                                        ));
+                                        let at = DeletedRef(ChangedRef {
+                                            file: file_index,
+                                            hunk: hunk_index,
+                                            block: block_index,
+                                            line: line_index,
+                                        });
                                         rows.push(UnifiedRow::Deleted {
                                             old_line: del.line,
                                             at,
                                         });
                                     }
                                     for (line_index, add) in changed.added().iter().enumerate() {
-                                        let at = AddedRef(ChangedRef::new(
-                                            file_index,
-                                            hunk_index,
-                                            block_index,
-                                            line_index,
-                                        ));
+                                        let at = AddedRef(ChangedRef {
+                                            file: file_index,
+                                            hunk: hunk_index,
+                                            block: block_index,
+                                            line: line_index,
+                                        });
                                         rows.push(UnifiedRow::Added {
                                             new_line: add.line,
                                             at,
@@ -829,7 +840,7 @@ impl UnifiedLayout {
             }
             push_file_span(&mut files, file_index, start_row, rows.len());
         }
-        assert_layout_invariants(patch, &files, &hunks, rows.len(), "unified");
+        assert_layout_invariants(patch, &files, &hunks, rows.len(), LayoutKind::Unified);
         UnifiedLayout { rows, files, hunks }
     }
 }
@@ -1097,7 +1108,12 @@ diff --git a/src/added.rs b/src/added.rs
     #[should_panic(expected = "DeletedRef is only constructed for Changed blocks")]
     fn deleted_ref_panics_when_indexing_context_block() {
         let patch = Patch::parse(MULTI_HUNK.as_bytes());
-        let invalid = DeletedRef(ChangedRef::new(0, 0, 0, 0));
+        let invalid = DeletedRef(ChangedRef {
+            file: 0,
+            hunk: 0,
+            block: 0,
+            line: 0,
+        });
         let _ = invalid.get(&patch);
     }
 
@@ -1105,7 +1121,12 @@ diff --git a/src/added.rs b/src/added.rs
     #[should_panic(expected = "AddedRef is only constructed for Changed blocks")]
     fn added_ref_panics_when_indexing_context_block() {
         let patch = Patch::parse(MULTI_HUNK.as_bytes());
-        let invalid = AddedRef(ChangedRef::new(0, 0, 0, 0));
+        let invalid = AddedRef(ChangedRef {
+            file: 0,
+            hunk: 0,
+            block: 0,
+            line: 0,
+        });
         let _ = invalid.get(&patch);
     }
 }
