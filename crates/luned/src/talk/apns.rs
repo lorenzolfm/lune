@@ -1,0 +1,744 @@
+use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http::{Method, Request, StatusCode, header};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::DecodePrivateKey as _;
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+use super::push::{PushNotice, PushOutcome, PushTransport};
+use crate::devices;
+use crate::log;
+use crate::notifications::{self, ApnsConfig, NotificationsConfig};
+use crate::push_devices::{PushDeviceStore, PushEnvironment, PushRegistration};
+
+const KEY_BYTES_MAX: u64 = 16 * 1024;
+const JWT_TTL: Duration = Duration::from_mins(50);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const APNS_PORT: u16 = 443;
+
+const _: () = assert!(KEY_BYTES_MAX > 0);
+
+#[derive(Serialize)]
+struct JwtHeader<'a> {
+    alg: &'static str,
+    kid: &'a str,
+}
+
+#[derive(Serialize)]
+struct JwtClaims<'a> {
+    iss: &'a str,
+    iat: u64,
+}
+
+struct CachedJwt {
+    issued_at: SystemTime,
+    token: String,
+}
+
+pub struct JwtSigner {
+    signing_key: SigningKey,
+    key_id: String,
+    team_id: String,
+    cached: Mutex<Option<CachedJwt>>,
+}
+
+impl fmt::Debug for JwtSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JwtSigner")
+            .field("key_id", &self.key_id)
+            .field("team_id", &self.team_id)
+            .field("signing_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl JwtSigner {
+    pub fn from_pem_file(path: &Path, key_id: String, team_id: String) -> Result<Self, String> {
+        let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        devices::owned_and_private(&file).map_err(|why| format!("{}: {why}", path.display()))?;
+        let mut pem = Vec::new();
+        file.take(KEY_BYTES_MAX + 1)
+            .read_to_end(&mut pem)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let len = u64::try_from(pem.len()).expect("key length fits u64");
+        if len > KEY_BYTES_MAX {
+            return Err(format!("{}: exceeds {KEY_BYTES_MAX} bytes", path.display()));
+        }
+        let pem_text = String::from_utf8(pem)
+            .map_err(|_| format!("{}: is not valid UTF-8", path.display()))?;
+        Self::from_pem_str(&pem_text, key_id, team_id)
+    }
+
+    pub fn from_pem_str(pem: &str, key_id: String, team_id: String) -> Result<Self, String> {
+        let signing_key = SigningKey::from_pkcs8_pem(pem)
+            .map_err(|_| "invalid PKCS#8 P-256 private key".to_owned())?;
+        Ok(Self {
+            signing_key,
+            key_id,
+            team_id,
+            cached: Mutex::new(None),
+        })
+    }
+
+    pub fn token_at(&self, now: SystemTime) -> Result<String, String> {
+        let mut guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && let Ok(elapsed) = now.duration_since(cached.issued_at)
+            && elapsed < JWT_TTL
+        {
+            return Ok(cached.token.clone());
+        }
+        let iat = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock is before UNIX_EPOCH".to_owned())?
+            .as_secs();
+        let header_json = serde_json::to_vec(&JwtHeader {
+            alg: "ES256",
+            kid: &self.key_id,
+        })
+        .map_err(|error| format!("jwt header serialization failed: {error}"))?;
+        let claims_json = serde_json::to_vec(&JwtClaims {
+            iss: &self.team_id,
+            iat,
+        })
+        .map_err(|error| format!("jwt claims serialization failed: {error}"))?;
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_json),
+            URL_SAFE_NO_PAD.encode(claims_json)
+        );
+        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
+        let encoded_sig = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        let token = format!("{signing_input}.{encoded_sig}");
+        *guard = Some(CachedJwt {
+            issued_at: now,
+            token: token.clone(),
+        });
+        Ok(token)
+    }
+}
+
+#[derive(Serialize)]
+struct ApnsPayload<'a> {
+    aps: Aps<'a>,
+    lune: LuneUserInfo<'a>,
+}
+
+#[derive(Serialize)]
+struct Aps<'a> {
+    alert: ApsAlert<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sound: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ApsAlert<'a> {
+    title: &'a str,
+    body: &'a str,
+}
+
+#[derive(Serialize)]
+struct LuneUserInfo<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_made: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct ApnsErrorBody {
+    reason: Option<String>,
+}
+
+#[derive(Clone)]
+enum Endpoint {
+    Apple {
+        tls: TlsConnector,
+        default_env: PushEnvironment,
+    },
+    #[cfg(test)]
+    PlainHttp2 { addr: SocketAddr },
+}
+
+pub struct ApnsTransport {
+    signer: Arc<JwtSigner>,
+    store: Arc<PushDeviceStore>,
+    default_bundle_id: String,
+    machine_name: Option<String>,
+    endpoint: Endpoint,
+    runtime: Handle,
+    load_notifications: Arc<dyn Fn() -> NotificationsConfig + Send + Sync>,
+}
+
+impl ApnsTransport {
+    pub fn new(
+        config: &ApnsConfig,
+        store: Arc<PushDeviceStore>,
+        machine_name: Option<String>,
+        runtime: Handle,
+    ) -> Result<Self, String> {
+        let signer = Arc::new(JwtSigner::from_pem_file(
+            &config.key_path,
+            config.key_id.clone(),
+            config.team_id.clone(),
+        )?);
+        let tls = build_tls_connector()?;
+        Ok(Self {
+            signer,
+            store,
+            default_bundle_id: config.bundle_id.clone(),
+            machine_name,
+            endpoint: Endpoint::Apple {
+                tls,
+                default_env: config.environment,
+            },
+            runtime,
+            load_notifications: Arc::new(|| notifications::load().config),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        signer: Arc<JwtSigner>,
+        store: Arc<PushDeviceStore>,
+        addr: SocketAddr,
+        machine_name: Option<String>,
+        runtime: Handle,
+        config: NotificationsConfig,
+    ) -> Self {
+        Self {
+            signer,
+            store,
+            default_bundle_id: crate::push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            machine_name,
+            endpoint: Endpoint::PlainHttp2 { addr },
+            runtime,
+            load_notifications: Arc::new(move || config.clone()),
+        }
+    }
+
+    pub fn build_payload(
+        notice: &PushNotice,
+        fallback_machine: Option<&str>,
+        sound_enabled: bool,
+    ) -> Result<Vec<u8>, String> {
+        let machine = notice.target.machine.as_deref().or(fallback_machine);
+        let payload = ApnsPayload {
+            aps: Aps {
+                alert: ApsAlert {
+                    title: &notice.title,
+                    body: &notice.body,
+                },
+                sound: sound_enabled.then_some("default"),
+            },
+            lune: LuneUserInfo {
+                machine,
+                terminal_id: notice.target.terminal_id,
+                terminal_made: notice.target.terminal_made.as_deref(),
+            },
+        };
+        serde_json::to_vec(&payload)
+            .map_err(|error| format!("apns payload not serialized: {error}"))
+    }
+}
+
+impl PushTransport for ApnsTransport {
+    fn send(&self, notice: &PushNotice) -> Result<PushOutcome, String> {
+        let config = (self.load_notifications)();
+        let machine = notice
+            .target
+            .machine
+            .as_deref()
+            .or(self.machine_name.as_deref());
+        if !config.allows_push(notice.category, machine) {
+            return Ok(PushOutcome::Sent);
+        }
+        let registrations = self.store.snapshot();
+        if registrations.is_empty() {
+            return Ok(PushOutcome::Sent);
+        }
+        let sound_enabled = config.push_sound_enabled(notice.category);
+        let payload = Bytes::from(Self::build_payload(
+            notice,
+            self.machine_name.as_deref(),
+            sound_enabled,
+        )?);
+        let jwt = self.signer.token_at(SystemTime::now())?;
+        let store = Arc::clone(&self.store);
+        let endpoint = self.endpoint.clone();
+        let default_bundle_id = self.default_bundle_id.clone();
+
+        self.runtime.spawn(async move {
+            deliver_all(
+                registrations,
+                payload,
+                jwt,
+                default_bundle_id,
+                endpoint,
+                store,
+            )
+            .await;
+        });
+        Ok(PushOutcome::Sent)
+    }
+}
+
+async fn deliver_all(
+    registrations: Vec<PushRegistration>,
+    payload: Bytes,
+    jwt: String,
+    default_bundle_id: String,
+    endpoint: Endpoint,
+    store: Arc<PushDeviceStore>,
+) {
+    for reg in registrations {
+        let topic = if reg.bundle_id.is_empty() {
+            default_bundle_id.as_str()
+        } else {
+            reg.bundle_id.as_str()
+        };
+        match timeout(
+            REQUEST_TIMEOUT,
+            send_one(&endpoint, &reg, topic, &jwt, payload.clone()),
+        )
+        .await
+        {
+            Ok(Ok(DeliveryStatus::Delivered)) => {}
+            Ok(Ok(DeliveryStatus::EvictToken(reason))) => {
+                if store.evict_token(&reg.token) {
+                    log::say(&format!(
+                        "apns: evicted stale push token for device {} ({reason})",
+                        reg.device
+                    ));
+                }
+            }
+            Ok(Ok(DeliveryStatus::Rejected { status, reason })) => {
+                log::say(&format!(
+                    "apns: delivery rejected for device {} (HTTP {status}: {reason})",
+                    reg.device
+                ));
+            }
+            Ok(Err(why)) => {
+                log::say(&format!(
+                    "apns: delivery failed for device {}: {why}",
+                    reg.device
+                ));
+            }
+            Err(_) => {
+                log::say(&format!(
+                    "apns: delivery timed out for device {}",
+                    reg.device
+                ));
+            }
+        }
+    }
+}
+
+enum DeliveryStatus {
+    Delivered,
+    EvictToken(String),
+    Rejected { status: u16, reason: String },
+}
+
+async fn send_one(
+    endpoint: &Endpoint,
+    reg: &PushRegistration,
+    topic: &str,
+    jwt: &str,
+    payload: Bytes,
+) -> Result<DeliveryStatus, String> {
+    let authority = match endpoint {
+        Endpoint::Apple { default_env, .. } => {
+            let env = match reg.environment {
+                PushEnvironment::Sandbox => PushEnvironment::Sandbox,
+                PushEnvironment::Production => *default_env,
+            };
+            env.apns_host().to_owned()
+        }
+        #[cfg(test)]
+        Endpoint::PlainHttp2 { addr } => addr.to_string(),
+    };
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://{authority}/3/device/{}", reg.token))
+        .header(header::AUTHORIZATION, format!("bearer {jwt}"))
+        .header("apns-topic", topic)
+        .header("apns-push-type", "alert")
+        .header("apns-priority", "10")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(payload))
+        .map_err(|error| format!("request build failed: {error}"))?;
+
+    let response = match endpoint {
+        Endpoint::Apple { tls, .. } => {
+            let tcp = TcpStream::connect((authority.as_str(), APNS_PORT))
+                .await
+                .map_err(|error| format!("tcp connect failed: {error}"))?;
+            let server_name = ServerName::try_from(authority.clone())
+                .map_err(|_| "invalid APNs server name".to_owned())?;
+            let tls_stream = tls
+                .connect(server_name, tcp)
+                .await
+                .map_err(|error| format!("tls handshake failed: {error}"))?;
+            send_h2(TokioIo::new(tls_stream), req).await?
+        }
+        #[cfg(test)]
+        Endpoint::PlainHttp2 { addr } => {
+            let tcp = TcpStream::connect(*addr)
+                .await
+                .map_err(|error| format!("tcp connect failed: {error}"))?;
+            send_h2(TokioIo::new(tcp), req).await?
+        }
+    };
+
+    let status = response.status();
+    let body_bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|error| format!("response read failed: {error}"))?
+        .to_bytes();
+
+    if status == StatusCode::OK {
+        return Ok(DeliveryStatus::Delivered);
+    }
+
+    let reason = serde_json::from_slice::<ApnsErrorBody>(&body_bytes)
+        .ok()
+        .and_then(|parsed| parsed.reason)
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    if status == StatusCode::GONE || reason == "Unregistered" || reason == "BadDeviceToken" {
+        return Ok(DeliveryStatus::EvictToken(reason));
+    }
+
+    Ok(DeliveryStatus::Rejected {
+        status: status.as_u16(),
+        reason,
+    })
+}
+
+async fn send_h2<IO>(
+    io: IO,
+    req: Request<Full<Bytes>>,
+) -> Result<http::Response<hyper::body::Incoming>, String>
+where
+    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+        .await
+        .map_err(|error| format!("http2 handshake failed: {error}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender
+        .send_request(req)
+        .await
+        .map_err(|error| format!("http2 request failed: {error}"))
+}
+
+fn build_tls_connector() -> Result<TlsConnector, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return Err("no native TLS root certificates available for APNs".to_owned());
+    }
+    #[expect(
+        deprecated,
+        reason = "ring keeps pure-Rust/ISC+Apache-2.0 licensing without aws-lc-sys native build deps"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("tls protocol config failed: {error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use hyper::service::service_fn;
+    use p256::ecdsa::VerifyingKey;
+    use p256::ecdsa::signature::Verifier as _;
+    use p256::pkcs8::EncodePrivateKey as _;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::devices::DeviceId;
+    use crate::notifications::{CategoryMode, NotificationCategory};
+    use crate::talk::push::{CauseKey, PushTarget};
+
+    fn generated_pem() -> (String, VerifyingKey) {
+        let secret = p256::SecretKey::from_bytes(&[7_u8; 32].into()).unwrap();
+        let signing = SigningKey::from(&secret);
+        let verifying = *signing.verifying_key();
+        let pem = secret
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        (pem, verifying)
+    }
+
+    fn device(id: &str) -> DeviceId {
+        DeviceId::try_from(id.to_owned()).unwrap()
+    }
+
+    fn sample_token(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    #[test]
+    fn jwt_signer_produces_verifiable_es256_and_caches_for_50_minutes() {
+        let (pem, verifying) = generated_pem();
+        let signer =
+            JwtSigner::from_pem_str(&pem, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                .unwrap();
+
+        let debug = format!("{signer:?}");
+        assert!(!debug.contains("PRIVATE KEY"));
+        assert!(debug.contains("<redacted>"));
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let first = signer.token_at(t0).unwrap();
+        let parts: Vec<&str> = first.split('.').collect();
+        assert_eq!(parts.len(), 3);
+
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ES256");
+        assert_eq!(header["kid"], "ABC1234567");
+
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["iss"], "TEAM123456");
+        assert_eq!(claims["iat"], 1_700_000_000);
+
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        verifying.verify(signing_input.as_bytes(), &sig).unwrap();
+
+        let t_cached = t0 + Duration::from_mins(49);
+        assert_eq!(signer.token_at(t_cached).unwrap(), first);
+
+        let t_expired = t0 + Duration::from_mins(50);
+        let refreshed = signer.token_at(t_expired).unwrap();
+        assert_ne!(refreshed, first);
+    }
+
+    #[test]
+    fn pem_loader_enforces_0600_or_0400_permissions() {
+        let (pem, _) = generated_pem();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AuthKey.p8");
+        fs::write(&path, &pem).unwrap();
+
+        for mode in [0o600, 0o400] {
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            assert!(
+                JwtSigner::from_pem_file(&path, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                    .is_ok(),
+                "{mode:o}"
+            );
+        }
+
+        for mode in [0o644, 0o620, 0o640, 0o666] {
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let err =
+                JwtSigner::from_pem_file(&path, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                    .unwrap_err();
+            assert!(err.contains("not private"), "{mode:o}: {err}");
+        }
+    }
+
+    #[test]
+    fn apns_transport_delivers_payload_and_evicts_http_410_unregistered_tokens() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let (seen_tx, mut seen_rx) = mpsc::channel::<(String, String, serde_json::Value)>(8);
+            let stale_token = sample_token('d');
+            let live_token = sample_token('e');
+            let stale_path = format!("/3/device/{stale_token}");
+
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let tx = seen_tx.clone();
+                    let stale = stale_path.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let tx = tx.clone();
+                            let stale = stale.clone();
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let topic = req
+                                    .headers()
+                                    .get("apns-topic")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let json: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap();
+                                let _ = tx.send((path.clone(), topic, json)).await;
+                                if path == stale {
+                                    Ok::<_, hyper::Error>(
+                                        http::Response::builder()
+                                            .status(StatusCode::GONE)
+                                            .body(Full::new(Bytes::from_static(
+                                                br#"{"reason":"Unregistered"}"#,
+                                            )))
+                                            .unwrap(),
+                                    )
+                                } else {
+                                    Ok::<_, hyper::Error>(
+                                        http::Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    )
+                                }
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let (pem, _) = generated_pem();
+            let signer = Arc::new(
+                JwtSigner::from_pem_str(&pem, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                    .unwrap(),
+            );
+            let store = Arc::new(PushDeviceStore::in_memory());
+            store
+                .register(
+                    device("nStale1CNTRL"),
+                    &stale_token,
+                    PushEnvironment::Sandbox,
+                    "com.lorenzolfm.lune",
+                )
+                .unwrap();
+            store
+                .register(
+                    device("nLive2CNTRL"),
+                    &live_token,
+                    PushEnvironment::Production,
+                    "com.lorenzolfm.lune",
+                )
+                .unwrap();
+
+            let transport = ApnsTransport::for_test(
+                signer,
+                Arc::clone(&store),
+                addr,
+                Some("mac-mini".to_owned()),
+                Handle::current(),
+                NotificationsConfig::default(),
+            );
+
+            let notice = PushNotice {
+                title: "lune: claude".to_owned(),
+                body: "Waiting on an answer".to_owned(),
+                cause: CauseKey::Agent {
+                    terminal: "7-123456789".to_owned(),
+                },
+                category: NotificationCategory::Asked,
+                target: PushTarget {
+                    machine: Some("mac-mini".to_owned()),
+                    terminal_id: Some(7),
+                    terminal_made: Some("123456789".to_owned()),
+                },
+                project: Some("lune".to_owned()),
+                worktree: None,
+                pr: None,
+            };
+
+            assert_eq!(transport.send(&notice).unwrap(), PushOutcome::Sent);
+
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let item = timeout(Duration::from_secs(5), seen_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                received.push(item);
+            }
+            server.await.unwrap();
+
+            for (_, topic, json) in &received {
+                assert_eq!(topic, "com.lorenzolfm.lune");
+                assert_eq!(json["aps"]["alert"]["title"], "lune: claude");
+                assert_eq!(json["aps"]["alert"]["body"], "Waiting on an answer");
+                assert_eq!(json["aps"]["sound"], "default");
+                assert_eq!(json["lune"]["machine"], "mac-mini");
+                assert_eq!(json["lune"]["terminal_id"], 7);
+                assert_eq!(json["lune"]["terminal_made"], "123456789");
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while store.snapshot().len() > 1 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let remaining = store.snapshot();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].device, device("nLive2CNTRL"));
+        });
+    }
+
+    #[test]
+    fn notifications_config_mutes_machines_and_categories() {
+        let mut config = NotificationsConfig::default();
+        assert!(config.allows_push(NotificationCategory::Asked, Some("mac")));
+        assert!(config.push_sound_enabled(NotificationCategory::Asked));
+
+        config.asked = CategoryMode::Silent;
+        assert!(config.allows_push(NotificationCategory::Asked, Some("mac")));
+        assert!(!config.push_sound_enabled(NotificationCategory::Asked));
+
+        config.asked = CategoryMode::Off;
+        assert!(!config.allows_push(NotificationCategory::Asked, Some("mac")));
+
+        config.asked = CategoryMode::System;
+        config.muted_machines.here = true;
+        assert!(!config.allows_push(NotificationCategory::Asked, None));
+        assert!(!config.allows_push(NotificationCategory::Asked, Some("local")));
+    }
+}

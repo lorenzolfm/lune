@@ -227,6 +227,12 @@ pub struct Noted {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_made: Option<String>,
 }
 
 impl Noted {
@@ -246,6 +252,9 @@ impl Noted {
             need: None,
             action: None,
             title: None,
+            machine: None,
+            terminal_id: None,
+            terminal_made: None,
         }
     }
 
@@ -321,6 +330,19 @@ impl Noted {
         self
     }
 
+    #[must_use]
+    pub fn machine(mut self, machine: &str) -> Noted {
+        self.machine = Some(machine.to_owned());
+        self
+    }
+
+    #[must_use]
+    pub fn terminal(mut self, id: u32, made_nanos: u64) -> Noted {
+        self.terminal_id = Some(id);
+        self.terminal_made = Some(made_nanos.to_string());
+        self
+    }
+
     fn placed(mut self, places: &BTreeMap<Dir, String>) -> Noted {
         if self.project.is_some() {
             return self;
@@ -351,6 +373,9 @@ impl Noted {
             need: text(self.need),
             action: text(self.action),
             title: text(self.title),
+            machine: text(self.machine),
+            terminal_id: self.terminal_id,
+            terminal_made: text(self.terminal_made),
         }
     }
 }

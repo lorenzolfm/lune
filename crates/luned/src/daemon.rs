@@ -118,9 +118,9 @@ use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agent_defaults, agy, builds, checks, claude, claude_status, client, codex,
     custom_agents, devices, discovery, eza, fetches, flows, git, github, journal, keeps, log,
-    machine, needs, orchestrators, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, review_watch, sessions, skills, state, tailnet, talk, terminate, topics, watch,
-    work,
+    machine, needs, orchestrators, owns, pi, ports, printed, program, projects, push_devices,
+    release, remote, repositories, review_watch, sessions, skills, state, tailnet, talk, terminate,
+    topics, watch, work,
 };
 
 mod flow_terms;
@@ -356,7 +356,13 @@ pub async fn serve(
         bound.clone(),
         end,
     )));
-    let talk = talk::TalkHandle::start(core.clone(), projects_kept, Arc::clone(&ask_sessions))?;
+    let push_devices = Arc::new(push_devices::PushDeviceStore::open_default());
+    let talk = talk::TalkHandle::start_with_push_devices(
+        core.clone(),
+        projects_kept,
+        Arc::clone(&ask_sessions),
+        Arc::clone(&push_devices),
+    )?;
     owns::follow(
         core.clone(),
         layouts.clone(),
@@ -456,6 +462,8 @@ pub async fn serve(
         ack_posts: Arc::default(),
         forwards,
         sessions: Arc::default(),
+        push_devices,
+        devices_file: devices_file.clone(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -868,6 +876,8 @@ struct Host {
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
     sessions: Arc<sessions::SessionIndex>,
+    push_devices: Arc<push_devices::PushDeviceStore>,
+    devices_file: Option<PathBuf>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -1906,6 +1916,46 @@ impl Daemon for Host {
             )
         });
         Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn register_push_device(
+        &self,
+        request: Request<api::RegisterPushDeviceRequest>,
+    ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+        let device = self.verified_tailnet_device(&request).await?;
+        let req = request.into_inner();
+        let environment = match api::PushEnvironment::try_from(req.environment) {
+            Ok(api::PushEnvironment::Sandbox) => push_devices::PushEnvironment::Sandbox,
+            Ok(api::PushEnvironment::Production | api::PushEnvironment::Unspecified) => {
+                push_devices::PushEnvironment::Production
+            }
+            Err(_) => {
+                return Err(Status::invalid_argument("unknown push environment"));
+            }
+        };
+        let store = Arc::clone(&self.push_devices);
+        let token = req.token;
+        let bundle_id = req.bundle_id;
+        blocking(move || store.register(device, &token, environment, &bundle_id))
+            .await?
+            .map_err(Status::invalid_argument)?;
+        Ok(Response::new(api::RegisterPushDeviceResponse {}))
+    }
+
+    async fn unregister_push_device(
+        &self,
+        request: Request<api::UnregisterPushDeviceRequest>,
+    ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+        let device = self.verified_tailnet_device(&request).await?;
+        let token = request.into_inner().token;
+        let store = Arc::clone(&self.push_devices);
+        blocking(move || {
+            let filter = (!token.trim().is_empty()).then_some(token.as_str());
+            store.unregister(&device, filter)
+        })
+        .await?
+        .map_err(Status::invalid_argument)?;
+        Ok(Response::new(api::UnregisterPushDeviceResponse {}))
     }
 
     async fn issue_repositories(
@@ -4927,6 +4977,32 @@ fn terminal_named(
 }
 
 impl Host {
+    async fn verified_tailnet_device<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<devices::DeviceId, Status> {
+        let Some(info) = request.extensions().get::<tailnet::TailnetConnectInfo>() else {
+            return Err(Status::permission_denied(
+                "push device registration requires an allowlisted Tailscale peer",
+            ));
+        };
+        let device = info.device().clone();
+        if let Some(devices_file) = self.devices_file.clone() {
+            let check_device = device.clone();
+            let allowed = blocking(move || {
+                let list = devices::allowed(&devices_file)?;
+                Ok::<bool, String>(list.lets_in(&check_device))
+            })
+            .await?
+            .map_err(Status::permission_denied)?;
+            if !allowed {
+                return Err(Status::permission_denied(
+                    "tailnet device is not in the allowlist",
+                ));
+            }
+        }
+        Ok(device)
+    }
     async fn indexed(
         &self,
         read: impl FnOnce(
@@ -5498,6 +5574,7 @@ fn automation_daemon_error(error: crate::automations::AutomationError) -> Daemon
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime};
@@ -5516,7 +5593,10 @@ mod tests {
     };
     use crate::asks::{AskMode, SessionModes, Step};
     use crate::core::{self, Wakes};
+    use crate::devices;
+    use crate::push_devices;
     use crate::remote::Standing;
+    use crate::tailnet;
 
     #[test]
     fn a_watch_request_says_who_waits() {
@@ -5675,6 +5755,8 @@ mod tests {
             ack_posts: Arc::default(),
             forwards,
             sessions: Arc::default(),
+            push_devices: Arc::new(push_devices::PushDeviceStore::in_memory()),
+            devices_file: None,
         }
     }
 
@@ -6461,6 +6543,83 @@ mod tests {
             let committed = commit_stream.next().await.unwrap().unwrap();
             assert_ne!(committed.oid, "");
             assert_eq!(pending.recv_nudge(), dir);
+        });
+    }
+
+    #[test]
+    fn register_push_device_rejects_non_allowlisted_peers_and_persists_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let devices_path = dir.path().join(devices::FILE);
+        fs::write(&devices_path, "nAllowed1CNTRL my-iphone\n").unwrap();
+        fs::set_permissions(&devices_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let push_path = dir.path().join(push_devices::FILE);
+        let store = Arc::new(push_devices::PushDeviceStore::open_at(push_path.clone()));
+
+        let (core, _core_rx) = mpsc::sync_channel(1);
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let host = Host {
+            push_devices: Arc::clone(&store),
+            devices_file: Some(devices_path),
+            ..host_with(core, layouts)
+        };
+
+        let token = "a".repeat(64);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let no_peer = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Production as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            let err = host.register_push_device(no_peer).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+
+            let mut stranger = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Production as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            stranger
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nStranger2CNTRL".to_owned()).unwrap(),
+                ));
+            let err = host.register_push_device(stranger).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+            assert_eq!(store.snapshot().len(), 0);
+
+            let mut allowed = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Sandbox as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            allowed
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            host.register_push_device(allowed).await.unwrap();
+
+            let mode = fs::metadata(&push_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let regs = store.snapshot();
+            assert_eq!(regs.len(), 1);
+            assert_eq!(regs[0].environment, push_devices::PushEnvironment::Sandbox);
+
+            let mut unreg = Request::new(api::UnregisterPushDeviceRequest { token });
+            unreg
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            host.unregister_push_device(unreg).await.unwrap();
+            assert_eq!(store.snapshot().len(), 0);
         });
     }
 }

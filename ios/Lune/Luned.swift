@@ -28,6 +28,8 @@ final class Luned: OvernightQueueFetching {
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
+    private var pushRegistration: (token: String, environment: PushEnvironment, bundleId: String)?
+    private var registeredPushTokens: [String: String] = [:]
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
 
@@ -96,13 +98,35 @@ final class Luned: OvernightQueueFetching {
 
     func remove(_ host: String) {
         guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
-        if case .watching(let core, _) = reaches[index].wire { core.stop() }
+        if case .watching(let core, _) = reaches[index].wire {
+            if let token = pushRegistration?.token {
+                Task { _ = try? await core.unregisterPushDevice(token: token) }
+            }
+            core.stop()
+        }
         let removed = reaches.remove(at: index)
         completeRefresh(removed.id)
         lastReached[host] = nil
         ids[host] = nil
+        registeredPushTokens[host] = nil
         keep()
         gatherNow()
+    }
+
+    func setPushToken(
+        _ token: String,
+        environment: PushEnvironment,
+        bundleId: String = Bundle.main.bundleIdentifier ?? "com.lorenzolfm.lune"
+    ) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if pushRegistration?.token != trimmed || pushRegistration?.environment != environment {
+            registeredPushTokens.removeAll()
+        }
+        pushRegistration = (token: trimmed, environment: environment, bundleId: bundleId)
+        for reach in reaches {
+            registerPushIfNeeded(for: reach)
+        }
     }
 
     func order(_ hosts: [String]) {
@@ -338,6 +362,28 @@ extension Luned {
         }
     }
 
+    private func registerPushIfNeeded(for reach: Reach) {
+        guard let registration = pushRegistration, reach.reached.isReached,
+            registeredPushTokens[reach.host] != registration.token,
+            case .watching(let core, _) = reach.wire
+        else { return }
+        let host = reach.host
+        registeredPushTokens[host] = registration.token
+        Task { [weak self] in
+            do {
+                try await core.registerPushDevice(
+                    token: registration.token,
+                    environment: registration.environment,
+                    bundleId: registration.bundleId)
+            } catch {
+                guard let self else { return }
+                if self.registeredPushTokens[host] == registration.token {
+                    self.registeredPushTokens[host] = nil
+                }
+            }
+        }
+    }
+
     fileprivate func changed(_ telling: Telling, of reach: UInt64, in watch: UInt64) {
         hear(reach, in: watch) { host, _ in
             if let id = telling.id(), ids[host] != id {
@@ -345,6 +391,9 @@ extension Luned {
                 keep()
             }
             return .told(telling)
+        }
+        if let updated = reaches.first(where: { $0.id == reach }) {
+            registerPushIfNeeded(for: updated)
         }
     }
 

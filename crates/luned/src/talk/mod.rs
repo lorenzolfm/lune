@@ -1,3 +1,4 @@
+pub mod apns;
 pub mod config;
 pub mod push;
 pub mod queue;
@@ -34,7 +35,10 @@ use crate::tasks;
 use crate::transcripts::{self, SessionId};
 use crate::watch::Troubles;
 
+use crate::notifications;
+use crate::push_devices::PushDeviceStore;
 use crate::stamp::Stamp;
+use apns::ApnsTransport;
 use config::CachedConfig;
 use push::{NoopTransport, PushDeduper, PushTransport};
 use schedule::{BriefFinish, BriefTrigger, Now, Scheduler};
@@ -641,7 +645,22 @@ impl TalkHandle {
         projects_kept: bool,
         ask_sessions: Arc<SessionModes>,
     ) -> io::Result<TalkHandle> {
-        Self::start_with_transport(core, projects_kept, ask_sessions, Arc::new(NoopTransport))
+        Self::start_with_push_devices(
+            core,
+            projects_kept,
+            ask_sessions,
+            Arc::new(PushDeviceStore::open_default()),
+        )
+    }
+
+    pub fn start_with_push_devices(
+        core: SyncSender<core::Command>,
+        projects_kept: bool,
+        ask_sessions: Arc<SessionModes>,
+        push_devices: Arc<PushDeviceStore>,
+    ) -> io::Result<TalkHandle> {
+        let transport = build_push_transport(push_devices);
+        Self::start_with_transport(core, projects_kept, ask_sessions, transport)
     }
 
     pub fn start_with_transport(
@@ -827,7 +846,48 @@ const fn is_push_journal_kind(kind: Kind) -> bool {
             | Kind::FlowDone
             | Kind::FlowAborted
             | Kind::StepStarted
+            | Kind::AgentWaiting
+            | Kind::AgentStoppedWaiting
+            | Kind::AgentEnded
     )
+}
+
+fn build_push_transport(push_devices: Arc<PushDeviceStore>) -> Arc<dyn PushTransport> {
+    let loaded = notifications::load();
+    for warning in &loaded.warnings {
+        log::say(&format!("notifications config: {warning}"));
+    }
+    let Some(apns_config) = loaded.config.apns.as_ref() else {
+        return Arc::new(NoopTransport);
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        log::say("apns: no tokio runtime available; falling back to NoopTransport");
+        return Arc::new(NoopTransport);
+    };
+    let machine_name = local_machine_name();
+    match ApnsTransport::new(apns_config, push_devices, machine_name, runtime) {
+        Ok(transport) => {
+            log::say(&format!(
+                "apns: direct push transport enabled ({}, bundle {})",
+                apns_config.environment.label(),
+                apns_config.bundle_id
+            ));
+            Arc::new(transport)
+        }
+        Err(why) => {
+            log::say(&format!(
+                "apns: not configured ({why}); falling back to NoopTransport"
+            ));
+            Arc::new(NoopTransport)
+        }
+    }
+}
+
+fn local_machine_name() -> Option<String> {
+    let uname = rustix::system::uname();
+    let raw = uname.nodename().to_str().ok()?.trim();
+    let short = raw.split('.').next()?.trim();
+    (!short.is_empty()).then(|| short.to_owned())
 }
 
 #[derive(Default)]

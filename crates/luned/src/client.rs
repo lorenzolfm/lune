@@ -3148,6 +3148,20 @@ mod tests {
             Err(unserved())
         }
 
+        async fn register_push_device(
+            &self,
+            _: GrpcRequest<api::RegisterPushDeviceRequest>,
+        ) -> Result<GrpcResponse<api::RegisterPushDeviceResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn unregister_push_device(
+            &self,
+            _: GrpcRequest<api::UnregisterPushDeviceRequest>,
+        ) -> Result<GrpcResponse<api::UnregisterPushDeviceResponse>, Status> {
+            Err(unserved())
+        }
+
         async fn need_you(
             &self,
             _: GrpcRequest<api::NeedYouRequest>,
