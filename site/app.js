@@ -66,7 +66,7 @@
   const rest = () => { lights(1384); lit(.2); };
   rest();
 
-  const still = matchMedia("(prefers-reduced-motion: reduce), (orientation: landscape) and (max-height: 559px)");
+  const still = matchMedia("(prefers-reduced-motion: reduce), (max-width: 640px), (orientation: landscape) and (max-height: 559px)");
   const play = () => {
     const sections = $$("[data-from]").map((el) => ({ el, from: +el.dataset.from, to: +el.dataset.to }));
     const [tree, term, crop, pan] = ["#tree", "#term", "#rows b", "#pan"].map($);
