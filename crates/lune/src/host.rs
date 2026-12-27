@@ -13797,12 +13797,7 @@ impl App {
                 }
             }
             Asked::MoveView { on, view, worktree } => {
-                let queued = self.effects.has_room();
-                let target = on.clone();
                 self.queue_effect(Effect::MoveView { on, view, worktree });
-                if queued {
-                    self.retire_unconfigured_remote(&target);
-                }
             }
             Asked::MoveFlow { on, asked } => self.move_flow(on, asked, wall),
             Asked::Quit => {

@@ -1763,10 +1763,14 @@ impl Projects {
             }
             let mut project_orchestrators: usize = 0;
             for worktree in project.worktrees() {
+                let mut ship_logs: usize = 0;
                 for terminal in worktree.layout.terminals() {
                     terminal
                         .check_ask_allowed()
                         .map_err(|why| format!("terminal {}: {why}", terminal.id()))?;
+                    if terminal.is_ship_log() {
+                        ship_logs += 1;
+                    }
                     match terminal.role() {
                         Some(Role::ProjectOrchestrator) => project_orchestrators += 1,
                         Some(Role::MainOrchestrator) => {
@@ -1775,6 +1779,12 @@ impl Projects {
                         }
                         None => {}
                     }
+                }
+                if ship_logs > 1 {
+                    return Err(format!(
+                        "worktree {} holds more than one ship log",
+                        worktree.id
+                    ));
                 }
             }
             if project_orchestrators > 1 {
@@ -2190,6 +2200,13 @@ impl Projects {
                 }
                 if let Some(terminal) = view.terminal() {
                     terminal.check_ask_allowed()?;
+                    if terminal.is_ship_log()
+                        && self
+                            .find(worktree)
+                            .is_some_and(|(_, held)| held.layout().ship_log().is_some())
+                    {
+                        return Err(format!("worktree {worktree} already shows a ship's log"));
+                    }
                 }
                 if let Some(role) = view.terminal().and_then(Terminal::role) {
                     let (project, _) = self
@@ -2429,6 +2446,9 @@ impl Projects {
             }
             Destination::Unmade(project, _) | Destination::UnmadeGit(project, _) => *project,
         };
+        if moved.terminal().is_some_and(Terminal::is_ship_log) {
+            return Err(format!("ship log {view} cannot move to another worktree"));
+        }
         if let Some(role) = moved.terminal().and_then(Terminal::role) {
             if dest_project != from_project {
                 return Err(format!(
@@ -6917,5 +6937,49 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(zero_view.is_err());
+
+        let ship_log = TerminalViewId::new(ViewId::of(103).unwrap());
+        let (with_log, _) = change(
+            &moved,
+            Change::Open {
+                worktree: main,
+                view: View::Terminal(Terminal::ship_log(
+                    ship_log,
+                    Dir::parse("/w/lune/main").unwrap(),
+                )),
+                placed: Placed::Tab,
+                size: room,
+            },
+        )
+        .unwrap();
+        let moved_log = with_log.moved(
+            ship_log.view(),
+            MoveTo::Worktree(feat),
+            room,
+            false,
+            MovePlacement::TabOnly,
+            counting(),
+        );
+        assert!(
+            moved_log.is_err(),
+            "a ship log cannot move to another worktree: {moved_log:?}"
+        );
+        let second_log = TerminalViewId::new(ViewId::of(104).unwrap());
+        let duplicate_log = change(
+            &with_log,
+            Change::Open {
+                worktree: main,
+                view: View::Terminal(Terminal::ship_log(
+                    second_log,
+                    Dir::parse("/w/lune/main").unwrap(),
+                )),
+                placed: Placed::Tab,
+                size: room,
+            },
+        );
+        assert!(
+            duplicate_log.is_err(),
+            "a worktree cannot hold two ship logs: {duplicate_log:?}"
+        );
     }
 }

@@ -1358,6 +1358,13 @@ impl Shutting {
             Shutting::Project(closing, _) => &closing.terminals,
         }
     }
+
+    fn shuts_worktree(&self, worktree: WorktreeId) -> bool {
+        match self {
+            Shutting::Worktree(closing, _) => closing.worktree == worktree,
+            Shutting::Project(closing, _) => closing.worktrees.contains(&worktree),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1433,6 +1440,12 @@ impl Awaiting {
         closes_view
             .chain(shuts)
             .any(|terminals| terminals.contains(&terminal))
+    }
+
+    fn shuts_worktree(&self, worktree: WorktreeId) -> bool {
+        self.shutting
+            .values()
+            .any(|shutting| shutting.shuts_worktree(worktree))
     }
 
     fn unshown(&self) -> impl Iterator<Item = TerminalViewId> + '_ {
@@ -8854,6 +8867,17 @@ impl Layouts {
             }
             MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
+        if terminal.is_some_and(|t| self.awaiting.closes(t)) {
+            return Err(Failed::Refused(format!("view {view} is closing")));
+        }
+        if self.awaiting.shuts_worktree(from) {
+            return Err(Failed::Refused(format!("worktree {from} is closing")));
+        }
+        if let Some(bound) = bound
+            && self.awaiting.shuts_worktree(bound)
+        {
+            return Err(Failed::Refused(format!("worktree {bound} is closing")));
+        }
         let from_owner = self
             .worktree_sizing
             .get(&from)
@@ -8884,7 +8908,10 @@ impl Layouts {
             })
             .unwrap_or(UNSHOWN_SIZE);
         let followed = !followers.is_empty();
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let to = self.store.moved(view, to, size, followed, placement)?;
+        self.untrust_dropped(&before, &before_clones);
         if let Some(terminal) = terminal {
             self.homes.forget(terminal);
         }
@@ -15476,5 +15503,74 @@ mod tests {
                 .map(|(wt, _)| wt.id()),
             Some(to)
         );
+    }
+
+    #[test]
+    fn move_view_rejects_ship_logs_and_closing_views_or_worktrees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, closing_wt, closing_view) = sleeping_worktree(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+
+        let dir_other = Dir::parse("/x/other").unwrap();
+        let Ok(Some(Made::Project(project_other))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_other.clone(), None),
+            name: None,
+        }) else {
+            panic!("other project created");
+        };
+        let other_wt = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_other)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let room = Size::of(120, 40).unwrap();
+        let other_view = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: other_wt,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(other_view, dir_other.clone(), Runs::Shell)),
+                size: room,
+            })
+            .unwrap();
+        let log = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: other_wt,
+                placed: Placed::Tab,
+                view: View::Terminal(Terminal::ship_log(log, dir_other)),
+                size: room,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            layouts.move_view(log.view(), closing_wt),
+            Err(Failed::Refused(_))
+        ));
+
+        let (answer, _result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree: closing_wt,
+                seen: BTreeSet::from([closing_view]),
+            },
+            answer,
+        });
+        assert!(!layouts.awaiting.shutting.is_empty());
+        assert!(matches!(
+            layouts.move_view(closing_view, other_wt),
+            Err(Failed::Refused(_))
+        ));
+        assert!(matches!(
+            layouts.move_view(other_view.view(), closing_wt),
+            Err(Failed::Refused(_))
+        ));
     }
 }

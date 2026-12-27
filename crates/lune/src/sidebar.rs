@@ -1520,6 +1520,7 @@ enum Row {
         hits: Vec<usize>,
         orchestrator: Option<OrchestratorTerminal>,
         ask: Option<AskView>,
+        ship_log: bool,
     },
     Sleeping {
         machine: Machine,
@@ -1752,6 +1753,7 @@ impl Row {
             Row::View {
                 view_id,
                 orchestrator: None,
+                ship_log: false,
                 ..
             } => Some(*view_id),
             Row::Sleeping {
@@ -1767,6 +1769,7 @@ impl Row {
                 orchestrator: Some(_),
                 ..
             }
+            | Row::View { ship_log: true, .. }
             | Row::Sleeping {
                 orchestrator: Some(_),
                 ..
@@ -2292,6 +2295,7 @@ impl KnownTerminal {
     ) -> Self {
         let orchestrator = terminal.orchestrator;
         let ask = terminal.ask.clone();
+        let ship_log = terminal.ship_log;
         let ship_title = flow
             .filter(|_| terminal.shows_ship_title())
             .and_then(|flow| flow.title.clone());
@@ -2315,6 +2319,7 @@ impl KnownTerminal {
                 ended: false,
                 orchestrator,
                 ask,
+                ship_log,
                 ship_title,
             })),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
@@ -2331,6 +2336,7 @@ impl KnownTerminal {
                 ended: true,
                 orchestrator,
                 ask,
+                ship_log,
                 ship_title,
             })),
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
@@ -2344,6 +2350,7 @@ impl KnownTerminal {
                 ended: false,
                 orchestrator,
                 ask,
+                ship_log,
                 ship_title,
             })),
             rows::Found::Sleeping {
@@ -2461,6 +2468,7 @@ struct FoundTerminal {
     ended: bool,
     orchestrator: Option<OrchestratorTerminal>,
     ask: Option<AskView>,
+    ship_log: bool,
     ship_title: Option<FlowTitle>,
 }
 
@@ -4884,6 +4892,11 @@ enum Spans {
     Projects(Machine, Vec<(ProjectId, Range<usize>)>),
     Worktrees(Machine, ProjectRow, Vec<(WorktreeId, Range<usize>)>),
     Views(Machine, WorktreePlace, Vec<(ViewId, Range<usize>)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Landing {
+    Reorder(Spans),
     MoveView {
         machine: Machine,
         view: ViewId,
@@ -4899,7 +4912,6 @@ impl Spans {
             Spans::Projects(_, projects) => projects.len(),
             Spans::Worktrees(_, _, worktrees) => worktrees.len(),
             Spans::Views(_, _, views) => views.len(),
-            Spans::MoveView { .. } => 1,
         }
     }
 
@@ -4908,7 +4920,6 @@ impl Spans {
             Spans::Projects(_, projects) => spanned_rows(projects),
             Spans::Worktrees(_, _, worktrees) => spanned_rows(worktrees),
             Spans::Views(_, _, views) => spanned_rows(views),
-            Spans::MoveView { from_row, .. } => std::iter::once(*from_row..*from_row + 1).collect(),
         }
     }
 
@@ -4925,7 +4936,6 @@ impl Spans {
             Spans::Views(machine, worktree, views) => {
                 Spans::Views(machine.clone(), worktree.clone(), moved(views, taken, to))
             }
-            Spans::MoveView { .. } => self.clone(),
         }
     }
 }
@@ -9185,6 +9195,7 @@ impl SidebarState {
                                 hits: hits.unwrap_or_default(),
                                 orchestrator: Some(orchestrator),
                                 ask: terminal.ask.clone(),
+                                ship_log: terminal.ship_log,
                             };
                             Some(BuiltPinned { row, found, here })
                         }
@@ -9352,6 +9363,7 @@ impl SidebarState {
                                         hits: hits.unwrap_or_default(),
                                         orchestrator: None,
                                         ask: terminal.ask.clone(),
+                                        ship_log: terminal.ship_log,
                                     };
                                     shown.push((row, found));
                                 }
@@ -9758,19 +9770,22 @@ impl SidebarState {
                 Row::Worktree { machine, place, .. }
                     if machine == of && place.project.id() == held.project.id()
             ),
-            Mode::Reorder(Movable::View(of, _)) => match row {
-                Row::Worktree { machine, .. }
-                | Row::View {
+            Mode::Reorder(Movable::View(of, held)) => match row {
+                Row::View {
                     machine,
+                    place,
                     orchestrator: None,
                     ..
-                }
-                | Row::Sleeping {
+                } => machine == of && place.worktree.same(held.worktree()),
+                Row::Sleeping {
                     machine,
+                    place,
                     orchestrator: None,
                     ..
+                } => machine == of && place.worktree.same(held.worktree()),
+                Row::NonTerminal { machine, place, .. } => {
+                    machine == of && place.worktree.same(held.worktree())
                 }
-                | Row::NonTerminal { machine, .. } => machine == of,
                 _ => false,
             },
             Mode::Idle
@@ -10770,23 +10785,24 @@ impl SidebarState {
             && held.len() == 1
             && ((by > 0 && held.end == views.len()) || (by < 0 && held.start == 0))
         {
+            let (_, ref from_rows) = views[held.start];
+            let Some(view) = self.rows[from_rows.start].movable_view_id() else {
+                return Asked::Nothing;
+            };
             let worktrees = self.worktree_row_spans(machine);
             if let Some(from_wt) = worktrees
                 .iter()
                 .position(|(id, _)| *id == worktree.worktree)
                 && let Some(target_idx) = from_wt.checked_add_signed(by)
-                && let Some(&(target, ref range)) = worktrees.get(target_idx)
+                && let Some(&(target, _)) = worktrees.get(target_idx)
             {
-                let (view, ref from_rows) = views[held.start];
-                let target_span = Spans::MoveView {
-                    machine: machine.clone(),
-                    view,
-                    from_row: from_rows.start,
-                    target,
-                    insert_after: range.end - 1,
-                };
+                let on = machine.clone();
                 let _ = self.unselect();
-                return self.keep(&target_span, now);
+                return Asked::MoveView {
+                    on,
+                    view,
+                    worktree: target,
+                };
             }
             return Asked::Nothing;
         }
@@ -10807,8 +10823,10 @@ impl SidebarState {
         let spans = self.spans(anchor);
         let rows = spans.rows();
         let index = |at: usize| rows.iter().position(|span| span.contains(&at));
-        let from = index(self.row_of(&anchor.spot())?)?;
-        let to = self.lit_index().and_then(index).unwrap_or(from);
+        let (from, to) = (
+            index(self.row_of(&anchor.spot())?)?,
+            index(self.lit_index()?)?,
+        );
         Some((spans, from.min(to)..from.max(to) + 1))
     }
 
@@ -10959,22 +10977,7 @@ impl SidebarState {
     }
 
     fn keep(&mut self, spans: &Spans, now: SystemTime) -> Asked {
-        if let Spans::MoveView {
-            machine,
-            view,
-            target,
-            ..
-        } = spans
-        {
-            self.settle(None, false);
-            return Asked::MoveView {
-                on: machine.clone(),
-                view: *view,
-                worktree: *target,
-            };
-        }
         let (on, order) = match spans {
-            Spans::MoveView { .. } => unreachable!("MoveView returns early"),
             Spans::Projects(machine, spans) => {
                 let kept = self.shelves.iter().find(|it| it.machine == *machine);
                 let seen = kept.map_or_else(Vec::new, Shelf::order);
@@ -11083,30 +11086,33 @@ impl SidebarState {
         Asked::Move { on, order, ticket }
     }
 
-    fn landed(&self, spans: &Spans) -> Vec<usize> {
-        if let Spans::MoveView {
-            from_row,
-            insert_after,
-            ..
-        } = spans
-        {
-            let mut order: Vec<usize> =
-                (0..self.rows.len()).filter(|&at| at != *from_row).collect();
-            let pos = order
-                .iter()
-                .position(|&at| at == *insert_after)
-                .map_or(order.len(), |at| at + 1);
-            order.insert(pos, *from_row);
-            return order;
+    fn landed(&self, landing: &Landing) -> Vec<usize> {
+        match landing {
+            Landing::MoveView {
+                from_row,
+                insert_after,
+                ..
+            } => {
+                let mut order: Vec<usize> =
+                    (0..self.rows.len()).filter(|&at| at != *from_row).collect();
+                let pos = order
+                    .iter()
+                    .position(|&at| at == *insert_after)
+                    .map_or(order.len(), |at| at + 1);
+                order.insert(pos, *from_row);
+                order
+            }
+            Landing::Reorder(spans) => {
+                let rows = spans.rows();
+                let start = rows.iter().map(|span| span.start).min().unwrap_or(0);
+                let end = rows.iter().map(|span| span.end).max().unwrap_or(0);
+                let moved = rows.iter().flat_map(Clone::clone);
+                (0..start)
+                    .chain(moved)
+                    .chain(end..self.rows.len())
+                    .collect()
+            }
         }
-        let rows = spans.rows();
-        let start = rows.iter().map(|span| span.start).min().unwrap_or(0);
-        let end = rows.iter().map(|span| span.end).max().unwrap_or(0);
-        let moved = rows.iter().flat_map(Clone::clone);
-        (0..start)
-            .chain(moved)
-            .chain(end..self.rows.len())
-            .collect()
     }
 
     fn landing(
@@ -11115,7 +11121,7 @@ impl SidebarState {
         line: u16,
         over: bool,
         top: usize,
-    ) -> Option<(Spans, Range<usize>)> {
+    ) -> Option<(Landing, Range<usize>)> {
         let at = self.row_of(&movable.spot())?;
         let spans = self.spans(movable);
         let rows = spans.rows();
@@ -11123,7 +11129,7 @@ impl SidebarState {
         let lifted = rows[from].clone();
         assert_eq!(at, lifted.start, "the grabbed row starts its span");
         if !over {
-            return Some((spans, lifted));
+            return Some((Landing::Reorder(spans), lifted));
         }
         let pointer = (top + usize::from(line)) as isize - HEADER as isize;
         if let Movable::View(machine, held) = movable {
@@ -11144,21 +11150,22 @@ impl SidebarState {
                 .map(|placed| placed.at);
             if let Some(hovered) = hovered {
                 if self.rows[hovered].machine() != machine {
-                    return Some((spans, lifted));
+                    return Some((Landing::Reorder(spans), lifted));
                 }
-                for (target, range) in self.worktree_row_spans(machine) {
-                    if range.contains(&hovered) && target != held.worktree().worktree {
-                        let view = self.rows[at].movable_view_id()?;
-                        return Some((
-                            Spans::MoveView {
-                                machine: machine.clone(),
-                                view,
-                                from_row: at,
-                                target,
-                                insert_after: range.end - 1,
-                            },
-                            lifted,
-                        ));
+                if let Some(view) = self.rows[at].movable_view_id() {
+                    for (target, range) in self.worktree_row_spans(machine) {
+                        if range.contains(&hovered) && target != held.worktree().worktree {
+                            return Some((
+                                Landing::MoveView {
+                                    machine: machine.clone(),
+                                    view,
+                                    from_row: at,
+                                    target,
+                                    insert_after: range.end - 1,
+                                },
+                                lifted,
+                            ));
+                        }
                     }
                 }
             }
@@ -11187,7 +11194,7 @@ impl SidebarState {
             )
         };
         let to = (0..firsts.len()).min_by_key(distance).unwrap_or(from);
-        Some((spans.moved(from..from + 1, to), lifted))
+        Some((Landing::Reorder(spans.moved(from..from + 1, to)), lifted))
     }
 
     fn lifting(&self, at: usize) -> Option<Movable> {
@@ -11201,7 +11208,11 @@ impl SidebarState {
     fn alone(&self, movable: &Movable) -> bool {
         match movable {
             Movable::View(machine, _) => {
-                self.spans(movable).len() < 2 && self.worktree_row_spans(machine).len() < 2
+                let can_cross = self
+                    .row_of(&movable.spot())
+                    .is_some_and(|at| self.rows[at].movable_view_id().is_some())
+                    && self.worktree_row_spans(machine).len() >= 2;
+                self.spans(movable).len() < 2 && !can_cross
             }
             Movable::Project(..) | Movable::Worktree(..) => false,
         }
@@ -13810,7 +13821,25 @@ impl SidebarState {
                 self.light(movable.spot());
                 let spans = self.spans(&movable);
                 match self.landing(&movable, line, over, self.viewport.top()) {
-                    Some((landed, _)) if landed != spans => self.keep(&landed, wall),
+                    Some((Landing::Reorder(landed), _)) if landed != spans => {
+                        self.keep(&landed, wall)
+                    }
+                    Some((
+                        Landing::MoveView {
+                            machine,
+                            view,
+                            target,
+                            ..
+                        },
+                        _,
+                    )) => {
+                        self.settle(None, false);
+                        Asked::MoveView {
+                            on: machine,
+                            view,
+                            worktree: target,
+                        }
+                    }
                     _ => {
                         self.settle(None, false);
                         Asked::Nothing
@@ -14031,7 +14060,7 @@ impl SidebarState {
         row.map_or(Highlight::Off, Highlight::Resting)
     }
 
-    fn lifted_landing_at(&self, top: usize) -> Option<(Spans, Range<usize>)> {
+    fn lifted_landing_at(&self, top: usize) -> Option<(Landing, Range<usize>)> {
         match self.viewport.moving() {
             Some(Moving::Lifted(Lift {
                 lifted, line, over, ..
@@ -17283,6 +17312,7 @@ mod tests {
 
     fn known(view: &View) -> FoundTerminal {
         FoundTerminal {
+            ship_log: false,
             ship_title: None,
             id: ViewId::of(u64::from(view.id)).unwrap(),
             key: TerminalKey::of(&key_in(1, view.id)).unwrap(),
@@ -34753,6 +34783,7 @@ mod tests {
                 hits: Vec::new(),
                 orchestrator: None,
                 ask: None,
+                ship_log: false,
             };
             let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
             for lines in [&narrow, &wide] {
@@ -36290,6 +36321,7 @@ mod tests {
                 hits: Vec::new(),
                 orchestrator: None,
                 ask: None,
+                ship_log: false,
             };
             let lines = drawn_row(&row, 32);
             assert_eq!(render_colourless(&lines[0], 32), expected, "{mark:?}");
@@ -36347,6 +36379,7 @@ mod tests {
                 hits: Vec::new(),
                 orchestrator: None,
                 ask: Some(ask),
+                ship_log: false,
             }
         };
 
@@ -36406,6 +36439,7 @@ mod tests {
         assert_eq!(taken_over_waiting.aside(wall).as_deref(), Some("2m"));
 
         let fallback = FoundTerminal {
+            ship_log: false,
             ship_title: None,
             id: ViewId::of(1).unwrap(),
             key: TerminalKey::of(&key_in(1, 1)).unwrap(),
@@ -36791,6 +36825,97 @@ mod tests {
                 view: view_id_in(20, 3),
                 worktree: tab_of(10, 0),
             }
+        );
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 1)));
+        type_in(&mut sidebar, "vjj");
+        assert_eq!(
+            sidebar.lit_spot().cloned(),
+            Some(Spot::Local(view_of("alpha", 10, 2))),
+            "stepping j in view reorder stays inside the view's worktree"
+        );
+        let (_, held) = sidebar.state().selected().unwrap();
+        assert_eq!(
+            held,
+            0..2,
+            "stepping past the last view keeps the multi-view selection intact"
+        );
+    }
+
+    #[test]
+    fn ship_log_cannot_move_across_workstreams_by_drag_or_keyboard() {
+        let area = Rect::new(0, 0, 36, 30);
+        let mut built = host(
+            vec![
+                session("alpha", 10, vec![view(1, 0, "/w/a", "ship")]),
+                session("beta", 20, vec![view(2, 0, "/w/b", "nvim")]),
+            ],
+            Vec::new(),
+        );
+        if let Some(api::Projects {
+            held: Some(api::projects::Held::Kept(kept)),
+        }) = built.projects.as_mut()
+            && let Some(api::project::Holds::Clone(clone)) = kept.projects[0].holds.as_mut()
+        {
+            clone.worktrees[0].terminals[0].ship_log = Some(true);
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(built);
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        let row_of = |needle: &str| {
+            let at = lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", lines.join("\n")));
+            u16::try_from(at).unwrap()
+        };
+        let ship_y = row_of("ship");
+        let nvim_y = row_of("nvim");
+
+        framed(&mut sidebar, area);
+        dragged(&mut sidebar, area, (7, ship_y), (7, nvim_y));
+        assert!(
+            !matches!(sidebar.viewport.moving(), Some(Moving::Lifted(_))),
+            "a lone ship log cannot lift to move across workstreams"
+        );
+
+        let mut beside = fresh();
+        let mut built_beside = host(
+            vec![
+                session(
+                    "alpha",
+                    10,
+                    vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "ship")],
+                ),
+                session("beta", 20, vec![view(3, 0, "/w/b", "nvim")]),
+            ],
+            Vec::new(),
+        );
+        if let Some(api::Projects {
+            held: Some(api::projects::Held::Kept(kept)),
+        }) = built_beside.projects.as_mut()
+            && let Some(api::project::Holds::Clone(clone)) = kept.projects[0].holds.as_mut()
+        {
+            clone.worktrees[0].terminals[1].ship_log = Some(true);
+        }
+        beside.hear(built_beside);
+        beside.focus(Keys::Sidebar, test_wall());
+        beside.light(Spot::Local(view_of("alpha", 10, 2)));
+        type_in(&mut beside, "v");
+        assert_eq!(
+            beside.key(&char('J'), moment(160_000)),
+            Asked::Nothing,
+            "keyboard shift refuses to move a ship log into another worktree"
+        );
+        assert!(
+            matches!(
+                beside.key(&char('K'), moment(160_000)),
+                Asked::Move {
+                    order: Reorder::Views { .. },
+                    ..
+                }
+            ),
+            "a ship log can still reorder within its own worktree"
         );
     }
 }
