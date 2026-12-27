@@ -89,6 +89,9 @@ struct AgentViewStateTests {
         #expect(reachingState.showsWaitingContent)
         #expect(reachingState.staleFooter(hasScreen: true) == withScreenFooter)
         #expect(reachingState.staleFooter(hasScreen: false) == statusOnlyFooter)
+        #expect(reachingState != offlineState)
+        #expect(!reachingState.clearsScreenState(after: offlineState))
+        #expect(!offlineState.clearsScreenState(after: reachingState))
 
         #expect(onlineState.hasAgent)
         #expect(onlineState.isReached)
@@ -103,6 +106,77 @@ struct AgentViewStateTests {
         #expect(!unknownMachine.canInteract)
         #expect(unknownMachine.staleFooter(hasScreen: true) == withScreenFooter)
         #expect(unknownMachine.staleFooter(hasScreen: false) == statusOnlyFooter)
+    }
+
+    @Test func screenPlaceholderMatchesAvailabilityAndLoadedState() {
+        let agent = sampleAgent(machine: "vps")
+        let offline = AgentAvailability(
+            agent: agent,
+            machine: machineState(reached: .unreached(why: Explained("offline"), since: nil)))
+        let reaching = AgentAvailability(
+            agent: agent, machine: machineState(reached: .reaching))
+        let reached = AgentAvailability(
+            agent: agent, machine: machineState(reached: .reached))
+        let unknownMachine = AgentAvailability(agent: agent, machine: nil)
+        let exited = AgentAvailability(agent: nil, machine: machineState(reached: .reached))
+
+        let empty = AgentScreen<String>.empty
+        #expect(empty.placeholder(for: reached) == .loading)
+        #expect(empty.placeholder(for: reaching) == .reaching(machine: "vps"))
+        #expect(empty.placeholder(for: offline) == .offline)
+        #expect(empty.placeholder(for: unknownMachine) == .offline)
+        #expect(empty.placeholder(for: exited) == nil)
+
+        let loaded = AgentScreen.loaded("cached screen")
+        #expect(loaded.placeholder(for: reached) == nil)
+        #expect(loaded.placeholder(for: reaching) == nil)
+        #expect(loaded.placeholder(for: offline) == nil)
+        #expect(loaded.placeholder(for: exited) == nil)
+
+        let failedEmpty = AgentScreen<String>.failed("timed out", cached: nil)
+        #expect(failedEmpty.visibleError(for: reached) == "timed out")
+        #expect(failedEmpty.placeholder(for: reached) == nil)
+        #expect(failedEmpty.visibleError(for: offline) == nil)
+        #expect(failedEmpty.placeholder(for: offline) == .offline)
+        #expect(failedEmpty.visibleError(for: reaching) == nil)
+        #expect(failedEmpty.placeholder(for: reaching) == .reaching(machine: "vps"))
+        #expect(failedEmpty.visibleError(for: exited) == nil)
+        #expect(failedEmpty.placeholder(for: exited) == nil)
+    }
+
+    @Test func screenStateDropsReadErrorsOnDisconnectAndReloadWhilePreservingCachedScreen() {
+        let agent = sampleAgent(machine: "vps")
+        let offline = AgentAvailability(
+            agent: agent,
+            machine: machineState(reached: .unreached(why: Explained("offline"), since: nil)))
+        let reaching = AgentAvailability(
+            agent: agent, machine: machineState(reached: .reaching))
+        let reached = AgentAvailability(
+            agent: agent, machine: machineState(reached: .reached))
+
+        var emptyScreen = AgentScreen<String>.empty
+        #expect(!emptyScreen.failLoad("connection lost", availability: offline))
+        #expect(emptyScreen == .empty)
+        #expect(!emptyScreen.failLoad("connection lost", availability: reaching))
+        #expect(emptyScreen == .empty)
+        #expect(emptyScreen.failLoad("pane unreadable", availability: reached))
+        #expect(emptyScreen == .failed("pane unreadable", cached: nil))
+        #expect(emptyScreen.disconnected == .empty)
+        emptyScreen.beginLoad()
+        #expect(emptyScreen == .empty)
+
+        var cachedScreen = AgentScreen.loaded("cached screen")
+        #expect(cachedScreen.failLoad("refresh failed", availability: reached))
+        #expect(cachedScreen == .failed("refresh failed", cached: "cached screen"))
+        #expect(cachedScreen.hasContent)
+        #expect(cachedScreen.visibleError(for: reached) == "refresh failed")
+        #expect(cachedScreen.visibleError(for: offline) == nil)
+        #expect(cachedScreen.disconnected == .loaded("cached screen"))
+        #expect(!cachedScreen.failLoad("offline error", availability: offline))
+        #expect(cachedScreen == .loaded("cached screen"))
+
+        cachedScreen.finishLoad("fresh screen")
+        #expect(cachedScreen == .loaded("fresh screen"))
     }
 
     @Test func availabilityClearsStateWhenAgentExitsOrChangesIdentity() {

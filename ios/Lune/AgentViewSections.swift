@@ -56,6 +56,20 @@ struct AgentStatusHeader: View {
     }
 }
 
+enum ScreenDisclosure {
+    case automatic
+    case expanded
+    case collapsed
+
+    func isExpanded(hasMessage: Bool) -> Bool {
+        switch self {
+        case .automatic: !hasMessage
+        case .expanded: true
+        case .collapsed: false
+        }
+    }
+}
+
 struct AgentScreenCard: View {
     let screen: String
     @Binding var isExpanded: Bool
@@ -123,13 +137,22 @@ struct AgentMenuChoices: View {
     }
 }
 
-struct AgentOfflineScreenPlaceholder: View {
+struct AgentScreenPlaceholderView: View {
+    let placeholder: AgentScreenPlaceholder
+
     var body: some View {
-        Section {
-            ContentUnavailableView(
-                "Screen unavailable offline",
-                systemImage: "wifi.exclamationmark",
-                description: Text("The agent screen will load when this machine reconnects."))
+        switch placeholder {
+        case .loading:
+            LabeledProgressView("Loading agent screen")
+        case .reaching(let machine):
+            LabeledProgressView("Reaching \(machine)…")
+        case .offline:
+            Section {
+                ContentUnavailableView(
+                    "Screen unavailable offline",
+                    systemImage: "wifi.exclamationmark",
+                    description: Text("The agent screen will load when this machine reconnects."))
+            }
         }
     }
 }
