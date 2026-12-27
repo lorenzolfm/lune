@@ -116,20 +116,28 @@ struct NewAgentLaunchState: Equatable {
         self.isLanded = isLanded
     }
 
+    var composerAccess: ComposerAccess {
+        guard !isLanded, !isLocked else { return .locked }
+        switch reach {
+        case .reached: return .full
+        case .reaching, .offline: return .draftOnly
+        }
+    }
+
     var ready: Bool {
-        !isLanded && reach == .reached && hasBranch
+        composerAccess.canSend && hasBranch
     }
 
     var canStart: Bool {
-        ready && !isLocked && hasPrompt
+        ready && hasPrompt
     }
 
     var canDictate: Bool {
-        !isLanded && !isLocked && reach == .reached
+        composerAccess.canDictate
     }
 
     var bottomBarHint: String? {
-        guard !isLanded, !isLocked else { return nil }
+        guard composerAccess != .locked else { return nil }
         switch reach {
         case .reached: return missingFieldHint
         case .reaching: return "Reaching \(machine)…"
