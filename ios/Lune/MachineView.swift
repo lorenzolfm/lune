@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
@@ -35,32 +36,33 @@ struct MachineView: View {
             } else {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
-                        HStack {
-                            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                        VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                            AdaptiveRowHeader(alignment: .center) {
                                 Text(reach.host)
                                     .font(Palette.Typography.rowTitle)
-                                ReachWords(reached: reach.reached, via: reach.host)
-                                    .font(Palette.Typography.rowSubtitle)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } trailing: {
+                                Menu {
+                                    Button("Move up", systemImage: "arrow.up") {
+                                        move(reach.host, .upward)
+                                    }
+                                    .disabled(luned.reaches.first?.id == reach.id)
+                                    Button("Move down", systemImage: "arrow.down") {
+                                        move(reach.host, .downward)
+                                    }
+                                    .disabled(luned.reaches.last?.id == reach.id)
+                                    Button("Remove", systemImage: "trash", role: .destructive) {
+                                        confirmRemove([reach.host])
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis.circle")
+                                        .accessibilityLabel("Actions for \(reach.host)")
+                                        .touchTarget()
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            Spacer()
-                            Menu {
-                                Button("Move up", systemImage: "arrow.up") {
-                                    move(reach.host, .upward)
-                                }
-                                .disabled(luned.reaches.first?.id == reach.id)
-                                Button("Move down", systemImage: "arrow.down") {
-                                    move(reach.host, .downward)
-                                }
-                                .disabled(luned.reaches.last?.id == reach.id)
-                                Button("Remove", systemImage: "trash", role: .destructive) {
-                                    confirmRemove([reach.host])
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .accessibilityLabel("Actions for \(reach.host)")
-                                    .touchTarget()
-                            }
-                            .buttonStyle(.borderless)
+                            ReachWords(reached: reach.reached, via: reach.host)
+                                .font(Palette.Typography.rowSubtitle)
                         }
                     }
                     .onDelete { offsets in
@@ -71,15 +73,7 @@ struct MachineView: View {
                         confirmRemove(hosts)
                     }
                     .onMove { moved, before in
-                        let previous = luned.hosts
-                        var hosts = previous
-                        hosts.move(fromOffsets: moved, toOffset: before)
-                        luned.order(hosts)
-                        if let spoken = Spoken.reorderedMachines(
-                            from: previous, to: hosts, moved: moved)
-                        {
-                            announcements.post(spoken)
-                        }
+                        reorder.move(fromOffsets: moved, toOffset: before)
                     }
                 }
             }
@@ -137,21 +131,12 @@ struct MachineView: View {
         sensory.fire(.warning)
     }
 
-    private enum MoveDirection: Int {
-        case upward = -1
-        case downward = 1
+    private var reorder: MachineReorder {
+        MachineReorder(luned: luned, sensory: sensory, announcements: announcements)
     }
 
-    private func move(_ host: String, _ direction: MoveDirection) {
-        var hosts = luned.hosts
-        guard let index = hosts.firstIndex(of: host) else { return }
-        let target = index + direction.rawValue
-        guard hosts.indices.contains(target) else { return }
-        assert(hosts[index] != hosts[target])
-        hosts.swapAt(index, target)
-        luned.order(hosts)
-        assert(luned.hosts == hosts)
-        announcements.post(Spoken.movedMachine(host, to: target + 1, of: hosts.count))
+    private func move(_ host: String, _ direction: MachineMoveDirection) {
+        reorder.step(host, direction)
     }
 
     private func add() {
@@ -171,11 +156,55 @@ struct MachineView: View {
     }
 }
 
+enum MachineMoveDirection: Int {
+    case upward = -1
+    case downward = 1
+}
+
+@MainActor
+struct MachineReorder {
+    let luned: Luned
+    let sensory: SensoryBus
+    let announcements: AnnouncementBus
+
+    @discardableResult
+    func move(fromOffsets moved: IndexSet, toOffset before: Int) -> Bool {
+        let previous = luned.hosts
+        var hosts = previous
+        hosts.move(fromOffsets: moved, toOffset: before)
+        guard hosts != previous else { return false }
+        luned.order(hosts)
+        sensory.fire(.selection)
+        if let spoken = Spoken.reorderedMachines(
+            from: previous, to: hosts, moved: moved)
+        {
+            announcements.post(spoken)
+        }
+        return true
+    }
+
+    @discardableResult
+    func step(_ host: String, _ direction: MachineMoveDirection) -> Bool {
+        var hosts = luned.hosts
+        guard let index = hosts.firstIndex(of: host) else { return false }
+        let target = index + direction.rawValue
+        guard hosts.indices.contains(target) else { return false }
+        assert(hosts[index] != hosts[target])
+        hosts.swapAt(index, target)
+        luned.order(hosts)
+        assert(luned.hosts == hosts)
+        sensory.fire(.selection)
+        announcements.post(Spoken.movedMachine(host, to: target + 1, of: hosts.count))
+        return true
+    }
+}
+
 struct ReachWords: View {
     let reached: Reached
     let via: String
     let showsRetry: Bool
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var showingDetails = false
 
     init(reached: Reached, via: String, showsRetry: Bool = true) {
@@ -186,6 +215,18 @@ struct ReachWords: View {
 
     func showsInlineRetry(directReach: Reached?) -> Bool {
         showsRetry && MachineReachability.canReconnect(reached, directReach: directReach)
+    }
+
+    @discardableResult
+    func triggerInlineRetry(
+        directReach: Reached?,
+        sensory: SensoryBus,
+        reconnect: (String) -> Void
+    ) -> Bool {
+        guard showsInlineRetry(directReach: directReach) else { return false }
+        sensory.fire(.impact(weight: .light))
+        reconnect(via)
+        return true
     }
 
     var body: some View {
@@ -212,7 +253,13 @@ struct ReachWords: View {
                     ErrorNotice(
                         explained.summary,
                         retry: showsInlineRetry(directReach: directReach)
-                            ? { luned.reconnect(via) } : nil
+                            ? {
+                                triggerInlineRetry(
+                                    directReach: directReach,
+                                    sensory: sensory,
+                                    reconnect: { luned.reconnect($0) }
+                                )
+                            } : nil
                     )
                 } else {
                     ErrorNotice(explained.summary)
