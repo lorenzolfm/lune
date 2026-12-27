@@ -11,6 +11,7 @@ const vm = require("node:vm");
 const PAGE_URL = new URL("https://lune.lorenzo.sh/index.html");
 const SCRIPT_TIMEOUT_MS = 5000;
 const VIEWPORTS = [
+  { width: 641, height: 600 },
   { width: 768, height: 1024 },
   { width: 1280, height: 560 },
   { width: 1440, height: 900 }
@@ -645,42 +646,49 @@ function validateReflow(blocks, document) {
   const root = document.documentElement;
   const header = document.querySelector("header");
   const clock = document.querySelector("#clock");
-  const installCodes = document.querySelectorAll("[data-copy]")
-    .map((button) => button.parentElement.querySelector("code"))
-    .filter(Boolean);
+  const copyButtons = document.querySelectorAll("[data-copy]");
   assert(header, "missing header element");
   assert(clock, "missing clock element");
-  assert(installCodes.length > 0, "expected install code blocks");
+  assert(copyButtons.length > 0, "expected copy buttons");
+  const installCodes = copyButtons.map((button) => {
+    const code = button.parentElement.querySelector("code");
+    assert(code, "copy button missing sibling code element: " + button.getAttribute("data-copy"));
+    return code;
+  });
 
-  for (const viewport of ALL_VIEWPORTS) {
-    const read = createCascade(blocks, viewport, "");
-    for (const live of [false, true]) {
-      root.classList.toggle("live", live);
-      const gap = horizontalGap(read, header);
-      assert(Number.isFinite(gap) && gap > 0,
-        "header missing horizontal column gap at " + viewport.width + "x" + viewport.height + (live ? " live" : " static"));
-    }
-    root.classList.remove("live");
-    assert.equal(read(clock, ["display"]), "none",
-      "decorative #clock must be hidden in static mode at " + viewport.width + "x" + viewport.height);
-    if (viewport.width <= 640) {
-      root.classList.add("live");
-      assert.equal(read(clock, ["display"]), "none",
-        "decorative #clock must be hidden at narrow width " + viewport.width + "x" + viewport.height);
-      root.classList.remove("live");
-    }
-    for (const code of installCodes) {
-      const tabindex = code.getAttribute("tabindex");
-      const focusable = tabindex !== null && Number.isInteger(Number(tabindex)) && Number(tabindex) >= 0;
-      const whiteSpace = read(code, ["white-space"]) ?? "normal";
-      const overflowWrap = read(code, ["overflow-wrap", "word-wrap"]) ?? "normal";
-      if (!focusable) {
-        assert(whiteSpace !== "nowrap" && whiteSpace !== "pre",
-          "unfocusable install code must wrap at " + viewport.width + "x" + viewport.height + ": " + code.textContent);
-        assert(["anywhere", "break-word"].includes(overflowWrap),
-          "unfocusable install code must allow word breaking at " + viewport.width + "x" + viewport.height + ": " + code.textContent);
+  try {
+    for (const viewport of ALL_VIEWPORTS) {
+      const read = createCascade(blocks, viewport, "");
+      for (const live of [false, true]) {
+        root.classList.toggle("live", live);
+        const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
+        const headerDisplay = read(header, ["display"]);
+        const gap = horizontalGap(read, header);
+        assert(Number.isFinite(gap) && gap > 0, "header missing horizontal column gap at " + mode);
+        if (!live || viewport.width <= 640) {
+          assert.equal(headerDisplay, "flex", "header must use flex layout at " + mode);
+          assert.equal(read(header, ["flex-wrap"]), "wrap", "header must wrap at " + mode);
+          assert.equal(read(clock, ["display"]), "none", "decorative #clock must be hidden at " + mode);
+        } else {
+          assert.equal(headerDisplay, "grid", "header must use grid layout at " + mode);
+          assert.notEqual(read(clock, ["display"]), "none", "decorative #clock must show at " + mode);
+        }
+        for (const code of installCodes) {
+          const tabindex = code.getAttribute("tabindex");
+          const focusable = tabindex !== null && /^\s*\+?\d+\s*$/.test(tabindex);
+          const whiteSpace = (read(code, ["white-space"]) ?? "normal").trim().split(/\s+/);
+          const overflowWrap = read(code, ["overflow-wrap", "word-wrap"]) ?? "normal";
+          if (!focusable) {
+            assert(!whiteSpace.includes("nowrap") && !whiteSpace.includes("pre"),
+              "unfocusable install code must wrap at " + mode + ": " + code.textContent);
+            assert(["anywhere", "break-word"].includes(overflowWrap),
+              "unfocusable install code must allow word breaking at " + mode + ": " + code.textContent);
+          }
+        }
       }
     }
+  } finally {
+    root.classList.remove("live");
   }
 }
 
@@ -1051,7 +1059,7 @@ async function validateModeSwitch(source) {
 function validateStillPage(source, options) {
   const app = startApp(source, options);
   const before = snapshot(app.elements.filter((element) => !isHiddenFromReaders(element)));
-  assert(!app.document.documentElement.classList.contains("live"), "reduced motion or a short window must keep the static page");
+  assert(!app.document.documentElement.classList.contains("live"), "reduced motion, a narrow window, or a short landscape window must keep the static page");
   for (const eventType of ["load", "resize"]) app.dispatch(eventType);
   app.scrollTo(app.pageHeight / 2);
   assert.deepEqual(snapshot(app.elements.filter((element) => !isHiddenFromReaders(element))), before,
