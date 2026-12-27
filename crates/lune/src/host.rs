@@ -16390,8 +16390,13 @@ impl App {
             self.yank(Some(pick.command.insert_text()));
             return;
         };
-        let call = match picker::plan_quick_command(&pick.context, pick.agent, &pick.command, mode)
-        {
+        let call = match picker::plan_quick_command(
+            &pick.context,
+            pick.agent,
+            pick.override_harness,
+            &pick.command,
+            mode,
+        ) {
             Ok(plan) => plan.call,
             Err(why) => {
                 self.notice_at(Level::Error, why, now);
@@ -24444,10 +24449,118 @@ mod tests {
         Picked::QuickCommand(Box::new(QuickCommandPick {
             context,
             agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+            override_harness: None,
             command: Arc::new(command),
             action,
             trusts: None,
         }))
+    }
+
+    fn prompt_quick_command_pick(
+        context: menu::Context,
+        agent: agents::Harness,
+        pinned: Option<agents::Harness>,
+        override_harness: Option<agents::Harness>,
+        action: QuickCommandAction,
+    ) -> QuickCommandPick {
+        let source = luned::api::quick_command::Source::Global(());
+        let prompt = luned::api::QuickPromptCommand {
+            prompt: "review the diff".to_owned(),
+            harness: pinned.map(agents::Harness::to_api).map(i32::from),
+        };
+        let listed = luned::api::ListQuickCommandsResponse {
+            commands: vec![luned::api::QuickCommand {
+                id: "review".to_owned(),
+                label: "Review".to_owned(),
+                mode: luned::api::QuickCommandMode::Tab.into(),
+                scope_tag: None,
+                source: Some(source),
+                kind: Some(luned::api::quick_command::Kind::Prompt(prompt)),
+            }],
+            warnings: Vec::new(),
+        };
+        let loaded = luned::quick_commands::LoadedQuickCommands::of_api(listed).unwrap();
+        let command = loaded.commands.into_iter().next().unwrap();
+        QuickCommandPick {
+            context,
+            agent: agents::Picked::ByYou(agent),
+            override_harness,
+            command: Arc::new(command),
+            action,
+            trusts: None,
+        }
+    }
+
+    #[test]
+    fn quick_command_call_applies_override_then_pinned_then_palette_agent() {
+        use luned::quick_commands::QuickCommandMode;
+
+        let context = worktree_context(200);
+        let run = QuickCommandAction::Run(QuickCommandMode::TAB);
+        let expected = |harness: agents::Harness| {
+            Some(luned::api::Opens {
+                runs: Some(luned::api::opens::Runs::Agent(luned::api::Prompted {
+                    harness: harness.to_api().into(),
+                    words: "review the diff".to_owned(),
+                    launch_options: None,
+                })),
+            })
+        };
+
+        let unpinned =
+            prompt_quick_command_pick(context.clone(), agents::Harness::Pi, None, None, run);
+        let plan = picker::plan_quick_command(
+            &unpinned.context,
+            unpinned.agent,
+            unpinned.override_harness,
+            &unpinned.command,
+            QuickCommandMode::TAB,
+        )
+        .unwrap();
+        let QuickCommandCall::Open(request) = plan.call else {
+            panic!("unpinned prompt opens an agent");
+        };
+        assert_eq!(request.opens, expected(agents::Harness::Pi));
+
+        let pinned = prompt_quick_command_pick(
+            context.clone(),
+            agents::Harness::Pi,
+            Some(agents::Harness::Codex),
+            None,
+            run,
+        );
+        let plan = picker::plan_quick_command(
+            &pinned.context,
+            pinned.agent,
+            pinned.override_harness,
+            &pinned.command,
+            QuickCommandMode::TAB,
+        )
+        .unwrap();
+        let QuickCommandCall::Open(request) = plan.call else {
+            panic!("pinned prompt opens an agent");
+        };
+        assert_eq!(request.opens, expected(agents::Harness::Codex));
+
+        let overridden = prompt_quick_command_pick(
+            context,
+            agents::Harness::Pi,
+            Some(agents::Harness::Codex),
+            Some(agents::Harness::ClaudeCode),
+            run,
+        );
+        let plan = picker::plan_quick_command(
+            &overridden.context,
+            overridden.agent,
+            overridden.override_harness,
+            &overridden.command,
+            QuickCommandMode::TAB,
+        )
+        .unwrap();
+        let QuickCommandCall::Open(request) = plan.call else {
+            panic!("overridden prompt opens an agent");
+        };
+        assert_eq!(request.opens, expected(agents::Harness::ClaudeCode));
     }
 
     fn worktree_context(worktree: u64) -> menu::Context {

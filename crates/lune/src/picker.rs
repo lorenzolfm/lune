@@ -556,6 +556,7 @@ pub struct QuickCommandPlan {
 pub fn plan_quick_command(
     context: &Context,
     agent: agents::Picked,
+    override_harness: Option<agents::Harness>,
     command: &QuickCommand,
     mode: QuickCommandMode,
 ) -> Result<QuickCommandPlan, String> {
@@ -579,7 +580,9 @@ pub fn plan_quick_command(
                     run_cli::TrustAction::RunShell,
                 ),
                 QuickCommandKind::Prompt(prompt) => {
-                    let harness = prompt.harness.unwrap_or(agent.harness());
+                    let harness = override_harness
+                        .or(prompt.harness)
+                        .unwrap_or(agent.harness());
                     (
                         prompt.opens_in(harness)?,
                         run_cli::TrustAction::AskAgent(harness),
@@ -599,6 +602,7 @@ pub fn plan_quick_command(
 pub struct QuickCommandPick {
     pub context: Context,
     pub agent: agents::Picked,
+    pub override_harness: Option<agents::Harness>,
     pub command: Arc<QuickCommand>,
     pub action: QuickCommandAction,
     pub trusts: Option<CheckoutConfig>,
@@ -1808,6 +1812,7 @@ enum CommandStage {
         mode: QuickCommandMode,
         action: run_cli::TrustAction,
         config: CheckoutConfig,
+        override_harness: Option<agents::Harness>,
     },
 }
 
@@ -2631,6 +2636,7 @@ pub struct Picker {
     quick_commands: Vec<Arc<QuickCommand>>,
     untrusted_configs: Vec<CheckoutConfig>,
     quick_commands_asks_sent: u64,
+    quick_command_harness_override: Option<(Arc<QuickCommand>, agents::Harness)>,
 }
 
 #[derive(Debug)]
@@ -2749,6 +2755,7 @@ impl Picker {
             quick_commands: Vec::new(),
             untrusted_configs: Vec::new(),
             quick_commands_asks_sent: 0,
+            quick_command_harness_override: None,
         };
         picker.ask_repositories();
         if matches!(
@@ -3245,29 +3252,35 @@ impl Picker {
         command: Arc<QuickCommand>,
         action: QuickCommandAction,
     ) -> Picked {
+        let override_harness = self.quick_command_override_for(&command);
         if let QuickCommandAction::Run(mode) = action
             && let Some(config) = command.source.checkout()
             && self.untrusted_configs.contains(config)
         {
-            let plan =
-                match plan_quick_command(&self.palette.context, self.palette.agent, &command, mode)
-                {
-                    Ok(plan) => plan,
-                    Err(why) => {
-                        self.set_command_stage(CommandStage::Search { error: Some(why) });
-                        return Picked::Nothing;
-                    }
-                };
+            let plan = match plan_quick_command(
+                &self.palette.context,
+                self.palette.agent,
+                override_harness,
+                &command,
+                mode,
+            ) {
+                Ok(plan) => plan,
+                Err(why) => {
+                    self.set_command_stage(CommandStage::Search { error: Some(why) });
+                    return Picked::Nothing;
+                }
+            };
             let config = config.clone();
             self.set_command_stage(CommandStage::TrustQuickCommand {
                 command,
                 mode,
                 action: plan.action,
                 config,
+                override_harness,
             });
             return Picked::Nothing;
         }
-        self.pick_quick_command(command, action, None)
+        self.pick_quick_command(command, action, None, override_harness)
     }
 
     fn pick_quick_command(
@@ -3275,10 +3288,12 @@ impl Picker {
         command: Arc<QuickCommand>,
         action: QuickCommandAction,
         trusts: Option<CheckoutConfig>,
+        override_harness: Option<agents::Harness>,
     ) -> Picked {
         Picked::QuickCommand(Box::new(QuickCommandPick {
             context: self.palette.context.clone(),
             agent: self.palette.agent,
+            override_harness,
             command,
             action,
             trusts,
@@ -3292,6 +3307,7 @@ impl Picker {
         mode: QuickCommandMode,
         action: run_cli::TrustAction,
         config: CheckoutConfig,
+        override_harness: Option<agents::Harness>,
         shortcuts: SingleKeyShortcuts,
     ) -> Picked {
         if key.kind == KeyEventKind::Press {
@@ -3301,6 +3317,7 @@ impl Picker {
                         command,
                         QuickCommandAction::Run(mode),
                         Some(config),
+                        override_harness,
                     );
                 }
                 menu::PaneKey::Bare(KeyCode::Esc | KeyCode::Backspace)
@@ -3315,11 +3332,15 @@ impl Picker {
             mode,
             action,
             config,
+            override_harness,
         });
         Picked::Nothing
     }
 
     fn set_command_stage(&mut self, next: CommandStage) {
+        if !matches!(next, CommandStage::Search { .. }) {
+            self.quick_command_harness_override = None;
+        }
         let Mode::Commands { stage, .. } = &mut self.mode else {
             unreachable!("command stage updated only in command mode");
         };
@@ -3481,7 +3502,16 @@ impl Picker {
                 mode,
                 action,
                 config,
-            } => self.trust_quick_command_key(key, command, mode, action, config, shortcuts),
+                override_harness,
+            } => self.trust_quick_command_key(
+                key,
+                command,
+                mode,
+                action,
+                config,
+                override_harness,
+                shortcuts,
+            ),
             CommandStage::Swept(swept) => {
                 let (stage, picked) = Picker::swept_key(key, swept, shortcuts);
                 self.set_command_stage(stage);
@@ -4037,6 +4067,7 @@ impl Picker {
                             return Picked::Nothing;
                         };
                         self.actions.at = Some(at);
+                        self.sync_quick_command_harness_override();
                         self.aiming = false;
                         self.follow();
                         self.enter()
@@ -5006,9 +5037,7 @@ impl Picker {
             ActiveList::History { .. } => BrowseKind::History.title().to_owned(),
             ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
         };
-        let input_right = self
-            .palette_uses_agent()
-            .then(|| agents::name(self.palette.agent.harness()));
+        let input_right = self.palette_agent_harness().map(agents::name);
         let cursor = draw_input(
             buffer,
             &layout,
@@ -5169,6 +5198,7 @@ impl Picker {
 
     fn switch_browse(&mut self, kind: BrowseKind) {
         let was_scoped = self.worktree_scope().is_some();
+        self.quick_command_harness_override = None;
         self.mode = Mode::Browse {
             browse: Browse::of(kind, &self.listing, &self.aim),
             stage: BrowseStage::search(),
@@ -5216,6 +5246,50 @@ impl Picker {
         }
     }
 
+    fn selected_prompt_quick_command(&self) -> Option<Arc<QuickCommand>> {
+        let Mode::Commands {
+            stage: CommandStage::Search { .. },
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        match &self.actions.selected()?.key {
+            Key::QuickCommand(command) if matches!(command.kind, QuickCommandKind::Prompt(_)) => {
+                Some(Arc::clone(command))
+            }
+            _ => None,
+        }
+    }
+
+    fn quick_command_override_for(&self, command: &QuickCommand) -> Option<agents::Harness> {
+        let (overridden, harness) = self.quick_command_harness_override.as_ref()?;
+        (overridden.as_ref() == command).then_some(*harness)
+    }
+
+    fn prompt_quick_command_harness(&self, command: &QuickCommand) -> Option<agents::Harness> {
+        let QuickCommandKind::Prompt(prompt) = &command.kind else {
+            return None;
+        };
+        Some(
+            self.quick_command_override_for(command)
+                .or(prompt.harness)
+                .unwrap_or(self.palette.agent.harness()),
+        )
+    }
+
+    fn sync_quick_command_harness_override(&mut self) {
+        let Some((overridden, _)) = &self.quick_command_harness_override else {
+            return;
+        };
+        let keeps = self
+            .selected_prompt_quick_command()
+            .is_some_and(|selected| selected == *overridden);
+        if !keeps {
+            self.quick_command_harness_override = None;
+        }
+    }
+
     fn palette_uses_agent(&self) -> bool {
         let Mode::Commands { domain, stage } = &self.mode else {
             return false;
@@ -5223,6 +5297,9 @@ impl Picker {
         match stage {
             CommandStage::Search { .. } => {
                 if domain.is_some_and(Domain::launches_agent) {
+                    return true;
+                }
+                if self.selected_prompt_quick_command().is_some() {
                     return true;
                 }
                 domain.is_none()
@@ -5241,6 +5318,33 @@ impl Picker {
             | CommandStage::Swept(_)
             | CommandStage::Waiting { .. } => false,
         }
+    }
+
+    fn palette_agent_harness(&self) -> Option<agents::Harness> {
+        if !self.palette_uses_agent() {
+            return None;
+        }
+        if let Some(command) = self.selected_prompt_quick_command() {
+            return self.prompt_quick_command_harness(&command);
+        }
+        Some(self.palette.agent.harness())
+    }
+
+    fn cycle_palette_agent(&mut self) -> Picked {
+        if let Some(command) = self.selected_prompt_quick_command()
+            && let QuickCommandKind::Prompt(prompt) = &command.kind
+            && let Some(pinned) = prompt.harness
+        {
+            let current = self.quick_command_override_for(&command).unwrap_or(pinned);
+            let next = agents::next(current);
+            self.quick_command_harness_override = (next != pinned).then_some((command, next));
+            return Picked::Nothing;
+        }
+        if self.palette_uses_agent() {
+            self.palette.agent = self.palette.agent.next();
+            return Picked::KeepAgent(self.palette.agent.harness());
+        }
+        Picked::Nothing
     }
 
     fn draw_panel(
@@ -5454,7 +5558,10 @@ impl Picker {
                 browse: Browse::Projects,
                 ..
             } => self.projects.step(by),
-            Mode::Commands { .. } => self.actions.step(by),
+            Mode::Commands { .. } => {
+                self.actions.step(by);
+                self.sync_quick_command_harness_override();
+            }
             Mode::Browse {
                 browse: Browse::Worktrees { .. },
                 ..
@@ -5484,6 +5591,7 @@ impl Picker {
             if matches!(self.mode, Mode::Commands { .. }) {
                 return Picked::Close;
             }
+            self.quick_command_harness_override = None;
             self.mode = Mode::Commands {
                 domain: None,
                 stage: CommandStage::search(),
@@ -5516,13 +5624,7 @@ impl Picker {
         match key.code {
             KeyCode::Esc => self.escape(),
             KeyCode::Tab => match &self.mode {
-                Mode::Commands { .. } => {
-                    if self.palette_uses_agent() {
-                        self.palette.agent = self.palette.agent.next();
-                        return Picked::KeepAgent(self.palette.agent.harness());
-                    }
-                    Picked::Nothing
-                }
+                Mode::Commands { .. } => self.cycle_palette_agent(),
                 Mode::Browse { browse, .. } => {
                     let next = browse.kind().next();
                     self.switch_browse(next);
@@ -5612,6 +5714,7 @@ impl Picker {
                         ..
                     } = self.mode
                 {
+                    self.quick_command_harness_override = None;
                     self.mode = Mode::Commands {
                         domain: None,
                         stage: CommandStage::search(),
@@ -5620,6 +5723,7 @@ impl Picker {
                     self.rebuild_active_if_dirty();
                     self.actions
                         .light(|key| matches!(key, Key::Domain(at) if *at == domain));
+                    self.sync_quick_command_harness_override();
                     self.follow();
                     return Picked::Nothing;
                 }
@@ -5640,6 +5744,7 @@ impl Picker {
             ..
         } = self.mode
         {
+            self.quick_command_harness_override = None;
             self.mode = Mode::Commands {
                 domain: None,
                 stage: CommandStage::search(),
@@ -5653,6 +5758,7 @@ impl Picker {
             self.rebuild_active_if_dirty();
             self.actions
                 .light(|key| matches!(key, Key::Domain(at) if *at == domain));
+            self.sync_quick_command_harness_override();
             self.follow();
             return Picked::Nothing;
         }
@@ -5676,7 +5782,10 @@ impl Picker {
         self.switch_browse(kind);
         let row = |key: &Key| matches!(key, Key::Project { on: at, project: row, .. } if *at == on && row.id() == project);
         match &self.mode {
-            Mode::Commands { .. } => self.actions.light(row),
+            Mode::Commands { .. } => {
+                self.actions.light(row);
+                self.sync_quick_command_harness_override();
+            }
             Mode::Browse {
                 browse: Browse::Worktrees { .. },
                 ..
@@ -5924,6 +6033,7 @@ impl Picker {
                         Mode::Browse { browse, .. } => Back::To(browse.kind()),
                         Mode::Commands { .. } => Back::Close,
                     };
+                    self.quick_command_harness_override = None;
                     self.mode = Mode::Browse {
                         browse: Browse::Worktrees {
                             scope: Some(Scope { on, project, back }),
@@ -5975,6 +6085,7 @@ impl Picker {
                 if let Some(leaf) = domain.direct_leaf(&fitting) {
                     self.act(leaf.action)
                 } else {
+                    self.quick_command_harness_override = None;
                     self.mode = Mode::Commands {
                         domain: Some(domain),
                         stage: CommandStage::search(),
@@ -6730,6 +6841,7 @@ impl Picker {
             .map(|row| row.key.clone())
             .filter(|_| !snap);
         self.actions.replace(actions, held_action.as_ref(), 0);
+        self.sync_quick_command_harness_override();
     }
 
     fn rebuild_projects(&mut self, snap: bool) {
@@ -7947,12 +8059,17 @@ impl Picker {
             }
             Key::QuickCommand(command) => {
                 let tag = command.scope_tag.as_ref();
-                let badge = format!(
-                    "{} · {} · {}",
+                let mut parts = vec![
                     command.source.as_str(),
                     tag.map_or(command.kind.as_str(), |tag| tag.as_str()),
-                    command.mode.as_str()
-                );
+                ];
+                if let QuickCommandKind::Prompt(prompt) = &command.kind
+                    && let Some(harness) = prompt.harness
+                {
+                    parts.push(agents::name(harness));
+                }
+                parts.push(command.mode.as_str());
+                let badge = parts.join(" · ");
                 let style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
                 (None, style, vec![Span::styled(badge, dim)])
             }
@@ -8774,14 +8891,17 @@ impl Picker {
                         (Hint::Moves, "Move"),
                         (Hint::Enter, self.palette_enter_label()),
                     ];
-                    if self.selected_quick_command().is_some() {
+                    if let Some(command) = self.selected_quick_command() {
                         hints.push((Hint::Ctrl('t'), "Tab"));
                         hints.push((Hint::Ctrl('r'), "Split R"));
                         hints.push((Hint::Ctrl('d'), "Split D"));
                         hints.push((Hint::Ctrl('e'), "Insert"));
                         hints.push((Hint::Ctrl('y'), "Copy"));
-                    } else if self.palette_uses_agent() {
-                        hints.push((Hint::Tab, agents::name(self.palette.agent.harness())));
+                        if let Some(harness) = self.prompt_quick_command_harness(&command) {
+                            hints.push((Hint::Tab, agents::name(harness)));
+                        }
+                    } else if let Some(harness) = self.palette_agent_harness() {
+                        hints.push((Hint::Tab, agents::name(harness)));
                     }
                     hints.push((Hint::Esc, if domain.is_some() { "Back" } else { "Close" }));
                     hints
@@ -9667,7 +9787,7 @@ mod tests {
 
     use lune_domain::projects::{Name, ProjectName, WorktreeId};
     use luned::quick_commands::{
-        CheckoutFile, ConfigDigest, QuickCommandId, QuickCommandKind, QuickCommandSource,
+        CheckoutFile, ConfigDigest, PromptCommand, PromptText, QuickCommandId, QuickCommandSource,
         ShellCommand, ShellScript,
     };
     use ratatui::layout::Position;
@@ -16752,19 +16872,275 @@ mod tests {
         picker
     }
 
+    fn prompt_quick_command(
+        id: &str,
+        label: &str,
+        source: QuickCommandSource,
+        mode: QuickCommandMode,
+        harness: Option<agents::Harness>,
+    ) -> QuickCommand {
+        QuickCommand {
+            id: QuickCommandId::parse(id).unwrap(),
+            label: Name::parse(label).unwrap(),
+            source,
+            mode,
+            scope_tag: None,
+            kind: QuickCommandKind::Prompt(PromptCommand {
+                prompt: PromptText::parse("review the diff").unwrap(),
+                harness,
+            }),
+        }
+    }
+
     fn picked(
         picker: &Picker,
         command: &QuickCommand,
         action: QuickCommandAction,
         trusts: Option<CheckoutConfig>,
     ) -> Picked {
+        picked_with_override(picker, command, action, trusts, None)
+    }
+
+    fn picked_with_override(
+        picker: &Picker,
+        command: &QuickCommand,
+        action: QuickCommandAction,
+        trusts: Option<CheckoutConfig>,
+        override_harness: Option<agents::Harness>,
+    ) -> Picked {
         Picked::QuickCommand(Box::new(QuickCommandPick {
             context: picker.palette.context.clone(),
             agent: picker.palette.agent,
+            override_harness,
             command: Arc::new(command.clone()),
             action,
             trusts,
         }))
+    }
+
+    #[test]
+    fn unpinned_prompt_quick_command_shows_and_cycles_palette_agent() {
+        let command = prompt_quick_command(
+            "review-diff",
+            "Review Diff",
+            QuickCommandSource::Global,
+            QuickCommandMode::TAB,
+            None,
+        );
+        let mut picker = palette_of(Ok(listing_of(vec![command.clone()], Vec::new())));
+        typed(&mut picker, "review-diff");
+
+        assert_eq!(
+            picker.palette_agent_harness(),
+            Some(agents::Harness::ClaudeCode)
+        );
+        assert!(
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Tab, agents::name(agents::Harness::ClaudeCode)))
+        );
+        let shown = said(&picker);
+        assert!(shown.contains("claude"), "{shown}");
+
+        let switched = press(&mut picker, KeyCode::Tab);
+        assert_eq!(switched, Picked::KeepAgent(agents::Harness::Pi));
+        assert_eq!(picker.palette.agent.harness(), agents::Harness::Pi);
+        assert_eq!(picker.palette_agent_harness(), Some(agents::Harness::Pi));
+        assert!(
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Tab, agents::name(agents::Harness::Pi)))
+        );
+
+        let entered = press(&mut picker, KeyCode::Enter);
+        assert_eq!(
+            entered,
+            picked(
+                &picker,
+                &command,
+                QuickCommandAction::Run(QuickCommandMode::TAB),
+                None,
+            )
+        );
+        for (key, action) in [
+            ('t', QuickCommandAction::Run(QuickCommandMode::TAB)),
+            ('r', QuickCommandAction::Run(QuickCommandMode::SPLIT_RIGHT)),
+            ('d', QuickCommandAction::Run(QuickCommandMode::SPLIT_DOWN)),
+            ('e', QuickCommandAction::Run(QuickCommandMode::Insert)),
+            ('y', QuickCommandAction::Copy),
+        ] {
+            let pressed = control(&mut picker, key);
+            assert_eq!(pressed, picked(&picker, &command, action, None), "{key}");
+        }
+    }
+
+    #[test]
+    fn pinned_prompt_quick_command_shows_badge_and_cycles_temporary_override() {
+        let pinned = prompt_quick_command(
+            "codex-review",
+            "Codex Review",
+            QuickCommandSource::Global,
+            QuickCommandMode::TAB,
+            Some(agents::Harness::Codex),
+        );
+        let other = QuickCommand {
+            id: QuickCommandId::parse("codex-shell").unwrap(),
+            label: Name::parse("Codex Shell").unwrap(),
+            source: QuickCommandSource::Global,
+            mode: QuickCommandMode::SPLIT_RIGHT,
+            scope_tag: None,
+            kind: QuickCommandKind::Shell(ShellCommand::Script(
+                ShellScript::parse("cargo test").unwrap(),
+            )),
+        };
+        let mut picker = palette_of(Ok(listing_of(
+            vec![other.clone(), pinned.clone()],
+            Vec::new(),
+        )));
+
+        typed(&mut picker, "codex");
+        let filtered = said(&picker);
+        assert!(
+            filtered.contains("global · prompt · codex · tab"),
+            "{filtered}"
+        );
+
+        typed(&mut picker, "-review");
+        assert_eq!(picker.palette.agent.harness(), agents::Harness::ClaudeCode);
+        assert_eq!(picker.palette_agent_harness(), Some(agents::Harness::Codex));
+        assert!(
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Tab, agents::name(agents::Harness::Codex)))
+        );
+        let selected_view = said(&picker);
+        assert!(
+            selected_view.contains("global · prompt · codex · tab"),
+            "{selected_view}"
+        );
+
+        let default_launch = press(&mut picker, KeyCode::Enter);
+        assert_eq!(
+            default_launch,
+            picked(
+                &picker,
+                &pinned,
+                QuickCommandAction::Run(QuickCommandMode::TAB),
+                None,
+            )
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
+        assert_eq!(picker.palette.agent.harness(), agents::Harness::ClaudeCode);
+        assert_eq!(
+            picker.palette_agent_harness(),
+            Some(agents::Harness::ClaudeCode)
+        );
+        assert!(
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Tab, agents::name(agents::Harness::ClaudeCode)))
+        );
+
+        let overridden = press(&mut picker, KeyCode::Enter);
+        assert_eq!(
+            overridden,
+            picked_with_override(
+                &picker,
+                &pinned,
+                QuickCommandAction::Run(QuickCommandMode::TAB),
+                None,
+                Some(agents::Harness::ClaudeCode),
+            )
+        );
+
+        let split = control(&mut picker, 'r');
+        assert_eq!(
+            split,
+            picked_with_override(
+                &picker,
+                &pinned,
+                QuickCommandAction::Run(QuickCommandMode::SPLIT_RIGHT),
+                None,
+                Some(agents::Harness::ClaudeCode),
+            )
+        );
+    }
+
+    #[test]
+    fn pinned_prompt_override_clears_when_selection_moves_and_survives_trust_confirmation() {
+        let config = checkout(CheckoutFile::Repository);
+        let pinned = prompt_quick_command(
+            "pinned-prompt",
+            "Pinned Prompt",
+            QuickCommandSource::Checkout(config.clone()),
+            QuickCommandMode::TAB,
+            Some(agents::Harness::Pi),
+        );
+        let shell = quick_command(
+            QuickCommandSource::Global,
+            QuickCommandMode::SPLIT_RIGHT,
+            "cargo test",
+        );
+        let mut picker = palette_of(Ok(listing_of(
+            vec![pinned.clone(), shell.clone()],
+            vec![config.clone()],
+        )));
+
+        let pinned_index = picker
+            .actions
+            .rows
+            .iter()
+            .position(|row| matches!(&row.key, Key::QuickCommand(cmd) if cmd.id == pinned.id))
+            .unwrap();
+        picker.actions.at = Some(pinned_index);
+        assert_eq!(picker.palette_agent_harness(), Some(agents::Harness::Pi));
+
+        assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
+        assert_eq!(
+            picker.palette_agent_harness(),
+            Some(agents::Harness::Antigravity)
+        );
+
+        press(&mut picker, KeyCode::Down);
+        assert_eq!(picker.palette_agent_harness(), None);
+        press(&mut picker, KeyCode::Up);
+        assert_eq!(picker.palette_agent_harness(), Some(agents::Harness::Pi));
+
+        assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let agreed = press(&mut picker, KeyCode::Char('y'));
+        assert_eq!(
+            agreed,
+            picked_with_override(
+                &picker,
+                &pinned,
+                QuickCommandAction::Run(QuickCommandMode::TAB),
+                Some(config),
+                Some(agents::Harness::Antigravity),
+            )
+        );
+    }
+
+    #[test]
+    fn shell_quick_command_hides_agent_indicator_and_ignores_tab() {
+        let command = quick_command(
+            QuickCommandSource::Global,
+            QuickCommandMode::SPLIT_RIGHT,
+            "cargo test",
+        );
+        let mut picker = palette_of(Ok(listing_of(vec![command], Vec::new())));
+        typed(&mut picker, "cargo-test");
+
+        assert_eq!(picker.palette_agent_harness(), None);
+        assert!(
+            !picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .iter()
+                .any(|(hint, _)| *hint == Hint::Tab)
+        );
+        assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
+        assert_eq!(picker.palette.agent.harness(), agents::Harness::ClaudeCode);
     }
 
     #[test]
@@ -17524,6 +17900,7 @@ mod tests {
                 mode: QuickCommandMode::TAB,
                 action: run_cli::TrustAction::RunShell,
                 config,
+                override_harness: None,
             },
         };
 
