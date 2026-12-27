@@ -70,6 +70,19 @@ enum ScreenDisclosure {
     }
 }
 
+struct AgentScreenWrapToggle: View {
+    @Binding var isWrapped: Bool
+
+    var body: some View {
+        Toggle(isOn: $isWrapped) {
+            Text("Wrap")
+                .touchTarget()
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+    }
+}
+
 struct AgentScreenCard: View {
     let screen: String
     @Binding var isExpanded: Bool
@@ -80,12 +93,7 @@ struct AgentScreenCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Spacer()
-                    Toggle(isOn: $wrapScreen) {
-                        Text("Wrap")
-                            .touchTarget()
-                    }
-                    .toggleStyle(.button)
-                    .buttonStyle(.borderless)
+                    AgentScreenWrapToggle(isWrapped: $wrapScreen)
                 }
                 if wrapScreen {
                     Text(screen)

@@ -64,8 +64,8 @@ struct DictationStatus: View {
         if let notice = dictation.notice {
             DictationNoticeRow(notice: notice, dismiss: dictation.clearNotice)
         }
-        if dictation.state != .idle {
-            DictationStatusStrip(state: dictation.state)
+        if let activity = DictationStatusStrip.Activity(dictation.state) {
+            DictationStatusStrip(activity: activity)
         }
     }
 }
@@ -106,19 +106,40 @@ private struct DictationNoticeRow: View {
     }
 }
 
-struct DictationStatusStrip: View {
-    static let listeningDotBaseSize: CGFloat = 8
-
+struct DictationListeningDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .caption) private var listeningDotSize =
-        DictationStatusStrip.listeningDotBaseSize
-    let state: DictationState
+    @ScaledMetric(relativeTo: .caption) private var size: CGFloat = 8
+
+    var body: some View {
+        Image(systemName: "circle.fill")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .foregroundStyle(Palette.red)
+            .symbolEffect(.pulse, isActive: !reduceMotion)
+            .accessibilityHidden(true)
+    }
+}
+
+struct DictationStatusStrip: View {
+    enum Activity: Equatable {
+        case starting, listening, finishing
+
+        init?(_ state: DictationState) {
+            switch state {
+            case .idle: return nil
+            case .starting: self = .starting
+            case .listening: self = .listening
+            case .finishing: self = .finishing
+            }
+        }
+    }
+
+    let activity: Activity
 
     var body: some View {
         HStack(spacing: 6) {
-            switch state {
-            case .idle:
-                EmptyView()
+            switch activity {
             case .starting:
                 ProgressView()
                     .controlSize(.mini)
@@ -127,13 +148,7 @@ struct DictationStatusStrip: View {
                     .font(.caption)
                     .foregroundStyle(Palette.mute)
             case .listening:
-                Image(systemName: "circle.fill")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: listeningDotSize, height: listeningDotSize)
-                    .foregroundStyle(Palette.red)
-                    .symbolEffect(.pulse, isActive: !reduceMotion)
-                    .accessibilityHidden(true)
+                DictationListeningDot()
                 Text("Listening…")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Palette.red)
