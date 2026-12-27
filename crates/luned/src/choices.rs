@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::num::NonZeroUsize;
 
 pub const SCREEN_LINES_MAX: usize = 40;
 
@@ -150,26 +151,26 @@ impl Choices {
 }
 
 fn scan_siblings<'a>(
-    lines: impl Iterator<Item = (usize, &'a str)>,
+    lines: impl Iterator<Item = &'a str>,
     sibling: usize,
     mut accept: impl FnMut(&'a str) -> Option<&'a str>,
-) -> (Vec<&'a str>, Option<usize>) {
+) -> (Vec<&'a str>, usize) {
     let mut found = Vec::new();
-    let mut last = None;
-    for (on, line) in lines {
+    let mut span = 0;
+    for (offset, line) in lines.enumerate() {
         match row(line, sibling) {
             Row::Choice(text) => {
                 let Some(label) = accept(text) else {
                     break;
                 };
                 found.push(label);
-                last = Some(on);
+                span = offset + 1;
             }
             Row::Under => {}
             Row::Apart => break,
         }
     }
-    (found, last)
+    (found, span)
 }
 
 fn menu_at(
@@ -183,46 +184,34 @@ fn menu_at(
     let sibling = indent + CURSOR_WIDTH;
     let (above, first, chosen_label, below) = match style {
         PromptStyle::Claude => {
-            let (above, topmost) =
-                scan_siblings(tail[..at].iter().copied().enumerate().rev(), sibling, Some);
-            let (below, _) =
-                scan_siblings(tail[at + 1..].iter().copied().enumerate(), sibling, Some);
-            (above, topmost.unwrap_or(at), chosen, below)
+            let (above, span) = scan_siblings(tail[..at].iter().copied().rev(), sibling, Some);
+            let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, Some);
+            (above, at - span, chosen, below)
         }
         PromptStyle::Codex => {
             let (chosen_number, chosen_label) = numbered_choice(chosen)?;
-            let mut expected_above = chosen_number - 1;
-            let (above, topmost) = scan_siblings(
-                tail[..at].iter().copied().enumerate().rev(),
-                sibling,
-                |text| {
-                    if expected_above == 0 {
-                        return None;
-                    }
-                    let (number, label) = numbered_choice(text)?;
-                    (number == expected_above).then(|| {
-                        expected_above -= 1;
-                        label
-                    })
-                },
-            );
-            if expected_above != 0 {
+            let mut expected_above = NonZeroUsize::new(chosen_number.get() - 1);
+            let (above, span) = scan_siblings(tail[..at].iter().copied().rev(), sibling, |text| {
+                let expected = expected_above?;
+                let (number, label) = numbered_choice(text)?;
+                (number == expected).then(|| {
+                    expected_above = NonZeroUsize::new(expected.get() - 1);
+                    label
+                })
+            });
+            if expected_above.is_some() {
                 return None;
             }
             let mut expected_below = chosen_number.checked_add(1);
-            let (below, _) = scan_siblings(
-                tail[at + 1..].iter().copied().enumerate(),
-                sibling,
-                |text| {
-                    let expected = expected_below?;
-                    let (number, label) = numbered_choice(text)?;
-                    (number == expected).then(|| {
-                        expected_below = expected.checked_add(1);
-                        label
-                    })
-                },
-            );
-            (above, topmost.unwrap_or(at), chosen_label, below)
+            let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, |text| {
+                let expected = expected_below?;
+                let (number, label) = numbered_choice(text)?;
+                (number == expected).then(|| {
+                    expected_below = expected.checked_add(1);
+                    label
+                })
+            });
+            (above, at - span, chosen_label, below)
         }
     };
     if above.is_empty() && below.is_empty() {
@@ -267,17 +256,14 @@ fn menu_at(
     Some(Seen::Menu(choices))
 }
 
-fn numbered_choice(text: &str) -> Option<(usize, &str)> {
+fn numbered_choice(text: &str) -> Option<(NonZeroUsize, &str)> {
     let (digits, rest) = text.split_once(". ")?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let number: usize = digits.parse().ok()?;
+    let number: NonZeroUsize = digits.parse().ok()?;
     let label = rest.trim();
-    if number == 0 || label.is_empty() {
-        return None;
-    }
-    Some((number, label))
+    (!label.is_empty()).then_some((number, label))
 }
 
 fn past_input(lines: &[&str]) -> usize {
