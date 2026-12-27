@@ -42,7 +42,8 @@ struct ProjectView: View {
                     Section {
                         ListingRetryNotice(
                             why: why, machine: machine,
-                            spoken: .retryingWorktrees(in: project.tag.name))
+                            spoken: .retryingWorktrees(in: project.tag.name),
+                            projectSeat: seat)
                     }
                 }
                 if let orchestrator = project.orchestrator {
@@ -143,6 +144,7 @@ struct ProjectView: View {
         }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
+        .announce(Self.statusAnnouncement(for: project))
         .announceOfflineMachines(machine.map { [$0] } ?? [])
     }
 }
@@ -253,6 +255,13 @@ extension ProjectView {
             WorktreeSeat(machine: seat.machine, worktree: worktree.id))
         assert(!(isClosing && isFlowBusy), "a worktree cannot close and update a flow at once")
         return Self.worktreeBusy(closing: isClosing, flowBusy: isFlowBusy)
+    }
+
+    static func statusAnnouncement(for project: Project?) -> Spoken? {
+        guard let project else {
+            return Spoken(copyText(key: .projectUnavailable).summary, .high)
+        }
+        return project.holds.unlisted.map(Spoken.error)
     }
 
     static func worktreeBusy(closing: Bool, flowBusy: Bool) -> WorktreeBusy? {
