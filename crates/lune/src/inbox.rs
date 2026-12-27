@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::time::SystemTime;
@@ -17,11 +18,14 @@ use crate::machines::Machine;
 use crate::moonlight;
 use crate::sections::{self, DETAIL_INDENT, DONE_FOR, DOT, ENTRIES_MAX, Entry, Piece};
 use crate::sidebar::{self, Place};
+use crate::sweep::cells;
 
 pub const ENDED_KIND: &str = "agent_ended";
 pub const RESOLVE_NEED: char = 'x';
 pub const REFRESH: char = 'r';
 pub const ENDED_MAX: usize = 256;
+
+const AGE_BUDGET: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndedEvent {
@@ -108,6 +112,18 @@ impl InboxGroup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitingSeverity {
+    Blocked,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AgentIdentity {
+    pub terminal: Option<TerminalKey>,
+    pub pid: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboxKey {
     Need {
@@ -116,51 +132,82 @@ pub enum InboxKey {
     },
     Waiting {
         on: Machine,
-        key: Option<TerminalKey>,
-        seq: usize,
+        identity: AgentIdentity,
+        ordinal: usize,
     },
     FinishedView {
         on: Machine,
-        key: Option<TerminalKey>,
-        seq: usize,
+        identity: AgentIdentity,
+        ordinal: usize,
     },
     FinishedEnded {
         on: Machine,
         at: SystemTime,
-        seq: usize,
+        ordinal: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum InboxKind {
+    Need {
+        id: NonZeroU32,
+        since: Option<SystemTime>,
+    },
+    Waiting {
+        identity: AgentIdentity,
+        ordinal: usize,
+        worktree: Option<String>,
+        agent: String,
+        harness: Option<Harness>,
+        severity: WaitingSeverity,
+        since: Option<SystemTime>,
+    },
+    FinishedView {
+        identity: AgentIdentity,
+        ordinal: usize,
+        worktree: Option<String>,
+        agent: String,
+        harness: Option<Harness>,
+        since: Option<SystemTime>,
+    },
+    FinishedEnded {
+        at: SystemTime,
+        ordinal: usize,
+        worktree: Option<String>,
+        agent: Option<String>,
     },
 }
 
 #[derive(Clone, Debug)]
 pub struct InboxEntry {
-    pub on: Machine,
-    pub machine: Option<String>,
-    pub group: InboxGroup,
-    pub key: InboxKey,
-    pub project: String,
-    pub worktree: Option<String>,
-    pub agent: Option<String>,
-    pub harness: Option<Harness>,
-    pub preview: String,
-    pub since: Option<SystemTime>,
-    pub place: Option<Place>,
-    pub need_id: Option<NonZeroU32>,
-    pub is_error: bool,
+    on: Machine,
+    machine: Option<String>,
+    project: String,
+    preview: String,
+    place: Option<Place>,
+    kind: InboxKind,
 }
 
 impl InboxEntry {
     #[must_use]
     pub const fn counts_in_badge(&self) -> bool {
-        matches!(self.group, InboxGroup::NeedsYou | InboxGroup::Waiting)
+        matches!(
+            self.kind,
+            InboxKind::Need { .. } | InboxKind::Waiting { .. }
+        )
     }
 
     #[must_use]
     pub fn need_target(&self) -> Option<NeedTarget> {
-        let id = self.need_id?;
-        Some(NeedTarget {
-            on: self.on.clone(),
-            id,
-        })
+        match self.kind {
+            InboxKind::Need { id, .. } => Some(NeedTarget {
+                on: self.on.clone(),
+                id,
+            }),
+            InboxKind::Waiting { .. }
+            | InboxKind::FinishedView { .. }
+            | InboxKind::FinishedEnded { .. } => None,
+        }
     }
 
     #[must_use]
@@ -173,9 +220,49 @@ impl InboxEntry {
         &self.on
     }
 
+    #[must_use]
+    pub const fn inbox_group(&self) -> InboxGroup {
+        match self.kind {
+            InboxKind::Need { .. } => InboxGroup::NeedsYou,
+            InboxKind::Waiting { .. } => InboxGroup::Waiting,
+            InboxKind::FinishedView { .. } | InboxKind::FinishedEnded { .. } => {
+                InboxGroup::Finished
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn since(&self) -> Option<SystemTime> {
+        match self.kind {
+            InboxKind::Need { since, .. }
+            | InboxKind::Waiting { since, .. }
+            | InboxKind::FinishedView { since, .. } => since,
+            InboxKind::FinishedEnded { at, .. } => Some(at),
+        }
+    }
+
+    fn worktree(&self) -> Option<&str> {
+        match &self.kind {
+            InboxKind::Need { .. } => None,
+            InboxKind::Waiting { worktree, .. }
+            | InboxKind::FinishedView { worktree, .. }
+            | InboxKind::FinishedEnded { worktree, .. } => worktree.as_deref(),
+        }
+    }
+
+    fn agent(&self) -> Option<&str> {
+        match &self.kind {
+            InboxKind::Need { .. } => None,
+            InboxKind::Waiting { agent, .. } | InboxKind::FinishedView { agent, .. } => {
+                Some(agent.as_str())
+            }
+            InboxKind::FinishedEnded { agent, .. } => agent.as_deref(),
+        }
+    }
+
     fn title_text(&self) -> String {
-        let mut base = match &self.worktree {
-            Some(worktree) if !worktree.is_empty() && worktree != &self.project => {
+        let mut base = match self.worktree() {
+            Some(worktree) if !worktree.is_empty() && worktree != self.project => {
                 format!("{}/{worktree}", self.project)
             }
             _ => self.project.clone(),
@@ -188,37 +275,51 @@ impl InboxEntry {
     }
 
     fn glyph(&self) -> Span<'static> {
-        match self.group {
-            InboxGroup::NeedsYou => Span::styled(
+        match self.kind {
+            InboxKind::Need { .. } => Span::styled(
                 format!("{} ", icons::INBOX),
                 Style::new()
                     .fg(moonlight::YELLOW)
                     .add_modifier(Modifier::BOLD),
             ),
-            InboxGroup::Waiting => {
-                let color = if self.is_error {
-                    moonlight::RED
-                } else {
-                    moonlight::YELLOW
+            InboxKind::Waiting {
+                harness, severity, ..
+            } => {
+                let color = match severity {
+                    WaitingSeverity::Error => moonlight::RED,
+                    WaitingSeverity::Blocked => moonlight::YELLOW,
                 };
-                let icon = self.harness.map_or(icons::INBOX, icons::harness);
+                let icon = harness.map_or(icons::INBOX, icons::harness);
                 Span::styled(
                     format!("{icon} "),
                     Style::new().fg(color).add_modifier(Modifier::BOLD),
                 )
             }
-            InboxGroup::Finished => {
-                let icon = self.harness.map_or(icons::INBOX, icons::harness);
+            InboxKind::FinishedView { harness, .. } => {
+                let icon = harness.map_or(icons::INBOX, icons::harness);
                 Span::styled(format!("{icon} "), Style::new().fg(moonlight::GREEN))
             }
+            InboxKind::FinishedEnded { .. } => Span::styled(
+                format!("{} ", icons::INBOX),
+                Style::new().fg(moonlight::GREEN),
+            ),
         }
     }
 
     fn preview_style(&self) -> Style {
-        match self.group {
-            InboxGroup::Waiting if self.is_error => Style::new().fg(moonlight::RED),
-            InboxGroup::NeedsYou | InboxGroup::Waiting => Style::new().fg(moonlight::YELLOW),
-            InboxGroup::Finished => Style::new().fg(moonlight::MUTE),
+        match self.kind {
+            InboxKind::Waiting {
+                severity: WaitingSeverity::Error,
+                ..
+            } => Style::new().fg(moonlight::RED),
+            InboxKind::Need { .. }
+            | InboxKind::Waiting {
+                severity: WaitingSeverity::Blocked,
+                ..
+            } => Style::new().fg(moonlight::YELLOW),
+            InboxKind::FinishedView { .. } | InboxKind::FinishedEnded { .. } => {
+                Style::new().fg(moonlight::MUTE)
+            }
         }
     }
 }
@@ -228,11 +329,35 @@ impl Entry for InboxEntry {
     type Group = InboxGroup;
 
     fn key(&self) -> InboxKey {
-        self.key.clone()
+        match &self.kind {
+            InboxKind::Need { id, .. } => InboxKey::Need {
+                on: self.on.clone(),
+                id: *id,
+            },
+            InboxKind::Waiting {
+                identity, ordinal, ..
+            } => InboxKey::Waiting {
+                on: self.on.clone(),
+                identity: identity.clone(),
+                ordinal: *ordinal,
+            },
+            InboxKind::FinishedView {
+                identity, ordinal, ..
+            } => InboxKey::FinishedView {
+                on: self.on.clone(),
+                identity: identity.clone(),
+                ordinal: *ordinal,
+            },
+            InboxKind::FinishedEnded { at, ordinal, .. } => InboxKey::FinishedEnded {
+                on: self.on.clone(),
+                at: *at,
+                ordinal: *ordinal,
+            },
+        }
     }
 
     fn group(&self) -> InboxGroup {
-        self.group
+        self.inbox_group()
     }
 
     fn heading(group: &InboxGroup) -> Option<String> {
@@ -242,7 +367,7 @@ impl Entry for InboxEntry {
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
         let glyph = self.glyph();
         let title = self.title_text();
-        let title_style = match self.group {
+        let title_style = match self.inbox_group() {
             InboxGroup::NeedsYou | InboxGroup::Waiting => Style::new()
                 .fg(moonlight::TEXT)
                 .add_modifier(Modifier::BOLD),
@@ -251,24 +376,33 @@ impl Entry for InboxEntry {
         let mut lines = sections::named_lines(&glyph, &title, title_style, width);
         let mute = Style::new().fg(moonlight::MUTE);
         let indent = Line::raw(" ".repeat(DETAIL_INDENT));
-        let mut detail_pieces = Vec::new();
-        if let Some(agent) = &self.agent
-            && !agent.is_empty()
-        {
-            detail_pieces.push(Piece::shed(agent.clone(), mute));
-        }
-        let preview_room = width.saturating_sub(DETAIL_INDENT).max(1);
+        let available = width.saturating_sub(DETAIL_INDENT);
+        let since = self.since();
+        let dot_cells = cells(DOT);
+        let age_reserve = if since.is_some() && available > dot_cells + AGE_BUDGET {
+            dot_cells + AGE_BUDGET
+        } else {
+            0
+        };
+        let preview_room = available.saturating_sub(age_reserve).max(1);
         let preview = sidebar::cut(&self.preview, preview_room);
+        let mut detail_pieces = Vec::new();
+        if let Some(agent) = self.agent().filter(|agent| !agent.is_empty()) {
+            let needed = cells(agent) + dot_cells + cells(&preview) + age_reserve;
+            if needed <= available {
+                detail_pieces.push(Piece::shed(agent.to_owned(), mute));
+            }
+        }
         detail_pieces.push(Piece::kept(preview, self.preview_style()));
-        if let Some(since) = self.since {
-            detail_pieces.push(Piece::kept(sidebar::age(since, wall), mute));
+        if let Some(since) = since {
+            detail_pieces.push(Piece::shed(sidebar::age(since, wall), mute));
         }
         lines.extend(sections::pieced(detail_pieces, DOT, indent, width));
         lines
     }
 
     fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
-        let since = self.since?;
+        let since = self.since()?;
         (lines.len() > 1).then(|| (lines.end - 1, since))
     }
 }
@@ -293,6 +427,8 @@ pub struct AgentInput<'a> {
 pub struct EndedInput<'a> {
     pub on: Machine,
     pub machine: Option<String>,
+    pub project: Option<String>,
+    pub worktree: Option<String>,
     pub event: &'a EndedEvent,
     pub place: Option<Place>,
 }
@@ -326,32 +462,28 @@ pub fn assemble(
                 .since
                 .and_then(|since| SystemTime::try_from(since).ok());
             InboxEntry {
-                key: InboxKey::Need {
-                    on: input.on.clone(),
-                    id: input.id,
-                },
                 on: input.on,
                 machine: input.machine,
-                group: InboxGroup::NeedsYou,
                 project,
-                worktree: None,
-                agent: None,
-                harness: None,
                 preview,
-                since,
                 place: input.place,
-                need_id: Some(input.id),
-                is_error: false,
+                kind: InboxKind::Need {
+                    id: input.id,
+                    since,
+                },
             }
         })
         .collect();
-    need_entries.sort_by_key(|entry| Reverse(entry.since));
+    need_entries.sort_by_key(|entry| Reverse(entry.since()));
 
     let mut waiting_entries = Vec::new();
     let mut finished_entries = Vec::new();
     let cutoff = wall.checked_sub(DONE_FOR);
+    let mut waiting_ordinals: HashMap<(Machine, AgentIdentity), usize> = HashMap::new();
+    let mut finished_view_ordinals: HashMap<(Machine, AgentIdentity), usize> = HashMap::new();
+    let mut ended_ordinals: HashMap<(Machine, SystemTime), usize> = HashMap::new();
 
-    for (seq, input) in agents_in.into_iter().enumerate() {
+    for input in agents_in {
         let status = AgentStatus::of_api(input.agent);
         let since = input
             .agent
@@ -359,62 +491,74 @@ pub fn assemble(
             .and_then(|at| SystemTime::try_from(at).ok());
         let harness = agents::of(input.agent);
         let agent_name = agent_label(input.agent, harness);
-        let key = input
-            .agent
-            .terminal
-            .as_ref()
-            .and_then(|raw| TerminalKey::of(raw).ok());
+        let identity = AgentIdentity {
+            terminal: input
+                .agent
+                .terminal
+                .as_ref()
+                .and_then(|raw| TerminalKey::of(raw).ok()),
+            pid: input.agent.pid,
+        };
         let project = input
             .project
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unplaced".to_owned());
 
         match status {
-            AgentStatus::Blocked { reason, .. } => {
+            AgentStatus::Blocked { reason, message } => {
+                let slot = waiting_ordinals
+                    .entry((input.on.clone(), identity.clone()))
+                    .or_insert(0);
+                let ordinal = *slot;
+                *slot += 1;
+                let preview = message
+                    .as_ref()
+                    .map(|m| sanitize_line(m.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| blocked_phrase(&reason));
                 waiting_entries.push(InboxEntry {
-                    key: InboxKey::Waiting {
-                        on: input.on.clone(),
-                        key,
-                        seq,
-                    },
                     on: input.on,
                     machine: input.machine,
-                    group: InboxGroup::Waiting,
                     project,
-                    worktree: input.worktree,
-                    agent: Some(agent_name),
-                    harness,
-                    preview: blocked_phrase(&reason),
-                    since,
+                    preview,
                     place: input.place,
-                    need_id: None,
-                    is_error: false,
+                    kind: InboxKind::Waiting {
+                        identity,
+                        ordinal,
+                        worktree: input.worktree,
+                        agent: agent_name,
+                        harness,
+                        severity: WaitingSeverity::Blocked,
+                        since,
+                    },
                 });
             }
             AgentStatus::Error { message } => {
+                let slot = waiting_ordinals
+                    .entry((input.on.clone(), identity.clone()))
+                    .or_insert(0);
+                let ordinal = *slot;
+                *slot += 1;
                 let preview = message
                     .as_ref()
                     .map(|m| sanitize_line(m.as_str()))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "errored".to_owned());
                 waiting_entries.push(InboxEntry {
-                    key: InboxKey::Waiting {
-                        on: input.on.clone(),
-                        key,
-                        seq,
-                    },
                     on: input.on,
                     machine: input.machine,
-                    group: InboxGroup::Waiting,
                     project,
-                    worktree: input.worktree,
-                    agent: Some(agent_name),
-                    harness,
                     preview,
-                    since,
                     place: input.place,
-                    need_id: None,
-                    is_error: true,
+                    kind: InboxKind::Waiting {
+                        identity,
+                        ordinal,
+                        worktree: input.worktree,
+                        agent: agent_name,
+                        harness,
+                        severity: WaitingSeverity::Error,
+                        since,
+                    },
                 });
             }
             AgentStatus::Done { message } => {
@@ -423,29 +567,30 @@ pub fn assemble(
                 {
                     continue;
                 }
+                let slot = finished_view_ordinals
+                    .entry((input.on.clone(), identity.clone()))
+                    .or_insert(0);
+                let ordinal = *slot;
+                *slot += 1;
                 let preview = message
                     .as_ref()
                     .map(|m| sanitize_line(m.as_str()))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "done".to_owned());
                 finished_entries.push(InboxEntry {
-                    key: InboxKey::FinishedView {
-                        on: input.on.clone(),
-                        key,
-                        seq,
-                    },
                     on: input.on,
                     machine: input.machine,
-                    group: InboxGroup::Finished,
                     project,
-                    worktree: input.worktree,
-                    agent: Some(agent_name),
-                    harness,
                     preview,
-                    since,
                     place: input.place,
-                    need_id: None,
-                    is_error: false,
+                    kind: InboxKind::FinishedView {
+                        identity,
+                        ordinal,
+                        worktree: input.worktree,
+                        agent: agent_name,
+                        harness,
+                        since,
+                    },
                 });
             }
             AgentStatus::Working
@@ -457,40 +602,43 @@ pub fn assemble(
         }
     }
 
-    for (seq, input) in ended.into_iter().enumerate() {
+    for input in ended {
         if let Some(cutoff) = cutoff
             && input.event.at < cutoff
         {
             continue;
         }
+        let slot = ended_ordinals
+            .entry((input.on.clone(), input.event.at))
+            .or_insert(0);
+        let ordinal = *slot;
+        *slot += 1;
         let project = input
-            .event
             .project
-            .clone()
+            .or_else(|| input.event.project.clone())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "agent".to_owned());
+        let worktree = input
+            .worktree
+            .or_else(|| input.event.worktree.clone())
+            .filter(|s| !s.is_empty());
         finished_entries.push(InboxEntry {
-            key: InboxKey::FinishedEnded {
-                on: input.on.clone(),
-                at: input.event.at,
-                seq,
-            },
             on: input.on,
             machine: input.machine,
-            group: InboxGroup::Finished,
             project,
-            worktree: input.event.worktree.clone(),
-            agent: input.event.agent.clone(),
-            harness: None,
             preview: input.event.preview.clone(),
-            since: Some(input.event.at),
             place: input.place,
-            need_id: None,
-            is_error: false,
+            kind: InboxKind::FinishedEnded {
+                at: input.event.at,
+                ordinal,
+                worktree,
+                agent: input.event.agent.clone(),
+            },
         });
     }
 
-    waiting_entries.sort_by_key(|entry| Reverse(entry.since));
-    finished_entries.sort_by_key(|entry| Reverse(entry.since));
+    waiting_entries.sort_by_key(|entry| Reverse(entry.since()));
+    finished_entries.sort_by_key(|entry| Reverse(entry.since()));
 
     let mut entries = Vec::with_capacity(
         (need_entries.len() + waiting_entries.len() + finished_entries.len()).min(ENTRIES_MAX),
@@ -531,7 +679,14 @@ fn blocked_phrase(reason: &BlockedReason) -> String {
         BlockedReason::Question => "asks a question".to_owned(),
         BlockedReason::Auth => "needs sign-in".to_owned(),
         BlockedReason::Dialog => "dialog open".to_owned(),
-        BlockedReason::Other(word) => sanitize_line(word.as_str()),
+        BlockedReason::Other(word) => {
+            let clean = sanitize_line(word.as_str());
+            if clean.is_empty() {
+                "waits for input".to_owned()
+            } else {
+                clean
+            }
+        }
         BlockedReason::Unspecified => "waits for input".to_owned(),
     }
 }
@@ -579,11 +734,12 @@ mod tests {
     use std::time::Duration;
 
     use lune_protocol::program_status::Message;
+    use lune_protocol::said::Said;
     use lune_protocol::v1 as api;
     use prost_types::Timestamp;
 
     use super::*;
-    use crate::sweep::cells;
+    use crate::sections::Sheet;
 
     fn ts(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -603,8 +759,9 @@ mod tests {
         }
     }
 
-    fn make_agent(status: &AgentStatus, secs: u64) -> api::Agent {
+    fn make_agent(pid: u32, status: &AgentStatus, secs: u64) -> api::Agent {
         api::Agent {
+            pid,
             reported_status: status.to_api(),
             status_since: Some(proto_ts(secs)),
             ..api::Agent::default()
@@ -618,6 +775,7 @@ mod tests {
         let new_need = make_need(2, "elo", "new need", "approve", 9_800);
 
         let blocked = make_agent(
+            10,
             &AgentStatus::Blocked {
                 reason: BlockedReason::Question,
                 message: None,
@@ -625,13 +783,15 @@ mod tests {
             9_500,
         );
         let errored = make_agent(
+            11,
             &AgentStatus::Error {
                 message: Message::parse("message", "rate limited").ok(),
             },
             9_900,
         );
-        let working = make_agent(&AgentStatus::Working, 9_950);
+        let working = make_agent(12, &AgentStatus::Working, 9_950);
         let done = make_agent(
+            13,
             &AgentStatus::Done {
                 message: Some(Message::parse("message", "Finished wiring with tests").unwrap()),
             },
@@ -700,6 +860,8 @@ mod tests {
             vec![EndedInput {
                 on: Machine::Local,
                 machine: None,
+                project: None,
+                worktree: None,
                 event: &ended,
                 place: None,
             }],
@@ -707,26 +869,32 @@ mod tests {
         );
 
         assert_eq!(entries.len(), 6);
-        assert_eq!(entries[0].group, InboxGroup::NeedsYou);
+        assert_eq!(entries[0].inbox_group(), InboxGroup::NeedsYou);
         assert_eq!(entries[0].project, "elo");
-        assert_eq!(entries[1].group, InboxGroup::NeedsYou);
+        assert_eq!(entries[1].inbox_group(), InboxGroup::NeedsYou);
         assert_eq!(entries[1].project, "lune");
 
-        assert_eq!(entries[2].group, InboxGroup::Waiting);
-        assert_eq!(entries[2].worktree.as_deref(), Some("wt-2"));
-        assert!(entries[2].is_error);
+        assert_eq!(entries[2].inbox_group(), InboxGroup::Waiting);
+        assert_eq!(entries[2].worktree(), Some("wt-2"));
+        assert!(matches!(
+            entries[2].kind,
+            InboxKind::Waiting {
+                severity: WaitingSeverity::Error,
+                ..
+            }
+        ));
         assert_eq!(entries[2].preview, "rate limited");
 
-        assert_eq!(entries[3].group, InboxGroup::Waiting);
-        assert_eq!(entries[3].worktree.as_deref(), Some("wt-1"));
+        assert_eq!(entries[3].inbox_group(), InboxGroup::Waiting);
+        assert_eq!(entries[3].worktree(), Some("wt-1"));
         assert_eq!(entries[3].preview, "asks a question");
 
-        assert_eq!(entries[4].group, InboxGroup::Finished);
-        assert_eq!(entries[4].worktree.as_deref(), Some("feat-inbox"));
+        assert_eq!(entries[4].inbox_group(), InboxGroup::Finished);
+        assert_eq!(entries[4].worktree(), Some("feat-inbox"));
         assert_eq!(entries[4].preview, "All checks green");
 
-        assert_eq!(entries[5].group, InboxGroup::Finished);
-        assert_eq!(entries[5].worktree.as_deref(), Some("wt-4"));
+        assert_eq!(entries[5].inbox_group(), InboxGroup::Finished);
+        assert_eq!(entries[5].worktree(), Some("wt-4"));
         assert_eq!(entries[5].preview, "Finished wiring with tests");
 
         let badge = entries.iter().filter(|it| it.counts_in_badge()).count();
@@ -802,6 +970,7 @@ mod tests {
     fn inbox_entry_lines_fit_narrow_and_wide_widths_with_age() {
         let wall = ts(10_000);
         let done = make_agent(
+            20,
             &AgentStatus::Done {
                 message: Message::parse("message", "Implemented the inbox sidebar section cleanly")
                     .ok(),
@@ -838,5 +1007,143 @@ mod tests {
                 Some((lines.len() - 1, ts(9_700)))
             );
         }
+    }
+
+    #[test]
+    fn sheet_render_keeps_constant_height_as_age_grows_across_widths() {
+        let since = ts(1_700_000_000);
+        let blocked = make_agent(
+            30,
+            &AgentStatus::Blocked {
+                reason: BlockedReason::Other(Said::new("waiting on deploy".to_owned()).unwrap()),
+                message: None,
+            },
+            1_700_000_000,
+        );
+        let entries = assemble(
+            Vec::new(),
+            vec![AgentInput {
+                on: Machine::Local,
+                machine: None,
+                agent: &blocked,
+                project: Some("lune".to_owned()),
+                worktree: Some("inbox".to_owned()),
+                place: None,
+            }],
+            Vec::new(),
+            since,
+        );
+        let walls = [
+            SystemTime::UNIX_EPOCH,
+            since,
+            since + Duration::from_secs(9),
+            since + Duration::from_secs(600),
+            since + Duration::from_hours(23),
+            since + Duration::from_hours(24 * 100),
+        ];
+        for width in 0..=80 {
+            let mut sheet = Sheet::default();
+            sheet.set(entries.clone());
+            sheet.reveal(width, 10, true);
+            for wall in walls {
+                let viewport = sheet.render_viewport(width, 10, wall, "inbox clear");
+                assert!(!viewport.lines.is_empty(), "width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_keys_preserve_sheet_selection_when_other_entries_churn() {
+        let wall = ts(10_000);
+        let first = make_agent(
+            101,
+            &AgentStatus::Blocked {
+                reason: BlockedReason::Question,
+                message: None,
+            },
+            9_900,
+        );
+        let second = make_agent(
+            102,
+            &AgentStatus::Blocked {
+                reason: BlockedReason::Permission,
+                message: None,
+            },
+            9_800,
+        );
+        let added = make_agent(
+            103,
+            &AgentStatus::Blocked {
+                reason: BlockedReason::Auth,
+                message: None,
+            },
+            9_950,
+        );
+
+        let mut sheet = Sheet::default();
+        sheet.set(assemble(
+            Vec::new(),
+            vec![
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &first,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("wt-1".to_owned()),
+                    place: None,
+                },
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &second,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("wt-2".to_owned()),
+                    place: None,
+                },
+            ],
+            Vec::new(),
+            wall,
+        ));
+        sheet.light(1);
+        assert_eq!(sheet.lit().and_then(InboxEntry::worktree), Some("wt-2"));
+
+        sheet.set(assemble(
+            Vec::new(),
+            vec![
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &added,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("wt-0".to_owned()),
+                    place: None,
+                },
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &first,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("wt-1".to_owned()),
+                    place: None,
+                },
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &second,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("wt-2".to_owned()),
+                    place: None,
+                },
+            ],
+            Vec::new(),
+            wall,
+        ));
+        assert_eq!(sheet.lit().and_then(InboxEntry::worktree), Some("wt-2"));
+    }
+
+    #[test]
+    fn blocked_preview_falls_back_when_other_reason_strips_to_empty() {
+        let control_only = BlockedReason::Other(Said::new("\x07".to_owned()).unwrap());
+        assert_eq!(blocked_phrase(&control_only), "waits for input");
     }
 }

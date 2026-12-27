@@ -5867,45 +5867,24 @@ impl Runner {
                 );
             }
             Effect::ListInboxEnded { on } => {
-                let luned = match self.luned() {
-                    Ok(luned) => luned.to_owned(),
-                    Err(why) => {
-                        app.apply_at(
-                            Event::InboxEnded {
-                                on,
-                                ended: Err(why),
-                            },
-                            now,
-                        );
-                        return Ok(());
-                    }
-                };
                 let since = now
                     .system
                     .checked_sub(sections::DONE_FOR)
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let wall = now.system;
-                match jobs::try_slot() {
-                    Ok(slot) => {
-                        let events = self.events.to_loop();
-                        slot.run(move || {
-                            let ended = caught(ActionKind::ListLanded, || {
-                                let kinds = vec![crate::inbox::ENDED_KIND.to_owned()];
-                                let response =
-                                    Luned::at(&luned, &on, reach::ANSWER)?.journal(since, kinds)?;
-                                Ok(crate::inbox::ended_of_api(&response, wall))
-                            });
-                            events.deliver(Event::InboxEnded { on, ended });
-                        });
-                    }
-                    Err(busy) => app.apply_at(
-                        Event::InboxEnded {
-                            on,
-                            ended: Err(busy.to_string()),
-                        },
-                        now,
-                    ),
-                }
+                self.ask_overnight(
+                    app,
+                    now,
+                    on,
+                    ActionKind::ListInboxEnded,
+                    |on, ended| Event::InboxEnded { on, ended },
+                    move |luned, on| {
+                        let kinds = vec![crate::inbox::ENDED_KIND.to_owned()];
+                        let response =
+                            Luned::at(luned, on, reach::ANSWER)?.journal(since, kinds)?;
+                        Ok(crate::inbox::ended_of_api(&response, wall))
+                    },
+                );
             }
             Effect::RemoveOvernightOrder { on, issue } => {
                 self.ask_overnight(
@@ -7690,6 +7669,11 @@ impl App {
                 self.apply_at(Event::Landed { on, landed }, now);
             }
             Effect::ListInboxEnded { on } => {
+                if let Some(listing) = self.inbox_ended.get_mut(&on)
+                    && listing.answer == OvernightAnswer::Outdated
+                {
+                    listing.answer = OvernightAnswer::Awaited;
+                }
                 let ended = Err(why);
                 self.apply_at(Event::InboxEnded { on, ended }, now);
             }
@@ -8624,6 +8608,10 @@ impl App {
                     listing.answer != OvernightAnswer::Heard
                         || overnight_machine_in(on, configured_remotes)
                 });
+                self.inbox_ended.retain(|on, listing| {
+                    listing.answer != OvernightAnswer::Heard
+                        || overnight_machine_in(on, configured_remotes)
+                });
                 self.landed
                     .forget(|on| overnight_machine_in(on, configured_remotes));
                 let previous_forwards = std::mem::replace(
@@ -8644,6 +8632,12 @@ impl App {
                 self.sidebar.heard(host, now.system);
                 if self.shows_overnight_queue() {
                     self.ask_overnight_queue(now.steady, false);
+                }
+                if self.sidebar.showing() == Showing::Inbox {
+                    for dest in &reconnected_remotes {
+                        self.ask_inbox_ended_on(Machine::Remote(dest.clone()), now.steady, true);
+                    }
+                    self.ask_inbox_ended(now.steady, false);
                 }
                 self.ask_landed_after_merges(now.steady);
                 changed |= self.hear_restart_notices(restart_notices);
@@ -10232,6 +10226,7 @@ impl App {
         ended: Result<Vec<crate::inbox::EndedEvent>, String>,
         now: Moment,
     ) -> bool {
+        let configured = self.overnight_machine_configured(&on);
         let listing = self.inbox_ended.entry(on.clone()).or_default();
         let answer = mem::take(&mut listing.answer);
         assert_ne!(
@@ -10239,6 +10234,10 @@ impl App {
             OvernightAnswer::Heard,
             "only asked inbox journals are heard"
         );
+        if !configured {
+            let _ = self.inbox_ended.remove(&on);
+            return false;
+        }
         let changed = self
             .sidebar
             .inbox_ended_listed(on.clone(), ended, now.system);
@@ -41021,5 +41020,54 @@ diff --git a/src/lib.rs b/src/lib.rs
         let preview = suggested_command_preview(&long_multiline, 30);
         assert!(preview.ends_with(" (+1 line)"), "preview: {preview:?}");
         assert!(crate::sweep::cells(&preview) <= 30, "preview: {preview:?}");
+    }
+
+    #[test]
+    fn inbox_ended_prunes_removed_remotes_and_does_not_requeue_on_fail_effect() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let remote_dest: Destination = "box-1".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        let host_with_remote = luned::api::Host {
+            remotes: vec![luned::api::Remote {
+                destination: remote_dest.to_string(),
+                reached: Some(luned::api::remote::Reached::Host(
+                    luned::api::remote::Host::default(),
+                )),
+            }],
+            ..luned::api::Host::default()
+        };
+        app.apply_at(Event::Daemon(Ok(host_with_remote)), now);
+        app.follow(Asked::Section(Showing::Inbox), now);
+        let queued = app.take_effects();
+        assert!(
+            queued
+                .iter()
+                .any(|e| matches!(e, Effect::ListInboxEnded { on } if *on == remote)),
+            "{queued:?}"
+        );
+
+        app.ask_inbox_ended_on(remote.clone(), now.steady, true);
+        assert_eq!(
+            app.inbox_ended.get(&remote).map(|l| l.answer),
+            Some(OvernightAnswer::Outdated)
+        );
+        app.refuse_effect(
+            Effect::ListInboxEnded { on: remote.clone() },
+            "queue full".to_owned(),
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .all(|e| !matches!(e, Effect::ListInboxEnded { on } if *on == remote))
+        );
+        assert_eq!(
+            app.inbox_ended.get(&remote).map(|l| l.answer),
+            Some(OvernightAnswer::Heard)
+        );
+
+        app.apply_at(Event::Daemon(Ok(luned::api::Host::default())), now);
+        assert!(!app.inbox_ended.contains_key(&remote));
     }
 }

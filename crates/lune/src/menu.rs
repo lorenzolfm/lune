@@ -902,7 +902,11 @@ pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifier
     }
 }
 
-const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
+const ALT_REMAPS: [(char, char); 3] = [
+    (FILTER_PROJECT, 'f'),
+    (Command::Unread.key(), 'm'),
+    (crate::inbox::REFRESH, 'R'),
+];
 
 const PANE_ALT_REMAPS: [(char, char); 3] = [('p', 'o'), ('r', 'R'), ('u', 'z')];
 
@@ -1093,6 +1097,7 @@ impl BareKey {
                 && character != CLEAR_LEFT_ORDERS
                 && character != HIDE_REVIEW
                 && character != TOGGLE_HIDDEN_REVIEWS
+                && character != crate::inbox::REFRESH
             {
                 return None;
             }

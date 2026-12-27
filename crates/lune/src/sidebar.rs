@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -4393,6 +4394,12 @@ mod row_list {
 
 use row_list::Rows;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InboxEnded {
+    events: Vec<crate::inbox::EndedEvent>,
+    error: Option<String>,
+}
+
 pub struct SidebarState {
     host: Option<Host>,
     this: String,
@@ -4443,8 +4450,7 @@ pub struct SidebarState {
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
     inbox: Sheet<crate::inbox::InboxEntry>,
-    inbox_ended: BTreeMap<Machine, Vec<crate::inbox::EndedEvent>>,
-    inbox_ended_errors: BTreeMap<Machine, String>,
+    inbox_ended: BTreeMap<Machine, InboxEnded>,
     single_key_shortcuts: SingleKeyShortcuts,
 }
 
@@ -5949,7 +5955,6 @@ impl SidebarState {
             reviews: Sheet::default(),
             inbox: Sheet::default(),
             inbox_ended: BTreeMap::new(),
-            inbox_ended_errors: BTreeMap::new(),
             single_key_shortcuts: SingleKeyShortcuts::Enabled,
         };
         state.place_rows(framed_rows(framed));
@@ -6004,6 +6009,8 @@ impl SidebarState {
     fn heard(&mut self, host: Host, wall: SystemTime) {
         self.shelve(&host);
         self.overnight_queues
+            .retain(|on, _| self.shelves.iter().any(|shelf| shelf.machine == *on));
+        self.inbox_ended
             .retain(|on, _| self.shelves.iter().any(|shelf| shelf.machine == *on));
         if let Mode::Pending(Pending::Chord(Lead::Close(armed), _)) = self.modes.mode()
             && let Closes::Sleeping { worktree, view } = armed.closes
@@ -7834,19 +7841,23 @@ impl SidebarState {
         ended: Result<Vec<crate::inbox::EndedEvent>, String>,
         wall: SystemTime,
     ) -> bool {
+        if self.host.is_some() && !self.shelves.iter().any(|shelf| shelf.machine == on) {
+            return false;
+        }
+        let listing = self.inbox_ended.entry(on).or_default();
         let changed = match ended {
             Ok(events) => {
-                let err_removed = self.inbox_ended_errors.remove(&on).is_some();
-                let updated = self.inbox_ended.get(&on) != Some(&events);
+                let err_removed = listing.error.take().is_some();
+                let updated = listing.events != events;
                 if updated {
-                    self.inbox_ended.insert(on, events);
+                    listing.events = events;
                 }
                 err_removed || updated
             }
             Err(why) => {
-                let updated = self.inbox_ended_errors.get(&on) != Some(&why);
+                let updated = listing.error.as_deref() != Some(why.as_str());
                 if updated {
-                    self.inbox_ended_errors.insert(on, why);
+                    listing.error = Some(why);
                 }
                 updated
             }
@@ -7871,6 +7882,13 @@ impl SidebarState {
         let mut journal_errors = Vec::new();
 
         for (machine, seen) in machines(host, &self.shelves).each() {
+            if self
+                .project_filter
+                .as_ref()
+                .is_some_and(|(on, _)| *on != machine)
+            {
+                continue;
+            }
             let Ok(seen) = seen else {
                 if let Err(Away::Reaching | Away::Unreached { .. }) = seen
                     && let Some(dest) = machine.destination()
@@ -7883,16 +7901,21 @@ impl SidebarState {
                 .destination()
                 .map_or_else(|| self.this.clone(), ToString::to_string);
             let machine_label = many_machines.then(|| machine_name.clone());
-            if let Some(why) = self.inbox_ended_errors.get(&machine) {
-                journal_errors.push((machine_name, why.clone()));
+            if let Some(why) = self
+                .inbox_ended
+                .get(&machine)
+                .and_then(|listing| listing.error.as_deref())
+            {
+                journal_errors.push((machine_name, why.to_owned()));
             }
 
             let mut filtered_project_name: Option<&str> = None;
             let mut terminal_places: HashMap<TerminalKey, (String, String, Place, bool)> =
                 HashMap::new();
-            let mut worktree_places: HashMap<(String, String), Place> = HashMap::new();
-            let mut project_orchestrators: HashMap<String, Place> = HashMap::new();
-            let mut main_orchestrator: Option<Place> = None;
+            let mut worktree_by_dir: HashMap<&Path, (String, String, Place, bool)> = HashMap::new();
+            let mut worktree_by_name: HashMap<(String, String), (Place, bool)> = HashMap::new();
+            let mut project_orchestrators: HashMap<String, (Place, bool)> = HashMap::new();
+            let mut main_orchestrator: Option<(Place, bool)> = None;
 
             for known in seen.projects {
                 let included = self.includes_project(&machine, known.project.id());
@@ -7903,22 +7926,29 @@ impl SidebarState {
                 for worktree in known.worktrees() {
                     let wt_name = worktree.name.as_str().to_owned();
                     let wt_place = Place::Worktree(worktree.place.clone());
-                    if included {
-                        worktree_places
-                            .entry((project_name.clone(), wt_name.clone()))
-                            .or_insert(wt_place);
-                    }
+                    worktree_by_dir
+                        .entry(Path::new(worktree.folder.as_str()))
+                        .or_insert((
+                            project_name.clone(),
+                            wt_name.clone(),
+                            wt_place.clone(),
+                            included,
+                        ));
+                    worktree_by_name
+                        .entry((project_name.clone(), wt_name.clone()))
+                        .or_insert((wt_place, included));
                     for terminal in worktree.views.iter().filter_map(KnownView::terminal) {
                         if let KnownTerminal::Found(found) = terminal {
                             let view_place =
                                 Place::View(ViewPlace::of(&worktree.place, ViewKey::of(found.key)));
                             if let Some(orch) = terminal.orchestrator() {
                                 if orch.role == Role::MainOrchestrator {
-                                    main_orchestrator.get_or_insert_with(|| view_place.clone());
+                                    main_orchestrator
+                                        .get_or_insert_with(|| (view_place.clone(), included));
                                 } else {
                                     project_orchestrators
                                         .entry(project_name.clone())
-                                        .or_insert_with(|| view_place.clone());
+                                        .or_insert_with(|| (view_place.clone(), included));
                                 }
                             }
                             terminal_places.insert(
@@ -7932,25 +7962,25 @@ impl SidebarState {
 
             let filter_active = self.project_filter.is_some();
             for (id, need) in lune_protocol::needs::open(seen.needs) {
-                if filter_active
-                    && need.project != lune_protocol::needs::MAIN
-                    && filtered_project_name != Some(need.project.as_str())
-                {
-                    continue;
-                }
-                if filter_active
-                    && need.project == lune_protocol::needs::MAIN
-                    && self
-                        .project_filter
-                        .as_ref()
-                        .is_some_and(|(on, _)| *on != machine)
-                {
-                    continue;
+                if filter_active {
+                    let matches = if need.project == lune_protocol::needs::MAIN {
+                        main_orchestrator
+                            .as_ref()
+                            .is_some_and(|(_, included)| *included)
+                            || filtered_project_name == Some(lune_protocol::needs::MAIN)
+                    } else {
+                        filtered_project_name == Some(need.project.as_str())
+                    };
+                    if !matches {
+                        continue;
+                    }
                 }
                 let place = if need.project == lune_protocol::needs::MAIN {
-                    main_orchestrator.clone()
+                    main_orchestrator.as_ref().map(|(place, _)| place.clone())
                 } else {
-                    project_orchestrators.get(need.project.as_str()).cloned()
+                    project_orchestrators
+                        .get(need.project.as_str())
+                        .map(|(place, _)| place.clone())
                 };
                 needs_in.push(crate::inbox::NeedInput {
                     on: machine.clone(),
@@ -7991,20 +8021,66 @@ impl SidebarState {
                 });
             }
 
-            if let Some(ended) = self.inbox_ended.get(&machine) {
-                for event in ended {
-                    if filter_active && event.project.as_deref() != filtered_project_name {
-                        continue;
-                    }
-                    let place = match (event.project.as_ref(), event.worktree.as_ref()) {
-                        (Some(project), Some(worktree)) => worktree_places
-                            .get(&(project.clone(), worktree.clone()))
-                            .cloned(),
-                        _ => None,
-                    };
+            if let Some(listing) = self.inbox_ended.get(&machine) {
+                for event in &listing.events {
+                    let resolved_dir = event.worktree.as_deref().and_then(|raw| {
+                        Path::new(raw)
+                            .ancestors()
+                            .find_map(|dir| worktree_by_dir.get(dir))
+                    });
+                    let (project, worktree, place) =
+                        if let Some((project, wt_name, wt_place, included)) = resolved_dir {
+                            if filter_active && !*included {
+                                continue;
+                            }
+                            (
+                                Some(project.clone()),
+                                Some(wt_name.clone()),
+                                Some(wt_place.clone()),
+                            )
+                        } else if let (Some(project), Some(wt_name)) =
+                            (event.project.as_ref(), event.worktree.as_ref())
+                            && let Some((wt_place, included)) =
+                                worktree_by_name.get(&(project.clone(), wt_name.clone()))
+                        {
+                            if filter_active && !*included {
+                                continue;
+                            }
+                            (
+                                Some(project.clone()),
+                                Some(wt_name.clone()),
+                                Some(wt_place.clone()),
+                            )
+                        } else {
+                            if filter_active {
+                                let Some(filtered_name) = filtered_project_name else {
+                                    continue;
+                                };
+                                if event.project.as_deref() != Some(filtered_name) {
+                                    continue;
+                                }
+                            }
+                            let worktree = event.worktree.as_deref().map(|raw| {
+                                if raw.starts_with('/') {
+                                    if event.project.is_some() {
+                                        Path::new(raw)
+                                            .file_name()
+                                            .and_then(|name| name.to_str())
+                                            .map_or_else(|| short_cwd(raw), ToOwned::to_owned)
+                                    } else {
+                                        short_cwd(raw)
+                                    }
+                                } else {
+                                    raw.to_owned()
+                                }
+                            });
+                            (event.project.clone(), worktree, None)
+                        };
                     ended_in.push(crate::inbox::EndedInput {
                         on: machine.clone(),
                         machine: machine_label.clone(),
+                        project,
+                        worktree,
                         event,
                         place,
                     });
@@ -10405,7 +10481,11 @@ impl SidebarState {
             KeyCode::Char(crate::inbox::RESOLVE_NEED)
                 if self.showing == Showing::Inbox && !key.is_repeat() =>
             {
-                self.resolve_lit_inbox_need()
+                let asked = self.resolve_lit_inbox_need();
+                if matches!(asked, Asked::Nothing) {
+                    self.dismiss_notice();
+                }
+                asked
             }
             KeyCode::Char(crate::inbox::REFRESH)
                 if self.showing == Showing::Inbox && !key.is_repeat() =>
@@ -35937,7 +36017,12 @@ mod tests {
             "corrupted laid row height must fail when the Work row loop runs"
         );
 
-        for showing in [Showing::Flows, Showing::Reviews, Showing::Orchestrators] {
+        for showing in [
+            Showing::Flows,
+            Showing::Reviews,
+            Showing::Orchestrators,
+            Showing::Inbox,
+        ] {
             sidebar.show_section(showing, test_wall());
             let sheet_laid = corrupted_layout(&sidebar);
             let rendered = sidebar
@@ -36239,5 +36324,119 @@ mod tests {
         let updated = drawn_whole(&mut sidebar, 60, 24);
         assert!(updated.contains("Inbox 1"), "{updated}");
         assert!(!updated.contains("approve deploy"), "{updated}");
+    }
+
+    #[test]
+    fn inbox_resolves_agent_ended_worktree_paths_and_isolates_project_filter() {
+        let mut sidebar = two_sessions();
+        let mut host = sidebar.state().host.clone().expect("two_sessions has host");
+        let (older_id, older_dir) = sidebar
+            .state()
+            .shelves
+            .iter()
+            .find(|shelf| shelf.machine == Machine::Local)
+            .and_then(|shelf| shelf.kept())
+            .and_then(|projects| {
+                projects
+                    .iter()
+                    .find(|known| known.project.listed().name().as_str() == "older")
+            })
+            .and_then(|known| {
+                Some((
+                    known.project.id(),
+                    known.worktrees().first()?.folder.as_str().to_owned(),
+                ))
+            })
+            .expect("older project has a worktree directory");
+
+        let remote_dest: Destination = "remote-box".parse().unwrap();
+        let remote_machine = Machine::Remote(remote_dest.clone());
+        let remote_host = remote::Host {
+            projects: host.projects.clone(),
+            ..remote::Host::default()
+        };
+        host.remotes.push(api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(Reached::Host(remote_host)),
+        });
+        sidebar.hear(host.clone());
+        sidebar.show_section(Showing::Inbox, test_wall());
+
+        let local_ended = vec![
+            crate::inbox::EndedEvent {
+                at: test_wall(),
+                project: Some("older".to_owned()),
+                worktree: Some(format!("{older_dir}/src")),
+                agent: Some("claude".to_owned()),
+                preview: "Finished in subdir".to_owned(),
+            },
+            crate::inbox::EndedEvent {
+                at: test_wall() - Duration::from_secs(10),
+                project: Some("older".to_owned()),
+                worktree: Some("/tmp/removed/deleted-wt".to_owned()),
+                agent: Some("codex".to_owned()),
+                preview: "Cleaned up".to_owned(),
+            },
+        ];
+        assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(local_ended), test_wall()));
+        let remote_ended = vec![crate::inbox::EndedEvent {
+            at: test_wall(),
+            project: None,
+            worktree: Some("/tmp/unplaced/scratch".to_owned()),
+            agent: Some("claude".to_owned()),
+            preview: "Remote unplaced run".to_owned(),
+        }];
+        assert!(sidebar.inbox_ended_listed(remote_machine.clone(), Ok(remote_ended), test_wall()));
+
+        sidebar.filter_project(Machine::Local, older_id, test_wall());
+        let shown = drawn_whole(&mut sidebar, 60, 24);
+        assert!(shown.contains("Finished in subdir"), "{shown}");
+        assert!(shown.contains("older/deleted-wt"), "{shown}");
+        assert!(!shown.contains("older//"), "{shown}");
+        assert!(!shown.contains("Remote unplaced run"), "{shown}");
+
+        let _ = sidebar.state().row_context();
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        let Asked::Go { on, place } = pressed(&mut sidebar, KeyCode::Enter) else {
+            panic!("Enter on a path-backed ended agent goes to its worktree");
+        };
+        assert_eq!(on, Machine::Local);
+        assert!(matches!(place, Place::Worktree(_)), "{place:?}");
+
+        host.remotes.clear();
+        sidebar.hear(host);
+        assert!(!sidebar.state().inbox_ended.contains_key(&remote_machine));
+    }
+
+    #[test]
+    fn inbox_alt_shortcuts_resolve_need_and_refresh() {
+        let mut sidebar = two_sessions();
+        let mut host = sidebar.state().host.clone().expect("two_sessions has host");
+        host.needs.push(api::Need {
+            id: 9,
+            project: "older".to_owned(),
+            what: "review release".to_owned(),
+            action: "approve".to_owned(),
+            since: Some(prost_types::Timestamp::from(test_wall())),
+        });
+        sidebar.hear(host);
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        sidebar.show_section(Showing::Inbox, test_wall());
+
+        let alt_key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let now = moment(0);
+        assert_eq!(
+            sidebar.key(&alt_key(crate::inbox::RESOLVE_NEED), now),
+            Asked::ResolveNeed(crate::dashboard::NeedTarget {
+                on: Machine::Local,
+                id: std::num::NonZeroU32::new(9).unwrap(),
+            })
+        );
+        assert_eq!(sidebar.key(&alt_key('R'), now), Asked::RefreshInbox);
+        assert_eq!(
+            sidebar.key(&alt_key(crate::inbox::REFRESH), now),
+            Asked::Nothing
+        );
     }
 }

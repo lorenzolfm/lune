@@ -41,6 +41,7 @@ pub enum ActionKind {
     StartOrchestrator,
     ListOvernightQueue,
     ListLanded,
+    ListInboxEnded,
     RemoveOvernightOrder,
     ClearOvernightOrders,
 }
@@ -71,6 +72,7 @@ impl ActionKind {
             ActionKind::StartOrchestrator => "start the orchestrator",
             ActionKind::ListOvernightQueue => "list the overnight queue",
             ActionKind::ListLanded => "list what landed today",
+            ActionKind::ListInboxEnded => "list finished agents",
             ActionKind::RemoveOvernightOrder => "remove the overnight order",
             ActionKind::ClearOvernightOrders => "clear the overnight orders",
         }
@@ -435,6 +437,7 @@ mod tests {
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::StartOrchestrator)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ListOvernightQueue)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ListLanded)),
+            CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ListInboxEnded)),
             CatalogEntry::Service(ServiceState::RequestFailed(
                 ActionKind::RemoveOvernightOrder,
             )),
