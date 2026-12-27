@@ -312,6 +312,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
 
     let listing = api::Listing {
         terminals: vec![valid_terminal(1, true), valid_terminal(2, false)],
+        placed_up_to: 2,
     };
     let ended = Doing::Ended {
         command: None,
@@ -336,6 +337,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
             })),
             ..api::Terminal::default()
         }],
+        placed_up_to: 4,
     };
     let going = Doing::Going {
         command: lune_protocol::said::Said::new("make".to_owned()),
@@ -359,6 +361,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
             })),
             ..api::Terminal::default()
         }],
+        placed_up_to: 3,
     };
     for listing_seed in [&listing, &ended_listing, &going_listing] {
         let expected_count = listing_seed.terminals.len();
@@ -850,6 +853,7 @@ fn server_wire_messages_refuse_or_bound_past_their_limits() {
                 ..api::Terminal::default()
             })
             .collect(),
+        placed_up_to: 0,
     }
     .encode_to_vec();
     assert!(many_terminals.len() <= RPC_MESSAGE_BYTES_MAX);

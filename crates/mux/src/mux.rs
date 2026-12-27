@@ -72,11 +72,15 @@ pub enum Listed {
 }
 
 impl Listed {
-    fn held_mut(&mut self) -> &mut Vec<api::Terminal> {
+    fn listing_mut(&mut self) -> &mut api::Listing {
         match self {
-            Listed::Holds(listing) => &mut listing.terminals,
+            Listed::Holds(listing) => listing,
             Listed::Ended(_) => unreachable!("an ended listing hears of no terminal"),
         }
+    }
+
+    fn held_mut(&mut self) -> &mut Vec<api::Terminal> {
+        &mut self.listing_mut().terminals
     }
 }
 
@@ -213,6 +217,8 @@ impl Mux {
         let mut model = self.model.write();
         if model.unreserve(terminal) {
             self.publish_ended(Ending::Emptied);
+        } else if model.ended_state().is_none() {
+            self.publish_placed_up_to(model.placed_up_to());
         }
     }
 
@@ -235,6 +241,8 @@ impl Mux {
                 "a change to terminal {terminal} moves no viewer count"
             );
             self.publish_terminal(&model, terminal, was_bounded);
+        } else if model.ended_state().is_none() {
+            self.publish_placed_up_to(model.placed_up_to());
         }
         assert!(
             model.is_settled(),
@@ -262,9 +270,9 @@ impl Mux {
         } else if was_bounded || model.is_bounded() {
             self.publish_listed(model.listed());
         } else if let Some(entry) = model.terminal_said(terminal) {
-            self.publish_upsert(terminal, entry);
+            self.publish_upsert(terminal, entry, model.placed_up_to());
         } else {
-            self.publish_remove(terminal);
+            self.publish_remove(terminal, model.placed_up_to());
         }
     }
 
@@ -280,11 +288,33 @@ impl Mux {
         });
     }
 
-    fn publish_upsert(&self, id: TerminalId, entry: api::Terminal) {
+    fn publish_placed_up_to(&self, placed_up_to: u32) {
         self.listing.send_if_modified(|said| {
-            let terminals = said.held_mut();
+            let listing = said.listing_mut();
+            assert!(
+                listing.placed_up_to <= placed_up_to,
+                "placed_up_to watermark never decreases"
+            );
+            if listing.placed_up_to == placed_up_to {
+                return false;
+            }
+            listing.placed_up_to = placed_up_to;
+            true
+        });
+    }
+
+    fn publish_upsert(&self, id: TerminalId, entry: api::Terminal, placed_up_to: u32) {
+        self.listing.send_if_modified(|said| {
+            let listing = said.listing_mut();
+            assert!(
+                listing.placed_up_to <= placed_up_to,
+                "placed_up_to watermark never decreases"
+            );
+            let watermark_changed = listing.placed_up_to != placed_up_to;
+            listing.placed_up_to = placed_up_to;
+            let terminals = &mut listing.terminals;
             match listed_at(terminals, id) {
-                Ok(index) if terminals[index] == entry => return false,
+                Ok(index) if terminals[index] == entry => return watermark_changed,
                 Ok(index) => terminals[index] = entry,
                 Err(index) => terminals.insert(index, entry),
             }
@@ -292,9 +322,15 @@ impl Mux {
         });
     }
 
-    fn publish_remove(&self, id: TerminalId) {
+    fn publish_remove(&self, id: TerminalId, placed_up_to: u32) {
         self.listing.send_if_modified(|said| {
-            let terminals = said.held_mut();
+            let listing = said.listing_mut();
+            assert!(
+                listing.placed_up_to <= placed_up_to,
+                "placed_up_to watermark never decreases"
+            );
+            listing.placed_up_to = placed_up_to;
+            let terminals = &mut listing.terminals;
             let index = listed_at(terminals, id).expect("a removed terminal was listed");
             terminals.remove(index);
             true
@@ -535,6 +571,7 @@ mod model {
     #[derive(Default)]
     struct Terminals {
         last: Option<TerminalId>,
+        placed: Option<TerminalId>,
         slots: Slots,
         total_children_bytes: usize,
         total_resumes_bytes: usize,
@@ -663,6 +700,17 @@ mod model {
             match self {
                 Slots::WaitingFirst(pending) => pending.last_key_value().map(|(&id, _)| id),
                 Slots::Active(active) => active.last_id(),
+            }
+        }
+
+        fn lowest_starting(&self) -> Option<TerminalId> {
+            match self {
+                Slots::WaitingFirst(pending) => pending
+                    .iter()
+                    .find_map(|(&id, slot)| matches!(slot, PendingSlot::Starting).then_some(id)),
+                Slots::Active(active) => active
+                    .iter()
+                    .find_map(|(&id, slot)| matches!(slot, Slot::Starting).then_some(id)),
             }
         }
 
@@ -1138,6 +1186,13 @@ mod model {
             }
         }
 
+        pub(super) fn placed_up_to(&self) -> u32 {
+            match self {
+                Model::Holds(holding) => holding.terminals.placed_up_to(),
+                Model::Ended(_) => 0,
+            }
+        }
+
         pub(super) fn terminal_said(&self, id: TerminalId) -> Option<api::Terminal> {
             let Model::Holds(holding) = self else {
                 return None;
@@ -1250,6 +1305,12 @@ mod model {
             match slots.place(key.id, Box::new(terminal)) {
                 Ok(next) => {
                     holding.terminals.slots = next;
+                    holding.terminals.placed = Some(
+                        holding
+                            .terminals
+                            .placed
+                            .map_or(key.id, |placed| placed.max(key.id)),
+                    );
                     holding.terminals.total_children_bytes = holding
                         .terminals
                         .total_children_bytes
@@ -1560,6 +1621,16 @@ mod model {
                 || self.total_resumes_bytes > LISTING_RESUMES_BYTES_MAX
         }
 
+        fn placed_up_to(&self) -> u32 {
+            let Some(placed) = self.placed else {
+                return 0;
+            };
+            match self.slots.lowest_starting() {
+                Some(starting) => placed.said().min(starting.said() - 1),
+                None => placed.said(),
+            }
+        }
+
         fn listing(&self) -> api::Listing {
             let mut terminals: Vec<api::Terminal> = self
                 .placed()
@@ -1572,7 +1643,10 @@ mod model {
             if self.total_resumes_bytes > LISTING_RESUMES_BYTES_MAX {
                 bound_listing_resumes(&mut terminals, LISTING_RESUMES_BYTES_MAX);
             }
-            api::Listing { terminals }
+            api::Listing {
+                terminals,
+                placed_up_to: self.placed_up_to(),
+            }
         }
     }
 
@@ -2153,7 +2227,13 @@ pub(crate) mod tests {
             .unwrap();
         let reserved = reserve_untracked(&mux);
         mux.close_terminal(placed).unwrap();
-        assert_eq!(*mux.watched().borrow(), Listed::Holds(Listing::default()));
+        assert_eq!(
+            *mux.watched().borrow(),
+            Listed::Holds(Listing {
+                terminals: Vec::new(),
+                placed_up_to: placed.id.said(),
+            })
+        );
         reserved.start(&unstartable(), tag(), size()).unwrap_err();
         assert_eq!(*mux.watched().borrow(), Listed::Ended(Ending::Emptied));
     }
@@ -2886,5 +2966,98 @@ pub(crate) mod tests {
 
         assert_eq!(lune_waits::heard("the listing", &heard), [keeper.id.said()]);
         asking.join().unwrap();
+    }
+
+    #[test]
+    fn placed_up_to_caps_below_starting_slots_and_advances_when_they_clear() {
+        let mux = Mux::new();
+        let wake = StandInWake::new();
+        let mut watched = mux.watched();
+        assert_eq!(
+            watched.borrow_and_update().clone(),
+            Listed::Holds(api::Listing::default())
+        );
+
+        let (first, _first_stand_in) = place_stand_in(&mux, &wake, Ends::Holds);
+        assert_eq!(mux.listing().placed_up_to, first.id.said());
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+
+        let (slow_reserved, slow_asker) = mux.reserve_terminal().unwrap();
+        let slow_key = slow_reserved.key();
+        assert_eq!(mux.listing().placed_up_to, first.id.said());
+        assert!(!watched.has_changed().unwrap());
+
+        let (fast_reserved, fast_asker) = mux.reserve_terminal().unwrap();
+        let fast_key = fast_reserved.key();
+        let (control, placing, _fast_stand_in, _placement) = wake.terminal(size());
+        let fast_terminal = Terminal::running(
+            fast_key,
+            tag(),
+            size(),
+            cwd("/fast"),
+            ProcessId::new(200).unwrap(),
+            Ends::Closes,
+            control,
+        );
+        assert_eq!(
+            fast_reserved.place(Ok((fast_terminal, placing))).unwrap(),
+            fast_key
+        );
+        let _ = fast_asker.answered();
+        assert_eq!(mux.listing().placed_up_to, slow_key.id.said() - 1);
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+
+        assert_eq!(
+            mux.ended(
+                fast_key.id,
+                Exit::Code(0),
+                EndedProgramStatuses::default(),
+                FinalMeta::default(),
+            ),
+            AfterExit::Closed
+        );
+        assert_eq!(mux.listing().placed_up_to, slow_key.id.said() - 1);
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+
+        drop(slow_asker);
+        assert_eq!(mux.listing().placed_up_to, fast_key.id.said());
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+
+        let (failed_reserved, failed_asker) = mux.reserve_terminal().unwrap();
+        let failed_key = failed_reserved.key();
+        let (later_reserved, later_asker) = mux.reserve_terminal().unwrap();
+        let later_key = later_reserved.key();
+        let (control, placing, _later_stand_in, _placement) = wake.terminal(size());
+        let later_terminal = Terminal::running(
+            later_key,
+            tag(),
+            size(),
+            cwd("/later"),
+            ProcessId::new(201).unwrap(),
+            Ends::Holds,
+            control,
+        );
+        assert_eq!(
+            later_reserved.place(Ok((later_terminal, placing))).unwrap(),
+            later_key
+        );
+        let _ = later_asker.answered();
+        assert_eq!(mux.listing().placed_up_to, failed_key.id.said() - 1);
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+
+        drop(failed_reserved);
+        let _ = failed_asker.answered();
+        assert_eq!(mux.listing().placed_up_to, later_key.id.said());
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+
+        drop(slow_reserved);
+        assert_eq!(mux.listing().placed_up_to, later_key.id.said());
+        assert!(!watched.has_changed().unwrap());
     }
 }

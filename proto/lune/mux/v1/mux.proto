@@ -164,6 +164,7 @@ message WatchRequest {}
 
 message Listing {
   repeated Terminal terminals = 1;
+  uint32 placed_up_to = 2;
 }
 
 message Watched {

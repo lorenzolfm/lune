@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind, IoSlice};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -1206,6 +1207,7 @@ pub fn followed(
             return Ok(Followed::Incompatible);
         }
     };
+    let mux = matched.pid.map(MuxInstance);
     let streams = matched.streams(Room::asked().map_err(|status| refused(&status))?);
     let since = Instant::now();
     let watched = tasks.block_on(streams.watch());
@@ -1216,6 +1218,7 @@ pub fn followed(
             Heard::Listing(listing) => listing,
             Heard::Ended(followed) => return Ok(followed),
         };
+        let placed_up_to = NonZeroU32::new(listing.placed_up_to);
         let (terminals, mut unread, unsaid) = terminals(listing.terminals);
         let whole = unread.is_empty();
         unread.extend(unsaid);
@@ -1225,10 +1228,23 @@ pub fn followed(
                 terminals,
                 whole,
                 since,
+                placed_up_to,
+                mux,
             },
         ) {
             return Ok(Followed::LetGo);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuxInstance(Pid);
+
+impl MuxInstance {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_raw(pid: i32) -> MuxInstance {
+        MuxInstance(Pid::from_raw(pid).expect("test mux pid is non-zero"))
     }
 }
 
@@ -1237,6 +1253,8 @@ pub struct TerminalsListed {
     pub terminals: BTreeMap<TerminalKey, Terminal>,
     pub whole: bool,
     pub since: Instant,
+    pub placed_up_to: Option<NonZeroU32>,
+    pub mux: Option<MuxInstance>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1414,7 +1432,7 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        Self::made_in_worktree(cwd, runs, None, tag, size)
+        Self::made_in_worktree(cwd, runs, None, tag, size).map(|(key, _)| key)
     }
 
     pub(crate) fn made_in_worktree(
@@ -1423,7 +1441,7 @@ impl Terminals {
         codex_worktree: Option<&Dir>,
         tag: Tag,
         size: Size,
-    ) -> Result<TerminalKey, Failure> {
+    ) -> Result<(TerminalKey, Option<MuxInstance>), Failure> {
         let opens = opens(cwd, runs, codex_worktree);
         let (columns, rows) = size.get();
         let size = Some(api::Size {
@@ -1435,8 +1453,9 @@ impl Terminals {
             tag: tag.into_bytes(),
             size,
         };
-        let (_, made) = on_started(|server| server.make(request.clone()))?;
-        TerminalKey::read(made.terminal).map_err(Failure::Unread)
+        let (server, made) = on_started(|server| server.make(request.clone()))?;
+        let key = TerminalKey::read(made.terminal).map_err(Failure::Unread)?;
+        Ok((key, server.pid.map(MuxInstance)))
     }
 
     pub fn tagged(&self, tag: &[u8]) -> Result<Option<TerminalKey>, Failure> {

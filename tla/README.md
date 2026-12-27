@@ -40,8 +40,7 @@ everystate -workers auto -config tla/FlowLifecycle.cfg tla/FlowLifecycle.tla
 ## Guards, and what `dev verify` proves
 
 Each fix is a boolean constant in its spec, called a *guard*: what the code does with the guard `TRUE`, and the race
-that comes back with it `FALSE`. Every guard is in the code today except `EndMadeNeverListed`, the fix #1655 asks for
-(see [MuxReconcile](#muxreconcile)).
+that comes back with it `FALSE`. Every guard is in the code today.
 
 - `<Spec>.cfg` turns every guard on and checks every invariant. It must find no error.
 - `broken/<Spec>.<Guard>.cfg` holds only an `INVARIANTS` block: the invariant the missing guard should break.
@@ -144,7 +143,7 @@ and `owns` watches it. Its terminals may end, it may empty or crash, and `layout
 | `AlwaysWakeOwns` | #931: `layouts::made` always wakes `owns`, not only when no terminal is `Heard::Seen` | `NoMissedOwnsWake` |
 | `ReapTimedOutSpawn` | #932: `lune-mux` closes or never places a terminal whose `NewTerminal` caller gave up | `NoOrphanedMuxTerminal` |
 | `CloseUnheldMade` | #958: when `layouts` hears a terminal made for a view that left the store while it waited, it closes that terminal in `lune-mux` | `NoOrphanedMuxTerminal` |
-| `EndMadeNeverListed` | #1655, **not in the code yet**: a listing says up to which terminal `lune-mux` had placed, and ends one placed by then that it doesn't hold | `NoDeadTerminalStaysKnown` |
+| `EndMadeNeverListed` | #1655: a listing says up to which terminal `lune-mux` had placed, and ends one placed by then that it doesn't hold | `NoDeadTerminalStaysKnown` |
 
 | Action | Rust |
 |---|---|
@@ -174,12 +173,13 @@ Invariants:
 - `NoDeadTerminalStaysKnown`: once `owns` has told `layouts` the latest listing of the running `lune-mux`, `layouts`
   knows no terminal that isn't live in it.
 
-**The race still open (#1655).** A shell's terminal is closed by `lune-mux` as soon as the shell exits. If that happens
-before `layouts` hears the make's answer, the listings that held it were left to that answer (#992), or were never sent,
-as the watch only sends the latest. The answer then takes the terminal in as `Heard::Made`, later than the watch's
-`since`, so no listing of that watch ends it: it stays in its layout, dead, until `owns` begins another watch or the
-user closes it. `dev verify MuxReconcile.EndMadeNeverListed` prints the shortest way there. A command's terminal isn't
-affected, as `lune-mux` goes on listing it once it has ended.
+**Ending terminals that exit before their make is answered (#1655).** A shell's terminal is closed by `lune-mux` as soon
+as the shell exits. If that happens before `layouts` hears the make's answer, the listings that held it were left to
+that answer (#992), or were never sent, as the watch only sends the latest. Each listing carries `placed_up_to`, the
+highest terminal id placed by `lune-mux` capped below any `Starting` slot, and `layouts` matches it within the same
+`lune-mux` instance to end covered missing terminals in `heard_listed` and `heard_made`. `dev verify
+MuxReconcile.EndMadeNeverListed` prints the counterexample without this guard. A command's terminal isn't affected, as
+`lune-mux` goes on listing it once it has ended.
 
 Bounds: `Views = {"v1", "v2"}`; the clock runs 1..7; at most 2 messages from `owns` to `layouts`; one make or reap at a
 time. A third view and a clock of 9 also hold.
