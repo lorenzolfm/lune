@@ -80,6 +80,10 @@ struct WorkView: View {
             .announce(visibleError.map(Spoken.error))
             .announceReachability(of: hostReachability.reach)
             .announce(
+                hostReachability.unavailableState == .removed
+                    ? Spoken("\(machine) is unavailable", .high) : nil
+            )
+            .announce(
                 listing == nil && request.isLoading
                     ? Spoken("Loading issues and pull requests", .low) : nil,
                 settles: AnnouncementBus.busySettle
@@ -108,6 +112,16 @@ struct WorkView: View {
             if let failed = visibleError {
                 Section {
                     ErrorNotice(failed, retry: { Task { await reload() } })
+                }
+            } else if !request.isLoading,
+                let unavailable = hostReachability.placeholder(hasListing: listing != nil)
+            {
+                Section {
+                    WorkUnavailableNotice(
+                        machine: machine,
+                        state: unavailable,
+                        refresh: { Task { await luned.refresh() } }
+                    )
                 }
             }
             if let current = listing {
@@ -234,7 +248,9 @@ struct WorkView: View {
             }
         }
     }
+}
 
+extension WorkView {
     private func reload() async {
         guard !request.isLoading else { return }
         await load()
