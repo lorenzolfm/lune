@@ -1990,6 +1990,7 @@ struct HandsFree {
     ear: Option<Ear>,
     saw_talk: bool,
     looked: Option<Instant>,
+    speaks: bool,
     interrupts: bool,
 }
 
@@ -2000,6 +2001,7 @@ impl Default for HandsFree {
             ear: None,
             saw_talk: false,
             looked: None,
+            speaks: false,
             interrupts: voiced::ECHO_CANCELLATION,
         }
     }
@@ -6015,17 +6017,24 @@ impl Runner {
                 desktop::raise(title.as_deref());
             }
             Effect::TalkSpeaks(root) => {
-                let (level, said) = talk_speaks(&talk::Folder::at(root));
-                app.notice_at(level, said, now);
+                let folder = talk::Folder::at(root);
+                let turned = folder.speak_otherwise();
+                app.talk_speaks_turned(&folder, turned, now);
             }
             Effect::TalkSpeakOn(root) => {
                 let folder = talk::Folder::at(root);
-                if let Err(error) = folder.speak(true) {
-                    let why = format!(
-                        "talk: whether Talk speaks its answers stays as it was: {}: {error}",
-                        folder.root().display()
-                    );
-                    app.notice_at(Level::Error, why, now);
+                match folder.speak(true) {
+                    Ok(()) => {
+                        app.hands_free.speaks = true;
+                        app.sidebar.talk_speaks(true);
+                    }
+                    Err(error) => {
+                        let why = format!(
+                            "talk: whether Talk speaks its answers stays as it was: {}: {error}",
+                            folder.root().display()
+                        );
+                        app.notice_at(Level::Error, why, now);
+                    }
                 }
             }
             Effect::TalkInterrupt(root) => {
@@ -8962,6 +8971,7 @@ impl App {
             Event::Mutes(update) => {
                 let acts = self.alerts.apply_mutes(update);
                 self.alert(acts);
+                self.sync_sidebar_mute_state();
                 false
             }
             Event::Alerted(read) => {
@@ -10163,10 +10173,17 @@ impl App {
         self.alert(acts);
     }
 
+    fn sync_sidebar_mute_state(&mut self) {
+        let context = self.sidebar.row_context();
+        let mute_state = self.alerts.mute_state(context.machine(), context.within());
+        self.sidebar.mute_state(mute_state);
+    }
+
     fn toggle_mute(&mut self, on: &Machine, within: Within) {
         let named = self.sidebar.named_within(on, within);
         let MuteToggled { now, lost, acts } = self.alerts.toggle_mute(on, within);
         self.alert(acts);
+        self.sync_sidebar_mute_state();
         let (level, text) = match now {
             MuteNow::Muted => (Level::Info, format!("muted notifications: {named}")),
             MuteNow::Unmuted => (Level::Info, format!("unmuted notifications: {named}")),
@@ -11118,6 +11135,7 @@ impl App {
                     }
                     return self.read_aloud();
                 }
+                self.sync_sidebar_mute_state();
                 let asked = self.sidebar.key(key, now);
                 self.follow(asked, now);
                 return true;
@@ -11125,6 +11143,7 @@ impl App {
             None => {}
         }
         if self.sidebar.pressed() {
+            self.sync_sidebar_mute_state();
             let asked = self.sidebar.key(key, now);
             self.follow(asked, now);
             return true;
@@ -11264,6 +11283,7 @@ impl App {
         }
         match self.open_holder(no_box) {
             OpenHolder::Sidebar(_) => {
+                self.sync_sidebar_mute_state();
                 let asked = self.sidebar.key(key, now);
                 self.follow(asked, now);
                 true
@@ -11762,12 +11782,18 @@ impl App {
             .viewed()
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
         let foreign_size = self.viewed().and_then(Viewed::foreign_size);
+        let mute_state = self.alerts.mute_state(context.machine(), context.within());
         context
             .with_hands_free(self.hands_free.talk.on())
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
             .with_foreign_size(foreign_size)
             .with_aloud_active(self.aloud_active())
+            .with_mute_state(mute_state)
+            .with_reduced_motion(self.motion.is_reduced())
+            .with_toasts_paused(self.sidebar.notices().fading())
+            .with_talk_speaks(self.hands_free.speaks)
+            .with_talk_interrupt(self.hands_free.interrupts)
     }
 
     fn card_context(&self, card: Option<&flow_board::Card>) -> menu::Context {
@@ -12856,6 +12882,7 @@ impl App {
         let config = setting.config();
         self.esc_again = config.esc_again;
         self.motion = Motion::of_reduced(config.reduced_motion);
+        self.sidebar.reduced_motion(self.motion.is_reduced());
         self.dictation_mode = config.dictation_mode;
         self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
@@ -13264,6 +13291,7 @@ impl App {
     fn hit(&mut self, hit: Hit, now: Moment) {
         match hit {
             Hit::Keys(keyed, key) => {
+                self.sync_sidebar_mute_state();
                 let asked = self.sidebar.keys_clicked(keyed, &key, now);
                 self.follow(asked, now);
             }
@@ -13653,6 +13681,7 @@ impl App {
             }
             Asked::ToggleMotion => {
                 let reduced = self.motion.toggle();
+                self.sidebar.reduced_motion(reduced);
                 self.pacing.mark_dirty();
                 let text = if reduced {
                     "reduced motion: on"
@@ -16933,6 +16962,51 @@ impl App {
         self.notice_at(level, said, now);
     }
 
+    fn talk_speaks_turned(&mut self, folder: &talk::Folder, turned: io::Result<bool>, now: Moment) {
+        let (level, said) = match (turned, voiced::VOICE) {
+            (Ok(true), Ok(_)) => {
+                self.hands_free.speaks = true;
+                self.hands_free.looked = Some(now.steady);
+                self.sidebar.talk_speaks(true);
+                (
+                    Level::Info,
+                    "talk: Talk's answers are read aloud as they finish. A key in Talk, or Alt r, \
+                     stops the reading"
+                        .to_owned(),
+                )
+            }
+            (Ok(true), Err(voiced::NoVoice)) => {
+                self.hands_free.speaks = true;
+                self.hands_free.looked = Some(now.steady);
+                self.sidebar.talk_speaks(true);
+                (
+                    Level::Warn,
+                    format!(
+                        "talk: Talk's answers are read aloud as they finish, by a lune with a voice: {}",
+                        voiced::NoVoice::TEXT
+                    ),
+                )
+            }
+            (Ok(false), _) => {
+                self.hands_free.speaks = false;
+                self.hands_free.looked = Some(now.steady);
+                self.sidebar.talk_speaks(false);
+                (
+                    Level::Info,
+                    "talk: Talk's answers are no longer read aloud".to_owned(),
+                )
+            }
+            (Err(error), _) => (
+                Level::Error,
+                format!(
+                    "talk: whether Talk speaks its answers stays as it was: {}: {error}",
+                    folder.root().display()
+                ),
+            ),
+        };
+        self.notice_at(level, said, now);
+    }
+
     fn talk_interrupt_turned(
         &mut self,
         folder: &talk::Folder,
@@ -16943,6 +17017,7 @@ impl App {
             Ok(on) => {
                 self.hands_free.interrupts = on;
                 self.hands_free.looked = Some(now.steady);
+                self.sidebar.talk_interrupt(on);
                 self.sync_echo();
                 let said = if on {
                     if voiced::ECHO_CANCELLATION {
@@ -17114,13 +17189,22 @@ impl App {
             .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
         if look {
             self.hands_free.looked = Some(now.steady);
-            let interrupts = self.sidebar.talk().map_or(voiced::ECHO_CANCELLATION, |at| {
-                let folder = talk::Folder::at(PathBuf::from(at.as_str()));
-                folder
-                    .interrupts(voiced::ECHO_CANCELLATION)
-                    .unwrap_or(voiced::ECHO_CANCELLATION)
-            });
+            let (speaks, interrupts) =
+                self.sidebar
+                    .talk()
+                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
+                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                        (
+                            folder.speaks().unwrap_or(false),
+                            folder
+                                .interrupts(voiced::ECHO_CANCELLATION)
+                                .unwrap_or(voiced::ECHO_CANCELLATION),
+                        )
+                    });
+            self.hands_free.speaks = speaks;
             self.hands_free.interrupts = interrupts;
+            self.sidebar.talk_speaks(speaks);
+            self.sidebar.talk_interrupt(interrupts);
         }
         self.sidebar.hands_free(self.hands_free.talk.on());
         self.sync_echo();
@@ -19086,35 +19170,6 @@ fn diff_comments_send(
         },
     );
     Ok(())
-}
-
-fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
-    match (folder.speak_otherwise(), voiced::VOICE) {
-        (Ok(true), Ok(_)) => (
-            Level::Info,
-            "talk: Talk's answers are read aloud as they finish. A key in Talk, or Alt r, \
-             stops the reading"
-                .to_owned(),
-        ),
-        (Ok(true), Err(voiced::NoVoice)) => (
-            Level::Warn,
-            format!(
-                "talk: Talk's answers are read aloud as they finish, by a lune with a voice: {}",
-                voiced::NoVoice::TEXT
-            ),
-        ),
-        (Ok(false), _) => (
-            Level::Info,
-            "talk: Talk's answers are no longer read aloud".to_owned(),
-        ),
-        (Err(error), _) => (
-            Level::Error,
-            format!(
-                "talk: whether Talk speaks its answers stays as it was: {}: {error}",
-                folder.root().display()
-            ),
-        ),
-    }
 }
 
 #[derive(Debug, Default)]
@@ -30456,6 +30511,153 @@ diff --git a/src/two.rs b/src/two.rs\n\
             let told = app.sidebar.notices().newest().unwrap_or_default();
             assert!(told.contains(said), "{told}");
         }
+    }
+
+    #[test]
+    fn context_reflects_live_toggle_states_after_toggles() {
+        use crate::actions::Action;
+        use crate::alerts::MuteState;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        let initial = app.context();
+        assert_eq!(
+            initial.action_label(Action::ToggleMotion),
+            "Reduced motion (off)"
+        );
+        assert_eq!(
+            initial.action_label(Action::PauseToasts),
+            "Pause toasts (off)"
+        );
+        assert_eq!(
+            initial.action_label(Action::TalkSpeaks),
+            "Speak answers (off)"
+        );
+        assert_eq!(initial.talk_interrupt(), voiced::ECHO_CANCELLATION);
+        assert_eq!(initial.mute_state(), MuteState::Unmuted);
+        assert_eq!(initial.action_label(Action::ToggleMute), "Mute worktree");
+
+        app.follow(Asked::ToggleMotion, now);
+        assert_eq!(
+            app.context().action_label(Action::ToggleMotion),
+            "Reduced motion (on)"
+        );
+        app.follow(Asked::ToggleMotion, now);
+        assert_eq!(
+            app.context().action_label(Action::ToggleMotion),
+            "Reduced motion (off)"
+        );
+
+        app.follow(Asked::Log(LogCommand::TogglePause), now);
+        assert_eq!(
+            app.context().action_label(Action::PauseToasts),
+            "Pause toasts (on)"
+        );
+        app.follow(Asked::Log(LogCommand::TogglePause), now);
+        assert_eq!(
+            app.context().action_label(Action::PauseToasts),
+            "Pause toasts (off)"
+        );
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                toast_timing: luned::accessibility::ToastTiming::Off,
+                ..luned::accessibility::AccessibilityConfig::default()
+            },
+        ));
+        assert_eq!(
+            app.context().action_label(Action::PauseToasts),
+            "Pause toasts (off in config)"
+        );
+
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        app.follow(Asked::TalkSpeaks, now);
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert_eq!(
+            app.context().action_label(Action::TalkSpeaks),
+            "Speak answers (on)"
+        );
+        app.follow(Asked::TalkSpeaks, now);
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert_eq!(
+            app.context().action_label(Action::TalkSpeaks),
+            "Speak answers (off)"
+        );
+
+        let expected_after_interrupt = !voiced::ECHO_CANCELLATION;
+        app.follow(Asked::TalkInterrupt, now);
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert_eq!(app.context().talk_interrupt(), expected_after_interrupt);
+        assert_eq!(
+            app.context().action_label(Action::TalkInterrupt),
+            if expected_after_interrupt {
+                "Interrupt reading (on)"
+            } else {
+                "Interrupt reading (off)"
+            }
+        );
+
+        let within = app.context().within();
+        app.follow(
+            Asked::ToggleMute {
+                on: Machine::Local,
+                within,
+            },
+            now,
+        );
+        assert_eq!(app.context().mute_state(), MuteState::Muted);
+        assert_eq!(
+            app.context().action_label(Action::ToggleMute),
+            "Unmute worktree"
+        );
+
+        app.follow(
+            Asked::ToggleMute {
+                on: Machine::Local,
+                within: Within::Machine,
+            },
+            now,
+        );
+        assert_eq!(app.context().mute_state(), MuteState::MutedAndSilenced);
+        assert_eq!(
+            app.context().action_label(Action::ToggleMute),
+            "Unmute worktree (silenced)"
+        );
+
+        app.follow(
+            Asked::ToggleMute {
+                on: Machine::Local,
+                within,
+            },
+            now,
+        );
+        assert_eq!(app.context().mute_state(), MuteState::Silenced);
+        assert_eq!(
+            app.context().action_label(Action::ToggleMute),
+            "Mute worktree (silenced)"
+        );
+
+        app.follow(
+            Asked::ToggleMute {
+                on: Machine::Local,
+                within: Within::Machine,
+            },
+            now,
+        );
+        assert_eq!(app.context().mute_state(), MuteState::Unmuted);
+        assert_eq!(
+            app.context().action_label(Action::ToggleMute),
+            "Mute worktree"
+        );
     }
 
     #[cfg(feature = "voice")]

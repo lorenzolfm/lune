@@ -37,6 +37,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::actions::{self, Action, ChordScope, Command, Domain, Pasted, Placement, Shortcut};
 use crate::agents::{self, Harness, LaunchChoices, Picked};
+use crate::alerts::MuteState;
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
@@ -54,6 +55,7 @@ use crate::log_window::LogCommand;
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::mutes::Within;
+use crate::notices::Fading;
 use crate::printed::{self, Printed};
 use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
@@ -2632,6 +2634,25 @@ pub enum ActivePane {
     Scrollback(ScrollbackContext),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Toggle {
+    #[default]
+    Off,
+    On,
+}
+
+impl Toggle {
+    #[must_use]
+    pub(crate) const fn of(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
@@ -2641,6 +2662,11 @@ pub struct Context {
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: bool,
+    mute_state: MuteState,
+    reduced_motion: Toggle,
+    toasts_fading: Fading,
+    talk_speaks: Toggle,
+    talk_interrupt: Toggle,
     can_dictate: bool,
     pane_layout: PaneLayout,
     foreign_size: Option<ForeignSize>,
@@ -2961,6 +2987,11 @@ impl Context {
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            toasts_fading: Fading::default(),
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -2981,6 +3012,11 @@ impl Context {
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            toasts_fading: Fading::default(),
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -3009,6 +3045,11 @@ impl Context {
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            toasts_fading: Fading::default(),
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -3039,6 +3080,11 @@ impl Context {
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            toasts_fading: Fading::default(),
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -3071,6 +3117,11 @@ impl Context {
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            toasts_fading: Fading::default(),
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -3103,6 +3154,11 @@ impl Context {
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            toasts_fading: Fading::default(),
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -3116,6 +3172,36 @@ impl Context {
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = hands_free;
+        self
+    }
+
+    #[must_use]
+    pub fn with_mute_state(mut self, mute_state: MuteState) -> Context {
+        self.mute_state = mute_state;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reduced_motion(mut self, reduced_motion: bool) -> Context {
+        self.reduced_motion = Toggle::of(reduced_motion);
+        self
+    }
+
+    #[must_use]
+    pub fn with_toasts_paused(mut self, toasts_fading: Fading) -> Context {
+        self.toasts_fading = toasts_fading;
+        self
+    }
+
+    #[must_use]
+    pub fn with_talk_speaks(mut self, talk_speaks: bool) -> Context {
+        self.talk_speaks = Toggle::of(talk_speaks);
+        self
+    }
+
+    #[must_use]
+    pub fn with_talk_interrupt(mut self, talk_interrupt: bool) -> Context {
+        self.talk_interrupt = Toggle::of(talk_interrupt);
         self
     }
 
@@ -3141,6 +3227,36 @@ impl Context {
     #[must_use]
     pub fn hands_free(&self) -> bool {
         self.hands_free
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn mute_state(&self) -> MuteState {
+        self.mute_state
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion.is_on()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn toasts_fading(&self) -> Fading {
+        self.toasts_fading
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn talk_speaks(&self) -> bool {
+        self.talk_speaks.is_on()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn talk_interrupt(&self) -> bool {
+        self.talk_interrupt.is_on()
     }
 
     #[must_use]
@@ -3203,6 +3319,17 @@ impl Context {
         match action {
             Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
             Action::TalkHandsFree => "Hands-free (off)",
+            Action::TalkSpeaks if self.talk_speaks.is_on() => "Speak answers (on)",
+            Action::TalkSpeaks => "Speak answers (off)",
+            Action::TalkInterrupt if self.talk_interrupt.is_on() => "Interrupt reading (on)",
+            Action::TalkInterrupt => "Interrupt reading (off)",
+            Action::ToggleMotion if self.reduced_motion.is_on() => "Reduced motion (on)",
+            Action::ToggleMotion => "Reduced motion (off)",
+            Action::PauseToasts => match self.toasts_fading {
+                Fading::Paused(_) => "Pause toasts (on)",
+                Fading::After(_) => "Pause toasts (off)",
+                Fading::Never => "Pause toasts (off in config)",
+            },
             Action::FlowPause
                 if self
                     .worktree_flow()
@@ -3233,16 +3360,26 @@ impl Context {
             {
                 "Hide hidden reviews"
             }
-            Action::ToggleMute => match self.within() {
-                Within::Machine => "Mute machine",
-                Within::Project(_) => "Mute project",
-                Within::Worktree(..) => "Mute worktree",
+            Action::ToggleMute => match (self.within(), self.mute_state) {
+                (Within::Machine, MuteState::Unmuted) => "Mute machine",
+                (Within::Machine, MuteState::Muted) => "Unmute machine",
+                (Within::Machine, MuteState::Silenced) => "Mute machine (silenced)",
+                (Within::Machine, MuteState::MutedAndSilenced) => "Unmute machine (silenced)",
+                (Within::Project(_), MuteState::Unmuted) => "Mute project",
+                (Within::Project(_), MuteState::Muted) => "Unmute project",
+                (Within::Project(_), MuteState::Silenced) => "Mute project (silenced)",
+                (Within::Project(_), MuteState::MutedAndSilenced) => "Unmute project (silenced)",
+                (Within::Worktree(..), MuteState::Unmuted) => "Mute worktree",
+                (Within::Worktree(..), MuteState::Muted) => "Unmute worktree",
+                (Within::Worktree(..), MuteState::Silenced) => "Mute worktree (silenced)",
+                (Within::Worktree(..), MuteState::MutedAndSilenced) => "Unmute worktree (silenced)",
             },
             _ => action.name(),
         }
     }
 
-    fn within(&self) -> Within {
+    #[must_use]
+    pub fn within(&self) -> Within {
         match &self.focus {
             Focus::Machine => Within::Machine,
             Focus::Project(target) => Within::Project(target.project.id()),
@@ -15797,6 +15934,116 @@ mod tests {
                 .find(|entry| entry.action == Action::TalkHandsFree)
                 .expect("TalkHandsFree entry present");
             assert_eq!(entry.label, expected);
+        }
+    }
+
+    #[test]
+    fn toggle_menu_labels_show_live_state() {
+        use luned::accessibility::ToastScale;
+
+        let label_in = |context: &Context, domain: Domain, action: Action| -> &'static str {
+            let tree = domain_tree(context);
+            let entries = tree
+                .iter()
+                .find_map(|entry| match entry {
+                    RootEntry::Group {
+                        domain: group,
+                        entries,
+                        ..
+                    } if *group == domain => Some(entries),
+                    _ => None,
+                })
+                .expect("domain group present");
+            entries
+                .iter()
+                .find(|entry| entry.action == action)
+                .expect("action entry present")
+                .label
+        };
+
+        for (reduced, expected) in [
+            (false, "Reduced motion (off)"),
+            (true, "Reduced motion (on)"),
+        ] {
+            let context =
+                Context::of_machine(Machine::Local, Origin::Views).with_reduced_motion(reduced);
+            assert_eq!(context.reduced_motion(), reduced);
+            assert_eq!(
+                label_in(&context, Domain::Layout, Action::ToggleMotion),
+                expected
+            );
+        }
+
+        for (fading, expected) in [
+            (Fading::After(ToastScale::DEFAULT), "Pause toasts (off)"),
+            (Fading::Paused(ToastScale::DEFAULT), "Pause toasts (on)"),
+            (Fading::Never, "Pause toasts (off in config)"),
+        ] {
+            let context =
+                Context::of_machine(Machine::Local, Origin::Views).with_toasts_paused(fading);
+            assert_eq!(context.toasts_fading(), fading);
+            assert_eq!(
+                label_in(&context, Domain::Log, Action::PauseToasts),
+                expected
+            );
+        }
+
+        for (speaks, expected) in [(false, "Speak answers (off)"), (true, "Speak answers (on)")] {
+            let context =
+                Context::of_machine(Machine::Local, Origin::Views).with_talk_speaks(speaks);
+            assert_eq!(context.talk_speaks(), speaks);
+            assert_eq!(
+                label_in(&context, Domain::Talk, Action::TalkSpeaks),
+                expected
+            );
+        }
+
+        for (interrupts, expected) in [
+            (false, "Interrupt reading (off)"),
+            (true, "Interrupt reading (on)"),
+        ] {
+            let context =
+                Context::of_machine(Machine::Local, Origin::Views).with_talk_interrupt(interrupts);
+            assert_eq!(context.talk_interrupt(), interrupts);
+            assert_eq!(
+                label_in(&context, Domain::Talk, Action::TalkInterrupt),
+                expected
+            );
+        }
+
+        let project = Context::of_project(
+            Machine::Local,
+            ProjectTarget {
+                project: project(),
+                dir: Dir::parse("/tmp/lune").unwrap(),
+            },
+            Origin::Sidebar,
+        );
+        let scopes = [
+            (
+                Context::of_machine(Machine::Local, Origin::Sidebar),
+                "machine",
+            ),
+            (project, "project"),
+            (own_view(), "worktree"),
+        ];
+        for (base, scope) in scopes {
+            for (state, expected) in [
+                (MuteState::Unmuted, format!("Mute {scope}")),
+                (MuteState::Muted, format!("Unmute {scope}")),
+                (MuteState::Silenced, format!("Mute {scope} (silenced)")),
+                (
+                    MuteState::MutedAndSilenced,
+                    format!("Unmute {scope} (silenced)"),
+                ),
+            ] {
+                let context = base.clone().with_mute_state(state);
+                assert_eq!(context.mute_state(), state);
+                assert_eq!(
+                    label_in(&context, Domain::Log, Action::ToggleMute),
+                    expected
+                );
+            }
         }
     }
 

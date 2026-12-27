@@ -69,7 +69,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::actions::{Action, Command, QUIT, Shortcut};
 use crate::agents::{self, Kept};
-use crate::alerts::{self, Reach};
+use crate::alerts::{self, MuteState, Reach};
 use crate::aloud;
 use crate::attached::border;
 use crate::brief::{Brief, Note, Over, Transcript};
@@ -102,7 +102,8 @@ use crate::menu::{
     HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
     MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
     PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
-    SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
+    SweptDid, Toggle, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext,
+    WorktreeRow,
 };
 use crate::moonlight;
 use crate::mutes::Within;
@@ -128,6 +129,7 @@ use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
 use crate::told;
 use crate::tray;
 use crate::viewed::{FocusedView, Placing, ScrollbackCommand};
+use crate::voiced;
 
 pub const COLUMNS: u16 = 32;
 
@@ -4526,6 +4528,10 @@ pub struct SidebarState {
     aloud: Option<aloud::Shown>,
     remote_reader: bool,
     hands_free: bool,
+    mute_state: MuteState,
+    reduced_motion: Toggle,
+    talk_speaks: Toggle,
+    talk_interrupt: Toggle,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
@@ -5599,6 +5605,22 @@ impl Sidebar {
         self.edit_without_layout(|state| state.hands_free = on);
     }
 
+    pub fn mute_state(&mut self, mute_state: MuteState) {
+        self.edit_without_layout(|state| state.mute_state = mute_state);
+    }
+
+    pub fn reduced_motion(&mut self, reduced: bool) {
+        self.edit_without_layout(|state| state.reduced_motion = Toggle::of(reduced));
+    }
+
+    pub fn talk_speaks(&mut self, speaks: bool) {
+        self.edit_without_layout(|state| state.talk_speaks = Toggle::of(speaks));
+    }
+
+    pub fn talk_interrupt(&mut self, interrupts: bool) {
+        self.edit_without_layout(|state| state.talk_interrupt = Toggle::of(interrupts));
+    }
+
     pub fn aloud_buttons(&self) -> &Spots<aloud::Button> {
         self.state().aloud_buttons()
     }
@@ -6045,6 +6067,10 @@ impl SidebarState {
             aloud: None,
             remote_reader: false,
             hands_free: false,
+            mute_state: MuteState::Unmuted,
+            reduced_motion: Toggle::Off,
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::of(voiced::ECHO_CANCELLATION),
             making: BTreeMap::new(),
             making_here: None,
             filing: BTreeMap::new(),
@@ -11298,7 +11324,12 @@ impl SidebarState {
         let context = self
             .row_context()
             .with_hands_free(self.hands_free)
-            .with_aloud_active(self.aloud.is_some() || self.remote_reader);
+            .with_aloud_active(self.aloud.is_some() || self.remote_reader)
+            .with_mute_state(self.mute_state)
+            .with_reduced_motion(self.reduced_motion.is_on())
+            .with_toasts_paused(self.notices.fading())
+            .with_talk_speaks(self.talk_speaks.is_on())
+            .with_talk_interrupt(self.talk_interrupt.is_on());
         if self.showing == Showing::Flows
             && let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned()
         {

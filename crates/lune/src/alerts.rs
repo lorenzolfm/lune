@@ -40,6 +40,15 @@ impl fmt::Display for Silenced {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MuteState {
+    #[default]
+    Unmuted,
+    Muted,
+    Silenced,
+    MutedAndSilenced,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuteNow {
     Muted,
@@ -475,6 +484,20 @@ impl Alerts {
     #[must_use]
     pub fn silenced(&self, on: &Machine, within: Within) -> Option<Silenced> {
         silenced(&self.config, &self.mutes, on, within)
+    }
+
+    #[must_use]
+    pub fn mute_state(&self, on: &Machine, within: Within) -> MuteState {
+        let direct = self.mutes.is_muted(on, within);
+        let externally_silenced = self
+            .silenced(on, within)
+            .is_some_and(|why| why != Silenced::Muted(within));
+        match (direct, externally_silenced) {
+            (false, false) => MuteState::Unmuted,
+            (true, false) => MuteState::Muted,
+            (false, true) => MuteState::Silenced,
+            (true, true) => MuteState::MutedAndSilenced,
+        }
     }
 
     pub fn toggle_mute(&mut self, on: &Machine, within: Within) -> MuteToggled {
@@ -2099,5 +2122,73 @@ mod tests {
         let perm_alert = Alert::of(due_perm, None, &custom);
         assert_eq!(perm_alert.kind, Kind::Permission);
         assert_eq!(perm_alert.sound, None);
+    }
+
+    #[test]
+    fn mute_state_distinguishes_direct_inherited_and_config_silence() {
+        let project = ProjectId::of(1).unwrap();
+        let worktree = lune_domain::projects::WorktreeId::of(2).unwrap();
+        let within_project = Within::Project(project);
+        let within_worktree = Within::Worktree(project, worktree);
+
+        let mut alerts = Alerts::new(false);
+        assert_eq!(
+            alerts.mute_state(&Machine::Local, within_worktree),
+            MuteState::Unmuted
+        );
+
+        let _ = alerts.toggle_mute(&Machine::Local, within_worktree);
+        assert_eq!(
+            alerts.mute_state(&Machine::Local, within_worktree),
+            MuteState::Muted
+        );
+        assert_eq!(
+            alerts.mute_state(&Machine::Local, within_project),
+            MuteState::Unmuted
+        );
+
+        let _ = alerts.toggle_mute(&Machine::Local, within_project);
+        assert_eq!(
+            alerts.mute_state(&Machine::Local, within_project),
+            MuteState::Muted
+        );
+        assert_eq!(
+            alerts.mute_state(&Machine::Local, within_worktree),
+            MuteState::MutedAndSilenced
+        );
+
+        let _ = alerts.toggle_mute(&Machine::Local, within_worktree);
+        assert_eq!(
+            alerts.mute_state(&Machine::Local, within_worktree),
+            MuteState::Silenced
+        );
+
+        let off_config = NotificationsConfig {
+            enabled: false,
+            ..NotificationsConfig::default()
+        };
+        let mut off_alerts = Alerts::with_config(false, off_config, Mutes::default());
+        assert_eq!(
+            off_alerts.mute_state(&Machine::Local, Within::Machine),
+            MuteState::Silenced
+        );
+        let _ = off_alerts.toggle_mute(&Machine::Local, Within::Machine);
+        assert_eq!(
+            off_alerts.mute_state(&Machine::Local, Within::Machine),
+            MuteState::MutedAndSilenced
+        );
+
+        let mut machine_config = NotificationsConfig::default();
+        machine_config.muted_machines.here = true;
+        let mut machine_alerts = Alerts::with_config(false, machine_config, Mutes::default());
+        assert_eq!(
+            machine_alerts.mute_state(&Machine::Local, Within::Machine),
+            MuteState::Silenced
+        );
+        let _ = machine_alerts.toggle_mute(&Machine::Local, Within::Machine);
+        assert_eq!(
+            machine_alerts.mute_state(&Machine::Local, Within::Machine),
+            MuteState::MutedAndSilenced
+        );
     }
 }
