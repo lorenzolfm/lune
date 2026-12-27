@@ -8,20 +8,6 @@ private struct AgentViewState {
     let availability: AgentAvailability
 }
 
-private enum ScreenDisclosure {
-    case automatic
-    case expanded
-    case collapsed
-
-    func isExpanded(hasMessage: Bool) -> Bool {
-        switch self {
-        case .automatic: !hasMessage
-        case .expanded: true
-        case .collapsed: false
-        }
-    }
-}
-
 extension Answer {
     fileprivate var sensoryFeedback: SensoryFeedback {
         switch self {
@@ -37,8 +23,7 @@ struct AgentView: View {
     let isActive: Bool
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var scenePhase
-    @State private var waiting: Waiting?
-    @State private var unread: String?
+    @State private var screenState = AgentScreen<Waiting>.empty
     @State private var unanswered: String?
     @State private var loads: UInt64 = 0
     @State private var retryCount: UInt64 = 0
@@ -57,9 +42,11 @@ struct AgentView: View {
         let state = currentState()
         let availability = state.availability
         let reading = availability.screenReading(active: isActive && scenePhase == .active)
+        let unread = screenState.visibleError(for: availability)
         MoonList {
             if let machine = state.machine {
-                OfflineMachinesSection(machines: [machine], staleFooter: availability.staleFooter)
+                let footer = availability.staleFooter(hasScreen: screenState.hasContent)
+                OfflineMachinesSection(machines: [machine], staleFooter: footer)
             }
             AgentStatusHeader(agent: state.agent, machine: terminal.terminalID.machine)
             if availability.showsWaitingContent {
@@ -71,7 +58,8 @@ struct AgentView: View {
                         ErrorNotice(
                             unread,
                             retry: {
-                                self.unread = nil
+                                guard currentState().availability.canInteract else { return }
+                                screenState.beginLoad()
                                 retryCount += 1
                             })
                     }
@@ -95,7 +83,9 @@ struct AgentView: View {
             including: typing ? .all : .subviews
         )
         .safeAreaInset(edge: .bottom) {
-            if isActive, availability.showsWaitingContent, let waiting, acceptsWords(waiting) {
+            if isActive, availability.showsWaitingContent, let waiting = screenState.content,
+                acceptsWords(waiting)
+            {
                 AskComposer(
                     outbox: outbox, dictation: dictation, prompt: "Reply",
                     access: availability.composerAccess(busy: answering || outbox.locked),
@@ -130,6 +120,7 @@ struct AgentView: View {
             if current.clearsScreenState(after: previous) {
                 clearAgentState(invalidateLoads: !current.hasAgent)
             } else if previous.isReached, !current.isReached {
+                screenState = screenState.disconnected
                 confirmation = nil
             }
         }
@@ -161,7 +152,7 @@ struct AgentView: View {
     @ViewBuilder
     private func waitingSections(availability: AgentAvailability) -> some View {
         let disabled = !availability.canInteract || answering || outbox.locked
-        if let waiting {
+        if let waiting = screenState.content {
             if let said = lastMessage(of: waiting) {
                 Section("Last message") {
                     Text(LocalizedStringKey(said)).textSelection(.enabled)
@@ -202,8 +193,8 @@ struct AgentView: View {
                 .touchTarget()
             }
             .disabled(disabled)
-        } else if availability.isReached, unread == nil {
-            LabeledProgressView("Loading agent screen")
+        } else if let placeholder = screenState.placeholder(for: availability) {
+            AgentScreenPlaceholderView(placeholder: placeholder)
         }
     }
 
@@ -268,8 +259,7 @@ extension AgentView {
         if invalidateLoads {
             loads += 1
         }
-        waiting = nil
-        unread = nil
+        screenState = .empty
         unanswered = nil
         sentOn = nil
         confirmation = nil
@@ -277,8 +267,8 @@ extension AgentView {
         screenDisclosure = .automatic
         typing = false
         dictation.stop()
-        assert(waiting == nil)
-        assert(unread == nil)
+        assert(screenState.content == nil)
+        assert(screenState.error == nil)
         assert(unanswered == nil)
         assert(sentOn == nil)
         assert(confirmation == nil)
@@ -294,7 +284,9 @@ extension AgentView {
     }
 
     private func load(hapticOnError: Bool = false) async {
-        guard let targetAgent = currentState().availability.agentID else { return }
+        let initial = currentState().availability
+        guard initial.isReached, let targetAgent = initial.agentID else { return }
+        screenState.beginLoad()
         loads += 1
         let load = loads
         let read: Result<Waiting, Error>
@@ -316,12 +308,13 @@ extension AgentView {
                 typing = false
                 dictation.stop()
             }
-            waiting = read
-            unread = nil
+            screenState.finishLoad(read)
         case .failure(let error):
-            guard availability.isReached else { return }
-            unread = reason(error)
-            if hapticOnError, isVisible { sensory.fire(.error) }
+            if screenState.failLoad(reason(error), availability: availability),
+                hapticOnError, isVisible
+            {
+                sensory.fire(.error)
+            }
         }
     }
 
@@ -355,10 +348,10 @@ extension AgentView {
             let afterLoad = currentState().availability
             guard afterLoad.agentID == targetAgent else { return }
             if activeOutbox.outgoing.clears() {
-                sentOn = waiting?.at.shown
+                sentOn = screenState.content?.at.shown
             }
             if keyboard, isVisible, !answering, afterLoad.canInteract,
-                let waiting, acceptsWords(waiting)
+                let waiting = screenState.content, acceptsWords(waiting)
             {
                 typing = true
             }
