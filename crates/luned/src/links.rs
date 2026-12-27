@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -6,8 +6,8 @@ use std::io::{self, ErrorKind};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,10 @@ pub const PATIENCE: Duration =
 pub const WORKTREE_PATIENCE: Duration = Duration::from_secs(MAKING.as_secs() + 60);
 
 const WORKED_MAX: usize = 1024;
+
+const CLONE_PROBE_WORKERS_MAX: usize = 8;
+
+const _: () = assert!(CLONE_PROBE_WORKERS_MAX > 0);
 
 const ORIGIN: &str = "origin";
 
@@ -916,8 +920,121 @@ impl Looked {
     }
 }
 
-fn repository(dir: &Dir, link: &Link, ssh_host: impl FnMut(&str) -> Option<String>) -> Looked {
-    match remotes_in(dir) {
+#[derive(Default)]
+struct SshHosts {
+    known: Mutex<HashMap<String, Arc<OnceLock<Option<String>>>>>,
+}
+
+impl SshHosts {
+    fn resolve(&self, host: &str) -> Option<String> {
+        self.resolve_with(host, ssh_host)
+    }
+
+    fn resolve_with(
+        &self,
+        host: &str,
+        lookup: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        let slot = {
+            let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(known.entry(host.to_owned()).or_default())
+        };
+        slot.get_or_init(|| lookup(host)).clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GitCandidate<'a>(&'a Dir);
+
+impl<'a> GitCandidate<'a> {
+    fn dir(self) -> &'a Dir {
+        self.0
+    }
+}
+
+#[derive(Default)]
+struct GitAncestors {
+    known: HashMap<PathBuf, bool>,
+}
+
+impl GitAncestors {
+    fn candidate<'a>(&mut self, dir: &'a Dir) -> Option<GitCandidate<'a>> {
+        self.may_have_git(dir.as_path())
+            .then_some(GitCandidate(dir))
+    }
+
+    fn may_have_git(&mut self, dir: &Path) -> bool {
+        let resolved = match fs::canonicalize(dir) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        match fs::metadata(&resolved) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) | Err(_) => return true,
+        }
+        let mut walked = Vec::new();
+        let mut found = false;
+        for above in resolved.ancestors() {
+            if let Some(&known) = self.known.get(above) {
+                found = known;
+                break;
+            }
+            walked.push(above.to_path_buf());
+            if is_git_root(above) {
+                found = true;
+                break;
+            }
+        }
+        for above in walked {
+            self.known.insert(above, found);
+        }
+        found
+    }
+}
+
+fn path_may_exist(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
+fn is_git_root(folder: &Path) -> bool {
+    path_may_exist(&folder.join(GIT))
+        || (path_may_exist(&folder.join("HEAD"))
+            && (path_may_exist(&folder.join("config")) || path_may_exist(&folder.join("objects"))))
+}
+
+fn repository_with(
+    dir: &Dir,
+    link: &Link,
+    ancestors: &mut GitAncestors,
+    ssh_host: impl FnMut(&str) -> Option<String>,
+) -> Looked {
+    repository_of_remotes(dir, remotes_in_with(dir, ancestors), link, ssh_host)
+}
+
+fn repository_candidate(
+    candidate: GitCandidate<'_>,
+    link: &Link,
+    ssh_host: impl FnMut(&str) -> Option<String>,
+) -> Looked {
+    repository_of_remotes(
+        candidate.dir(),
+        remotes_in_candidate(candidate),
+        link,
+        ssh_host,
+    )
+}
+
+fn repository_of_remotes(
+    dir: &Dir,
+    remotes: Remotes,
+    link: &Link,
+    ssh_host: impl FnMut(&str) -> Option<String>,
+) -> Looked {
+    match remotes {
         Remotes::Listed(listed) => match remote(&listed, link, ssh_host) {
             Some(remote) => Looked::Of(
                 Repository {
@@ -1527,20 +1644,18 @@ fn ready(
 ) -> Result<Ready<usize>, Unready> {
     let looking = doings.doing(format!("looking for a clone of {}", link.repository()));
     let mut seen: HashMap<Dir, Looked> = HashMap::new();
-    let mut hosts: HashMap<String, Option<String>> = HashMap::new();
-    let mut repository_of = |dir: &Dir| {
-        let host_of = |host: &str| {
-            hosts
-                .entry(host.to_owned())
-                .or_insert_with(|| ssh_host(host))
-                .clone()
+    let hosts = SshHosts::default();
+    let mut ancestors = GitAncestors::default();
+    let found_session = {
+        let mut repository_of = |dir: &Dir| {
+            let looked = seen.entry(dir.clone()).or_insert_with(|| {
+                repository_with(dir, link, &mut ancestors, |host| hosts.resolve(host))
+            });
+            looked.repository().cloned()
         };
-        let looked = seen
-            .entry(dir.clone())
-            .or_insert_with(|| repository(dir, link, host_of));
-        looked.repository().cloned()
+        found(link, worked, &mut repository_of)
     };
-    let (repository, root) = match found(link, worked, &mut repository_of) {
+    let (repository, root) = match found_session {
         Some(Found::There(at)) => {
             looking.finished();
             kind_holds(link, doings)?;
@@ -1558,7 +1673,7 @@ fn ready(
             });
         }
         Some(Found::InClone(at, root)) => (worked[at].dir.clone(), root),
-        None => match clone(link, &mut repository_of)? {
+        None => match clone(link, &mut seen, &mut ancestors, &hosts)? {
             Some(cloned) => cloned,
             None => return Err(no_clone(link, &seen)),
         },
@@ -1875,29 +1990,78 @@ fn found(
     if let Some((at, _)) = there {
         return Some(Found::There(at));
     }
-    let in_clone = worked.iter().enumerate().filter_map(|(at, it)| {
-        let Repository {
+    found_in(worked, true, &mut repository_of)
+        .or_else(|| found_in(worked, false, &mut repository_of))
+}
+
+fn found_in(
+    worked: &[Worked],
+    here: bool,
+    repository_of: &mut impl FnMut(&Dir) -> Option<Repository>,
+) -> Option<Found> {
+    let mut best: Option<(usize, Dir)> = None;
+    for (at, it) in worked.iter().enumerate() {
+        if it.here != here {
+            continue;
+        }
+        if let Some(Repository {
             by,
             layout: Layout::Wt(root) | Layout::Git(root),
-        } = repository_of(&it.dir)?
-        else {
-            return None;
-        };
-        Some((!it.here, by, at, root))
-    });
-    let first = in_clone.min_by_key(|(away, by, at, _)| (*away, *by, *at));
-    first.map(|(_, _, at, root)| Found::InClone(at, root))
+        }) = repository_of(&it.dir)
+        {
+            match by {
+                Remote::Origin => return Some(Found::InClone(at, root)),
+                Remote::Other => {
+                    if best.is_none() {
+                        best = Some((at, root));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(at, root)| Found::InClone(at, root))
 }
 
 fn clone(
     link: &Link,
-    repository_of: impl FnMut(&Dir) -> Option<Repository>,
+    seen: &mut HashMap<Dir, Looked>,
+    ancestors: &mut GitAncestors,
+    hosts: &SshHosts,
 ) -> Result<Option<(Dir, Dir)>, String> {
     let repository = link.repository();
     let dirs = zoxide::visited().map_err(|why| {
         format!("no session works in {repository}, and lune cannot look for a clone: {why}")
     })?;
-    Ok(cloned(&dirs, repository_of).map(|(at, root)| (dirs[at].clone(), root)))
+    Ok(clone_from(&dirs, link, seen, ancestors, hosts))
+}
+
+fn clone_from(
+    dirs: &[Dir],
+    link: &Link,
+    seen: &mut HashMap<Dir, Looked>,
+    ancestors: &mut GitAncestors,
+    hosts: &SshHosts,
+) -> Option<(Dir, Dir)> {
+    let mut queued = HashSet::new();
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        if seen.contains_key(dir) || !queued.insert(dir) {
+            continue;
+        }
+        let Some(candidate) = ancestors.candidate(dir) else {
+            seen.insert(dir.clone(), Looked::NotOf);
+            continue;
+        };
+        candidates.push(candidate);
+    }
+    let Probed { winner, results } = probe_candidates(&candidates, |candidate| {
+        let looked = repository_candidate(*candidate, link, |host| hosts.resolve(host));
+        (looked.repository().cloned(), (candidate.dir(), looked))
+    });
+    for (dir, looked) in results {
+        seen.insert(dir.clone(), looked);
+    }
+    winner.map(|(slot, root)| (candidates[slot].dir().clone(), root))
 }
 
 fn no_clone(link: &Link, seen: &HashMap<Dir, Looked>) -> Unready {
@@ -1951,26 +2115,107 @@ fn no_clone(link: &Link, seen: &HashMap<Dir, Looked>) -> Unready {
     }
 }
 
+struct Probed<T> {
+    winner: Option<(usize, Dir)>,
+    results: Vec<T>,
+}
+
+struct WorkerProbe<T> {
+    best: Option<(Remote, usize, Dir)>,
+    results: Vec<T>,
+}
+
+#[cfg(test)]
 fn cloned(
     dirs: &[Dir],
-    mut repository_of: impl FnMut(&Dir) -> Option<Repository>,
+    repository_of: impl Fn(&Dir) -> Option<Repository> + Sync,
 ) -> Option<(usize, Dir)> {
-    let mut best: Option<(Remote, usize, Dir)> = None;
-    for (at, dir) in dirs.iter().enumerate() {
-        if let Some(Repository {
-            by,
-            layout: Layout::Wt(root) | Layout::Git(root),
-        }) = repository_of(dir)
-        {
-            if best.as_ref().is_none_or(|(was, _, _)| by < *was) {
-                best = Some((by, at, root));
-            }
-            if by == Remote::Origin {
-                break;
-            }
-        }
+    probe_candidates(dirs, |dir| (repository_of(dir), ())).winner
+}
+
+fn probe_candidates<C: Sync, T: Send>(
+    candidates: &[C],
+    probe: impl Fn(&C) -> (Option<Repository>, T) + Sync,
+) -> Probed<T> {
+    if candidates.is_empty() {
+        return Probed {
+            winner: None,
+            results: Vec::new(),
+        };
     }
-    best.map(|(_, at, root)| (at, root))
+    if candidates.len() == 1 {
+        let (found, extra) = probe(&candidates[0]);
+        let winner = match found {
+            Some(Repository {
+                layout: Layout::Wt(root) | Layout::Git(root),
+                ..
+            }) => Some((0, root)),
+            _ => None,
+        };
+        return Probed {
+            winner,
+            results: vec![extra],
+        };
+    }
+    let next = AtomicUsize::new(0);
+    let first_origin = AtomicUsize::new(usize::MAX);
+    let workers = candidates.len().min(CLONE_PROBE_WORKERS_MAX);
+    let outcomes: Vec<WorkerProbe<T>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut best: Option<(Remote, usize, Dir)> = None;
+                let mut results = Vec::new();
+                loop {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(candidate) = candidates.get(slot) else {
+                        break;
+                    };
+                    if slot >= first_origin.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (found, extra) = probe(candidate);
+                    results.push(extra);
+                    if let Some(Repository {
+                        by,
+                        layout: Layout::Wt(root) | Layout::Git(root),
+                    }) = found
+                    {
+                        match by {
+                            Remote::Origin => {
+                                first_origin.fetch_min(slot, Ordering::AcqRel);
+                            }
+                            Remote::Other => {}
+                        }
+                        if best
+                            .as_ref()
+                            .is_none_or(|(was_by, was_at, _)| (by, slot) < (*was_by, *was_at))
+                        {
+                            best = Some((by, slot, root));
+                        }
+                    }
+                }
+                WorkerProbe { best, results }
+            }));
+        }
+        handles.into_iter().map(joined).collect()
+    });
+    let mut best: Option<(Remote, usize, Dir)> = None;
+    let mut results = Vec::new();
+    for worker in outcomes {
+        if let Some((by, slot, root)) = worker.best
+            && best
+                .as_ref()
+                .is_none_or(|(was_by, was_at, _)| (by, slot) < (*was_by, *was_at))
+        {
+            best = Some((by, slot, root));
+        }
+        results.extend(worker.results);
+    }
+    Probed {
+        winner: best.map(|(_, slot, root)| (slot, root)),
+        results,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2000,8 +2245,24 @@ impl Remotes {
     }
 }
 
+const REMOTE_URL_KEYS: &str = r"^remote\..*\.url$";
+
 fn remotes_in(dir: &Dir) -> Remotes {
-    remote_keys_in(dir, r"^remote\..*\.url$")
+    remote_keys_in(dir, REMOTE_URL_KEYS)
+}
+
+fn remotes_in_with(dir: &Dir, ancestors: &mut GitAncestors) -> Remotes {
+    read_remotes_with(dir, ancestors, |mut git| {
+        git.args(["--get-regexp", REMOTE_URL_KEYS]);
+        Remotes::of(git.run(ANSWER))
+    })
+}
+
+fn remotes_in_candidate(candidate: GitCandidate<'_>) -> Remotes {
+    read_remotes_candidate(candidate, |mut git| {
+        git.args(["--get-regexp", REMOTE_URL_KEYS]);
+        Remotes::of(git.run(ANSWER))
+    })
 }
 
 pub(crate) fn remotes_gh_reads(dir: &Dir) -> Remotes {
@@ -2044,6 +2305,22 @@ fn answer_limit(deadline: Instant) -> Option<Duration> {
 }
 
 fn read_remotes(dir: &Dir, listed: impl Fn(Git) -> Remotes) -> Remotes {
+    read_remotes_with(dir, &mut GitAncestors::default(), listed)
+}
+
+fn read_remotes_with(
+    dir: &Dir,
+    ancestors: &mut GitAncestors,
+    listed: impl Fn(Git) -> Remotes,
+) -> Remotes {
+    let Some(candidate) = ancestors.candidate(dir) else {
+        return Remotes::Unlisted;
+    };
+    read_remotes_candidate(candidate, listed)
+}
+
+fn read_remotes_candidate(candidate: GitCandidate<'_>, listed: impl Fn(Git) -> Remotes) -> Remotes {
+    let dir = candidate.dir();
     match listed(Git::at(dir, "config")) {
         Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
             Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
@@ -5594,5 +5871,511 @@ mod tests {
             head_said(gone),
             Err("the repository of its head branch is gone".to_owned())
         );
+    }
+
+    #[test]
+    fn found_stops_at_first_local_origin_and_skips_away_sessions_when_local_matches() {
+        let mut probed = Vec::new();
+        let sessions = [
+            worked("/away-origin", None, false),
+            worked("/local-miss", None, true),
+            worked("/local-origin", None, true),
+            worked("/local-after", None, true),
+            worked("/away-after", None, false),
+        ];
+        let result = found(&link(), &sessions, |dir| {
+            probed.push(dir.as_str().to_owned());
+            match dir.as_str() {
+                "/away-origin" | "/local-origin" | "/local-after" => Some(by_wt(Remote::Origin)),
+                _ => None,
+            }
+        });
+        assert_eq!(result, Some(Found::InClone(2, root())));
+        assert_eq!(probed, ["/local-miss", "/local-origin"]);
+
+        let mut probed = Vec::new();
+        let local_other = [
+            worked("/away-origin", None, false),
+            worked("/local-other-first", None, true),
+            worked("/local-other-second", None, true),
+            worked("/away-after", None, false),
+        ];
+        let result = found(&link(), &local_other, |dir| {
+            probed.push(dir.as_str().to_owned());
+            match dir.as_str() {
+                "/away-origin" => Some(by_wt(Remote::Origin)),
+                "/local-other-first" | "/local-other-second" => Some(by_wt(Remote::Other)),
+                _ => None,
+            }
+        });
+        assert_eq!(result, Some(Found::InClone(1, root())));
+        assert_eq!(probed, ["/local-other-first", "/local-other-second"]);
+
+        let mut probed = Vec::new();
+        let away_only = [
+            worked("/local-miss", None, true),
+            worked("/away-other", None, false),
+            worked("/away-origin", None, false),
+            worked("/away-never-probed", None, false),
+        ];
+        let result = found(&link(), &away_only, |dir| {
+            probed.push(dir.as_str().to_owned());
+            match dir.as_str() {
+                "/away-other" => Some(by_wt(Remote::Other)),
+                "/away-origin" | "/away-never-probed" => Some(by_wt(Remote::Origin)),
+                _ => None,
+            }
+        });
+        assert_eq!(result, Some(Found::InClone(2, root())));
+        assert_eq!(probed, ["/local-miss", "/away-other", "/away-origin"]);
+    }
+
+    #[test]
+    fn filesystem_precheck_skips_git_for_non_git_and_missing_dirs_while_resolving_all_layouts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(scratch.path()).unwrap();
+        let plain = path.join("plain/nested/deep");
+        fs::create_dir_all(&plain).unwrap();
+        let sibling = path.join("plain/nested/sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let missing = path.join("does-not-exist");
+        let dangling = path.join("plain/dangling");
+        std::os::unix::fs::symlink(path.join("no-such-target"), &dangling).unwrap();
+
+        let mut ancestors = GitAncestors::default();
+        let spawns = AtomicUsize::new(0);
+        for candidate in [&plain, &sibling, &missing, &dangling] {
+            let dir = directory(candidate.to_str().unwrap());
+            let result = read_remotes_with(&dir, &mut ancestors, |_git| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Remotes::Listed("remote.origin.url git@github.com:o/n.git\n".to_owned())
+            });
+            assert_eq!(result, Remotes::Unlisted, "{}", candidate.display());
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        let regular_file = path.join("plain/regular-file");
+        fs::write(&regular_file, "not a directory").unwrap();
+        assert!(matches!(
+            remotes_in(&directory(regular_file.to_str().unwrap())),
+            Remotes::Unsaid(_)
+        ));
+        let under_file = regular_file.join("child");
+        assert!(matches!(
+            remotes_in(&directory(under_file.to_str().unwrap())),
+            Remotes::Unsaid(_)
+        ));
+
+        let url = "git@github.com:cashubtc/cdk.git";
+        let expected = format!("remote.origin.url {url}\n");
+
+        let standard = path.join("standard");
+        assert!(git(&path, &["init", "-q", "standard"]).is_some());
+        assert!(git(&standard, &["remote", "add", "origin", url]).is_some());
+        assert!(git(&standard, &["commit", "-q", "--allow-empty", "-m", "init"]).is_some());
+        let nested = standard.join("src/sub");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            remotes_in(&directory(standard.to_str().unwrap())),
+            Remotes::Listed(expected.clone())
+        );
+        assert_eq!(
+            remotes_in(&directory(nested.to_str().unwrap())),
+            Remotes::Listed(expected.clone())
+        );
+
+        let symlink_to_nested = path.join("plain/symlink-to-nested");
+        std::os::unix::fs::symlink(&nested, &symlink_to_nested).unwrap();
+        assert_eq!(
+            remotes_in(&directory(symlink_to_nested.to_str().unwrap())),
+            Remotes::Listed(expected.clone())
+        );
+
+        let linked = path.join("linked-wt");
+        assert!(
+            git(
+                &standard,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat",
+                    linked.to_str().unwrap()
+                ]
+            )
+            .is_some()
+        );
+        assert!(linked.join(GIT).is_file());
+        let linked_sub = linked.join("inner");
+        fs::create_dir_all(&linked_sub).unwrap();
+        assert_eq!(
+            remotes_in(&directory(linked.to_str().unwrap())),
+            Remotes::Listed(expected.clone())
+        );
+        assert_eq!(
+            remotes_in(&directory(linked_sub.to_str().unwrap())),
+            Remotes::Listed(expected.clone())
+        );
+
+        let bare = path.join("bare.git");
+        assert!(git(&path, &["init", "-q", "--bare", "bare.git"]).is_some());
+        assert!(git(&bare, &["remote", "add", "origin", url]).is_some());
+        assert_eq!(
+            remotes_in(&directory(bare.to_str().unwrap())),
+            Remotes::InBare(expected)
+        );
+
+        let bare_no_config = path.join("bare-no-config.git");
+        assert!(git(&path, &["init", "-q", "--bare", "bare-no-config.git"]).is_some());
+        fs::remove_file(bare_no_config.join("config")).unwrap();
+        let bare_no_config_dir = directory(bare_no_config.to_str().unwrap());
+        assert!(ancestors.candidate(&bare_no_config_dir).is_some());
+    }
+
+    #[test]
+    fn git_dir_env_does_not_leak_remotes_into_plain_dirs() {
+        const PROBE: &str = "LUNE_TEST_GIT_DIR_PRECHECK";
+        if let Some(plain) = env::var_os(PROBE) {
+            let dir = directory(plain.to_str().unwrap());
+            let spawns = AtomicUsize::new(0);
+            let mut ancestors = GitAncestors::default();
+            let result = read_remotes_with(&dir, &mut ancestors, |_git| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Remotes::Listed("remote.origin.url git@github.com:o/n.git\n".to_owned())
+            });
+            assert_eq!(spawns.load(Ordering::SeqCst), 0);
+            assert_eq!(result, Remotes::Unlisted);
+            assert_eq!(remotes_in(&dir), Remotes::Unlisted);
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let plain = scratch.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        let repo = scratch.path().join("repo");
+        assert!(git(scratch.path(), &["init", "-q", "repo"]).is_some());
+        assert!(
+            git(
+                &repo,
+                &["remote", "add", "origin", "git@github.com:cashubtc/cdk.git"]
+            )
+            .is_some()
+        );
+        let name = "links::tests::git_dir_env_does_not_leak_remotes_into_plain_dirs";
+        let ran = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(PROBE, &plain)
+            .env("GIT_DIR", repo.join(GIT))
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    #[test]
+    fn ssh_hosts_resolves_distinct_hosts_concurrently_and_deduplicates_same_host() {
+        let hosts = SshHosts::default();
+        let (a_in_tx, a_in_rx) = std::sync::mpsc::channel();
+        let (b_in_tx, b_in_rx) = std::sync::mpsc::channel();
+        let (first, second) = thread::scope(|scope| {
+            let hosts_ref = &hosts;
+            let one = scope.spawn(move || {
+                hosts_ref.resolve_with("host-a", |_| {
+                    a_in_tx.send(()).unwrap();
+                    let () = lune_waits::heard("host-b entered lookup concurrently", &b_in_rx);
+                    Some("github.com".to_owned())
+                })
+            });
+            let two = scope.spawn(move || {
+                hosts_ref.resolve_with("host-b", |_| {
+                    b_in_tx.send(()).unwrap();
+                    let () = lune_waits::heard("host-a entered lookup concurrently", &a_in_rx);
+                    Some("github.com".to_owned())
+                })
+            });
+            (joined(one), joined(two))
+        });
+        assert_eq!(first.as_deref(), Some("github.com"));
+        assert_eq!(second.as_deref(), Some("github.com"));
+
+        let calls = AtomicUsize::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (a, b) = thread::scope(|scope| {
+            let hosts_ref = &hosts;
+            let calls_ref = &calls;
+            let one = scope.spawn(move || {
+                hosts_ref.resolve_with("host-same", |_| {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    let () = lune_waits::heard("release host-same lookup", &release_rx);
+                    Some("github.com".to_owned())
+                })
+            });
+            let () = lune_waits::heard("first host-same lookup entered", &entered_rx);
+            let two = scope.spawn(move || {
+                second_tx.send(()).unwrap();
+                hosts_ref.resolve_with("host-same", |_| {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    Some("github.com".to_owned())
+                })
+            });
+            let () = lune_waits::heard("second host-same caller started", &second_rx);
+            release_tx.send(()).unwrap();
+            (joined(one), joined(two))
+        });
+        assert_eq!(a.as_deref(), Some("github.com"));
+        assert_eq!(b.as_deref(), Some("github.com"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn parallel_cloned_matches_serial_precedence_and_cancels_after_origin() {
+        let serial_cloned = |dirs: &[Dir], probe: &dyn Fn(&Dir) -> Option<Repository>| {
+            let mut best: Option<(Remote, usize, Dir)> = None;
+            for (at, dir) in dirs.iter().enumerate() {
+                if let Some(Repository {
+                    by,
+                    layout: Layout::Wt(root) | Layout::Git(root),
+                }) = probe(dir)
+                {
+                    if best.as_ref().is_none_or(|(was, _, _)| by < *was) {
+                        best = Some((by, at, root));
+                    }
+                    if by == Remote::Origin {
+                        break;
+                    }
+                }
+            }
+            best.map(|(_, at, root)| (at, root))
+        };
+
+        let dirs: Vec<Dir> = (0..32)
+            .map(|idx| directory(&format!("/repo/{idx}")))
+            .collect();
+
+        let origin_after_other_serial = |dir: &Dir| match dir.as_str() {
+            "/repo/2" => Some(by_wt(Remote::Other)),
+            "/repo/10" | "/repo/14" => Some(by_wt(Remote::Origin)),
+            _ => None,
+        };
+        let fourteen_done = AtomicBool::new(false);
+        let origin_after_other = |dir: &Dir| match dir.as_str() {
+            "/repo/2" => {
+                lune_waits::eventually("repo 14 probed before repo 2 finishes", || {
+                    fourteen_done.load(Ordering::Acquire).then_some(())
+                });
+                Some(by_wt(Remote::Other))
+            }
+            "/repo/10" => {
+                lune_waits::eventually("repo 14 probed before repo 10 finishes", || {
+                    fourteen_done.load(Ordering::Acquire).then_some(())
+                });
+                Some(by_wt(Remote::Origin))
+            }
+            "/repo/14" => {
+                fourteen_done.store(true, Ordering::Release);
+                Some(by_wt(Remote::Origin))
+            }
+            _ => None,
+        };
+        assert_eq!(
+            cloned(&dirs, origin_after_other),
+            serial_cloned(&dirs, &origin_after_other_serial)
+        );
+        assert_eq!(cloned(&dirs, origin_after_other_serial), Some((10, root())));
+
+        let only_other_serial = |dir: &Dir| match dir.as_str() {
+            "/repo/3" | "/repo/7" => Some(by_wt(Remote::Other)),
+            "/repo/1" => Some(BY_BARE_ELSEWHERE),
+            "/repo/5" => Some(BY_GIT),
+            _ => None,
+        };
+        let seven_done = AtomicBool::new(false);
+        let only_other = |dir: &Dir| match dir.as_str() {
+            "/repo/3" => {
+                lune_waits::eventually("repo 7 probed before repo 3 finishes", || {
+                    seven_done.load(Ordering::Acquire).then_some(())
+                });
+                Some(by_wt(Remote::Other))
+            }
+            "/repo/7" => {
+                seven_done.store(true, Ordering::Release);
+                Some(by_wt(Remote::Other))
+            }
+            "/repo/1" => Some(BY_BARE_ELSEWHERE),
+            "/repo/5" => Some(BY_GIT),
+            _ => None,
+        };
+        assert_eq!(
+            cloned(&dirs, only_other),
+            serial_cloned(&dirs, &only_other_serial)
+        );
+        assert_eq!(cloned(&dirs, only_other_serial), Some((3, root())));
+
+        let all_miss = |dir: &Dir| match dir.as_str() {
+            "/repo/1" => Some(BY_BARE_ELSEWHERE),
+            "/repo/4" => Some(UNSAID),
+            _ => None,
+        };
+        assert_eq!(cloned(&dirs, all_miss), None);
+
+        let many: Vec<Dir> = (0..200)
+            .map(|idx| directory(&format!("/many/{idx}")))
+            .collect();
+        let probed = AtomicUsize::new(0);
+        let origin_done = AtomicBool::new(false);
+        let winner = cloned(&many, |dir| {
+            probed.fetch_add(1, Ordering::SeqCst);
+            if dir.as_str() == "/many/0" {
+                origin_done.store(true, Ordering::Release);
+                Some(by_wt(Remote::Origin))
+            } else {
+                lune_waits::eventually("many 0 origin matched", || {
+                    origin_done.load(Ordering::Acquire).then_some(())
+                });
+                None
+            }
+        });
+        assert_eq!(winner, Some((0, root())));
+        assert!(
+            probed.load(Ordering::SeqCst) <= CLONE_PROBE_WORKERS_MAX * 2,
+            "expected queued probes after early origin match to be skipped, got {}",
+            probed.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn clone_from_deduplicates_seen_dirs_and_merges_no_clone_diagnostics() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(scratch.path()).unwrap();
+        let bare = path.join("cdk.git");
+        assert!(git(&path, &["init", "-q", "--bare", "cdk.git"]).is_some());
+        assert!(
+            git(
+                &bare,
+                &["remote", "add", "origin", "git@github.com:cashubtc/cdk.git"]
+            )
+            .is_some()
+        );
+        let bare_dir = directory(bare.to_str().unwrap());
+        let plain = path.join("plain");
+        fs::create_dir(&plain).unwrap();
+        let plain_dir = directory(plain.to_str().unwrap());
+        let seen_before = directory("/already-checked");
+
+        let mut seen = HashMap::new();
+        seen.insert(seen_before.clone(), Looked::NotOf);
+        let mut ancestors = GitAncestors::default();
+        let hosts = SshHosts::default();
+        let dirs = vec![
+            seen_before,
+            plain_dir.clone(),
+            bare_dir.clone(),
+            bare_dir.clone(),
+        ];
+
+        let winner = clone_from(&dirs, &link(), &mut seen, &mut ancestors, &hosts);
+        assert_eq!(winner, None);
+        assert_eq!(seen.get(&plain_dir), Some(&Looked::NotOf));
+        assert!(matches!(
+            no_clone(&link(), &seen),
+            Unready::Failed(message) if message.contains(bare_dir.as_str())
+        ));
+    }
+
+    #[test]
+    fn mixed_500_zoxide_fixture_avoids_non_git_spawns_and_finds_target_clone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(scratch.path()).unwrap();
+
+        let template = path.join("template");
+        assert!(git(&path, &["init", "-q", "template"]).is_some());
+        let template_git = template.join(GIT);
+
+        let mut dirs = Vec::with_capacity(500);
+        for idx in 0..350 {
+            let plain = path.join(format!("plain-{idx:03}"));
+            fs::create_dir(&plain).unwrap();
+            dirs.push(directory(plain.to_str().unwrap()));
+        }
+        for idx in 0..100 {
+            let missing = path.join(format!("missing-{idx:03}"));
+            dirs.push(directory(missing.to_str().unwrap()));
+        }
+        for idx in 0..49 {
+            let repo = path.join(format!("repo-{idx:02}"));
+            let git_dir = repo.join(GIT);
+            fs::create_dir_all(git_dir.join("objects")).unwrap();
+            fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+            fs::copy(template_git.join("HEAD"), git_dir.join("HEAD")).unwrap();
+            fs::write(
+                git_dir.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
+                     [remote \"origin\"]\n\turl = git@github.com:other/repo-{idx:02}.git\n"
+                ),
+            )
+            .unwrap();
+            dirs.push(directory(repo.to_str().unwrap()));
+        }
+        let target = path.join("target-cdk");
+        assert!(git(&path, &["init", "-q", "target-cdk"]).is_some());
+        assert!(
+            git(
+                &target,
+                &["remote", "add", "origin", "git@github.com:cashubtc/cdk.git"]
+            )
+            .is_some()
+        );
+        let target_dir = directory(target.to_str().unwrap());
+        dirs.push(target_dir.clone());
+        assert_eq!(dirs.len(), 500);
+
+        let precheck_non_git_spawns = AtomicUsize::new(0);
+        let mut check_ancestors = GitAncestors::default();
+        for dir in &dirs[..450] {
+            let result = read_remotes_with(dir, &mut check_ancestors, |_git| {
+                precheck_non_git_spawns.fetch_add(1, Ordering::Relaxed);
+                Remotes::Unlisted
+            });
+            assert_eq!(result, Remotes::Unlisted);
+        }
+        assert_eq!(
+            precheck_non_git_spawns.load(Ordering::Relaxed),
+            0,
+            "non-git and missing directories must spawn zero git processes"
+        );
+
+        let parallel_spawns = AtomicUsize::new(0);
+        let mut ancestors = GitAncestors::default();
+        let mut candidates = Vec::new();
+        for dir in &dirs {
+            if let Some(candidate) = ancestors.candidate(dir) {
+                candidates.push(candidate);
+            }
+        }
+        assert_eq!(candidates.len(), 50);
+        let Probed { winner: found, .. } = probe_candidates(&candidates, |candidate| {
+            let remotes = read_remotes_candidate(*candidate, |mut git| {
+                parallel_spawns.fetch_add(1, Ordering::Relaxed);
+                git.args(["--get-regexp", REMOTE_URL_KEYS]);
+                Remotes::of(git.run(ANSWER))
+            });
+            let looked = repository_of_remotes(candidate.dir(), remotes, &link(), ssh_host);
+            (looked.repository().cloned(), ())
+        });
+        assert_eq!(found, Some((49, target_dir.clone())));
+        assert_eq!(parallel_spawns.load(Ordering::Relaxed), 50);
+
+        let mut seen = HashMap::new();
+        let mut clone_ancestors = GitAncestors::default();
+        let hosts = SshHosts::default();
+        let cloned_winner = clone_from(&dirs, &link(), &mut seen, &mut clone_ancestors, &hosts);
+        assert_eq!(cloned_winner, Some((target_dir.clone(), target_dir)));
     }
 }
