@@ -20,6 +20,23 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalMode {
+    Raw,
+    HiddenLine,
+    EchoedLine,
+}
+
+impl TerminalMode {
+    const fn of(modes: Modes) -> TerminalMode {
+        match (modes.lines, modes.echo) {
+            (false, _) => Self::Raw,
+            (true, false) => Self::HiddenLine,
+            (true, true) => Self::EchoedLine,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProgramRole {
     Shell,
     Interactive,
@@ -97,6 +114,10 @@ pub struct Snapshot {
 
 #[must_use]
 pub fn of_terminal(snapshot: Snapshot, program: ProcessId, group: Group) -> Front {
+    #[cfg(target_os = "linux")]
+    let read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>> = Some(&process::sleeps);
+    #[cfg(target_os = "macos")]
+    let read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>> = None;
     of_terminal_with(
         snapshot.modes,
         snapshot.device,
@@ -104,8 +125,17 @@ pub fn of_terminal(snapshot: Snapshot, program: ProcessId, group: Group) -> Fron
         group,
         &tree,
         &modes_at,
-        &process::sleeps,
+        read_sleeps,
     )
+}
+
+fn known_without_walk(modes: Modes, shell: bool, has_sleeps: bool) -> Option<Front> {
+    match TerminalMode::of(modes) {
+        TerminalMode::Raw if shell => Some(Front::Asking),
+        TerminalMode::HiddenLine => Some(Front::Asking),
+        TerminalMode::EchoedLine if !has_sleeps => Some(Front::Working),
+        TerminalMode::Raw | TerminalMode::EchoedLine => None,
+    }
 }
 
 fn of_terminal_with(
@@ -115,11 +145,11 @@ fn of_terminal_with(
     group: Group,
     walk: &dyn Fn(ProcessId, pty::Device) -> ProcessTree,
     read_modes: &dyn Fn(pty::Device) -> Option<Modes>,
-    read_sleeps: &dyn Fn(ProcessId) -> String,
+    read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>>,
 ) -> Front {
     let shell = group.leader() == program;
-    if (!initial_modes.lines && shell) || (initial_modes.lines && !initial_modes.echo) {
-        return Front::Asking;
+    if let Some(known) = known_without_walk(initial_modes, shell, read_sleeps.is_some()) {
+        return known;
     }
     let mut processes = walk(program, initial_device);
     let front = processes.in_front(group);
@@ -137,10 +167,9 @@ fn of_terminal_with(
             return behind(modes, &[], read_sleeps);
         };
         if let Some(current_modes) = modes
-            && current_modes.lines
-            && !current_modes.echo
+            && let Some(known) = known_without_walk(current_modes, false, read_sleeps.is_some())
         {
-            return Front::Asking;
+            return known;
         }
         visited[hop] = terminal.device;
         processes = walk(child_pid, terminal.device);
@@ -164,7 +193,7 @@ fn of(
     modes: Modes,
     front: &[&Process],
     shell: bool,
-    read_sleeps: &dyn Fn(ProcessId) -> String,
+    read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>>,
 ) -> Front {
     match by_modes(modes, front, read_sleeps) {
         Front::Interactive if shell => Front::Asking,
@@ -172,31 +201,37 @@ fn of(
     }
 }
 
-fn by_modes(modes: Modes, front: &[&Process], read_sleeps: &dyn Fn(ProcessId) -> String) -> Front {
-    let Modes { lines, echo } = modes;
-    let reading = || {
-        front.iter().any(|process| {
-            if process.sleeps.is_empty() {
-                let sleeps = read_sleeps(process.pid);
-                READING.contains(&sleeps.as_str())
-            } else {
-                READING.contains(&process.sleeps.as_str())
-            }
-        })
+fn is_reading(
+    front: &[&Process],
+    read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>>,
+) -> bool {
+    let Some(read_sleeps) = read_sleeps else {
+        return false;
     };
-    if !lines {
-        Front::Interactive
-    } else if !echo || reading() {
-        Front::Asking
-    } else {
-        Front::Working
+    front.iter().any(|process| {
+        read_sleeps(process.pid)
+            .as_deref()
+            .is_some_and(|sleeps| READING.contains(&sleeps))
+    })
+}
+
+fn by_modes(
+    modes: Modes,
+    front: &[&Process],
+    read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>>,
+) -> Front {
+    match TerminalMode::of(modes) {
+        TerminalMode::Raw => Front::Interactive,
+        TerminalMode::HiddenLine => Front::Asking,
+        TerminalMode::EchoedLine if is_reading(front, read_sleeps) => Front::Asking,
+        TerminalMode::EchoedLine => Front::Working,
     }
 }
 
 fn behind(
     modes: Option<Modes>,
     front: &[&Process],
-    read_sleeps: &dyn Fn(ProcessId) -> String,
+    read_sleeps: Option<&dyn Fn(ProcessId) -> Option<String>>,
 ) -> Front {
     if let Some(modes) = modes {
         return by_modes(modes, front, read_sleeps);
@@ -239,7 +274,7 @@ fn tree_with(
     let mut seen = HashSet::from([first.pid]);
     let mut processes = vec![first];
     let mut next = 0;
-    while next < processes.len() {
+    while next < processes.len() && processes.len() < PROCESSES_MAX {
         let pid = processes[next].pid;
         let foreign_terminal = processes[next]
             .terminal
@@ -249,15 +284,15 @@ fn tree_with(
             continue;
         }
         for child in read_children(pid) {
-            if processes.len() == PROCESSES_MAX {
-                return ProcessTree::bounded(processes);
-            }
             if seen.contains(&child) {
                 continue;
             }
             if let Some(child) = read_process(child).filter(|child| child.parent == Some(pid)) {
                 seen.insert(child.pid);
                 processes.push(child);
+                if processes.len() == PROCESSES_MAX {
+                    return ProcessTree::bounded(processes);
+                }
             }
         }
     }
@@ -288,14 +323,13 @@ fn path_of(device: pty::Device) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn process(pid: u32, name: &str, sleeps: &str) -> Process {
+    fn process(pid: u32, name: &str) -> Process {
         let pid = ProcessId::new(pid).unwrap();
         Process {
             pid,
             parent: ProcessId::new(1),
             group: Group::of_process(pid),
             name: name.to_owned(),
-            sleeps: sleeps.to_owned(),
             stopped: false,
             terminal: None,
         }
@@ -314,59 +348,69 @@ mod tests {
         echo: false,
     };
 
-    fn no_sleeps(_pid: ProcessId) -> String {
-        String::new()
-    }
+    const NO_SLEEPS: Option<&dyn Fn(ProcessId) -> Option<String>> = None;
 
     #[test]
     fn the_modes_and_a_read_say_what_the_command_does() {
-        let sleeping = process(2, "sleep", "hrtimer_nanosleep");
-        let reading = process(3, "python3", "n_tty_read");
-        let socket = process(4, "curl", "wait_woken");
+        let sleeping = process(2, "sleep");
+        let reading = process(3, "python3");
+        let socket = process(4, "curl");
+        let sleeps = |target: ProcessId| match target.get() {
+            2 => Some("hrtimer_nanosleep".to_owned()),
+            3 => Some("n_tty_read".to_owned()),
+            4 => Some("wait_woken".to_owned()),
+            _ => None,
+        };
         assert_eq!(
-            of(KEYS, &[&sleeping], false, &no_sleeps),
+            of(KEYS, &[&sleeping], false, Some(&sleeps)),
             Front::Interactive
         );
-        assert_eq!(of(HIDDEN, &[&sleeping], false, &no_sleeps), Front::Asking);
-        assert_eq!(of(LINES, &[&sleeping], false, &no_sleeps), Front::Working);
         assert_eq!(
-            of(LINES, &[&sleeping, &reading], false, &no_sleeps),
+            of(HIDDEN, &[&sleeping], false, Some(&sleeps)),
             Front::Asking
         );
-        assert_eq!(of(LINES, &[&socket], false, &no_sleeps), Front::Asking);
+        assert_eq!(
+            of(LINES, &[&sleeping], false, Some(&sleeps)),
+            Front::Working
+        );
+        assert_eq!(
+            of(LINES, &[&sleeping, &reading], false, Some(&sleeps)),
+            Front::Asking
+        );
+        assert_eq!(of(LINES, &[&socket], false, Some(&sleeps)), Front::Asking);
     }
 
     #[test]
     fn the_shell_in_front_a_key_at_a_time_asks() {
-        let fish = process(2, "fish", "");
-        assert_eq!(of(KEYS, &[&fish], true, &no_sleeps), Front::Asking);
-        assert_eq!(of(LINES, &[&fish], true, &no_sleeps), Front::Working);
+        let fish = process(2, "fish");
+        assert_eq!(of(KEYS, &[&fish], true, NO_SLEEPS), Front::Asking);
+        assert_eq!(of(LINES, &[&fish], true, NO_SLEEPS), Front::Working);
     }
 
     #[test]
     fn behind_a_relay_a_root_terminal_goes_by_the_program_s_name() {
-        let vim = process(2, "vim", "");
-        let make = process(3, "make", "");
-        let bash = process(4, "bash", "");
-        let zsh = process(5, "zsh", "");
-        let nix = process(6, "nix", "");
-        let rg = process(7, "rg", "");
-        let ssh = process(8, "ssh", "");
-        assert_eq!(behind(None, &[], &no_sleeps), Front::Working);
-        assert_eq!(behind(None, &[&vim], &no_sleeps), Front::Interactive);
-        assert_eq!(behind(None, &[&vim, &rg], &no_sleeps), Front::Interactive);
-        assert_eq!(behind(None, &[&make], &no_sleeps), Front::Working);
-        assert_eq!(behind(None, &[&bash], &no_sleeps), Front::Interactive);
-        assert_eq!(behind(None, &[&bash, &zsh], &no_sleeps), Front::Interactive);
-        assert_eq!(behind(None, &[&bash, &nix], &no_sleeps), Front::Working);
+        let vim = process(2, "vim");
+        let make = process(3, "make");
+        let bash = process(4, "bash");
+        let zsh = process(5, "zsh");
+        let nix = process(6, "nix");
+        let rg = process(7, "rg");
+        let ssh = process(8, "ssh");
+        assert_eq!(behind(None, &[], NO_SLEEPS), Front::Working);
+        assert_eq!(behind(None, &[&vim], NO_SLEEPS), Front::Interactive);
+        assert_eq!(behind(None, &[&vim, &rg], NO_SLEEPS), Front::Interactive);
+        assert_eq!(behind(None, &[&make], NO_SLEEPS), Front::Working);
+        assert_eq!(behind(None, &[&bash], NO_SLEEPS), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &zsh], NO_SLEEPS), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &nix], NO_SLEEPS), Front::Working);
         assert_eq!(
-            behind(None, &[&bash, &nix, &zsh], &no_sleeps),
+            behind(None, &[&bash, &nix, &zsh], NO_SLEEPS),
             Front::Working
         );
-        assert_eq!(behind(None, &[&bash, &vim], &no_sleeps), Front::Interactive);
-        assert_eq!(behind(None, &[&bash, &ssh], &no_sleeps), Front::Interactive);
-        assert_eq!(behind(Some(HIDDEN), &[&make], &no_sleeps), Front::Asking);
-        assert_eq!(behind(Some(KEYS), &[&make], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &vim], NO_SLEEPS), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &ssh], NO_SLEEPS), Front::Interactive);
+        assert_eq!(behind(Some(HIDDEN), &[&make], NO_SLEEPS), Front::Asking);
+        assert_eq!(behind(Some(KEYS), &[&make], NO_SLEEPS), Front::Interactive);
     }
 
     fn pid(raw: u32) -> ProcessId {
@@ -393,7 +437,6 @@ mod tests {
             parent: ProcessId::new(parent),
             group: group(raw_group),
             name: name.to_owned(),
-            sleeps: String::new(),
             stopped: false,
             terminal,
         }
@@ -440,7 +483,7 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&working_tree, root, current),
                 &|_| None,
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Working
         );
@@ -459,7 +502,7 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&interactive_shell, root, current),
                 &|_| None,
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Interactive
         );
@@ -499,7 +542,7 @@ mod tests {
                 group(110),
                 &|root, current| subtree(&nested_working, root, current),
                 &|seen| (seen == middle).then_some(KEYS),
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Working
         );
@@ -520,7 +563,7 @@ mod tests {
                 group(110),
                 &|root, current| subtree(&nested_interactive, root, current),
                 &|_| None,
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Interactive
         );
@@ -562,7 +605,7 @@ mod tests {
                     mode_reads.set(mode_reads.get() + 1);
                     None
                 },
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Working
         );
@@ -595,7 +638,7 @@ mod tests {
                         mode_reads.set(mode_reads.get() + 1);
                         None
                     },
-                    &no_sleeps,
+                    NO_SLEEPS,
                 ),
                 Front::Interactive
             );
@@ -640,7 +683,7 @@ mod tests {
                     mode_reads.set(mode_reads.get() + 1);
                     None
                 },
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Working
         );
@@ -673,7 +716,7 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&tree, root, current),
                 &|_| None,
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Working
         );
@@ -685,7 +728,7 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&tree, root, current),
                 &|_| Some(HIDDEN),
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Asking
         );
@@ -718,7 +761,7 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&editor_with_terminal, root, current),
                 &|_| None,
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Interactive
         );
@@ -738,7 +781,7 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&shell_with_background_relay, root, current),
                 &|_| None,
-                &no_sleeps,
+                NO_SLEEPS,
             ),
             Front::Interactive
         );
@@ -751,6 +794,10 @@ mod tests {
         let outer = device(100);
         let walks = Cell::new(0usize);
         let sleeps_reads = Cell::new(0usize);
+        let count_sleeps = |_: ProcessId| {
+            sleeps_reads.set(sleeps_reads.get() + 1);
+            None
+        };
 
         assert_eq!(
             of_terminal_with(
@@ -763,10 +810,7 @@ mod tests {
                     ProcessTree::bounded(Vec::new())
                 },
                 &|_| None,
-                &|_| {
-                    sleeps_reads.set(sleeps_reads.get() + 1);
-                    String::new()
-                },
+                Some(&count_sleeps),
             ),
             Front::Asking
         );
@@ -784,14 +828,70 @@ mod tests {
                     ProcessTree::bounded(Vec::new())
                 },
                 &|_| None,
-                &|_| {
-                    sleeps_reads.set(sleeps_reads.get() + 1);
-                    String::new()
-                },
+                Some(&count_sleeps),
             ),
             Front::Asking
         );
         assert_eq!(walks.get(), 0);
+        assert_eq!(sleeps_reads.get(), 0);
+
+        assert_eq!(
+            of_terminal_with(
+                LINES,
+                outer,
+                pid(100),
+                group(200),
+                &|_, _| {
+                    walks.set(walks.get() + 1);
+                    ProcessTree::bounded(Vec::new())
+                },
+                &|_| None,
+                NO_SLEEPS,
+            ),
+            Front::Working
+        );
+        assert_eq!(walks.get(), 0);
+
+        let inner = device(200);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(200)),
+        });
+        let inner_terminal = Some(Terminal {
+            device: inner,
+            front: Some(group(202)),
+        });
+        let relayed = vec![
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 201, "sudo", inner_terminal),
+        ];
+        for (inner_modes, sleeps, expected) in [
+            (
+                HIDDEN,
+                Some(&count_sleeps as &dyn Fn(ProcessId) -> Option<String>),
+                Front::Asking,
+            ),
+            (LINES, NO_SLEEPS, Front::Working),
+        ] {
+            walks.set(0);
+            assert_eq!(
+                of_terminal_with(
+                    KEYS,
+                    outer,
+                    pid(100),
+                    group(200),
+                    &|root, current| {
+                        walks.set(walks.get() + 1);
+                        subtree(&relayed, root, current)
+                    },
+                    &|_| Some(inner_modes),
+                    sleeps,
+                ),
+                expected
+            );
+            assert_eq!(walks.get(), 1);
+        }
         assert_eq!(sleeps_reads.get(), 0);
     }
 
@@ -813,6 +913,10 @@ mod tests {
         ];
 
         let queried = RefCell::new(Vec::new());
+        let always_reading = |target: ProcessId| {
+            queried.borrow_mut().push(target);
+            Some("n_tty_read".to_owned())
+        };
         assert_eq!(
             of_terminal_with(
                 KEYS,
@@ -821,15 +925,20 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&processes, root, current),
                 &|_| None,
-                &|target| {
-                    queried.borrow_mut().push(target);
-                    "n_tty_read".to_owned()
-                },
+                Some(&always_reading),
             ),
             Front::Interactive
         );
         assert!(queried.borrow().is_empty());
 
+        let python_reading = |target: ProcessId| {
+            queried.borrow_mut().push(target);
+            if target == pid(201) {
+                Some("n_tty_read".to_owned())
+            } else {
+                Some("hrtimer_nanosleep".to_owned())
+            }
+        };
         assert_eq!(
             of_terminal_with(
                 LINES,
@@ -838,20 +947,17 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&processes, root, current),
                 &|_| None,
-                &|target| {
-                    queried.borrow_mut().push(target);
-                    if target == pid(201) {
-                        "n_tty_read".to_owned()
-                    } else {
-                        "hrtimer_nanosleep".to_owned()
-                    }
-                },
+                Some(&python_reading),
             ),
             Front::Asking
         );
         assert_eq!(*queried.borrow(), vec![pid(200), pid(201)]);
 
         queried.borrow_mut().clear();
+        let all_sleeping = |target: ProcessId| {
+            queried.borrow_mut().push(target);
+            Some("hrtimer_nanosleep".to_owned())
+        };
         assert_eq!(
             of_terminal_with(
                 LINES,
@@ -860,14 +966,46 @@ mod tests {
                 group(200),
                 &|root, current| subtree(&processes, root, current),
                 &|_| None,
-                &|target| {
-                    queried.borrow_mut().push(target);
-                    "hrtimer_nanosleep".to_owned()
-                },
+                Some(&all_sleeping),
             ),
             Front::Working
         );
         assert_eq!(*queried.borrow(), vec![pid(200), pid(201), pid(202)]);
+    }
+
+    #[test]
+    fn tree_stops_querying_children_once_processes_max_is_reached() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        let outer = device(100);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(100)),
+        });
+        let total = PROCESSES_MAX + 64;
+        let mut by_pid = HashMap::with_capacity(total);
+        let mut by_parent: HashMap<ProcessId, Vec<ProcessId>> = HashMap::new();
+        by_pid.insert(pid(100), node(100, 1, 100, "fish", outer_terminal));
+        for raw in 101..u32::try_from(100 + total).unwrap() {
+            let parent_raw = 100 + (raw - 101) / 4;
+            let p = node(raw, parent_raw, 200, "worker", outer_terminal);
+            by_parent.entry(pid(parent_raw)).or_default().push(p.pid);
+            by_pid.insert(p.pid, p);
+        }
+
+        let children_calls = Cell::new(0usize);
+        let walked = tree_with(
+            pid(100),
+            outer,
+            &|target| by_pid.get(&target).cloned(),
+            &|parent| {
+                children_calls.set(children_calls.get() + 1);
+                by_parent.get(&parent).cloned().unwrap_or_default()
+            },
+        );
+        assert_eq!(walked.0.len(), PROCESSES_MAX);
+        assert_eq!(children_calls.get(), (PROCESSES_MAX - 1).div_ceil(4));
     }
 
     #[test]
@@ -942,8 +1080,22 @@ mod tests {
     #[ignore = "benchmark; run with --ignored --nocapture"]
     fn benchmark_front_detection_synthetic_and_live() {
         use std::collections::HashMap;
-        use std::process::Command;
-        use std::time::{Duration, Instant};
+        use std::process::Child;
+
+        use lune_waits::Began;
+
+        use crate::asked::{AbsoluteCwd, Size, SpawnSpec};
+        use crate::pty::Pty;
+
+        struct ChildGroup(Child);
+
+        impl Drop for ChildGroup {
+            fn drop(&mut self) {
+                let leader = rustix::process::Pid::from_child(&self.0);
+                let _ = rustix::process::kill_process_group(leader, rustix::process::Signal::KILL);
+                let _ = self.0.wait();
+            }
+        }
 
         let outer = device(100);
         let outer_terminal = Some(Terminal {
@@ -961,7 +1113,7 @@ mod tests {
         }
 
         let synthetic_iters = 500usize;
-        let t_syn = Instant::now();
+        let t_syn = Began::now();
         let mut total_nodes = 0usize;
         for _ in 0..synthetic_iters {
             let walked = tree_with(
@@ -972,49 +1124,46 @@ mod tests {
             );
             total_nodes += walked.0.len();
         }
-        let syn_us = t_syn.elapsed().as_micros();
+        let syn_lasted = t_syn.lasted();
         assert_eq!(total_nodes, synthetic_iters * PROCESSES_MAX);
-        eprintln!(
-            "synthetic_512: {synthetic_iters} walks in {syn_us}us ({}us/walk)",
-            syn_us / u128::try_from(synthetic_iters).unwrap()
-        );
+        eprintln!("synthetic_512: {synthetic_iters} walks in {syn_lasted:?}");
 
-        let mut child = Command::new("sh")
-            .args(["-c", "for i in $(seq 1 30); do sleep 30 & done; wait"])
-            .spawn()
-            .expect("sh starts");
-        std::thread::sleep(Duration::from_millis(250));
+        let pty = Pty::opened(Size::new(80, 24).unwrap()).expect("pty opens");
+        let spec = SpawnSpec {
+            cwd: AbsoluteCwd::of_path("/".to_owned()).unwrap(),
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "for i in $(seq 1 30); do sleep 30 & done; wait".to_owned(),
+            ],
+        };
+        let child = ChildGroup(pty.spawned(&spec, &[]).expect("sh starts").child());
+        let root = pid(child.0.id());
+        let live_device = pty.device();
+        lune_waits::eventually("30 children spawn", || {
+            (tree(root, live_device).0.len() >= 31).then_some(())
+        });
 
-        let root = pid(child.id());
         let shell_group = Group::of_process(root);
-        let other_group = group(child.id() + 1);
+        let other_group = group(if root.get() == 1 { 2 } else { 1 });
         let live_iters = 100usize;
         for (label, modes, target_group) in [
             ("raw_shell", KEYS, shell_group),
             ("hidden_echo", HIDDEN, other_group),
             ("raw_tui", KEYS, other_group),
-            ("canon_echo", LINES, other_group),
+            ("canon_echo", LINES, shell_group),
         ] {
             let snap = Snapshot {
                 modes,
-                device: outer,
+                device: live_device,
             };
-            let t_live = Instant::now();
+            let t_live = Began::now();
             let mut last = Front::Working;
             for _ in 0..live_iters {
                 last = of_terminal(snap, root, target_group);
             }
-            let live_us = t_live.elapsed().as_micros();
-            eprintln!(
-                "live_30_{label}: {live_iters} calls in {live_us}us ({}us/call) -> {last:?}",
-                live_us / u128::try_from(live_iters).unwrap()
-            );
+            let live_lasted = t_live.lasted();
+            eprintln!("live_30_{label}: {live_iters} calls in {live_lasted:?} -> {last:?}");
         }
-
-        let _ = Command::new("pkill")
-            .args(["-P", &child.id().to_string()])
-            .status();
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }

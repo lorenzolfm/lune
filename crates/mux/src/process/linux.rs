@@ -17,14 +17,10 @@ pub fn process(pid: ProcessId) -> Option<Process> {
     Some(read)
 }
 
-pub fn sleeps(pid: ProcessId) -> String {
-    let sleeps = fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+pub fn sleeps(pid: ProcessId) -> Option<String> {
+    let sleeps = fs::read_to_string(format!("/proc/{pid}/wchan")).ok()?;
     let trimmed = sleeps.trim();
-    if trimmed == "0" {
-        String::new()
-    } else {
-        trimmed.to_owned()
-    }
+    (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
 }
 
 fn stat_of(stat: &[u8]) -> Option<Process> {
@@ -54,7 +50,6 @@ fn stat_of(stat: &[u8]) -> Option<Process> {
         parent,
         group,
         name,
-        sleeps: String::new(),
         stopped: state == "T",
         terminal,
     })
