@@ -49,8 +49,8 @@ use crate::attached::{
 };
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
-use crate::dashboard::{self, Board, DashboardAction, DashboardPane, NeedTarget};
-use crate::file_view::{self, FileAction, FilePane};
+use crate::dashboard::{self, AutomationTarget, Board, DashboardAction, DashboardPane, NeedTarget};
+use crate::file_view::{self, FileAction, FileCommand, FilePane};
 use crate::flow_board::{self, BoardAction, BoardPane, BoardTab};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
@@ -3869,8 +3869,18 @@ impl Viewed {
         if let Some(pane) = self.layout.findings.get(&view) {
             return ActivePane::Findings(pane.findings_context());
         }
+        if let Some(pane) = self.layout.files.get(&view) {
+            return if pane.is_capturing_keys() {
+                ActivePane::Plain
+            } else {
+                ActivePane::File(pane.pane_context())
+            };
+        }
         if self.dashboard_need().is_some() {
             return ActivePane::DashboardNeed;
+        }
+        if self.dashboard_automation().is_some() {
+            return ActivePane::DashboardAutomation;
         }
         self.scrollback_context()
             .map_or(ActivePane::Plain, ActivePane::Scrollback)
@@ -3880,6 +3890,23 @@ impl Viewed {
     pub fn dashboard_need(&self) -> Option<&NeedTarget> {
         let view = self.layout.focused()?;
         self.layout.dashboards.get(&view)?.chosen_need()
+    }
+
+    #[must_use]
+    pub fn dashboard_automation(&self) -> Option<&AutomationTarget> {
+        let view = self.layout.focused()?;
+        self.layout.dashboards.get(&view)?.chosen_automation()
+    }
+
+    #[must_use]
+    pub fn file_command(&mut self, command: FileCommand) -> FileAction {
+        let Some(view) = self.layout.focused() else {
+            return FileAction::None;
+        };
+        self.layout
+            .files
+            .get_mut(&view)
+            .map_or(FileAction::None, |pane| pane.run_command(command))
     }
 
     fn scrollback_context(&self) -> Option<ScrollbackContext> {

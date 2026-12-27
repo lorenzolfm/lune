@@ -472,10 +472,17 @@ impl Nav {
         }
     }
 
-    fn chosen_need(&self) -> Option<&NeedTarget> {
+    pub(crate) fn chosen_need(&self) -> Option<&NeedTarget> {
         match self.still_offered()? {
             Offered::Need(target) => Some(target),
             Offered::Automation(_) => None,
+        }
+    }
+
+    pub(crate) fn chosen_automation(&self) -> Option<&AutomationTarget> {
+        match self.still_offered()? {
+            Offered::Automation(target) => Some(target),
+            Offered::Need(_) => None,
         }
     }
 }
@@ -635,8 +642,20 @@ impl DashboardPane {
 
     #[must_use]
     pub fn chosen_need(&self) -> Option<&NeedTarget> {
+        if self.overlay.is_some() {
+            return None;
+        }
         self.loaded.as_ref()?;
         self.nav.chosen_need()
+    }
+
+    #[must_use]
+    pub fn chosen_automation(&self) -> Option<&AutomationTarget> {
+        if self.overlay.is_some() {
+            return None;
+        }
+        self.loaded.as_ref()?;
+        self.nav.chosen_automation()
     }
 
     #[must_use]

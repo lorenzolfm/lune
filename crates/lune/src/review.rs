@@ -1475,7 +1475,7 @@ impl ReviewPane {
         shortcuts: SingleKeyShortcuts,
     ) -> ReviewAction {
         if let Some(local) = &mut self.local_editor {
-            return match local.key(key, &mut self.local_comments, has_capacity) {
+            return match local.key(key, &mut self.local_comments, has_capacity, shortcuts) {
                 CommentOutcome::Continue => ReviewAction::None,
                 CommentOutcome::Cancel => {
                     self.local_editor = None;
@@ -2517,7 +2517,7 @@ impl ReviewPane {
         };
 
         let editor_cursor = if let Some(local) = &mut self.local_editor {
-            local.draw(buffer, area)
+            local.draw(buffer, area, shortcuts)
         } else if let FindingsState::Loaded(state) = &mut self.findings
             && let Some(editor) = &mut state.editor
         {
@@ -7498,7 +7498,7 @@ diff --git a/src/sample.rs b/src/sample.rs
             ReviewAction::None
         );
         let _ = pane.key_with_capacity(
-            &KeyEvent::from(KeyCode::Char('d')),
+            &KeyEvent::from(KeyCode::Delete),
             true,
             SingleKeyShortcuts::Disabled,
         );

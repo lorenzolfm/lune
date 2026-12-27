@@ -3159,6 +3159,9 @@ pub enum Asked {
     DashboardResolveNeed,
     ResolveNeed(crate::dashboard::NeedTarget),
     RefreshInbox,
+    DashboardToggleAutomationPause,
+    DashboardRunAutomationNow,
+    FileCommand(crate::file_view::FileCommand),
     ScrollbackCommand(ScrollbackCommand),
     DiffPanel {
         on: Machine,
@@ -10290,7 +10293,8 @@ impl SidebarState {
         {
             return Asked::Nothing;
         }
-        self.drive_open_interactive(wall, |menu| menu.key(key))
+        let shortcuts = self.single_key_shortcuts;
+        self.drive_open_interactive(wall, |menu| menu.key(key, shortcuts))
     }
 
     fn chord_key(
@@ -12017,6 +12021,7 @@ impl SidebarState {
                 }
                 self.key_from(&KeyEvent::from(KeyCode::Enter), now, Came::Typed)
             }
+            Choice::FlowHarness(harness) => self.pick_flow_harness(harness, now.system),
         }
     }
 
@@ -12036,6 +12041,11 @@ impl SidebarState {
     fn pick(&mut self, name: &Name, wall: SystemTime) -> Asked {
         self.unpend();
         self.drive_open_interactive(wall, |menu| menu.pick(name))
+    }
+
+    fn pick_flow_harness(&mut self, harness: FlowHarness, wall: SystemTime) -> Asked {
+        self.unpend();
+        self.drive_open_interactive(wall, |menu| menu.pick_flow_harness(harness))
     }
 
     fn scroll_menu(&mut self, menu: MenuId, by: isize) -> bool {
@@ -12262,6 +12272,9 @@ impl SidebarState {
             Done::ReviewDiffCommand(command) => Asked::ReviewDiffCommand(command),
             Done::DiffPanelCommand(command) => Asked::DiffPanelCommand(command),
             Done::DashboardResolveNeed => Asked::DashboardResolveNeed,
+            Done::DashboardToggleAutomationPause => Asked::DashboardToggleAutomationPause,
+            Done::DashboardRunAutomationNow => Asked::DashboardRunAutomationNow,
+            Done::FileCommand(command) => Asked::FileCommand(command),
             Done::ScrollbackCommand(command) => Asked::ScrollbackCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::SourceControl {
@@ -14543,7 +14556,8 @@ impl SidebarState {
         let mut text_cursor = None;
         let spotted = match self.bottom() {
             Bottom::Menu(menu) => {
-                let (lines, spots, spinner, cursor) = menu.lines(width, room, spinner_frame);
+                let (lines, spots, spinner, cursor) =
+                    menu.lines(width, room, spinner_frame, self.single_key_shortcuts);
                 let added = notes.extend_bottom(lines, spinner, width);
                 text_cursor = cursor
                     .filter(|(line, _)| *line < added)
