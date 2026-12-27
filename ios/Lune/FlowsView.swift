@@ -42,6 +42,33 @@ enum OvernightQueueRefresh: Equatable {
     }
 }
 
+enum FlowsEmptyState: Equatable {
+    case none
+    case loadingOvernight
+    case noRecentFlows
+    case incomplete
+
+    init(
+        hasVisibleFlows: Bool,
+        hasOvernight: Bool,
+        hasOvernightFailures: Bool,
+        isLoadingOvernight: Bool,
+        hasAwayMachines: Bool
+    ) {
+        guard !hasVisibleFlows, !hasOvernight, !hasOvernightFailures else {
+            self = .none
+            return
+        }
+        if isLoadingOvernight {
+            self = .loadingOvernight
+        } else if hasAwayMachines {
+            self = .incomplete
+        } else {
+            self = .noRecentFlows
+        }
+    }
+}
+
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
@@ -72,6 +99,13 @@ struct FlowsView: View {
             let hasStaleOvernight = overnight.contains { entry in
                 away.contains { $0.name == entry.machine }
             }
+            let emptyState = FlowsEmptyState(
+                hasVisibleFlows: !visible.isEmpty,
+                hasOvernight: !overnight.isEmpty,
+                hasOvernightFailures: !overnightFailures.isEmpty,
+                isLoadingOvernight: !overnightCoordinator.loading.isEmpty,
+                hasAwayMachines: !away.isEmpty
+            )
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
@@ -79,22 +113,29 @@ struct FlowsView: View {
                         hasStaleFlows: hasStaleFlows,
                         hasStaleOvernight: hasStaleOvernight)
                 )
-                if visible.isEmpty && overnight.isEmpty && overnightFailures.isEmpty {
+                switch emptyState {
+                case .none:
+                    EmptyView()
+                case .loadingOvernight:
+                    Section {
+                        LabeledProgressView("Loading overnight queue")
+                    }
+                case .noRecentFlows:
                     Section {
                         ContentUnavailableView {
-                            if away.isEmpty {
-                                Label("No recent flows", systemImage: "arrow.triangle.branch")
-                            } else {
-                                Label(
-                                    "Flow status incomplete",
-                                    systemImage: "wifi.exclamationmark")
-                            }
+                            Label("No recent flows", systemImage: "arrow.triangle.branch")
                         } description: {
-                            if away.isEmpty {
-                                Text("Start a flow from a worktree in Work.")
-                            } else {
-                                Text("Active flows will appear here when machines reconnect.")
-                            }
+                            Text("Start a flow from a worktree in Work.")
+                        }
+                    }
+                case .incomplete:
+                    Section {
+                        ContentUnavailableView {
+                            Label(
+                                "Flow status incomplete",
+                                systemImage: "wifi.exclamationmark")
+                        } description: {
+                            Text("Active flows will appear here when machines reconnect.")
                         }
                     }
                 }
