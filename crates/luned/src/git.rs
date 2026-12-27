@@ -12860,18 +12860,6 @@ mod tests {
         assert!(follow.waiting.is_empty(), "nothing waits on a nudge");
     }
 
-    fn land_until_quiet(
-        follow: &mut super::Follow,
-        core: &mpsc::SyncSender<crate::core::Command>,
-        quiet: &mpsc::Receiver<()>,
-    ) {
-        lune_waits::eventually("no git status is due before the next sweep", || {
-            assert!(follow.land(core));
-            let blocked = follow.dispatch(quiet, Duration::from_hours(1)).unwrap();
-            (blocked.is_empty() && follow.flights.is_empty()).then_some(())
-        });
-    }
-
     #[test]
     fn a_nudge_while_a_status_is_in_flight_reads_the_worktree_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -12888,7 +12876,7 @@ mod tests {
         let mut follow = super::Follow::new(wake).unwrap();
         let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
         follow.forget_stale(&dirs);
-        land_until_quiet(&mut follow, &core, &quiet);
+        land_all_until_swept(&mut follow, &core, &quiet);
         assert_eq!(branch_in(&core, &repo).as_deref(), Some("main"));
 
         nudged(&mut follow, &dirs, &repo_dir);
@@ -12934,7 +12922,7 @@ mod tests {
         let mut follow = super::Follow::new(wake).unwrap();
         let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
         follow.forget_stale(&dirs);
-        land_until_quiet(&mut follow, &core, &quiet);
+        land_all_until_swept(&mut follow, &core, &quiet);
         assert_eq!(follow.asked[&repo_dir].next, super::Next::Swept);
 
         follow.trees.get_mut(&repo).unwrap().stamp = None;
