@@ -12872,14 +12872,9 @@ mod tests {
 
     #[test]
     fn settle_exits_immediately_when_refresh_arrives() {
-        let (wake, woken) = mpsc::sync_channel(1);
+        let (wake, woken) = mpsc::sync_channel(2);
         let (refresher, requests) = super::Refresher::pair(wake.clone());
         let dir = Dir::parse("/tmp/lune-settle-test").unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut pending = Vec::with_capacity(super::REFRESHES_MAX);
-            super::settle_without_refreshes(&woken, &requests, &mut pending, super::REFRESHES_MAX);
-            pending.len()
-        });
         let (done, _waited) = mpsc::sync_channel(1);
         refresher
             .requests
@@ -12888,8 +12883,12 @@ mod tests {
                 done: Some(done),
             })
             .unwrap();
-        super::wake_up(&wake);
-        assert_eq!(handle.join().unwrap(), 1);
+        wake.try_send(()).unwrap();
+        wake.try_send(()).unwrap();
+        let mut pending = Vec::with_capacity(super::REFRESHES_MAX);
+        super::settle_without_refreshes(&woken, &requests, &mut pending, super::REFRESHES_MAX);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(woken.try_recv(), Ok(()));
     }
 
     #[test]
