@@ -42,6 +42,33 @@ extension [FlowEntry] {
     }
 }
 
+struct LandAfterFlowOption: View {
+    let entry: FlowEntry
+    let isSelected: Bool
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            HStack {
+                VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                    Text(entry.headline)
+                        .foregroundStyle(.primary)
+                    Text(entry.placeLine)
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .accessibilitySelected(isSelected)
+    }
+}
+
 struct LandHoldSheet<Options: View>: View {
     let title: String
     let message: String
@@ -128,24 +155,8 @@ struct LandHoldSheet<Options: View>: View {
             Section("Active flows") {
                 ForEach(flows, id: \.seat) { entry in
                     let choice = LandAfterChoice.flow(worktree: entry.worktree)
-                    Button {
+                    LandAfterFlowOption(entry: entry, isSelected: after == choice) {
                         after = choice
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                                Text(entry.headline)
-                                    .foregroundStyle(.primary)
-                                Text(entry.placeLine)
-                                    .font(Palette.Typography.metadata)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if after == choice {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                                    .accessibilityLabel("Selected")
-                            }
-                        }
                     }
                 }
             }
