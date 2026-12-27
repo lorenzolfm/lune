@@ -2744,7 +2744,7 @@ fn batch_squash_subject_and_body(
     (subject, body)
 }
 
-fn remote_for_pull(dir: &Dir, page: &PullPage) -> Result<String, String> {
+pub(crate) fn remote_for_pull(dir: &Dir, page: &PullPage) -> Result<String, String> {
     let listed = links::remotes(dir)?.unwrap_or_default();
     let repository = github::RepositoryName::of_page(page);
     if let Some(remote) = links::first_remote(&listed, |url| repository.is_at(url)) {
@@ -2754,6 +2754,38 @@ fn remote_for_pull(dir: &Dir, page: &PullPage) -> Result<String, String> {
         git::DefaultBranch::Remote { remote, .. } => Ok(remote.to_owned()),
         git::DefaultBranch::Local { .. } => Err(format!("{dir} has no remote for {}", page.url())),
     }
+}
+
+pub(crate) fn matches_shared_repository(
+    dir: &Dir,
+    shared: &std::collections::BTreeSet<String>,
+) -> bool {
+    if shared.is_empty() {
+        return false;
+    }
+    if let Some(repo) = github::local_repository(dir) {
+        let key = format!("{}/{}/{}", repo.host(), repo.owner(), repo.name()).to_ascii_lowercase();
+        if shared.contains(&key) {
+            return true;
+        }
+    }
+    let Ok(Some(listed)) = links::remotes(dir) else {
+        return false;
+    };
+    for key in shared {
+        let mut parts = key.splitn(3, '/');
+        let (Some(host), Some(owner), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(repo) = github::RepositoryName::parse(host, owner, name) else {
+            continue;
+        };
+        if links::first_remote(&listed, |url| repo.is_at(url)).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn stack_batch_checked(

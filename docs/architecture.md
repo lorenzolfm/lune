@@ -246,6 +246,52 @@ missing pull requests and GitHub waits.
 `lune journal --kind talk_queue --json` lists queue decisions.
 The full journal also includes each flow's pauses and recoveries.
 
+### Shared landing turns
+
+Within one daemon, `FlowRegistry` (`domain/src/flows.rs`) keeps one ship at a
+time past `in line` per repository. When a repository is listed in
+`[landing].shared_turns` in `config.toml` (`luned/src/flows/config.rs`), only
+the ship at the front of that machine's line asks for a cross-machine turn
+(`domain/src/flows/shared_turn.rs`, `luned/src/flows/shared_turn.rs`), using
+one ref per repository and base branch: `refs/lune/landing/<base>`.
+
+The ref points to a root commit on an empty tree whose message records the
+machine's display name, its persistent `MachineId` (from the `machine` file in
+the state folder), the pull request number, the start timestamp, and a
+monotonic renewal counter. All state changes go through `git ls-remote`,
+`git fetch` and `git push --force-with-lease` (`luned/src/git.rs`), which avoids
+GitHub's shared GraphQL and REST rate limits and needs no direct connectivity
+between machines:
+
+- **Take**: pushes with `--force-with-lease=<ref>:` so it succeeds only when
+  the ref does not exist; Git decides the winner when two machines race.
+- **Renew**: the holder pushes a fresh commit (incrementing `renewal`) every
+  45s (`SHARED_TURN_RENEW`) with `--force-with-lease=<ref>:<held_oid>`.
+- **Expire and take over**: a waiting machine polls on a randomized 8–16s
+  interval (`SHARED_TURN_POLL_MIN`..=`SHARED_TURN_POLL_MAX`) and may take over
+  with `--force-with-lease=<ref>:<seen_oid>` only after it has itself observed
+  that exact OID unchanged for the full 180s lease (`SHARED_TURN_LEASE`) on its
+  own monotonic clock, so clock skew between machines does not matter.
+- **Check before acting**: before pushing, marking a draft ready, or merging
+  (including batch stacks and batch merges), `TurnGuard::confirm` verifies via
+  `ls-remote` that the ref still points to the held OID. If the turn was taken
+  over or the remote cannot be reached, the action is refused and the flow
+  returns to `in line` via `FlowEvent::LandingTurnLost`.
+- **Give back**: merging, failing CI (entering `FetchingChecks`/`FixingChecks`),
+  pausing, holding, aborting, taking over, or changing base branch deletes the
+  ref with `--force-with-lease=<ref>:<held_oid>` using the repository's git
+  common directory (so cleanup of the linked worktree never prevents release).
+- **Restart survival**: `luned` does not release its ref on shutdown. After a
+  restart, when the resumed flow asks for the turn again and sees a remote
+  commit bearing its own `MachineId`, it atomically renews that commit via
+  `--force-with-lease` and continues without waiting for the lease to expire.
+
+Sharing is strictly opt-in per repository in `config.toml`; an unlisted
+repository never receives a `refs/lune/landing/` ref and lands unchanged. Every
+machine shipping a shared repository must run a build with this feature and
+list the repository in `[landing].shared_turns`, as an older `luned` or an
+unconfigured machine does not coordinate on the ref.
+
 ### How a request flows
 
 `lune start feat/sidebar`, in a clone `wt clone` made:

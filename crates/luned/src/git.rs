@@ -233,6 +233,37 @@ impl Git {
         self
     }
 
+    fn leased_claim(&mut self, claim: &ClaimRef, lease: Lease<'_>) -> &mut Git {
+        let expect = match lease {
+            Lease::At(oid) => oid.as_str(),
+            Lease::Absent => "",
+        };
+        self.words
+            .push(format!("--force-with-lease={claim}:{expect}").into());
+        self
+    }
+
+    fn root_commit_args(&mut self, tree: &GitOid, message: &str) -> &mut Git {
+        assert!(
+            !message.contains('\0'),
+            "commit message contains no NUL bytes"
+        );
+        self.words.push("-m".into());
+        self.words.push(message.into());
+        self.words.push(tree.as_str().into());
+        self
+    }
+
+    fn written_by_lune(&mut self) -> &mut Git {
+        for (name, email) in [
+            ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"),
+            ("GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"),
+        ] {
+            self.command.env(name, "lune").env(email, "lune@localhost");
+        }
+        self
+    }
+
     fn merge_base_oid(&mut self, oid: &GitOid) -> &mut Git {
         self.words.push(format!("--merge-base={oid}").into());
         self
@@ -3560,6 +3591,138 @@ fn push_branch(
             PushRejection::Other(formatted)
         }
     })
+}
+
+const CLAIMS: &str = "refs/lune/landing/";
+
+const CLAIM_LIMIT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimRef(String);
+
+impl ClaimRef {
+    #[must_use]
+    pub fn landing_on(base: &ShortBranch) -> ClaimRef {
+        ClaimRef(format!("{CLAIMS}{base}"))
+    }
+}
+
+impl fmt::Display for ClaimRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn claim_oid(ran: Ran, what: &str) -> Result<GitOid, String> {
+    let said = ran.answer().map_err(|why| format!("{what}: {why}"))?;
+    let said = String::from_utf8_lossy(&said);
+    GitOid::parse(said.trim()).map_err(|why| format!("{what}: {why}"))
+}
+
+pub fn make_claim(common: &OsDir, message: &str) -> Result<GitOid, String> {
+    let unrun = |error: io::Error| format!("git could not be run in {common}: {error}");
+    let tree = Git::of(common, "mktree")
+        .named(std::iter::empty::<&str>())
+        .run_reading(LIMIT, Stdio::null())
+        .map_err(unrun)?;
+    let tree = claim_oid(tree, "git mktree")?;
+    let mut git = Git::of(common, "commit-tree");
+    git.written_by_lune().root_commit_args(&tree, message);
+    claim_oid(git.run(LIMIT).map_err(unrun)?, "git commit-tree")
+}
+
+pub fn claim_at(
+    common: &OsDir,
+    remote: &RemoteName,
+    claim: &ClaimRef,
+) -> Result<Option<GitOid>, String> {
+    let name = claim.to_string();
+    let mut git = Git::of(common, "ls-remote");
+    git.saying_in_english().arg("--refs");
+    let ran = git
+        .named([remote.as_str(), name.as_str()])
+        .run_alone(CLAIM_LIMIT)
+        .map_err(|error| format!("git ls-remote could not be run: {error}"))?;
+    let said = remote_answer(ran).map_err(|why| format!("git ls-remote {remote}: {why}"))?;
+    let said = String::from_utf8_lossy(&said);
+    let of = |line: &str| {
+        let (oid, listed) = line.split_once('\t')?;
+        (listed.trim() == name).then(|| oid.trim().to_owned())
+    };
+    said.lines()
+        .find_map(of)
+        .map(|oid| GitOid::parse(&oid))
+        .transpose()
+        .map_err(|why| format!("git ls-remote {remote}: {why}"))
+}
+
+pub fn read_claim(
+    common: &OsDir,
+    remote: &RemoteName,
+    claim: &ClaimRef,
+    oid: &GitOid,
+) -> Result<String, String> {
+    let name = claim.to_string();
+    let mut git = Git::of(common, "fetch");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .args([
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--no-recurse-submodules",
+            "--refmap=",
+        ]);
+    let ran = git
+        .named([remote.as_str(), name.as_str()])
+        .run_alone(CLAIM_LIMIT)
+        .map_err(|error| format!("git fetch could not be run: {error}"))?;
+    remote_answer(ran).map_err(|why| format!("git fetch {remote}: {why}"))?;
+    let mut git = Git::of(common, "cat-file");
+    git.fetching_nothing_lazily().arg("commit");
+    let said = git
+        .named([oid.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git cat-file could not be run: {error}"))?
+        .answer()
+        .map_err(|why| format!("git cat-file: {why}"))?;
+    let said = String::from_utf8_lossy(&said);
+    let message = said.split_once("\n\n").map(|(_, message)| message);
+    Ok(message.unwrap_or_default().to_owned())
+}
+
+pub fn swap_claim(
+    common: &OsDir,
+    remote: &RemoteName,
+    claim: &ClaimRef,
+    expected: Lease<'_>,
+    next: Option<&GitOid>,
+) -> Result<(), String> {
+    let refspec = format!("{}:{claim}", next.map_or("", GitOid::as_str));
+    let mut git = Git::of(common, "push");
+    git.configured(&[("color.ui", "false"), ("color.push", "false")])
+        .configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .args([
+            "--no-verify",
+            "--no-signed",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+        ])
+        .leased_claim(claim, expected);
+    let ran = git
+        .named([remote.as_str(), refspec.as_str()])
+        .run_alone(CLAIM_LIMIT)
+        .map_err(|error| format!("git push could not be run: {error}"))?;
+    push_answer(ran).map_err(|why| format!("git push {remote}: {why}"))
+}
+
+fn remote_answer(ran: Ran) -> Result<Vec<u8>, String> {
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => Ok(stdout),
+        Ran::Ended { status, stderr, .. } => Err(push_failure(&stderr, status)),
+        Ran::Stuck => Err("it did not answer in time".to_owned()),
+    }
 }
 
 fn checked_out_branch(dir: &Dir) -> Result<Option<ShortBranch>, String> {
