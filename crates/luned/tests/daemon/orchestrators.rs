@@ -462,6 +462,11 @@ fn prompted(home: &Path, words: &str) -> usize {
     prompts.matches(words).count()
 }
 
+fn prompted_lines(home: &Path, line: &str) -> usize {
+    let prompts = fs::read_to_string(home.join("prompts.log")).unwrap_or_default();
+    prompts.lines().filter(|entry| entry.trim() == line).count()
+}
+
 fn end_claude(home: &Path, nth: usize) {
     let pid = rustix::process::Pid::from_raw(i32::try_from(claude_pids(home)[nth]).unwrap());
     rustix::process::kill_process(pid.unwrap(), rustix::process::Signal::KILL).unwrap();
@@ -672,10 +677,10 @@ fn a_due_pass_wakes_a_paced_orchestrator_and_leaves_a_stopped_one_asleep() {
         "the pass due wakes the session that slept: {args}"
     );
     eventually("the pass due reaches the agent woken", || {
-        (prompted(&home, "run one pass") == 1).then_some(())
+        (prompted_lines(&home, "run one pass") == 1).then_some(())
     });
     listed_as(&owned.host, "lune  pacing  claude  idle");
-    assert_eq!(prompted(&home, "run one pass"), 1);
+    assert_eq!(prompted_lines(&home, "run one pass"), 1);
     assert_eq!(prompted(&home, PROJECT_BRIEF), 1, "no second brief is sent");
     assert_eq!(orchestrator_terminals(&owned.host)[0].2.id, view);
 }
