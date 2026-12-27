@@ -3388,11 +3388,11 @@ fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
         noted = noted.reason(reason);
     }
     if let Some(terminal) = agent.terminal.as_ref()
-        && terminal.id != 0
+        && let Some(id) = std::num::NonZeroU32::new(terminal.id)
         && let Some(made_at) = terminal.made_at
         && let Ok(made) = lune_protocol::made::Made::read(made_at)
     {
-        noted = noted.terminal(terminal.id, made.nanos());
+        noted = noted.terminal(id, made);
     }
     (line, noted)
 }

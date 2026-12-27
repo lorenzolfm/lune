@@ -356,12 +356,18 @@ pub async fn serve(
         bound.clone(),
         end,
     )));
-    let push_devices = Arc::new(push_devices::PushDeviceStore::open_default());
+    let push_devices = Arc::new(if projects_kept {
+        push_devices::PushDeviceStore::open_default()
+    } else {
+        push_devices::PushDeviceStore::in_memory()
+    });
     let talk = talk::TalkHandle::start_with_push_devices(
         core.clone(),
         projects_kept,
         Arc::clone(&ask_sessions),
         Arc::clone(&push_devices),
+        machine,
+        devices_file.clone(),
     )?;
     owns::follow(
         core.clone(),
@@ -1926,19 +1932,23 @@ impl Daemon for Host {
         let req = request.into_inner();
         let environment = match api::PushEnvironment::try_from(req.environment) {
             Ok(api::PushEnvironment::Sandbox) => push_devices::PushEnvironment::Sandbox,
-            Ok(api::PushEnvironment::Production | api::PushEnvironment::Unspecified) => {
-                push_devices::PushEnvironment::Production
-            }
-            Err(_) => {
-                return Err(Status::invalid_argument("unknown push environment"));
+            Ok(api::PushEnvironment::Production) => push_devices::PushEnvironment::Production,
+            Ok(api::PushEnvironment::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument(
+                    "push environment must be sandbox or production",
+                ));
             }
         };
+        let token = push_devices::PushToken::parse(&req.token).map_err(Status::invalid_argument)?;
+        let bundle_id = if req.bundle_id.trim().is_empty() {
+            None
+        } else {
+            Some(push_devices::BundleId::parse(&req.bundle_id).map_err(Status::invalid_argument)?)
+        };
         let store = Arc::clone(&self.push_devices);
-        let token = req.token;
-        let bundle_id = req.bundle_id;
-        blocking(move || store.register(device, &token, environment, &bundle_id))
+        blocking(move || store.register(device, token, environment, bundle_id))
             .await?
-            .map_err(Status::invalid_argument)?;
+            .map_err(push_store_status)?;
         Ok(Response::new(api::RegisterPushDeviceResponse {}))
     }
 
@@ -1947,14 +1957,16 @@ impl Daemon for Host {
         request: Request<api::UnregisterPushDeviceRequest>,
     ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
         let device = self.verified_tailnet_device(&request).await?;
-        let token = request.into_inner().token;
+        let raw_token = request.into_inner().token;
+        let expected_token = if raw_token.trim().is_empty() {
+            None
+        } else {
+            Some(push_devices::PushToken::parse(&raw_token).map_err(Status::invalid_argument)?)
+        };
         let store = Arc::clone(&self.push_devices);
-        blocking(move || {
-            let filter = (!token.trim().is_empty()).then_some(token.as_str());
-            store.unregister(&device, filter)
-        })
-        .await?
-        .map_err(Status::invalid_argument)?;
+        blocking(move || store.unregister(&device, expected_token.as_ref()))
+            .await?
+            .map_err(push_store_status)?;
         Ok(Response::new(api::UnregisterPushDeviceResponse {}))
     }
 
@@ -4976,6 +4988,18 @@ fn terminal_named(
     Ok((key, asked))
 }
 
+fn push_store_status(error: push_devices::PushStoreError) -> Status {
+    match error {
+        push_devices::PushStoreError::TooManyDevices { .. } => {
+            Status::resource_exhausted(error.to_string())
+        }
+        push_devices::PushStoreError::Persist(why) => {
+            log::say(&format!("push devices store write failed: {why}"));
+            Status::internal("push device registration could not be saved")
+        }
+    }
+}
+
 impl Host {
     async fn verified_tailnet_device<T>(
         &self,
@@ -4986,20 +5010,26 @@ impl Host {
                 "push device registration requires an allowlisted Tailscale peer",
             ));
         };
+        let Some(devices_file) = self.devices_file.clone() else {
+            return Err(Status::permission_denied(
+                "tailnet device allowlist is unavailable",
+            ));
+        };
         let device = info.device().clone();
-        if let Some(devices_file) = self.devices_file.clone() {
-            let check_device = device.clone();
-            let allowed = blocking(move || {
-                let list = devices::allowed(&devices_file)?;
-                Ok::<bool, String>(list.lets_in(&check_device))
-            })
-            .await?
-            .map_err(Status::permission_denied)?;
-            if !allowed {
-                return Err(Status::permission_denied(
-                    "tailnet device is not in the allowlist",
-                ));
-            }
+        let check_device = device.clone();
+        let allowed = blocking(move || {
+            let list = devices::allowed(&devices_file)?;
+            Ok::<bool, String>(list.lets_in(&check_device))
+        })
+        .await?
+        .map_err(|why| {
+            log::say(&format!("tailnet device allowlist unreadable: {why}"));
+            Status::permission_denied("tailnet device allowlist could not be verified")
+        })?;
+        if !allowed {
+            return Err(Status::permission_denied(
+                "tailnet device is not in the allowlist",
+            ));
         }
         Ok(device)
     }
@@ -6594,6 +6624,20 @@ mod tests {
             assert_eq!(err.code(), Code::PermissionDenied);
             assert_eq!(store.snapshot().len(), 0);
 
+            let mut unspecified = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Unspecified as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            unspecified
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            let err = host.register_push_device(unspecified).await.unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+            assert_eq!(store.snapshot().len(), 0);
+
             let mut allowed = Request::new(api::RegisterPushDeviceRequest {
                 token: token.clone(),
                 environment: api::PushEnvironment::Sandbox as i32,
@@ -6612,7 +6656,9 @@ mod tests {
             assert_eq!(regs.len(), 1);
             assert_eq!(regs[0].environment, push_devices::PushEnvironment::Sandbox);
 
-            let mut unreg = Request::new(api::UnregisterPushDeviceRequest { token });
+            let mut unreg = Request::new(api::UnregisterPushDeviceRequest {
+                token: token.clone(),
+            });
             unreg
                 .extensions_mut()
                 .insert(tailnet::TailnetConnectInfo::for_test(
@@ -6620,6 +6666,27 @@ mod tests {
                 ));
             host.unregister_push_device(unreg).await.unwrap();
             assert_eq!(store.snapshot().len(), 0);
+
+            let (no_file_core, _rx1) = mpsc::sync_channel(1);
+            let (no_file_layouts, _rx2) = mpsc::sync_channel(1);
+            let host_without_allowlist = Host {
+                devices_file: None,
+                ..host_with(no_file_core, no_file_layouts)
+            };
+            let mut req = Request::new(api::RegisterPushDeviceRequest {
+                token,
+                environment: api::PushEnvironment::Production as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            req.extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            let err = host_without_allowlist
+                .register_push_device(req)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
         });
     }
 }

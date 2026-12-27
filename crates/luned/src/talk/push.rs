@@ -3,17 +3,19 @@ use std::collections::BTreeSet;
 use lune_domain::flows::PauseReason;
 use serde::{Deserialize, Serialize};
 
-use crate::journal::{Kind, Noted};
+use crate::journal::{Kind, Noted, NotedTerminal};
 use crate::log;
 use crate::notifications::NotificationCategory;
 
 pub const CAUSES_MAX: usize = 512;
 
 const DETAIL_KEY_BYTES_MAX: usize = 160;
+const TITLE_BYTES_MAX: usize = 120;
 const BODY_BYTES_MAX: usize = 240;
 
 const _: () = assert!(CAUSES_MAX > 0);
 const _: () = assert!(DETAIL_KEY_BYTES_MAX > 0);
+const _: () = assert!(TITLE_BYTES_MAX > 0);
 const _: () = assert!(BODY_BYTES_MAX > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -81,11 +83,8 @@ fn pause_scope(noted: &Noted) -> Option<&str> {
 }
 
 fn agent_terminal_key(noted: &Noted) -> Option<String> {
-    if let (Some(id), Some(made)) = (noted.terminal_id, noted.terminal_made.as_deref()) {
-        let made = made.trim();
-        if id != 0 && !made.is_empty() {
-            return Some(format!("{id}-{made}"));
-        }
+    if let Some(terminal) = noted.terminal {
+        return Some(format!("{}-{}", terminal.id, terminal.made.nanos()));
     }
     let agent = noted
         .agent
@@ -140,20 +139,13 @@ impl CauseKey {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PushTarget {
-    pub machine: Option<String>,
-    pub terminal_id: Option<u32>,
-    pub terminal_made: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushNotice {
     pub title: String,
     pub body: String,
     pub cause: CauseKey,
     pub category: NotificationCategory,
-    pub target: PushTarget,
+    pub terminal: Option<NotedTerminal>,
     pub project: Option<String>,
     pub worktree: Option<String>,
     pub pr: Option<String>,
@@ -278,7 +270,7 @@ fn build_pause_notice(reason: PauseReason, cause: CauseKey, noted: &Noted) -> Pu
                 .and_then(|path| path.rsplit('/').find(|seg| !seg.is_empty()))
         })
         .unwrap_or("flow");
-    let title = format!("{subject}: {}", reason.label());
+    let title = clamp_text(&format!("{subject}: {}", reason.label()), TITLE_BYTES_MAX);
     let detail = noted
         .detail
         .as_deref()
@@ -296,11 +288,7 @@ fn build_pause_notice(reason: PauseReason, cause: CauseKey, noted: &Noted) -> Pu
         body,
         cause,
         category,
-        target: PushTarget {
-            machine: noted.machine.clone(),
-            terminal_id: noted.terminal_id,
-            terminal_made: noted.terminal_made.clone(),
-        },
+        terminal: noted.terminal,
         project: noted.project.clone(),
         worktree: noted.worktree.clone(),
         pr: noted.pr.clone(),
@@ -320,10 +308,11 @@ fn build_agent_notice(cause: CauseKey, noted: &Noted) -> PushNotice {
             .as_deref()
             .and_then(|path| path.rsplit('/').find(|seg| !seg.is_empty()))
     });
-    let title = match place {
+    let raw_title = match place {
         Some(place) => format!("{place}: {agent}"),
         None => agent.to_owned(),
     };
+    let title = clamp_text(&raw_title, TITLE_BYTES_MAX);
     let detail = noted
         .detail
         .as_deref()
@@ -342,11 +331,7 @@ fn build_agent_notice(cause: CauseKey, noted: &Noted) -> PushNotice {
         body,
         cause,
         category,
-        target: PushTarget {
-            machine: noted.machine.clone(),
-            terminal_id: noted.terminal_id,
-            terminal_made: noted.terminal_made.clone(),
-        },
+        terminal: noted.terminal,
         project: noted.project.clone(),
         worktree: noted.worktree.clone(),
         pr: noted.pr.clone(),
@@ -375,6 +360,10 @@ fn clamp_text(text: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
+    use lune_protocol::made::Made;
+
     use super::*;
 
     fn paused(worktree: &str, reason: PauseReason, detail: &str) -> Noted {
@@ -383,6 +372,10 @@ mod tests {
             .worktree(worktree)
             .reason(reason.label())
             .detail(detail)
+    }
+
+    fn nz(id: u32) -> NonZeroU32 {
+        NonZeroU32::new(id).unwrap()
     }
 
     #[test]
@@ -485,42 +478,47 @@ mod tests {
             .agent("claude")
             .reason("permission")
             .detail("a permission prompt")
-            .machine("mac-mini")
-            .terminal(7, 123_456_789);
+            .terminal(nz(7), Made::from_nanos(123_456_789));
 
         let notice = deduper.on_event(&waiting).unwrap();
         assert_eq!(notice.title, "lune: claude");
         assert_eq!(notice.body, "Waiting on a permission prompt");
         assert_eq!(notice.category, NotificationCategory::Permission);
-        assert_eq!(notice.target.machine.as_deref(), Some("mac-mini"));
-        assert_eq!(notice.target.terminal_id, Some(7));
-        assert_eq!(notice.target.terminal_made.as_deref(), Some("123456789"));
+        assert_eq!(
+            notice.terminal,
+            Some(NotedTerminal {
+                id: nz(7),
+                made: Made::from_nanos(123_456_789),
+            })
+        );
         assert!(notice.body.len() <= BODY_BYTES_MAX);
 
         assert_eq!(deduper.on_event(&waiting), None);
 
         let stopped = Noted::of(Kind::AgentStoppedWaiting)
             .agent("claude")
-            .terminal(7, 123_456_789);
+            .terminal(nz(7), Made::from_nanos(123_456_789));
         assert_eq!(deduper.on_event(&stopped), None);
         assert!(deduper.on_event(&waiting).is_some());
 
         let ended = Noted::of(Kind::AgentEnded)
             .agent("claude")
-            .terminal(7, 123_456_789);
+            .terminal(nz(7), Made::from_nanos(123_456_789));
         assert_eq!(deduper.on_event(&ended), None);
         assert!(deduper.on_event(&waiting).is_some());
     }
 
     #[test]
-    fn agent_notice_clamps_body_within_240_bytes() {
+    fn agent_notice_clamps_title_and_body_within_bounds() {
         let mut deduper = PushDeduper::default();
+        let long_agent = "a".repeat(TITLE_BYTES_MAX * 2);
         let long_detail = "x".repeat(BODY_BYTES_MAX * 2);
         let waiting = Noted::of(Kind::AgentWaiting)
-            .agent("codex")
+            .agent(&long_agent)
             .detail(&long_detail)
-            .terminal(9, 999);
+            .terminal(nz(9), Made::from_nanos(999));
         let notice = deduper.on_event(&waiting).unwrap();
+        assert!(notice.title.len() <= TITLE_BYTES_MAX);
         assert!(notice.body.len() <= BODY_BYTES_MAX);
     }
 }

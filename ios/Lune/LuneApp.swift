@@ -37,6 +37,9 @@ struct LuneApp: App {
             .foregroundStyle(Palette.text, Palette.mute)
             .symbolRenderingMode(.monochrome)
             .onAppear {
+                pushRouter.setResolver { [luned] deepLink in
+                    luned.resolveTerminal(for: deepLink)
+                }
                 appDelegate.attach(luned: luned, pushRouter: pushRouter)
             }
             .onChange(of: luned.hasModel) { _, ready in
@@ -85,6 +88,10 @@ private struct MainTabs: View {
         }
         .onChange(of: pushRouter.pendingDeepLink) { _, _ in
             _ = pushRouter.consumePendingIfReady(hasModel: luned.hasModel)
+        }
+        .onChange(of: pushRouter.routeSequence) { _, _ in
+            asking = false
+            machines = false
         }
         .sheet(isPresented: $asking) {
             AskSheet(asking: $asking, chats: $chats)

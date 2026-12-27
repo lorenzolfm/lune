@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{OnceLock, PoisonError, RwLock};
@@ -9,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::Dir;
 use lune_protocol::machine::MachineId;
+use lune_protocol::made::Made;
 use lune_protocol::telemetry::parse_rfc3339_utc;
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
@@ -200,6 +202,45 @@ impl FromStr for Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawNotedTerminal", into = "RawNotedTerminal")]
+pub struct NotedTerminal {
+    pub id: NonZeroU32,
+    pub made: Made,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNotedTerminal {
+    id: NonZeroU32,
+    made: String,
+}
+
+impl TryFrom<RawNotedTerminal> for NotedTerminal {
+    type Error = String;
+
+    fn try_from(raw: RawNotedTerminal) -> Result<Self, Self::Error> {
+        let nanos = raw
+            .made
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "terminal made must be an unsigned integer".to_owned())?;
+        Ok(Self {
+            id: raw.id,
+            made: Made::from_nanos(nanos),
+        })
+    }
+}
+
+impl From<NotedTerminal> for RawNotedTerminal {
+    fn from(terminal: NotedTerminal) -> Self {
+        Self {
+            id: terminal.id,
+            made: terminal.made.nanos().to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Noted {
     pub kind: Kind,
@@ -228,11 +269,7 @@ pub struct Noted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_made: Option<String>,
+    pub terminal: Option<NotedTerminal>,
 }
 
 impl Noted {
@@ -252,9 +289,7 @@ impl Noted {
             need: None,
             action: None,
             title: None,
-            machine: None,
-            terminal_id: None,
-            terminal_made: None,
+            terminal: None,
         }
     }
 
@@ -331,15 +366,8 @@ impl Noted {
     }
 
     #[must_use]
-    pub fn machine(mut self, machine: &str) -> Noted {
-        self.machine = Some(machine.to_owned());
-        self
-    }
-
-    #[must_use]
-    pub fn terminal(mut self, id: u32, made_nanos: u64) -> Noted {
-        self.terminal_id = Some(id);
-        self.terminal_made = Some(made_nanos.to_string());
+    pub fn terminal(mut self, id: NonZeroU32, made: Made) -> Noted {
+        self.terminal = Some(NotedTerminal { id, made });
         self
     }
 
@@ -373,9 +401,7 @@ impl Noted {
             need: text(self.need),
             action: text(self.action),
             title: text(self.title),
-            machine: text(self.machine),
-            terminal_id: self.terminal_id,
-            terminal_made: text(self.terminal_made),
+            terminal: self.terminal,
         }
     }
 }
@@ -967,5 +993,28 @@ mod tests {
         assert_eq!(api.kind, "needs_you");
         assert_eq!(api.need.as_deref(), Some("7"));
         assert_eq!(api.action.as_deref(), Some("gh auth refresh -s workflow"));
+    }
+
+    #[test]
+    fn an_agent_waiting_terminal_round_trips_through_journal_jsonl() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join(NAME);
+        let journal = journal(&path);
+        let waiting = Noted::of(Kind::AgentWaiting)
+            .project("lune")
+            .agent("claude")
+            .reason("permission")
+            .detail("a permission prompt")
+            .terminal(
+                std::num::NonZeroU32::new(7).unwrap(),
+                lune_protocol::made::Made::from_nanos(123_456_789),
+            );
+        journal.write(waiting.clone(), at(10)).unwrap();
+        let read = read_at(&path, &Asked::default()).unwrap();
+        assert_eq!(read.unread, 0);
+        let [event] = read.events.as_slice() else {
+            panic!("{read:?}");
+        };
+        assert_eq!(event.noted, waiting);
     }
 }

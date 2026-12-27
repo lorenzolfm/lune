@@ -1,40 +1,57 @@
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read as _;
 #[cfg(test)]
 use std::net::SocketAddr;
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use lune_protocol::machine::MachineId;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::DecodePrivateKey as _;
+use rustix::fs::OFlags;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use super::push::{PushNotice, PushOutcome, PushTransport};
 use crate::devices;
 use crate::log;
-use crate::notifications::{self, ApnsConfig, NotificationsConfig};
-use crate::push_devices::{PushDeviceStore, PushEnvironment, PushRegistration};
+use crate::notifications::{self, ApnsConfig, AppleId, NotificationsConfig};
+use crate::push_devices::{BundleId, PushDeviceStore, PushRegistration};
 
 const KEY_BYTES_MAX: u64 = 16 * 1024;
+const RESPONSE_BYTES_MAX: usize = 4 * 1024;
+const IN_FLIGHT_MAX: usize = 16;
 const JWT_TTL: Duration = Duration::from_mins(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const APNS_PORT: u16 = 443;
 
 const _: () = assert!(KEY_BYTES_MAX > 0);
+const _: () = assert!(RESPONSE_BYTES_MAX > 0);
+const _: () = assert!(IN_FLIGHT_MAX > 0);
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Serialize)]
 struct JwtHeader<'a> {
@@ -55,8 +72,8 @@ struct CachedJwt {
 
 pub struct JwtSigner {
     signing_key: SigningKey,
-    key_id: String,
-    team_id: String,
+    key_id: AppleId,
+    team_id: AppleId,
     cached: Mutex<Option<CachedJwt>>,
 }
 
@@ -71,8 +88,12 @@ impl fmt::Debug for JwtSigner {
 }
 
 impl JwtSigner {
-    pub fn from_pem_file(path: &Path, key_id: String, team_id: String) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    pub fn from_pem_file(path: &Path, key_id: AppleId, team_id: AppleId) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+            .open(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         devices::owned_and_private(&file).map_err(|why| format!("{}: {why}", path.display()))?;
         let mut pem = Vec::new();
         file.take(KEY_BYTES_MAX + 1)
@@ -87,7 +108,7 @@ impl JwtSigner {
         Self::from_pem_str(&pem_text, key_id, team_id)
     }
 
-    pub fn from_pem_str(pem: &str, key_id: String, team_id: String) -> Result<Self, String> {
+    pub fn from_pem_str(pem: &str, key_id: AppleId, team_id: AppleId) -> Result<Self, String> {
         let signing_key = SigningKey::from_pkcs8_pem(pem)
             .map_err(|_| "invalid PKCS#8 P-256 private key".to_owned())?;
         Ok(Self {
@@ -96,6 +117,11 @@ impl JwtSigner {
             team_id,
             cached: Mutex::new(None),
         })
+    }
+
+    pub fn invalidate(&self) {
+        let mut guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = None;
     }
 
     pub fn token_at(&self, now: SystemTime) -> Result<String, String> {
@@ -112,11 +138,11 @@ impl JwtSigner {
             .as_secs();
         let header_json = serde_json::to_vec(&JwtHeader {
             alg: "ES256",
-            kid: &self.key_id,
+            kid: self.key_id.as_str(),
         })
         .map_err(|error| format!("jwt header serialization failed: {error}"))?;
         let claims_json = serde_json::to_vec(&JwtClaims {
-            iss: &self.team_id,
+            iss: self.team_id.as_str(),
             iat,
         })
         .map_err(|error| format!("jwt claims serialization failed: {error}"))?;
@@ -160,9 +186,11 @@ struct LuneUserInfo<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    machine_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     terminal_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    terminal_made: Option<&'a str>,
+    terminal_made: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,27 +202,49 @@ struct ApnsErrorBody {
 enum Endpoint {
     Apple {
         tls: TlsConnector,
-        default_env: PushEnvironment,
     },
     #[cfg(test)]
-    PlainHttp2 { addr: SocketAddr },
+    PlainHttp2 {
+        addr: SocketAddr,
+    },
+}
+
+#[derive(Clone)]
+enum Allowlist {
+    File(PathBuf),
+    #[cfg(test)]
+    AllowAll,
 }
 
 pub struct ApnsTransport {
     signer: Arc<JwtSigner>,
     store: Arc<PushDeviceStore>,
-    default_bundle_id: String,
+    allowlist: Allowlist,
+    default_bundle_id: BundleId,
     machine_name: Option<String>,
+    machine_id: Option<MachineId>,
     endpoint: Endpoint,
     runtime: Handle,
+    in_flight: Arc<Semaphore>,
     load_notifications: Arc<dyn Fn() -> NotificationsConfig + Send + Sync>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestApnsOptions {
+    pub(crate) devices_file: Option<PathBuf>,
+    pub(crate) default_bundle_id: BundleId,
+    pub(crate) machine_name: Option<String>,
+    pub(crate) machine_id: Option<MachineId>,
+    pub(crate) config: NotificationsConfig,
 }
 
 impl ApnsTransport {
     pub fn new(
         config: &ApnsConfig,
         store: Arc<PushDeviceStore>,
+        devices_file: PathBuf,
         machine_name: Option<String>,
+        machine_id: Option<MachineId>,
         runtime: Handle,
     ) -> Result<Self, String> {
         let signer = Arc::new(JwtSigner::from_pem_file(
@@ -206,13 +256,13 @@ impl ApnsTransport {
         Ok(Self {
             signer,
             store,
+            allowlist: Allowlist::File(devices_file),
             default_bundle_id: config.bundle_id.clone(),
             machine_name,
-            endpoint: Endpoint::Apple {
-                tls,
-                default_env: config.environment,
-            },
+            machine_id,
+            endpoint: Endpoint::Apple { tls },
             runtime,
+            in_flight: Arc::new(Semaphore::new(IN_FLIGHT_MAX)),
             load_notifications: Arc::new(|| notifications::load().config),
         })
     }
@@ -222,27 +272,41 @@ impl ApnsTransport {
         signer: Arc<JwtSigner>,
         store: Arc<PushDeviceStore>,
         addr: SocketAddr,
-        machine_name: Option<String>,
         runtime: Handle,
-        config: NotificationsConfig,
+        options: TestApnsOptions,
     ) -> Self {
+        let allowlist = match options.devices_file {
+            Some(path) => Allowlist::File(path),
+            None => Allowlist::AllowAll,
+        };
+        let config = options.config;
         Self {
             signer,
             store,
-            default_bundle_id: crate::push_devices::DEFAULT_BUNDLE_ID.to_owned(),
-            machine_name,
+            allowlist,
+            default_bundle_id: options.default_bundle_id,
+            machine_name: options.machine_name,
+            machine_id: options.machine_id,
             endpoint: Endpoint::PlainHttp2 { addr },
             runtime,
+            in_flight: Arc::new(Semaphore::new(IN_FLIGHT_MAX)),
             load_notifications: Arc::new(move || config.clone()),
         }
     }
 
     pub fn build_payload(
         notice: &PushNotice,
-        fallback_machine: Option<&str>,
+        machine_name: Option<&str>,
+        machine_id: Option<MachineId>,
         sound_enabled: bool,
     ) -> Result<Vec<u8>, String> {
-        let machine = notice.target.machine.as_deref().or(fallback_machine);
+        let (terminal_id, terminal_made) = match notice.terminal {
+            Some(terminal) => (
+                Some(terminal.id.get()),
+                Some(terminal.made.nanos().to_string()),
+            ),
+            None => (None, None),
+        };
         let payload = ApnsPayload {
             aps: Aps {
                 alert: ApsAlert {
@@ -252,9 +316,10 @@ impl ApnsTransport {
                 sound: sound_enabled.then_some("default"),
             },
             lune: LuneUserInfo {
-                machine,
-                terminal_id: notice.target.terminal_id,
-                terminal_made: notice.target.terminal_made.as_deref(),
+                machine: machine_name,
+                machine_id: machine_id.map(|id| id.to_string()),
+                terminal_id,
+                terminal_made,
             },
         };
         serde_json::to_vec(&payload)
@@ -265,58 +330,95 @@ impl ApnsTransport {
 impl PushTransport for ApnsTransport {
     fn send(&self, notice: &PushNotice) -> Result<PushOutcome, String> {
         let config = (self.load_notifications)();
-        let machine = notice
-            .target
-            .machine
-            .as_deref()
-            .or(self.machine_name.as_deref());
-        if !config.allows_push(notice.category, machine) {
+        if !config.allows_push(notice.category, self.machine_name.as_deref()) {
             return Ok(PushOutcome::Sent);
         }
         let registrations = self.store.snapshot();
         if registrations.is_empty() {
             return Ok(PushOutcome::Sent);
         }
+        let Ok(permit) = Arc::clone(&self.in_flight).try_acquire_owned() else {
+            log::say("apns: delivery queue full; dropping push");
+            return Ok(PushOutcome::Sent);
+        };
         let sound_enabled = config.push_sound_enabled(notice.category);
         let payload = Bytes::from(Self::build_payload(
             notice,
             self.machine_name.as_deref(),
+            self.machine_id,
             sound_enabled,
         )?);
         let jwt = self.signer.token_at(SystemTime::now())?;
-        let store = Arc::clone(&self.store);
-        let endpoint = self.endpoint.clone();
-        let default_bundle_id = self.default_bundle_id.clone();
+        let job = DeliveryJob {
+            registrations,
+            payload,
+            jwt,
+            signer: Arc::clone(&self.signer),
+            default_bundle_id: self.default_bundle_id.clone(),
+            endpoint: self.endpoint.clone(),
+            allowlist: self.allowlist.clone(),
+            store: Arc::clone(&self.store),
+        };
 
         self.runtime.spawn(async move {
-            deliver_all(
-                registrations,
-                payload,
-                jwt,
-                default_bundle_id,
-                endpoint,
-                store,
-            )
-            .await;
+            let _permit = permit;
+            deliver_all(job).await;
         });
         Ok(PushOutcome::Sent)
     }
 }
 
-async fn deliver_all(
+struct DeliveryJob {
     registrations: Vec<PushRegistration>,
     payload: Bytes,
     jwt: String,
-    default_bundle_id: String,
+    signer: Arc<JwtSigner>,
+    default_bundle_id: BundleId,
     endpoint: Endpoint,
+    allowlist: Allowlist,
     store: Arc<PushDeviceStore>,
-) {
+}
+
+async fn deliver_all(job: DeliveryJob) {
+    let DeliveryJob {
+        registrations,
+        payload,
+        jwt,
+        signer,
+        default_bundle_id,
+        endpoint,
+        allowlist,
+        store,
+    } = job;
+    let registrations = match allowlist {
+        Allowlist::File(path) => {
+            match tokio::task::spawn_blocking(move || devices::allowed(&path)).await {
+                Ok(Ok(allowed)) => registrations
+                    .into_iter()
+                    .filter(|reg| allowed.lets_in(&reg.device))
+                    .collect::<Vec<_>>(),
+                Ok(Err(why)) => {
+                    log::say(&format!("apns: allowlist not read ({why}); skipping push"));
+                    return;
+                }
+                Err(error) => {
+                    log::say(&format!("apns: allowlist task failed: {error}"));
+                    return;
+                }
+            }
+        }
+        #[cfg(test)]
+        Allowlist::AllowAll => registrations,
+    };
+    if registrations.is_empty() {
+        return;
+    }
+
     for reg in registrations {
-        let topic = if reg.bundle_id.is_empty() {
-            default_bundle_id.as_str()
-        } else {
-            reg.bundle_id.as_str()
-        };
+        let topic = reg
+            .bundle_id
+            .as_ref()
+            .map_or(default_bundle_id.as_str(), BundleId::as_str);
         match timeout(
             REQUEST_TIMEOUT,
             send_one(&endpoint, &reg, topic, &jwt, payload.clone()),
@@ -331,6 +433,13 @@ async fn deliver_all(
                         reg.device
                     ));
                 }
+            }
+            Ok(Ok(DeliveryStatus::ExpiredToken)) => {
+                signer.invalidate();
+                log::say(&format!(
+                    "apns: provider token expired for device {}; invalidated cache",
+                    reg.device
+                ));
             }
             Ok(Ok(DeliveryStatus::Rejected { status, reason })) => {
                 log::say(&format!(
@@ -357,6 +466,7 @@ async fn deliver_all(
 enum DeliveryStatus {
     Delivered,
     EvictToken(String),
+    ExpiredToken,
     Rejected { status: u16, reason: String },
 }
 
@@ -368,19 +478,16 @@ async fn send_one(
     payload: Bytes,
 ) -> Result<DeliveryStatus, String> {
     let authority = match endpoint {
-        Endpoint::Apple { default_env, .. } => {
-            let env = match reg.environment {
-                PushEnvironment::Sandbox => PushEnvironment::Sandbox,
-                PushEnvironment::Production => *default_env,
-            };
-            env.apns_host().to_owned()
-        }
+        Endpoint::Apple { .. } => reg.environment.apns_host().to_owned(),
         #[cfg(test)]
         Endpoint::PlainHttp2 { addr } => addr.to_string(),
     };
     let req = Request::builder()
         .method(Method::POST)
-        .uri(format!("https://{authority}/3/device/{}", reg.token))
+        .uri(format!(
+            "https://{authority}/3/device/{}",
+            reg.token.as_str()
+        ))
         .header(header::AUTHORIZATION, format!("bearer {jwt}"))
         .header("apns-topic", topic)
         .header("apns-push-type", "alert")
@@ -390,7 +497,7 @@ async fn send_one(
         .map_err(|error| format!("request build failed: {error}"))?;
 
     let response = match endpoint {
-        Endpoint::Apple { tls, .. } => {
+        Endpoint::Apple { tls } => {
             let tcp = TcpStream::connect((authority.as_str(), APNS_PORT))
                 .await
                 .map_err(|error| format!("tcp connect failed: {error}"))?;
@@ -412,8 +519,7 @@ async fn send_one(
     };
 
     let status = response.status();
-    let body_bytes = response
-        .into_body()
+    let body_bytes = Limited::new(response.into_body(), RESPONSE_BYTES_MAX)
         .collect()
         .await
         .map_err(|error| format!("response read failed: {error}"))?
@@ -427,6 +533,10 @@ async fn send_one(
         .ok()
         .and_then(|parsed| parsed.reason)
         .unwrap_or_else(|| "unknown".to_owned());
+
+    if reason == "ExpiredProviderToken" {
+        return Ok(DeliveryStatus::ExpiredToken);
+    }
 
     if status == StatusCode::GONE || reason == "Unregistered" || reason == "BadDeviceToken" {
         return Ok(DeliveryStatus::EvictToken(reason));
@@ -448,9 +558,10 @@ where
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
         .await
         .map_err(|error| format!("http2 handshake failed: {error}"))?;
-    tokio::spawn(async move {
+    let driver = tokio::spawn(async move {
         let _ = conn.await;
     });
+    let _abort = AbortOnDrop(driver.abort_handle());
     sender
         .send_request(req)
         .await
@@ -483,9 +594,11 @@ fn build_tls_connector() -> Result<TlsConnector, String> {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, Permissions};
+    use std::num::NonZeroU32;
     use std::os::unix::fs::PermissionsExt as _;
 
     use hyper::service::service_fn;
+    use lune_protocol::made::Made;
     use p256::ecdsa::VerifyingKey;
     use p256::ecdsa::signature::Verifier as _;
     use p256::pkcs8::EncodePrivateKey as _;
@@ -494,11 +607,13 @@ mod tests {
 
     use super::*;
     use crate::devices::DeviceId;
+    use crate::journal::NotedTerminal;
     use crate::notifications::{CategoryMode, NotificationCategory};
-    use crate::talk::push::{CauseKey, PushTarget};
+    use crate::push_devices::{PushEnvironment, PushToken};
+    use crate::talk::push::CauseKey;
 
     fn generated_pem() -> (String, VerifyingKey) {
-        let secret = p256::SecretKey::from_bytes(&[7_u8; 32].into()).unwrap();
+        let secret = p256::SecretKey::from_slice(&[7_u8; 32]).unwrap();
         let signing = SigningKey::from(&secret);
         let verifying = *signing.verifying_key();
         let pem = secret
@@ -508,20 +623,23 @@ mod tests {
         (pem, verifying)
     }
 
+    fn apple_id(raw: &str) -> AppleId {
+        AppleId::parse(raw).unwrap()
+    }
+
     fn device(id: &str) -> DeviceId {
         DeviceId::try_from(id.to_owned()).unwrap()
     }
 
-    fn sample_token(ch: char) -> String {
-        std::iter::repeat_n(ch, 64).collect()
+    fn sample_token(ch: char) -> PushToken {
+        PushToken::parse(&std::iter::repeat_n(ch, 64).collect::<String>()).unwrap()
     }
 
     #[test]
     fn jwt_signer_produces_verifiable_es256_and_caches_for_50_minutes() {
         let (pem, verifying) = generated_pem();
         let signer =
-            JwtSigner::from_pem_str(&pem, "ABC1234567".to_owned(), "TEAM123456".to_owned())
-                .unwrap();
+            JwtSigner::from_pem_str(&pem, apple_id("ABC1234567"), apple_id("TEAM123456")).unwrap();
 
         let debug = format!("{signer:?}");
         assert!(!debug.contains("PRIVATE KEY"));
@@ -543,6 +661,7 @@ mod tests {
         assert_eq!(claims["iat"], 1_700_000_000);
 
         let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(sig_bytes.len(), 64);
         let sig = Signature::from_slice(&sig_bytes).unwrap();
         let signing_input = format!("{}.{}", parts[0], parts[1]);
         verifying.verify(signing_input.as_bytes(), &sig).unwrap();
@@ -553,10 +672,14 @@ mod tests {
         let t_expired = t0 + Duration::from_mins(50);
         let refreshed = signer.token_at(t_expired).unwrap();
         assert_ne!(refreshed, first);
+
+        signer.invalidate();
+        let after_invalidate = signer.token_at(t_expired + Duration::from_secs(1)).unwrap();
+        assert_ne!(after_invalidate, refreshed);
     }
 
     #[test]
-    fn pem_loader_enforces_0600_or_0400_permissions() {
+    fn pem_loader_enforces_0600_or_0400_permissions_and_rejects_fifo() {
         let (pem, _) = generated_pem();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("AuthKey.p8");
@@ -565,7 +688,7 @@ mod tests {
         for mode in [0o600, 0o400] {
             fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
             assert!(
-                JwtSigner::from_pem_file(&path, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                JwtSigner::from_pem_file(&path, apple_id("ABC1234567"), apple_id("TEAM123456"))
                     .is_ok(),
                 "{mode:o}"
             );
@@ -574,26 +697,42 @@ mod tests {
         for mode in [0o644, 0o620, 0o640, 0o666] {
             fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
             let err =
-                JwtSigner::from_pem_file(&path, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                JwtSigner::from_pem_file(&path, apple_id("ABC1234567"), apple_id("TEAM123456"))
                     .unwrap_err();
             assert!(err.contains("not private"), "{mode:o}: {err}");
         }
+
+        let fifo = dir.path().join("pipe.p8");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = JwtSigner::from_pem_file(&fifo, apple_id("ABC1234567"), apple_id("TEAM123456"))
+            .unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]
-    fn apns_transport_delivers_payload_and_evicts_http_410_unregistered_tokens() {
+    fn apns_transport_delivers_payload_respects_allowlist_and_evicts_http_410_tokens() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let devices_path = dir.path().join(devices::FILE);
+            fs::write(&devices_path, "nStale1CNTRL\nnLive2CNTRL\n").unwrap();
+            fs::set_permissions(&devices_path, Permissions::from_mode(0o600)).unwrap();
+
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
 
             let (seen_tx, mut seen_rx) = mpsc::channel::<(String, String, serde_json::Value)>(8);
             let stale_token = sample_token('d');
             let live_token = sample_token('e');
-            let stale_path = format!("/3/device/{stale_token}");
+            let revoked_token = sample_token('f');
+            let stale_path = format!("/3/device/{}", stale_token.as_str());
 
             let server = tokio::spawn(async move {
                 for _ in 0..2 {
@@ -644,34 +783,48 @@ mod tests {
 
             let (pem, _) = generated_pem();
             let signer = Arc::new(
-                JwtSigner::from_pem_str(&pem, "ABC1234567".to_owned(), "TEAM123456".to_owned())
+                JwtSigner::from_pem_str(&pem, apple_id("ABC1234567"), apple_id("TEAM123456"))
                     .unwrap(),
             );
             let store = Arc::new(PushDeviceStore::in_memory());
             store
                 .register(
                     device("nStale1CNTRL"),
-                    &stale_token,
+                    stale_token.clone(),
                     PushEnvironment::Sandbox,
-                    "com.lorenzolfm.lune",
+                    None,
                 )
                 .unwrap();
             store
                 .register(
                     device("nLive2CNTRL"),
-                    &live_token,
+                    live_token.clone(),
                     PushEnvironment::Production,
-                    "com.lorenzolfm.lune",
+                    Some(BundleId::parse("com.lorenzolfm.lune").unwrap()),
+                )
+                .unwrap();
+            store
+                .register(
+                    device("nRevoked3CNTRL"),
+                    revoked_token,
+                    PushEnvironment::Production,
+                    None,
                 )
                 .unwrap();
 
+            let machine_id = MachineId::of(0x00ab_cdef_0123_4567).unwrap();
             let transport = ApnsTransport::for_test(
                 signer,
                 Arc::clone(&store),
                 addr,
-                Some("mac-mini".to_owned()),
                 Handle::current(),
-                NotificationsConfig::default(),
+                TestApnsOptions {
+                    devices_file: Some(devices_path),
+                    default_bundle_id: BundleId::parse("com.custom.lune").unwrap(),
+                    machine_name: Some("mac-mini".to_owned()),
+                    machine_id: Some(machine_id),
+                    config: NotificationsConfig::default(),
+                },
             );
 
             let notice = PushNotice {
@@ -681,11 +834,10 @@ mod tests {
                     terminal: "7-123456789".to_owned(),
                 },
                 category: NotificationCategory::Asked,
-                target: PushTarget {
-                    machine: Some("mac-mini".to_owned()),
-                    terminal_id: Some(7),
-                    terminal_made: Some("123456789".to_owned()),
-                },
+                terminal: Some(NotedTerminal {
+                    id: NonZeroU32::new(7).unwrap(),
+                    made: Made::from_nanos(123_456_789),
+                }),
                 project: Some("lune".to_owned()),
                 worktree: None,
                 pr: None,
@@ -694,32 +846,47 @@ mod tests {
             assert_eq!(transport.send(&notice).unwrap(), PushOutcome::Sent);
 
             let mut received = Vec::new();
+            let patience = lune_waits::Patience::begun();
             for _ in 0..2 {
-                let item = timeout(Duration::from_secs(5), seen_rx.recv())
+                let item = patience
+                    .awaited("apns request received", seen_rx.recv())
                     .await
-                    .unwrap()
                     .unwrap();
                 received.push(item);
             }
-            server.await.unwrap();
+            patience
+                .awaited("apns test server finishes", server)
+                .await
+                .unwrap();
 
-            for (_, topic, json) in &received {
-                assert_eq!(topic, "com.lorenzolfm.lune");
+            for (path, topic, json) in &received {
+                if path.ends_with(stale_token.as_str()) {
+                    assert_eq!(topic, "com.custom.lune");
+                } else {
+                    assert_eq!(topic, "com.lorenzolfm.lune");
+                }
                 assert_eq!(json["aps"]["alert"]["title"], "lune: claude");
                 assert_eq!(json["aps"]["alert"]["body"], "Waiting on an answer");
                 assert_eq!(json["aps"]["sound"], "default");
                 assert_eq!(json["lune"]["machine"], "mac-mini");
+                assert_eq!(json["lune"]["machine_id"], "00abcdef01234567");
                 assert_eq!(json["lune"]["terminal_id"], 7);
                 assert_eq!(json["lune"]["terminal_made"], "123456789");
             }
 
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while store.snapshot().len() > 1 && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let remaining = store.snapshot();
-            assert_eq!(remaining.len(), 1);
-            assert_eq!(remaining[0].device, device("nLive2CNTRL"));
+            lune_waits::eventually_async("stale token is evicted from store", || {
+                let store = Arc::clone(&store);
+                let stale = stale_token.clone();
+                async move {
+                    (!store.snapshot().iter().any(|reg| reg.token == stale)).then_some(())
+                }
+            })
+            .await;
+            let remaining: Vec<DeviceId> = store.snapshot().into_iter().map(|r| r.device).collect();
+            assert_eq!(
+                remaining,
+                vec![device("nLive2CNTRL"), device("nRevoked3CNTRL")]
+            );
         });
     }
 

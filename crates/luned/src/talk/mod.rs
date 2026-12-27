@@ -20,6 +20,7 @@ use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Argv, Dir};
 use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::machine::MachineId;
 use lune_protocol::talk::BriefError;
 use lune_protocol::telemetry::parse_rfc3339_utc;
 use tokio::sync::oneshot;
@@ -649,7 +650,9 @@ impl TalkHandle {
             core,
             projects_kept,
             ask_sessions,
-            Arc::new(PushDeviceStore::open_default()),
+            Arc::new(PushDeviceStore::in_memory()),
+            None,
+            None,
         )
     }
 
@@ -658,8 +661,14 @@ impl TalkHandle {
         projects_kept: bool,
         ask_sessions: Arc<SessionModes>,
         push_devices: Arc<PushDeviceStore>,
+        machine_id: Option<MachineId>,
+        devices_file: Option<PathBuf>,
     ) -> io::Result<TalkHandle> {
-        let transport = build_push_transport(push_devices);
+        let transport = if projects_kept {
+            build_push_transport(push_devices, machine_id, devices_file)
+        } else {
+            Arc::new(NoopTransport)
+        };
         Self::start_with_transport(core, projects_kept, ask_sessions, transport)
     }
 
@@ -852,7 +861,11 @@ const fn is_push_journal_kind(kind: Kind) -> bool {
     )
 }
 
-fn build_push_transport(push_devices: Arc<PushDeviceStore>) -> Arc<dyn PushTransport> {
+fn build_push_transport(
+    push_devices: Arc<PushDeviceStore>,
+    machine_id: Option<MachineId>,
+    devices_file: Option<PathBuf>,
+) -> Arc<dyn PushTransport> {
     let loaded = notifications::load();
     for warning in &loaded.warnings {
         log::say(&format!("notifications config: {warning}"));
@@ -860,16 +873,26 @@ fn build_push_transport(push_devices: Arc<PushDeviceStore>) -> Arc<dyn PushTrans
     let Some(apns_config) = loaded.config.apns.as_ref() else {
         return Arc::new(NoopTransport);
     };
+    let Some(devices_file) = devices_file else {
+        log::say("apns: tailnet devices allowlist unavailable; falling back to NoopTransport");
+        return Arc::new(NoopTransport);
+    };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         log::say("apns: no tokio runtime available; falling back to NoopTransport");
         return Arc::new(NoopTransport);
     };
     let machine_name = local_machine_name();
-    match ApnsTransport::new(apns_config, push_devices, machine_name, runtime) {
+    match ApnsTransport::new(
+        apns_config,
+        push_devices,
+        devices_file,
+        machine_name,
+        machine_id,
+        runtime,
+    ) {
         Ok(transport) => {
             log::say(&format!(
-                "apns: direct push transport enabled ({}, bundle {})",
-                apns_config.environment.label(),
+                "apns: direct push transport enabled (default bundle {})",
                 apns_config.bundle_id
             ));
             Arc::new(transport)

@@ -7,7 +7,7 @@ use toml::Value;
 
 use crate::Destination;
 use crate::config_file::{OwnerPolicy, config_path, read_config_file};
-use crate::push_devices::{DEFAULT_BUNDLE_ID, PushEnvironment, validate_bundle_id};
+use crate::push_devices::{BundleId, PushEnvironment};
 
 const CONFIG_WARNINGS_MAX: usize = 16;
 const MUTED_MACHINES_MAX: usize = 256;
@@ -173,12 +173,35 @@ impl MutedMachines {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AppleId(String);
+
+impl AppleId {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        (trimmed.len() == 10 && trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .then(|| Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AppleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApnsConfig {
     pub key_path: PathBuf,
-    pub key_id: String,
-    pub team_id: String,
-    pub bundle_id: String,
+    pub key_id: AppleId,
+    pub team_id: AppleId,
+    pub bundle_id: BundleId,
     pub environment: PushEnvironment,
 }
 
@@ -417,9 +440,9 @@ fn parse_apns_into(value: &Value, target: &mut Option<ApnsConfig>, warnings: &mu
         return;
     };
     let mut key_path: Option<PathBuf> = None;
-    let mut key_id: Option<String> = None;
-    let mut team_id: Option<String> = None;
-    let mut bundle_id = DEFAULT_BUNDLE_ID.to_owned();
+    let mut key_id: Option<AppleId> = None;
+    let mut team_id: Option<AppleId> = None;
+    let mut bundle_id = BundleId::default_app();
     let mut environment = PushEnvironment::Production;
     let mut valid = true;
 
@@ -459,8 +482,8 @@ fn parse_apns_into(value: &Value, target: &mut Option<ApnsConfig>, warnings: &mu
                 }
             }
             "key_id" => {
-                if let Some(raw) = item.as_str().map(str::trim).filter(|s| is_apple_id(s)) {
-                    key_id = Some(raw.to_owned());
+                if let Some(parsed) = item.as_str().and_then(AppleId::parse) {
+                    key_id = Some(parsed);
                 } else {
                     valid = false;
                     push_warning(
@@ -471,8 +494,8 @@ fn parse_apns_into(value: &Value, target: &mut Option<ApnsConfig>, warnings: &mu
                 }
             }
             "team_id" => {
-                if let Some(raw) = item.as_str().map(str::trim).filter(|s| is_apple_id(s)) {
-                    team_id = Some(raw.to_owned());
+                if let Some(parsed) = item.as_str().and_then(AppleId::parse) {
+                    team_id = Some(parsed);
                 } else {
                     valid = false;
                     push_warning(
@@ -484,7 +507,7 @@ fn parse_apns_into(value: &Value, target: &mut Option<ApnsConfig>, warnings: &mu
             }
             "bundle_id" => {
                 if let Some(raw) = item.as_str() {
-                    match validate_bundle_id(raw) {
+                    match BundleId::parse(raw) {
                         Ok(parsed) => bundle_id = parsed,
                         Err(why) => {
                             valid = false;
@@ -537,10 +560,6 @@ fn parse_apns_into(value: &Value, target: &mut Option<ApnsConfig>, warnings: &mu
         bundle_id,
         environment,
     });
-}
-
-fn is_apple_id(raw: &str) -> bool {
-    raw.len() == 10 && raw.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 fn parse_category_into(
@@ -880,9 +899,9 @@ environment = "sandbox"
             apns.key_path,
             PathBuf::from("/var/lib/lune/AuthKey_AB12CD34EF.p8")
         );
-        assert_eq!(apns.key_id, "AB12CD34EF");
-        assert_eq!(apns.team_id, "1234567890");
-        assert_eq!(apns.bundle_id, "com.lorenzolfm.lune");
+        assert_eq!(apns.key_id.as_str(), "AB12CD34EF");
+        assert_eq!(apns.team_id.as_str(), "1234567890");
+        assert_eq!(apns.bundle_id.as_str(), "com.lorenzolfm.lune");
         assert_eq!(apns.environment, PushEnvironment::Sandbox);
 
         let invalid_toml = r#"
@@ -890,10 +909,11 @@ environment = "sandbox"
 key_path = "relative.p8"
 key_id = "short"
 team_id = "bad"
+bundle_id = ""
 environment = "staging"
 "#;
         let invalid = parse_config_toml(invalid_toml);
         assert!(invalid.config.apns.is_none());
-        assert_eq!(invalid.warnings.len(), 4, "{:?}", invalid.warnings);
+        assert_eq!(invalid.warnings.len(), 5, "{:?}", invalid.warnings);
     }
 }

@@ -66,22 +66,131 @@ impl PushEnvironment {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushRegistration {
-    pub device: DeviceId,
-    pub token: String,
-    pub environment: PushEnvironment,
-    pub bundle_id: String,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PushToken(String);
+
+impl PushToken {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if !(TOKEN_HEX_MIN..=TOKEN_HEX_MAX).contains(&trimmed.len()) {
+            return Err(format!(
+                "push device token must be {TOKEN_HEX_MIN} to {TOKEN_HEX_MAX} hex characters"
+            ));
+        }
+        if !trimmed.len().is_multiple_of(2) || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("push device token must be an even-length hexadecimal string".to_owned());
+        }
+        Ok(Self(trimmed.to_ascii_lowercase()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-impl fmt::Debug for PushRegistration {
+impl TryFrom<String> for PushToken {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<PushToken> for String {
+    fn from(token: PushToken) -> Self {
+        token.0
+    }
+}
+
+impl fmt::Debug for PushToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PushRegistration")
-            .field("device", &self.device)
-            .field("token", &"<redacted>")
-            .field("environment", &self.environment)
-            .field("bundle_id", &self.bundle_id)
-            .finish()
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BundleId(String);
+
+impl BundleId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("bundle_id must not be empty".to_owned());
+        }
+        if trimmed.len() > BUNDLE_ID_MAX {
+            return Err(format!("bundle_id exceeds {BUNDLE_ID_MAX} characters"));
+        }
+        if !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err("bundle_id contains unsupported characters".to_owned());
+        }
+        if trimmed.split('.').any(str::is_empty) {
+            return Err("bundle_id must not have empty dot-separated segments".to_owned());
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn default_app() -> Self {
+        Self(DEFAULT_BUNDLE_ID.to_owned())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BundleId {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<BundleId> for String {
+    fn from(bundle_id: BundleId) -> Self {
+        bundle_id.0
+    }
+}
+
+impl fmt::Display for BundleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushRegistration {
+    pub device: DeviceId,
+    pub token: PushToken,
+    pub environment: PushEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<BundleId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushStoreError {
+    TooManyDevices { max: usize },
+    Persist(String),
+}
+
+impl fmt::Display for PushStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyDevices { max } => {
+                write!(f, "push devices store already holds {max} devices")
+            }
+            Self::Persist(why) => f.write_str(why),
+        }
     }
 }
 
@@ -92,38 +201,13 @@ struct DiskStore {
     devices: Vec<PushRegistration>,
 }
 
-pub fn validate_token(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if !(TOKEN_HEX_MIN..=TOKEN_HEX_MAX).contains(&trimmed.len()) {
-        return Err(format!(
-            "push device token must be {TOKEN_HEX_MIN} to {TOKEN_HEX_MAX} hex characters"
-        ));
-    }
-    if !trimmed.len().is_multiple_of(2) || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("push device token must be an even-length hexadecimal string".to_owned());
-    }
-    Ok(trimmed.to_ascii_lowercase())
-}
-
-pub fn validate_bundle_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(DEFAULT_BUNDLE_ID.to_owned());
-    }
-    if trimmed.len() > BUNDLE_ID_MAX {
-        return Err(format!("bundle_id exceeds {BUNDLE_ID_MAX} characters"));
-    }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        return Err("bundle_id contains unsupported characters".to_owned());
-    }
-    Ok(trimmed.to_owned())
+enum Backing {
+    Disk(PathBuf),
+    InMemory,
 }
 
 pub struct PushDeviceStore {
-    path: Option<PathBuf>,
+    backing: Backing,
     devices: Mutex<BTreeMap<DeviceId, PushRegistration>>,
 }
 
@@ -141,23 +225,22 @@ impl PushDeviceStore {
 
     #[must_use]
     pub fn open_at(path: PathBuf) -> Self {
-        let initial = match load_disk(&path) {
-            Ok(devices) => devices,
+        match load_disk(&path) {
+            Ok(devices) => Self {
+                backing: Backing::Disk(path),
+                devices: Mutex::new(devices),
+            },
             Err(why) => {
                 log::say(&format!("push devices store not read: {why}"));
-                BTreeMap::new()
+                Self::in_memory()
             }
-        };
-        Self {
-            path: Some(path),
-            devices: Mutex::new(initial),
         }
     }
 
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
-            path: None,
+            backing: Backing::InMemory,
             devices: Mutex::new(BTreeMap::new()),
         }
     }
@@ -165,24 +248,25 @@ impl PushDeviceStore {
     pub fn register(
         &self,
         device: DeviceId,
-        raw_token: &str,
+        token: PushToken,
         environment: PushEnvironment,
-        raw_bundle_id: &str,
-    ) -> Result<(), String> {
-        let token = validate_token(raw_token)?;
-        let bundle_id = validate_bundle_id(raw_bundle_id)?;
+        bundle_id: Option<BundleId>,
+    ) -> Result<(), PushStoreError> {
         let mut guard = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
-        if !guard.contains_key(&device) && guard.len() >= PUSH_DEVICES_MAX {
-            return Err(format!(
-                "push devices store already holds {PUSH_DEVICES_MAX} devices"
-            ));
-        }
         let registration = PushRegistration {
             device: device.clone(),
             token,
             environment,
             bundle_id,
         };
+        if guard.get(&device) == Some(&registration) {
+            return Ok(());
+        }
+        if !guard.contains_key(&device) && guard.len() >= PUSH_DEVICES_MAX {
+            return Err(PushStoreError::TooManyDevices {
+                max: PUSH_DEVICES_MAX,
+            });
+        }
         let previous = guard.insert(device.clone(), registration);
         if let Err(why) = self.persist_locked(&guard) {
             match previous {
@@ -193,19 +277,19 @@ impl PushDeviceStore {
                     guard.remove(&device);
                 }
             }
-            return Err(why);
+            return Err(PushStoreError::Persist(why));
         }
         Ok(())
     }
 
-    pub fn unregister(&self, device: &DeviceId, raw_token: Option<&str>) -> Result<bool, String> {
-        let filter = match raw_token.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(token) => Some(validate_token(token)?),
-            None => None,
-        };
+    pub fn unregister(
+        &self,
+        device: &DeviceId,
+        expected_token: Option<&PushToken>,
+    ) -> Result<bool, PushStoreError> {
         let mut guard = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
-        let should_remove = match (guard.get(device), filter.as_deref()) {
-            (Some(existing), Some(expected)) => existing.token == expected,
+        let should_remove = match (guard.get(device), expected_token) {
+            (Some(existing), Some(expected)) => existing.token == *expected,
             (Some(_), None) => true,
             (None, _) => false,
         };
@@ -217,15 +301,15 @@ impl PushDeviceStore {
             if let Some(old) = removed {
                 guard.insert(device.clone(), old);
             }
-            return Err(why);
+            return Err(PushStoreError::Persist(why));
         }
         Ok(true)
     }
 
-    pub fn evict_token(&self, token: &str) -> bool {
+    pub fn evict_token(&self, token: &PushToken) -> bool {
         let mut guard = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         let before = guard.len();
-        guard.retain(|_, reg| reg.token != token);
+        guard.retain(|_, reg| reg.token != *token);
         let evicted = guard.len() < before;
         if evicted && let Err(why) = self.persist_locked(&guard) {
             log::say(&format!(
@@ -242,7 +326,7 @@ impl PushDeviceStore {
     }
 
     fn persist_locked(&self, devices: &BTreeMap<DeviceId, PushRegistration>) -> Result<(), String> {
-        let Some(path) = self.path.as_deref() else {
+        let Backing::Disk(path) = &self.backing else {
             return Ok(());
         };
         let disk = DiskStore {
@@ -277,17 +361,14 @@ fn load_disk(path: &Path) -> Result<BTreeMap<DeviceId, PushRegistration>, String
     }
     let mut loaded = BTreeMap::new();
     for reg in disk.devices {
-        let token = validate_token(&reg.token)?;
-        let bundle_id = validate_bundle_id(&reg.bundle_id)?;
-        loaded.insert(
-            reg.device.clone(),
-            PushRegistration {
-                device: reg.device,
-                token,
-                environment: reg.environment,
-                bundle_id,
-            },
-        );
+        if loaded.contains_key(&reg.device) {
+            return Err(format!(
+                "{}: duplicate device {}",
+                path.display(),
+                reg.device
+            ));
+        }
+        loaded.insert(reg.device.clone(), reg);
     }
     Ok(loaded)
 }
@@ -295,7 +376,7 @@ fn load_disk(path: &Path) -> Result<BTreeMap<DeviceId, PushRegistration>, String
 #[cfg(test)]
 mod tests {
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use super::*;
 
@@ -303,36 +384,48 @@ mod tests {
         DeviceId::try_from(id.to_owned()).unwrap()
     }
 
-    fn sample_token(ch: char) -> String {
-        std::iter::repeat_n(ch, 64).collect()
+    fn sample_token(ch: char) -> PushToken {
+        PushToken::parse(&std::iter::repeat_n(ch, 64).collect::<String>()).unwrap()
     }
 
     #[test]
-    fn register_persists_with_0600_mode_and_reloads() {
+    fn register_persists_with_0600_mode_reloads_and_skips_unchanged_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
         let store = PushDeviceStore::open_at(path.clone());
-        let token = sample_token('a');
+        let upper = std::iter::repeat_n('A', 64).collect::<String>();
+        let token = PushToken::parse(&upper).unwrap();
 
         store
             .register(
                 device("nPhone1CNTRL"),
-                &token.to_ascii_uppercase(),
+                token.clone(),
                 PushEnvironment::Production,
-                "",
+                None,
             )
             .unwrap();
 
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let ino = meta.ino();
+
+        store
+            .register(
+                device("nPhone1CNTRL"),
+                token.clone(),
+                PushEnvironment::Production,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
 
         let reloaded = PushDeviceStore::open_at(path);
         let regs = reloaded.snapshot();
         assert_eq!(regs.len(), 1);
         assert_eq!(regs[0].device, device("nPhone1CNTRL"));
-        assert_eq!(regs[0].token, token);
+        assert_eq!(regs[0].token, sample_token('a'));
         assert_eq!(regs[0].environment, PushEnvironment::Production);
-        assert_eq!(regs[0].bundle_id, DEFAULT_BUNDLE_ID);
+        assert_eq!(regs[0].bundle_id, None);
     }
 
     #[test]
@@ -342,11 +435,12 @@ mod tests {
             device: device("nPhone1CNTRL"),
             token: token.clone(),
             environment: PushEnvironment::Sandbox,
-            bundle_id: DEFAULT_BUNDLE_ID.to_owned(),
+            bundle_id: Some(BundleId::default_app()),
         };
         let rendered = format!("{reg:?}");
-        assert!(!rendered.contains(&token));
+        assert!(!rendered.contains(token.as_str()));
         assert!(rendered.contains("<redacted>"));
+        assert_eq!(format!("{token:?}"), "<redacted>");
     }
 
     #[test]
@@ -358,10 +452,20 @@ mod tests {
         let t2 = sample_token('2');
 
         store
-            .register(device("nPhone1CNTRL"), &t1, PushEnvironment::Sandbox, "")
+            .register(
+                device("nPhone1CNTRL"),
+                t1.clone(),
+                PushEnvironment::Sandbox,
+                None,
+            )
             .unwrap();
         store
-            .register(device("nPad2CNTRL"), &t2, PushEnvironment::Production, "")
+            .register(
+                device("nPad2CNTRL"),
+                t2.clone(),
+                PushEnvironment::Production,
+                Some(BundleId::default_app()),
+            )
             .unwrap();
 
         assert!(
@@ -380,20 +484,56 @@ mod tests {
     }
 
     #[test]
-    fn load_rejects_group_or_world_readable_store_file() {
+    fn bundle_id_rejects_empty_and_malformed_segments() {
+        assert_eq!(
+            BundleId::parse(DEFAULT_BUNDLE_ID).unwrap(),
+            BundleId::default_app()
+        );
+        for bad in ["", "   ", ".com.lune", "com.lune.", "com..lune", "com/lune"] {
+            assert!(BundleId::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn load_rejects_group_or_world_readable_and_duplicate_devices_without_clobbering_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
         let store = PushDeviceStore::open_at(path.clone());
         store
             .register(
                 device("nPhone1CNTRL"),
-                &sample_token('c'),
+                sample_token('c'),
                 PushEnvironment::Production,
-                DEFAULT_BUNDLE_ID,
+                Some(BundleId::default_app()),
             )
             .unwrap();
         fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
         let err = load_disk(&path).unwrap_err();
         assert!(err.contains("accessible to other users"), "{err}");
+
+        let future = r#"{"version":99,"devices":[]}"#;
+        fs::write(&path, future).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let unopened = PushDeviceStore::open_at(path.clone());
+        unopened
+            .register(
+                device("nPhone1CNTRL"),
+                sample_token('d'),
+                PushEnvironment::Sandbox,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), future);
+
+        let token = sample_token('e');
+        let duplicate = format!(
+            r#"{{"version":1,"devices":[{{"device":"nPhone1CNTRL","token":"{}","environment":"sandbox"}},{{"device":"nPhone1CNTRL","token":"{}","environment":"production"}}]}}"#,
+            token.as_str(),
+            token.as_str()
+        );
+        fs::write(&path, duplicate).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let err = load_disk(&path).unwrap_err();
+        assert!(err.contains("duplicate device"), "{err}");
     }
 }
