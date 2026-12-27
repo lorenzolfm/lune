@@ -532,11 +532,27 @@ function assertContrast(first, second, minimum, what) {
   assert(ratio >= minimum, what + " contrast " + ratio.toFixed(2) + ":1 is below " + minimum + ":1");
 }
 
+function topSurfaceColor(read, element) {
+  const background = read(element, ["background", "background-color"]);
+  const gradientStop = /^linear-gradient\(\s*(#[0-9a-f]{3,6}|rgba?\([^)]+\))/i.exec(background ?? "");
+  if (gradientStop) return parseCssColor(gradientStop[1]);
+  return surfaceColor(read, element);
+}
+
+function skipSurfaces(elements, read, selectors) {
+  return selectors.map((selector) => {
+    const matched = elements.filter((element) => matchesSelector(element, selector, ""));
+    assert(matched.length > 0, "missing expected surface for skip link check: " + selector);
+    return [selector, topSurfaceColor(read, matched[0])];
+  });
+}
+
 function validateContrast(blocks, elements) {
   const readable = elements.filter((element) => element.ownText.trim() && !isHiddenFromReaders(element) &&
     hasAncestor(element, elements.find((candidate) => candidate.tagName === "BODY")) && element.tagName !== "SCRIPT");
   const controls = elements.filter((element) => ["A", "BUTTON"].includes(element.tagName));
   assert(readable.length > 0 && controls.length > 0, "expected text and controls to check");
+  assert(controls.some((element) => element.classList.contains("skip")), "expected a skip link to check");
   for (const viewport of VIEWPORTS) {
     for (const state of ["", "hover"]) {
       const read = createCascade(blocks, viewport, state);
@@ -551,14 +567,49 @@ function validateContrast(blocks, elements) {
     }
     const read = createCascade(blocks, viewport, "focus");
     const root = elements.find((element) => element.tagName === "HTML");
+    const skipDarkSurfaces = skipSurfaces(elements, read, [
+      "html", ".k0", ".k1", ".k2", ".issue .stage", ".window .stage", ".flow .stage", ".install", "footer"
+    ]);
+    const skipLightSurfaces = skipSurfaces(elements, read, [".k3", ".k4", ".day"]);
+    const skipStaticLightSurfaces = skipSurfaces(elements, read, [".morning .stage", ".day"]);
     for (const [control, sky] of controls.flatMap((element) =>
       element.closest("header") ? [[element, false]] : [[element, false], [element, true]])) {
       root.classList.toggle("lightsky", sky);
       const outline = read(control, ["outline"]);
       const color = read(control, ["outline-color"]) ?? /(?:#|rgb).*$/.exec(outline ?? "")?.[0];
       assert(color, "no focus outline on: " + control.textContent.trim());
-      assertContrast(parseCssColor(color), surfaceColor(read, control.parentElement), MIN_NON_TEXT_CONTRAST,
-        "focus outline on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+      const outlineColor = parseCssColor(color);
+      assert.equal(outlineColor.a, 1, "expected opaque focus outline on: " + control.textContent.trim());
+      if (control.classList.contains("skip")) {
+        const surfaces = sky ? skipLightSurfaces : skipDarkSurfaces;
+        for (const [label, surface] of surfaces) {
+          assertContrast(outlineColor, surface, MIN_NON_TEXT_CONTRAST,
+            "focus outline on \"" + control.textContent.trim() + "\" over " + label + " at " + viewport.width + "px" + (sky ? " by day" : ""));
+        }
+        const offsetMatch = /^(\d+(?:\.\d+)?)px$/.exec(read(control, ["outline-offset"]) ?? "");
+        const offset = offsetMatch ? Number(offsetMatch[1]) : 0;
+        assert(offset > 0, "expected positive outline-offset on: " + control.textContent.trim());
+        const shadow = read(control, ["box-shadow"]) ?? "";
+        const haloMatch = /^0\s+0\s+0\s+(\d+(?:\.\d+)?)px\s+((?:#|rgb).+)$/.exec(shadow);
+        assert(haloMatch, "expected solid outer two-color focus halo on: " + control.textContent.trim());
+        const haloSpread = Number(haloMatch[1]);
+        assert(haloSpread >= offset, "focus halo spread " + haloSpread + "px is smaller than outline-offset " + offset + "px");
+        const haloColor = parseCssColor(haloMatch[2]);
+        assert.equal(haloColor.a, 1, "expected opaque focus halo on: " + control.textContent.trim());
+        assertContrast(outlineColor, haloColor, MIN_NON_TEXT_CONTRAST,
+          "focus halo on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+        if (!sky) {
+          assertContrast(haloColor, surfaceColor(read, control), MIN_NON_TEXT_CONTRAST,
+            "static focus halo against skip link background at " + viewport.width + "px");
+          for (const [label, surface] of skipStaticLightSurfaces) {
+            assertContrast(haloColor, surface, MIN_NON_TEXT_CONTRAST,
+              "static focus halo on \"" + control.textContent.trim() + "\" over " + label + " at " + viewport.width + "px");
+          }
+        }
+      } else {
+        assertContrast(outlineColor, surfaceColor(read, control.parentElement), MIN_NON_TEXT_CONTRAST,
+          "focus outline on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+      }
     }
     root.classList.remove("lightsky");
   }
@@ -1021,12 +1072,34 @@ async function validateCopy(source) {
   const working = { writeText: async (text) => { written.push(text); } };
   const denied = { writeText: async () => { throw new Error("clipboard denied"); } };
 
+  const labelsByCommand = new Map();
+  const commandsByLabel = new Map();
   for (const button of buttons) {
     const code = button.parentElement.querySelector("code");
     const command = button.getAttribute("data-copy");
     assert.equal(button.getAttribute("type"), "button");
     assert.equal(code.textContent, command, "the button copies another command than the one shown");
     const label = button.textContent;
+    const visibleLabel = label.trim();
+    const rawAccessibleLabel = button.getAttribute("aria-label") ?? "";
+    const accessibleLabel = rawAccessibleLabel.trim();
+    assert.equal(rawAccessibleLabel, accessibleLabel,
+      "copy button aria-label must not have leading or trailing whitespace: " + command);
+    assert(accessibleLabel.startsWith(visibleLabel + " ") && accessibleLabel.length > visibleLabel.length + 1,
+      "copy button must have a descriptive aria-label starting with \"" + visibleLabel + " \": " + command);
+    const normalizedLabel = accessibleLabel.toLowerCase().replace(/\s+/g, " ");
+    if (labelsByCommand.has(command)) {
+      assert.equal(labelsByCommand.get(command), accessibleLabel,
+        "identical copy commands must share one aria-label: " + command);
+    } else {
+      labelsByCommand.set(command, accessibleLabel);
+    }
+    if (commandsByLabel.has(normalizedLabel)) {
+      assert.equal(commandsByLabel.get(normalizedLabel), command,
+        "distinct copy commands must have unique aria-label values: " + accessibleLabel);
+    } else {
+      commandsByLabel.set(normalizedLabel, command);
+    }
 
     const click = async (clipboard, expectedLabel, expectedFallbackCalls) => {
       if (clipboard) context.navigator.clipboard = clipboard; else delete context.navigator.clipboard;
@@ -1034,6 +1107,7 @@ async function validateCopy(source) {
       button.dispatchEvent("click");
       await settle();
       assert.equal(button.textContent, expectedLabel);
+      assert.equal(button.getAttribute("aria-label"), accessibleLabel);
       assert.equal(fallbackCalls, expectedFallbackCalls);
       assert(status.textContent.trim(), "copy result must be announced");
       assert.equal(timers.size, 1, "copy feedback must have one reset timer");
@@ -1053,6 +1127,7 @@ async function validateCopy(source) {
     timers.clear();
     reset();
     assert.equal(button.textContent, label);
+    assert.equal(button.getAttribute("aria-label"), accessibleLabel);
     assert.equal(status.textContent, "");
   }
 }
