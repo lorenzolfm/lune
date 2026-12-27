@@ -55,9 +55,7 @@ use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::orchestrators::Target;
 use luned::prunes::{self, Unpruned};
-use luned::quick_commands::{
-    CheckoutConfig, QuickCommandKind, QuickCommandMode, QuickCommandTrustStore,
-};
+use luned::quick_commands::{CheckoutConfig, QuickCommandTrustStore};
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::NewFolder;
 use luned::review_post::{
@@ -128,7 +126,9 @@ use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
 use crate::peers;
-use crate::picker::{self, List, Palette, Picked, Picker, QuickCommandAction, QuickCommandPick};
+use crate::picker::{
+    self, List, Palette, Picked, Picker, QuickCommandAction, QuickCommandCall, QuickCommandPick,
+};
 use crate::printed::{self, Printed};
 use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
 use crate::prune;
@@ -144,7 +144,6 @@ use crate::review_findings::{
     load_review_dir, wrap_box_text,
 };
 use crate::review_post::{self, ReviewPost, ReviewPostId};
-use crate::run_cli;
 use crate::sections::{self, Showing};
 use crate::sidebar::{
     self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
@@ -3383,12 +3382,6 @@ impl TerminalWrite {
             TerminalWrite::ThemeQuery => answers::TURNED,
         }
     }
-}
-
-#[derive(Debug)]
-enum QuickCommandCall {
-    Open(luned::api::OpenTerminalRequest),
-    Insert(luned::api::SendInputRequest),
 }
 
 #[derive(Debug)]
@@ -7977,33 +7970,6 @@ fn unstarted(why: &str) -> String {
 fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
     let in_doubt = format!("the {} may be renamed", rename.noun());
     format!("menu: {}", unchanged.said("not renamed", &in_doubt))
-}
-
-fn quick_command_call(
-    pick: &QuickCommandPick,
-    mode: QuickCommandMode,
-) -> Result<QuickCommandCall, String> {
-    let view = pick.context.view_row().map(|view| view.key);
-    match mode {
-        QuickCommandMode::Insert => {
-            let view = view.ok_or("focus a terminal to insert a quick command")?;
-            run_cli::insert_request(&pick.command, view).map(QuickCommandCall::Insert)
-        }
-        QuickCommandMode::Open(place) => {
-            let worktree = pick
-                .context
-                .worktree_id()
-                .ok_or("focus a worktree to run a quick command")?;
-            let opens = match &pick.command.kind {
-                QuickCommandKind::Shell(shell) => Opens::Command(shell.argv().clone()),
-                QuickCommandKind::Prompt(prompt) => {
-                    prompt.opens_in(prompt.harness.unwrap_or(pick.agent.harness()))?
-                }
-            };
-            let request = run_cli::open_request(&pick.command, &opens, place, worktree, view);
-            Ok(QuickCommandCall::Open(request))
-        }
-    }
 }
 
 fn lost_layout(why: &str) -> String {
@@ -16418,7 +16384,8 @@ impl App {
             self.yank(Some(pick.command.insert_text()));
             return;
         };
-        let call = match quick_command_call(&pick, mode) {
+        let call = match picker::quick_command_call(&pick.context, pick.agent, &pick.command, mode)
+        {
             Ok(call) => call,
             Err(why) => {
                 self.notice_at(Level::Error, why, now);
@@ -24498,6 +24465,7 @@ mod tests {
 
     #[test]
     fn a_quick_command_opens_in_the_worktree_it_was_picked_for_and_lune_goes_there() {
+        use luned::quick_commands::QuickCommandMode;
         let (mut app, _inbox, _state) = test_app(120, 30);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(two_project_host())), now);
@@ -24537,6 +24505,7 @@ mod tests {
 
     #[test]
     fn a_quick_command_with_nowhere_to_go_says_so_and_runs_nothing() {
+        use luned::quick_commands::QuickCommandMode;
         for (mode, says) in [
             (QuickCommandMode::TAB, "focus a worktree"),
             (QuickCommandMode::Insert, "focus a terminal"),
