@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
@@ -1245,7 +1245,7 @@ impl HarnessRun<'_> {
 
 #[derive(Debug, Default)]
 struct Runs {
-    claude: Vec<Cwd>,
+    claude: BTreeSet<Cwd>,
     antigravity: bool,
     pi: Holds,
     codex: bool,
@@ -1256,9 +1256,7 @@ impl Runs {
         let reader = run.harness();
         match run {
             HarnessRun::Claude(cwd) => {
-                if !self.claude.contains(cwd) {
-                    self.claude.push(cwd.clone());
-                }
+                self.claude.insert(cwd.clone());
             }
             HarnessRun::Antigravity => self.antigravity = true,
             HarnessRun::Pi(transcript) => self.pi.run(transcript),
@@ -1330,10 +1328,9 @@ impl RunsIn {
     }
 
     #[must_use]
-    pub fn claude_cwds(&self, id: &SessionId) -> &[Cwd] {
-        self.known
-            .get(id)
-            .map_or(&[], |runs| runs.claude.as_slice())
+    pub fn claude_cwds(&self, id: &SessionId) -> &BTreeSet<Cwd> {
+        const EMPTY: &BTreeSet<Cwd> = &BTreeSet::new();
+        self.known.get(id).map_or(EMPTY, |runs| &runs.claude)
     }
 
     #[must_use]
@@ -5022,10 +5019,63 @@ mod tests {
         second.cwd = second_cwd.clone();
         let pi = agent(&pi_id, Harness::Pi, None);
 
-        let runs_in = RunsIn::of(&[first, duplicate, second, pi]);
-        assert_eq!(runs_in.claude_cwds(&id), &[first_cwd, second_cwd]);
-        assert_eq!(runs_in.claude_cwds(&pi_id), &[]);
-        assert_eq!(runs_in.claude_cwds(&unknown), &[]);
+        let runs_in = RunsIn::of(&[first.clone(), duplicate.clone(), second.clone(), pi.clone()]);
+        let reversed = RunsIn::of(&[second, duplicate, first, pi]);
+        let expected_cwds = BTreeSet::from([first_cwd.clone(), second_cwd.clone()]);
+        assert_eq!(runs_in.claude_cwds(&id), &expected_cwds);
+        assert_eq!(
+            runs_in.claude_cwds(&id).iter().cloned().collect::<Vec<_>>(),
+            vec![first_cwd.clone(), second_cwd.clone()]
+        );
+        assert_eq!(
+            reversed
+                .claude_cwds(&id)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![first_cwd, second_cwd]
+        );
+        assert!(runs_in.claude_cwds(&pi_id).is_empty());
+        assert!(runs_in.claude_cwds(&unknown).is_empty());
+    }
+
+    #[test]
+    fn claude_lookup_prefers_canonical_cwd_independent_of_agent_order() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let projects = claude.join("projects");
+        let id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let alpha_cwd = Cwd::parse("/work/alpha").unwrap();
+        let beta_cwd = Cwd::parse("/work/beta").unwrap();
+
+        let alpha_dir = projects.join(claude_project_dir_name(&alpha_cwd));
+        let beta_dir = projects.join(claude_project_dir_name(&beta_cwd));
+        fs::create_dir_all(&alpha_dir).unwrap();
+        fs::create_dir_all(&beta_dir).unwrap();
+
+        let alpha_path = alpha_dir.join(format!("{}.jsonl", id.as_str()));
+        let beta_path = beta_dir.join(format!("{}.jsonl", id.as_str()));
+        fs::write(&alpha_path, "{}\n").unwrap();
+        fs::write(&beta_path, "{}\n").unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            ..Folders::default()
+        };
+        let mut alpha = agent(&id, Harness::ClaudeCode, None);
+        alpha.cwd = alpha_cwd;
+        let mut beta = agent(&id, Harness::ClaudeCode, None);
+        beta.cwd = beta_cwd;
+
+        for agents in [[alpha.clone(), beta.clone()], [beta, alpha]] {
+            let runs_in = RunsIn::of(&agents);
+            assert_eq!(
+                folders
+                    .find(TranscriptHarness::Claude, &id, &runs_in)
+                    .unwrap(),
+                Some(alpha_path.clone())
+            );
+        }
     }
 
     #[cfg(unix)]
