@@ -79,16 +79,6 @@ struct ExecTarget<'a> {
     argv_path: &'a AbsoluteUtf8Path,
 }
 
-pub fn prepare(
-    runtime_dir: Option<&Path>,
-    cwd: &AbsoluteCwd,
-    shell: &str,
-    kind: ShellKind,
-    resume_argv: &ResumeArgv,
-) -> Result<Prepared, String> {
-    prepare_in_worktree(runtime_dir, cwd, shell, kind, resume_argv, None)
-}
-
 pub(super) fn prepare_in_worktree(
     runtime_dir: Option<&Path>,
     cwd: &AbsoluteCwd,
@@ -204,10 +194,6 @@ pub fn run(argv_path: &Path) -> ExitCode {
         ErrorKind::PermissionDenied => ExitCode::from(126),
         _ => ExitCode::FAILURE,
     }
-}
-
-pub fn consume_argv_file(path: &Path) -> Result<ResumeArgv, String> {
-    consume_launch(path).map(|(_, argv)| argv)
 }
 
 fn consume_launch(path: &Path) -> Result<(Option<Dir>, ResumeArgv), String> {
@@ -560,6 +546,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    fn consume_argv_file(path: &Path) -> Result<ResumeArgv, String> {
+        consume_launch(path).map(|(_, argv)| argv)
+    }
 
     #[test]
     fn argv_round_trips_hostile_strings_and_empty_args() {
