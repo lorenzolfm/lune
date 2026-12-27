@@ -3051,6 +3051,12 @@ impl Picker {
         self.asking.push(Ask::WorktreeFiles { on, worktree, ask });
     }
 
+    fn retry_files(&mut self) {
+        self.ask_worktree_files();
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
     fn heard_worktree_files(
         &mut self,
         on: Machine,
@@ -5571,6 +5577,10 @@ impl Picker {
                 self.search_now();
                 Picked::Nothing
             }
+            KeyCode::Char('r') if control && self.files_failed() => {
+                self.retry_files();
+                Picked::Nothing
+            }
             KeyCode::Char('r') if control => {
                 if let Some(stage) = self.rename_stage() {
                     self.set_browse_stage(stage);
@@ -5793,6 +5803,10 @@ impl Picker {
 
     fn history_failed(&self) -> bool {
         self.mode.list() == List::History && matches!(self.history_lookup, HistoryLookup::Failed(_))
+    }
+
+    fn files_failed(&self) -> bool {
+        self.mode.list() == List::Files && matches!(self.files_lookup, FilesLookup::Failed(_))
     }
 
     fn live_session(&self, HistoryKey { on, session }: &HistoryKey) -> Option<&Seated> {
@@ -6540,7 +6554,15 @@ impl Picker {
         }
     }
 
-    fn enter_file(&self) -> Picked {
+    fn enter_file(&mut self) -> Picked {
+        match self.files_lookup {
+            FilesLookup::Asking { .. } => return Picked::Nothing,
+            FilesLookup::Failed(_) => {
+                self.retry_files();
+                return Picked::Nothing;
+            }
+            FilesLookup::Idle | FilesLookup::Listed { .. } => {}
+        }
         let Some(row) = self.files.selected() else {
             return Picked::Nothing;
         };
@@ -7299,7 +7321,8 @@ impl Picker {
             },
             ActiveList::Files(_) => match &self.files_lookup {
                 FilesLookup::Failed(why) => {
-                    notes.extend(menu::wrap(why, width, error));
+                    let note = format!("{why} (Ctrl+r or Enter to retry)");
+                    notes.extend(menu::wrap(&note, width, error));
                 }
                 FilesLookup::Listed { files, .. } if files.truncated => {
                     let note = format!(
@@ -8414,13 +8437,14 @@ impl Picker {
             grey,
         ));
         let mut lines = vec![Line::from(caption), Line::default()];
-        let mut right = match row.key.status {
-            Some(FileState::Untracked) => "untracked".to_owned(),
-            Some(FileState::Staged) => "staged".to_owned(),
-            Some(FileState::Unstaged) => "modified".to_owned(),
-            Some(FileState::PartlyStaged) => "staged + modified".to_owned(),
-            None => String::new(),
+        let status = match row.key.status {
+            Some(FileState::Untracked) => Some("untracked"),
+            Some(FileState::Staged) => Some("staged"),
+            Some(FileState::Unstaged) => Some("modified"),
+            Some(FileState::PartlyStaged) => Some("staged + modified"),
+            None => None,
         };
+        let mut right = status.unwrap_or_default().to_owned();
         match self.file_previews.get(&key) {
             None | Some(FilePreview::Reading) => {
                 lines.push(Line::styled(" reading…", grey));
@@ -8429,7 +8453,10 @@ impl Picker {
                 lines.extend(menu::wrap(why, inner, Style::new().fg(ERROR)));
             }
             Some(FilePreview::Binary { total_bytes }) => {
-                right = format!("{total_bytes} B");
+                right = match status {
+                    Some(label) => format!("{label} · {total_bytes} B"),
+                    None => format!("{total_bytes} B"),
+                };
                 lines.push(Line::styled(
                     format!(" binary file ({total_bytes} bytes)"),
                     grey,
@@ -8440,15 +8467,19 @@ impl Picker {
                 truncated,
                 total_bytes,
             }) => {
-                right = format!("{total_bytes} B");
-                let max_body = usize::from(area.height.saturating_sub(4));
+                right = match status {
+                    Some(label) => format!("{label} · {total_bytes} B"),
+                    None => format!("{total_bytes} B"),
+                };
+                let avail_body = usize::from(area.height.saturating_sub(4));
                 if preview_lines.is_empty() {
                     lines.push(Line::styled(" empty file", grey));
                 } else {
+                    let max_body = avail_body.saturating_sub(usize::from(*truncated));
                     for line in preview_lines.iter().take(max_body) {
                         lines.push(line.clone());
                     }
-                    if *truncated {
+                    if *truncated && avail_body > 0 {
                         lines.push(Line::styled(" … (preview truncated)", grey));
                     }
                 }
@@ -8571,9 +8602,10 @@ impl Picker {
                     Resumes::Refused(_) => PromptRight::None,
                 },
             },
-            ActiveList::Files(_) => match self.files.selected() {
-                Some(row) => PromptRight::Enter(Cow::Owned(there("Open", &row.key.on))),
-                None => PromptRight::None,
+            ActiveList::Files(_) => match (&self.files_lookup, self.files.selected()) {
+                (FilesLookup::Failed(_), _) => PromptRight::Enter(Cow::Borrowed("Retry")),
+                (FilesLookup::Asking { .. }, _) | (_, None) => PromptRight::None,
+                (_, Some(row)) => PromptRight::Enter(Cow::Owned(there("Open", &row.key.on))),
             },
         };
         typed(sidebar::query(self.term.as_str(), width), action, width)
@@ -8812,11 +8844,17 @@ impl Picker {
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
-                    Browse::Files { .. } => vec![
-                        (Hint::Moves, "Move"),
-                        (Hint::Enter, "Open"),
-                        (Hint::Esc, "Close"),
-                    ],
+                    Browse::Files { .. } => {
+                        let mut hints = vec![(Hint::Moves, "Move")];
+                        if self.files_failed() {
+                            hints.push((Hint::Enter, "Retry"));
+                            hints.push((Hint::Ctrl('r'), "Retry"));
+                        } else {
+                            hints.push((Hint::Enter, "Open"));
+                        }
+                        hints.push((Hint::Esc, "Close"));
+                        hints
+                    }
                 },
             },
         }
@@ -17140,6 +17178,235 @@ mod tests {
         });
         let rendered = said(&picker);
         assert!(rendered.contains("binary file (2048 bytes)"), "{rendered}");
+    }
+
+    #[test]
+    fn quick_open_failed_lookup_retries_with_ctrl_r_and_enter() {
+        use luned::files::{ListedWorktreeFiles, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let first_asks = picker.asks();
+        assert!(
+            first_asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 1,
+            }),
+            "first asks were {first_asks:?}"
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        control(&mut picker, 'r');
+        assert!(
+            picker.asks().is_empty(),
+            "Enter and Ctrl+r must not issue duplicate asks while asking"
+        );
+
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Err("worktree unreachable".to_owned()),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("worktree unreachable"), "{shown}");
+        assert!(shown.contains("Ctrl+r or Enter to retry"), "{shown}");
+        assert!(shown.contains("<Ctrl r>"), "{shown}");
+        assert!(shown.contains("Retry"), "{shown}");
+
+        control(&mut picker, 'r');
+        let second_asks = picker.asks();
+        assert!(
+            second_asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 2,
+            }),
+            "Ctrl+r should retry failed file lookup, asks were {second_asks:?}"
+        );
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 2,
+            found: Err("still unreachable".to_owned()),
+        });
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let third_asks = picker.asks();
+        assert!(
+            third_asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 3,
+            }),
+            "Enter should retry failed file lookup, asks were {third_asks:?}"
+        );
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 3,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![WorktreeFileEntry {
+                    path: relative("src/lib.rs"),
+                    status: None,
+                }],
+                truncated: false,
+            }),
+        });
+        let recovered = said(&picker);
+        assert!(recovered.contains("src/lib.rs"), "{recovered}");
+        assert!(
+            !recovered.contains("Ctrl+r or Enter to retry"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn quick_open_preview_keeps_git_status_and_byte_size_in_header() {
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![
+                    WorktreeFileEntry {
+                        path: relative("src/main.rs"),
+                        status: Some(FileState::Unstaged),
+                    },
+                    WorktreeFileEntry {
+                        path: relative("assets/icon.png"),
+                        status: Some(FileState::Untracked),
+                    },
+                    WorktreeFileEntry {
+                        path: relative("README.md"),
+                        status: None,
+                    },
+                ],
+                truncated: false,
+            }),
+        });
+
+        let due = picker.due().expect("first file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("src/main.rs"),
+            read: Ok(ReadFileContent {
+                total_bytes: 128,
+                body: FileBody::Text {
+                    content: "fn main() {}\n".to_owned(),
+                    truncated: false,
+                },
+            }),
+        });
+        let text_rendered = said(&picker);
+        assert!(
+            text_rendered.contains("modified · 128 B"),
+            "{text_rendered}"
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let due = picker.due().expect("second file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("assets/icon.png"),
+            read: Ok(ReadFileContent {
+                total_bytes: 512,
+                body: FileBody::Binary,
+            }),
+        });
+        let binary_rendered = said(&picker);
+        assert!(
+            binary_rendered.contains("untracked · 512 B"),
+            "{binary_rendered}"
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let due = picker.due().expect("third file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("README.md"),
+            read: Ok(ReadFileContent {
+                total_bytes: 64,
+                body: FileBody::Text {
+                    content: "# hello\n".to_owned(),
+                    truncated: false,
+                },
+            }),
+        });
+        let plain_rendered = said(&picker);
+        assert!(plain_rendered.contains("64 B"), "{plain_rendered}");
+        assert!(!plain_rendered.contains("· 64 B"), "{plain_rendered}");
+    }
+
+    #[test]
+    fn quick_open_truncated_preview_keeps_notice_visible_inside_frame() {
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![WorktreeFileEntry {
+                    path: relative("src/big.rs"),
+                    status: Some(FileState::Staged),
+                }],
+                truncated: false,
+            }),
+        });
+        let due = picker.due().expect("selected file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        let content = (1..=60)
+            .map(|n| format!("let line_{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("src/big.rs"),
+            read: Ok(ReadFileContent {
+                total_bytes: 4096,
+                body: FileBody::Text {
+                    content,
+                    truncated: true,
+                },
+            }),
+        });
+
+        let rendered = said(&picker);
+        assert!(rendered.contains("staged · 4096 B"), "{rendered}");
+        assert!(rendered.contains("… (preview truncated)"), "{rendered}");
+
+        let tiny = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(tiny);
+        picker.draw(
+            &mut buffer,
+            tiny,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
     }
 
     #[test]
