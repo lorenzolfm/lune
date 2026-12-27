@@ -6023,19 +6023,8 @@ impl Runner {
             }
             Effect::TalkSpeakOn(root) => {
                 let folder = talk::Folder::at(root);
-                match folder.speak(true) {
-                    Ok(()) => {
-                        app.hands_free.speaks = true;
-                        app.sidebar.talk_speaks(true);
-                    }
-                    Err(error) => {
-                        let why = format!(
-                            "talk: whether Talk speaks its answers stays as it was: {}: {error}",
-                            folder.root().display()
-                        );
-                        app.notice_at(Level::Error, why, now);
-                    }
-                }
+                let turned = folder.speak(true);
+                app.talk_speak_on_result(&folder, turned, now);
             }
             Effect::TalkInterrupt(root) => {
                 let folder = talk::Folder::at(root);
@@ -7073,6 +7062,7 @@ impl App {
         };
         let (events, inbox) = events();
         let desktop = Desktop::unserved(&events);
+        let talk_dir = state_folder.join(talk::FOLDER);
         let state_folder = state::Folder::at(state_folder.to_owned());
         let (width, width_unread) = Width::kept(&state_folder);
         let folds = Folds::shared(&state_folder);
@@ -7102,6 +7092,11 @@ impl App {
             events,
             now: Moment::now(),
         });
+        if let Some(utf8) = talk_dir.to_str()
+            && let Ok(at) = Dir::parse(utf8)
+        {
+            app.sidebar.talk_at(at);
+        }
         app.notify_startup_issues(agent_unread, width_unread, lost);
         (app, Inbox::new(inbox))
     }
@@ -8971,7 +8966,6 @@ impl App {
             Event::Mutes(update) => {
                 let acts = self.alerts.apply_mutes(update);
                 self.alert(acts);
-                self.sync_sidebar_mute_state();
                 false
             }
             Event::Alerted(read) => {
@@ -10173,17 +10167,10 @@ impl App {
         self.alert(acts);
     }
 
-    fn sync_sidebar_mute_state(&mut self) {
-        let context = self.sidebar.row_context();
-        let mute_state = self.alerts.mute_state(context.machine(), context.within());
-        self.sidebar.mute_state(mute_state);
-    }
-
     fn toggle_mute(&mut self, on: &Machine, within: Within) {
         let named = self.sidebar.named_within(on, within);
         let MuteToggled { now, lost, acts } = self.alerts.toggle_mute(on, within);
         self.alert(acts);
-        self.sync_sidebar_mute_state();
         let (level, text) = match now {
             MuteNow::Muted => (Level::Info, format!("muted notifications: {named}")),
             MuteNow::Unmuted => (Level::Info, format!("unmuted notifications: {named}")),
@@ -11135,16 +11122,14 @@ impl App {
                     }
                     return self.read_aloud();
                 }
-                self.sync_sidebar_mute_state();
-                let asked = self.sidebar.key(key, now);
+                let asked = self.sidebar_key(key, now);
                 self.follow(asked, now);
                 return true;
             }
             None => {}
         }
         if self.sidebar.pressed() {
-            self.sync_sidebar_mute_state();
-            let asked = self.sidebar.key(key, now);
+            let asked = self.sidebar_key(key, now);
             self.follow(asked, now);
             return true;
         }
@@ -11283,8 +11268,7 @@ impl App {
         }
         match self.open_holder(no_box) {
             OpenHolder::Sidebar(_) => {
-                self.sync_sidebar_mute_state();
-                let asked = self.sidebar.key(key, now);
+                let asked = self.sidebar_key(key, now);
                 self.follow(asked, now);
                 true
             }
@@ -11730,6 +11714,51 @@ impl App {
         }
     }
 
+    fn live_toggles(&self) -> menu::Toggles {
+        menu::Toggles {
+            reduced_motion: menu::Toggle::of(self.motion.is_reduced()),
+            talk_speaks: menu::Toggle::of(self.hands_free.speaks),
+            talk_interrupt: menu::Toggle::of(self.hands_free.interrupts),
+        }
+    }
+
+    fn sidebar_key(&mut self, key: &KeyEvent, now: Moment) -> Asked {
+        let toggles = self.live_toggles();
+        let alerts = &self.alerts;
+        let menu_state = sidebar::MenuState {
+            toggles,
+            mute_state: &|on, within| alerts.mute_state(on, within),
+        };
+        self.sidebar.key_with_menu_state(key, now, &menu_state)
+    }
+
+    fn sidebar_keys_clicked(
+        &mut self,
+        keyed: crate::spots::Keyed,
+        key: &KeyEvent,
+        now: Moment,
+    ) -> Asked {
+        let toggles = self.live_toggles();
+        let alerts = &self.alerts;
+        let menu_state = sidebar::MenuState {
+            toggles,
+            mute_state: &|on, within| alerts.mute_state(on, within),
+        };
+        self.sidebar
+            .keys_clicked_with_menu_state(keyed, key, now, &menu_state)
+    }
+
+    fn sidebar_chose(&mut self, menu: MenuId, choice: menu::Choice, now: Moment) -> Asked {
+        let toggles = self.live_toggles();
+        let alerts = &self.alerts;
+        let menu_state = sidebar::MenuState {
+            toggles,
+            mute_state: &|on, within| alerts.mute_state(on, within),
+        };
+        self.sidebar
+            .chose_with_menu_state(menu, choice, now, &menu_state)
+    }
+
     fn context(&self) -> menu::Context {
         let context = match self.pane.side() {
             SplitSide::Sidebar(_) => self.sidebar.row_context(),
@@ -11790,10 +11819,8 @@ impl App {
             .with_foreign_size(foreign_size)
             .with_aloud_active(self.aloud_active())
             .with_mute_state(mute_state)
-            .with_reduced_motion(self.motion.is_reduced())
-            .with_toasts_paused(self.sidebar.notices().fading())
-            .with_talk_speaks(self.hands_free.speaks)
-            .with_talk_interrupt(self.hands_free.interrupts)
+            .with_toggles(self.live_toggles())
+            .with_toasts_fading(self.sidebar.notices().fading())
     }
 
     fn card_context(&self, card: Option<&flow_board::Card>) -> menu::Context {
@@ -12882,7 +12909,6 @@ impl App {
         let config = setting.config();
         self.esc_again = config.esc_again;
         self.motion = Motion::of_reduced(config.reduced_motion);
-        self.sidebar.reduced_motion(self.motion.is_reduced());
         self.dictation_mode = config.dictation_mode;
         self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
@@ -13291,12 +13317,11 @@ impl App {
     fn hit(&mut self, hit: Hit, now: Moment) {
         match hit {
             Hit::Keys(keyed, key) => {
-                self.sync_sidebar_mute_state();
-                let asked = self.sidebar.keys_clicked(keyed, &key, now);
+                let asked = self.sidebar_keys_clicked(keyed, &key, now);
                 self.follow(asked, now);
             }
             Hit::Menu(menu, choice) if self.over.is_none() => {
-                let asked = self.sidebar.chose(menu, choice, now);
+                let asked = self.sidebar_chose(menu, choice, now);
                 self.follow(asked, now);
             }
             Hit::Picker(number, pick) => {
@@ -13681,7 +13706,6 @@ impl App {
             }
             Asked::ToggleMotion => {
                 let reduced = self.motion.toggle();
-                self.sidebar.reduced_motion(reduced);
                 self.pacing.mark_dirty();
                 let text = if reduced {
                     "reduced motion: on"
@@ -16962,12 +16986,31 @@ impl App {
         self.notice_at(level, said, now);
     }
 
+    fn talk_speak_on_result(&mut self, folder: &talk::Folder, turned: io::Result<()>, now: Moment) {
+        match turned {
+            Ok(()) => {
+                self.hands_free.speaks = true;
+                if self.hands_free.looked.is_some() {
+                    self.hands_free.looked = Some(now.steady);
+                }
+            }
+            Err(error) => {
+                let why = format!(
+                    "talk: whether Talk speaks its answers stays as it was: {}: {error}",
+                    folder.root().display()
+                );
+                self.notice_at(Level::Error, why, now);
+            }
+        }
+    }
+
     fn talk_speaks_turned(&mut self, folder: &talk::Folder, turned: io::Result<bool>, now: Moment) {
         let (level, said) = match (turned, voiced::VOICE) {
             (Ok(true), Ok(_)) => {
                 self.hands_free.speaks = true;
-                self.hands_free.looked = Some(now.steady);
-                self.sidebar.talk_speaks(true);
+                if self.hands_free.looked.is_some() {
+                    self.hands_free.looked = Some(now.steady);
+                }
                 (
                     Level::Info,
                     "talk: Talk's answers are read aloud as they finish. A key in Talk, or Alt r, \
@@ -16977,8 +17020,9 @@ impl App {
             }
             (Ok(true), Err(voiced::NoVoice)) => {
                 self.hands_free.speaks = true;
-                self.hands_free.looked = Some(now.steady);
-                self.sidebar.talk_speaks(true);
+                if self.hands_free.looked.is_some() {
+                    self.hands_free.looked = Some(now.steady);
+                }
                 (
                     Level::Warn,
                     format!(
@@ -16989,8 +17033,9 @@ impl App {
             }
             (Ok(false), _) => {
                 self.hands_free.speaks = false;
-                self.hands_free.looked = Some(now.steady);
-                self.sidebar.talk_speaks(false);
+                if self.hands_free.looked.is_some() {
+                    self.hands_free.looked = Some(now.steady);
+                }
                 (
                     Level::Info,
                     "talk: Talk's answers are no longer read aloud".to_owned(),
@@ -17016,8 +17061,9 @@ impl App {
         let (level, said) = match turned {
             Ok(on) => {
                 self.hands_free.interrupts = on;
-                self.hands_free.looked = Some(now.steady);
-                self.sidebar.talk_interrupt(on);
+                if self.hands_free.looked.is_some() {
+                    self.hands_free.looked = Some(now.steady);
+                }
                 self.sync_echo();
                 let said = if on {
                     if voiced::ECHO_CANCELLATION {
@@ -17167,8 +17213,34 @@ impl App {
         assert!(!self.hands_free.saw_talk);
     }
 
+    fn sync_talk_toggles(&mut self, now: Moment) {
+        let look = self
+            .hands_free
+            .looked
+            .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
+        if !look {
+            return;
+        }
+        self.hands_free.looked = Some(now.steady);
+        let (speaks, interrupts) =
+            self.sidebar
+                .talk()
+                .map_or((false, voiced::ECHO_CANCELLATION), |at| {
+                    let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                    (
+                        folder.speaks().unwrap_or(self.hands_free.speaks),
+                        folder
+                            .interrupts(voiced::ECHO_CANCELLATION)
+                            .unwrap_or(self.hands_free.interrupts),
+                    )
+                });
+        self.hands_free.speaks = speaks;
+        self.hands_free.interrupts = interrupts;
+    }
+
     #[must_use]
     fn sync_hands_free(&mut self, now: Moment) -> bool {
+        self.sync_talk_toggles(now);
         let holds = self.desktop.reads_aloud();
         let mut dirty = false;
         if !holds {
@@ -17182,29 +17254,6 @@ impl App {
             assert!(self.hands_free.ear.is_none());
             assert!(!self.hands_free.saw_talk);
             return dirty;
-        }
-        let look = self
-            .hands_free
-            .looked
-            .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
-        if look {
-            self.hands_free.looked = Some(now.steady);
-            let (speaks, interrupts) =
-                self.sidebar
-                    .talk()
-                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
-                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
-                        (
-                            folder.speaks().unwrap_or(false),
-                            folder
-                                .interrupts(voiced::ECHO_CANCELLATION)
-                                .unwrap_or(voiced::ECHO_CANCELLATION),
-                        )
-                    });
-            self.hands_free.speaks = speaks;
-            self.hands_free.interrupts = interrupts;
-            self.sidebar.talk_speaks(speaks);
-            self.sidebar.talk_interrupt(interrupts);
         }
         self.sidebar.hands_free(self.hands_free.talk.on());
         self.sync_echo();
@@ -30657,6 +30706,116 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.context().action_label(Action::ToggleMute),
             "Mute worktree"
+        );
+    }
+
+    #[test]
+    fn non_reader_tick_loads_and_refreshes_talk_toggle_states_from_disk() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        assert!(!app.desktop.reads_aloud());
+        let root = state.path().join("Talk");
+        let folder = talk::Folder::at(root.clone());
+        let flipped_interrupt = !voiced::ECHO_CANCELLATION;
+        folder.speak(true).unwrap();
+        folder.set_interrupts(flipped_interrupt).unwrap();
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+
+        let now = Moment::now();
+        app.tick(now);
+        assert_eq!(
+            app.context().action_label(Action::TalkSpeaks),
+            "Speak answers (on)"
+        );
+        assert_eq!(app.context().talk_interrupt(), flipped_interrupt);
+
+        folder.speak(false).unwrap();
+        folder.set_interrupts(voiced::ECHO_CANCELLATION).unwrap();
+        let later = Moment {
+            steady: now.steady + HANDS_FREE_LOOK,
+            system: now.system + HANDS_FREE_LOOK,
+        };
+        app.tick(later);
+        assert_eq!(
+            app.context().action_label(Action::TalkSpeaks),
+            "Speak answers (off)"
+        );
+        assert_eq!(app.context().talk_interrupt(), voiced::ECHO_CANCELLATION);
+    }
+
+    #[test]
+    fn sidebar_menu_reflects_live_toggles_and_selected_row_mute_state() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        let folder = talk::Folder::at(root.clone());
+        folder.speak(true).unwrap();
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.tick(now);
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+
+        app.follow(Asked::ToggleMotion, now);
+        app.follow(Asked::Log(LogCommand::TogglePause), now);
+
+        let project = ProjectId::of(1).unwrap();
+        let worktree = WorktreeId::of(100).unwrap();
+        let within_worktree = Within::Worktree(project, worktree);
+        app.follow(
+            Asked::ToggleMute {
+                on: Machine::Local,
+                within: within_worktree,
+            },
+            now,
+        );
+
+        let press = |app: &mut App, code: KeyCode| {
+            let _ = app.key(&KeyEvent::from(code), now);
+        };
+        while app.sidebar.row_context().within() != within_worktree {
+            press(&mut app, KeyCode::Char('j'));
+        }
+
+        press(&mut app, KeyCode::Char(menu::SIDEBAR_MENU));
+        let worktree_menu = app
+            .sidebar
+            .open_menu_context()
+            .expect("sidebar menu opens on worktree")
+            .clone();
+        assert_eq!(
+            worktree_menu.action_label(Action::ToggleMute),
+            "Unmute worktree"
+        );
+        assert_eq!(
+            worktree_menu.action_label(Action::ToggleMotion),
+            "Reduced motion (on)"
+        );
+        assert_eq!(
+            worktree_menu.action_label(Action::PauseToasts),
+            "Pause toasts (on)"
+        );
+        assert_eq!(
+            worktree_menu.action_label(Action::TalkSpeaks),
+            "Speak answers (on)"
+        );
+
+        press(&mut app, KeyCode::Esc);
+        while app.sidebar.row_context().within() != Within::Project(project) {
+            press(&mut app, KeyCode::Char('k'));
+        }
+        press(&mut app, KeyCode::Char(menu::SIDEBAR_MENU));
+        let project_menu = app
+            .sidebar
+            .open_menu_context()
+            .expect("sidebar menu opens on project");
+        assert_eq!(
+            project_menu.action_label(Action::ToggleMute),
+            "Mute project"
         );
     }
 

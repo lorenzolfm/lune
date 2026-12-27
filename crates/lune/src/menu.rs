@@ -77,6 +77,7 @@ use crate::statusbar::ForeignSize;
 use crate::sweep::Join;
 use crate::talk;
 use crate::viewed::{Placing, ScrollbackCommand, ScrollbackContext};
+use crate::voiced;
 
 pub const ALL_KEYS: char = '?';
 const ALL_KEYS_DOES: &str = "All keys";
@@ -2653,6 +2654,23 @@ impl Toggle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Toggles {
+    pub(crate) reduced_motion: Toggle,
+    pub(crate) talk_speaks: Toggle,
+    pub(crate) talk_interrupt: Toggle,
+}
+
+impl Default for Toggles {
+    fn default() -> Self {
+        Self {
+            reduced_motion: Toggle::Off,
+            talk_speaks: Toggle::Off,
+            talk_interrupt: Toggle::of(voiced::ECHO_CANCELLATION),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
@@ -2661,12 +2679,10 @@ pub struct Context {
     pane: ActivePane,
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
-    hands_free: bool,
+    hands_free: Toggle,
     mute_state: MuteState,
-    reduced_motion: Toggle,
+    toggles: Toggles,
     toasts_fading: Fading,
-    talk_speaks: Toggle,
-    talk_interrupt: Toggle,
     can_dictate: bool,
     pane_layout: PaneLayout,
     foreign_size: Option<ForeignSize>,
@@ -2977,21 +2993,18 @@ fn view_named(view: ViewKey) -> String {
 }
 
 impl Context {
-    #[must_use]
-    pub fn of_machine(machine: Machine, origin: Origin) -> Context {
+    fn new(machine: Machine, focus: Focus, origin: Origin) -> Context {
         Context {
             machine,
-            focus: Focus::Machine,
+            focus,
             origin,
             pane: ActivePane::Plain,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
-            hands_free: false,
+            hands_free: Toggle::Off,
             mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
+            toggles: Toggles::default(),
             toasts_fading: Fading::default(),
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::Off,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
             foreign_size: None,
@@ -3003,28 +3016,13 @@ impl Context {
     }
 
     #[must_use]
+    pub fn of_machine(machine: Machine, origin: Origin) -> Context {
+        Context::new(machine, Focus::Machine, origin)
+    }
+
+    #[must_use]
     pub fn of_project(machine: Machine, project: ProjectTarget, origin: Origin) -> Context {
-        Context {
-            machine,
-            focus: Focus::Project(project),
-            origin,
-            pane: ActivePane::Plain,
-            watched_pr: None,
-            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
-            hands_free: false,
-            mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
-            toasts_fading: Fading::default(),
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::Off,
-            can_dictate: false,
-            pane_layout: PaneLayout::Single,
-            foreign_size: None,
-            aloud_active: false,
-            active_flows: Arc::default(),
-            ship: None,
-            whole: None,
-        }
+        Context::new(machine, Focus::Project(project), origin)
     }
 
     #[must_use]
@@ -3034,30 +3032,14 @@ impl Context {
         worktree: WorktreeRow,
         origin: Origin,
     ) -> Context {
-        Context {
+        Context::new(
             machine,
-            focus: Focus::Worktree {
+            Focus::Worktree {
                 project_dir,
                 worktree,
             },
             origin,
-            pane: ActivePane::Plain,
-            watched_pr: None,
-            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
-            hands_free: false,
-            mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
-            toasts_fading: Fading::default(),
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::Off,
-            can_dictate: false,
-            pane_layout: PaneLayout::Single,
-            foreign_size: None,
-            aloud_active: false,
-            active_flows: Arc::default(),
-            ship: None,
-            whole: None,
-        }
+        )
     }
 
     #[must_use]
@@ -3068,31 +3050,15 @@ impl Context {
         view: ViewRow,
         origin: Origin,
     ) -> Context {
-        Context {
+        Context::new(
             machine,
-            focus: Focus::View {
+            Focus::View {
                 project_dir,
                 worktree,
                 view: Box::new(view),
             },
             origin,
-            pane: ActivePane::Plain,
-            watched_pr: None,
-            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
-            hands_free: false,
-            mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
-            toasts_fading: Fading::default(),
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::Off,
-            can_dictate: false,
-            pane_layout: PaneLayout::Single,
-            foreign_size: None,
-            aloud_active: false,
-            active_flows: Arc::default(),
-            ship: None,
-            whole: None,
-        }
+        )
     }
 
     #[must_use]
@@ -3104,32 +3070,16 @@ impl Context {
         rest: Rest,
         origin: Origin,
     ) -> Context {
-        Context {
+        Context::new(
             machine,
-            focus: Focus::Sleeping {
+            Focus::Sleeping {
                 project_dir,
                 worktree,
                 view,
                 rest,
             },
             origin,
-            pane: ActivePane::Plain,
-            watched_pr: None,
-            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
-            hands_free: false,
-            mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
-            toasts_fading: Fading::default(),
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::Off,
-            can_dictate: false,
-            pane_layout: PaneLayout::Single,
-            foreign_size: None,
-            aloud_active: false,
-            active_flows: Arc::default(),
-            ship: None,
-            whole: None,
-        }
+        )
     }
 
     #[must_use]
@@ -3141,37 +3091,21 @@ impl Context {
         kind: NonTerminalKind,
         origin: Origin,
     ) -> Context {
-        Context {
+        Context::new(
             machine,
-            focus: Focus::NonTerminal {
+            Focus::NonTerminal {
                 project_dir,
                 worktree,
                 view,
                 kind,
             },
             origin,
-            pane: ActivePane::Plain,
-            watched_pr: None,
-            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
-            hands_free: false,
-            mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
-            toasts_fading: Fading::default(),
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::Off,
-            can_dictate: false,
-            pane_layout: PaneLayout::Single,
-            foreign_size: None,
-            aloud_active: false,
-            active_flows: Arc::default(),
-            ship: None,
-            whole: None,
-        }
+        )
     }
 
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
-        self.hands_free = hands_free;
+        self.hands_free = Toggle::of(hands_free);
         self
     }
 
@@ -3182,26 +3116,35 @@ impl Context {
     }
 
     #[must_use]
-    pub fn with_reduced_motion(mut self, reduced_motion: bool) -> Context {
-        self.reduced_motion = Toggle::of(reduced_motion);
+    pub(crate) fn with_toggles(mut self, toggles: Toggles) -> Context {
+        self.toggles = toggles;
         self
     }
 
     #[must_use]
-    pub fn with_toasts_paused(mut self, toasts_fading: Fading) -> Context {
+    pub fn with_toasts_fading(mut self, toasts_fading: Fading) -> Context {
         self.toasts_fading = toasts_fading;
         self
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn with_talk_speaks(mut self, talk_speaks: bool) -> Context {
-        self.talk_speaks = Toggle::of(talk_speaks);
+    pub fn with_reduced_motion(mut self, reduced_motion: bool) -> Context {
+        self.toggles.reduced_motion = Toggle::of(reduced_motion);
         self
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_talk_speaks(mut self, talk_speaks: bool) -> Context {
+        self.toggles.talk_speaks = Toggle::of(talk_speaks);
+        self
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub fn with_talk_interrupt(mut self, talk_interrupt: bool) -> Context {
-        self.talk_interrupt = Toggle::of(talk_interrupt);
+        self.toggles.talk_interrupt = Toggle::of(talk_interrupt);
         self
     }
 
@@ -3226,7 +3169,7 @@ impl Context {
     #[cfg(test)]
     #[must_use]
     pub fn hands_free(&self) -> bool {
-        self.hands_free
+        self.hands_free.is_on()
     }
 
     #[cfg(test)]
@@ -3238,7 +3181,7 @@ impl Context {
     #[cfg(test)]
     #[must_use]
     pub fn reduced_motion(&self) -> bool {
-        self.reduced_motion.is_on()
+        self.toggles.reduced_motion.is_on()
     }
 
     #[cfg(test)]
@@ -3250,13 +3193,13 @@ impl Context {
     #[cfg(test)]
     #[must_use]
     pub fn talk_speaks(&self) -> bool {
-        self.talk_speaks.is_on()
+        self.toggles.talk_speaks.is_on()
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn talk_interrupt(&self) -> bool {
-        self.talk_interrupt.is_on()
+        self.toggles.talk_interrupt.is_on()
     }
 
     #[must_use]
@@ -3317,13 +3260,15 @@ impl Context {
 
     fn own_action_label(&self, action: Action) -> &'static str {
         match action {
-            Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
+            Action::TalkHandsFree if self.hands_free.is_on() => "Hands-free (on)",
             Action::TalkHandsFree => "Hands-free (off)",
-            Action::TalkSpeaks if self.talk_speaks.is_on() => "Speak answers (on)",
+            Action::TalkSpeaks if self.toggles.talk_speaks.is_on() => "Speak answers (on)",
             Action::TalkSpeaks => "Speak answers (off)",
-            Action::TalkInterrupt if self.talk_interrupt.is_on() => "Interrupt reading (on)",
+            Action::TalkInterrupt if self.toggles.talk_interrupt.is_on() => {
+                "Interrupt reading (on)"
+            }
             Action::TalkInterrupt => "Interrupt reading (off)",
-            Action::ToggleMotion if self.reduced_motion.is_on() => "Reduced motion (on)",
+            Action::ToggleMotion if self.toggles.reduced_motion.is_on() => "Reduced motion (on)",
             Action::ToggleMotion => "Reduced motion (off)",
             Action::PauseToasts => match self.toasts_fading {
                 Fading::Paused(_) => "Pause toasts (on)",
@@ -15980,7 +15925,7 @@ mod tests {
             (Fading::Never, "Pause toasts (off in config)"),
         ] {
             let context =
-                Context::of_machine(Machine::Local, Origin::Views).with_toasts_paused(fading);
+                Context::of_machine(Machine::Local, Origin::Views).with_toasts_fading(fading);
             assert_eq!(context.toasts_fading(), fading);
             assert_eq!(
                 label_in(&context, Domain::Log, Action::PauseToasts),

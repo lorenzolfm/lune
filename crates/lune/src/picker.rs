@@ -15558,7 +15558,7 @@ mod tests {
         let context = Context::of_machine(Machine::Local, Origin::Views)
             .with_mute_state(MuteState::MutedAndSilenced)
             .with_reduced_motion(true)
-            .with_toasts_paused(Fading::Never)
+            .with_toasts_fading(Fading::Never)
             .with_talk_speaks(true)
             .with_talk_interrupt(true);
 

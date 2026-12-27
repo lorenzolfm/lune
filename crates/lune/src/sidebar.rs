@@ -102,7 +102,7 @@ use crate::menu::{
     HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
     MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
     PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
-    SweptDid, Toggle, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext,
+    SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext,
     WorktreeRow,
 };
 use crate::moonlight;
@@ -129,7 +129,6 @@ use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
 use crate::told;
 use crate::tray;
 use crate::viewed::{FocusedView, Placing, ScrollbackCommand};
-use crate::voiced;
 
 pub const COLUMNS: u16 = 32;
 
@@ -4494,6 +4493,19 @@ struct InboxEnded {
     error: Option<String>,
 }
 
+pub struct MenuState<'a> {
+    pub toggles: Toggles,
+    pub mute_state: &'a dyn Fn(&Machine, Within) -> MuteState,
+}
+
+#[cfg(test)]
+fn default_menu_state() -> MenuState<'static> {
+    MenuState {
+        toggles: Toggles::default(),
+        mute_state: &|_, _| MuteState::Unmuted,
+    }
+}
+
 pub struct SidebarState {
     host: Option<Host>,
     this: String,
@@ -4528,10 +4540,6 @@ pub struct SidebarState {
     aloud: Option<aloud::Shown>,
     remote_reader: bool,
     hands_free: bool,
-    mute_state: MuteState,
-    reduced_motion: Toggle,
-    talk_speaks: Toggle,
-    talk_interrupt: Toggle,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
@@ -5605,22 +5613,6 @@ impl Sidebar {
         self.edit_without_layout(|state| state.hands_free = on);
     }
 
-    pub fn mute_state(&mut self, mute_state: MuteState) {
-        self.edit_without_layout(|state| state.mute_state = mute_state);
-    }
-
-    pub fn reduced_motion(&mut self, reduced: bool) {
-        self.edit_without_layout(|state| state.reduced_motion = Toggle::of(reduced));
-    }
-
-    pub fn talk_speaks(&mut self, speaks: bool) {
-        self.edit_without_layout(|state| state.talk_speaks = Toggle::of(speaks));
-    }
-
-    pub fn talk_interrupt(&mut self, interrupts: bool) {
-        self.edit_without_layout(|state| state.talk_interrupt = Toggle::of(interrupts));
-    }
-
     pub fn aloud_buttons(&self) -> &Spots<aloud::Button> {
         self.state().aloud_buttons()
     }
@@ -5715,8 +5707,18 @@ impl Sidebar {
         self.state().view()
     }
 
+    #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent, now: Moment) -> Asked {
-        self.edit(|state| state.key_from(key, now, Came::Typed))
+        self.key_with_menu_state(key, now, &default_menu_state())
+    }
+
+    pub fn key_with_menu_state(
+        &mut self,
+        key: &KeyEvent,
+        now: Moment,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
+        self.edit(|state| state.key_from(key, now, Came::Typed, menu_state))
     }
 
     #[must_use]
@@ -5758,6 +5760,12 @@ impl Sidebar {
     #[must_use]
     pub fn row_context(&self) -> Context {
         self.state().row_context()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn open_menu_context(&self) -> Option<&Context> {
+        self.state().open().map(Menu::context)
     }
 
     #[must_use]
@@ -5877,12 +5885,34 @@ impl Sidebar {
         self.edit(|state| state.pull_in_menu(context, work, pulls))
     }
 
+    #[cfg(test)]
     pub fn chose(&mut self, menu: MenuId, choice: Choice, now: Moment) -> Asked {
-        self.edit(|state| state.chose(menu, choice, now))
+        self.chose_with_menu_state(menu, choice, now, &default_menu_state())
     }
 
+    pub fn chose_with_menu_state(
+        &mut self,
+        menu: MenuId,
+        choice: Choice,
+        now: Moment,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
+        self.edit(|state| state.chose(menu, choice, now, menu_state))
+    }
+
+    #[cfg(test)]
     pub fn keys_clicked(&mut self, keyed: Keyed, key: &KeyEvent, now: Moment) -> Asked {
-        self.edit(|state| state.keys_clicked(keyed, key, now))
+        self.keys_clicked_with_menu_state(keyed, key, now, &default_menu_state())
+    }
+
+    pub fn keys_clicked_with_menu_state(
+        &mut self,
+        keyed: Keyed,
+        key: &KeyEvent,
+        now: Moment,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
+        self.edit(|state| state.keys_clicked(keyed, key, now, menu_state))
     }
 
     pub fn scroll_menu(&mut self, menu: MenuId, by: isize) {
@@ -5941,7 +5971,6 @@ impl Sidebar {
         self.state().talk_agent()
     }
 
-    #[cfg(test)]
     pub fn talk_at(&mut self, at: Dir) {
         self.edit(|state| state.talk = Ok(at));
     }
@@ -6067,10 +6096,6 @@ impl SidebarState {
             aloud: None,
             remote_reader: false,
             hands_free: false,
-            mute_state: MuteState::Unmuted,
-            reduced_motion: Toggle::Off,
-            talk_speaks: Toggle::Off,
-            talk_interrupt: Toggle::of(voiced::ECHO_CANCELLATION),
             making: BTreeMap::new(),
             making_here: None,
             filing: BTreeMap::new(),
@@ -10322,7 +10347,13 @@ impl SidebarState {
         }
     }
 
-    fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came) -> Asked {
+    fn key_from(
+        &mut self,
+        key: &KeyEvent,
+        now: Moment,
+        came: Came,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
         self.clear_pending_worktree_focus();
         self.notices.clock(now);
         if self.pressed() {
@@ -10341,7 +10372,7 @@ impl SidebarState {
         match self.modes.mode() {
             Mode::Menu(placed, menu) => match (placed, menu.as_ref()) {
                 (Placed::Sidebar, Menu::Waiting(_)) => {
-                    self.waiting_sidebar_menu_key(key, now.system, wait, shortcuts)
+                    self.waiting_sidebar_menu_key(key, now.system, wait, shortcuts, menu_state)
                 }
                 (Placed::Afloat, Menu::Waiting(_)) => {
                     if key.kind != KeyEventKind::Repeat && menu::closes(key) {
@@ -10360,7 +10391,7 @@ impl SidebarState {
                 let Some(bare) = BareKey::shortcut(key, shortcuts) else {
                     return Asked::Nothing;
                 };
-                self.all_keys_key(bare, now.system, wait)
+                self.all_keys_key(bare, now.system, wait, menu_state)
             }
             Mode::Pending(Pending::Chord(..)) => {
                 if matches!(key.code, KeyCode::Modifier(_)) {
@@ -10369,7 +10400,7 @@ impl SidebarState {
                 let Some((lead, idle)) = self.modes.take_chord() else {
                     unreachable!("matched an active chord mode");
                 };
-                self.chord_key(lead, idle, key, now.system, wait, shortcuts)
+                self.chord_key(lead, idle, key, now.system, wait, shortcuts, menu_state)
             }
             mode @ (Mode::Reorder(_) | Mode::MoveFlow(_)) => {
                 let holds_flow = matches!(mode, Mode::MoveFlow(_));
@@ -10387,7 +10418,7 @@ impl SidebarState {
                         let Some(idle) = self.unselect() else {
                             unreachable!("matched an active reorder mode");
                         };
-                        self.top_key(idle, bare, now.system, wait)
+                        self.top_key(idle, bare, now.system, wait, menu_state)
                     }
                 }
             }
@@ -10398,7 +10429,7 @@ impl SidebarState {
                 let Some(idle) = self.modes.idle_slot() else {
                     unreachable!("matched idle mode");
                 };
-                self.top_key(idle, bare, now.system, wait)
+                self.top_key(idle, bare, now.system, wait, menu_state)
             }
         }
     }
@@ -10409,6 +10440,7 @@ impl SidebarState {
         wall: SystemTime,
         wait: ChordWait,
         shortcuts: SingleKeyShortcuts,
+        menu_state: &MenuState<'_>,
     ) -> Asked {
         if key.kind == KeyEventKind::Repeat {
             return Asked::Nothing;
@@ -10419,7 +10451,7 @@ impl SidebarState {
         }
         if let Some(bare) = BareKey::shortcut(key, shortcuts) {
             let idle = self.modes.clear_to_idle();
-            self.top_key(idle, bare, wall, wait)
+            self.top_key(idle, bare, wall, wait, menu_state)
         } else {
             Asked::Nothing
         }
@@ -10435,6 +10467,10 @@ impl SidebarState {
         self.drive_open_interactive(wall, |menu| menu.key(key, shortcuts))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chord dispatch carries the active chord, key timing, and menu state"
+    )]
     fn chord_key(
         &mut self,
         lead: Lead,
@@ -10443,6 +10479,7 @@ impl SidebarState {
         wall: SystemTime,
         wait: ChordWait,
         shortcuts: SingleKeyShortcuts,
+        menu_state: &MenuState<'_>,
     ) -> Asked {
         let follow = KeyCode::Char(lead.chord().follow().get());
         let bare = if key.code == follow && menu::bare(key) {
@@ -10488,7 +10525,7 @@ impl SidebarState {
                 Lead::Yank => return self.yank_lit(),
             }
         }
-        self.top_key(idle, bare, wall, wait)
+        self.top_key(idle, bare, wall, wait, menu_state)
     }
 
     fn top_key(
@@ -10497,9 +10534,10 @@ impl SidebarState {
         key: BareKey,
         wall: SystemTime,
         wait: ChordWait,
+        menu_state: &MenuState<'_>,
     ) -> Asked {
         self.modes.assert_idle(idle);
-        if let Some(asked) = self.section_key(key, wall, wait) {
+        if let Some(asked) = self.section_key(key, wall, wait, menu_state) {
             return asked;
         }
         match key.code() {
@@ -10537,7 +10575,7 @@ impl SidebarState {
                 Some(Top::Flash) => return Asked::Flash,
                 Some(Top::Fold(folded)) => self.fold(folded, wall),
                 Some(Top::Insert) => return self.go_lit(wall),
-                Some(Top::Menu) => return self.open_menu(),
+                Some(Top::Menu) => return self.open_menu(menu_state),
                 Some(Top::Command(Command::Search)) => self.open_search(wall),
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
                 Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
@@ -10561,7 +10599,13 @@ impl SidebarState {
         Asked::Nothing
     }
 
-    fn section_key(&mut self, key: BareKey, wall: SystemTime, wait: ChordWait) -> Option<Asked> {
+    fn section_key(
+        &mut self,
+        key: BareKey,
+        wall: SystemTime,
+        wait: ChordWait,
+        menu_state: &MenuState<'_>,
+    ) -> Option<Asked> {
         let switched = match key.code() {
             KeyCode::Tab => Some(self.showing.next().section()),
             KeyCode::BackTab => Some(self.showing.before().section()),
@@ -10669,7 +10713,7 @@ impl SidebarState {
                     self.pend(Pending::AllKeys(AllKeys::default()));
                     Asked::Nothing
                 }
-                Some(Top::Menu) => self.open_menu(),
+                Some(Top::Menu) => self.open_menu(menu_state),
                 Some(Top::Command(Command::Dismiss)) => {
                     self.dismiss_notice();
                     Asked::Nothing
@@ -10732,7 +10776,13 @@ impl SidebarState {
         [shows, shell, fades, changes].into_iter().flatten().min()
     }
 
-    fn all_keys_key(&mut self, bare: BareKey, wall: SystemTime, wait: ChordWait) -> Asked {
+    fn all_keys_key(
+        &mut self,
+        bare: BareKey,
+        wall: SystemTime,
+        wait: ChordWait,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
         let by = match bare.code() {
             KeyCode::Down | KeyCode::Char('j') => 1,
             KeyCode::Up | KeyCode::Char('k') => -1,
@@ -10742,7 +10792,7 @@ impl SidebarState {
             }
             _ => {
                 let idle = self.modes.clear_to_idle();
-                return self.top_key(idle, bare, wall, wait);
+                return self.top_key(idle, bare, wall, wait, menu_state);
             }
         };
         let room = self.bottom_room();
@@ -11320,16 +11370,15 @@ impl SidebarState {
         }
     }
 
-    fn open_menu(&mut self) -> Asked {
-        let context = self
-            .row_context()
+    fn open_menu(&mut self, menu_state: &MenuState<'_>) -> Asked {
+        let row = self.row_context();
+        let mute_state = (menu_state.mute_state)(row.machine(), row.within());
+        let context = row
             .with_hands_free(self.hands_free)
             .with_aloud_active(self.aloud.is_some() || self.remote_reader)
-            .with_mute_state(self.mute_state)
-            .with_reduced_motion(self.reduced_motion.is_on())
-            .with_toasts_paused(self.notices.fading())
-            .with_talk_speaks(self.talk_speaks.is_on())
-            .with_talk_interrupt(self.talk_interrupt.is_on());
+            .with_mute_state(mute_state)
+            .with_toggles(menu_state.toggles)
+            .with_toasts_fading(self.notices.fading());
         if self.showing == Showing::Flows
             && let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned()
         {
@@ -12283,12 +12332,18 @@ impl SidebarState {
         self.shown_on_its_way(|it| it.making() == Some(work))
     }
 
-    fn chose(&mut self, menu: MenuId, choice: Choice, now: Moment) -> Asked {
+    fn chose(
+        &mut self,
+        menu: MenuId,
+        choice: Choice,
+        now: Moment,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
         if self.open().is_none_or(|open| open.number() != menu) {
             return Asked::Nothing;
         }
         match choice {
-            Choice::Key(key) => self.key_from(&key, now, Came::Typed),
+            Choice::Key(key) => self.key_from(&key, now, Came::Typed, menu_state),
             Choice::Skill(name) => self.pick(&name, now.system),
             Choice::Flow(worktree) => {
                 let lit = self.modes.open_mut().is_some_and(|open| match open {
@@ -12298,13 +12353,24 @@ impl SidebarState {
                 if !lit {
                     return Asked::Nothing;
                 }
-                self.key_from(&KeyEvent::from(KeyCode::Enter), now, Came::Typed)
+                self.key_from(
+                    &KeyEvent::from(KeyCode::Enter),
+                    now,
+                    Came::Typed,
+                    menu_state,
+                )
             }
             Choice::FlowHarness(harness) => self.pick_flow_harness(harness, now.system),
         }
     }
 
-    fn keys_clicked(&mut self, keyed: Keyed, key: &KeyEvent, now: Moment) -> Asked {
+    fn keys_clicked(
+        &mut self,
+        keyed: Keyed,
+        key: &KeyEvent,
+        now: Moment,
+        menu_state: &MenuState<'_>,
+    ) -> Asked {
         let there = match self.bottom() {
             Bottom::Hint | Bottom::Keys(..) | Bottom::AllKeys(_) => Some(Keyed::Legend),
             Bottom::Search(_) => Some(Keyed::Search),
@@ -12314,7 +12380,7 @@ impl SidebarState {
         if !self.has_keys() || there != Some(keyed) {
             return Asked::Nothing;
         }
-        self.key_from(key, now, Came::Read)
+        self.key_from(key, now, Came::Read, menu_state)
     }
 
     fn pick(&mut self, name: &Name, wall: SystemTime) -> Asked {
