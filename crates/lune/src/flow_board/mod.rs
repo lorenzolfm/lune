@@ -144,6 +144,7 @@ struct LaidLane {
     body: Rect,
     top: usize,
     rows: Vec<Row>,
+    more: [Option<Rect>; 2],
 }
 
 impl LaidLane {
@@ -372,6 +373,11 @@ impl BoardPane {
     #[must_use]
     pub fn is_dragging(&self) -> bool {
         self.dragging.is_some()
+    }
+
+    #[must_use]
+    pub fn is_capturing_keys(&self) -> bool {
+        self.asks != Asking::Nothing
     }
 
     #[must_use]
@@ -743,7 +749,22 @@ impl BoardPane {
         }
     }
 
+    fn dismiss_clear(&mut self) -> bool {
+        if matches!(self.asks, Asking::Clears(_)) {
+            self.asks = Asking::Nothing;
+            true
+        } else {
+            false
+        }
+    }
+
     fn press_chart(&mut self, at: Position, now: Instant) -> BoardAction {
+        let dismissed = self.dismiss_clear();
+        let action = self.press_chart_at(at, now);
+        or_redraw(action, dismissed)
+    }
+
+    fn press_chart_at(&mut self, at: Position, now: Instant) -> BoardAction {
         if let Some(turned) = self.press_tab(at) {
             return turned;
         }
@@ -823,6 +844,12 @@ impl BoardPane {
     }
 
     fn press(&mut self, at: Position, now: Instant) -> BoardAction {
+        let dismissed = self.dismiss_clear();
+        let action = self.press_at(at, now);
+        or_redraw(action, dismissed)
+    }
+
+    fn press_at(&mut self, at: Position, now: Instant) -> BoardAction {
         self.dragging = None;
         if let Some(turned) = self.press_tab(at) {
             return turned;
@@ -837,6 +864,12 @@ impl BoardPane {
         if lane.heading.contains(at) {
             let column = lane.column;
             return self.enter(column);
+        }
+        let step = usize::from(lane.body.height.saturating_sub(2).max(1)).cast_signed();
+        for (more, by) in lane.more.into_iter().zip([-step, step]) {
+            if more.is_some_and(|more| more.contains(at)) {
+                return self.scroll(at, by);
+            }
         }
         let Some(Row::Card { at: card_at, .. }) = lane.row_at(at) else {
             return BoardAction::None;
@@ -1096,7 +1129,7 @@ impl BoardPane {
                 drop: self.drop_shown(board),
                 source: self.asks.source().and_then(|key| board.find(key)),
             };
-            render::draw_lane(buffer, body, &lane, top, &look);
+            let more = render::draw_lane(buffer, body, &lane, top, &look);
             if let Some(span) = selected.and_then(|at| lane.span_of(at))
                 && let Some(row) = span.start.checked_sub(top)
                 && row < usize::from(body.height)
@@ -1110,6 +1143,7 @@ impl BoardPane {
                 body: local(body),
                 top,
                 rows: lane.rows,
+                more: more.map(|at| at.map(local)),
             });
         }
         cursor
@@ -1140,6 +1174,13 @@ const fn redrawn(changed: bool) -> BoardAction {
         BoardAction::Redraw
     } else {
         BoardAction::None
+    }
+}
+
+fn or_redraw(action: BoardAction, dismissed: bool) -> BoardAction {
+    match action {
+        BoardAction::None if dismissed => BoardAction::Redraw,
+        action => action,
     }
 }
 

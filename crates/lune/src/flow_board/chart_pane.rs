@@ -34,6 +34,7 @@ struct Laid {
     window: Range<usize>,
     layers: usize,
     hidden: [Option<Rect>; 2],
+    more: [Option<Rect>; 2],
 }
 
 impl Laid {
@@ -364,6 +365,16 @@ impl ChartPane {
         if !self.laid.body.contains(at) {
             return Pressed::Nothing;
         }
+        let step = usize::from(self.laid.body.height.saturating_sub(2).max(1)).cast_signed();
+        for (more, by) in self.laid.more.into_iter().zip([-step, step]) {
+            if more.is_some_and(|more| more.contains(at)) {
+                return if self.scroll(by) {
+                    Pressed::Scrolled
+                } else {
+                    Pressed::Nothing
+                };
+            }
+        }
         let row = self.top + usize::from(at.y - self.laid.body.y);
         let x = at.x - self.laid.body.x;
         let on = self.laid.placed.iter().find(|it| {
@@ -419,7 +430,7 @@ impl ChartPane {
                 self.top = revealing(rows, self.top, room, view.rows);
             }
         }
-        draw_body(
+        let more = draw_body(
             buffer,
             body,
             &view,
@@ -446,6 +457,7 @@ impl ChartPane {
             window: view.window.clone(),
             layers: layers.unwrap_or(0),
             hidden: hidden.unwrap_or_default().map(|at| at.map(local)),
+            more: more.map(|at| at.map(local)),
             placed: view.placed,
         };
         let row = rows?
@@ -564,7 +576,13 @@ impl Drawn<'_> {
     }
 }
 
-fn draw_body(buffer: &mut Buffer, body: Rect, view: &View, top: usize, drawn: &Drawn<'_>) {
+fn draw_body(
+    buffer: &mut Buffer,
+    body: Rect,
+    view: &View,
+    top: usize,
+    drawn: &Drawn<'_>,
+) -> [Option<Rect>; 2] {
     let shown = top..top + usize::from(body.height);
     let y_of = |row: usize| {
         let row = row.checked_sub(top).filter(|_| shown.contains(&row))?;
@@ -637,7 +655,7 @@ fn draw_body(buffer: &mut Buffer, body: Rect, view: &View, top: usize, drawn: &D
     } else {
         0
     };
-    render::draw_more(buffer, body, above, below);
+    render::draw_more(buffer, body, above, below)
 }
 
 pub const OWN: &str = "On their own";

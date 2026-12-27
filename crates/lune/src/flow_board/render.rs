@@ -787,10 +787,10 @@ pub fn draw_lane(
     held: &LaneRows,
     top: usize,
     look: &LaneLook<'_>,
-) {
+) -> [Option<Rect>; 2] {
     let room = usize::from(body.height);
     if body.is_empty() {
-        return;
+        return [None; 2];
     }
     let shown = top..(top + room).min(held.rows.len());
     let dropped = Line::styled(
@@ -839,12 +839,12 @@ pub fn draw_lane(
     } else {
         0
     };
-    draw_more(buffer, body, above, below);
+    draw_more(buffer, body, above, below)
 }
 
-pub fn draw_more(buffer: &mut Buffer, body: Rect, above: usize, below: usize) {
+pub fn draw_more(buffer: &mut Buffer, body: Rect, above: usize, below: usize) -> [Option<Rect>; 2] {
     if body.is_empty() {
-        return;
+        return [None; 2];
     }
     let mut hinted = |y: u16, count: usize, mark: &str| {
         let said = format!("{mark} {count} more");
@@ -861,13 +861,11 @@ pub fn draw_more(buffer: &mut Buffer, body: Rect, above: usize, below: usize) {
             buffer[(x, y)].reset();
         }
         put(buffer, row, &line);
+        row
     };
-    if above > 0 {
-        hinted(body.y, above, "↑");
-    }
-    if below > 0 && body.height > 1 {
-        hinted(body.bottom() - 1, below, "↓");
-    }
+    let top = (above > 0).then(|| hinted(body.y, above, "↑"));
+    let bottom = (below > 0 && body.height > 1).then(|| hinted(body.bottom() - 1, below, "↓"));
+    [top, bottom]
 }
 
 fn draw_card_row(
