@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use serde::Deserialize;
 use wt::repo::Repo;
 
 use crate::git::{self, Git, NamedBranch, OsDir, Symbolic};
+use crate::links::{RemotesWithin, SshHostWithin};
 use crate::repositories::OWNED_FOLDER;
 use crate::{links, log, program};
 
@@ -337,22 +338,16 @@ pub(crate) fn found_github(kept_dirs: Result<&[Dir], &str>) -> Result<FoundGitHu
         ),
     };
     let deadline = Instant::now() + GITHUB_LIST_DEADLINE_MAX;
-    let (user_listed, orgs_listed, local_clones) = thread::scope(|scope| {
-        let user = scope.spawn(|| list_repos(None, deadline));
-        let orgs = scope.spawn(|| list_orgs(deadline));
-        let local = scope.spawn(|| cloned_on_machine(kept_slice, deadline));
-        let user = user
-            .join()
-            .unwrap_or_else(|_| Err(GhError::Failed("gh repo list did not finish".to_owned())));
-        let orgs = orgs
-            .join()
-            .unwrap_or_else(|_| Err(GhError::Failed("gh org list did not finish".to_owned())));
-        let local = local.join().unwrap_or_else(|_| LocalClones {
-            cloned: HashSet::new(),
-            unread: vec!["reading local clones did not finish".to_owned()],
-        });
-        (user, orgs, local)
-    });
+    let GatheredGitHubSources {
+        user: user_listed,
+        orgs: orgs_listed,
+        local: local_clones,
+    } = gather_github_sources(
+        || list_repos(None, deadline),
+        || list_orgs(deadline),
+        |orgs| list_org_repos(orgs, deadline),
+        || cloned_on_machine(kept_slice, deadline),
+    );
 
     if matches!(user_listed, Err(GhError::NotFound))
         || matches!(orgs_listed, Err(GhError::NotFound))
@@ -382,37 +377,31 @@ pub(crate) fn found_github(kept_dirs: Result<&[Dir], &str>) -> Result<FoundGitHu
         }
     }
 
-    let orgs = match orgs_listed {
-        Ok(orgs) => orgs,
+    match orgs_listed {
+        Ok(org_results) => {
+            assert!(
+                org_results.len() <= ORGS_MAX,
+                "organizations stop at ORGS_MAX"
+            );
+            for (org, result) in org_results {
+                match result {
+                    Ok(parsed) => {
+                        succeeded += 1;
+                        skipped += parsed.skipped;
+                        batches.push(parsed.repositories);
+                    }
+                    Err(error) => {
+                        let why = format!("gh repo list {org}: {}", error.into_string());
+                        first_error.get_or_insert_with(|| why.clone());
+                        unread.push(why);
+                    }
+                }
+            }
+        }
         Err(error) => {
             let why = error.into_string();
             first_error.get_or_insert_with(|| why.clone());
             unread.push(why);
-            Vec::new()
-        }
-    };
-    assert!(orgs.len() <= ORGS_MAX, "organizations stop at ORGS_MAX");
-
-    if !orgs.is_empty() {
-        let org_results = list_org_repos(&orgs, deadline);
-        assert_eq!(
-            org_results.len(),
-            orgs.len(),
-            "each organization yields one listing result"
-        );
-        for (org, result) in orgs.iter().zip(org_results) {
-            match result {
-                Ok(parsed) => {
-                    succeeded += 1;
-                    skipped += parsed.skipped;
-                    batches.push(parsed.repositories);
-                }
-                Err(error) => {
-                    let why = format!("gh repo list {org}: {}", error.into_string());
-                    first_error.get_or_insert_with(|| why.clone());
-                    unread.push(why);
-                }
-            }
         }
     }
 
@@ -666,7 +655,7 @@ fn existing_clone_of(
     with_owner: &CloneFolder,
     kept_dirs: &[Dir],
 ) -> Result<Option<Dir>, CloneError> {
-    let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut ssh_cache = SshHostCache::default();
     let mut candidates = BTreeSet::new();
     if let Some(primary) = primary {
         let first = owned_root
@@ -694,27 +683,61 @@ fn existing_clone_of(
 fn directory_holds_repository(
     dir: &Dir,
     repository: &NameWithOwner,
-    ssh_cache: &mut HashMap<String, Option<String>>,
+    ssh_cache: &mut SshHostCache,
 ) -> bool {
     let Ok(Some(listed)) = links::remotes(dir) else {
         return false;
     };
     let mut found = HashSet::new();
-    collect_remote_repos(&listed, &mut found, |host| {
-        resolve_ssh_host(host, ssh_cache)
-    });
+    collect_remote_repos(&listed, &mut found, |host| ssh_cache.resolve(host));
     found.contains(repository)
 }
 
-fn resolve_ssh_host(host: &str, ssh_cache: &mut HashMap<String, Option<String>>) -> Option<String> {
-    if let Some(cached) = ssh_cache.get(host) {
-        return cached.clone();
+#[derive(Default)]
+struct SshHostCache {
+    hosts: HashMap<String, Option<String>>,
+}
+
+impl SshHostCache {
+    fn resolve(&mut self, host: &str) -> Option<String> {
+        if let Some(cached) = self.hosts.get(host) {
+            return cached.clone();
+        }
+        let resolved = links::ssh_host(host);
+        self.insert(host, resolved.clone());
+        resolved
     }
-    let resolved = links::ssh_host(host);
-    if ssh_cache.len() < SSH_HOSTS_MAX {
-        ssh_cache.insert(host.to_owned(), resolved.clone());
+
+    fn resolve_within(
+        &mut self,
+        host: &str,
+        deadline: Instant,
+        resolve_host: &mut impl FnMut(&str, Instant) -> SshHostWithin,
+    ) -> SshHostWithin {
+        if let Some(cached) = self.hosts.get(host) {
+            return SshHostWithin::Resolved(cached.clone());
+        }
+        if Instant::now() >= deadline {
+            return SshHostWithin::TimedOut;
+        }
+        match resolve_host(host, deadline) {
+            SshHostWithin::Resolved(resolved) => {
+                self.insert(host, resolved.clone());
+                SshHostWithin::Resolved(resolved)
+            }
+            SshHostWithin::TimedOut => SshHostWithin::TimedOut,
+        }
     }
-    resolved
+
+    fn insert(&mut self, host: &str, resolved: Option<String>) {
+        if self.hosts.len() < SSH_HOSTS_MAX {
+            self.hosts.insert(host.to_owned(), resolved);
+        }
+        assert!(
+            self.hosts.len() <= SSH_HOSTS_MAX,
+            "cached SSH hosts stop at SSH_HOSTS_MAX"
+        );
+    }
 }
 
 fn publish_staged(
@@ -735,7 +758,7 @@ fn publish_staged(
     );
     let _lock_file = lock_cloning_dir(cloning_root).map_err(CloneError::Failed)?;
 
-    let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut ssh_cache = SshHostCache::default();
     let target = pick_publish_target(owned_root, repository, primary, with_owner, &mut ssh_cache)?;
     assert!(
         target.as_path().starts_with(owned_root.as_path()),
@@ -756,7 +779,7 @@ fn pick_publish_target(
     repository: &NameWithOwner,
     primary: Option<&CloneFolder>,
     with_owner: &CloneFolder,
-    ssh_cache: &mut HashMap<String, Option<String>>,
+    ssh_cache: &mut SshHostCache,
 ) -> Result<Dir, CloneError> {
     if let Some(primary) = primary {
         let first = owned_root
@@ -990,9 +1013,54 @@ fn maybe_init_wt(container: &Path) -> Result<(), String> {
     wt::cmd::init::run(&repo).map_err(|error| format!("wt init: {error:#}"))
 }
 
+struct GatheredGitHubSources {
+    user: Result<ParsedRepositories, GhError>,
+    orgs: Result<Vec<(GitHubOwner, OrgRepositories)>, GhError>,
+    local: LocalClones,
+}
+
+fn gather_github_sources<U, O, R, L>(
+    list_user: U,
+    list_orgs_fn: O,
+    list_org_repos_fn: R,
+    scan_local: L,
+) -> GatheredGitHubSources
+where
+    U: FnOnce() -> Result<ParsedRepositories, GhError> + Send,
+    O: FnOnce() -> Result<Vec<GitHubOwner>, GhError> + Send,
+    R: FnOnce(Vec<GitHubOwner>) -> Vec<(GitHubOwner, OrgRepositories)> + Send,
+    L: FnOnce() -> LocalClones + Send,
+{
+    thread::scope(|scope| {
+        let user = scope.spawn(list_user);
+        let local = scope.spawn(scan_local);
+        let orgs = scope.spawn(move || {
+            let orgs = list_orgs_fn()?;
+            if orgs.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(list_org_repos_fn(orgs))
+        });
+        let user = user
+            .join()
+            .unwrap_or_else(|_| Err(GhError::Failed("gh repo list did not finish".to_owned())));
+        let orgs = orgs
+            .join()
+            .unwrap_or_else(|_| Err(GhError::Failed("gh org list did not finish".to_owned())));
+        let local = local.join().unwrap_or_else(|_| LocalClones {
+            cloned: HashSet::new(),
+            unread: vec!["reading local clones did not finish".to_owned()],
+        });
+        GatheredGitHubSources { user, orgs, local }
+    })
+}
+
 type OrgRepositories = Result<ParsedRepositories, GhError>;
 
-fn list_org_repos(orgs: &[GitHubOwner], deadline: Instant) -> Vec<OrgRepositories> {
+fn list_org_repos(
+    orgs: Vec<GitHubOwner>,
+    deadline: Instant,
+) -> Vec<(GitHubOwner, OrgRepositories)> {
     assert!(orgs.len() <= ORGS_MAX, "organizations stop at ORGS_MAX");
     let workers = orgs.len().min(WORKERS_MAX);
     assert!(workers <= WORKERS_MAX, "workers stop at WORKERS_MAX");
@@ -1002,20 +1070,23 @@ fn list_org_repos(orgs: &[GitHubOwner], deadline: Instant) -> Vec<OrgRepositorie
 
     thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                for _ in 0..orgs.len() {
+            let orgs_ref = &orgs;
+            let next_ref = &next;
+            let results_ref = &results;
+            scope.spawn(move || {
+                for _ in 0..orgs_ref.len() {
                     let index = {
-                        let mut guard = next.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut guard = next_ref.lock().unwrap_or_else(PoisonError::into_inner);
                         let at = *guard;
-                        if at < orgs.len() {
+                        if at < orgs_ref.len() {
                             *guard = at + 1;
                             at
                         } else {
                             return;
                         }
                     };
-                    let listed = list_repos(Some(&orgs[index]), deadline);
-                    let mut out = results.lock().unwrap_or_else(PoisonError::into_inner);
+                    let listed = list_repos(Some(&orgs_ref[index]), deadline);
+                    let mut out = results_ref.lock().unwrap_or_else(PoisonError::into_inner);
                     out[index] = Some(listed);
                 }
             });
@@ -1023,15 +1094,19 @@ fn list_org_repos(orgs: &[GitHubOwner], deadline: Instant) -> Vec<OrgRepositorie
     });
 
     let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let listed: Vec<OrgRepositories> = results
+    let org_count = orgs.len();
+    let listed: Vec<(GitHubOwner, OrgRepositories)> = orgs
         .into_iter()
-        .map(|slot| {
-            slot.unwrap_or_else(|| Err(GhError::Failed("gh repo list did not finish".to_owned())))
+        .zip(results)
+        .map(|(org, slot)| {
+            let result = slot
+                .unwrap_or_else(|| Err(GhError::Failed("gh repo list did not finish".to_owned())));
+            (org, result)
         })
         .collect();
     assert_eq!(
         listed.len(),
-        orgs.len(),
+        org_count,
         "org listing results match the org count"
     );
     listed
@@ -1267,43 +1342,139 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
             Err(error) => unread.push(format!("{}: {error}", owned.display())),
         }
     }
-    let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut cloned = HashSet::new();
-    let mut unreadable_remotes = 0_usize;
-    let mut timed_out = false;
-    for dir in dirs.into_iter().take(LOCAL_DIRS_MAX) {
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-        match links::remotes(&dir) {
-            Ok(Some(listed)) => {
-                collect_remote_repos(&listed, &mut cloned, |host| {
-                    resolve_ssh_host(host, &mut ssh_cache)
-                });
-            }
-            Ok(None) => {}
-            Err(_) => {
-                unreadable_remotes += 1;
-            }
-        }
-    }
-    assert!(
-        ssh_cache.len() <= SSH_HOSTS_MAX,
-        "cached SSH hosts stop at SSH_HOSTS_MAX"
-    );
-    if unreadable_remotes > 0 {
+    let dirs: Vec<Dir> = dirs.into_iter().take(LOCAL_DIRS_MAX).collect();
+    let scanned = scan_local_dirs(&dirs, deadline);
+    if scanned.unreadable_remotes > 0 {
         unread.push(format!(
-            "could not read remotes of {unreadable_remotes} local clones"
+            "could not read remotes of {} local clones",
+            scanned.unreadable_remotes
         ));
     }
-    if timed_out {
+    if scanned.timed_out {
         unread.push(
             "checking local clones hit the deadline, so some already-cloned repositories may appear"
                 .to_owned(),
         );
     }
-    LocalClones { cloned, unread }
+    LocalClones {
+        cloned: scanned.cloned,
+        unread,
+    }
+}
+
+struct ScannedLocalDirs {
+    cloned: HashSet<NameWithOwner>,
+    unreadable_remotes: usize,
+    timed_out: bool,
+}
+
+fn scan_local_dirs(dirs: &[Dir], deadline: Instant) -> ScannedLocalDirs {
+    scan_local_dirs_with(
+        dirs,
+        deadline,
+        links::remotes_within,
+        links::ssh_host_within,
+    )
+}
+
+fn scan_local_dirs_with<P, S>(
+    dirs: &[Dir],
+    deadline: Instant,
+    probe: P,
+    mut resolve_host: S,
+) -> ScannedLocalDirs
+where
+    P: Fn(&Dir, Instant) -> RemotesWithin + Sync,
+    S: FnMut(&str, Instant) -> SshHostWithin,
+{
+    assert!(
+        dirs.len() <= LOCAL_DIRS_MAX,
+        "local directories stop at LOCAL_DIRS_MAX"
+    );
+    if dirs.is_empty() {
+        return ScannedLocalDirs {
+            cloned: HashSet::new(),
+            unreadable_remotes: 0,
+            timed_out: false,
+        };
+    }
+
+    let workers = dirs.len().min(WORKERS_MAX);
+    assert!(workers <= WORKERS_MAX, "workers stop at WORKERS_MAX");
+    let next = AtomicUsize::new(0);
+    let probe_ref = &probe;
+
+    let (mut raw_remotes, unreadable_remotes, mut timed_out) = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut found: Vec<(usize, String)> = Vec::new();
+                let mut unreadable = 0_usize;
+                let mut hit_deadline = false;
+                for _ in 0..dirs.len() {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(dir) = dirs.get(index) else {
+                        break;
+                    };
+                    if Instant::now() >= deadline {
+                        hit_deadline = true;
+                        break;
+                    }
+                    match probe_ref(dir, deadline) {
+                        RemotesWithin::Listed(listed) => found.push((index, listed)),
+                        RemotesWithin::Unlisted => {}
+                        RemotesWithin::TimedOut => {
+                            hit_deadline = true;
+                            break;
+                        }
+                        RemotesWithin::Unsaid(_) => {
+                            unreadable += 1;
+                        }
+                    }
+                }
+                (found, unreadable, hit_deadline)
+            }));
+        }
+
+        let mut all_remotes: Vec<(usize, String)> = Vec::new();
+        let mut total_unreadable = 0_usize;
+        let mut any_timed_out = false;
+        for handle in handles {
+            match handle.join() {
+                Ok((found, unreadable, hit_deadline)) => {
+                    all_remotes.extend(found);
+                    total_unreadable += unreadable;
+                    any_timed_out |= hit_deadline;
+                }
+                Err(_) => {
+                    total_unreadable += 1;
+                }
+            }
+        }
+        (all_remotes, total_unreadable, any_timed_out)
+    });
+
+    raw_remotes.sort_unstable_by_key(|(index, _)| *index);
+
+    let mut ssh_cache = SshHostCache::default();
+    let mut cloned = HashSet::new();
+    for (_, listed) in raw_remotes {
+        collect_remote_repos(&listed, &mut cloned, |host| {
+            match ssh_cache.resolve_within(host, deadline, &mut resolve_host) {
+                SshHostWithin::Resolved(resolved) => resolved,
+                SshHostWithin::TimedOut => {
+                    timed_out = true;
+                    None
+                }
+            }
+        });
+    }
+    ScannedLocalDirs {
+        cloned,
+        unreadable_remotes,
+        timed_out,
+    }
 }
 
 fn collect_remote_repos(
@@ -1621,7 +1792,7 @@ mod tests {
         let repo = nwo("cashubtc", "cdk");
         let primary = primary_folder(&repo).unwrap();
         let with_owner = owner_folder(&repo).unwrap();
-        let mut ssh_cache = HashMap::new();
+        let mut ssh_cache = SshHostCache::default();
 
         let first = pick_publish_target(
             &owned_dir,
@@ -1788,5 +1959,233 @@ mod tests {
             "{:?}",
             result.unread
         );
+    }
+
+    #[test]
+    fn gather_github_sources_starts_org_repos_while_local_scan_is_running() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let org = owner("cashubtc");
+        let expected_repo = nwo("cashubtc", "cdk");
+        let gathered = gather_github_sources(
+            || {
+                Ok(ParsedRepositories {
+                    repositories: Vec::new(),
+                    skipped: 0,
+                })
+            },
+            || Ok(vec![org.clone()]),
+            |listed_orgs| {
+                assert_eq!(listed_orgs, vec![org.clone()]);
+                started_tx.send(()).unwrap();
+                listed_orgs
+                    .into_iter()
+                    .map(|org| {
+                        (
+                            org,
+                            Ok(ParsedRepositories {
+                                repositories: vec![ListedRepository {
+                                    repository: expected_repo.clone(),
+                                    description: String::new(),
+                                }],
+                                skipped: 0,
+                            }),
+                        )
+                    })
+                    .collect()
+            },
+            move || {
+                started_rx.recv().unwrap();
+                LocalClones {
+                    cloned: HashSet::from([nwo("lorenzolfm", "lune")]),
+                    unread: Vec::new(),
+                }
+            },
+        );
+        assert!(gathered.user.is_ok());
+        let org_results = gathered.orgs.ok().unwrap();
+        assert_eq!(org_results.len(), 1);
+        assert_eq!(org_results[0].0, org);
+        assert!(gathered.local.cloned.contains(&nwo("lorenzolfm", "lune")));
+    }
+
+    #[test]
+    fn scan_local_dirs_runs_probes_in_parallel_up_to_workers_max() {
+        let dirs: Vec<Dir> = (0..WORKERS_MAX)
+            .map(|i| Dir::parse(&format!("/tmp/lune-worker-{i}")).unwrap())
+            .collect();
+        let barrier = std::sync::Barrier::new(WORKERS_MAX);
+        let entered = AtomicUsize::new(0);
+        let future = Instant::now() + Duration::from_secs(30);
+        let scanned = scan_local_dirs_with(
+            &dirs,
+            future,
+            |dir, _| {
+                let id = entered.fetch_add(1, Ordering::SeqCst);
+                barrier.wait();
+                let name = dir.as_path().file_name().unwrap().to_str().unwrap();
+                RemotesWithin::Listed(format!(
+                    "remote.origin.url https://github.com/o/{name}-{id}.git\n"
+                ))
+            },
+            |_, _| SshHostWithin::Resolved(None),
+        );
+        assert_eq!(entered.load(Ordering::SeqCst), WORKERS_MAX);
+        assert_eq!(scanned.cloned.len(), WORKERS_MAX);
+        assert_eq!(scanned.unreadable_remotes, 0);
+        assert!(!scanned.timed_out);
+    }
+
+    #[test]
+    fn scan_local_dirs_respects_deadline_ssh_hosts_max_and_matches_serial_remotes() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let probed = AtomicUsize::new(0);
+        let dummy_dirs: Vec<Dir> = (0..8)
+            .map(|i| Dir::parse(&format!("/tmp/lune-expired-{i}")).unwrap())
+            .collect();
+        let stopped = scan_local_dirs_with(
+            &dummy_dirs,
+            expired,
+            |_, _| {
+                probed.fetch_add(1, Ordering::SeqCst);
+                RemotesWithin::Unlisted
+            },
+            |_, _| SshHostWithin::Resolved(None),
+        );
+        assert_eq!(probed.load(Ordering::SeqCst), 0);
+        assert!(stopped.timed_out);
+
+        let exact_dirs: Vec<Dir> = (0..2)
+            .map(|i| Dir::parse(&format!("/tmp/lune-exact-{i}")).unwrap())
+            .collect();
+        let tight = Instant::now() + Duration::from_millis(200);
+        let finished = scan_local_dirs_with(
+            &exact_dirs,
+            tight,
+            |dir, until| {
+                lune_waits::eventually("scan deadline elapses after dirs are claimed", || {
+                    (Instant::now() >= until).then_some(())
+                });
+                let name = dir.as_path().file_name().unwrap().to_str().unwrap();
+                if name.ends_with('0') {
+                    RemotesWithin::Listed(format!(
+                        "remote.origin.url https://github.com/o/{name}.git\n"
+                    ))
+                } else {
+                    RemotesWithin::Unsaid("corrupt config".to_owned())
+                }
+            },
+            |_, _| SshHostWithin::Resolved(None),
+        );
+        assert_eq!(finished.cloned.len(), 1);
+        assert_eq!(finished.unreadable_remotes, 1);
+        assert!(!finished.timed_out);
+
+        let future = Instant::now() + Duration::from_secs(30);
+        let ssh_timeout_dirs: Vec<Dir> = (0..2)
+            .map(|i| Dir::parse(&format!("/tmp/lune-ssh-timeout-{i}")).unwrap())
+            .collect();
+        let mut ssh_calls = 0_usize;
+        let ssh_timed_out = scan_local_dirs_with(
+            &ssh_timeout_dirs,
+            future,
+            |dir, _| {
+                let name = dir.as_path().file_name().unwrap().to_str().unwrap();
+                RemotesWithin::Listed(format!("remote.origin.url git@slow-host:o/{name}.git\n"))
+            },
+            |_, _| {
+                ssh_calls += 1;
+                if ssh_calls == 1 {
+                    SshHostWithin::TimedOut
+                } else {
+                    SshHostWithin::Resolved(Some("github.com".to_owned()))
+                }
+            },
+        );
+        assert!(ssh_timed_out.timed_out);
+        assert_eq!(ssh_timed_out.cloned.len(), 1);
+        assert_eq!(ssh_calls, 2);
+
+        let host_dirs: Vec<Dir> = (0..(SSH_HOSTS_MAX + 8))
+            .flat_map(|i| {
+                [
+                    Dir::parse(&format!("/tmp/lune-host-a-{i}")).unwrap(),
+                    Dir::parse(&format!("/tmp/lune-host-b-{i}")).unwrap(),
+                ]
+            })
+            .collect();
+        let mut resolved_calls: HashMap<String, usize> = HashMap::new();
+        let host_scanned = scan_local_dirs_with(
+            &host_dirs,
+            future,
+            |dir, _| {
+                let name = dir.as_path().file_name().unwrap().to_str().unwrap();
+                let host = name.rsplit('-').next().unwrap();
+                RemotesWithin::Listed(format!("remote.origin.url git@host-{host}:o/{name}.git\n"))
+            },
+            |host, _| {
+                *resolved_calls.entry(host.to_owned()).or_insert(0) += 1;
+                SshHostWithin::Resolved(Some("github.com".to_owned()))
+            },
+        );
+        assert_eq!(host_scanned.cloned.len(), (SSH_HOSTS_MAX + 8) * 2);
+        assert!(!host_scanned.timed_out);
+        let cached_once = resolved_calls.values().filter(|&&count| count == 1).count();
+        let uncached_twice = resolved_calls.values().filter(|&&count| count == 2).count();
+        assert_eq!(cached_once, SSH_HOSTS_MAX);
+        assert_eq!(uncached_twice, 8);
+
+        let scratch = tempfile::tempdir().unwrap();
+        let make_repo = |name: &str, url: &'static str| {
+            let path = scratch.path().join(name);
+            fs::create_dir(&path).unwrap();
+            let mut init = Git::at(&path, "init");
+            init.arg("-q");
+            init.run(GIT_STEP_MAX).unwrap().answer().unwrap();
+            let mut remote = Git::at(&path, "remote");
+            remote.args(["add", "origin", url]);
+            remote.run(GIT_STEP_MAX).unwrap().answer().unwrap();
+            path
+        };
+
+        let standard = make_repo("standard", "https://github.com/cashubtc/cdk.git");
+        let nested = standard.join("deep/sub");
+        fs::create_dir_all(&nested).unwrap();
+
+        let bare_container = scratch.path().join("bare-container");
+        fs::create_dir(&bare_container).unwrap();
+        let bare = bare_container.join(BARE);
+        fs::create_dir(&bare).unwrap();
+        let mut bare_init = Git::at(&bare, "init");
+        bare_init.args(["-q", "--bare"]);
+        bare_init.run(GIT_STEP_MAX).unwrap().answer().unwrap();
+        let bare_dir = OsDir::from(Dir::parse(bare.to_str().unwrap()).unwrap());
+        let mut bare_remote = Git::of(&bare_dir, "remote");
+        bare_remote.args(["add", "origin", "git@github.com:lorenzolfm/lune.git"]);
+        bare_remote.run(GIT_STEP_MAX).unwrap().answer().unwrap();
+        fs::write(
+            bare_container.join(GIT_FOLDER),
+            format!("gitdir: ./{BARE}\n"),
+        )
+        .unwrap();
+
+        let plain = scratch.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+
+        let dirs: Vec<Dir> = [standard, nested, bare_container, plain]
+            .into_iter()
+            .map(|p| Dir::parse(p.to_str().unwrap()).unwrap())
+            .collect();
+        let parallel = scan_local_dirs(&dirs, future);
+        let mut serial = HashSet::new();
+        for dir in &dirs {
+            if let Ok(Some(listed)) = links::remotes(dir) {
+                collect_remote_repos(&listed, &mut serial, |_| None);
+            }
+        }
+        assert_eq!(parallel.cloned, serial);
+        assert_eq!(parallel.unreadable_remotes, 0);
+        assert!(!parallel.timed_out);
     }
 }
