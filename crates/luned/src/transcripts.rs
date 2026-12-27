@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
@@ -2350,6 +2350,338 @@ pub fn digest_end(end: &TranscriptEnd, steps_max: StepsMax) -> Digest {
     };
     assert!(digest.steps.len() <= steps_max.get());
     digest
+}
+
+pub const SUGGESTED_COMMANDS_MAX: usize = 20;
+const SUGGESTED_COMMAND_BYTES_MAX: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SuggestedCommand(String);
+
+impl SuggestedCommand {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lines: Vec<String> = raw
+            .lines()
+            .map(|line| {
+                let stripped = line
+                    .trim_start()
+                    .strip_prefix("$ ")
+                    .unwrap_or(line)
+                    .trim_end();
+                stripped
+                    .chars()
+                    .filter(|&ch| (!ch.is_control() || ch == '\t') && !is_bidi_control(ch))
+                    .collect::<String>()
+            })
+            .collect();
+        let start = lines.iter().position(|line| !line.trim().is_empty())?;
+        let end = lines
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .expect("non-empty line at start exists");
+        let joined = lines[start..=end].join("\n");
+        assert!(!joined.is_empty(), "trimmed non-empty line produces text");
+        if joined.len() > SUGGESTED_COMMAND_BYTES_MAX {
+            return None;
+        }
+        Some(Self(joined))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl Deref for SuggestedCommand {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SuggestedCommand {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SuggestedCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[must_use]
+pub fn suggested_commands(end: &TranscriptEnd) -> Vec<SuggestedCommand> {
+    let texts = recent_assistant_texts(end);
+    let parsed: Vec<ParsedAssistantText<'_>> = texts
+        .iter()
+        .map(|text| parse_assistant_text(text))
+        .collect();
+    let mut seen: HashSet<SuggestedCommand> = HashSet::new();
+    let mut commands = Vec::new();
+    for entry in &parsed {
+        for block in entry.shell_blocks.iter().rev() {
+            let Some(command) = SuggestedCommand::parse(block) else {
+                continue;
+            };
+            if seen.insert(command.clone()) {
+                commands.push(command);
+                if commands.len() == SUGGESTED_COMMANDS_MAX {
+                    assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
+                    return commands;
+                }
+            }
+        }
+    }
+    if !commands.is_empty() {
+        assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
+        return commands;
+    }
+    for entry in &parsed {
+        for line in entry.outside_lines.iter().rev() {
+            let Some(rest) = line.trim_start().strip_prefix("$ ") else {
+                continue;
+            };
+            let Some(command) = SuggestedCommand::parse(rest) else {
+                continue;
+            };
+            if seen.insert(command.clone()) {
+                commands.push(command);
+                if commands.len() == SUGGESTED_COMMANDS_MAX {
+                    break;
+                }
+            }
+        }
+        if commands.len() == SUGGESTED_COMMANDS_MAX {
+            break;
+        }
+    }
+    assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
+    commands
+}
+
+fn recent_assistant_texts(end: &TranscriptEnd) -> Vec<String> {
+    let mut texts = Vec::new();
+    match end {
+        TranscriptEnd::Claude(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true) || record["type"] != "assistant" {
+                    continue;
+                }
+                for block in record["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                {
+                    if block["type"] != "text" {
+                        continue;
+                    }
+                    if let Some(text) = block["text"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        texts.push(text.to_owned());
+                    }
+                }
+            }
+        }
+        TranscriptEnd::Codex(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true) {
+                    continue;
+                }
+                match codex_record(&record) {
+                    Some(CodexRecord::AssistantTexts(items)) => {
+                        for item in items.into_iter().rev() {
+                            texts.push(item.as_str().to_owned());
+                        }
+                    }
+                    Some(CodexRecord::TaskComplete {
+                        last_message: Some(last),
+                    }) => {
+                        texts.push(last.as_str().to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TranscriptEnd::Pi(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true) || record["type"] != "message" {
+                    continue;
+                }
+                let message = &record["message"];
+                if message["role"] != "assistant" {
+                    continue;
+                }
+                for block in message["content"].as_array().into_iter().flatten().rev() {
+                    if block["type"] != "text" {
+                        continue;
+                    }
+                    if let Some(text) = block["text"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        texts.push(text.to_owned());
+                    }
+                }
+            }
+        }
+        TranscriptEnd::Antigravity(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true)
+                    || record["type"] != "PLANNER_RESPONSE"
+                {
+                    continue;
+                }
+                if let Some(text) = record["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    texts.push(text.to_owned());
+                }
+            }
+        }
+    }
+    texts
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceMarker {
+    Backtick,
+    Tilde,
+}
+
+impl FenceMarker {
+    const fn ch(self) -> char {
+        match self {
+            Self::Backtick => '`',
+            Self::Tilde => '~',
+        }
+    }
+}
+
+enum OpenFence<'a> {
+    Shell {
+        marker: FenceMarker,
+        min_count: usize,
+        body: Vec<&'a str>,
+    },
+    Other {
+        marker: FenceMarker,
+        min_count: usize,
+    },
+}
+
+struct ParsedAssistantText<'a> {
+    shell_blocks: Vec<String>,
+    outside_lines: Vec<&'a str>,
+}
+
+fn parse_assistant_text(text: &str) -> ParsedAssistantText<'_> {
+    let mut shell_blocks = Vec::new();
+    let mut outside_lines = Vec::new();
+    let mut open: Option<OpenFence<'_>> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        match &mut open {
+            Some(OpenFence::Shell {
+                marker,
+                min_count,
+                body,
+            }) => {
+                if is_closing_fence(trimmed, *marker, *min_count) {
+                    shell_blocks.push(body.join("\n"));
+                    open = None;
+                } else {
+                    body.push(line);
+                }
+            }
+            Some(OpenFence::Other { marker, min_count }) => {
+                if is_closing_fence(trimmed, *marker, *min_count) {
+                    open = None;
+                }
+            }
+            None => {
+                if let Some((marker, min_count, info)) = opening_fence(trimmed) {
+                    open = Some(if is_shell_fence_info(info) {
+                        OpenFence::Shell {
+                            marker,
+                            min_count,
+                            body: Vec::new(),
+                        }
+                    } else {
+                        OpenFence::Other { marker, min_count }
+                    });
+                } else {
+                    outside_lines.push(line);
+                }
+            }
+        }
+    }
+    ParsedAssistantText {
+        shell_blocks,
+        outside_lines,
+    }
+}
+
+fn opening_fence(trimmed: &str) -> Option<(FenceMarker, usize, &str)> {
+    let marker = match trimmed.chars().next()? {
+        '`' => FenceMarker::Backtick,
+        '~' => FenceMarker::Tilde,
+        _ => return None,
+    };
+    let ch = marker.ch();
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    if marker == FenceMarker::Backtick && info.contains('`') {
+        return None;
+    }
+    Some((marker, count, info))
+}
+
+fn is_closing_fence(trimmed: &str, marker: FenceMarker, min_count: usize) -> bool {
+    let ch = marker.ch();
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    count >= min_count && trimmed[count..].trim().is_empty()
+}
+
+fn is_shell_fence_info(info: &str) -> bool {
+    let tag = info.split_whitespace().next().unwrap_or("");
+    tag.is_empty()
+        || matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "sh" | "bash" | "zsh" | "shell" | "fish" | "console" | "shellsession" | "bash-session"
+        )
+}
+
+const fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5267,5 +5599,160 @@ mod tests {
             )))
         );
         assert!(!ends.contains_key(&missing_id));
+    }
+
+    fn claude_assistant_line(text: &str) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "text", "text": text }
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    fn suggested_strings(end: &TranscriptEnd) -> Vec<String> {
+        suggested_commands(end)
+            .into_iter()
+            .map(SuggestedCommand::into_string)
+            .collect()
+    }
+
+    #[test]
+    fn suggested_commands_extracts_fenced_shell_blocks_newest_first_and_deduplicates() {
+        let older = claude_assistant_line(
+            "Try this:\n```bash\n$ cargo fmt --all\n```\nAnd ignore Rust:\n```rust\nfn main() {}\n```\nOr:\n```\ngit status\n```",
+        );
+        let newer = claude_assistant_line(
+            "Now run:\n```sh\n$ cargo test -p lune \\\n  --lib\n```\nRepeat:\n```zsh\ncargo fmt --all\n```",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{older}\n{newer}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "cargo fmt --all".to_owned(),
+                "cargo test -p lune \\\n  --lib".to_owned(),
+                "git status".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_supports_console_fish_shell_and_strips_prompts() {
+        let msg = claude_assistant_line(
+            "```console\n$ git fetch origin\n$ git rebase origin/main\n```\n```fish\nset -gx RUST_LOG debug\n```\n```shell\necho ok\n```",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "echo ok".to_owned(),
+                "set -gx RUST_LOG debug".to_owned(),
+                "git fetch origin\ngit rebase origin/main".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_falls_back_to_standalone_dollar_lines() {
+        let msg = claude_assistant_line(
+            "Run these commands:\n$ cargo check\nThen run:\n  $ cargo test --workspace\nDone.",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "cargo test --workspace".to_owned(),
+                "cargo check".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_fallback_ignores_dollar_lines_inside_non_shell_fences() {
+        let msg = claude_assistant_line(
+            "Example:\n```rust\nlet sample = \"\n$ rm -rf /tmp/fake\n\";\n```\nReal:\n$ cargo check\n",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(suggested_strings(&end), vec!["cargo check".to_owned()]);
+    }
+
+    #[test]
+    fn suggested_commands_handles_codex_pi_antigravity_and_empty_transcripts() {
+        let codex_line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "```sh\ncargo clippy\n```" }
+                ]
+            }
+        })
+        .to_string();
+        let codex_sidechain = serde_json::json!({
+            "type": "response_item",
+            "isSidechain": true,
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "```sh\necho sidechain\n```" }
+                ]
+            }
+        })
+        .to_string();
+        let codex = TranscriptEnd::Codex(
+            TailLines::new(format!("{codex_line}\n{codex_sidechain}\n")).unwrap(),
+        );
+        assert_eq!(suggested_strings(&codex), vec!["cargo clippy".to_owned()]);
+
+        let pi_line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "```bash\nnix flake check\n```" }
+                ]
+            }
+        })
+        .to_string();
+        let pi = TranscriptEnd::Pi(TailLines::new(format!("{pi_line}\n")).unwrap());
+        assert_eq!(suggested_strings(&pi), vec!["nix flake check".to_owned()]);
+
+        let agy_line = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "content": "Run:\n$ ls -la\n"
+        })
+        .to_string();
+        let agy = TranscriptEnd::Antigravity(TailLines::new(format!("{agy_line}\n")).unwrap());
+        assert_eq!(suggested_strings(&agy), vec!["ls -la".to_owned()]);
+
+        let empty = TranscriptEnd::Claude(TailLines::new(String::new()).unwrap());
+        assert_eq!(suggested_strings(&empty), Vec::<String>::new());
+    }
+
+    #[test]
+    fn suggested_commands_sanitizes_control_and_bidi_characters_and_caps_count() {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for idx in 0..(SUGGESTED_COMMANDS_MAX + 5) {
+            let _ = writeln!(text, "```sh\necho \x07\u{202E}item-{idx}\n```");
+        }
+        let line = claude_assistant_line(&text);
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{line}\n")).unwrap());
+        let commands = suggested_commands(&end);
+        assert_eq!(commands.len(), SUGGESTED_COMMANDS_MAX);
+        assert_eq!(
+            commands[0].as_str(),
+            format!("echo item-{}", SUGGESTED_COMMANDS_MAX + 4)
+        );
+        assert!(commands.iter().all(|cmd| {
+            !cmd.chars()
+                .any(|ch| (ch.is_control() && ch != '\n' && ch != '\t') || is_bidi_control(ch))
+        }));
     }
 }

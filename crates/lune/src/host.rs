@@ -65,6 +65,7 @@ use luned::review_post::{
 };
 use luned::sayings::STALE;
 use luned::tasks::AbortOnDrop;
+use luned::transcripts::{self, Reading, SessionId, SuggestedCommand, TAILS_BYTES};
 use luned::work;
 use luned::{Destination, Direction, Growth, Towards};
 use ratatui::backend::CrosstermBackend;
@@ -385,6 +386,10 @@ pub enum Event {
     Printed {
         menu: MenuId,
         printed: Result<Printed, String>,
+    },
+    SuggestedCommands {
+        number: SuggestedCommandsId,
+        commands: Result<Vec<SuggestedCommand>, String>,
     },
     Checks {
         menu: MenuId,
@@ -1359,6 +1364,7 @@ mod pane {
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
                         | Over::CommentTargets(_)
+                        | Over::SuggestedCommands(_)
                         | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
@@ -1381,6 +1387,7 @@ mod pane {
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
                         | Over::CommentTargets(_)
+                        | Over::SuggestedCommands(_)
                         | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
@@ -1406,6 +1413,7 @@ enum Over {
     ReviewPost(ReviewPost),
     PastReviews(PastReviewsPicker),
     CommentTargets(CommentTargetPicker),
+    SuggestedCommands(SuggestedCommandPicker),
     QuitConfirm(QuitConfirm),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
@@ -1427,6 +1435,68 @@ struct CommentTargetPicker {
     batch: CommentBatch,
     cursor: usize,
     scroll: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuggestedCommandsId(NonZeroU64);
+
+impl SuggestedCommandsId {
+    fn next(previous: Option<Self>) -> Self {
+        let value = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev
+                .0
+                .checked_add(1)
+                .expect("suggested commands id does not wrap"),
+        };
+        Self(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SuggestedCommandsFlight {
+    #[default]
+    Unused,
+    Idle(SuggestedCommandsId),
+    Pending(SuggestedCommandsId),
+}
+
+impl SuggestedCommandsFlight {
+    fn start(&mut self) -> SuggestedCommandsId {
+        let previous = match *self {
+            Self::Unused => None,
+            Self::Idle(id) | Self::Pending(id) => Some(id),
+        };
+        let next = SuggestedCommandsId::next(previous);
+        *self = Self::Pending(next);
+        next
+    }
+
+    fn take(&mut self, id: SuggestedCommandsId) -> bool {
+        match *self {
+            Self::Pending(pending) if pending == id => {
+                *self = Self::Idle(id);
+                true
+            }
+            Self::Unused | Self::Idle(_) | Self::Pending(_) => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SuggestedCommandPicker {
+    first: SuggestedCommand,
+    second: SuggestedCommand,
+    rest: Vec<SuggestedCommand>,
+    cursor: usize,
+    scroll: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SuggestedCommandOutcome {
+    Continue,
+    Cancel,
+    Copy(SuggestedCommand),
 }
 
 enum CommentTargetOutcome {
@@ -1705,6 +1775,157 @@ impl CommentTargetPicker {
         };
         crate::cursor::navigation_at(buffer, content_area, active_row)
     }
+}
+
+impl SuggestedCommandPicker {
+    fn new(first: SuggestedCommand, second: SuggestedCommand, rest: Vec<SuggestedCommand>) -> Self {
+        Self {
+            first,
+            second,
+            rest,
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        2 + self.rest.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SuggestedCommand> {
+        [&self.first, &self.second]
+            .into_iter()
+            .chain(self.rest.iter())
+    }
+
+    fn selected(&self) -> &SuggestedCommand {
+        match self.cursor {
+            0 => &self.first,
+            1 => &self.second,
+            other => &self.rest[other - 2],
+        }
+    }
+
+    fn key(&mut self, key: &KeyEvent) -> SuggestedCommandOutcome {
+        if key.kind == KeyEventKind::Release {
+            return SuggestedCommandOutcome::Continue;
+        }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let len = self.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if bare => SuggestedCommandOutcome::Cancel,
+            KeyCode::Char('j') | KeyCode::Down if bare => {
+                if self.cursor + 1 < len {
+                    self.cursor += 1;
+                }
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Char('k') | KeyCode::Up if bare => {
+                self.cursor = self.cursor.saturating_sub(1);
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Char('g') | KeyCode::Home if bare => {
+                self.cursor = 0;
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Char('G') if shift || bare => {
+                self.cursor = len - 1;
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::End if bare => {
+                self.cursor = len - 1;
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Enter | KeyCode::Char('y') if bare => {
+                SuggestedCommandOutcome::Copy(self.selected().clone())
+            }
+            _ => SuggestedCommandOutcome::Continue,
+        }
+    }
+
+    fn draw(&mut self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = brief::BoxRoom::of(area)?;
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 5 {
+            return None;
+        }
+        let footer = [
+            Line::default(),
+            menu::keys_line(
+                inner,
+                &[
+                    (menu::Hint::Enter, "Copy"),
+                    (menu::Hint::Char('y'), "Copy"),
+                    (menu::Hint::Esc, "Cancel"),
+                ],
+            ),
+        ];
+        assert!(footer.len() < room);
+        let body_room = room - footer.len();
+        let count = self.len();
+        self.cursor = self.cursor.min(count - 1);
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + body_room {
+            self.scroll = self.cursor + 1 - body_room;
+        }
+        let max_scroll = count.saturating_sub(body_room);
+        self.scroll = self.scroll.min(max_scroll);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (idx, command) in self.iter().enumerate().skip(self.scroll).take(body_room) {
+            let active = idx == self.cursor;
+            let state = moonlight::SelectionState::focused_if(active);
+            let style = Style::new()
+                .fg(if active {
+                    moonlight::CYAN
+                } else {
+                    moonlight::INK
+                })
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            let preview = suggested_command_preview(command, inner.saturating_sub(2));
+            let line = Line::from(vec![Span::styled(format!(" {preview}"), style)]);
+            lines.push(moonlight::selection_line(line, state, state.box_ground()));
+        }
+        lines.extend(footer);
+        let right = format!("{count} commands");
+        let box_area = box_room.draw(buffer, "Copy suggested command", &right, &lines);
+        let content_area = crate::cursor::box_content(box_area);
+        let active_row = self.cursor.saturating_sub(self.scroll);
+        crate::cursor::navigation_at(buffer, content_area, active_row)
+    }
+}
+
+fn sanitize_preview_line(line: &str) -> String {
+    line.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn suggested_command_preview(command: &SuggestedCommand, room: usize) -> String {
+    let mut lines = command.as_str().lines();
+    let first = sanitize_preview_line(lines.next().unwrap_or(""));
+    let extra = lines.count();
+    if extra == 0 {
+        return sidebar::cut(&first, room);
+    }
+    let noun = if extra == 1 { "line" } else { "lines" };
+    let suffix = format!(" (+{extra} {noun})");
+    let suffix_width = crate::sweep::cells(&suffix);
+    if let Some(head_room) = room.checked_sub(suffix_width)
+        && head_room > 0
+    {
+        let head = sidebar::cut(&first, head_room);
+        return format!("{head}{suffix}");
+    }
+    sidebar::cut(&format!("{first}{suffix}"), room)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3220,6 +3441,11 @@ enum Effect {
         worktree: WorktreeId,
         path: RelativePath,
     },
+    SuggestedCommands {
+        number: SuggestedCommandsId,
+        on: Machine,
+        session: SessionId,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -3744,6 +3970,7 @@ pub struct App {
     review_posts: Option<ReviewPostId>,
     unfiled: issue::Kept,
     pickers: u64,
+    suggested_commands: SuggestedCommandsFlight,
     inputs: u64,
     dictations: Option<NonZeroU64>,
     image: images::Going,
@@ -5219,6 +5446,52 @@ impl Runner {
                         path,
                         read,
                     });
+                }));
+            }
+            Effect::SuggestedCommands {
+                number,
+                on,
+                session,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::SuggestedCommands {
+                                number,
+                                commands: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::SuggestedCommands {
+                                number,
+                                commands: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let reading = Reading::new(vec![session.clone()], TAILS_BYTES)
+                        .expect("one full tail fits");
+                    let commands = match brief::read(&luned, &on, &reading) {
+                        Ok(mut ends) => match ends.remove(&session) {
+                            Some(Ok(end)) => Ok(transcripts::suggested_commands(&end)),
+                            Some(Err(why)) => Err(why),
+                            None => Ok(Vec::new()),
+                        },
+                        Err(why) => Err(why),
+                    };
+                    events.deliver(Event::SuggestedCommands { number, commands });
                 }));
             }
             Effect::Picker { number, ask } => {
@@ -6763,6 +7036,7 @@ impl App {
             review_posts: None,
             unfiled: issue::Kept::default(),
             pickers: 0,
+            suggested_commands: SuggestedCommandsFlight::default(),
             inputs: 0,
             dictations: None,
             image: images::Going::default(),
@@ -7136,6 +7410,13 @@ impl App {
                 Event::Printed {
                     menu,
                     printed: Err(why),
+                },
+                now,
+            ),
+            Effect::SuggestedCommands { number, .. } => self.apply_at(
+                Event::SuggestedCommands {
+                    number,
+                    commands: Err(why),
                 },
                 now,
             ),
@@ -8746,6 +9027,54 @@ impl App {
                     false
                 }
             }
+            Event::SuggestedCommands { number, commands } => {
+                if self.suggested_commands.take(number) {
+                    match commands {
+                        Err(why) => {
+                            self.sidebar
+                                .notify(Level::Error, format!("copy suggested command: {why}"));
+                        }
+                        Ok(commands) => {
+                            let mut iter = commands.into_iter();
+                            match (iter.next(), iter.next()) {
+                                (None, _) => {
+                                    self.sidebar.notify(
+                                        Level::Info,
+                                        "no suggested command found in transcript".to_owned(),
+                                    );
+                                }
+                                (Some(command), None) => {
+                                    let _ = self.clip(Clip::Excerpt(command.into()));
+                                }
+                                (Some(first), Some(second)) => {
+                                    if matches!(self.over, None | Some(Over::SuggestedCommands(_)))
+                                    {
+                                        let picker = SuggestedCommandPicker::new(
+                                            first,
+                                            second,
+                                            iter.collect(),
+                                        );
+                                        self.give(
+                                            self.pane.side(),
+                                            Some(Over::SuggestedCommands(picker)),
+                                            now.system,
+                                        );
+                                    } else {
+                                        self.sidebar.notify(
+                                            Level::Info,
+                                            "copy suggested command: close the current dialog and try again"
+                                                .to_owned(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             Event::Heard {
                 number,
                 turn,
@@ -9237,6 +9566,7 @@ impl App {
                 | Over::ReviewPost(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
@@ -10143,6 +10473,7 @@ impl App {
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
                     | Over::CommentTargets(_)
+                    | Over::SuggestedCommands(_)
                     | Over::QuitConfirm(_)
                     | Over::Forwards(_)
                     | Over::Update(_)
@@ -10381,6 +10712,19 @@ impl App {
                                     "selected agent left this worktree — comments kept".to_owned(),
                                 );
                             }
+                        }
+                    }
+                    return true;
+                }
+                Some(Over::SuggestedCommands(picker)) => {
+                    match picker.key(key) {
+                        SuggestedCommandOutcome::Continue => {}
+                        SuggestedCommandOutcome::Cancel => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                        SuggestedCommandOutcome::Copy(command) => {
+                            self.give(self.pane.side(), None, now.system);
+                            let _ = self.clip(Clip::Excerpt(command.into()));
                         }
                     }
                     return true;
@@ -12415,6 +12759,7 @@ impl App {
                 Over::Ack(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
@@ -13185,6 +13530,14 @@ impl App {
                     number,
                     brief,
                     harness,
+                });
+            }
+            Asked::CopySuggestedCommand { on, session } => {
+                let number = self.suggested_commands.start();
+                self.queue_effect(Effect::SuggestedCommands {
+                    number,
+                    on,
+                    session,
                 });
             }
             Asked::Ask(context) => {
@@ -17301,6 +17654,7 @@ impl App {
                 Over::Brief(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -17894,6 +18248,10 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::CommentTargets(picker)) => {
+                let cursor = picker.draw(buffer, right);
+                (Drawn::Nothing, cursor, None)
+            }
+            Some(Over::SuggestedCommands(picker)) => {
                 let cursor = picker.draw(buffer, right);
                 (Drawn::Nothing, cursor, None)
             }
@@ -40331,5 +40689,220 @@ diff --git a/src/lib.rs b/src/lib.rs
         updated.stage = lune_domain::reviews::ReviewStage::Posted;
         assert!(poll(&mut app, Ok(vec![updated.clone()])));
         assert!(!poll(&mut app, Ok(vec![updated])));
+    }
+
+    fn cmd(raw: &str) -> SuggestedCommand {
+        SuggestedCommand::parse(raw).expect("test command is valid")
+    }
+
+    fn request_suggested_commands(
+        app: &mut App,
+        session: &str,
+        now: Moment,
+    ) -> SuggestedCommandsId {
+        let session = SessionId::parse(session).unwrap();
+        app.follow(
+            Asked::CopySuggestedCommand {
+                on: Machine::Local,
+                session: session.clone(),
+            },
+            now,
+        );
+        app.take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SuggestedCommands {
+                    number,
+                    on,
+                    session: asked,
+                } => {
+                    assert_eq!(on, Machine::Local);
+                    assert_eq!(asked, session);
+                    Some(number)
+                }
+                _ => None,
+            })
+            .expect("follow must queue SuggestedCommands effect")
+    }
+
+    #[test]
+    fn suggested_command_copies_single_command_immediately() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let number =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000001", now);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number,
+                commands: Ok(vec![cmd("cargo test -p lune")]),
+            },
+            now,
+        );
+        assert!(app.over.is_none());
+        assert_eq!(app.copies.excerpt(), Some("cargo test -p lune"));
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::WriteTerminal(TerminalWrite::Osc52(_))))
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::CopyClipboard(text) if text == "cargo test -p lune"
+        )));
+    }
+
+    #[test]
+    fn suggested_command_opens_picker_for_multiple_commands_and_copies_selected() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let number =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000002", now);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number,
+                commands: Ok(vec![
+                    cmd("cargo fmt --all"),
+                    cmd("cargo clippy\ncargo test"),
+                ]),
+            },
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::SuggestedCommands(_))));
+        assert_eq!(app.copies.excerpt(), None);
+
+        let screen = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
+        assert!(
+            screen.contains("Copy suggested command"),
+            "screen:\n{screen}"
+        );
+        assert!(screen.contains("cargo fmt --all"), "screen:\n{screen}");
+        assert!(
+            screen.contains("cargo clippy (+1 line)"),
+            "screen:\n{screen}"
+        );
+
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(app.over.is_none());
+        assert_eq!(app.copies.excerpt(), None);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number,
+                commands: Ok(vec![
+                    cmd("cargo fmt --all"),
+                    cmd("cargo clippy\ncargo test"),
+                ]),
+            },
+            now,
+        );
+        assert!(
+            app.over.is_none(),
+            "replayed SuggestedCommands event must be ignored after consumption"
+        );
+
+        let next_number =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000002", now);
+        assert_ne!(next_number, number);
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: next_number,
+                commands: Ok(vec![
+                    cmd("cargo fmt --all"),
+                    cmd("cargo clippy\ncargo test"),
+                ]),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('y')))),
+            now,
+        );
+        assert!(app.over.is_none());
+        assert_eq!(app.copies.excerpt(), Some("cargo clippy\ncargo test"));
+    }
+
+    #[test]
+    fn suggested_command_empty_error_stale_and_active_modal_leave_state_safe() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let first =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        let second =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        assert_ne!(first, second);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: first,
+                commands: Ok(vec![cmd("echo stale")]),
+            },
+            now,
+        );
+        assert_eq!(app.copies.excerpt(), None);
+        assert!(app.over.is_none());
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: second,
+                commands: Ok(Vec::new()),
+            },
+            now,
+        );
+        assert_eq!(app.copies.excerpt(), None);
+        assert!(app.over.is_none());
+
+        let third =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: third,
+                commands: Err("remote unreachable".to_owned()),
+            },
+            now,
+        );
+        assert_eq!(app.copies.excerpt(), None);
+        assert!(app.over.is_none());
+
+        let fourth =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        app.give(
+            app.pane.side(),
+            Some(Over::QuitConfirm(QuitConfirm {
+                risk: QuitRisk::Unsaved,
+                restart: None,
+            })),
+            now.system,
+        );
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: fourth,
+                commands: Ok(vec![cmd("echo one"), cmd("echo two")]),
+            },
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::QuitConfirm(_))),
+            "late SuggestedCommands must not clobber an active modal"
+        );
+    }
+
+    #[test]
+    fn suggested_command_preview_sanitizes_tabs_and_preserves_multiline_suffix() {
+        let tabbed = cmd("echo\tfoo");
+        let preview = suggested_command_preview(&tabbed, 30);
+        assert_eq!(preview, "echo foo");
+        assert!(!preview.chars().any(char::is_control));
+
+        let long_multiline = cmd(&format!("{}\nrm -rf /tmp/example", "a".repeat(80)));
+        let preview = suggested_command_preview(&long_multiline, 30);
+        assert!(preview.ends_with(" (+1 line)"), "preview: {preview:?}");
+        assert!(crate::sweep::cells(&preview) <= 30, "preview: {preview:?}");
     }
 }

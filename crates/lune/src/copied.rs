@@ -7,6 +7,7 @@ use base64::Engine as _;
 use lune_protocol::clipboard::ClipboardText;
 use luned::issues::Filed;
 use luned::links::{LinkLabel, PageLink};
+use luned::transcripts::SuggestedCommand;
 
 use crate::sidebar::cut;
 use crate::sweep::cells;
@@ -49,6 +50,12 @@ impl Excerpt {
 impl From<ClipboardText> for Excerpt {
     fn from(text: ClipboardText) -> Self {
         Excerpt(text.into_string())
+    }
+}
+
+impl From<SuggestedCommand> for Excerpt {
+    fn from(command: SuggestedCommand) -> Self {
+        Excerpt(command.into_string())
     }
 }
 
