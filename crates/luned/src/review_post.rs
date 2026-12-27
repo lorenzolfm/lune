@@ -20,7 +20,7 @@ use lune_protocol::status::RefusalScope;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tempfile::Builder as TempFileBuilder;
+use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use tonic::Code;
 
 use crate::api::{
@@ -1400,23 +1400,7 @@ pub fn post_at(
         None
     } else {
         let payload = build_review_payload(reviewed_head, &postable);
-        let payload_bytes = serde_json::to_vec(&payload).map_err(|error| {
-            Unposted::Refused(format!("could not encode review payload: {error}"))
-        })?;
-        let mut payload_file = TempFileBuilder::new()
-            .prefix("lune-review-post-")
-            .suffix(".json")
-            .tempfile()
-            .map_err(|error| {
-                Unposted::Refused(format!("could not create temporary payload file: {error}"))
-            })?;
-        payload_file
-            .write_all(&payload_bytes)
-            .and_then(|()| payload_file.flush())
-            .map_err(|error| {
-                Unposted::Refused(format!("could not write review payload file: {error}"))
-            })?;
-        Some(payload_file)
+        Some(write_payload_tempfile(&payload)?)
     };
 
     let mut reply_payload_files = Vec::with_capacity(postable_replies.len());
@@ -1424,23 +1408,7 @@ pub fn post_at(
         let payload = ReplyPayload {
             body: reply.body().as_str(),
         };
-        let payload_bytes = serde_json::to_vec(&payload).map_err(|error| {
-            Unposted::Refused(format!("could not encode reply payload: {error}"))
-        })?;
-        let mut payload_file = TempFileBuilder::new()
-            .prefix("lune-review-reply-")
-            .suffix(".json")
-            .tempfile()
-            .map_err(|error| {
-                Unposted::Refused(format!("could not create temporary reply file: {error}"))
-            })?;
-        payload_file
-            .write_all(&payload_bytes)
-            .and_then(|()| payload_file.flush())
-            .map_err(|error| {
-                Unposted::Refused(format!("could not write reply payload file: {error}"))
-            })?;
-        reply_payload_files.push(payload_file);
+        reply_payload_files.push(write_payload_tempfile(&payload)?);
     }
 
     let finding_ids: Vec<FindingId> = postable.iter().map(|c| c.id().clone()).collect();
@@ -1459,13 +1427,13 @@ pub fn post_at(
         let created = match submit_review_file(page, dir, payload_file.path()) {
             Ok(created) => created,
             Err(Unposted::Refused(why)) => {
-                report.clear_pending_post();
-                if let Err(clear_err) = write_review_report(&review_path, &report) {
-                    log::say(&format!(
-                        "review post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
-                        review_path.display()
-                    ));
-                }
+                clear_refused_pending_post(
+                    &review_path,
+                    page,
+                    reviewed_head,
+                    PostKind::Review,
+                    &why,
+                );
                 return Err(Unposted::Refused(why));
             }
             Err(Unposted::InDoubt(why)) => return Err(Unposted::InDoubt(why)),
@@ -1500,13 +1468,13 @@ pub fn post_at(
         ) {
             Ok(created) => created,
             Err(Unposted::Refused(why)) if !any_posted => {
-                report.clear_pending_post();
-                if let Err(clear_err) = write_review_report(&review_path, &report) {
-                    log::say(&format!(
-                        "reply post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
-                        review_path.display()
-                    ));
-                }
+                clear_refused_pending_post(
+                    &review_path,
+                    page,
+                    reviewed_head,
+                    PostKind::Reply,
+                    &why,
+                );
                 return Err(Unposted::Refused(why));
             }
             Err(Unposted::Refused(why)) => {
@@ -1605,6 +1573,75 @@ pub fn post_at(
     Ok(PostOutcome::Posted(posted))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostKind {
+    Review,
+    Reply,
+}
+
+impl PostKind {
+    const fn label(self) -> &'static str {
+        match self {
+            PostKind::Review => "review",
+            PostKind::Reply => "reply",
+        }
+    }
+
+    const fn tempfile_prefix(self) -> &'static str {
+        match self {
+            PostKind::Review => "lune-review-post-",
+            PostKind::Reply => "lune-review-reply-",
+        }
+    }
+}
+
+trait PostPayload: Serialize {
+    const KIND: PostKind;
+}
+
+fn write_payload_tempfile<T: PostPayload>(payload: &T) -> Result<NamedTempFile, Unposted> {
+    let kind = T::KIND.label();
+    let payload_bytes = serde_json::to_vec(payload)
+        .map_err(|error| Unposted::Refused(format!("could not encode {kind} payload: {error}")))?;
+    let mut payload_file = TempFileBuilder::new()
+        .prefix(T::KIND.tempfile_prefix())
+        .suffix(".json")
+        .tempfile()
+        .map_err(|error| {
+            Unposted::Refused(format!("could not create temporary {kind} file: {error}"))
+        })?;
+    payload_file
+        .write_all(&payload_bytes)
+        .and_then(|()| payload_file.flush())
+        .map_err(|error| {
+            Unposted::Refused(format!("could not write {kind} payload file: {error}"))
+        })?;
+    Ok(payload_file)
+}
+
+fn clear_refused_pending_post(
+    review_path: &Path,
+    page: &GitHubPullPage,
+    reviewed_head: &GitOid,
+    kind: PostKind,
+    why: &str,
+) {
+    let result = read_review_report(review_path, page, reviewed_head).and_then(|mut report| {
+        if report.pending_post().is_none() {
+            return Ok(());
+        }
+        report.clear_pending_post();
+        write_review_report(review_path, &report)
+    });
+    if let Err(clear_err) = result {
+        log::say(&format!(
+            "{} post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
+            kind.label(),
+            review_path.display()
+        ));
+    }
+}
+
 fn acquire_review_lock(review_folder: &Path) -> Result<File, Unposted> {
     store::lock_review_dir(review_folder).map_err(|error| match error {
         store::ReviewLockError::MissingDir(why) | store::ReviewLockError::Io(why) => {
@@ -1632,6 +1669,10 @@ struct ReviewPayload<'a> {
     event: &'static str,
     body: &'static str,
     comments: Vec<ReviewCommentPayload<'a>>,
+}
+
+impl PostPayload for ReviewPayload<'_> {
+    const KIND: PostKind = PostKind::Review;
 }
 
 #[derive(Serialize)]
@@ -1678,6 +1719,10 @@ fn build_review_payload<'a>(
 #[derive(Serialize)]
 struct ReplyPayload<'a> {
     body: &'a str,
+}
+
+impl PostPayload for ReplyPayload<'_> {
+    const KIND: PostKind = PostKind::Reply;
 }
 
 #[derive(Deserialize)]
@@ -2853,5 +2898,98 @@ mod tests {
             matches!(reply_err, Unposted::Refused(ref why) if why.contains("is gone")),
             "expected missing-dir refusal for reply submission, got {reply_err:?}"
         );
+    }
+
+    #[test]
+    fn write_payload_tempfile_writes_json_and_maps_encode_errors_to_refused() {
+        struct FailingPayload;
+        impl Serialize for FailingPayload {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom("serialization boom"))
+            }
+        }
+        impl PostPayload for FailingPayload {
+            const KIND: PostKind = PostKind::Review;
+        }
+
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let candidates = vec![sample_candidate(
+            "f1",
+            "src/lib.rs",
+            12,
+            None,
+            DiffSide::Right,
+            "use checked_add",
+        )];
+        let review_payload = build_review_payload(&sha, &candidates);
+        let review_file = write_payload_tempfile(&review_payload).unwrap();
+        let review_name = review_file.path().file_name().unwrap().to_str().unwrap();
+        assert!(review_name.starts_with("lune-review-post-"));
+        assert!(
+            std::path::Path::new(review_name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        );
+        let parsed_review: Value =
+            serde_json::from_str(&fs::read_to_string(review_file.path()).unwrap()).unwrap();
+        assert_eq!(parsed_review["commit_id"], SHA_A);
+        assert_eq!(parsed_review["event"], REVIEW_EVENT);
+        assert_eq!(parsed_review["comments"][0]["body"], "use checked_add");
+
+        let reply_payload = ReplyPayload {
+            body: "addressed in next commit",
+        };
+        let reply_file = write_payload_tempfile(&reply_payload).unwrap();
+        let reply_name = reply_file.path().file_name().unwrap().to_str().unwrap();
+        assert!(reply_name.starts_with("lune-review-reply-"));
+        assert!(
+            std::path::Path::new(reply_name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        );
+        let parsed_reply: Value =
+            serde_json::from_str(&fs::read_to_string(reply_file.path()).unwrap()).unwrap();
+        assert_eq!(parsed_reply["body"], "addressed in next commit");
+
+        let err = write_payload_tempfile(&FailingPayload).unwrap_err();
+        assert!(
+            matches!(err, Unposted::Refused(ref why) if why.contains("could not encode review payload") && why.contains("serialization boom")),
+            "expected Unposted::Refused for encode failure, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn clear_refused_pending_post_clears_and_refuses_to_recreate_or_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let mut report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":5,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}]}}"#
+        ))
+        .unwrap();
+        report
+            .begin_post_items(vec![FindingId::parse("f1").unwrap()], Vec::new())
+            .unwrap();
+        write_review_report(&review_path, &report).unwrap();
+        assert!(report.pending_post().is_some());
+
+        clear_refused_pending_post(&review_path, &page, &sha, PostKind::Review, "HTTP 422");
+        let saved = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+        assert!(saved.pending_post().is_none());
+
+        let missing_dir = dir.path().join("missing-subdir");
+        let missing_path = missing_dir.join(REVIEW_JSON_FILE);
+        clear_refused_pending_post(&missing_path, &page, &sha, PostKind::Reply, "HTTP 403");
+        assert!(!missing_path.exists());
+        assert!(!missing_dir.exists());
+
+        let corrupted = "{ user mid-edit";
+        fs::write(&review_path, corrupted).unwrap();
+        clear_refused_pending_post(&review_path, &page, &sha, PostKind::Reply, "HTTP 403");
+        assert_eq!(fs::read_to_string(&review_path).unwrap(), corrupted);
     }
 }
