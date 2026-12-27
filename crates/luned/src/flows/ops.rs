@@ -875,81 +875,144 @@ fn fetch_incremental_diff(
     run_review_diff_tree(dir, prev_head, new_head)
 }
 
-fn fetch_review_context(dir: &Dir, review: &ReviewContext) -> ReviewPullContext {
-    let pr = review.pr();
-    let pr_meta = run_gh_read(dir, GhPrReadQuery::Context(pr), github::LIMIT).and_then(|raw| {
-        serde_json::from_str::<GhReviewPr>(&raw)
-            .map_err(|error| format!("gh pr view JSON did not parse: {error}"))
-    });
+fn join_scoped<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
 
-    let live_head_sha = pr_meta.as_ref().ok().and_then(|meta| {
-        let trimmed = meta.head_ref_oid.trim();
-        (!trimmed.is_empty())
-            .then(|| GitOid::parse(trimmed).ok())
-            .flatten()
-    });
-    let base_branch = pr_meta
-        .as_ref()
-        .ok()
-        .map_or("", |meta| meta.base_ref_name.as_str());
-    let base_ref = resolve_review_base_ref(dir, pr, base_branch);
+fn fetch_review_context_with<
+    FContext,
+    FBaseRef,
+    FLocalDiff,
+    FRemoteDiff,
+    FInlineComments,
+    FUserThreads,
+    FIncrementalCommits,
+    FIncrementalDiff,
+>(
+    head_sha: &GitOid,
+    since_head_sha: Option<&GitOid>,
+    read_context: FContext,
+    resolve_base_ref: FBaseRef,
+    read_local_diff: FLocalDiff,
+    read_remote_diff: FRemoteDiff,
+    read_inline_comments: FInlineComments,
+    read_user_threads: FUserThreads,
+    read_incremental_commits: FIncrementalCommits,
+    read_incremental_diff: FIncrementalDiff,
+) -> ReviewPullContext
+where
+    FContext: FnOnce() -> Result<String, String>,
+    FBaseRef: FnOnce(&str) -> String,
+    FLocalDiff: FnOnce(&str, &GitOid) -> Result<ReviewDiff, String>,
+    FRemoteDiff: FnOnce() -> Result<String, String>,
+    FInlineComments: FnOnce() -> Result<String, String> + Send,
+    FUserThreads: FnOnce() -> Result<Vec<crate::review_watch::UserThreadDetail>, String> + Send,
+    FIncrementalCommits: FnOnce(&GitOid, &GitOid) -> Option<String> + Send,
+    FIncrementalDiff: FnOnce(&GitOid, &GitOid) -> Result<ReviewDiff, String> + Send,
+{
+    thread::scope(|scope| {
+        let inline_comments_handle =
+            scope.spawn(move || read_inline_comments().and_then(|raw| parse_inline_comments(&raw)));
 
-    let inline_comments = run_gh_read(
-        dir,
-        GhPrReadQuery::InlineComments {
-            pr,
-            per_page: REVIEW_COMMENTS_MAX,
-        },
-        github::LIMIT,
-    )
-    .and_then(|raw| parse_inline_comments(&raw));
-    if let Ok(comments) = &inline_comments {
-        assert!(comments.len() <= REVIEW_COMMENTS_MAX);
-    }
+        let user_threads_handle = since_head_sha.map(|_| scope.spawn(read_user_threads));
 
-    let diff = match fetch_local_review_diff(dir, &base_ref, review.head_sha()) {
-        Ok(local) => Ok(local),
-        Err(local_error) => match live_head_sha.as_ref() {
-            Some(live) if live != review.head_sha() => Err(format!(
-                "local diff failed ({local_error}) and GitHub PR head moved to {live} \
-                 (reviewed head is {})",
-                review.head_sha()
-            )),
-            _ => run_gh_read(dir, GhPrReadQuery::Diff(pr), github::LIMIT).map(|raw| {
-                let (clamped, truncated) = clamp_utf8(&raw, REVIEW_DIFF_INLINE_BYTES_MAX);
-                ReviewDiff {
-                    text: clamped.to_owned(),
-                    truncated,
-                    from_local_head: false,
-                }
-            }),
-        },
-    };
+        let incremental_handle = since_head_sha.map(|prev| {
+            scope.spawn(move || {
+                let commits = read_incremental_commits(prev, head_sha);
+                let inc_diff = if prev == head_sha {
+                    None
+                } else {
+                    Some(read_incremental_diff(prev, head_sha))
+                };
+                (commits, inc_diff)
+            })
+        });
 
-    let (user_threads, incremental_commits, incremental_diff) =
-        if let Some(prev) = review.since_head_sha() {
-            let threads = crate::review_watch::fetch_pull_activity(Some(dir), pr)
-                .map(|fetched| fetched.user_threads);
-            let commits = fetch_incremental_commits(dir, prev, review.head_sha());
-            let inc_diff = if prev == review.head_sha() {
-                None
-            } else {
-                Some(fetch_incremental_diff(dir, prev, review.head_sha()))
-            };
-            (Some(threads), commits, inc_diff)
-        } else {
-            (None, None, None)
+        let pr_meta = read_context().and_then(|raw| {
+            serde_json::from_str::<GhReviewPr>(&raw)
+                .map_err(|error| format!("gh pr view JSON did not parse: {error}"))
+        });
+
+        let live_head_sha = pr_meta.as_ref().ok().and_then(|meta| {
+            let trimmed = meta.head_ref_oid.trim();
+            (!trimmed.is_empty())
+                .then(|| GitOid::parse(trimmed).ok())
+                .flatten()
+        });
+        let base_branch = pr_meta
+            .as_ref()
+            .ok()
+            .map_or("", |meta| meta.base_ref_name.as_str());
+        let base_ref = resolve_base_ref(base_branch);
+
+        let diff = match read_local_diff(&base_ref, head_sha) {
+            Ok(local) => Ok(local),
+            Err(local_error) => match live_head_sha.as_ref() {
+                Some(live) if live != head_sha => Err(format!(
+                    "local diff failed ({local_error}) and GitHub PR head moved to {live} \
+                     (reviewed head is {head_sha})"
+                )),
+                _ => read_remote_diff().map(|raw| {
+                    let (clamped, truncated) = clamp_utf8(&raw, REVIEW_DIFF_INLINE_BYTES_MAX);
+                    ReviewDiff {
+                        text: clamped.to_owned(),
+                        truncated,
+                        from_local_head: false,
+                    }
+                }),
+            },
         };
 
-    ReviewPullContext {
-        pr: pr_meta,
-        inline_comments,
-        diff,
-        live_head_sha,
-        user_threads,
-        incremental_commits,
-        incremental_diff,
-    }
+        let inline_comments = join_scoped(inline_comments_handle);
+        if let Ok(comments) = &inline_comments {
+            assert!(comments.len() <= REVIEW_COMMENTS_MAX);
+        }
+
+        let user_threads = user_threads_handle.map(join_scoped);
+
+        let (incremental_commits, incremental_diff) =
+            incremental_handle.map_or((None, None), join_scoped);
+
+        ReviewPullContext {
+            pr: pr_meta,
+            inline_comments,
+            diff,
+            live_head_sha,
+            user_threads,
+            incremental_commits,
+            incremental_diff,
+        }
+    })
+}
+
+fn fetch_review_context(dir: &Dir, review: &ReviewContext) -> ReviewPullContext {
+    let pr = review.pr();
+    fetch_review_context_with(
+        review.head_sha(),
+        review.since_head_sha(),
+        || run_gh_read(dir, GhPrReadQuery::Context(pr), github::LIMIT),
+        |base_branch| resolve_review_base_ref(dir, pr, base_branch),
+        |base_ref, head_sha| fetch_local_review_diff(dir, base_ref, head_sha),
+        || run_gh_read(dir, GhPrReadQuery::Diff(pr), github::LIMIT),
+        || {
+            run_gh_read(
+                dir,
+                GhPrReadQuery::InlineComments {
+                    pr,
+                    per_page: REVIEW_COMMENTS_MAX,
+                },
+                github::LIMIT,
+            )
+        },
+        || {
+            crate::review_watch::fetch_pull_activity(Some(dir), pr)
+                .map(|fetched| fetched.user_threads)
+        },
+        |prev, head_sha| fetch_incremental_commits(dir, prev, head_sha),
+        |prev, head_sha| fetch_incremental_diff(dir, prev, head_sha),
+    )
 }
 
 fn indent_bounded(text: &str, bytes_max: usize) -> (String, bool) {
@@ -7098,6 +7161,380 @@ mod tests {
         assert!(
             stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn fetch_review_context_with_overlaps_initial_review_branches_and_skips_incremental() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        let head = GitOid::parse(&"1".repeat(40)).unwrap();
+        let barrier = Barrier::new(2);
+        let remote_diff_called = AtomicBool::new(false);
+        let user_threads_called = AtomicBool::new(false);
+        let inc_commits_called = AtomicBool::new(false);
+        let inc_diff_called = AtomicBool::new(false);
+
+        let context = fetch_review_context_with(
+            &head,
+            None,
+            || {
+                barrier.wait();
+                Ok(format!(
+                    r#"{{"title":"Initial PR","baseRefName":"main","headRefOid":"{head}"}}"#
+                ))
+            },
+            |base_branch| {
+                assert_eq!(base_branch, "main");
+                "origin/main".to_owned()
+            },
+            |base_ref, head_sha| {
+                assert_eq!(base_ref, "origin/main");
+                assert_eq!(head_sha, &head);
+                Ok(ReviewDiff {
+                    text: "+local line".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+            || {
+                remote_diff_called.store(true, Ordering::SeqCst);
+                Ok("+remote".to_owned())
+            },
+            || {
+                barrier.wait();
+                Ok(r#"[{"id":7,"path":"src/lib.rs","line":10,"body":"note"}]"#.to_owned())
+            },
+            || {
+                user_threads_called.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            |_, _| {
+                inc_commits_called.store(true, Ordering::SeqCst);
+                Some("abc1234 msg".to_owned())
+            },
+            |_, _| {
+                inc_diff_called.store(true, Ordering::SeqCst);
+                Ok(ReviewDiff {
+                    text: "+inc".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+        );
+
+        assert!(!remote_diff_called.load(Ordering::SeqCst));
+        assert!(!user_threads_called.load(Ordering::SeqCst));
+        assert!(!inc_commits_called.load(Ordering::SeqCst));
+        assert!(!inc_diff_called.load(Ordering::SeqCst));
+        assert_eq!(context.pr.unwrap().title, "Initial PR");
+        assert_eq!(context.live_head_sha.as_ref(), Some(&head));
+        let comments = context.inline_comments.unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].path, "src/lib.rs");
+        let diff = context.diff.unwrap();
+        assert_eq!(diff.text, "+local line");
+        assert!(!diff.truncated);
+        assert!(diff.from_local_head);
+        assert!(context.user_threads.is_none());
+        assert!(context.incremental_commits.is_none());
+        assert!(context.incremental_diff.is_none());
+    }
+
+    #[test]
+    fn fetch_review_context_with_overlaps_all_four_incremental_review_branches() {
+        use std::sync::Barrier;
+
+        let prev = GitOid::parse(&"a".repeat(40)).unwrap();
+        let head = GitOid::parse(&"b".repeat(40)).unwrap();
+        let barrier = Barrier::new(4);
+
+        let context = fetch_review_context_with(
+            &head,
+            Some(&prev),
+            || {
+                barrier.wait();
+                Ok(format!(
+                    r#"{{"title":"Incremental PR","baseRefName":"main","headRefOid":"{head}"}}"#
+                ))
+            },
+            |base_branch| format!("origin/{base_branch}"),
+            |_, _| {
+                Ok(ReviewDiff {
+                    text: "+full".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+            || unreachable!("local diff succeeded"),
+            || {
+                barrier.wait();
+                Ok("[]".to_owned())
+            },
+            || {
+                barrier.wait();
+                Ok(vec![crate::review_watch::UserThreadDetail {
+                    thread_id: "PRRT_1".to_owned(),
+                    root_comment_id: 42,
+                    path: "src/main.rs".to_owned(),
+                    line: Some(12),
+                    is_resolved: false,
+                    is_outdated: false,
+                    comments: Vec::new(),
+                }])
+            },
+            |prev_sha, head_sha| {
+                barrier.wait();
+                assert_eq!(prev_sha, &prev);
+                assert_eq!(head_sha, &head);
+                Some("bbbbbbb follow-up".to_owned())
+            },
+            |prev_sha, head_sha| {
+                assert_eq!(prev_sha, &prev);
+                assert_eq!(head_sha, &head);
+                Ok(ReviewDiff {
+                    text: "+incremental".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+        );
+
+        assert_eq!(context.pr.unwrap().title, "Incremental PR");
+        assert!(context.inline_comments.unwrap().is_empty());
+        let threads = context.user_threads.unwrap().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id, "PRRT_1");
+        assert_eq!(
+            context.incremental_commits.as_deref(),
+            Some("bbbbbbb follow-up")
+        );
+        let inc_diff = context.incremental_diff.unwrap().unwrap();
+        assert_eq!(inc_diff.text, "+incremental");
+        assert!(inc_diff.from_local_head);
+    }
+
+    #[test]
+    fn fetch_review_context_with_skips_incremental_diff_when_prev_equals_head() {
+        use std::sync::atomic::AtomicBool;
+
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+        let inc_diff_called = AtomicBool::new(false);
+
+        let context = fetch_review_context_with(
+            &head,
+            Some(&head),
+            || Ok(format!(r#"{{"title":"Same Head","headRefOid":"{head}"}}"#)),
+            |_| "origin/main".to_owned(),
+            |_, _| {
+                Ok(ReviewDiff {
+                    text: "+same".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+            || unreachable!("local diff succeeded"),
+            || Ok("[]".to_owned()),
+            || Ok(Vec::new()),
+            |prev_sha, head_sha| {
+                assert_eq!(prev_sha, &head);
+                assert_eq!(head_sha, &head);
+                None
+            },
+            |_, _| {
+                inc_diff_called.store(true, Ordering::SeqCst);
+                Ok(ReviewDiff {
+                    text: "+unexpected".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+        );
+
+        assert!(!inc_diff_called.load(Ordering::SeqCst));
+        assert!(context.user_threads.unwrap().unwrap().is_empty());
+        assert!(context.incremental_commits.is_none());
+        assert!(context.incremental_diff.is_none());
+    }
+
+    #[test]
+    fn fetch_review_context_with_preserves_pr_meta_read_and_parse_errors() {
+        let head = GitOid::parse(&"d".repeat(40)).unwrap();
+
+        let read_err = fetch_review_context_with(
+            &head,
+            None,
+            || Err("gh context failed".to_owned()),
+            |base_branch| {
+                assert_eq!(base_branch, "");
+                "main".to_owned()
+            },
+            |base_ref, _| {
+                assert_eq!(base_ref, "main");
+                Ok(ReviewDiff {
+                    text: "+ok".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+            || unreachable!("local diff succeeded"),
+            || Ok("[]".to_owned()),
+            || unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+        );
+        assert_eq!(read_err.pr.err().as_deref(), Some("gh context failed"));
+        assert!(read_err.live_head_sha.is_none());
+
+        let parse_err = fetch_review_context_with(
+            &head,
+            None,
+            || Ok("{not valid json".to_owned()),
+            |base_branch| {
+                assert_eq!(base_branch, "");
+                "main".to_owned()
+            },
+            |_, _| {
+                Ok(ReviewDiff {
+                    text: "+ok".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+            || unreachable!("local diff succeeded"),
+            || Ok("[]".to_owned()),
+            || unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+        );
+        let msg = parse_err.pr.err().unwrap();
+        assert!(msg.starts_with("gh pr view JSON did not parse:"), "{msg}");
+        assert!(parse_err.live_head_sha.is_none());
+    }
+
+    #[test]
+    fn fetch_review_context_with_skips_remote_diff_when_live_head_moved() {
+        use std::sync::atomic::AtomicBool;
+
+        let reviewed_head = GitOid::parse(&"1".repeat(40)).unwrap();
+        let moved_head = GitOid::parse(&"2".repeat(40)).unwrap();
+        let remote_diff_called = AtomicBool::new(false);
+
+        let context = fetch_review_context_with(
+            &reviewed_head,
+            None,
+            || {
+                Ok(format!(
+                    r#"{{"title":"Moved","baseRefName":"main","headRefOid":"{moved_head}"}}"#
+                ))
+            },
+            |_| "origin/main".to_owned(),
+            |_, _| Err("git merge-base: exit 1".to_owned()),
+            || {
+                remote_diff_called.store(true, Ordering::SeqCst);
+                Ok("+stale remote diff".to_owned())
+            },
+            || Ok("[]".to_owned()),
+            || unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+        );
+
+        assert!(!remote_diff_called.load(Ordering::SeqCst));
+        assert_eq!(context.live_head_sha.as_ref(), Some(&moved_head));
+        let err = context.diff.err().unwrap();
+        assert_eq!(
+            err,
+            format!(
+                "local diff failed (git merge-base: exit 1) and GitHub PR head moved to \
+                 {moved_head} (reviewed head is {reviewed_head})"
+            )
+        );
+    }
+
+    #[test]
+    fn fetch_review_context_with_clamps_remote_diff_fallback_and_marks_non_local() {
+        let head = GitOid::parse(&"e".repeat(40)).unwrap();
+        let oversized = "x".repeat(REVIEW_DIFF_INLINE_BYTES_MAX + 512);
+
+        let context = fetch_review_context_with(
+            &head,
+            None,
+            || {
+                Ok(format!(
+                    r#"{{"title":"Fallback","baseRefName":"main","headRefOid":"{head}"}}"#
+                ))
+            },
+            |_| "origin/main".to_owned(),
+            |_, _| Err("git diff-tree: failed".to_owned()),
+            || Ok(oversized),
+            || Ok("[]".to_owned()),
+            || unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+            |_, _| unreachable!("initial review"),
+        );
+
+        let diff = context.diff.unwrap();
+        assert_eq!(diff.text.len(), REVIEW_DIFF_INLINE_BYTES_MAX);
+        assert!(diff.truncated);
+        assert!(!diff.from_local_head);
+    }
+
+    #[test]
+    fn fetch_review_context_with_overlaps_branch_latency() {
+        let prev = GitOid::parse(&"a".repeat(40)).unwrap();
+        let head = GitOid::parse(&"b".repeat(40)).unwrap();
+        let delay = Duration::from_millis(120);
+
+        let started = Instant::now();
+        let context = fetch_review_context_with(
+            &head,
+            Some(&prev),
+            || {
+                thread::sleep(delay);
+                Ok(format!(
+                    r#"{{"title":"Timed","baseRefName":"main","headRefOid":"{head}"}}"#
+                ))
+            },
+            |_| "origin/main".to_owned(),
+            |_, _| {
+                Ok(ReviewDiff {
+                    text: "+timed".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+            || unreachable!("local diff succeeded"),
+            || {
+                thread::sleep(delay);
+                Ok("[]".to_owned())
+            },
+            || {
+                thread::sleep(delay);
+                Ok(Vec::new())
+            },
+            |_, _| {
+                thread::sleep(delay);
+                Some("bbbbbbb commit".to_owned())
+            },
+            |_, _| {
+                Ok(ReviewDiff {
+                    text: "+inc".to_owned(),
+                    truncated: false,
+                    from_local_head: true,
+                })
+            },
+        );
+        let elapsed = started.elapsed();
+
+        assert!(context.pr.is_ok());
+        assert!(context.inline_comments.is_ok());
+        assert!(context.user_threads.unwrap().is_ok());
+        assert!(context.incremental_diff.unwrap().is_ok());
+        assert!(
+            elapsed < delay * 3,
+            "four {delay:?} branches should overlap near one delay instead of serializing ({elapsed:?})"
         );
     }
 }
