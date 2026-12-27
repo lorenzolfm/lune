@@ -21,7 +21,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::model::{At, Column, Line};
-use super::{Board, BoardAction, BoardPane, CardKey, LANDED_KIND, Landed, Opens, Source};
+use super::render::Frame;
+use super::{Board, BoardAction, BoardPane, BoardTab, CardKey, LANDED_KIND, Landed, Opens, Source};
 use crate::flow_moves::FlowMove;
 use crate::machines::Machine;
 use crate::moonlight;
@@ -1408,4 +1409,132 @@ fn a_flow_that_landed_as_the_day_began_is_shown_once_by_either_clock() {
     let landings = [(Machine::Local, event)];
     let shown = board_with(&[flow], &[], &landings, false);
     assert_eq!(titles(&shown, Column::Done), ["at midnight"]);
+}
+
+#[test]
+fn a_narrow_header_keeps_both_tabs_and_ultra_narrow_toggles_on_click() {
+    let now = moment();
+    let mut pane = pane_of(busy_board());
+
+    let exact = lines(&drawn(&mut pane, 23, 12));
+    assert!(exact[0].contains("▸ Board"), "{}", exact[0]);
+    assert!(exact[0].contains("Dependencies"), "{}", exact[0]);
+
+    let buffer = drawn(&mut pane, 18, 12);
+    let shown = lines(&buffer);
+    assert!(shown[0].contains("▸ Board"), "{}", shown[0]);
+    assert!(shown[0].contains("Deps"), "{}", shown[0]);
+    assert!(!shown[0].contains("Dependencies"), "{}", shown[0]);
+
+    let board_spot = spot_of(&buffer, "Board");
+    assert_eq!(mouse(&mut pane, DOWN, board_spot, now), BoardAction::None);
+    assert_eq!(pane.tab, BoardTab::Board);
+
+    let deps_spot = spot_of(&buffer, "Deps");
+    assert_eq!(mouse(&mut pane, DOWN, deps_spot, now), BoardAction::Redraw);
+    assert_eq!(pane.tab, BoardTab::Dependencies);
+
+    let buffer = drawn(&mut pane, 18, 12);
+    let shown = lines(&buffer);
+    assert!(shown[0].contains("Board"), "{}", shown[0]);
+    assert!(shown[0].contains("▸ Deps"), "{}", shown[0]);
+
+    let board_spot = spot_of(&buffer, "Board");
+    assert_eq!(mouse(&mut pane, DOWN, board_spot, now), BoardAction::Redraw);
+    assert_eq!(pane.tab, BoardTab::Board);
+
+    let buffer = drawn(&mut pane, 12, 12);
+    let shown = lines(&buffer);
+    assert!(shown[0].contains("▸ Board"), "{}", shown[0]);
+    assert!(!shown[0].contains("Deps"), "{}", shown[0]);
+    assert!(!shown[0].contains("flow"), "{}", shown[0]);
+
+    let sole = spot_of(&buffer, "Board");
+    assert_eq!(mouse(&mut pane, DOWN, sole, now), BoardAction::Redraw);
+    assert_eq!(pane.tab, BoardTab::Dependencies);
+
+    let buffer = drawn(&mut pane, 12, 12);
+    let shown = lines(&buffer);
+    assert!(shown[0].starts_with("▸ "), "{}", shown[0]);
+    assert!(!shown[0].contains("Board"), "{}", shown[0]);
+    assert!(!shown[0].contains("chain"), "{}", shown[0]);
+
+    assert_eq!(
+        mouse(&mut pane, DOWN, Position::new(0, 0), now),
+        BoardAction::Redraw
+    );
+    assert_eq!(pane.tab, BoardTab::Board);
+}
+
+#[test]
+fn a_short_viewport_keeps_footer_rows_from_three_to_seven_rows() {
+    for height in 0..=2 {
+        let area = Rect::new(0, 0, 80, height);
+        assert_eq!(Frame::of(area, false, 1).footer, None);
+        assert_eq!(Frame::of(area, true, 3).footer, None);
+    }
+    for (height, cap) in [(3, 1), (4, 2), (5, 2), (6, 3), (7, 3)] {
+        let area = Rect::new(0, 0, 80, height);
+        let one = Frame::of(area, false, 1).footer.unwrap();
+        assert_eq!(one.height, 1);
+        assert_eq!(one, Frame::of(area, true, 1).footer.unwrap());
+        let four = Frame::of(area, false, 4).footer.unwrap();
+        assert_eq!(four.height, cap);
+        assert_eq!(four, Frame::of(area, true, 4).footer.unwrap());
+    }
+    let mut pane = pane_of(busy_board());
+    for height in 3..=7 {
+        let shown = lines(&drawn(&mut pane, 80, height));
+        assert!(
+            shown.last().unwrap().contains("Enter open"),
+            "height {height}: {}",
+            shown.join("\n")
+        );
+    }
+    let tiny = lines(&drawn(&mut pane, 80, 2));
+    assert!(tiny[0].contains("▸ Board"), "{}", tiny[0]);
+}
+
+#[test]
+fn a_short_pane_keeps_wait_prompt_action_and_exit_hints() {
+    let first = queued(1, "Keep narrow headers and compact tabs clickable", 1);
+    let second = building(2, "Preserve prompt exit hints in short panes");
+    let mut pane = pane_of(board(&[first, second]));
+    let _ = drawn(&mut pane, 80, 24);
+    assert_eq!(press(&mut pane, KeyCode::Char('a')), BoardAction::Redraw);
+
+    let waits_short = text(&drawn(&mut pane, 48, 3));
+    assert!(waits_short.contains("Esc cancel"), "{waits_short}");
+
+    press(&mut pane, KeyCode::Char('l'));
+    for width in [48, 80] {
+        for height in 3..=7 {
+            let shown = text(&drawn(&mut pane, width, height));
+            assert!(shown.contains("Enter set it"), "{width}x{height}:\n{shown}");
+            assert!(shown.contains("Esc cancel"), "{width}x{height}:\n{shown}");
+        }
+    }
+
+    let mut both_waits = queued(1, "Flow waiting to start and to land", 1);
+    both_waits.start_after = chart::after_flow(2);
+    both_waits.land_after = chart::after_flow(3);
+    let mut pane = pane_of(board(&[
+        both_waits,
+        building(2, "First target"),
+        building(3, "Second target"),
+    ]));
+    let _ = drawn(&mut pane, 80, 24);
+    assert_eq!(press(&mut pane, KeyCode::Char('x')), BoardAction::Redraw);
+
+    let one_row = text(&drawn(&mut pane, 80, 3));
+    assert!(one_row.contains("Esc keep both"), "{one_row}");
+
+    let two_rows = text(&drawn(&mut pane, 80, 5));
+    assert!(two_rows.contains("a starts after"), "{two_rows}");
+    assert!(two_rows.contains("Esc keep both"), "{two_rows}");
+
+    let three_rows = text(&drawn(&mut pane, 80, 7));
+    assert!(three_rows.contains("a starts after"), "{three_rows}");
+    assert!(three_rows.contains("A lands after"), "{three_rows}");
+    assert!(three_rows.contains("Esc keep both"), "{three_rows}");
 }

@@ -448,7 +448,7 @@ impl Frame {
         let footer_rows = if area.height >= FOOTER_ROWS_MIN {
             footer_rows
         } else {
-            footer_rows.saturating_sub(1).min(area.height / 2)
+            footer_rows.min(area.height.saturating_sub(2).min(area.height / 2))
         };
         let footer = (footer_rows > 0).then(|| Rect {
             height: footer_rows,
@@ -538,23 +538,31 @@ pub fn draw_header(
         Some(project) => Span::styled(project.clone(), bold(moonlight::TEXT)),
         None => Span::styled("all projects", mute),
     };
-    let marked = |tab: BoardTab| {
+    let marked = |tab: BoardTab, name: &str| {
         if tab == current {
-            Span::styled(format!("▸ {}", tab.name()), bold(moonlight::ACCENT))
+            Span::styled(format!("▸ {name}"), bold(moonlight::ACCENT))
         } else {
-            Span::styled(format!("  {}", tab.name()), mute)
+            Span::styled(format!("  {name}"), mute)
         }
     };
-    let gap = || Span::raw("  ");
     let tabs = [
-        marked(BoardTab::Board),
-        gap(),
-        marked(BoardTab::Dependencies),
+        marked(BoardTab::Board, BoardTab::Board.name()),
+        Span::raw("  "),
+        marked(BoardTab::Dependencies, BoardTab::Dependencies.name()),
+    ];
+    let compact = [
+        marked(BoardTab::Board, BoardTab::Board.name()),
+        Span::raw(" "),
+        marked(BoardTab::Dependencies, "Deps"),
     ];
     let lefts = [
-        Line::from([&tabs[..], &[Span::raw("    "), named]].concat()),
-        Line::from(tabs.to_vec()),
-        Line::from(marked(current)),
+        (
+            Line::from([&tabs[..], &[Span::raw("    "), named]].concat()),
+            Some(&tabs),
+        ),
+        (Line::from(tabs.to_vec()), Some(&tabs)),
+        (Line::from(compact.to_vec()), Some(&compact)),
+        (Line::from(marked(current, current.name())), None),
     ];
     let counts = counts_said(board, current);
     let needs = needs_said(board.need_you);
@@ -579,10 +587,12 @@ pub fn draw_header(
     let pairs = lefts
         .iter()
         .flat_map(|left| rights.iter().map(move |right| (left, right)));
-    let fits = |(left, right): &(&Line<'_>, &Line<'_>)| left.width() + 2 + right.width() <= room;
-    let both = &lefts[lefts.len() - 1];
-    let fitted = pairs.clone().find(fits);
-    let (left, right) = fitted.unwrap_or((both, &rights[rights.len() - 1]));
+    let fits = |((left, _), right): &(&(Line<'_>, Option<&[Span<'_>; 3]>), &Line<'_>)| {
+        let between = if right.width() > 0 { 2 } else { 0 };
+        left.width() + between + right.width() <= room
+    };
+    let fallback = (&lefts[lefts.len() - 1], &rights[rights.len() - 1]);
+    let ((left, shown_tabs), right) = pairs.clone().find(fits).unwrap_or(fallback);
     put(buffer, area, left);
     let width_of = |cells: usize| u16::try_from(cells).unwrap_or(u16::MAX).min(area.width);
     let width = width_of(right.width());
@@ -592,11 +602,11 @@ pub fn draw_header(
         ..area
     };
     put(buffer, at, right);
-    if std::ptr::eq(left, both) {
+    let Some(shown_tabs) = shown_tabs else {
         let width = width_of(left.width());
         return vec![(Rect { width, ..area }, current)];
-    }
-    let [first, gap, second] = tabs.map(|span| width_of(span.width()));
+    };
+    let [first, gap, second] = shown_tabs.each_ref().map(|span| width_of(span.width()));
     let second_at = (area.x + first + gap).min(area.right());
     vec![
         (
@@ -915,12 +925,7 @@ impl Keys {
 }
 
 #[must_use]
-pub fn hints(
-    tab: BoardTab,
-    card: &[Does],
-    shortcuts: SingleKeyShortcuts,
-    width: u16,
-) -> Vec<Line<'static>> {
+pub fn hints(tab: BoardTab, card: &[Does], shortcuts: SingleKeyShortcuts, width: u16) -> Footer {
     let keys = Keys { shortcuts };
     let is_board = tab == BoardTab::Board;
     let does = |it: Does| card.contains(&it);
@@ -971,7 +976,11 @@ pub fn hints(
     if let Some(keys) = keys.pane("?") {
         hints.push((5, hint(&keys, "keys")));
     }
-    shed(hints, width)
+    Footer {
+        lead: Vec::new(),
+        kept: shed(hints, width),
+        exit: None,
+    }
 }
 
 fn shed(mut hints: Vec<Hint>, width: u16) -> Vec<Line<'static>> {
@@ -1002,6 +1011,21 @@ fn packed(hints: &[Hint], width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Footer {
+    lead: Vec<Line<'static>>,
+    kept: Vec<Line<'static>>,
+    exit: Option<Line<'static>>,
+}
+
+impl Footer {
+    #[must_use]
+    pub fn rows(&self) -> u16 {
+        let count = self.lead.len() + self.kept.len() + usize::from(self.exit.is_some());
+        u16::try_from(count).expect("a few rows")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Sets,
@@ -1010,12 +1034,7 @@ pub enum Tone {
 }
 
 #[must_use]
-pub fn pointing_lines(
-    said: &str,
-    tone: Tone,
-    shortcuts: SingleKeyShortcuts,
-    width: u16,
-) -> Vec<Line<'static>> {
+pub fn pointing_lines(said: &str, tone: Tone, shortcuts: SingleKeyShortcuts, width: u16) -> Footer {
     let style = match tone {
         Tone::Sets => Style::new()
             .fg(moonlight::TEXT)
@@ -1028,7 +1047,7 @@ pub fn pointing_lines(
         .add_modifier(Modifier::BOLD);
     let room = usize::from(width).saturating_sub(2).max(1);
     let parts = clipped(said, room, SAID_LINES_MAX).into_iter().enumerate();
-    let mut lines: Vec<Line<'static>> = parts
+    let lead: Vec<Line<'static>> = parts
         .map(|(at, part)| {
             let lead = if at == 0 { SOURCE_MARK } else { " " };
             Line::from(vec![
@@ -1047,8 +1066,11 @@ pub fn pointing_lines(
         hints.push((2, hint(&both, "start/land after")));
     }
     hints.push((3, hint("Tab", "board or chart")));
-    lines.extend(shed(hints, width));
-    lines
+    Footer {
+        lead,
+        kept: shed(hints, width),
+        exit: None,
+    }
 }
 
 #[must_use]
@@ -1057,27 +1079,40 @@ pub fn clearing_lines(
     kept: &[(&str, String)],
     shortcuts: SingleKeyShortcuts,
     width: u16,
-) -> Vec<Line<'static>> {
+) -> Footer {
     let keys = Keys { shortcuts };
     let asked = Style::new()
         .fg(moonlight::TEXT)
         .add_modifier(Modifier::BOLD);
     let room = usize::from(width).max(1);
     let title = clipped(&format!("Which wait of {title} ends?"), room, 2);
-    let mut lines: Vec<Line<'static>> = title
+    let lead: Vec<Line<'static>> = title
         .into_iter()
         .map(|part| Line::styled(part, asked))
         .collect();
-    let kept = kept.iter().map(|(key, does)| {
-        let key = keys.pane(key).unwrap_or(Cow::Owned((*key).to_owned()));
-        hint(&key, does)
-    });
-    lines.extend(kept);
-    lines.push(hint("Esc", "keep both"));
-    lines
+    let kept = kept
+        .iter()
+        .map(|(key, does)| {
+            let key = keys.pane(key).unwrap_or(Cow::Owned((*key).to_owned()));
+            hint(&key, does)
+        })
+        .collect();
+    Footer {
+        lead,
+        kept,
+        exit: Some(hint("Esc", "keep both")),
+    }
 }
 
-pub fn draw_footer(buffer: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+pub fn draw_footer(buffer: &mut Buffer, area: Rect, footer: &Footer) {
+    let room = usize::from(area.height);
+    let exit = usize::from(footer.exit.is_some()).min(room);
+    let kept = footer.kept.len().min(room - exit);
+    let lead = footer.lead.len().min(room - exit - kept);
+    let lines = footer.lead[..lead]
+        .iter()
+        .chain(&footer.kept[..kept])
+        .chain(footer.exit.iter().take(exit));
     for (y, line) in (area.top()..area.bottom()).zip(lines) {
         let row = Rect {
             y,

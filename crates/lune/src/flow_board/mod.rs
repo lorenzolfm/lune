@@ -21,7 +21,6 @@ use luned::keys::SingleKeyShortcuts;
 use luned::links::PageLink;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
 
 use crate::cadence::Cadence;
 use crate::flow_pick::Waits;
@@ -37,7 +36,7 @@ use chart::{Held, NodeKey};
 use chart_pane::{ChartPane, Go, PAGE_NODES, Pressed};
 use model::{At, Column};
 use points::{Aim, Pointed, Pointing, Waiter};
-use render::{Does, Edge, Fitted, Frame, LaneLook, LaneRows, Lit, Row, Tone};
+use render::{Does, Edge, Fitted, Footer, Frame, LaneLook, LaneRows, Lit, Row, Tone};
 
 pub const TAB: &str = "Board";
 
@@ -759,7 +758,7 @@ impl BoardPane {
     fn press_tab(&mut self, at: Position) -> Option<BoardAction> {
         let (_, tab) = self.tabs.iter().find(|(shown, _)| shown.contains(at))?;
         let tab = *tab;
-        if tab == self.tab {
+        if tab == self.tab && self.tabs.len() > 1 {
             return Some(BoardAction::None);
         }
         Some(self.turn_other())
@@ -940,7 +939,7 @@ impl BoardPane {
             return crate::cursor::navigation_on_row(buffer, area, area.y);
         }
         let footer = self.footer(&board, shortcuts, bare.header.width);
-        let footer_rows = u16::try_from(footer.len()).expect("a few rows");
+        let footer_rows = footer.rows();
         let cursor = match self.tab {
             BoardTab::Board => self.draw_columns(buffer, area, &board, focused, footer_rows),
             BoardTab::Dependencies => {
@@ -962,12 +961,7 @@ impl BoardPane {
         cursor.or_else(|| crate::cursor::navigation_on_row(buffer, area, area.y))
     }
 
-    fn footer(
-        &self,
-        board: &Board,
-        shortcuts: SingleKeyShortcuts,
-        width: u16,
-    ) -> Vec<Line<'static>> {
+    fn footer(&self, board: &Board, shortcuts: SingleKeyShortcuts, width: u16) -> Footer {
         match &self.asks {
             Asking::Nothing => {
                 let card = match self.tab {
@@ -983,7 +977,7 @@ impl BoardPane {
             Asking::Clears(source) => {
                 let card = board.find(source).and_then(|at| board.card(at));
                 let Some((card, ties)) = card.and_then(|it| Some((it, it.ties.as_ref()?))) else {
-                    return Vec::new();
+                    return Footer::default();
                 };
                 let kept: Vec<(&str, String)> = [("a", Waits::ToStart), ("A", Waits::ToLand)]
                     .into_iter()
