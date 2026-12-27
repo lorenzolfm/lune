@@ -24,6 +24,6 @@ pub use viewer::{
     ActiveLayout, CommittedSearch, EXCERPT_BYTES_MAX, EXCERPT_LINES_MAX, ExcerptBody, ExcerptError,
     ExcerptText, LINE_NUMBER_COLS, LayoutMode, LineRange, SEARCH_QUERY_BYTES_MAX,
     SPLIT_HARD_MIN_WIDTH, SPLIT_MIN_WIDTH, SearchMatch, SearchMatches, SearchQuery,
-    SelectionExcerpt, Viewer, ViewerFocus, find_case_insensitive_range,
+    SelectionExcerpt, Viewer, ViewerFocus,
 };
 pub use words::ByteSpan;

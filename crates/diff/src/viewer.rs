@@ -926,8 +926,9 @@ impl Viewer {
         self.active_layout
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn is_split(&self) -> bool {
+    const fn is_split(&self) -> bool {
         matches!(self.active_layout, ActiveLayout::Split)
     }
 
@@ -988,8 +989,9 @@ impl Viewer {
         PreparedNeedle::new(self.active_search_query()?).map(SearchMatcher)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn active_search_matches(&self) -> Option<&SearchMatches> {
+    fn active_search_matches(&self) -> Option<&SearchMatches> {
         match &self.focus {
             ViewerFocus::SearchEditing { found, .. } => found.as_ref(),
             ViewerFocus::Diff { .. } | ViewerFocus::Tree => self
@@ -2319,8 +2321,9 @@ impl PreparedNeedle {
     }
 }
 
+#[cfg(test)]
 #[must_use]
-pub fn find_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
+fn find_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
     if needle.is_empty()
         || haystack.is_empty()
         || (needle.is_ascii() && needle.len() > haystack.len())
