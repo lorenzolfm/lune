@@ -330,6 +330,39 @@ Update luned before using stage effort, including on remote machines. Older
 daemons reject starts with `--effort` as missing the flow entry and cannot
 read stages saved with an explicit effort.
 
+### Shared landing turns across machines
+
+By default, each machine lands one pull request of a repository at a time among
+its own flows. To share one landing turn per repository and base branch across
+every machine shipping that repository, list the repository under `[landing]`
+in `~/.config/lune/config.toml`:
+
+```toml
+[landing]
+shared_turns = ["lorenzolfm/lune", "github.com/owner/other"]
+```
+
+Entries take `"owner/repo"` (on `github.com`), `"host/owner/repo"`, or an
+`https://` repository URL. Off unless listed: lune never writes a ref to a
+repository you have not added here, so forks and other people's repositories
+stay untouched.
+
+When a repository is listed, only the ship at the front of a machine's own line
+asks for the shared turn (`refs/lune/landing/<base>` in the remote repository).
+Waiting ships stay `in line` without pushing or marking a draft ready, and show
+which machine and pull request hold the turn (or say so if the remote cannot be
+reached). Once a ship holds the turn, it rebases onto the current base, pushes,
+marks its draft ready if it opened one, runs CI, merges, and gives the turn
+back. It also gives the turn back when it pauses, holds, fixes CI, aborts, or
+is taken over, while batches on the holding machine still land together.
+Before pushing, marking ready, or merging, the holder confirms it still owns
+the ref; a machine that slept past its lease returns to `in line`, and a turn
+survives a restart of `luned`.
+
+Turn `shared_turns` on and update `lune` on every machine that ships the
+repository: a machine running an older `luned`, or without the repository
+listed, lands without waiting for the others.
+
 ### Launch options for agents
 
 An agent you start yourself takes a model, a reasoning effort and a permission

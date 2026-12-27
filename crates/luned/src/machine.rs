@@ -17,6 +17,11 @@ pub fn kept() -> Result<MachineId, String> {
     kept_at(&file).map_err(|why| format!("{}: {why}", file.display()))
 }
 
+pub(crate) fn kept_in(dir: &Path) -> Result<MachineId, String> {
+    let file = dir.join(FILE);
+    kept_at(&file).map_err(|why| format!("{}: {why}", file.display()))
+}
+
 fn kept_at(file: &Path) -> Result<MachineId, String> {
     let opened = match File::open(file) {
         Ok(opened) => opened,

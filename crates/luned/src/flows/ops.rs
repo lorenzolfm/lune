@@ -2756,6 +2756,45 @@ fn remote_for_pull(dir: &Dir, page: &PullPage) -> Result<String, String> {
     }
 }
 
+pub(crate) fn remote_for_shared_turn(dir: &Dir, page: &PullPage) -> Result<String, String> {
+    let listed = links::remotes(dir)?.unwrap_or_default();
+    let repository = github::RepositoryName::of_page(page);
+    links::first_remote(&listed, |url| repository.is_at(url))
+        .ok_or_else(|| format!("{dir} has no remote matching {repository}"))
+}
+
+pub(crate) fn matches_shared_repository(
+    dir: &Dir,
+    shared: &std::collections::BTreeSet<lune_domain::flows::SharedRepository>,
+) -> Result<bool, String> {
+    if shared.is_empty() {
+        return Ok(false);
+    }
+    if let Some(repo) = github::local_repository(dir)
+        && let Ok(key) = lune_domain::flows::SharedRepository::parse(&format!(
+            "{}/{}/{}",
+            repo.host(),
+            repo.owner(),
+            repo.name()
+        ))
+        && shared.contains(&key)
+    {
+        return Ok(true);
+    }
+    let Some(listed) = links::remotes(dir)? else {
+        return Ok(false);
+    };
+    for key in shared {
+        let Ok(repo) = github::RepositoryName::parse(key.host(), key.owner(), key.name()) else {
+            continue;
+        };
+        if links::first_remote(&listed, |url| repo.is_at(url)).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn stack_batch_checked(
     leader_dir: &Dir,
     leader_pr: &PullPage,
