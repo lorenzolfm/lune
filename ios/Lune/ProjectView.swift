@@ -1,6 +1,12 @@
 import LunePhone
 import SwiftUI
 
+struct Tackling: Identifiable {
+    let project: Project
+
+    var id: UInt64 { project.tag.id }
+}
+
 struct ProjectView: View {
     let seat: ProjectSeat
     @Environment(Luned.self) private var luned
@@ -8,7 +14,7 @@ struct ProjectView: View {
     @State private var asking: AskPlace?
     @State private var startingAgent = false
     @State private var openedDestination: NewAgentDestination?
-    @State private var tackling = false
+    @State private var tackling: Tackling?
     @State private var confirmation: DestructiveConfirmation?
     @State private var closings: Set<UInt64> = []
     @State private var flowCoordinator = FlowControlCoordinator()
@@ -90,10 +96,12 @@ struct ProjectView: View {
         }
         .navigationTitle(project?.tag.name ?? "Project")
         .toolbar {
-            if project != nil {
+            if let project {
                 Menu("Start", systemImage: "plus") {
                     Button("New agent", systemImage: "sparkles") { startingAgent = true }
-                    Button("Tackle issues and pulls", systemImage: "checklist") { tackling = true }
+                    Button("Tackle issues and pulls", systemImage: "checklist") {
+                        tackling = Tackling(project: project)
+                    }
                 }
             }
         }
@@ -113,10 +121,8 @@ struct ProjectView: View {
         .navigationDestination(item: $openedDestination) {
             NewAgentDestinationView(destination: $0)
         }
-        .sheet(isPresented: $tackling) {
-            if let project {
-                NavigationStack { WorkView(machine: seat.machine, project: project) }
-            }
+        .sheet(item: $tackling) { opened in
+            NavigationStack { WorkView(machine: seat.machine, project: opened.project) }
         }
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(

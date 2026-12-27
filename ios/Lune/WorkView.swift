@@ -80,6 +80,10 @@ struct WorkView: View {
             .announce(visibleError.map(Spoken.error))
             .announceReachability(of: hostReachability.reach)
             .announce(
+                hostReachability.unavailableState == .removed
+                    ? Spoken("\(machine) is unavailable", .high) : nil
+            )
+            .announce(
                 listing == nil && request.isLoading
                     ? Spoken("Loading issues and pull requests", .low) : nil,
                 settles: AnnouncementBus.busySettle
@@ -109,6 +113,16 @@ struct WorkView: View {
                 Section {
                     ErrorNotice(failed, retry: { Task { await reload() } })
                 }
+            } else if !request.isLoading,
+                let unavailable = hostReachability.placeholder(hasListing: listing != nil)
+            {
+                Section {
+                    WorkUnavailableNotice(
+                        machine: machine,
+                        state: unavailable,
+                        refresh: { Task { await luned.refresh() } }
+                    )
+                }
             }
             if let current = listing {
                 if !current.hasSelectableItems {
@@ -136,10 +150,6 @@ struct WorkView: View {
                 }
             } else if request.isLoading {
                 LabeledProgressView("Loading issues and pull requests")
-            } else if visibleError == nil, let unavailable = hostReachability.unavailableState {
-                Section {
-                    unavailableState(for: unavailable)
-                }
             }
         }
     }
@@ -238,7 +248,9 @@ struct WorkView: View {
             }
         }
     }
+}
 
+extension WorkView {
     private func reload() async {
         guard !request.isLoading else { return }
         await load()
@@ -256,42 +268,6 @@ struct WorkView: View {
             guard request.awaits(attempt) else { return }
             let cancelled = Task.isCancelled || error is CancellationError
             request = cancelled ? .due : .failed(reason(error))
-        }
-    }
-}
-
-extension WorkView {
-    private func unavailableState(for unavailable: WorkUnavailableState) -> some View {
-        ContentUnavailableView {
-            switch unavailable {
-            case .reaching:
-                Label("Connecting to \(machine)", systemImage: "arrow.clockwise")
-            case .offline:
-                Label("\(machine) is offline", systemImage: "wifi.exclamationmark")
-            case .removed:
-                Label(
-                    "\(machine) is unavailable",
-                    systemImage: "desktopcomputer.trianglebadge.exclamationmark"
-                )
-            }
-        } description: {
-            switch unavailable {
-            case .reaching:
-                Text("Issues and pull requests will load once \(machine) connects.")
-            case .offline:
-                Text("Issues and pull requests will load when \(machine) reconnects.")
-            case .removed:
-                Text(
-                    "The phone no longer shows \(machine). Refresh to check connected machines."
-                )
-            }
-        } actions: {
-            if unavailable == .removed {
-                Button("Refresh") {
-                    Task { await luned.refresh() }
-                }
-                .touchTarget()
-            }
         }
     }
 }

@@ -3,52 +3,6 @@ import LunePhone
 
 private let workSearchTermsMax = 64
 
-enum WorkUnavailableState: Equatable {
-    case reaching
-    case offline
-    case removed
-}
-
-struct WorkReachability: Equatable {
-    let reach: MachineReach?
-
-    init(machine: String, in machines: [MachineReach]) {
-        precondition(!machine.isEmpty, "machine name must not be empty")
-        self.reach = machines.first { $0.name == machine }
-    }
-
-    init(reach: MachineReach?) {
-        self.reach = reach
-    }
-
-    var isReached: Bool {
-        reach?.isReached ?? false
-    }
-
-    var away: AwayMachine? {
-        reach?.away
-    }
-
-    var unavailableState: WorkUnavailableState? {
-        switch reach?.reached {
-        case .reached: nil
-        case .reaching: .reaching
-        case .unreached: .offline
-        case nil: .removed
-        }
-    }
-
-    func visibleError(_ failure: String?) -> String? {
-        guard away == nil else { return nil }
-        return failure
-    }
-
-    func canTackle(selectedCount: Int) -> Bool {
-        precondition(selectedCount >= 0, "selected count must be non-negative")
-        return isReached && selectedCount > 0
-    }
-}
-
 enum WorkFilterMode: Equatable {
     case unfiltered
     case filtered(query: String)

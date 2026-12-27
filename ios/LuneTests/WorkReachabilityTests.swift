@@ -125,6 +125,20 @@ struct WorkReachabilityTests {
         #expect(WorkReachability(machine: "gone", in: machines).unavailableState == .removed)
     }
 
+    @Test func aLoadedListingKeepsThePlaceholderOnlyForARemovedHost() {
+        #expect(reachability(.reached).placeholder(hasListing: false) == nil)
+        #expect(reachability(.reached).placeholder(hasListing: true) == nil)
+        #expect(reachability(.reaching).placeholder(hasListing: false) == .reaching)
+        #expect(reachability(.reaching).placeholder(hasListing: true) == nil)
+        #expect(reachability(offline).placeholder(hasListing: false) == .offline)
+        #expect(reachability(offline).placeholder(hasListing: true) == nil)
+
+        let removed = WorkReachability(reach: nil)
+        #expect(removed.away == nil)
+        #expect(removed.placeholder(hasListing: false) == .removed)
+        #expect(removed.placeholder(hasListing: true) == .removed)
+    }
+
     @Test func disconnectAfterFailedInitialLoadLeavesPlaceholderEligible() {
         let afterDisconnect = WorkRequest.failed("GitHub rate limited").disconnected
         #expect(afterDisconnect == .due)
