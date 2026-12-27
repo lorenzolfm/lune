@@ -21,7 +21,7 @@ struct AskView: View {
     @State private var asking: Asking?
     @State private var resending = false
     @State private var pendingEdit: String?
-    @State private var confirmation: DestructiveConfirmation?
+    @State private var confirmation: AskConfirmation?
     @State private var listener = AskListener()
     @FocusState private var typing: Bool
 
@@ -55,16 +55,22 @@ struct AskView: View {
         .toolbar {
             if place.isTalk, machines.count > 1, let current = activeMachine {
                 ToolbarItem(placement: .topBarTrailing) {
-                    TalkHostMenu(machines: machines, current: current) { selectedHost = $0 }
+                    TalkHostMenu(machines: machines, current: current, select: requestHostSwitch)
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Done") { requestDismiss() }
+                Button("Done") {
+                    confirmation = AskConfirmation.closing(busy: busy, dismiss: performDismiss)
+                }
             }
         }
         .interactiveDismissDisabled(busy)
         .navigationBarBackButtonHidden(busy)
-        .destructiveConfirmation($confirmation)
+        .destructiveConfirmation($confirmation) {
+            $0.confirmation(
+                cancel: { listener.cancelAll() }, dismiss: performDismiss,
+                switchHost: commitHostSwitch)
+        }
         .offlineHostBannerInset(
             away: activeMachineReach?.away,
             switchAction: talkSwitchAction,
@@ -143,7 +149,7 @@ extension AskView {
         guard place.isTalk, let name = activeMachine,
             let target = MachineReachability.alternateOnlineHost(in: machines, excluding: name)
         else { return nil }
-        return HostSwitchAction(target: target) { selectedHost = target }
+        return HostSwitchAction(target: target) { requestHostSwitch(to: target) }
     }
 
     private var busy: Bool { asking != nil || resending || outbox.locked }
@@ -164,6 +170,7 @@ extension AskView {
         guard place.isTalk else { return }
         let resolved = activeMachine
         if selectedHost != resolved { selectedHost = resolved }
+        confirmation = confirmation?.valid(for: resolved, in: machines)
     }
 
     private func retryBrief() {
@@ -212,12 +219,14 @@ extension AskView {
         listener.listening?.cancel()
     }
 
-    private func requestDismiss() {
-        confirmation = DestructiveConfirmation.closingTurn(
-            busy: busy,
-            cancel: { listener.cancelAll() },
-            dismiss: { performDismiss() }
-        )
+    private func requestHostSwitch(to target: String) {
+        guard place.isTalk, let next = TalkHostSwitch(to: target, from: activeMachine, in: machines)
+        else { return }
+        confirmation = AskConfirmation.switching(next, busy: busy) { selectedHost = next.target }
+    }
+
+    private func commitHostSwitch(_ next: TalkHostSwitch) {
+        if let valid = next.valid(from: activeMachine, in: machines) { selectedHost = valid.target }
     }
 
     private func performDismiss() {
