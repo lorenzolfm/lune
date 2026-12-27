@@ -714,6 +714,14 @@
             }
           );
 
+          ringLinks =
+            let
+              lock = builtins.fromTOML (builtins.readFile ./Cargo.lock);
+              rings = builtins.filter (p: p.name == "ring") lock.package;
+              ver = (builtins.head rings).version;
+            in
+            "ring_core_${builtins.replaceStrings [ "." "-" ] [ "_" "_" ] ver}_";
+
           skipNative = triple: ''
             [target.${triple}.transcribe]
             rustc-link-lib = ["transcribe"]
@@ -721,6 +729,8 @@
             rustc-link-lib = ["asound"]
             [target.${triple}.ghostty-vt]
             rustc-link-lib = ["ghostty-vt"]
+            [target.${triple}.${ringLinks}]
+            rustc-link-lib = ["ring"]
           '';
 
           hostBuildScriptsSkipped = pkgs.writeText "clippy-host.toml" (skipNative hostTarget);

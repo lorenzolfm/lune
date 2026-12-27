@@ -23,20 +23,17 @@ final class Luned: OvernightQueueFetching {
     private let startWatch: (Core, Observer) -> Void
     private var gatherer: ModelGatherer<GatherInput, Model?>?
     private var lastReached: [String: Date]
-    private var ids: [String: UInt64]
+    var ids: [String: UInt64]
     private var visits: Visits
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
+    var push = LunedPushState()
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
 
     convenience init() {
-        self.init(
-            defaults: .standard,
-            visitsPersistence: VisitsPersistence(),
-            gatherWindow: .milliseconds(75),
-            gatherCompute: Luned.defaultGather)
+        self.init(defaults: .standard, visitsPersistence: VisitsPersistence())
     }
 
     init(
@@ -96,8 +93,8 @@ final class Luned: OvernightQueueFetching {
 
     func remove(_ host: String) {
         guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
-        if case .watching(let core, _) = reaches[index].wire { core.stop() }
         let removed = reaches.remove(at: index)
+        stopAndUnregisterPush(removed)
         completeRefresh(removed.id)
         lastReached[host] = nil
         ids[host] = nil
@@ -221,6 +218,7 @@ final class Luned: OvernightQueueFetching {
     func unwatch() {
         watching = false
         watches += 1
+        push.clearAll()
         finishRefreshes()
         for index in reaches.indices {
             guard case .watching(let core, let heard) = reaches[index].wire else { continue }
@@ -346,10 +344,12 @@ extension Luned {
             }
             return .told(telling)
         }
+        registerPushIfNeeded(reachId: reach)
     }
 
     fileprivate func lost(_ why: Explained, of reach: UInt64, in watch: UInt64) {
         hear(reach, in: watch) { host, heard in
+            push.clear(host: host)
             switch heard {
             case .reaching(let last):
                 return .lost(last, why: why, since: lastReached[host])

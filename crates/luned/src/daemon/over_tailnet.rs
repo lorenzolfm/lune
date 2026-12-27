@@ -639,6 +639,20 @@ impl Daemon for OverTailnet {
         Daemon::draft_source_control(&*self.0, request).await
     }
 
+    async fn register_push_device(
+        &self,
+        request: Request<api::RegisterPushDeviceRequest>,
+    ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+        Daemon::register_push_device(&*self.0, request).await
+    }
+
+    async fn unregister_push_device(
+        &self,
+        request: Request<api::UnregisterPushDeviceRequest>,
+    ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+        Daemon::unregister_push_device(&*self.0, request).await
+    }
+
     async fn waiting(
         &self,
         request: Request<WaitingRequest>,
@@ -1247,6 +1261,8 @@ mod tests {
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
                 sessions: Arc::default(),
+                push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+                devices_file: None,
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
@@ -2253,6 +2269,18 @@ mod tests {
             ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn register_push_device(
+                &self,
+                _: Request<api::RegisterPushDeviceRequest>,
+            ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn unregister_push_device(
+                &self,
+                _: Request<api::UnregisterPushDeviceRequest>,
+            ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn waiting(
                 &self,
                 _: Request<WaitingRequest>,
@@ -2588,6 +2616,8 @@ mod tests {
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
                     sessions: Arc::default(),
+                    push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+                    devices_file: None,
                     cloning: Arc::default(),
                     ack_posts: Arc::default(),
                     forwards,
@@ -2767,6 +2797,8 @@ mod tests {
                 ask_sessions,
                 hardware: Arc::default(),
                 sessions: Arc::default(),
+                push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+                devices_file: None,
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
@@ -3047,6 +3079,8 @@ mod tests {
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
                     sessions: Arc::default(),
+                    push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+                    devices_file: None,
                     cloning: Arc::default(),
                     ack_posts: Arc::default(),
                     forwards,
@@ -3410,6 +3444,8 @@ mod tests {
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
                 sessions: Arc::default(),
+                push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+                devices_file: None,
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
@@ -3657,6 +3693,8 @@ mod tests {
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
                 sessions: Arc::default(),
+                push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+                devices_file: None,
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,

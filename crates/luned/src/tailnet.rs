@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
-use tonic::transport::server::{Connected, TcpConnectInfo};
+use tonic::transport::server::Connected;
 
 use crate::devices::{self, Allowed, DeviceId};
 use crate::log;
@@ -186,8 +186,26 @@ impl Device {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TailnetConnectInfo {
+    device: DeviceId,
+}
+
+impl TailnetConnectInfo {
+    #[must_use]
+    pub fn device(&self) -> &DeviceId {
+        &self.device
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(device: DeviceId) -> Self {
+        Self { device }
+    }
+}
+
 pub struct Admitted {
     stream: TcpStream,
+    device: DeviceId,
     listened: Listened,
     _connection: OwnedSemaphorePermit,
 }
@@ -414,7 +432,8 @@ async fn accept(listener: TcpListener, admission: Admission) {
             match admits(tailscaled, devices_file, &admission.machine, peer).await {
                 Ok(device) => {
                     log::say(&format!("{peer} is admitted as {}", device.line()));
-                    let admitted = Admitted::new(stream, admission.epoch.clone(), connection);
+                    let admitted =
+                        Admitted::new(stream, device.id, admission.epoch.clone(), connection);
                     let _ = admission.admitted.send(Ok(admitted)).await;
                 }
                 Err(why) => log::say(&format!("{peer} is turned away: {why}")),
@@ -575,12 +594,14 @@ fn device_of(body: &[u8]) -> Result<Device, String> {
 impl Admitted {
     fn new(
         stream: TcpStream,
+        device: DeviceId,
         mut epoch: watch::Receiver<()>,
         connection: OwnedSemaphorePermit,
     ) -> Admitted {
         let unlistened = async move { while epoch.changed().await.is_ok() {} };
         Admitted {
             stream,
+            device,
             listened: Listened::On(Box::pin(unlistened)),
             _connection: connection,
         }
@@ -655,10 +676,12 @@ impl AsyncWrite for Admitted {
 }
 
 impl Connected for Admitted {
-    type ConnectInfo = TcpConnectInfo;
+    type ConnectInfo = TailnetConnectInfo;
 
-    fn connect_info(&self) -> TcpConnectInfo {
-        self.stream.connect_info()
+    fn connect_info(&self) -> TailnetConnectInfo {
+        TailnetConnectInfo {
+            device: self.device.clone(),
+        }
     }
 }
 
@@ -673,6 +696,10 @@ mod tests {
 
     fn user(id: u64) -> UserId {
         UserId::try_from(id).unwrap()
+    }
+
+    fn id(raw: &str) -> DeviceId {
+        DeviceId::try_from(raw.to_owned()).unwrap()
     }
 
     fn answered(status: &str, body: &str) -> Vec<u8> {
@@ -799,7 +826,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let connection = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             let (epoch, admitted_in) = watch::channel(());
-            let mut admitted = Admitted::new(stream, admitted_in, connection);
+            let mut admitted = Admitted::new(stream, id("nPhone1CNTRL"), admitted_in, connection);
             device.write_all(b"ping").await.unwrap();
             let mut read = [0; 4];
             admitted.read_exact(&mut read).await.unwrap();
@@ -830,7 +857,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let connection = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             let (epoch, admitted_in) = watch::channel(());
-            let mut admitted = Admitted::new(stream, admitted_in, connection);
+            let mut admitted = Admitted::new(stream, id("nPhone1CNTRL"), admitted_in, connection);
             let reading = tokio::spawn(async move { admitted.read(&mut [0; 4]).await });
             tokio::task::yield_now().await;
             assert!(

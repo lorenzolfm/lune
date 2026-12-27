@@ -627,6 +627,47 @@ impl Core {
         self.get_talk_brief(on, true).await
     }
 
+    pub async fn register_push_device(
+        &self,
+        token: String,
+        environment: crate::model::PushEnvironment,
+        bundle_id: String,
+    ) -> Result<(), Unanswered> {
+        let rpc = self.rpc.clone();
+        let environment = match environment {
+            crate::model::PushEnvironment::Sandbox => api::PushEnvironment::Sandbox,
+            crate::model::PushEnvironment::Production => api::PushEnvironment::Production,
+        };
+        let request = api::RegisterPushDeviceRequest {
+            token,
+            environment: environment as i32,
+            bundle_id,
+        };
+        self.on_runtime(async move {
+            let _ = rpc
+                .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
+                    daemon.register_push_device(request).await
+                })
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn unregister_push_device(&self, token: String) -> Result<(), Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::UnregisterPushDeviceRequest { token };
+        self.on_runtime(async move {
+            let _ = rpc
+                .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
+                    daemon.unregister_push_device(request).await
+                })
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn list_overnight_queue(
         &self,
         on: Option<String>,

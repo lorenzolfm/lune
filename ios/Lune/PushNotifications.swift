@@ -1,0 +1,307 @@
+import CoreFoundation
+import Foundation
+import LunePhone
+import Observation
+import SwiftUI
+import UIKit
+import UserNotifications
+
+enum MainTab: Hashable {
+    case inbox
+    case work
+    case flows
+    case usage
+}
+
+struct PushDeviceRegistration: Equatable, Sendable {
+    let token: String
+    let environment: PushEnvironment
+    let bundleId: String
+}
+
+struct PushDeepLink: Equatable, Sendable {
+    let machine: String
+    let machineId: UInt64?
+    let terminalId: UInt32
+    let terminalMade: UInt64
+
+    nonisolated init?(
+        machine: String,
+        machineId: UInt64? = nil,
+        terminalId: UInt32,
+        terminalMade: UInt64
+    ) {
+        let trimmed = machine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, terminalId > 0 else {
+            return nil
+        }
+        self.machine = trimmed
+        self.machineId = machineId
+        self.terminalId = terminalId
+        self.terminalMade = terminalMade
+    }
+
+    nonisolated var visitKey: String {
+        "\(terminalId)-\(terminalMade)"
+    }
+
+    nonisolated static func parse(userInfo: [AnyHashable: Any]) -> PushDeepLink? {
+        guard let lune = userInfo["lune"] as? [AnyHashable: Any] else {
+            return nil
+        }
+        guard let rawMachine = lune["machine"] as? String else {
+            return nil
+        }
+        guard let terminalId = parseUInt32(lune["terminal_id"]), terminalId > 0 else {
+            return nil
+        }
+        guard let terminalMade = parseUInt64(lune["terminal_made"]) else {
+            return nil
+        }
+        let machineId = parseMachineId(lune["machine_id"])
+        return PushDeepLink(
+            machine: rawMachine,
+            machineId: machineId,
+            terminalId: terminalId,
+            terminalMade: terminalMade)
+    }
+
+    nonisolated static func hexToken(from deviceToken: Data) -> String {
+        deviceToken.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func pushEnvironment(fromProvisioningData data: Data?) -> PushEnvironment {
+        if let data, let env = parseProvisioningApsEnvironment(data) {
+            return env
+        }
+        #if DEBUG
+            return .sandbox
+        #else
+            return .production
+        #endif
+    }
+
+    func terminalKey(on machineOverride: String? = nil) -> TerminalKey? {
+        terminalKeyFromParts(
+            machine: machineOverride ?? machine,
+            id: terminalId,
+            madeNanos: terminalMade)
+    }
+
+    private nonisolated static func parseProvisioningApsEnvironment(_ data: Data)
+        -> PushEnvironment?
+    {
+        guard let start = data.range(of: Data("<plist".utf8)),
+            let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex)
+        else {
+            return nil
+        }
+        let plistData = data[start.lowerBound..<end.upperBound]
+        guard
+            let plist = try? PropertyListSerialization.propertyList(
+                from: plistData, options: [], format: nil) as? [String: Any],
+            let entitlements = plist["Entitlements"] as? [String: Any],
+            let raw = entitlements["aps-environment"] as? String
+        else {
+            return nil
+        }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "development":
+            return .sandbox
+        case "production":
+            return .production
+        default:
+            return nil
+        }
+    }
+
+    private nonisolated static func parseMachineId(_ value: Any?) -> UInt64? {
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if trimmed.count == 16, let hex = UInt64(trimmed, radix: 16), hex != 0 {
+                return hex
+            }
+            if let decimal = UInt64(trimmed), decimal != 0 {
+                return decimal
+            }
+            return nil
+        }
+        if let parsed = parseUInt64(value), parsed != 0 {
+            return parsed
+        }
+        return nil
+    }
+
+    private nonisolated static func parseUInt32(_ value: Any?) -> UInt32? {
+        if value is Bool {
+            return nil
+        }
+        if let number = value as? UInt32 {
+            return number
+        }
+        if let number = value as? Int {
+            return UInt32(exactly: number)
+        }
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                return nil
+            }
+            return UInt32(exactly: number)
+        }
+        if let text = value as? String {
+            return UInt32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private nonisolated static func parseUInt64(_ value: Any?) -> UInt64? {
+        if value is Bool {
+            return nil
+        }
+        if let text = value as? String {
+            return UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let number = value as? UInt64 {
+            return number
+        }
+        if let number = value as? Int {
+            return UInt64(exactly: number)
+        }
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                return nil
+            }
+            return UInt64(exactly: number)
+        }
+        return nil
+    }
+}
+
+@Observable
+@MainActor
+final class PushRouter {
+    var selectedTab: MainTab = .inbox
+    var inboxPath = NavigationPath()
+    private(set) var pendingDeepLink: PushDeepLink?
+    private(set) var lastOpenedTerminal: TerminalKey?
+    private(set) var routeSequence: UInt64 = 0
+    @ObservationIgnored private var resolveTerminal: (PushDeepLink) -> TerminalKey?
+
+    init(resolveTerminal: @escaping (PushDeepLink) -> TerminalKey? = { $0.terminalKey() }) {
+        self.resolveTerminal = resolveTerminal
+    }
+
+    func setResolver(_ resolver: @escaping (PushDeepLink) -> TerminalKey?) {
+        resolveTerminal = resolver
+    }
+
+    func route(_ deepLink: PushDeepLink, hasModel: Bool) {
+        pendingDeepLink = deepLink
+        if hasModel {
+            _ = consumePendingIfReady(hasModel: true)
+        }
+    }
+
+    @discardableResult
+    func consumePendingIfReady(hasModel: Bool) -> TerminalKey? {
+        guard hasModel, let deepLink = pendingDeepLink else {
+            return nil
+        }
+        pendingDeepLink = nil
+        guard let terminal = resolveTerminal(deepLink) else {
+            return nil
+        }
+        selectedTab = .inbox
+        inboxPath = NavigationPath()
+        inboxPath.append(terminal)
+        lastOpenedTerminal = terminal
+        routeSequence &+= 1
+        return terminal
+    }
+}
+
+@MainActor
+final class LuneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    private weak var luned: Luned?
+    private weak var pushRouter: PushRouter?
+    private var pendingToken: String?
+    private var pendingDeepLink: PushDeepLink?
+
+    private static var pushEnvironment: PushEnvironment {
+        let data = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0) }
+        return PushDeepLink.pushEnvironment(fromProvisioningData: data)
+    }
+
+    func attach(luned: Luned, pushRouter: PushRouter) {
+        self.luned = luned
+        self.pushRouter = pushRouter
+        if let token = pendingToken {
+            pendingToken = nil
+            luned.setPushToken(token, environment: Self.pushEnvironment)
+        }
+        if let deepLink = pendingDeepLink {
+            pendingDeepLink = nil
+            pushRouter.route(deepLink, hasModel: luned.hasModel)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        Task {
+            let granted =
+                (try? await center.requestAuthorization(options: [.alert, .sound, .badge]))
+                ?? false
+            if granted {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let token = PushDeepLink.hexToken(from: deviceToken)
+        guard !token.isEmpty else { return }
+        if let luned {
+            luned.setPushToken(token, environment: Self.pushEnvironment)
+        } else {
+            pendingToken = token
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .badge]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let deepLink = PushDeepLink.parse(
+            userInfo: response.notification.request.content.userInfo)
+        if let deepLink {
+            await MainActor.run {
+                self.deliver(deepLink)
+            }
+        }
+    }
+
+    private func deliver(_ deepLink: PushDeepLink) {
+        if let pushRouter {
+            pushRouter.route(deepLink, hasModel: luned?.hasModel ?? false)
+        } else {
+            pendingDeepLink = deepLink
+        }
+    }
+}

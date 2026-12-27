@@ -54,6 +54,31 @@ pub struct TerminalKey {
     made: Made,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PushEnvironment {
+    Sandbox,
+    Production,
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn terminal_key_from_parts(
+    machine: &str,
+    id: u32,
+    made_nanos: u64,
+) -> Option<Arc<TerminalKey>> {
+    let machine = machine.trim();
+    if machine.is_empty() {
+        return None;
+    }
+    let id = NonZeroU32::new(id)?;
+    Some(Arc::new(TerminalKey {
+        machine: machine.to_owned(),
+        id,
+        made: Made::from_nanos(made_nanos),
+    }))
+}
+
 #[uniffi::export]
 impl TerminalKey {
     #[must_use]
@@ -5119,5 +5144,15 @@ mod tests {
         let placements = Placements::empty("nixos");
         let far = TerminalKey::of("devbox", &key(7)).unwrap();
         let _ = placements.get(&far);
+    }
+
+    #[test]
+    fn terminal_key_from_parts_builds_valid_key_and_rejects_empty_or_zero_id() {
+        let built = terminal_key_from_parts(" devbox ", 7, 123_456).expect("valid terminal key");
+        assert_eq!(built.machine(), "devbox");
+        assert_eq!(built.id.get(), 7);
+        assert_eq!(built.made, Made::from_nanos(123_456));
+        assert!(terminal_key_from_parts("   ", 7, 123_456).is_none());
+        assert!(terminal_key_from_parts("devbox", 0, 123_456).is_none());
     }
 }

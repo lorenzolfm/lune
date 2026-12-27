@@ -1009,6 +1009,24 @@ impl Daemon for StandIn {
         Ok(Response::new(ListAgentsResponse::default()))
     }
 
+    async fn register_push_device(
+        &self,
+        _: Request<api::RegisterPushDeviceRequest>,
+    ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+        Err(Status::unimplemented(
+            "StandIn does not register push devices",
+        ))
+    }
+
+    async fn unregister_push_device(
+        &self,
+        _: Request<api::UnregisterPushDeviceRequest>,
+    ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+        Err(Status::unimplemented(
+            "StandIn does not unregister push devices",
+        ))
+    }
+
     async fn list_worktree_files(
         &self,
         _: Request<api::ListWorktreeFilesRequest>,

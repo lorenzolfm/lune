@@ -33,6 +33,10 @@ targets:
     platform: iOS
     sources:
       - path: Lune
+    entitlements:
+      path: build/Lune.entitlements
+      properties:
+        aps-environment: development
     dependencies:
       - target: LunePhone
       - framework: build/LunePhone.xcframework
