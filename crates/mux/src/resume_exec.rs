@@ -28,7 +28,7 @@ const RANDOM_NAME_BYTES: usize = 16;
 
 const _: () = assert!(ARGV_FILE_BYTES_MAX > ARGV_BYTES_MAX);
 
-pub struct Guard {
+pub(super) struct Guard {
     dir: PathBuf,
 }
 
@@ -38,10 +38,10 @@ impl Drop for Guard {
     }
 }
 
-pub struct Prepared {
-    pub spec: SpawnSpec,
-    pub vars: Vec<(String, String)>,
-    pub guard: Guard,
+pub(super) struct Prepared {
+    pub(super) spec: SpawnSpec,
+    pub(super) vars: Vec<(String, String)>,
+    pub(super) guard: Guard,
 }
 
 struct AbsoluteUtf8Path(String);
@@ -77,16 +77,6 @@ impl AbsoluteUtf8Path {
 struct ExecTarget<'a> {
     exe: &'a AbsoluteUtf8Path,
     argv_path: &'a AbsoluteUtf8Path,
-}
-
-pub fn prepare(
-    runtime_dir: Option<&Path>,
-    cwd: &AbsoluteCwd,
-    shell: &str,
-    kind: ShellKind,
-    resume_argv: &ResumeArgv,
-) -> Result<Prepared, String> {
-    prepare_in_worktree(runtime_dir, cwd, shell, kind, resume_argv, None)
 }
 
 pub(super) fn prepare_in_worktree(
@@ -204,10 +194,6 @@ pub fn run(argv_path: &Path) -> ExitCode {
         ErrorKind::PermissionDenied => ExitCode::from(126),
         _ => ExitCode::FAILURE,
     }
-}
-
-pub fn consume_argv_file(path: &Path) -> Result<ResumeArgv, String> {
-    consume_launch(path).map(|(_, argv)| argv)
 }
 
 fn consume_launch(path: &Path) -> Result<(Option<Dir>, ResumeArgv), String> {
@@ -593,11 +579,12 @@ mod tests {
         write_argv_file(&argv_path, &argv, None).unwrap();
         write_private_file(&launch.join("rc"), b"echo hi").unwrap();
 
-        let consumed = consume_argv_file(&argv_path).unwrap();
+        let (worktree, consumed) = consume_launch(&argv_path).unwrap();
+        assert_eq!(worktree, None);
         assert_eq!(consumed, argv);
         assert!(!argv_path.exists());
         assert!(!launch.exists());
-        assert!(consume_argv_file(&argv_path).is_err());
+        assert!(consume_launch(&argv_path).is_err());
         assert_eq!(
             cleanup_consumed(&argv_path).unwrap_err().kind(),
             ErrorKind::NotFound
@@ -606,14 +593,14 @@ mod tests {
         let open_path = dir.path().join("open-argv");
         write_argv_file(&open_path, &argv, None).unwrap();
         fs::set_permissions(&open_path, fs::Permissions::from_mode(0o644)).unwrap();
-        let error = consume_argv_file(&open_path).unwrap_err();
+        let error = consume_launch(&open_path).unwrap_err();
         assert!(error.contains("other users"), "{error}");
 
         let target = dir.path().join("target-argv");
         write_argv_file(&target, &argv, None).unwrap();
         let link = dir.path().join("link-argv");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(consume_argv_file(&link).is_err());
+        assert!(consume_launch(&link).is_err());
     }
 
     #[test]
