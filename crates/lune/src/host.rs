@@ -3508,6 +3508,11 @@ enum Effect {
         on: Machine,
         view: ViewId,
     },
+    MoveView {
+        on: Machine,
+        view: ViewId,
+        worktree: WorktreeId,
+    },
     StartOrchestrator {
         on: Machine,
         target: Target,
@@ -5596,6 +5601,9 @@ impl Runner {
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
+            Effect::MoveView { on, view, worktree } => {
+                self.perform_move_view(app, on, view, worktree, now);
+            }
             Effect::StartOrchestrator { on, target } => {
                 self.perform_start_orchestrator(app, on, target, now);
             }
@@ -6781,6 +6789,44 @@ impl Runner {
         }));
     }
 
+    fn perform_move_view(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        view: ViewId,
+        worktree: WorktreeId,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("move view: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("move view: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let result = doubted(MOVE_PANICKED, || {
+                worktrees::move_view(&luned, &on, view, worktree)
+            });
+            if let Err(unchanged) = result {
+                let note = Said::new(format!(
+                    "move view: {}",
+                    unchanged.said("could not move view", "the view may have moved")
+                ))
+                .expect("a move view failure says why");
+                events.deliver(Event::Notice(Level::Error, note));
+            }
+        }));
+    }
+
     fn perform_start_orchestrator(
         &mut self,
         app: &mut App,
@@ -7599,6 +7645,9 @@ impl App {
             }
             Effect::WakeView { .. } => {
                 self.notice_at(Level::Error, format!("wake: {why}"), now);
+            }
+            Effect::MoveView { .. } => {
+                self.notice_at(Level::Error, format!("move view: {why}"), now);
             }
             Effect::StartOrchestrator { .. } => {
                 self.notice_at(Level::Error, unstarted(&why), now);
@@ -13746,6 +13795,9 @@ impl App {
                 if queued {
                     self.retire_unconfigured_remote(&target);
                 }
+            }
+            Asked::MoveView { on, view, worktree } => {
+                self.queue_effect(Effect::MoveView { on, view, worktree });
             }
             Asked::MoveFlow { on, asked } => self.move_flow(on, asked, wall),
             Asked::Quit => {

@@ -17,7 +17,7 @@ use luned::api::ChangeProjectsResponse;
 use luned::api::change_projects_request::RenameProject;
 use luned::api::change_projects_request::{AddProject, AddWorktree, Change, CloseProject};
 use luned::api::change_projects_request::{
-    Bring, Join, RenameTerminal, ReviveView, SleepView, WakeView,
+    Bring, Join, MoveView, RenameTerminal, ReviveView, SleepView, WakeView,
 };
 use luned::api::change_projects_request::{CloseView, CloseWorktree, Pull, Start};
 use luned::api::change_projects_request::{ReorderProjects, ReorderTerminals, ReorderWorktrees};
@@ -481,6 +481,19 @@ pub fn sleep_view(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Un
 
 pub fn wake_view(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
     let change = Change::WakeView(WakeView { view: view.get() });
+    changed_on(path, on(machine), change).map(drop)
+}
+
+pub fn move_view(
+    path: &Path,
+    machine: &Machine,
+    view: ViewId,
+    worktree: WorktreeId,
+) -> Result<(), Unchanged> {
+    let change = Change::MoveView(MoveView {
+        view: view.get(),
+        worktree: worktree.get(),
+    });
     changed_on(path, on(machine), change).map(drop)
 }
 
