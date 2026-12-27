@@ -202,6 +202,8 @@ pub struct Housed {
 #[derive(Clone, Debug)]
 pub enum Holds {
     Folder(Worktree),
+    Scratch(Worktree),
+    Visit(Worktree),
     Clone {
         worktrees: Vec<Worktree>,
         unopened: Unopened,
@@ -218,7 +220,9 @@ impl Housed {
 
     fn worktrees(&self) -> &[Worktree] {
         match &self.holds {
-            Holds::Folder(own) => std::slice::from_ref(own),
+            Holds::Folder(own) | Holds::Scratch(own) | Holds::Visit(own) => {
+                std::slice::from_ref(own)
+            }
             Holds::Clone { worktrees, .. } => worktrees,
         }
     }
@@ -230,6 +234,8 @@ impl Housed {
                 ..
             } => folders,
             Holds::Folder(_)
+            | Holds::Scratch(_)
+            | Holds::Visit(_)
             | Holds::Clone {
                 unopened: Unopened::Unlisted(_),
                 ..
@@ -239,9 +245,9 @@ impl Housed {
 
     fn refuses_new_worktree(&self) -> Option<String> {
         match &self.holds {
-            Holds::Folder(_) => Some(projects::folder_has_one_worktree(
-                self.project.listed().name(),
-            )),
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => Some(
+                projects::folder_has_one_worktree(self.project.listed().name()),
+            ),
             Holds::Clone { .. } => None,
         }
     }
@@ -590,6 +596,10 @@ pub enum Picked {
         folder: Dir,
     },
     Make {
+        on: Machine,
+        folder: Folder,
+    },
+    Visit {
         on: Machine,
         folder: Folder,
     },
@@ -5632,7 +5642,7 @@ impl Picker {
                 on: on.clone(),
                 folder: Folder::from(repository.path()),
             },
-            ProjectKey::Folder { on, folder } => Picked::Make {
+            ProjectKey::Folder { on, folder } => Picked::Visit {
                 on: on.clone(),
                 folder: folder.clone(),
             },
@@ -7898,7 +7908,9 @@ impl Picker {
         };
         let name = housed.project.listed().name();
         match &housed.holds {
-            Holds::Folder(_) => projects::folder_has_one_worktree(name),
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => {
+                projects::folder_has_one_worktree(name)
+            }
             Holds::Clone {
                 unopened: Unopened::Unlisted(why),
                 ..
@@ -8015,11 +8027,10 @@ impl Picker {
                     ProjectKey::Folder { on, folder } => {
                         let mut caption = vec![Span::raw(" ")];
                         caption.extend(machined(on, inner));
-                        caption.push(Span::styled("new project", grey));
+                        caption.push(Span::styled("open here", grey));
                         let words = format!(
-                            "Enter makes the project of {folder}, named for it or for the \
-                             repository it is in, and goes to it. In a folder of a project \
-                             already, it goes to that project",
+                            "Enter opens a quick visit in {folder} without keeping it as a \
+                             project. In a folder of a project already, it goes to that project",
                         );
                         framed(buffer, area, row.shown(), "", said(caption, &words));
                     }
@@ -8445,7 +8456,7 @@ impl Picker {
                             PromptRight::Enter(Cow::Owned(there(&format!("Make \"{name}\""), on)))
                         }
                         ProjectKey::Folder { on, .. } => {
-                            PromptRight::Enter(Cow::Owned(there("Make the project", on)))
+                            PromptRight::Enter(Cow::Owned(there("Open here", on)))
                         }
                         ProjectKey::GitHub { on, repository } => PromptRight::Enter(Cow::Owned(
                             there(&format!("Clone into {}", repository.target()), on),
@@ -9245,7 +9256,7 @@ fn new_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
 }
 
 fn folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
-    typed_row_line(row, "new project".to_owned(), width)
+    typed_row_line(row, "open here".to_owned(), width)
 }
 
 fn typed_row_line<K>(row: &Row<K>, tag: String, width: usize) -> Line<'static> {
@@ -9654,7 +9665,9 @@ mod tests {
 
     fn worktrees_mut(housed: &mut Housed) -> &mut [Worktree] {
         match &mut housed.holds {
-            Holds::Folder(own) => std::slice::from_mut(own),
+            Holds::Folder(own) | Holds::Scratch(own) | Holds::Visit(own) => {
+                std::slice::from_mut(own)
+            }
             Holds::Clone { worktrees, .. } => worktrees,
         }
     }
@@ -11746,21 +11759,21 @@ mod tests {
         assert_eq!(grouped(&picker), ["── desk", "+", "── nixos", "+"]);
         let (lines, _) = list(&picker);
         let words: Vec<&str> = lines[1].split_whitespace().collect();
-        assert_eq!(words, ["▸", "+", "~/code/app", "new", "project"]);
-        assert!(said(&picker).contains("Enter makes the project of ~/code/app, named for it"));
+        assert_eq!(words, ["▸", "+", "~/code/app", "open", "here"]);
+        assert!(said(&picker).contains("Enter opens a quick visit in ~/code/app"));
         assert!(
-            said(&picker).contains("<ENTER> Make the project"),
+            said(&picker).contains("<ENTER> Open here"),
             "{}",
             said(&picker)
         );
         let folder = crate::worktrees::Folder::typed("~/code/app").unwrap();
-        let made = |on| Picked::Make {
+        let visited = |on| Picked::Visit {
             on,
             folder: folder.clone(),
         };
-        assert_eq!(press(&mut picker, KeyCode::Enter), made(Machine::Local));
+        assert_eq!(press(&mut picker, KeyCode::Enter), visited(Machine::Local));
         press(&mut picker, KeyCode::Down);
-        assert_eq!(press(&mut picker, KeyCode::Enter), made(nixos()));
+        assert_eq!(press(&mut picker, KeyCode::Enter), visited(nixos()));
         retyped(&mut picker, "/home/you/lune/");
         let held_here = ["── nixos", "+"];
         assert_eq!(

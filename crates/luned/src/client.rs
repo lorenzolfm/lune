@@ -760,6 +760,39 @@ impl Shared {
         .await
     }
 
+    pub async fn list_scratch(
+        &self,
+        answer: Answer,
+        request: api::ListScratchRequest,
+    ) -> Result<api::ListScratchResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_scratch(request).await
+        })
+        .await
+    }
+
+    pub async fn start_scratch(
+        &self,
+        answer: Answer,
+        request: api::StartScratchRequest,
+    ) -> Result<api::StartScratchResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.start_scratch(request).await
+        })
+        .await
+    }
+
+    pub async fn promote_scratch(
+        &self,
+        answer: Answer,
+        request: api::PromoteScratchRequest,
+    ) -> Result<Held<Streaming<api::PromoteScratchResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.promote_scratch(request).await
+        })
+        .await
+    }
+
     pub async fn list_contents(
         &self,
         answer: Answer,
@@ -2687,6 +2720,8 @@ mod tests {
             Pin<Box<dyn Stream<Item = Result<CloneRepositoryResponse, Status>> + Send>>;
         type NewProjectStream =
             Pin<Box<dyn Stream<Item = Result<api::NewProjectResponse, Status>> + Send>>;
+        type PromoteScratchStream =
+            Pin<Box<dyn Stream<Item = Result<api::PromoteScratchResponse, Status>> + Send>>;
         type CreateIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type DraftIssueStream =
@@ -2933,6 +2968,27 @@ mod tests {
             &self,
             _: GrpcRequest<api::NewProjectRequest>,
         ) -> Result<GrpcResponse<Self::NewProjectStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_scratch(
+            &self,
+            _: GrpcRequest<api::ListScratchRequest>,
+        ) -> Result<GrpcResponse<api::ListScratchResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn start_scratch(
+            &self,
+            _: GrpcRequest<api::StartScratchRequest>,
+        ) -> Result<GrpcResponse<api::StartScratchResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn promote_scratch(
+            &self,
+            _: GrpcRequest<api::PromoteScratchRequest>,
+        ) -> Result<GrpcResponse<Self::PromoteScratchStream>, Status> {
             Err(unserved())
         }
 

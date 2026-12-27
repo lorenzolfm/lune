@@ -296,12 +296,26 @@ pub struct Listed {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProjectRow {
     listed: Listed,
+    scratch: bool,
 }
 
 impl ProjectRow {
     #[must_use]
     pub fn of(listed: Listed) -> Self {
-        ProjectRow { listed }
+        ProjectRow {
+            listed,
+            scratch: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_scratch(listed: Listed, scratch: bool) -> Self {
+        ProjectRow { listed, scratch }
+    }
+
+    #[must_use]
+    pub fn is_scratch(&self) -> bool {
+        self.scratch
     }
 
     #[must_use]
@@ -317,6 +331,11 @@ impl ProjectRow {
     #[cfg(test)]
     pub fn new(name: &str, id: u64) -> Self {
         ProjectRow::of(Listed::new_project(name, id))
+    }
+
+    #[cfg(test)]
+    pub fn new_scratch(name: &str, id: u64) -> Self {
+        ProjectRow::with_scratch(Listed::new_project(name, id), true)
     }
 }
 
@@ -2156,6 +2175,8 @@ impl Topic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KnownHolds {
     Folder(KnownWorktree),
+    Scratch(KnownWorktree),
+    Visit(KnownWorktree),
     Clone {
         worktrees: Vec<KnownWorktree>,
         unopened: rows::Unopened,
@@ -2484,7 +2505,7 @@ impl Known {
             name: said.name.clone(),
             kept: ledger::Session::Project(said.id),
         };
-        let project = ProjectRow::of(listed);
+        let project = ProjectRow::with_scratch(listed, said.is_scratch());
         let known_worktree = |worktree: &rows::Worktree| KnownWorktree {
             place: WorktreePlace {
                 project: project.clone(),
@@ -2504,6 +2525,8 @@ impl Known {
         };
         let holds = match &said.holds {
             rows::Holds::Folder(own) => KnownHolds::Folder(known_worktree(own)),
+            rows::Holds::Scratch(own) => KnownHolds::Scratch(known_worktree(own)),
+            rows::Holds::Visit(own) => KnownHolds::Visit(known_worktree(own)),
             rows::Holds::Clone {
                 worktrees,
                 unopened,
@@ -2519,25 +2542,33 @@ impl Known {
         }
     }
 
+    fn is_persistent(&self) -> bool {
+        matches!(self.holds, KnownHolds::Folder(_) | KnownHolds::Clone { .. })
+    }
+
     fn worktrees(&self) -> &[KnownWorktree] {
         match &self.holds {
-            KnownHolds::Folder(own) => std::slice::from_ref(own),
+            KnownHolds::Folder(own) | KnownHolds::Scratch(own) | KnownHolds::Visit(own) => {
+                std::slice::from_ref(own)
+            }
             KnownHolds::Clone { worktrees, .. } => worktrees,
         }
     }
 
     fn worktrees_mut(&mut self) -> &mut [KnownWorktree] {
         match &mut self.holds {
-            KnownHolds::Folder(own) => std::slice::from_mut(own),
+            KnownHolds::Folder(own) | KnownHolds::Scratch(own) | KnownHolds::Visit(own) => {
+                std::slice::from_mut(own)
+            }
             KnownHolds::Clone { worktrees, .. } => worktrees,
         }
     }
 
     fn refuses_new_worktree(&self) -> Option<String> {
         match &self.holds {
-            KnownHolds::Folder(_) => Some(projects::folder_has_one_worktree(
-                self.project.listed().name(),
-            )),
+            KnownHolds::Folder(_) | KnownHolds::Scratch(_) | KnownHolds::Visit(_) => Some(
+                projects::folder_has_one_worktree(self.project.listed().name()),
+            ),
             KnownHolds::Clone { .. } => None,
         }
     }
@@ -3177,6 +3208,11 @@ pub enum Asked {
         on: Machine,
         folder: crate::worktrees::Folder,
         branch: Branch,
+    },
+    PromoteScratch {
+        on: Machine,
+        dir: Dir,
+        folder: luned::repositories::NewFolder,
     },
     NewWorktreeIn {
         on: Machine,
@@ -5217,13 +5253,16 @@ impl Sidebar {
         self.state().flow_harness(on, worktree)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn knows_of_no_projects(&self) -> bool {
         let shelves = &self.state().shelves;
         !shelves.is_empty()
-            && shelves
-                .iter()
-                .all(|shelf| shelf.kept().is_some_and(<[Known]>::is_empty))
+            && shelves.iter().all(|shelf| {
+                shelf
+                    .kept()
+                    .is_some_and(|kept| kept.iter().all(|known| !known.is_persistent()))
+            })
     }
 
     pub fn new(
@@ -7277,6 +7316,8 @@ impl SidebarState {
         for known in shelf(&self.shelves, machine) {
             let holds = match &known.holds {
                 KnownHolds::Folder(own) => Holds::Folder(picker_worktree(own)),
+                KnownHolds::Scratch(own) => Holds::Scratch(picker_worktree(own)),
+                KnownHolds::Visit(own) => Holds::Visit(picker_worktree(own)),
                 KnownHolds::Clone {
                     worktrees,
                     unopened,
@@ -8938,7 +8979,11 @@ impl SidebarState {
                 })
                 .unwrap_or_default();
             let mut main_orchestrator: Option<Row> = None;
-            for known in projects {
+            let ordered_projects = projects
+                .iter()
+                .filter(|known| known.is_persistent())
+                .chain(projects.iter().filter(|known| !known.is_persistent()));
+            for known in ordered_projects {
                 let listed = known.listed();
                 let project = known.project.id();
                 let visible = self.includes_project(&machine, project);
@@ -12431,6 +12476,7 @@ impl SidebarState {
                 branch,
             },
             Done::WorktreeAt(on, folder, branch) => Asked::NewWorktreeAt { on, folder, branch },
+            Done::PromoteScratch { on, dir, folder } => Asked::PromoteScratch { on, dir, folder },
             Done::NewWorktreeIn(on) => Asked::NewWorktreeIn { on },
             Done::OpenWorktree(on, project) => Asked::OpenWorktree { on, project },
             Done::Browse(link) => Asked::Browse(link),
@@ -35396,7 +35442,9 @@ mod tests {
         let terminals = kept.projects.iter_mut().flat_map(|project| {
             let worktrees = match project.holds.as_mut().unwrap() {
                 api::project::Holds::Clone(clone) => clone.worktrees.as_mut_slice(),
-                api::project::Holds::Folder(folder) => std::slice::from_mut(folder),
+                api::project::Holds::Folder(folder)
+                | api::project::Holds::Scratch(folder)
+                | api::project::Holds::Visit(folder) => std::slice::from_mut(folder),
             };
             worktrees
                 .iter_mut()

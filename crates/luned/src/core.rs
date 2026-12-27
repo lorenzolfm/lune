@@ -2500,6 +2500,16 @@ impl Known {
                 let given = self.branch(dir).unwrap_or_else(|| dir.last());
                 api::project::Holds::Folder(worktree(dir.clone(), given, own.as_ref()))
             }
+            Holds::Scratch(own) => {
+                let dir = project.dir();
+                let given = project.name().as_str();
+                api::project::Holds::Scratch(worktree(dir.clone(), given, own.as_ref()))
+            }
+            Holds::Visit(own) => {
+                let dir = project.dir();
+                let given = dir.last();
+                api::project::Holds::Visit(worktree(dir.clone(), given, own.as_ref()))
+            }
             Holds::Clone(rows) => {
                 let listing = self.listing(project.dir(), |listed| {
                     let opened: BTreeSet<&Subfolder> = rows.iter().map(|(it, _)| it).collect();

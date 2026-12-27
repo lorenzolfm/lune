@@ -70,24 +70,26 @@ use crate::api::{
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
     ListQuickCommandsRequest, ListQuickCommandsResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSessionsRequest,
-    ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
-    ListWorktreeFilesRequest, ListWorktreeFilesResponse, MakeWorktreeRequest, MakeWorktreeResponse,
-    MoveFlowRequest, MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
-    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
-    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
-    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, ReadWorktreeFileRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListScratchRequest,
+    ListScratchResponse, ListSessionsRequest, ListSessionsResponse, ListSkillsRequest,
+    ListSkillsResponse, ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest,
+    ListWorktreeFilesResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
+    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
+    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
+    PromoteScratchRequest, PromoteScratchResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, ReadDiffRequest, ReadDiffResponse, ReadWorktreeFileRequest,
     ReadWorktreeFileResponse, RebaseRequest, RebaseResponse, ReloadResumeRequest,
     ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse, SayRequest,
     SearchSessionsRequest, SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest,
     SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest,
     SetReviewHiddenResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
     StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
-    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    StartScratchRequest, StartScratchResponse, StopOrchestratorRequest, StopOrchestratorResponse,
+    TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse,
+    TunnelFromClient, TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse,
+    UpdateAskViewRequest, UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -465,6 +467,7 @@ pub async fn serve(
         ask_sessions,
         hardware: Arc::default(),
         cloning: Arc::default(),
+        promoting: Arc::default(),
         ack_posts: Arc::default(),
         forwards,
         sessions: Arc::default(),
@@ -879,6 +882,7 @@ struct Host {
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    promoting: Arc<Mutex<HashSet<Dir>>>,
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
     sessions: Arc<sessions::SessionIndex>,
@@ -951,6 +955,34 @@ impl Drop for CloningGuard {
     fn drop(&mut self) {
         let mut active = self.cloning.lock().unwrap_or_else(PoisonError::into_inner);
         active.remove(&self.repository);
+    }
+}
+
+struct PromotingGuard {
+    promoting: Arc<Mutex<HashSet<Dir>>>,
+    dir: Dir,
+}
+
+impl PromotingGuard {
+    fn try_acquire(promoting: &Arc<Mutex<HashSet<Dir>>>, dir: &Dir) -> Option<PromotingGuard> {
+        let mut active = promoting.lock().unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(dir.clone()) {
+            return None;
+        }
+        Some(PromotingGuard {
+            promoting: Arc::clone(promoting),
+            dir: dir.clone(),
+        })
+    }
+}
+
+impl Drop for PromotingGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .promoting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.dir);
     }
 }
 
@@ -1267,6 +1299,145 @@ impl Daemon for Host {
             let worktree = start_project(&layouts, &folder, opens)
                 .map_err(|error| NewUnopened { folder, error })?;
             Ok(NewProjectResponse {
+                worktree: worktree.get(),
+            })
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn list_scratch(
+        &self,
+        request: Request<ListScratchRequest>,
+    ) -> Result<Response<ListScratchResponse>, Status> {
+        let ListScratchRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.list_scratch(ListScratchRequest { on: None }).await;
+        }
+        let folders = blocking(repositories::scratch::list_recent_scratch).await?;
+        let folders = folders
+            .into_iter()
+            .map(|folder| api::list_scratch_response::ScratchFolder {
+                path: folder.path.as_str().to_owned(),
+                name: folder.name,
+                modified_at: folder.modified_at.map(prost_types::Timestamp::from),
+            })
+            .collect();
+        Ok(Response::new(ListScratchResponse { folders }))
+    }
+
+    async fn start_scratch(
+        &self,
+        request: Request<StartScratchRequest>,
+    ) -> Result<Response<StartScratchResponse>, Status> {
+        let StartScratchRequest { on, prompt, opens } = request.into_inner();
+        if prompt.len() > repositories::scratch::PROMPT_BYTES_MAX {
+            return Err(InvalidRequest::new(format!(
+                "prompt is longer than {} bytes",
+                repositories::scratch::PROMPT_BYTES_MAX
+            ))
+            .into());
+        }
+        let opens = opens_first(opens)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .start_scratch(StartScratchRequest {
+                    on: None,
+                    prompt,
+                    opens: Some(opens.to_api()),
+                })
+                .await;
+        }
+        let opens = opens_here(opens)?;
+        let layouts = self.layouts.clone();
+        let (worktree, dir) = blocking(move || -> Result<_, DaemonError> {
+            let (dir, name) = repositories::scratch::create_scratch_folder(&prompt)
+                .map_err(PreconditionFailed::new)?;
+            let change =
+                lune_domain::projects::Ask::Change(lune_domain::projects::Change::OpenScratch {
+                    dir: dir.clone(),
+                    name: Some(name),
+                    opens,
+                });
+            let opened = (|| -> Result<WorktreeId, ChangeError> {
+                let changed = ask_layouts(&layouts, |answer| layouts::Command::Change {
+                    change,
+                    answer,
+                })?;
+                let Changed { outcome, .. } = changed?;
+                let (Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. }) =
+                    outcome
+                else {
+                    return Err(ChangeError::Invalid(InvalidRequest::new(format!(
+                        "starting scratch {dir} returned unexpected outcome {outcome:?}"
+                    ))));
+                };
+                Ok(worktree)
+            })();
+            match opened {
+                Ok(worktree) => Ok((worktree, dir)),
+                Err(error) => {
+                    let _ = repositories::scratch::cleanup_if_empty(&dir);
+                    Err(error.into())
+                }
+            }
+        })
+        .await??;
+        Ok(Response::new(StartScratchResponse {
+            worktree: worktree.get(),
+            dir: dir.as_str().to_owned(),
+        }))
+    }
+
+    type PromoteScratchStream = Counted<Result<PromoteScratchResponse, Status>>;
+
+    async fn promote_scratch(
+        &self,
+        request: Request<PromoteScratchRequest>,
+    ) -> Result<Response<Self::PromoteScratchStream>, Status> {
+        let PromoteScratchRequest {
+            on,
+            dir,
+            name,
+            opens,
+        } = request.into_inner();
+        let scratch_dir = Dir::parse(&dir).map_err(InvalidRequest::new)?;
+        let folder = repositories::NewFolder::parse(&name).map_err(InvalidRequest::new)?;
+        let opens = opens_first(opens)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let asked = PromoteScratchRequest {
+                on: None,
+                dir: scratch_dir.as_str().to_owned(),
+                name: folder.as_str().to_owned(),
+                opens: Some(opens.to_api()),
+            };
+            let answer = daemon.promote_scratch(asked).await?.into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let opens = opens_here(opens)?;
+        let canonical_scratch = blocking({
+            let scratch_dir = scratch_dir.clone();
+            move || repositories::scratch::validate_scratch_dir(&scratch_dir)
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        let Some(guard) = PromotingGuard::try_acquire(&self.promoting, &canonical_scratch) else {
+            return Err(PreconditionFailed::new(format!(
+                "{canonical_scratch} is already being promoted"
+            ))
+            .into());
+        };
+        let core = self.core.clone();
+        let layouts = self.layouts.clone();
+        let answer = late(move || -> Result<_, DaemonError> {
+            let _guard = guard;
+            let worktree_dir = repositories::promote_scratch(&canonical_scratch, &folder)?;
+            close_active_scratch(&core, &layouts, &canonical_scratch);
+            let worktree =
+                start_project(&layouts, &worktree_dir, opens).map_err(|error| NewUnopened {
+                    folder: worktree_dir,
+                    error,
+                })?;
+            Ok(PromoteScratchResponse {
                 worktree: worktree.get(),
             })
         });
@@ -4933,6 +5104,47 @@ fn opens_here(opens: Opens) -> Result<Opens, InvalidRequest> {
     }
 }
 
+fn close_active_scratch(
+    core: &SyncSender<Command>,
+    layouts: &SyncSender<layouts::Command>,
+    scratch_dir: &Dir,
+) {
+    for _ in 0..2 {
+        let Some(local) = core::ask(core, Command::HostLocal) else {
+            return;
+        };
+        let api::projects::Held::Kept(kept) = &*local.into_local().projects else {
+            return;
+        };
+        let close = kept.projects.iter().find_map(|project| {
+            let Some(api::project::Holds::Scratch(own)) = &project.holds else {
+                return None;
+            };
+            if project.dir != scratch_dir.as_str() {
+                return None;
+            }
+            let seen = own.terminals.iter().map(|t| t.id).collect();
+            Some(change_projects_request::CloseProject {
+                project: project.id,
+                worktrees: vec![own.id],
+                seen,
+            })
+        });
+        let Some(close) = close else {
+            return;
+        };
+        if !matches!(
+            change_made(
+                layouts,
+                change_projects_request::Change::CloseProject(close),
+            ),
+            Err(ChangeError::Failed(projects::Failed::Stale(_)))
+        ) {
+            return;
+        }
+    }
+}
+
 fn start_project(
     layouts: &SyncSender<layouts::Command>,
     folder: &Dir,
@@ -5059,7 +5271,11 @@ impl Host {
                 .iter()
                 .flat_map(|project| {
                     let worktrees = match &project.holds {
-                        Some(api::project::Holds::Folder(own)) => std::slice::from_ref(own),
+                        Some(
+                            api::project::Holds::Folder(own)
+                            | api::project::Holds::Scratch(own)
+                            | api::project::Holds::Visit(own),
+                        ) => std::slice::from_ref(own),
                         Some(api::project::Holds::Clone(clone)) => &clone.worktrees[..],
                         None => &[],
                     };
@@ -5782,6 +5998,7 @@ mod tests {
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
             cloning: Arc::default(),
+            promoting: Arc::default(),
             ack_posts: Arc::default(),
             forwards,
             sessions: Arc::default(),

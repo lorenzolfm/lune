@@ -38,7 +38,7 @@ macro_rules! from_normal {
 }
 pub(crate) use from_normal;
 
-pub const UNSHOWN: &str = "No worktree to show yet.";
+pub const UNSHOWN: &str = "Welcome to Lune";
 
 pub const NORMAL: &str = from_normal!("");
 

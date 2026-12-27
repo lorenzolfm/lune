@@ -112,6 +112,7 @@ pub mod visual;
 mod voice;
 mod voiced;
 mod watch;
+mod welcome;
 mod width;
 mod worktrees;
 
