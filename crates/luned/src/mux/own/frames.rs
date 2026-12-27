@@ -562,40 +562,59 @@ impl Frame {
         self.tracks_mouse
     }
 
-    #[must_use]
-    pub fn coalesce(self, incoming: Frame) -> Frame {
+    pub fn coalesce(self, incoming: Frame) -> Result<Frame, String> {
+        enum DeltaRows {
+            Changed(Vec<(u16, Line)>),
+            Scrolled {
+                by: RowShift,
+                rows: Vec<(u16, Line)>,
+            },
+        }
+
         assert_eq!(
             self.terminal, incoming.terminal,
             "coalesced frames belong to the same terminal"
         );
-        if self.size != incoming.size || matches!(incoming.rows, Rows::Whole(_)) {
-            return incoming;
-        }
+        let delta = match incoming.rows {
+            Rows::Whole(_) => return Ok(incoming),
+            Rows::Changed(rows) => DeltaRows::Changed(rows),
+            Rows::Scrolled { by, rows } => DeltaRows::Scrolled { by, rows },
+        };
         let size = incoming.size;
+        if self.size != size {
+            let sides = |size: Size| format!("{}x{}", size.columns, size.rows);
+            let (had, got) = (sides(self.size), sides(size));
+            let verb = match delta {
+                DeltaRows::Changed(_) => "changes",
+                DeltaRows::Scrolled { .. } => "scrolls",
+            };
+            return Err(format!("a frame of {got} {verb} the rows of {had}"));
+        }
         let height = usize::from(size.rows.get());
-        let rows = match (self.rows, incoming.rows) {
-            (_, Rows::Whole(lines)) => Rows::Whole(lines),
-            (Rows::Whole(mut lines), Rows::Changed(changed)) => {
+        let rows = match (self.rows, delta) {
+            (Rows::Whole(mut lines), DeltaRows::Changed(changed)) => {
                 for (index, line) in changed {
                     lines[usize::from(index)] = line;
                 }
                 Rows::Whole(lines)
             }
-            (Rows::Whole(mut lines), Rows::Scrolled { by, rows }) => {
+            (Rows::Whole(mut lines), DeltaRows::Scrolled { by, rows }) => {
                 by.rotate(&mut lines);
                 for (index, line) in rows {
                     lines[usize::from(index)] = line;
                 }
                 Rows::Whole(lines)
             }
-            (Rows::Changed(previous), Rows::Changed(changed)) => {
+            (Rows::Changed(previous), DeltaRows::Changed(changed)) => {
                 Rows::Changed(merge_changed_rows(previous, changed))
             }
-            (Rows::Scrolled { by, rows: previous }, Rows::Changed(changed)) => Rows::Scrolled {
-                by,
-                rows: merge_changed_rows(previous, changed),
-            },
-            (Rows::Changed(previous), Rows::Scrolled { by, rows }) => Rows::Scrolled {
+            (Rows::Scrolled { by, rows: previous }, DeltaRows::Changed(changed)) => {
+                Rows::Scrolled {
+                    by,
+                    rows: merge_changed_rows(previous, changed),
+                }
+            }
+            (Rows::Changed(previous), DeltaRows::Scrolled { by, rows }) => Rows::Scrolled {
                 by,
                 rows: shift_and_overlay_rows(previous, by, rows, height)
                     .into_iter()
@@ -606,7 +625,7 @@ impl Frame {
                     by: first,
                     rows: previous,
                 },
-                Rows::Scrolled { by: second, rows },
+                DeltaRows::Scrolled { by: second, rows },
             ) => {
                 let merged = shift_and_overlay_rows(previous, second, rows, height);
                 let total = first.by() + second.by();
@@ -627,14 +646,14 @@ impl Frame {
                 }
             }
         };
-        Frame {
+        Ok(Frame {
             terminal: self.terminal,
             size,
             rows,
             cursor: incoming.cursor,
             tracks_mouse: incoming.tracks_mouse,
             scrollback: incoming.scrollback,
-        }
+        })
     }
 
     pub(super) fn heard(frame: api::Frame) -> Result<Frame, String> {
@@ -1418,7 +1437,7 @@ mod tests {
         )
         .unwrap()
         .with_scrollback(scroll_b);
-        let merged_whole = whole_a.clone().coalesce(changed_b.clone());
+        let merged_whole = whole_a.clone().coalesce(changed_b.clone()).unwrap();
         assert_eq!(merged_whole.cursor(), cursor_b);
         assert!(merged_whole.tracks_mouse());
         assert_eq!(merged_whole.scrollback_state(), scroll_b);
@@ -1436,7 +1455,7 @@ mod tests {
         )
         .unwrap()
         .with_scrollback(scroll_a);
-        let merged_changed = changed_a.clone().coalesce(changed_b.clone());
+        let merged_changed = changed_a.clone().coalesce(changed_b.clone()).unwrap();
         assert_eq!(merged_changed.cursor(), cursor_b);
         assert!(merged_changed.tracks_mouse());
         assert_eq!(merged_changed.scrollback_state(), scroll_b);
@@ -1460,7 +1479,7 @@ mod tests {
         .with_scrollback(scroll_b);
         assert_eq!(
             changed_a.clone().coalesce(whole_replacement.clone()),
-            whole_replacement
+            Ok(whole_replacement)
         );
 
         let resized = Size {
@@ -1478,7 +1497,39 @@ mod tests {
         .with_scrollback(scroll_b);
         assert_eq!(
             whole_a.clone().coalesce(resized_frame.clone()),
-            resized_frame
+            Ok(resized_frame.clone())
+        );
+
+        let resized_changed = Frame::new(
+            key(),
+            resized,
+            Rows::Changed(vec![(0, text_line("cc", 3))]),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            whole_a.clone().coalesce(resized_changed).is_err(),
+            "a changed frame cannot coalesce across a size change"
+        );
+        let resized_scrolled = Frame::new(
+            key(),
+            resized,
+            Rows::Scrolled {
+                by: RowShift::Up(NonZeroU16::new(1).unwrap()),
+                rows: vec![(1, text_line("dd", 3))],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            whole_a.clone().coalesce(resized_scrolled).is_err(),
+            "a scrolled frame cannot coalesce across a size change"
+        );
+        assert!(
+            resized_frame.coalesce(changed_b.clone()).is_err(),
+            "a delta targeting an older size cannot discard a pending resize"
         );
 
         let scrolled_up_1 = Frame::new(
@@ -1517,12 +1568,36 @@ mod tests {
         )
         .unwrap()
         .with_scrollback(scroll_b);
+        let scrolled_down_2 = Frame::new(
+            key(),
+            size,
+            Rows::Scrolled {
+                by: RowShift::Down(NonZeroU16::new(2).unwrap()),
+                rows: vec![(0, line("dn2a")), (1, line("dn2b"))],
+            },
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
         let scrolled_up_3 = Frame::new(
             key(),
             size,
             Rows::Scrolled {
                 by: RowShift::Up(NonZeroU16::new(3).unwrap()),
                 rows: vec![(1, line("up3a")), (2, line("up3b")), (3, line("up3c"))],
+            },
+            cursor_b,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(scroll_b);
+        let scrolled_down_3 = Frame::new(
+            key(),
+            size,
+            Rows::Scrolled {
+                by: RowShift::Down(NonZeroU16::new(3).unwrap()),
+                rows: vec![(0, line("dn3a")), (1, line("dn3b")), (2, line("dn3c"))],
             },
             cursor_b,
             true,
@@ -1536,15 +1611,27 @@ mod tests {
             (changed_a.clone(), scrolled_down_1.clone()),
             (scrolled_up_1.clone(), changed_b.clone()),
             (scrolled_up_1.clone(), scrolled_down_1.clone()),
+            (scrolled_up_2.clone(), scrolled_down_1.clone()),
+            (scrolled_down_2.clone(), scrolled_up_1.clone()),
             (scrolled_up_1.clone(), scrolled_up_2.clone()),
             (scrolled_up_2.clone(), scrolled_up_3.clone()),
+            (scrolled_down_2.clone(), scrolled_down_3.clone()),
         ];
         for (first, second) in pairs {
             let mut sequential = initial.clone();
             apply_frame(&mut sequential, &first);
             apply_frame(&mut sequential, &second);
 
-            let coalesced = first.coalesce(second.clone());
+            let coalesced = first.coalesce(second.clone()).unwrap();
+            let validated = Frame::new(
+                coalesced.terminal(),
+                coalesced.size(),
+                coalesced.rows().clone(),
+                coalesced.cursor(),
+                coalesced.tracks_mouse(),
+            )
+            .expect("coalesced frame preserves Frame invariants");
+            assert_eq!(validated.rows(), coalesced.rows());
             assert_eq!(coalesced.cursor(), second.cursor());
             assert_eq!(coalesced.tracks_mouse(), second.tracks_mouse());
             assert_eq!(coalesced.scrollback_state(), second.scrollback_state());

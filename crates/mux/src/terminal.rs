@@ -96,8 +96,7 @@ const _: () = assert!(MESSAGES_PER_TURN <= MESSAGES_MAX);
 
 pub struct Outgoing {
     message: Result<api::ToViewer, Status>,
-    _copy: Option<OwnedSemaphorePermit>,
-    _frame: Option<OwnedSemaphorePermit>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Outgoing {
@@ -142,8 +141,7 @@ impl ViewerOut {
         self.tx
             .try_send(Outgoing {
                 message,
-                _copy: None,
-                _frame: None,
+                _permit: None,
             })
             .map_err(|error| match error {
                 TrySendError::Full(outgoing) => TrySendError::Full(outgoing.message),
@@ -158,8 +156,7 @@ impl ViewerOut {
         self.tx
             .send(Outgoing {
                 message,
-                _copy: None,
-                _frame: None,
+                _permit: None,
             })
             .await
             .map_err(|error| mpsc::error::SendError(error.0.message))
@@ -186,8 +183,7 @@ impl ViewerOut {
         });
         match self.tx.try_send(Outgoing {
             message,
-            _copy: None,
-            _frame: Some(permit),
+            _permit: Some(permit),
         }) {
             Ok(()) => Sent::Taken,
             Err(TrySendError::Full(_)) => Sent::Full,
@@ -212,8 +208,7 @@ impl ViewerOut {
         });
         match self.tx.try_send(Outgoing {
             message,
-            _copy: Some(permit),
-            _frame: None,
+            _permit: Some(permit),
         }) {
             Ok(()) => Sent::Taken,
             Err(TrySendError::Full(_)) => Sent::Full,
@@ -3366,6 +3361,7 @@ mod tests {
         );
         assert!(thread.watchers[0].owed);
 
+        let began = lune_waits::Began::now();
         thread.framed = Instant::now();
         thread.screen.write(b"within-gap\r\n").unwrap();
         thread.dirty = true;
@@ -3375,10 +3371,10 @@ mod tests {
             "no frame emits before FRAME_GAP elapses"
         );
 
-        let started = Instant::now();
-        let mut emitted = 0usize;
+        let target_frames = 4u32;
+        let mut emitted = 0u32;
         let mut step = 0usize;
-        while started.elapsed() < Duration::from_millis(90) {
+        lune_waits::eventually("burst emits paced frames at 16ms cadence", || {
             step += 1;
             thread
                 .screen
@@ -3389,11 +3385,12 @@ mod tests {
             while rx.try_recv().is_ok() {
                 emitted += 1;
             }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            (4..=7).contains(&emitted),
-            "90 ms burst at 16 ms cadence emits ~5-6 frames, got {emitted}"
+            (emitted >= target_frames).then_some(())
+        });
+        assert_eq!(emitted, target_frames);
+        began.lasted().at_least(
+            FRAME_GAP * target_frames,
+            "four paced frames span at least 4 * FRAME_GAP",
         );
     }
 }
