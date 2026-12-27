@@ -14545,14 +14545,13 @@ impl App {
             .source_control_of(on, worktree)
             .expect("the diff panel of the worktree is open");
         let opened = drawer.open();
-        let started = drawer.start(intent);
-        let actions =
+        let started =
             if intent == SourceControlIntent::Refresh && !matches!(opened, DrawerAction::None) {
-                [opened, DrawerAction::None]
+                DrawerAction::None
             } else {
-                [opened, started]
+                drawer.start(intent)
             };
-        for action in actions {
+        for action in [opened, started] {
             match action {
                 DrawerAction::Ask(ask) => self.ask_source_control(on, worktree, ask, now),
                 DrawerAction::None | DrawerAction::FixCommitWithAgent(_) => {}

@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_domain::reviews::CommentCounts;
@@ -385,10 +385,16 @@ impl ReviewPost {
                 }
             }
             Stage::Confirm { .. } => match pane_key {
-                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
+                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y')
+                    if key.kind == KeyEventKind::Press =>
+                {
                     self.begin_submit().map_or(Keyed::Nothing, Keyed::Post)
                 }
-                PaneKey::Shortcut('n' | 'N') | PaneKey::Bare(KeyCode::Esc) => Keyed::Close,
+                PaneKey::Shortcut('n' | 'N') | PaneKey::Bare(KeyCode::Esc)
+                    if key.kind == KeyEventKind::Press =>
+                {
+                    Keyed::Close
+                }
                 PaneKey::Shortcut('j') | PaneKey::Bare(KeyCode::Down) => {
                     self.scroll(1);
                     Keyed::Nothing
@@ -1075,6 +1081,13 @@ mod tests {
         assert_eq!(modal.key(&key(KeyCode::Char('y')), Alt), Keyed::Nothing);
         assert!(render_in(&modal, Alt).contains("<Alt y>"));
         assert!(render_in(&modal, Disabled).contains("<Ctrl y>"));
+
+        let repeat_ctrl_y = KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert_eq!(modal.key(&repeat_ctrl_y, Disabled), Keyed::Nothing);
 
         let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
         let _ = expect_post(modal.key(&ctrl_y, Disabled));

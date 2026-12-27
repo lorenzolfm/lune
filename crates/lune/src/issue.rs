@@ -2756,4 +2756,69 @@ mod tests {
             Keyed::Close
         );
     }
+
+    #[test]
+    fn issue_respects_single_key_shortcuts_modes_and_preserves_typing() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let mut issue = open(12, &repository(Machine::Local), &Kept::default(), fork());
+        for ch in ['j', 'k', '1', '2'] {
+            assert_eq!(issue.key(&key(KeyCode::Char(ch)), Disabled), Keyed::Nothing);
+        }
+        assert_eq!(issue.picked(), None);
+        assert_eq!(issue.key(&key(KeyCode::Char('1')), Alt), Keyed::Nothing);
+        assert_eq!(issue.picked(), None);
+        assert_eq!(
+            issue.key(&KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT), Alt,),
+            Keyed::Nothing
+        );
+        assert_eq!(issue.picked(), Some(&github("me/lune")));
+
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(issue.key(&key(KeyCode::Char('j')), mode), Keyed::Nothing);
+        }
+        assert_eq!(issue.typed.as_str(), "jjj");
+
+        let long_body = (1..=20)
+            .map(|i| format!("Body line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let target = FollowUpTarget {
+            source: ReviewSource::Local(std::path::PathBuf::from(
+                "/tmp/reviews/cashubtc/lune/42/1111111111111111111111111111111111111111",
+            )),
+            head_sha: GitOid::parse(&"1".repeat(40)).unwrap(),
+            finding_id: FindingId::parse("f1").unwrap(),
+        };
+        let draft = DraftIssue::new("Title", &long_body, None).unwrap();
+        let mut followup = Issue::for_followup(
+            IssueId::of(13),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            github("cashubtc/lune"),
+            draft,
+            target,
+        );
+        let initial = shown(&mut followup, 54, 10);
+        assert_eq!(
+            followup.key(
+                &KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                Disabled
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(shown(&mut followup, 54, 10), initial);
+        assert_eq!(followup.key(&key(KeyCode::End), Disabled), Keyed::Nothing);
+        let bottom = shown(&mut followup, 54, 10);
+        assert!(
+            bottom.iter().any(|line| line.contains("Body line 20")),
+            "{bottom:?}"
+        );
+        assert_eq!(
+            followup.key(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT), Alt),
+            Keyed::Nothing
+        );
+        assert_eq!(shown(&mut followup, 54, 10), initial);
+        assert_eq!(followup.key(&key(KeyCode::Enter), Disabled), Keyed::File);
+    }
 }

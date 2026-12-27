@@ -52,18 +52,27 @@ pub enum FileCommand {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FilePaneContext {
-    pub can_search: bool,
-    pub has_matches: bool,
+pub enum FilePaneContext {
+    #[default]
+    NonText,
+    Text {
+        has_matches: bool,
+    },
 }
 
 impl FilePaneContext {
     #[must_use]
     pub const fn fits(self, command: FileCommand) -> bool {
-        match command {
-            FileCommand::Edit => true,
-            FileCommand::Search => self.can_search,
-            FileCommand::NextMatch | FileCommand::PrevMatch => self.has_matches,
+        match (command, self) {
+            (FileCommand::Edit, _) | (FileCommand::Search, FilePaneContext::Text { .. }) => true,
+            (
+                FileCommand::NextMatch | FileCommand::PrevMatch,
+                FilePaneContext::Text { has_matches },
+            ) => has_matches,
+            (
+                FileCommand::Search | FileCommand::NextMatch | FileCommand::PrevMatch,
+                FilePaneContext::NonText,
+            ) => false,
         }
     }
 }
@@ -260,9 +269,6 @@ impl FileText {
             PaneKey::Ctrl('u') | PaneKey::Bare(KeyCode::PageUp) => self.move_up(half_page),
             PaneKey::Shortcut('g') | PaneKey::Bare(KeyCode::Home) => self.move_cursor(0),
             PaneKey::Shortcut('G') | PaneKey::Bare(KeyCode::End) => self.move_cursor(usize::MAX),
-            PaneKey::Shortcut('/') => self.start_search(),
-            PaneKey::Shortcut('n') => self.step_match(true),
-            PaneKey::Shortcut('N') => self.step_match(false),
             PaneKey::Bare(KeyCode::Esc) => self.clear_search(),
             _ => false,
         }
@@ -427,17 +433,13 @@ impl FilePane {
 
     pub fn pane_context(&self) -> FilePaneContext {
         match &self.state {
-            FilePaneState::Text(text) => FilePaneContext {
-                can_search: true,
+            FilePaneState::Text(text) => FilePaneContext::Text {
                 has_matches: !text.search.matches.is_empty(),
             },
             FilePaneState::Unread
             | FilePaneState::Reading
             | FilePaneState::Binary { .. }
-            | FilePaneState::Failed(_) => FilePaneContext {
-                can_search: false,
-                has_matches: false,
-            },
+            | FilePaneState::Failed(_) => FilePaneContext::NonText,
         }
     }
 

@@ -12021,6 +12021,7 @@ impl SidebarState {
                 }
                 self.key_from(&KeyEvent::from(KeyCode::Enter), now, Came::Typed)
             }
+            Choice::FlowHarness(harness) => self.pick_flow_harness(harness, now.system),
         }
     }
 
@@ -12040,6 +12041,11 @@ impl SidebarState {
     fn pick(&mut self, name: &Name, wall: SystemTime) -> Asked {
         self.unpend();
         self.drive_open_interactive(wall, |menu| menu.pick(name))
+    }
+
+    fn pick_flow_harness(&mut self, harness: FlowHarness, wall: SystemTime) -> Asked {
+        self.unpend();
+        self.drive_open_interactive(wall, |menu| menu.pick_flow_harness(harness))
     }
 
     fn scroll_menu(&mut self, menu: MenuId, by: isize) -> bool {

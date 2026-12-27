@@ -4780,6 +4780,7 @@ pub enum Choice {
     Key(KeyEvent),
     Skill(Name),
     Flow(WorktreeId),
+    FlowHarness(FlowHarness),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -5419,7 +5420,7 @@ enum InteractiveStage {
         worktree: WorktreeId,
         action: FlowHarnessAction,
         state: FlowHarnessState,
-        selected: usize,
+        selected: FlowHarness,
     },
     OvernightOrder {
         order: OvernightOrderEntry,
@@ -5458,6 +5459,8 @@ struct FlowHarnessState {
     overnight: bool,
 }
 
+const _: () = assert!(FlowHarness::ClaudeCode.allowed_for_overnight());
+
 impl FlowHarnessState {
     fn of(flow: &FlowRow) -> Self {
         Self {
@@ -5469,6 +5472,42 @@ impl FlowHarnessState {
 
     const fn allows(self, harness: FlowHarness) -> bool {
         !self.overnight || harness.allowed_for_overnight()
+    }
+
+    fn first_allowed(self) -> FlowHarness {
+        FlowHarness::ALL
+            .into_iter()
+            .find(|harness| self.allows(*harness))
+            .expect("at least one flow harness is always allowed")
+    }
+
+    fn last_allowed(self) -> FlowHarness {
+        FlowHarness::ALL
+            .into_iter()
+            .rev()
+            .find(|harness| self.allows(*harness))
+            .expect("at least one flow harness is always allowed")
+    }
+
+    fn step_allowed(self, selected: FlowHarness, forward: bool) -> FlowHarness {
+        let index = FlowHarness::ALL
+            .iter()
+            .position(|harness| *harness == selected)
+            .expect("FlowHarness::ALL contains every variant");
+        if forward {
+            FlowHarness::ALL[index + 1..]
+                .iter()
+                .copied()
+                .find(|harness| self.allows(*harness))
+                .unwrap_or(selected)
+        } else {
+            FlowHarness::ALL[..index]
+                .iter()
+                .rev()
+                .copied()
+                .find(|harness| self.allows(*harness))
+                .unwrap_or(selected)
+        }
     }
 }
 
@@ -6017,10 +6056,7 @@ impl InteractiveMenu {
                     keys,
                     worktree,
                     action,
-                    selected: FlowHarness::ALL
-                        .iter()
-                        .position(|harness| state.allows(*harness))
-                        .unwrap_or(0),
+                    selected: state.first_allowed(),
                     state,
                 },
                 InteractiveWants::Nothing,
@@ -6381,11 +6417,7 @@ impl InteractiveMenu {
                             skills_asked,
                         ),
                         PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
-                            if let Some(next) = ((selected + 1)..FlowHarness::ALL.len())
-                                .find(|&idx| state.allows(FlowHarness::ALL[idx]))
-                            {
-                                selected = next;
-                            }
+                            selected = state.step_allowed(selected, true);
                             stays(
                                 InteractiveStage::FlowHarness {
                                     keys,
@@ -6399,12 +6431,7 @@ impl InteractiveMenu {
                             )
                         }
                         PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
-                            if let Some(prev) = (0..selected)
-                                .rev()
-                                .find(|&idx| state.allows(FlowHarness::ALL[idx]))
-                            {
-                                selected = prev;
-                            }
+                            selected = state.step_allowed(selected, false);
                             stays(
                                 InteractiveStage::FlowHarness {
                                     keys,
@@ -6418,12 +6445,7 @@ impl InteractiveMenu {
                             )
                         }
                         PaneKey::Bare(KeyCode::Home) => {
-                            if let Some(first) = FlowHarness::ALL
-                                .iter()
-                                .position(|harness| state.allows(*harness))
-                            {
-                                selected = first;
-                            }
+                            selected = state.first_allowed();
                             stays(
                                 InteractiveStage::FlowHarness {
                                     keys,
@@ -6437,12 +6459,7 @@ impl InteractiveMenu {
                             )
                         }
                         PaneKey::Bare(KeyCode::End) => {
-                            if let Some(last) = FlowHarness::ALL
-                                .iter()
-                                .rposition(|harness| state.allows(*harness))
-                            {
-                                selected = last;
-                            }
+                            selected = state.last_allowed();
                             stays(
                                 InteractiveStage::FlowHarness {
                                     keys,
@@ -6455,16 +6472,16 @@ impl InteractiveMenu {
                                 skills_asked,
                             )
                         }
-                        PaneKey::Bare(KeyCode::Enter)
-                            if FlowHarness::ALL
-                                .get(selected)
-                                .is_some_and(|harness| state.allows(*harness)) =>
-                        {
+                        PaneKey::Bare(KeyCode::Enter) => {
+                            assert!(
+                                state.allows(selected),
+                                "selected flow harness is always allowed"
+                            );
                             InteractiveDid::Closed(Done::ControlFlow {
                                 on: context.machine().clone(),
                                 worktree,
                                 control: action.control(),
-                                harness: Some(FlowHarness::ALL[selected]),
+                                harness: Some(selected),
                             })
                         }
                         PaneKey::Shortcut(c)
@@ -6586,6 +6603,25 @@ impl InteractiveMenu {
             && let Some(done) = skills.pick(name, self.context.machine(), keys.agent.harness())
         {
             return InteractiveDid::Closed(done);
+        }
+        InteractiveDid::Interactive(self, InteractiveWants::Nothing)
+    }
+
+    pub fn pick_flow_harness(self, harness: FlowHarness) -> InteractiveDid {
+        if let InteractiveStage::FlowHarness {
+            worktree,
+            action,
+            state,
+            ..
+        } = &self.stage
+            && state.allows(harness)
+        {
+            return InteractiveDid::Closed(Done::ControlFlow {
+                on: self.context.machine().clone(),
+                worktree: *worktree,
+                control: action.control(),
+                harness: Some(harness),
+            });
         }
         InteractiveDid::Interactive(self, InteractiveWants::Nothing)
     }
@@ -6826,12 +6862,11 @@ impl InteractiveMenu {
             } => {
                 let key_labels: Vec<String> = FlowHarness::ALL
                     .into_iter()
-                    .enumerate()
-                    .map(|(row, harness)| {
+                    .map(|harness| {
                         let key = flow_harness_key(harness);
                         match pane_key_label(key, shortcuts) {
                             Some(label) => label,
-                            None if row == *selected => GROUP.to_owned(),
+                            None if harness == *selected => GROUP.to_owned(),
                             None => String::new(),
                         }
                     })
@@ -6846,19 +6881,16 @@ impl InteractiveMenu {
                 for (row, (harness, key_label)) in
                     FlowHarness::ALL.into_iter().zip(key_labels).enumerate()
                 {
-                    let key = flow_harness_key(harness);
                     let target = harness.harness();
                     let allowed = state.allows(harness);
                     let note = flow_harness_note(*state, harness);
                     let label =
                         format!("{} {}{note}", icons::harness(target), agents::name(target));
                     if allowed {
-                        if let Some(event) = pane_hint(key, shortcuts).and_then(Hint::key) {
-                            spots.add(row, 0..width, Choice::Key(event));
-                        }
+                        spots.add(row, 0..width, Choice::FlowHarness(harness));
                         let mut line = keys_line_of(&key_label, column, &label, inner);
-                        if row == *selected {
-                            line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                        if harness == *selected {
+                            line = line.style(Style::new().bg(BOX_HIGHLIGHT));
                         }
                         body.push(line);
                     } else {
@@ -10143,8 +10175,7 @@ mod tests {
             worktree_on(Machine::Local).with_pane(full_review_diff()),
             worktree_on(Machine::Local).with_pane(ActivePane::DashboardNeed),
             worktree_on(Machine::Local).with_pane(ActivePane::DashboardAutomation),
-            worktree_on(Machine::Local).with_pane(ActivePane::File(FilePaneContext {
-                can_search: true,
+            worktree_on(Machine::Local).with_pane(ActivePane::File(FilePaneContext::Text {
                 has_matches: true,
             })),
             Context::of_machine(Machine::Local, Origin::Sidebar)
@@ -16655,10 +16686,22 @@ mod tests {
 
     #[test]
     fn pane_actions_are_gated_by_active_pane_and_state() {
+        const DASHBOARD_AUTOMATION_ACTIONS: [Action; 2] = [
+            Action::DashboardToggleAutomationPause,
+            Action::DashboardRunAutomationNow,
+        ];
+        const FILE_ACTIONS: [Action; 4] = [
+            Action::FileEdit,
+            Action::FileSearch,
+            Action::FileNextMatch,
+            Action::FilePrevMatch,
+        ];
         let every: Vec<Action> = [
             &DIFF_PANEL_ACTIONS[..],
             &REVIEW_DIFF_ACTIONS[..],
             &SCROLLBACK_ACTIONS[..],
+            &DASHBOARD_AUTOMATION_ACTIONS[..],
+            &FILE_ACTIONS[..],
             &[Action::DashboardResolveNeed, Action::ClearOvernightOrders],
         ]
         .concat();
@@ -16678,6 +16721,22 @@ mod tests {
             (
                 ActivePane::DashboardNeed,
                 &[Action::DashboardResolveNeed][..],
+            ),
+            (
+                ActivePane::DashboardAutomation,
+                &DASHBOARD_AUTOMATION_ACTIONS[..],
+            ),
+            (
+                ActivePane::File(FilePaneContext::NonText),
+                &[Action::FileEdit][..],
+            ),
+            (
+                ActivePane::File(FilePaneContext::Text { has_matches: false }),
+                &[Action::FileEdit, Action::FileSearch][..],
+            ),
+            (
+                ActivePane::File(FilePaneContext::Text { has_matches: true }),
+                &FILE_ACTIONS[..],
             ),
             (
                 ActivePane::WaitingOrders,
@@ -16835,9 +16894,27 @@ mod tests {
         let alt_lines = text(&menu.lines(56, 12, SpinnerFrame::REST, Alt).0).join("\n");
         assert!(alt_lines.contains("Alt c"), "{alt_lines}");
         assert!(alt_lines.contains("Alt o"), "{alt_lines}");
-        let disabled_lines = text(&menu.lines(56, 12, SpinnerFrame::REST, Disabled).0).join("\n");
+        let (disabled_rendered, disabled_spots, _, _) =
+            menu.lines(56, 12, SpinnerFrame::REST, Disabled);
+        let disabled_lines = text(&disabled_rendered).join("\n");
         assert!(disabled_lines.contains("<ENTER>"), "{disabled_lines}");
+        let agy_row = disabled_rendered
+            .iter()
+            .position(|line| line.to_string().contains("agy"))
+            .expect("agy row rendered");
+        let agy_pos = Position::new(4, u16::try_from(agy_row).unwrap());
+        assert_eq!(
+            disabled_spots.at(agy_pos),
+            Some(&Choice::FlowHarness(FlowHarness::Antigravity))
+        );
+        let pi_row = disabled_rendered
+            .iter()
+            .position(|line| line.to_string().contains("pi"))
+            .expect("pi row rendered");
+        let pi_pos = Position::new(4, u16::try_from(pi_row).unwrap());
+        assert_eq!(disabled_spots.at(pi_pos), None);
 
+        let (menu, _) = stays(menu.pick_flow_harness(FlowHarness::Pi));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Char('c')), Disabled));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Char('c')), Alt));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Down), Disabled));
@@ -16848,8 +16925,25 @@ mod tests {
         else {
             panic!("Enter picks selected allowed harness in Disabled mode");
         };
-        assert_ne!(picked, FlowHarness::ClaudeCode);
+        assert_eq!(picked, FlowHarness::Antigravity);
         assert!(picked.allowed_for_overnight());
+
+        let InteractiveDid::Interactive(click_menu, _) = Menu::acting(
+            MenuId::of(10),
+            &ctx,
+            Action::FlowResumeWithHarness,
+            Picked::ByYou(Harness::ClaudeCode),
+            Begun::Menu,
+        ) else {
+            panic!("expected FlowHarness menu");
+        };
+        assert!(matches!(
+            click_menu.pick_flow_harness(FlowHarness::Antigravity),
+            InteractiveDid::Closed(Done::ControlFlow {
+                harness: Some(FlowHarness::Antigravity),
+                ..
+            })
+        ));
 
         let make_order = || OvernightOrderEntry {
             on: Machine::Local,

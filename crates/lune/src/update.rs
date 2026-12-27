@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use luned::api::update_mux_response::Did;
 use luned::api::{BuildsResponse, UpdateMuxResponse, builds_response};
 use luned::builds::Installed;
@@ -593,6 +593,9 @@ impl Modal {
         let pane_key = PaneKey::of(key, shortcuts);
         let chosen = self.items.get(self.cursor);
         if self.confirming {
+            if key.kind != KeyEventKind::Press {
+                return Keyed::Nothing;
+            }
             let Some(item) = chosen else {
                 self.confirming = false;
                 return Keyed::Nothing;
@@ -609,7 +612,7 @@ impl Modal {
                     on,
                     idle: false,
                 },
-                PaneKey::Shortcut('i') | PaneKey::Ctrl('i') => Keyed::Update {
+                PaneKey::Shortcut('i') | PaneKey::Ctrl('o') => Keyed::Update {
                     plan,
                     on,
                     idle: true,
@@ -704,7 +707,7 @@ impl Modal {
                 "Restart every terminal now",
             ),
             (
-                menu::pane_hint('i', shortcuts).unwrap_or(Hint::Ctrl('i')),
+                menu::pane_hint('i', shortcuts).unwrap_or(Hint::Ctrl('o')),
                 "Once no agent works",
             ),
             (Hint::Esc, "Keep it"),
@@ -1276,10 +1279,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(disabled_shown.contains("<Ctrl y>"), "{disabled_shown}");
-        assert!(disabled_shown.contains("<Ctrl i>"), "{disabled_shown}");
+        assert!(disabled_shown.contains("<Ctrl o>"), "{disabled_shown}");
 
+        let repeat_y = KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert_eq!(modal.key(&repeat_y, Disabled), Keyed::Nothing);
+        assert_eq!(modal.key(&ctrl('i'), Disabled), Keyed::Nothing);
         assert!(matches!(
-            modal.key(&ctrl('i'), Disabled),
+            modal.key(&ctrl('o'), Disabled),
             Keyed::Update { idle: true, .. }
         ));
         assert_eq!(

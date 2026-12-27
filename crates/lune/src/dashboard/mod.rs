@@ -642,12 +642,18 @@ impl DashboardPane {
 
     #[must_use]
     pub fn chosen_need(&self) -> Option<&NeedTarget> {
+        if self.overlay.is_some() {
+            return None;
+        }
         self.loaded.as_ref()?;
         self.nav.chosen_need()
     }
 
     #[must_use]
     pub fn chosen_automation(&self) -> Option<&AutomationTarget> {
+        if self.overlay.is_some() {
+            return None;
+        }
         self.loaded.as_ref()?;
         self.nav.chosen_automation()
     }

@@ -528,22 +528,27 @@ impl Ack {
                     Keyed::Nothing
                 }
             }
-            Stage::HeadMoved(moved) => match pane_key {
-                PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
-                    let moved = moved.clone();
-                    self.stage = Stage::Compose {
-                        draft: Draft::with_prefill(
-                            AckTarget::MovedConfirmed(moved),
-                            self.prefill.as_ref(),
-                        ),
-                        error: None,
-                        confirm_discard: false,
-                    };
-                    Keyed::Nothing
+            Stage::HeadMoved(moved) => {
+                if key.kind != KeyEventKind::Press {
+                    return Keyed::Nothing;
                 }
-                PaneKey::Shortcut('n' | 'N') | PaneKey::Bare(KeyCode::Esc) => Keyed::Close,
-                _ => Keyed::Nothing,
-            },
+                match pane_key {
+                    PaneKey::Shortcut('y' | 'Y') | PaneKey::Ctrl('y') => {
+                        let moved = moved.clone();
+                        self.stage = Stage::Compose {
+                            draft: Draft::with_prefill(
+                                AckTarget::MovedConfirmed(moved),
+                                self.prefill.as_ref(),
+                            ),
+                            error: None,
+                            confirm_discard: false,
+                        };
+                        Keyed::Nothing
+                    }
+                    PaneKey::Shortcut('n' | 'N') | PaneKey::Bare(KeyCode::Esc) => Keyed::Close,
+                    _ => Keyed::Nothing,
+                }
+            }
             Stage::Compose {
                 draft,
                 error,
@@ -1527,6 +1532,13 @@ mod tests {
         assert_eq!(moved.key(&key(KeyCode::Char('y')), Alt), Keyed::Nothing);
         assert!(render_in(&moved, Alt).contains("<Alt y>"));
         assert!(render_in(&moved, Disabled).contains("<Ctrl y>"));
+        let repeat_ctrl_y = KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert_eq!(moved.key(&repeat_ctrl_y, Disabled), Keyed::Nothing);
+        assert!(matches!(moved.stage, Stage::HeadMoved(_)));
         assert_eq!(
             moved.key(
                 &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),

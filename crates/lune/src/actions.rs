@@ -1482,13 +1482,13 @@ impl Action {
                 Domain::Git,
                 'a',
                 "Stage all",
-                &["add", "changes", "files", "index", "git"],
+                &["add", "changes", "files", "index"],
             ),
             Action::UnstageAll => sub(
                 Domain::Git,
                 'U',
                 "Unstage all",
-                &["reset", "changes", "files", "index", "git"],
+                &["reset", "changes", "files", "index"],
             ),
             Action::RefreshGitStatus => sub(
                 Domain::Git,
