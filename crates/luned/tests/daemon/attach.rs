@@ -16,7 +16,7 @@ use crate::starts::{
 };
 use crate::worktree::{git, worktree_added};
 
-const NO_PROJECTS: &str = "No projects yet.";
+const NO_PROJECTS: &str = "No projects yet";
 
 const TYPED: &str = "printf 'own-%s\\n' 42\r";
 
@@ -623,7 +623,7 @@ fn a_worktree_opened_or_made_while_lune_shows_none_takes_the_keys() {
     unshow(&mut window);
     window.send(&format!("{PROJECTS}{}", other.path.display()));
     eventually("the typed folder is listed", || {
-        window.shows(" new project ").then_some(())
+        window.shows(" open here ").then_some(())
     });
     window.send("\r");
     typed_in(&mut window, &other.path, 2);
@@ -641,7 +641,7 @@ fn a_menu_opened_while_a_project_is_made_keeps_the_keys() {
     let other = directory("other");
     window.send(&format!("{PROJECTS}{}", other.path.display()));
     eventually("the typed folder is listed", || {
-        window.shows(" new project ").then_some(())
+        window.shows(" open here ").then_some(())
     });
     let empty = (35, 10);
     let click_sidebar = [mouse(0, empty, 'M'), mouse(0, empty, 'm')].concat();

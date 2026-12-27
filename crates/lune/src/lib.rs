@@ -46,6 +46,7 @@ mod home;
 mod host;
 mod icons;
 mod images;
+mod inbox;
 mod indicators;
 mod input;
 mod issue;
@@ -111,6 +112,7 @@ pub mod visual;
 mod voice;
 mod voiced;
 mod watch;
+mod welcome;
 mod width;
 mod worktrees;
 

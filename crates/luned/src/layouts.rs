@@ -23,7 +23,8 @@ use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_
 use lune_domain::projects::{Holds, ProjectName, Tab, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_domain::projects::{
-    Laid, LayoutRef, Made, MoveTo, Project, ProjectId, Projects, Ran, Relaid, Runs, SplitAt,
+    Laid, LayoutRef, Made, MovePlacement, MoveTo, Project, ProjectId, Projects, Ran, Relaid, Runs,
+    SplitAt,
 };
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
@@ -1357,6 +1358,13 @@ impl Shutting {
             Shutting::Project(closing, _) => &closing.terminals,
         }
     }
+
+    fn shuts_worktree(&self, worktree: WorktreeId) -> bool {
+        match self {
+            Shutting::Worktree(closing, _) => closing.worktree == worktree,
+            Shutting::Project(closing, _) => closing.worktrees.contains(&worktree),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1432,6 +1440,12 @@ impl Awaiting {
         closes_view
             .chain(shuts)
             .any(|terminals| terminals.contains(&terminal))
+    }
+
+    fn shuts_worktree(&self, worktree: WorktreeId) -> bool {
+        self.shutting
+            .values()
+            .any(|shutting| shutting.shuts_worktree(worktree))
     }
 
     fn unshown(&self) -> impl Iterator<Item = TerminalViewId> + '_ {
@@ -1955,6 +1969,7 @@ impl Layouts {
                     Ask::ReviveView => self.revive_view(),
                     Ask::SleepView(view) => self.sleep_view(view),
                     Ask::WakeView(view) => self.wake_view(view),
+                    Ask::MoveView { view, worktree } => self.move_view(view, worktree),
                 };
                 self.changing(changing, answer);
             }
@@ -3690,7 +3705,7 @@ impl Layouts {
             .collect();
         match project.holds() {
             Holds::Clone(_) | Holds::Git(_) => self.close_worktree(worktree, &seen),
-            Holds::Folder(_) => {
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => {
                 self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
             }
         }
@@ -3994,7 +4009,7 @@ impl Layouts {
         Ok(match held.holds() {
             Holds::Clone(_) => Root::Clone(dir),
             Holds::Git(_) => Root::Git(dir),
-            Holds::Folder(_) => Root::Folder {
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => Root::Folder {
                 dir,
                 name: held.name().clone(),
             },
@@ -4911,6 +4926,7 @@ impl Layouts {
             .ok_or_else(|| format!("no project has the id {project_id}"))?;
         match project.holds() {
             Holds::Folder(own) => Ok(MainWorktree::Open(own.id())),
+            Holds::Scratch(own) | Holds::Visit(own) => Ok(MainWorktree::Open(own.id())),
             Holds::Clone(rows) => {
                 let mut candidates = vec!["main".to_owned()];
                 if let Some(branch) = default_branch_subfolder(project.dir())
@@ -7092,7 +7108,7 @@ impl Layouts {
             worktree.id()
         );
         let place = match project.holds() {
-            Holds::Folder(_) => ClosedPlace::Folder {
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => ClosedPlace::Folder {
                 project: project.id(),
                 worktree: worktree.id(),
             },
@@ -7403,7 +7419,8 @@ impl Layouts {
                     }
                     (Holds::Folder(_), ClosedPlace::Clone { .. } | ClosedPlace::Git { .. })
                     | (Holds::Clone(_), ClosedPlace::Folder { .. } | ClosedPlace::Git { .. })
-                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. }) => {
+                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. })
+                    | (Holds::Scratch(_) | Holds::Visit(_), _) => {
                         return Ok(TargetResolution::Gone);
                     }
                 }
@@ -8819,18 +8836,23 @@ impl Layouts {
                 "terminal {terminal} moves only to another worktree"
             );
         }
-        if let Err(why) = self.moved(terminal, to) {
-            self.troubles.say(format!("{stays}: {why}"));
+        if let Err(why) = self.moved(terminal.view(), to, MovePlacement::FitOrTab) {
+            self.troubles.say(format!("{stays}: {}", why.said()));
         }
     }
 
-    fn moved(&mut self, terminal: TerminalViewId, to: MoveTo) -> Result<(), String> {
-        let projects = self.kept()?;
-        let view = terminal.view();
-        let (held_in, _) = projects
-            .holding_terminal(view)
-            .ok_or("no layout holds it")?;
+    fn move_view(&mut self, view: ViewId, worktree: WorktreeId) -> Result<Changing, Failed> {
+        self.moved(view, MoveTo::Worktree(worktree), MovePlacement::TabOnly)?;
+        Ok(Changing::Done(Outcome::Done))
+    }
+
+    fn moved(&mut self, view: ViewId, to: MoveTo, placement: MovePlacement) -> Result<(), Failed> {
+        let projects = self.kept().map_err(Failed::NotKept)?;
+        let (held_in, held) = projects
+            .holding_view(view)
+            .ok_or_else(|| Failed::Refused("no layout holds it".to_owned()))?;
         let from = held_in.id();
+        let terminal = held.terminal().map(Terminal::id);
         let follows = |client: &Client| {
             matches!(
                 client.place,
@@ -8842,16 +8864,27 @@ impl Layouts {
             MoveTo::Worktree(to) => {
                 let (_, target) = projects
                     .find(*to)
-                    .ok_or_else(|| format!("no worktree {to}"))?;
+                    .ok_or_else(|| Failed::Refused(format!("no worktree {to}")))?;
                 (target.layout(), Some(*to))
             }
             MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
+        if terminal.is_some_and(|t| self.awaiting.closes(t)) {
+            return Err(Failed::Refused(format!("view {view} is closing")));
+        }
+        if self.awaiting.shuts_worktree(from) {
+            return Err(Failed::Refused(format!("worktree {from} is closing")));
+        }
+        if let Some(bound) = bound
+            && self.awaiting.shuts_worktree(bound)
+        {
+            return Err(Failed::Refused(format!("worktree {bound} is closing")));
+        }
         let from_owner = self
             .worktree_sizing
             .get(&from)
             .and_then(|sizing| sizing.owner);
-        let moved_key = self.known.get(&terminal).map(|known| known.key);
+        let moved_key = terminal.and_then(|t| self.known.get(&t).map(|known| known.key));
         let mut followers: Vec<ClientId> = self
             .clients
             .iter()
@@ -8877,10 +8910,13 @@ impl Layouts {
             })
             .unwrap_or(UNSHOWN_SIZE);
         let followed = !followers.is_empty();
-        let to = self
-            .store
-            .moved(terminal, to, size, followed)
-            .map_err(Failed::said)?;
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
+        let to = self.store.moved(view, to, size, followed, placement)?;
+        self.untrust_dropped(&before, &before_clones);
+        if let Some(terminal) = terminal {
+            self.homes.forget(terminal);
+        }
         for &follower in &followers {
             if let Some(client) = self.clients.get_mut(&follower)
                 && let ClientPlace::Showing { worktree, .. } = &mut client.place
@@ -8893,28 +8929,20 @@ impl Layouts {
         if followed {
             self.went(to);
         }
+        self.wake_shown_in(to);
         let projects = self
             .store
             .projects()
             .expect("projects just changed are kept");
-        let (held_in, _) = projects
-            .holding_terminal(view)
-            .expect("a terminal moved is held");
-        assert_eq!(
-            held_in.id(),
-            to,
-            "terminal {terminal} moved to worktree {to}"
-        );
+        let (held_in, _) = projects.holding_view(view).expect("a view moved is held");
+        assert_eq!(held_in.id(), to, "view {view} moved to worktree {to}");
         if followed {
             let last_focus = held_in.layout().last_focus();
-            assert_eq!(
-                last_focus, view,
-                "terminal {terminal} is focused where it went"
-            );
+            assert_eq!(last_focus, view, "view {view} is focused where it went");
         }
         assert!(
             !self.clients.values().any(follows),
-            "no client of {from} focuses {terminal}"
+            "no client of {from} focuses {view}"
         );
         Ok(())
     }
@@ -14584,7 +14612,13 @@ mod tests {
         assert_eq!(layouts.worktree_sizing[&from].owner, Some(owner));
         assert!(spectator.0 < owner.0);
 
-        layouts.moved(terminal, MoveTo::Worktree(to)).unwrap();
+        layouts
+            .moved(
+                terminal.view(),
+                MoveTo::Worktree(to),
+                MovePlacement::FitOrTab,
+            )
+            .unwrap();
         layouts.settle();
         assert_eq!(layouts.worktree_sizing[&to].owner, Some(owner));
         assert_eq!(layouts.worktree_sizing[&to].size, owner_size);
@@ -14624,7 +14658,13 @@ mod tests {
             .unwrap();
         assert_eq!(layouts.clients[&inner].showing(), Some((to, Some(view))));
 
-        layouts.moved(terminal, MoveTo::Worktree(third)).unwrap();
+        layouts
+            .moved(
+                terminal.view(),
+                MoveTo::Worktree(third),
+                MovePlacement::FitOrTab,
+            )
+            .unwrap();
         layouts.settle();
         assert!(!layouts.worktree_sizing.contains_key(&third));
         assert_eq!(layouts.worktree_size(third), UNSHOWN_SIZE);
@@ -14712,7 +14752,13 @@ mod tests {
             .unwrap();
         assert_eq!(layouts.worktree_sizing[&to].owner, Some(client));
 
-        layouts.moved(terminal, MoveTo::Worktree(to)).unwrap();
+        layouts
+            .moved(
+                terminal.view(),
+                MoveTo::Worktree(to),
+                MovePlacement::FitOrTab,
+            )
+            .unwrap();
         layouts.settle();
         assert!(!layouts.worktree_sizing.contains_key(&to));
         assert_eq!(layouts.known[&terminal].settled, None);
@@ -15290,5 +15336,243 @@ mod tests {
         assert!(closed_result.try_recv().unwrap().is_err());
         assert!(!layouts.mcp_artifacts.contains_key(&closed));
         assert!(!orphan_path.exists());
+    }
+
+    #[test]
+    fn move_view_lands_as_tab_collapses_split_follows_focused_client_and_moves_sleeping_and_non_terminal()
+     {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+        layouts.sleep_store = SleepStore::in_memory();
+
+        let dir_from = Dir::parse("/w/from").unwrap();
+        let dir_to = Dir::parse("/w/to").unwrap();
+        let Ok(Some(Made::Project(project_from))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_from.clone(), None),
+            name: None,
+        }) else {
+            panic!("first project created");
+        };
+        let Ok(Some(Made::Project(project_to))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_to.clone(), None),
+            name: None,
+        }) else {
+            panic!("second project created");
+        };
+        let from = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_from)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let to = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_to)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let room = Size::of(120, 40).unwrap();
+        let first = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(first, dir_from.clone(), Runs::Shell)),
+                size: room,
+            })
+            .unwrap();
+        let second = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Beside {
+                    at: first.view(),
+                    towards: lune_domain::projects::layout::Towards::Right,
+                },
+                view: View::Terminal(Terminal::new(second, dir_from.clone(), Runs::Shell)),
+                size: room,
+            })
+            .unwrap();
+        let dest_existing = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: to,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(dest_existing, dir_to, Runs::Shell)),
+                size: room,
+            })
+            .unwrap();
+
+        let (out_follow, _rx_follow) = answers::channel(ANSWERS_MAX);
+        let follower_client = layouts
+            .came(Arrival {
+                worktree: from,
+                size: room,
+                runs_in: None,
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out: out_follow,
+            })
+            .unwrap();
+        assert_eq!(
+            layouts.clients[&follower_client].showing(),
+            Some((from, Some(second.view())))
+        );
+
+        layouts.homes.mark(second);
+        let changed = layouts.move_view(second.view(), to).unwrap();
+        assert!(matches!(changed, Changing::Done(Outcome::Done)));
+        layouts.settle();
+
+        let projects = layouts.kept().unwrap();
+        let (_, from_wt) = projects.find(from).unwrap();
+        assert_eq!(from_wt.layout().tabs().len(), 1);
+        assert_eq!(from_wt.layout().tabs()[0].views().count(), 1);
+        let (_, to_wt) = projects.find(to).unwrap();
+        assert_eq!(
+            to_wt.layout().tabs().len(),
+            2,
+            "destination receives moved view as a new tab"
+        );
+        assert_eq!(to_wt.layout().tabs()[0].views().count(), 1);
+        assert_eq!(to_wt.layout().tabs()[1].views().count(), 1);
+        assert_eq!(
+            layouts.clients[&follower_client].showing(),
+            Some((to, Some(second.view())))
+        );
+
+        let sleeper = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Tab,
+                view: View::Terminal(Terminal::new(sleeper, dir_from, Runs::Shell)),
+                size: room,
+            })
+            .unwrap();
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        layouts.sleep_store.insert(sleeper.view(), asleep).unwrap();
+        layouts.move_view(sleeper.view(), to).unwrap();
+        assert!(layouts.sleep_store.contains(sleeper.view()));
+        assert_eq!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_view(sleeper.view())
+                .map(|(wt, _)| wt.id()),
+            Some(to)
+        );
+
+        let file_view = layouts.store.fresh().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Tab,
+                view: View::File {
+                    id: file_view,
+                    path: lune_protocol::diff::RelativePath::parse("README.md".to_owned()).unwrap(),
+                },
+                size: room,
+            })
+            .unwrap();
+        layouts.move_view(file_view, to).unwrap();
+        assert_eq!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_view(file_view)
+                .map(|(wt, _)| wt.id()),
+            Some(to)
+        );
+    }
+
+    #[test]
+    fn move_view_rejects_ship_logs_and_closing_views_or_worktrees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, closing_wt, closing_view) = sleeping_worktree(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+
+        let dir_other = Dir::parse("/x/other").unwrap();
+        let Ok(Some(Made::Project(project_other))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_other.clone(), None),
+            name: None,
+        }) else {
+            panic!("other project created");
+        };
+        let other_wt = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_other)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let room = Size::of(120, 40).unwrap();
+        let other_view = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: other_wt,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(other_view, dir_other.clone(), Runs::Shell)),
+                size: room,
+            })
+            .unwrap();
+        let log = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: other_wt,
+                placed: Placed::Tab,
+                view: View::Terminal(Terminal::ship_log(log, dir_other)),
+                size: room,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            layouts.move_view(log.view(), closing_wt),
+            Err(Failed::Refused(_))
+        ));
+
+        let (answer, _result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree: closing_wt,
+                seen: BTreeSet::from([closing_view]),
+            },
+            answer,
+        });
+        assert!(!layouts.awaiting.shutting.is_empty());
+        assert!(matches!(
+            layouts.move_view(closing_view, other_wt),
+            Err(Failed::Refused(_))
+        ));
+        assert!(matches!(
+            layouts.move_view(other_view.view(), closing_wt),
+            Err(Failed::Refused(_))
+        ));
     }
 }

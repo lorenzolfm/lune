@@ -354,9 +354,12 @@ impl PageKind {
     }
 }
 
-pub(crate) fn unprefixed(host: &str) -> &str {
+#[must_use]
+pub fn unprefixed(host: &str) -> &str {
     let www = host.get(..4).filter(|it| it.eq_ignore_ascii_case("www."));
-    www.map_or(host, |_| &host[4..])
+    let named = www.map(|_| &host[4..]);
+    let named = named.filter(|rest| !rest.is_empty() && !rest.starts_with('-'));
+    named.unwrap_or(host)
 }
 
 fn same_host(host: &str, other: &str) -> bool {
@@ -405,7 +408,38 @@ fn numbered_page(url: &str, kind: PageKind) -> Result<Numbered, String> {
     })
 }
 
+fn unschemed(link: &str) -> &str {
+    let schemes = [HTTPS, "http://"].into_iter();
+    let mut rests = schemes.filter_map(|scheme| {
+        let (start, rest) = link.split_at_checked(scheme.len())?;
+        start.eq_ignore_ascii_case(scheme).then_some(rest)
+    });
+    rests.next().unwrap_or(link)
+}
+
 impl PullPage {
+    pub fn of_link(raw: &str) -> Result<PullPage, String> {
+        let link = raw.trim();
+        if link.is_empty() {
+            return Err("expected a GitHub pull request link".to_owned());
+        }
+        let no_pull = || format!("{link:?} is no GitHub pull request link");
+        let clean = link.split(['?', '#']).next().unwrap_or(link);
+        let parts: Vec<&str> = unschemed(clean).split('/').take(5).collect();
+        let [host, owner, name, page, number] = parts.as_slice() else {
+            return Err(no_pull());
+        };
+        if *page == "issues" {
+            return Err(format!("{link:?} is an issue link, not a pull request"));
+        }
+        let host = unprefixed(host).to_ascii_lowercase();
+        let digits = number.bytes().all(|byte| byte.is_ascii_digit());
+        let number: Option<NonZeroU32> = number.parse().ok().filter(|_| digits);
+        let number = number.ok_or_else(no_pull)?;
+        PullPage::parse(&format!("{HTTPS}{host}/{owner}/{name}/{page}/{number}"))
+            .map_err(|_| no_pull())
+    }
+
     pub fn parse(url: &str) -> Result<PullPage, String> {
         let Numbered {
             host,
@@ -1092,6 +1126,44 @@ mod tests {
         PullPage, PullRequest, State, Verdict, WorkNumber, v1,
     };
     use crate::linear::LinearIssuePage;
+
+    #[test]
+    fn a_pull_request_link_is_read_as_people_paste_it_and_an_issue_link_is_refused() {
+        for raw in [
+            "https://github.com/owner/repo/pull/42",
+            "github.com/owner/repo/pull/42",
+            "https://github.com/owner/repo/pull/42/files",
+            "https://github.com/owner/repo/pull/42#issuecomment-99",
+            "https://ghe.example/owner/repo/pull/42/commits",
+            "https://www.GitHub.com/owner/repo/pull/42",
+            "HTTPS://WWW.GITHUB.COM/owner/repo/pull/42",
+            "https://WWW.ghe.example/owner/repo/pull/42",
+            " http://github.com/owner/repo/pull/0042?diff=split ",
+        ] {
+            let page = PullPage::of_link(raw).unwrap();
+            assert_eq!(page.number().get().get(), 42);
+            assert_eq!(page.repository().to_string(), "owner/repo");
+            assert!(!page.host().starts_with("www."), "{raw} -> {}", page.host());
+            assert_eq!(page.host(), page.host().to_ascii_lowercase());
+        }
+        let ghe_owner_pull =
+            PullPage::of_link("https://ghe.example/pull/repo/pull/42/files").unwrap();
+        assert_eq!(ghe_owner_pull.repository().to_string(), "pull/repo");
+        assert_eq!(ghe_owner_pull.number().get().get(), 42);
+
+        let ghe_repo_pull = PullPage::of_link("https://ghe.example/owner/pull/pull/42").unwrap();
+        assert_eq!(ghe_repo_pull.repository().to_string(), "owner/pull");
+        assert_eq!(ghe_repo_pull.number().get().get(), 42);
+
+        assert!(PullPage::of_link("https://github.com/owner/repo/issues/42").is_err());
+        let ghe_issue = PullPage::of_link("https://ghe.example/owner/repo/issues/42").unwrap_err();
+        assert!(ghe_issue.contains("issue link"), "{ghe_issue}");
+        assert!(PullPage::of_link("https://--flag/owner/repo/pull/42").is_err());
+        assert!(PullPage::of_link("https://github.com/owner/repo/pull/0").is_err());
+        assert!(PullPage::of_link("https://github.com/owner/repo/pull/+42").is_err());
+        assert!(PullPage::of_link("not a link").is_err());
+        assert!(PullPage::of_link("").is_err());
+    }
 
     #[test]
     fn a_pull_request_reads_back_as_the_daemon_wrote_it() {

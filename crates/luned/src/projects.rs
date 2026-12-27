@@ -91,7 +91,16 @@ pub(crate) fn spot_within(path: &str, look: Duration) -> Result<Spot, String> {
 }
 
 pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String> {
-    Ask::of_api(change, spot)
+    let mut ask = Ask::of_api(change, spot)?;
+    if let Ask::Change(Change::OpenScratch { dir, name, .. }) = &mut ask {
+        *dir = crate::repositories::scratch::validate_scratch_dir(dir)
+            .map_err(|why| format!("dir: {why}"))?;
+        if name.is_none() {
+            let display = crate::repositories::scratch::display_from_folder_name(dir.last());
+            *name = lune_domain::projects::ProjectName::parse(&display).ok();
+        }
+    }
+    Ok(ask)
 }
 
 pub fn start_ask(folder: &Dir, opens: Opens) -> Result<Ask, String> {

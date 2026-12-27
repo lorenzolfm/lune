@@ -1,10 +1,22 @@
 import LunePhone
+import SwiftUI
 import Testing
 
 @testable import Lune
 
 @MainActor
 struct MarksTests {
+    @Test func statusDotDefaultsToDecorativeAndKeepsSpokenStatus() {
+        let tint = Palette.accent
+        let decorative = StatusDot(tint: tint)
+        #expect(decorative.tint == tint)
+        #expect(decorative.status == nil)
+
+        let spoken = StatusDot(tint: tint, status: "waiting")
+        #expect(spoken.tint == tint)
+        #expect(spoken.status == "waiting")
+    }
+
     @Test func newBadgeUsesAccentPill() {
         guard case .pill(let pill) = BadgeMark(badge: .new) else {
             Issue.record("Expected a New pill")

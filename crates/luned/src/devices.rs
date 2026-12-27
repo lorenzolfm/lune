@@ -17,9 +17,17 @@ const ID_BYTES_MAX: usize = 64;
 
 const WRITABLE_BY_OTHERS: u32 = 0o022;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(try_from = "String")]
+const ACCESSIBLE_TO_OTHERS: u32 = 0o077;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct DeviceId(String);
+
+impl From<DeviceId> for String {
+    fn from(id: DeviceId) -> String {
+        id.0
+    }
+}
 
 impl TryFrom<String> for DeviceId {
     type Error = String;
@@ -100,7 +108,7 @@ pub fn allowed(path: &Path) -> Result<Allowed, String> {
     allowed_of(&text).map_err(|why| said(&why))
 }
 
-fn owned_by_me(file: &File) -> Result<(), String> {
+pub(crate) fn owned_by_me(file: &File) -> Result<(), String> {
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     let me = rustix::process::getuid().as_raw();
     if metadata.uid() != me {
@@ -114,6 +122,27 @@ fn owned_by_me(file: &File) -> Result<(), String> {
         return Err(format!(
             "others may write it (mode {:o}): chmod go-w it",
             metadata.mode() & 0o777
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn owned_and_private(file: &File) -> Result<(), String> {
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("it is not a regular file".to_owned());
+    }
+    let me = rustix::process::getuid().as_raw();
+    if metadata.uid() != me {
+        return Err(format!(
+            "it is user {}'s, and luned trusts only user {me}'s",
+            metadata.uid()
+        ));
+    }
+    let mode = metadata.mode() & 0o777;
+    if mode & ACCESSIBLE_TO_OTHERS != 0 || !matches!(mode, 0o400 | 0o600) {
+        return Err(format!(
+            "mode {mode:o} is not private (must be 0600 or 0400): chmod 600 it"
         ));
     }
     Ok(())

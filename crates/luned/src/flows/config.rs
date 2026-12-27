@@ -1,12 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, Effort, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
     FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
     REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills, STAGE_SKILLS_MAX, STAGES_MAX,
-    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName, StageKind, StageSpec, StepIdle,
-    StepTimeout, default_review_skills, default_skill_label,
+    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SharedRepository, SkillName, StageKind,
+    StageSpec, StepIdle, StepTimeout, default_review_skills, default_skill_label,
 };
 use serde::Deserialize;
 use toml::Value;
@@ -20,13 +20,18 @@ const FLOWS_TABLE_ENTRIES_MAX: usize = 256;
 
 const CONFIG_WARNINGS_MAX: usize = 64;
 
+const SHARED_TURNS_REPOS_MAX: usize = 256;
+
 const RUNNING_FLOWS_KEYS: [&str; 2] = ["machine_max", "project_max"];
 
 const REVIEW_KEYS: [&str; 2] = ["skills", "voice_skill"];
 
+const LANDING_KEYS: [&str; 1] = ["shared_turns"];
+
 const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
+const _: () = assert!(SHARED_TURNS_REPOS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedSlots {
@@ -68,9 +73,34 @@ impl Default for ReviewConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadedSharedTurns {
+    Resolved(BTreeSet<SharedRepository>),
+    Fallback,
+}
+
+impl LoadedSharedTurns {
+    #[must_use]
+    pub fn effective(&self) -> BTreeSet<SharedRepository> {
+        match self {
+            LoadedSharedTurns::Resolved(repos) => repos.clone(),
+            LoadedSharedTurns::Fallback => BTreeSet::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn or_keep(&self, previous: &BTreeSet<SharedRepository>) -> BTreeSet<SharedRepository> {
+        match self {
+            LoadedSharedTurns::Resolved(repos) => repos.clone(),
+            LoadedSharedTurns::Fallback => previous.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
     pub(super) specs: BTreeMap<String, Result<FlowSpec, String>>,
     pub slots: LoadedSlots,
+    pub shared_turns: LoadedSharedTurns,
     pub review: ReviewConfig,
     pub warnings: Vec<String>,
 }
@@ -82,6 +112,7 @@ impl Default for LoadedFlows {
         LoadedFlows {
             specs,
             slots: LoadedSlots::Resolved(FlowSlots::UNLIMITED),
+            shared_turns: LoadedSharedTurns::Resolved(BTreeSet::new()),
             review: ReviewConfig::default(),
             warnings: Vec::new(),
         }
@@ -171,6 +202,7 @@ pub fn load_from_with_stamp(path: &Path) -> StampedConfig {
         Err(failed) => StampedConfig {
             loaded: LoadedFlows {
                 slots: LoadedSlots::Fallback,
+                shared_turns: LoadedSharedTurns::Fallback,
                 warnings: vec![format!(
                     "{}: {}",
                     path.display(),
@@ -190,6 +222,7 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
         Ok(value) => value,
         Err(error) => {
             loaded.slots = LoadedSlots::Fallback;
+            loaded.shared_turns = LoadedSharedTurns::Fallback;
             loaded
                 .warnings
                 .push(format!("config.toml did not parse: {error}"));
@@ -202,6 +235,15 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             Err(why) => {
                 loaded.slots = LoadedSlots::Fallback;
                 push_warning(&mut loaded.warnings, format!("[running_flows] {why}"));
+            }
+        }
+    }
+    if let Some(landing) = table.get("landing") {
+        match parse_landing_shared_turns(landing) {
+            Ok(repos) => loaded.shared_turns = LoadedSharedTurns::Resolved(repos),
+            Err(why) => {
+                loaded.shared_turns = LoadedSharedTurns::Fallback;
+                push_warning(&mut loaded.warnings, format!("[landing] {why}"));
             }
         }
     }
@@ -279,6 +321,39 @@ fn parse_slots(value: &Value) -> Result<FlowSlots, String> {
     let machine = read("machine_max")?;
     let project = read("project_max")?;
     FlowSlots::of(machine, project)
+}
+
+fn parse_landing_shared_turns(value: &Value) -> Result<BTreeSet<SharedRepository>, String> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| "must be a table".to_owned())?;
+    if let Some(unknown) = table
+        .keys()
+        .find(|key| !LANDING_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!("has {unknown:?}, which is not shared_turns"));
+    }
+    let Some(raw) = table.get("shared_turns") else {
+        return Ok(BTreeSet::new());
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| "shared_turns must be an array of repository names".to_owned())?;
+    if items.len() > SHARED_TURNS_REPOS_MAX {
+        return Err(format!(
+            "shared_turns lists {} repositories, exceeding limit of {SHARED_TURNS_REPOS_MAX}",
+            items.len()
+        ));
+    }
+    let mut repositories = BTreeSet::new();
+    for item in items {
+        let entry = item
+            .as_str()
+            .ok_or_else(|| "shared_turns entries must be strings".to_owned())?;
+        repositories.insert(SharedRepository::parse(entry)?);
+    }
+    assert!(repositories.len() <= SHARED_TURNS_REPOS_MAX);
+    Ok(repositories)
 }
 
 fn parse_review_config(value: &Value) -> Result<ReviewConfig, String> {
@@ -889,5 +964,56 @@ voice_skill = "/my-voice"
             replaced.loaded.slots,
             LoadedSlots::Resolved(FlowSlots::of(4, 4).unwrap())
         );
+    }
+
+    #[test]
+    fn landing_shared_turns_parses_repositories_or_warns_and_falls_back() {
+        let empty = parse_flows_toml("");
+        assert_eq!(
+            empty.shared_turns,
+            LoadedSharedTurns::Resolved(BTreeSet::new())
+        );
+
+        let loaded = parse_flows_toml(
+            r#"
+[landing]
+shared_turns = [
+  "Lorenzolfm/Lune",
+  "github.com/acme/widget.git",
+  "https://git.example.com/Team/App/",
+]
+"#,
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(
+            loaded.shared_turns,
+            LoadedSharedTurns::Resolved(BTreeSet::from([
+                SharedRepository::parse("github.com/lorenzolfm/lune").unwrap(),
+                SharedRepository::parse("github.com/acme/widget").unwrap(),
+                SharedRepository::parse("git.example.com/team/app").unwrap(),
+            ]))
+        );
+
+        for broken in [
+            "landing = true\n",
+            "[landing]\nunknown = []\n",
+            "[landing]\nshared_turns = \"acme/widget\"\n",
+            "[landing]\nshared_turns = [42]\n",
+            "[landing]\nshared_turns = [\"\"]\n",
+            "[landing]\nshared_turns = [\"just-one-segment\"]\n",
+            "[landing]\nshared_turns = [\"https://acme/widget\"]\n",
+            "[landing]\nshared_turns = [\"http://github.com/acme/widget\"]\n",
+            "[landing]\nshared_turns = [\"a/b/c/d\"]\n",
+        ] {
+            let loaded = parse_flows_toml(broken);
+            assert_eq!(loaded.warnings.len(), 1, "{broken}: {:?}", loaded.warnings);
+            assert!(
+                loaded.warnings[0].starts_with("[landing] "),
+                "{broken}: {:?}",
+                loaded.warnings
+            );
+            assert_eq!(loaded.shared_turns, LoadedSharedTurns::Fallback, "{broken}");
+            assert!(loaded.shared_turns.effective().is_empty(), "{broken}");
+        }
     }
 }

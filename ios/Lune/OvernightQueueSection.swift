@@ -110,7 +110,7 @@ struct OvernightQueueSection: View {
                     ErrorNotice(
                         "Couldn’t refresh overnight queue: \(failure)",
                         retry: { onRetry(entry.machine) },
-                        retryEnabled: !loadingMachines.contains(entry.machine)
+                        retryStatus: loadingMachines.contains(entry.machine) ? .blocked : .ready
                     )
                 }
                 OvernightSummaryRow(entry: entry)
@@ -151,7 +151,7 @@ struct OvernightQueueSection: View {
                 ErrorNotice(
                     "Couldn’t load overnight queue: \(failure.message)",
                     retry: { onRetry(failure.machine) },
-                    retryEnabled: !loadingMachines.contains(failure.machine)
+                    retryStatus: loadingMachines.contains(failure.machine) ? .blocked : .ready
                 )
             } header: {
                 InboxSectionHeader(
@@ -280,8 +280,7 @@ private struct OvernightOrderRow: View {
                     .foregroundStyle(Palette.mute)
             }
             HStack(spacing: 7) {
-                StatusDot(tint: status.tint, status: status.label)
-                    .accessibilityHidden(true)
+                StatusDot(tint: status.tint)
                 Text(status.label).font(Palette.Typography.rowSubtitle)
             }
             if let detail = status.detail, !detail.isEmpty {

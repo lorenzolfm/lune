@@ -7,6 +7,7 @@ use toml::Value;
 
 use crate::Destination;
 use crate::config_file::{OwnerPolicy, config_path, read_config_file};
+use crate::push_devices::{BundleId, PushEnvironment};
 
 const CONFIG_WARNINGS_MAX: usize = 16;
 const MUTED_MACHINES_MAX: usize = 256;
@@ -153,6 +154,55 @@ impl MutedMachines {
             self.remotes.insert(named);
         }
     }
+
+    #[must_use]
+    pub fn is_muted(&self, machine: Option<&str>) -> bool {
+        let Some(name) = machine.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.here;
+        };
+        if name == HERE {
+            return self.here;
+        }
+        if let Ok(dest) = name.parse::<Destination>() {
+            if dest.is_here() {
+                return self.here;
+            }
+            return self.remotes.contains(&dest);
+        }
+        self.remotes.iter().any(|remote| remote.as_str() == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AppleId(String);
+
+impl AppleId {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        (trimmed.len() == 10 && trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .then(|| Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AppleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApnsConfig {
+    pub key_path: PathBuf,
+    pub key_id: AppleId,
+    pub team_id: AppleId,
+    pub bundle_id: BundleId,
+    pub environment: PushEnvironment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +219,7 @@ pub struct NotificationsConfig {
     pub question_sound: Option<CustomSound>,
     pub bell_sound: Option<CustomSound>,
     pub volume: NotificationVolume,
+    pub apns: Option<ApnsConfig>,
 }
 
 impl Default for NotificationsConfig {
@@ -186,6 +237,7 @@ impl Default for NotificationsConfig {
             question_sound: None,
             bell_sound: None,
             volume: NotificationVolume::DEFAULT,
+            apns: None,
         }
     }
 }
@@ -202,6 +254,18 @@ impl NotificationsConfig {
             NotificationCategory::Done => self.done,
             NotificationCategory::Error => self.error,
         }
+    }
+
+    #[must_use]
+    pub fn allows_push(&self, category: NotificationCategory, machine: Option<&str>) -> bool {
+        self.enabled
+            && !self.muted_machines.is_muted(machine)
+            && self.mode_for(category) != CategoryMode::Off
+    }
+
+    #[must_use]
+    pub const fn push_sound_enabled(&self, category: NotificationCategory) -> bool {
+        matches!(self.mode_for(category), CategoryMode::System)
     }
 }
 
@@ -225,6 +289,7 @@ enum NotificationsKey {
     QuestionSound,
     BellSound,
     Volume,
+    Apns,
 }
 
 impl NotificationsKey {
@@ -242,6 +307,7 @@ impl NotificationsKey {
             "question_sound" => Some(Self::QuestionSound),
             "bell_sound" => Some(Self::BellSound),
             "volume" => Some(Self::Volume),
+            "apns" => Some(Self::Apns),
             _ => None,
         }
     }
@@ -358,11 +424,142 @@ pub fn parse_config_toml(text: &str) -> LoadedNotificationsConfig {
                 Ok(volume) => loaded.config.volume = volume,
                 Err(why) => push_warning(&mut loaded.warnings, why),
             },
+            NotificationsKey::Apns => {
+                parse_apns_into(value, &mut loaded.config.apns, &mut loaded.warnings);
+            }
         }
     }
 
     assert!(loaded.warnings.len() <= CONFIG_WARNINGS_MAX);
     loaded
+}
+
+fn parse_apns_into(value: &Value, target: &mut Option<ApnsConfig>, warnings: &mut Vec<String>) {
+    let Some(table) = value.as_table() else {
+        push_warning(warnings, "[notifications.apns] must be a table".to_owned());
+        return;
+    };
+    let mut key_path: Option<PathBuf> = None;
+    let mut key_id: Option<AppleId> = None;
+    let mut team_id: Option<AppleId> = None;
+    let mut bundle_id = BundleId::default_app();
+    let mut environment = PushEnvironment::Production;
+    let mut valid = true;
+
+    for (key, item) in table {
+        match key.as_str() {
+            "key_path" => {
+                if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(rest) = raw.strip_prefix("~/") {
+                        if let Some(home) = std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .filter(|home| home.is_absolute())
+                        {
+                            key_path = Some(home.join(rest));
+                        } else {
+                            valid = false;
+                            push_warning(
+                                warnings,
+                                "notifications.apns.key_path uses ~/ but HOME is not set"
+                                    .to_owned(),
+                            );
+                        }
+                    } else if Path::new(raw).is_absolute() {
+                        key_path = Some(PathBuf::from(raw));
+                    } else {
+                        valid = false;
+                        push_warning(
+                            warnings,
+                            "notifications.apns.key_path must be an absolute path".to_owned(),
+                        );
+                    }
+                } else {
+                    valid = false;
+                    push_warning(
+                        warnings,
+                        "notifications.apns.key_path must be a non-empty string".to_owned(),
+                    );
+                }
+            }
+            "key_id" => {
+                if let Some(parsed) = item.as_str().and_then(AppleId::parse) {
+                    key_id = Some(parsed);
+                } else {
+                    valid = false;
+                    push_warning(
+                        warnings,
+                        "notifications.apns.key_id must be a 10-character alphanumeric Apple Key ID"
+                            .to_owned(),
+                    );
+                }
+            }
+            "team_id" => {
+                if let Some(parsed) = item.as_str().and_then(AppleId::parse) {
+                    team_id = Some(parsed);
+                } else {
+                    valid = false;
+                    push_warning(
+                        warnings,
+                        "notifications.apns.team_id must be a 10-character alphanumeric Apple Team ID"
+                            .to_owned(),
+                    );
+                }
+            }
+            "bundle_id" => {
+                if let Some(raw) = item.as_str() {
+                    match BundleId::parse(raw) {
+                        Ok(parsed) => bundle_id = parsed,
+                        Err(why) => {
+                            valid = false;
+                            push_warning(warnings, format!("notifications.apns.bundle_id: {why}"));
+                        }
+                    }
+                } else {
+                    valid = false;
+                    push_warning(
+                        warnings,
+                        "notifications.apns.bundle_id must be a string".to_owned(),
+                    );
+                }
+            }
+            "environment" => {
+                if let Some(env) = item.as_str().and_then(PushEnvironment::parse_label) {
+                    environment = env;
+                } else {
+                    valid = false;
+                    push_warning(
+                        warnings,
+                        "notifications.apns.environment must be \"sandbox\" or \"production\""
+                            .to_owned(),
+                    );
+                }
+            }
+            other => {
+                push_warning(
+                    warnings,
+                    format!("unknown setting notifications.apns.{other}"),
+                );
+            }
+        }
+    }
+
+    if !valid {
+        return;
+    }
+    let (Some(key_path), Some(key_id), Some(team_id)) = (key_path, key_id, team_id) else {
+        push_warning(
+            warnings,
+            "[notifications.apns] requires key_path, key_id, and team_id".to_owned(),
+        );
+        return;
+    };
+    *target = Some(ApnsConfig {
+        key_path,
+        key_id,
+        team_id,
+        bundle_id,
+        environment,
+    });
 }
 
 fn parse_category_into(
@@ -683,5 +880,40 @@ unknown_field = true
         let rejected = load_from(Some(path));
         assert_eq!(rejected.config, NotificationsConfig::default());
         assert_eq!(rejected.warnings.len(), 1);
+    }
+
+    #[test]
+    fn parses_apns_config_and_rejects_invalid_fields() {
+        let valid_toml = r#"
+[notifications.apns]
+key_path = "/var/lib/lune/AuthKey_AB12CD34EF.p8"
+key_id = "AB12CD34EF"
+team_id = "1234567890"
+bundle_id = "com.lorenzolfm.lune"
+environment = "sandbox"
+"#;
+        let loaded = parse_config_toml(valid_toml);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let apns = loaded.config.apns.expect("apns config");
+        assert_eq!(
+            apns.key_path,
+            PathBuf::from("/var/lib/lune/AuthKey_AB12CD34EF.p8")
+        );
+        assert_eq!(apns.key_id.as_str(), "AB12CD34EF");
+        assert_eq!(apns.team_id.as_str(), "1234567890");
+        assert_eq!(apns.bundle_id.as_str(), "com.lorenzolfm.lune");
+        assert_eq!(apns.environment, PushEnvironment::Sandbox);
+
+        let invalid_toml = r#"
+[notifications.apns]
+key_path = "relative.p8"
+key_id = "short"
+team_id = "bad"
+bundle_id = ""
+environment = "staging"
+"#;
+        let invalid = parse_config_toml(invalid_toml);
+        assert!(invalid.config.apns.is_none());
+        assert_eq!(invalid.warnings.len(), 5, "{:?}", invalid.warnings);
     }
 }

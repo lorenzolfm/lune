@@ -1123,7 +1123,9 @@ fn canonicalize_terminals(projects: &mut [api::Project]) -> usize {
         .iter_mut()
         .filter_map(|project| project.holds.as_mut())
         .flat_map(|holds| match holds {
-            api::project::Holds::Folder(own) => std::slice::from_mut(own),
+            api::project::Holds::Folder(own)
+            | api::project::Holds::Scratch(own)
+            | api::project::Holds::Visit(own) => std::slice::from_mut(own),
             api::project::Holds::Clone(clone) => clone.worktrees.as_mut_slice(),
         })
         .flat_map(|worktree| &mut worktree.terminals)

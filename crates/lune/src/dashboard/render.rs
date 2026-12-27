@@ -831,11 +831,13 @@ fn draw_footer(
         Some(Offered::Need(_)) | None => None,
     };
     let wide = area.width >= if automation.is_some() { 106 } else { 90 };
-    let resolve_keys = if shortcuts == SingleKeyShortcuts::Disabled {
-        menu::space_keys(crate::actions::Action::DashboardResolveNeed)
-    } else {
-        "r".to_owned()
-    };
+    let resolve_keys = menu::pane_keys("r", shortcuts)
+        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::DashboardResolveNeed));
+    let pause_keys = menu::pane_keys("p", shortcuts).unwrap_or_else(|| {
+        menu::space_keys(crate::actions::Action::DashboardToggleAutomationPause)
+    });
+    let run_keys = menu::pane_keys("x", shortcuts)
+        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::DashboardRunAutomationNow));
     let enter_desc = if automation.is_some() {
         " details"
     } else {
@@ -847,27 +849,41 @@ fn draw_footer(
         " pause"
     };
     let items = [
-        ("Tab", if wide { " next section" } else { " section" }, true),
-        ("Shift-Tab", " back", wide),
-        ("j/k", " move", true),
-        ("Enter", enter_desc, true),
         (
-            &resolve_keys,
+            FooterKeys::Pane("Tab"),
+            if wide { " next section" } else { " section" },
+            true,
+        ),
+        (FooterKeys::Pane("Shift-Tab"), " back", wide),
+        (FooterKeys::Pane("j/k"), " move", true),
+        (FooterKeys::Pane("Enter"), enter_desc, true),
+        (
+            FooterKeys::Fixed(&resolve_keys),
             " resolve",
             matches!(offered, Some(Offered::Need(_))),
         ),
-        ("p", pause_desc, automation.is_some()),
-        ("x", " run", automation.is_some()),
-        ("g/G", " first/last", wide),
-        ("?", " keys", true),
+        (
+            FooterKeys::Fixed(&pause_keys),
+            pause_desc,
+            automation.is_some(),
+        ),
+        (FooterKeys::Fixed(&run_keys), " run", automation.is_some()),
+        (FooterKeys::Pane("g/G"), " first/last", wide),
+        (FooterKeys::Pane("?"), " keys", true),
     ];
-    draw_key_hints(buffer, area, &items, shortcuts);
+    draw_footer_hints(buffer, area, &items, shortcuts);
 }
 
-fn draw_key_hints(
+#[derive(Clone, Copy)]
+enum FooterKeys<'a> {
+    Pane(&'static str),
+    Fixed(&'a str),
+}
+
+fn draw_footer_hints(
     buffer: &mut Buffer,
     area: Rect,
-    items: &[(&str, &'static str, bool)],
+    items: &[(FooterKeys<'_>, &'static str, bool)],
     shortcuts: SingleKeyShortcuts,
 ) {
     assert!(!area.is_empty());
@@ -878,8 +894,12 @@ fn draw_key_hints(
         if !show {
             continue;
         }
-        let Some(keys) = menu::pane_keys(keys, shortcuts) else {
-            continue;
+        let keys = match keys {
+            FooterKeys::Pane(raw) => match menu::pane_keys(raw, shortcuts) {
+                Some(keys) => keys,
+                None => continue,
+            },
+            FooterKeys::Fixed(fixed) => fixed.to_owned(),
         };
         if spans.len() > 1 {
             spans.push(Span::styled(" · ", mute()));
@@ -888,6 +908,19 @@ fn draw_key_hints(
         spans.push(Span::styled(desc, mute()));
     }
     buffer.set_line(row.x, row.y, &Line::from(spans), row.width);
+}
+
+fn draw_key_hints(
+    buffer: &mut Buffer,
+    area: Rect,
+    items: &[(&'static str, &'static str, bool)],
+    shortcuts: SingleKeyShortcuts,
+) {
+    let items: Vec<(FooterKeys<'_>, &'static str, bool)> = items
+        .iter()
+        .map(|&(keys, desc, show)| (FooterKeys::Pane(keys), desc, show))
+        .collect();
+    draw_footer_hints(buffer, area, &items, shortcuts);
 }
 
 fn blank(buffer: &mut Buffer, rect: Rect) {
@@ -1697,15 +1730,23 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                 if avail >= label.len() {
                     segs.push(Seg::new(format!("  {label}"), style));
                     let rest = avail - label.len();
-                    if let Some(detail) = detail.as_deref()
-                        && rest > DETAIL_SEP_CELLS
-                    {
-                        let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
+                    let said = [detail.as_deref(), item.flow.pending_hold.as_deref()];
+                    let said: Vec<&str> = said.into_iter().flatten().collect();
+                    if rest > DETAIL_SEP_CELLS {
+                        let clipped = clip_width(&said.join(" · "), rest - DETAIL_SEP_CELLS);
                         let clipped = clipped.trim_end();
                         if !clipped.is_empty() {
                             segs.push(Seg::new(format!(" · {clipped}"), mute()));
                         }
                     }
+                }
+            } else if let Some(hold) = item.flow.pending_hold.as_deref() {
+                let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+                let avail = inner.saturating_sub(used).saturating_sub(2);
+                let clipped = clip_width(hold, avail);
+                let clipped = clipped.trim_end();
+                if !clipped.is_empty() {
+                    segs.push(Seg::new(format!("  {clipped}"), mute()));
                 }
             }
             let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));

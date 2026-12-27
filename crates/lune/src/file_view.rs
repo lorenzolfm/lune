@@ -43,6 +43,40 @@ impl FileAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCommand {
+    Edit,
+    Search,
+    NextMatch,
+    PrevMatch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilePaneContext {
+    #[default]
+    NonText,
+    Text {
+        has_matches: bool,
+    },
+}
+
+impl FilePaneContext {
+    #[must_use]
+    pub const fn fits(self, command: FileCommand) -> bool {
+        match (command, self) {
+            (FileCommand::Edit, _) | (FileCommand::Search, FilePaneContext::Text { .. }) => true,
+            (
+                FileCommand::NextMatch | FileCommand::PrevMatch,
+                FilePaneContext::Text { has_matches },
+            ) => has_matches,
+            (
+                FileCommand::Search | FileCommand::NextMatch | FileCommand::PrevMatch,
+                FilePaneContext::NonText,
+            ) => false,
+        }
+    }
+}
+
 type Query = SingleLine<SEARCH_QUERY_BYTES_MAX>;
 
 #[derive(Clone, Debug, Default)]
@@ -235,9 +269,6 @@ impl FileText {
             PaneKey::Ctrl('u') | PaneKey::Bare(KeyCode::PageUp) => self.move_up(half_page),
             PaneKey::Shortcut('g') | PaneKey::Bare(KeyCode::Home) => self.move_cursor(0),
             PaneKey::Shortcut('G') | PaneKey::Bare(KeyCode::End) => self.move_cursor(usize::MAX),
-            PaneKey::Shortcut('/') => self.start_search(),
-            PaneKey::Shortcut('n') => self.step_match(true),
-            PaneKey::Shortcut('N') => self.step_match(false),
             PaneKey::Bare(KeyCode::Esc) => self.clear_search(),
             _ => false,
         }
@@ -308,11 +339,12 @@ impl FileText {
             } else {
                 None
             };
-            let mut number = Style::new().fg(moonlight::MUTE);
-            if let Some(backdrop) = backdrop {
+            let number = if let Some(backdrop) = backdrop {
                 fill_row(buffer, area, y, Style::new().bg(backdrop));
-                number = number.bg(backdrop);
-            }
+                moonlight::on(moonlight::MUTE, backdrop)
+            } else {
+                Style::new().fg(moonlight::MUTE)
+            };
             let mut spans = vec![Span::styled(format!("{:>digits$}  ", index + 1), number)];
             spans.extend(highlighted_spans(line, backdrop, &needle));
             draw_spans(buffer, area, y, &spans);
@@ -399,6 +431,40 @@ impl FilePane {
         };
     }
 
+    pub fn pane_context(&self) -> FilePaneContext {
+        match &self.state {
+            FilePaneState::Text(text) => FilePaneContext::Text {
+                has_matches: !text.search.matches.is_empty(),
+            },
+            FilePaneState::Unread
+            | FilePaneState::Reading
+            | FilePaneState::Binary { .. }
+            | FilePaneState::Failed(_) => FilePaneContext::NonText,
+        }
+    }
+
+    pub fn run_command(&mut self, command: FileCommand) -> FileAction {
+        let text = match &mut self.state {
+            FilePaneState::Text(text) => Some(text),
+            _ => None,
+        };
+        match command {
+            FileCommand::Edit => FileAction::Edit {
+                line: text.map_or(1, |text| text.cursor + 1),
+                path: self.path.clone(),
+            },
+            FileCommand::Search => {
+                FileAction::redraw_if(text.is_some_and(|text| text.start_search()))
+            }
+            FileCommand::NextMatch => {
+                FileAction::redraw_if(text.is_some_and(|text| text.step_match(true)))
+            }
+            FileCommand::PrevMatch => {
+                FileAction::redraw_if(text.is_some_and(|text| text.step_match(false)))
+            }
+        }
+    }
+
     pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> FileAction {
         if let FilePaneState::Text(text) = &mut self.state
             && text.search.typing
@@ -406,17 +472,19 @@ impl FilePane {
             return FileAction::redraw_if(text.search_key(key));
         }
         let key = PaneKey::of(key, shortcuts);
-        let text = match &mut self.state {
-            FilePaneState::Text(text) => Some(text),
-            _ => None,
-        };
-        if key == PaneKey::Shortcut('e') {
-            return FileAction::Edit {
-                line: text.map_or(1, |text| text.cursor + 1),
-                path: self.path.clone(),
-            };
+        match key {
+            PaneKey::Shortcut('e') => self.run_command(FileCommand::Edit),
+            PaneKey::Shortcut('/') => self.run_command(FileCommand::Search),
+            PaneKey::Shortcut('n') => self.run_command(FileCommand::NextMatch),
+            PaneKey::Shortcut('N') => self.run_command(FileCommand::PrevMatch),
+            _ => {
+                let text = match &mut self.state {
+                    FilePaneState::Text(text) => Some(text),
+                    _ => None,
+                };
+                FileAction::redraw_if(text.is_some_and(|text| text.pane_key(key)))
+            }
         }
-        FileAction::redraw_if(text.is_some_and(|text| text.pane_key(key)))
     }
 
     pub fn paste(&mut self, pasted: &str) -> bool {
@@ -484,8 +552,9 @@ pub fn tab_label(path: &RelativePath) -> &str {
 }
 
 fn edit_hint(shortcuts: SingleKeyShortcuts) -> String {
-    menu::pane_keys("e", shortcuts)
-        .map_or_else(String::new, |key| format!(" · {key} opens it in $EDITOR"))
+    let key = menu::pane_keys("e", shortcuts)
+        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::FileEdit));
+    format!(" · {key} opens it in $EDITOR")
 }
 
 fn fill_row(buffer: &mut Buffer, area: Rect, y: u16, style: Style) {
@@ -621,10 +690,11 @@ fn push_styled_slice(
     bg: Option<Color>,
     query_hit: Option<(usize, usize)>,
 ) {
-    let mut base = Style::new().fg(role_color(role));
-    if let Some(bg) = bg {
-        base = base.bg(bg);
-    }
+    let base = if let Some(bg) = bg {
+        moonlight::on(role_color(role), bg)
+    } else {
+        Style::new().fg(role_color(role))
+    };
     let Some((hit_start, hit_end)) = query_hit else {
         if let Some(slice) = line.get(start..end) {
             out.push(Span::styled(slice.to_owned(), base));
@@ -716,8 +786,10 @@ mod tests {
     use luned::keys::SingleKeyShortcuts::{self, Alt, Disabled, Enabled};
     use ratatui::buffer::Buffer;
     use ratatui::layout::{Position, Rect};
+    use ratatui::style::{Color, Modifier};
 
     use super::{FileAction, FilePane, editor_argv_for, highlight_snippet, tab_label};
+    use crate::moonlight;
 
     const MAIN: &str = "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n";
 
@@ -742,15 +814,20 @@ mod tests {
         pane
     }
 
+    fn render(pane: &mut FilePane, width: u16, height: u16, mode: SingleKeyShortcuts) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, true, mode);
+        buffer
+    }
+
     fn drawn(
         pane: &mut FilePane,
         width: u16,
         height: u16,
         mode: SingleKeyShortcuts,
     ) -> Vec<String> {
-        let area = Rect::new(0, 0, width, height);
-        let mut buffer = Buffer::empty(area);
-        pane.draw(&mut buffer, area, true, mode);
+        let buffer = render(pane, width, height, mode);
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
@@ -874,7 +951,11 @@ mod tests {
         let rows = drawn(&mut pane, 80, 6, Enabled);
         assert!(rows[1].contains("Binary file (4096 bytes)"), "{rows:?}");
         assert!(rows[1].contains("e opens it in $EDITOR"), "{rows:?}");
-        assert!(!drawn(&mut pane, 80, 6, Disabled)[1].contains("$EDITOR"));
+        let disabled_rows = drawn(&mut pane, 80, 6, Disabled);
+        assert!(
+            disabled_rows[1].contains("Space l e opens it in $EDITOR"),
+            "{disabled_rows:?}"
+        );
 
         let truncated = ReadFileContent {
             total_bytes: 999_999,
@@ -926,5 +1007,115 @@ mod tests {
         let content = "fn a() {}\nfn b() {}\nfn c() {}\n";
         let lines = highlight_snippet(&relative("foo.rs"), content, 2);
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn file_pane_rows_and_search_matches_keep_readable_contrast() {
+        const SOURCE: &str = "// needle on cursor\nfn needle() {\n    // needle in comment\n    let value = \"needle\";\n}\n";
+        let mut pane = pane_of("src/main.rs", text(SOURCE));
+        let plain = render(&mut pane, 60, 8, Enabled);
+        moonlight::assert_buffer_contrast(&plain, "file pane without search");
+
+        let none = KeyModifiers::NONE;
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        for typed in "needle".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+
+        let searched = render(&mut pane, 60, 8, Enabled);
+        moonlight::assert_buffer_contrast(&searched, "file pane with search matches");
+
+        let cursor_gutter = &searched[(2, 1)];
+        assert_eq!(cursor_gutter.symbol(), "1");
+        assert_eq!(cursor_gutter.fg, moonlight::MUTE);
+        assert_eq!(cursor_gutter.bg, moonlight::CURSOR);
+
+        let cursor_comment = &searched[(5, 1)];
+        assert_eq!(cursor_comment.symbol(), "/");
+        assert_eq!(cursor_comment.fg, moonlight::MUTE);
+        assert_eq!(cursor_comment.bg, moonlight::CURSOR);
+
+        let code_match_gutter = &searched[(2, 2)];
+        assert_eq!(code_match_gutter.symbol(), "2");
+        assert_eq!(code_match_gutter.fg, moonlight::TEXT);
+        assert_eq!(code_match_gutter.bg, moonlight::SELECTED);
+
+        let keyword_on_match = &searched[(5, 2)];
+        assert_eq!(keyword_on_match.symbol(), "f");
+        assert_eq!(keyword_on_match.fg, moonlight::MAUVE);
+        assert_eq!(keyword_on_match.bg, moonlight::SELECTED);
+
+        let inline_hit = &searched[(8, 2)];
+        assert_eq!(inline_hit.symbol(), "n");
+        assert_eq!(inline_hit.fg, moonlight::INK);
+        assert_eq!(inline_hit.bg, moonlight::YELLOW);
+        assert!(inline_hit.modifier.contains(Modifier::BOLD));
+
+        let comment_match_gutter = &searched[(2, 3)];
+        assert_eq!(comment_match_gutter.symbol(), "3");
+        assert_eq!(comment_match_gutter.fg, moonlight::TEXT);
+        assert_eq!(comment_match_gutter.bg, moonlight::SELECTED);
+
+        let comment_prefix_on_match = &searched[(9, 3)];
+        assert_eq!(comment_prefix_on_match.symbol(), "/");
+        assert_eq!(comment_prefix_on_match.fg, moonlight::TEXT);
+        assert_eq!(comment_prefix_on_match.bg, moonlight::SELECTED);
+
+        let comment_inline_hit = &searched[(12, 3)];
+        assert_eq!(comment_inline_hit.symbol(), "n");
+        assert_eq!(comment_inline_hit.fg, moonlight::INK);
+        assert_eq!(comment_inline_hit.bg, moonlight::YELLOW);
+        assert!(comment_inline_hit.modifier.contains(Modifier::BOLD));
+
+        let comment_suffix_on_match = &searched[(19, 3)];
+        assert_eq!(comment_suffix_on_match.symbol(), "i");
+        assert_eq!(comment_suffix_on_match.fg, moonlight::TEXT);
+        assert_eq!(comment_suffix_on_match.bg, moonlight::SELECTED);
+
+        let string_on_match = &searched[(21, 4)];
+        assert_eq!(string_on_match.symbol(), "\"");
+        assert_eq!(string_on_match.fg, moonlight::GREEN);
+        assert_eq!(string_on_match.bg, moonlight::SELECTED);
+
+        let unmatched_gutter = &searched[(2, 5)];
+        assert_eq!(unmatched_gutter.symbol(), "5");
+        assert_eq!(unmatched_gutter.fg, moonlight::MUTE);
+        assert_eq!(unmatched_gutter.bg, Color::Reset);
+    }
+
+    #[test]
+    fn file_pane_commands_and_context_work_in_disabled_mode() {
+        use super::FileCommand;
+
+        let mut pane = pane_of("src/main.rs", text(MAIN));
+        let initial = pane.pane_context();
+        assert!(initial.fits(FileCommand::Edit));
+        assert!(initial.fits(FileCommand::Search));
+        assert!(!initial.fits(FileCommand::NextMatch));
+        assert!(!initial.fits(FileCommand::PrevMatch));
+
+        assert_eq!(
+            pane.run_command(FileCommand::Edit),
+            edit_at("src/main.rs", 1)
+        );
+        assert_eq!(pane.run_command(FileCommand::Search), FileAction::Redraw);
+        assert!(pane.is_capturing_keys());
+        for ch in "let".chars() {
+            assert_eq!(
+                press(&mut pane, KeyCode::Char(ch), KeyModifiers::NONE, Disabled),
+                FileAction::Redraw
+            );
+        }
+        assert_eq!(
+            press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Disabled),
+            FileAction::Redraw
+        );
+        assert!(!pane.is_capturing_keys());
+        let matched = pane.pane_context();
+        assert!(matched.fits(FileCommand::NextMatch));
+        assert!(matched.fits(FileCommand::PrevMatch));
+        assert_eq!(pane.run_command(FileCommand::NextMatch), FileAction::Redraw);
+        assert_eq!(pane.run_command(FileCommand::PrevMatch), FileAction::Redraw);
     }
 }

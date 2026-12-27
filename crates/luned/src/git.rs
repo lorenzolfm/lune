@@ -36,7 +36,7 @@ use rustix::io::Errno;
 
 use crate::core::{self, FOLLOW_DIRS_MAX, FollowDirs, GitStatusStored};
 use crate::log;
-use crate::program::{self, Ran};
+use crate::program::{self, Ran, Wanted};
 use crate::watch::{self, Troubles};
 
 const LIMIT: Duration = Duration::from_mins(1);
@@ -233,6 +233,37 @@ impl Git {
         self
     }
 
+    fn leased_claim(&mut self, claim: &ClaimRef, lease: Lease<'_>) -> &mut Git {
+        let expect = match lease {
+            Lease::At(oid) => oid.as_str(),
+            Lease::Absent => "",
+        };
+        self.words
+            .push(format!("--force-with-lease={claim}:{expect}").into());
+        self
+    }
+
+    fn root_commit_args(&mut self, tree: &GitOid, message: &str) -> &mut Git {
+        assert!(
+            !message.contains('\0'),
+            "commit message contains no NUL bytes"
+        );
+        self.words.push("-m".into());
+        self.words.push(message.into());
+        self.words.push(tree.as_str().into());
+        self
+    }
+
+    fn written_by_lune(&mut self) -> &mut Git {
+        for (name, email) in [
+            ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"),
+            ("GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"),
+        ] {
+            self.command.env(name, "lune").env(email, "lune@localhost");
+        }
+        self
+    }
+
     fn merge_base_oid(&mut self, oid: &GitOid) -> &mut Git {
         self.words.push(format!("--merge-base={oid}").into());
         self
@@ -328,6 +359,12 @@ impl Named {
         #[cfg(test)]
         record_git_spawn(&self.0);
         program::run(read_by_luned(&mut self.0), limit)
+    }
+
+    pub fn run_while(mut self, limit: Duration, wanted: &Wanted) -> io::Result<Option<Ran>> {
+        #[cfg(test)]
+        record_git_spawn(&self.0);
+        program::run_while(read_by_luned(&mut self.0), limit, wanted)
     }
 
     pub fn run_prefix(mut self, limit: Duration, most: u64) -> io::Result<(Ran, u64)> {
@@ -2323,6 +2360,82 @@ pub struct WorktreeFile {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackedChange {
+    Unstaged,
+    Staged,
+    PartlyStaged,
+}
+
+impl TrackedChange {
+    const fn state(self) -> FileState {
+        match self {
+            TrackedChange::Unstaged => FileState::Unstaged,
+            TrackedChange::Staged => FileState::Staged,
+            TrackedChange::PartlyStaged => FileState::PartlyStaged,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreePresence {
+    RegularFile,
+    NotRegularFile,
+    NeedsStat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeListingEntry {
+    Untracked,
+    StagedRegular,
+    NotRegularFile(TrackedChange),
+    NeedsStat(TrackedChange),
+}
+
+impl WorktreeListingEntry {
+    const fn state(self) -> FileState {
+        match self {
+            WorktreeListingEntry::Untracked => FileState::Untracked,
+            WorktreeListingEntry::StagedRegular => FileState::Staged,
+            WorktreeListingEntry::NotRegularFile(change)
+            | WorktreeListingEntry::NeedsStat(change) => change.state(),
+        }
+    }
+
+    const fn presence(self) -> WorktreePresence {
+        match self {
+            WorktreeListingEntry::StagedRegular => WorktreePresence::RegularFile,
+            WorktreeListingEntry::NotRegularFile(_) => WorktreePresence::NotRegularFile,
+            WorktreeListingEntry::Untracked | WorktreeListingEntry::NeedsStat(_) => {
+                WorktreePresence::NeedsStat
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeListingStatus {
+    entries: HashMap<String, WorktreeListingEntry>,
+}
+
+impl WorktreeListingStatus {
+    #[must_use]
+    pub fn state(&self, path: &str) -> Option<FileState> {
+        self.entries
+            .get(path)
+            .copied()
+            .map(WorktreeListingEntry::state)
+    }
+
+    #[must_use]
+    pub fn presence(&self, path: &str) -> Option<WorktreePresence> {
+        self.entries
+            .get(path)
+            .copied()
+            .map(WorktreeListingEntry::presence)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Divergence {
     pub ahead: u32,
     pub behind: u32,
@@ -2434,31 +2547,44 @@ fn unread_record(record: &[u8]) -> String {
     format!("{:?} is no status record", String::from_utf8_lossy(record))
 }
 
-fn parse_changed_record(record: &[u8]) -> Option<(FileState, &[u8])> {
-    let (fields_before_path, changed) = match record {
-        [b'1', b' ', changed @ ..] => (6, changed),
-        [b'u', b' ', changed @ ..] => (8, changed),
+struct ChangedRecord<'a> {
+    entry: WorktreeListingEntry,
+    path: &'a [u8],
+}
+
+fn parse_changed_record(record: &[u8]) -> Option<ChangedRecord<'_>> {
+    let (ordinary, worktree_mode_field, path_field, changed) = match record {
+        [b'1', b' ', changed @ ..] => (true, 3, 6, changed),
+        [b'u', b' ', changed @ ..] => (false, 4, 8, changed),
         _ => return None,
     };
     let [index, worktree, b' ', rest @ ..] = changed else {
         return None;
     };
-    let state = match (index, worktree) {
+    let change = match (index, worktree) {
         (b'.', b'.') => return None,
-        (b'.', _) => FileState::Unstaged,
-        (_, b'.') => FileState::Staged,
-        _ => FileState::PartlyStaged,
+        (b'.', _) => TrackedChange::Unstaged,
+        (_, b'.') => TrackedChange::Staged,
+        _ => TrackedChange::PartlyStaged,
     };
-    let path = rest
-        .splitn(fields_before_path + 1, |&byte| byte == b' ')
-        .nth(fields_before_path)?;
-    Some((state, path))
+    let mut fields = rest.splitn(path_field + 1, |&byte| byte == b' ');
+    let worktree_mode = fields.nth(worktree_mode_field)?;
+    let path = fields.nth(path_field - worktree_mode_field - 1)?;
+    let entry = match (ordinary, index, worktree, worktree_mode) {
+        (true, b'D', b'.', _) => WorktreeListingEntry::NeedsStat(TrackedChange::Staged),
+        (_, _, _, b"000000" | b"160000") => WorktreeListingEntry::NotRegularFile(change),
+        (true, _, b'.', b"100644" | b"100755") => WorktreeListingEntry::StagedRegular,
+        _ => WorktreeListingEntry::NeedsStat(change),
+    };
+    Some(ChangedRecord { entry, path })
 }
 
 fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
-    let (state, path) = match record.strip_prefix(b"? ") {
-        Some(path) => (FileState::Untracked, path),
-        None => parse_changed_record(record).ok_or_else(|| unread_record(record))?,
+    let (state, path) = if let Some(path) = record.strip_prefix(b"? ") {
+        (FileState::Untracked, path)
+    } else {
+        let changed = parse_changed_record(record).ok_or_else(|| unread_record(record))?;
+        (changed.entry.state(), changed.path)
     };
     if path.is_empty() {
         return Err("a status record names no path".to_owned());
@@ -2467,6 +2593,26 @@ fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
         path: String::from_utf8_lossy(path).into_owned(),
         state,
     })
+}
+
+fn parse_worktree_listing_status(raw: &[u8]) -> Result<WorktreeListingStatus, String> {
+    let mut listing = WorktreeListingStatus::default();
+    for record in status_records(raw).filter(|record| !record.starts_with(b"# ")) {
+        let (path, entry) = if let Some(path) = record.strip_prefix(b"? ") {
+            (path, WorktreeListingEntry::Untracked)
+        } else {
+            let changed = parse_changed_record(record).ok_or_else(|| unread_record(record))?;
+            (changed.path, changed.entry)
+        };
+        if path.is_empty() {
+            return Err("a status record names no path".to_owned());
+        }
+        let Ok(path) = std::str::from_utf8(path) else {
+            continue;
+        };
+        listing.entries.insert(path.to_owned(), entry);
+    }
+    Ok(listing)
 }
 
 fn parse_files(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
@@ -2530,15 +2676,19 @@ fn parse_head_and_files(raw: &[u8]) -> Result<HeadAndFiles, String> {
     })
 }
 
+fn status_command(dir: &Dir, words: &[&'static str]) -> Git {
+    let mut git = Git::at(dir, "status");
+    git.args(["--porcelain=v2", "-z", "--no-renames"])
+        .args(words.iter().copied());
+    git
+}
+
 fn read_status<T>(
     dir: &Dir,
     words: &[&'static str],
     parse: impl FnOnce(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut git = Git::at(dir, "status");
-    git.args(["--porcelain=v2", "-z", "--no-renames"])
-        .args(words.iter().copied());
-    let ran = git
+    let ran = status_command(dir, words)
         .run(LIMIT)
         .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
     ran.answer()
@@ -2548,6 +2698,20 @@ fn read_status<T>(
 
 pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
     status_files(dir, "-unormal")
+}
+
+pub fn worktree_listing_status(
+    dir: &Dir,
+    wanted: &Wanted,
+) -> Result<WorktreeListingStatus, String> {
+    let ran = status_command(dir, &["-unormal"])
+        .named(std::iter::empty::<&str>())
+        .run_while(LIMIT, wanted)
+        .map_err(|error| format!("git status in {dir} could not be run: {error}"))?
+        .ok_or_else(|| format!("git status in {dir}: cancelled"))?;
+    ran.answer()
+        .and_then(|stdout| parse_worktree_listing_status(&stdout))
+        .map_err(|why| format!("git status in {dir}: {why}"))
 }
 
 fn has_staged(dir: &Dir) -> Result<bool, String> {
@@ -3427,6 +3591,194 @@ fn push_branch(
             PushRejection::Other(formatted)
         }
     })
+}
+
+const CLAIMS: &str = "refs/lune/landing/";
+
+const CLAIM_LIMIT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimRef(String);
+
+fn valid_claim_branch(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch == "@"
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+        || branch
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | '?' | '*' | '[' | '\\' | ':') || c.is_control())
+    {
+        return false;
+    }
+    branch.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !std::path::Path::new(part)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+    })
+}
+
+impl ClaimRef {
+    pub fn landing_on(base: &ShortBranch) -> Result<ClaimRef, String> {
+        let name = base.as_str();
+        if !valid_claim_branch(name) {
+            return Err(format!(
+                "{name:?} is not a valid base branch for a shared turn"
+            ));
+        }
+        let full = format!("{CLAIMS}{name}");
+        assert!(full.starts_with(CLAIMS));
+        assert!(!full.contains('\0'));
+        Ok(ClaimRef(full))
+    }
+}
+
+impl fmt::Display for ClaimRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[must_use]
+pub fn is_claim_race(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("(stale info)")
+        || lower.contains("(fetch first)")
+        || lower.contains("(non-fast-forward)")
+        || lower.contains("(already exists)")
+        || lower.contains("cannot lock ref")
+}
+
+fn claim_oid(ran: Ran, what: &str) -> Result<GitOid, String> {
+    let said = ran.answer().map_err(|why| format!("{what}: {why}"))?;
+    let said = String::from_utf8_lossy(&said);
+    GitOid::parse(said.trim()).map_err(|why| format!("{what}: {why}"))
+}
+
+pub fn make_claim(common: &OsDir, message: &str) -> Result<GitOid, String> {
+    assert!(!message.contains('\0'));
+    let unrun = |error: io::Error| format!("git could not be run in {common}: {error}");
+    let mut tree_git = Git::of(common, "mktree");
+    tree_git.configured(&NO_WORKTREE_SIDE_EFFECTS);
+    let tree = tree_git
+        .named(std::iter::empty::<&str>())
+        .run_reading(LIMIT, Stdio::null())
+        .map_err(unrun)?;
+    let tree = claim_oid(tree, "git mktree")?;
+    let mut git = Git::of(common, "commit-tree");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .written_by_lune()
+        .root_commit_args(&tree, message);
+    claim_oid(git.run(LIMIT).map_err(unrun)?, "git commit-tree")
+}
+
+pub fn claim_at(
+    common: &OsDir,
+    remote: &RemoteName,
+    claim: &ClaimRef,
+) -> Result<Option<GitOid>, String> {
+    let name = claim.to_string();
+    assert!(name.starts_with(CLAIMS));
+    let mut git = Git::of(common, "ls-remote");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .arg("--refs");
+    let ran = git
+        .named([remote.as_str(), name.as_str()])
+        .run_alone(CLAIM_LIMIT)
+        .map_err(|error| format!("git ls-remote could not be run: {error}"))?;
+    let said = remote_answer(ran).map_err(|why| format!("git ls-remote {remote}: {why}"))?;
+    let said_bytes = u64::try_from(said.len()).expect("stdout byte length fits u64");
+    assert!(said_bytes <= program::SAID_MAX);
+    let said = String::from_utf8_lossy(&said);
+    let of = |line: &str| {
+        let (oid, listed) = line.split_once('\t')?;
+        (listed.trim() == name).then(|| oid.trim().to_owned())
+    };
+    said.lines()
+        .find_map(of)
+        .map(|oid| GitOid::parse(&oid))
+        .transpose()
+        .map_err(|why| format!("git ls-remote {remote}: {why}"))
+}
+
+pub fn read_claim(
+    common: &OsDir,
+    remote: &RemoteName,
+    claim: &ClaimRef,
+    oid: &GitOid,
+) -> Result<String, String> {
+    let name = claim.to_string();
+    assert!(name.starts_with(CLAIMS));
+    let mut git = Git::of(common, "fetch");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .args([
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--no-recurse-submodules",
+            "--refmap=",
+        ]);
+    let ran = git
+        .named([remote.as_str(), name.as_str()])
+        .run_alone(CLAIM_LIMIT)
+        .map_err(|error| format!("git fetch could not be run: {error}"))?;
+    remote_answer(ran).map_err(|why| format!("git fetch {remote}: {why}"))?;
+    let mut git = Git::of(common, "cat-file");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .fetching_nothing_lazily()
+        .arg("commit");
+    let said = git
+        .named([oid.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git cat-file could not be run: {error}"))?
+        .answer()
+        .map_err(|why| format!("git cat-file: {why}"))?;
+    let said = String::from_utf8_lossy(&said);
+    let message = said.split_once("\n\n").map(|(_, message)| message);
+    Ok(message.unwrap_or_default().to_owned())
+}
+
+pub fn swap_claim(
+    common: &OsDir,
+    remote: &RemoteName,
+    claim: &ClaimRef,
+    expected: Lease<'_>,
+    next: Option<&GitOid>,
+) -> Result<(), String> {
+    let refspec = format!("{}:{claim}", next.map_or("", GitOid::as_str));
+    assert!(!refspec.contains('\0'));
+    let mut git = Git::of(common, "push");
+    git.configured(&[("color.ui", "false"), ("color.push", "false")])
+        .configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .args([
+            "--no-verify",
+            "--no-signed",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+        ])
+        .leased_claim(claim, expected);
+    let ran = git
+        .named([remote.as_str(), refspec.as_str()])
+        .run_alone(CLAIM_LIMIT)
+        .map_err(|error| format!("git push could not be run: {error}"))?;
+    push_answer(ran).map_err(|why| format!("git push {remote}: {why}"))
+}
+
+fn remote_answer(ran: Ran) -> Result<Vec<u8>, String> {
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => Ok(stdout),
+        Ran::Ended { status, stderr, .. } => Err(push_failure(&stderr, status)),
+        Ran::Stuck => Err("it did not answer in time".to_owned()),
+    }
 }
 
 fn checked_out_branch(dir: &Dir) -> Result<Option<ShortBranch>, String> {
@@ -12739,14 +13091,9 @@ mod tests {
 
     #[test]
     fn settle_exits_immediately_when_refresh_arrives() {
-        let (wake, woken) = mpsc::sync_channel(1);
+        let (wake, woken) = mpsc::sync_channel(2);
         let (refresher, requests) = super::Refresher::pair(wake.clone());
         let dir = Dir::parse("/tmp/lune-settle-test").unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut pending = Vec::with_capacity(super::REFRESHES_MAX);
-            super::settle_without_refreshes(&woken, &requests, &mut pending, super::REFRESHES_MAX);
-            pending.len()
-        });
         let (done, _waited) = mpsc::sync_channel(1);
         refresher
             .requests
@@ -12755,8 +13102,12 @@ mod tests {
                 done: Some(done),
             })
             .unwrap();
-        super::wake_up(&wake);
-        assert_eq!(handle.join().unwrap(), 1);
+        wake.try_send(()).unwrap();
+        wake.try_send(()).unwrap();
+        let mut pending = Vec::with_capacity(super::REFRESHES_MAX);
+        super::settle_without_refreshes(&woken, &requests, &mut pending, super::REFRESHES_MAX);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(woken.try_recv(), Ok(()));
     }
 
     #[test]
@@ -12860,18 +13211,6 @@ mod tests {
         assert!(follow.waiting.is_empty(), "nothing waits on a nudge");
     }
 
-    fn land_until_quiet(
-        follow: &mut super::Follow,
-        core: &mpsc::SyncSender<crate::core::Command>,
-        quiet: &mpsc::Receiver<()>,
-    ) {
-        lune_waits::eventually("no git status is due before the next sweep", || {
-            assert!(follow.land(core));
-            let blocked = follow.dispatch(quiet, Duration::from_hours(1)).unwrap();
-            (blocked.is_empty() && follow.flights.is_empty()).then_some(())
-        });
-    }
-
     #[test]
     fn a_nudge_while_a_status_is_in_flight_reads_the_worktree_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -12888,7 +13227,7 @@ mod tests {
         let mut follow = super::Follow::new(wake).unwrap();
         let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
         follow.forget_stale(&dirs);
-        land_until_quiet(&mut follow, &core, &quiet);
+        land_all_until_swept(&mut follow, &core, &quiet);
         assert_eq!(branch_in(&core, &repo).as_deref(), Some("main"));
 
         nudged(&mut follow, &dirs, &repo_dir);
@@ -12934,7 +13273,7 @@ mod tests {
         let mut follow = super::Follow::new(wake).unwrap();
         let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
         follow.forget_stale(&dirs);
-        land_until_quiet(&mut follow, &core, &quiet);
+        land_all_until_swept(&mut follow, &core, &quiet);
         assert_eq!(follow.asked[&repo_dir].next, super::Next::Swept);
 
         follow.trees.get_mut(&repo).unwrap().stamp = None;
@@ -15052,5 +15391,79 @@ mod tests {
         super::change_stage(&dir, &target, super::StageChange::Stage).unwrap();
         assert_eq!(super::worktree_files(&dir).unwrap(), listed(Staged));
         assert_eq!(super::worktree_status(&dir).unwrap().files, listed(Staged));
+    }
+
+    #[test]
+    fn worktree_listing_status_records_presence_and_ignores_non_utf8_collisions() {
+        use std::os::unix::fs::symlink;
+
+        use super::FileState::{PartlyStaged, Staged, Unstaged, Untracked};
+        use super::WorktreePresence::{NeedsStat, NotRegularFile, RegularFile};
+
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(root.join("gone.rs"), "base\n").unwrap();
+        fs::write(root.join("typechange.rs"), "base\n").unwrap();
+        fs::write(root.join("conflict.rs"), "base\n").unwrap();
+        fs::write(root.join("target.rs"), "target\n").unwrap();
+        fs::write(root.join("rm_cached.rs"), "cached\n").unwrap();
+        fs::create_dir(root.join("onlydir")).unwrap();
+        fs::write(root.join("onlydir/inner.rs"), "inner\n").unwrap();
+        scratch(&root, &["add", "."]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "base"]).unwrap();
+
+        scratch(&root, &["checkout", "-q", "-b", "side"]).unwrap();
+        scratch(&root, &["rm", "-q", "conflict.rs"]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "remove on side"]).unwrap();
+
+        scratch(&root, &["checkout", "-q", "main"]).unwrap();
+        fs::write(root.join("conflict.rs"), "main edit\n").unwrap();
+        scratch(&root, &["commit", "-q", "-a", "-m", "edit on main"]).unwrap();
+        scratch(&root, &["merge", "-q", "side"]).unwrap_err();
+        fs::remove_file(root.join("conflict.rs")).unwrap();
+
+        fs::remove_file(root.join("gone.rs")).unwrap();
+        fs::remove_file(root.join("typechange.rs")).unwrap();
+        symlink("target.rs", root.join("typechange.rs")).unwrap();
+        fs::write(root.join("staged_only.rs"), "staged\n").unwrap();
+        scratch(&root, &["add", "staged_only.rs"]).unwrap();
+        fs::write(root.join("staged_then_gone.rs"), "new\n").unwrap();
+        scratch(&root, &["add", "staged_then_gone.rs"]).unwrap();
+        fs::remove_file(root.join("staged_then_gone.rs")).unwrap();
+        scratch(&root, &["rm", "-q", "--cached", "rm_cached.rs"]).unwrap();
+        scratch(&root, &["rm", "-q", "--cached", "onlydir/inner.rs"]).unwrap();
+        fs::write(root.join("fresh.rs"), "untracked\n").unwrap();
+
+        let status =
+            super::worktree_listing_status(&dir, &crate::program::Wanted::always()).unwrap();
+        assert_eq!(status.state("gone.rs"), Some(Unstaged));
+        assert_eq!(status.presence("gone.rs"), Some(NotRegularFile));
+        assert_eq!(status.state("staged_only.rs"), Some(Staged));
+        assert_eq!(status.presence("staged_only.rs"), Some(RegularFile));
+        assert_eq!(status.state("staged_then_gone.rs"), Some(PartlyStaged));
+        assert_eq!(status.presence("staged_then_gone.rs"), Some(NotRegularFile));
+        assert_eq!(status.state("conflict.rs"), Some(PartlyStaged));
+        assert_eq!(status.presence("conflict.rs"), Some(NotRegularFile));
+        assert_eq!(status.state("typechange.rs"), Some(Unstaged));
+        assert_eq!(status.presence("typechange.rs"), Some(NeedsStat));
+        assert_eq!(status.state("rm_cached.rs"), Some(Untracked));
+        assert_eq!(status.presence("rm_cached.rs"), Some(NeedsStat));
+        assert_eq!(status.state("onlydir/inner.rs"), Some(Staged));
+        assert_eq!(status.presence("onlydir/inner.rs"), Some(NeedsStat));
+        assert_eq!(status.state("onlydir/"), Some(Untracked));
+        assert_eq!(status.presence("onlydir/"), Some(NeedsStat));
+        assert_eq!(status.state("fresh.rs"), Some(Untracked));
+        assert_eq!(status.presence("fresh.rs"), Some(NeedsStat));
+
+        let (cancel, wanted) = crate::program::cancel();
+        cancel.give_up();
+        let cancelled = super::worktree_listing_status(&dir, &wanted).unwrap_err();
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
+
+        let raw = b"1 .D N... 100644 100644 000000 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 a\xffb\0";
+        let parsed = super::parse_worktree_listing_status(raw).unwrap();
+        assert_eq!(parsed.presence("a\u{FFFD}b"), None);
     }
 }

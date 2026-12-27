@@ -77,6 +77,14 @@ struct Spoken: Equatable {
         Spoken("Cleared orders on \(machine)")
     }
 
+    static func retryingProjects(on machine: String) -> Spoken {
+        Spoken("Retrying project list on \(machine)…", .low)
+    }
+
+    static func retryingWorktrees(in project: String) -> Spoken {
+        Spoken("Retrying worktrees in \(project)…", .low)
+    }
+
     static func addedMachine(_ host: String) -> Spoken {
         Spoken("Added \(host)")
     }

@@ -150,11 +150,9 @@ struct AskTurnTests {
 
     @Test func idleDismissalSkipsConfirmationAndDismissesImmediately() {
         var events: [String] = []
-        let confirmation = DestructiveConfirmation.closingTurn(
-            busy: false,
-            cancel: { events.append("cancel") },
-            dismiss: { events.append("dismiss") }
-        )
+        let confirmation = AskConfirmation.closing(busy: false) {
+            events.append("dismiss")
+        }
 
         #expect(confirmation == nil)
         #expect(events == ["dismiss"])
@@ -162,14 +160,18 @@ struct AskTurnTests {
 
     @Test func busyDismissalRequiresCancelActiveTurnConfirmationBeforeDismissing() throws {
         var events: [String] = []
-        let pending = DestructiveConfirmation.closingTurn(
-            busy: true,
+        let pending = AskConfirmation.closing(busy: true) {
+            events.append("dismiss")
+        }
+        let item = try #require(pending)
+        let confirmation = item.confirmation(
             cancel: { events.append("cancel") },
-            dismiss: { events.append("dismiss") }
+            dismiss: { events.append("dismiss") },
+            switchHost: { _ in events.append("switch") }
         )
-        let confirmation = try #require(pending)
         let expected = DestructiveConfirmation.cancelActiveTurn(action: {})
 
+        #expect(item == .close)
         #expect(events.isEmpty)
         #expect(confirmation.title == expected.title)
         #expect(confirmation.actionTitle == expected.actionTitle)
@@ -177,5 +179,82 @@ struct AskTurnTests {
 
         confirmation.action()
         #expect(events == ["cancel", "dismiss"])
+    }
+
+    @Test func talkHostSwitchRejectsEmptySameMissingAndNoCurrentHosts() {
+        let machines = [
+            MachineReach(name: "alpha", via: "alpha", reached: .reached),
+            MachineReach(name: "beta", via: "beta", reached: .reached),
+        ]
+
+        #expect(TalkHostSwitch(to: "", from: "alpha", in: machines) == nil)
+        #expect(TalkHostSwitch(to: "alpha", from: "alpha", in: machines) == nil)
+        #expect(TalkHostSwitch(to: "gamma", from: "alpha", in: machines) == nil)
+        #expect(TalkHostSwitch(to: "beta", from: nil, in: machines) == nil)
+        #expect(TalkHostSwitch(to: "beta", from: "", in: machines) == nil)
+        #expect(TalkHostSwitch(to: "beta", from: "missing", in: machines) == nil)
+        #expect(TalkHostSwitch(to: "beta", from: "alpha", in: []) == nil)
+        #expect(TalkHostSwitch(to: "beta", from: "alpha", in: machines)?.target == "beta")
+    }
+
+    @Test func idleHostSwitchSkipsConfirmationAndSwitchesImmediately() throws {
+        let machines = [
+            MachineReach(name: "alpha", via: "alpha", reached: .reached),
+            MachineReach(name: "beta", via: "beta", reached: .reached),
+        ]
+        let hostSwitch = try #require(TalkHostSwitch(to: "beta", from: "alpha", in: machines))
+        var switched: [String] = []
+
+        let confirmation = AskConfirmation.switching(hostSwitch, busy: false) {
+            switched.append(hostSwitch.target)
+        }
+
+        #expect(confirmation == nil)
+        #expect(switched == ["beta"])
+    }
+
+    @Test func busyHostSwitchRequiresConfirmationBeforeSwitching() throws {
+        let machines = [
+            MachineReach(name: "alpha", via: "alpha", reached: .reached),
+            MachineReach(name: "beta", via: "beta", reached: .reached),
+        ]
+        let hostSwitch = try #require(TalkHostSwitch(to: "beta", from: "alpha", in: machines))
+        var events: [String] = []
+
+        let pending = AskConfirmation.switching(hostSwitch, busy: true) {
+            events.append("immediate")
+        }
+        let item = try #require(pending)
+        let confirmation = item.confirmation(
+            cancel: { events.append("cancel") },
+            dismiss: { events.append("dismiss") },
+            switchHost: { events.append("switch:\($0.target)") }
+        )
+
+        #expect(item == .switchHost(hostSwitch))
+        #expect(events.isEmpty)
+        #expect(confirmation.title == "Switch to beta?")
+        #expect(confirmation.actionTitle == "Cancel turn and switch")
+        #expect(confirmation.message.contains("beta"))
+        #expect(confirmation.message.lowercased().contains("cancel"))
+        #expect(confirmation.message.lowercased().contains("transcript"))
+
+        confirmation.action()
+        #expect(events == ["switch:beta"])
+    }
+
+    @Test func pendingConfirmationDropsRemovedOrCurrentHostSwitchWhileKeepingClose() throws {
+        let alpha = MachineReach(name: "alpha", via: "alpha", reached: .reached)
+        let beta = MachineReach(name: "beta", via: "beta", reached: .reached)
+        let hostSwitch = try #require(TalkHostSwitch(to: "beta", from: "alpha", in: [alpha, beta]))
+        let switchPending = AskConfirmation.switchHost(hostSwitch)
+
+        #expect(switchPending.valid(for: "alpha", in: [alpha, beta]) == switchPending)
+        #expect(switchPending.valid(for: "alpha", in: [alpha]) == nil)
+        #expect(switchPending.valid(for: "beta", in: [alpha, beta]) == nil)
+        #expect(switchPending.valid(for: nil, in: []) == nil)
+
+        #expect(AskConfirmation.close.valid(for: "alpha", in: [alpha]) == .close)
+        #expect(AskConfirmation.close.valid(for: nil, in: []) == .close)
     }
 }

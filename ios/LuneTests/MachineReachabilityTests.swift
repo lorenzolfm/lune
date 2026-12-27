@@ -318,5 +318,60 @@ extension MachineReachabilityTests {
             MachineReachability.inboxStaleFooter(hasStaleNeeds: true, hasStaleAgents: true)
                 == "Needs and agents from offline machines may be out of date until they reconnect."
         )
+
+        #expect(MachineReachability.treeStaleFooter(hasCachedContent: false) == nil)
+        #expect(
+            MachineReachability.treeStaleFooter(hasCachedContent: true)
+                == "Projects and counts shown here may be out of date until this machine reconnects."
+        )
+    }
+
+    @Test func treeCachedContentDetectsOrchestratorOrNonEmptyProjects() {
+        #expect(!emptyMachine("mac", reached: offline).hasTreeCachedContent)
+
+        let unkept = Machine(
+            name: "mac", at: At(via: "mac", on: nil), reached: offline,
+            mainOrchestrator: nil, held: .unkept(why: "denied"),
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+        #expect(!unkept.hasTreeCachedContent)
+
+        let untold = Machine(
+            name: "mac", at: At(via: "mac", on: nil), reached: offline,
+            mainOrchestrator: nil, held: .untold,
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+        #expect(!untold.hasTreeCachedContent)
+
+        let withProject = sampleMachine(
+            name: "mac", projects: [sampleProject(id: 1, name: "lune", worktrees: [])])
+        #expect(withProject.hasTreeCachedContent)
+
+        let withOrchestrator = sampleMachine(
+            name: "mac",
+            projects: [],
+            mainOrchestrator: samplePinnedOrchestrator(view: sampleView(id: 1, found: .untold)))
+        #expect(withOrchestrator.hasTreeCachedContent)
+    }
+
+    @Test func listingRetryIsReadyOnlyWhenTheRelayCanAnswerIt() {
+        func status(_ reached: Reached, directReach: Reached?) -> RetryStatus {
+            MachineReachability.listingRetry(
+                reached: reached, directReach: directReach, retrying: false)
+        }
+
+        #expect(status(.reached, directReach: .reached) == .ready)
+        #expect(status(offline, directReach: offline) == .ready)
+        #expect(status(offline, directReach: .reached) == .blocked)
+        #expect(status(offline, directReach: .reaching) == .blocked)
+        #expect(status(offline, directReach: nil) == .blocked)
+        #expect(status(.reaching, directReach: .reaching) == .blocked)
+        #expect(status(.reaching, directReach: .reached) == .blocked)
+    }
+
+    @Test func aListingRetryInFlightShowsWhateverTheReach() {
+        for reached in [Reached.reached, .reaching, offline] {
+            #expect(
+                MachineReachability.listingRetry(
+                    reached: reached, directReach: reached, retrying: true) == .retrying)
+        }
     }
 }

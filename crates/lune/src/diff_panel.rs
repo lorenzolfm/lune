@@ -1409,7 +1409,7 @@ impl DiffPanel {
         shortcuts: SingleKeyShortcuts,
     ) -> DiffPanelAction {
         let editor = self.editor.as_mut().expect("editor holds keys");
-        match editor.key(key, &mut self.comments, has_capacity) {
+        match editor.key(key, &mut self.comments, has_capacity, shortcuts) {
             CommentOutcome::Continue => DiffPanelAction::None,
             CommentOutcome::Cancel => {
                 self.editor = None;
@@ -1687,12 +1687,12 @@ impl DiffPanel {
             draw_footer(buffer, footer, effective_footer, shortcuts);
         }
         if let Some(panel_editor) = &mut self.editor {
-            return panel_editor.draw(buffer, inner);
+            return panel_editor.draw(buffer, inner, shortcuts);
         }
         if self.source_control.has_modal() {
             return self
                 .source_control
-                .draw_modal(buffer, inner, has_free_agent);
+                .draw_modal(buffer, inner, has_free_agent, shortcuts);
         }
         active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y))
     }
@@ -6502,8 +6502,7 @@ new mode 100755\n";
             ),
             DiffPanelAction::None
         );
-        let _ =
-            panel.key_with_capacity(&key(KeyCode::Char('d')), true, SingleKeyShortcuts::Disabled);
+        let _ = panel.key_with_capacity(&key(KeyCode::Delete), true, SingleKeyShortcuts::Disabled);
         let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled);
         let undoes = panel.context().expect("undo available");
         assert!(undoes.fits(DiffPanelCommand::UndoDeleteComment));

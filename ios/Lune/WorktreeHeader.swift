@@ -19,46 +19,37 @@ enum ProjectFlowAction {
     }
 }
 
-struct StartHeldFlowAlert: ViewModifier {
-    @Binding var worktree: Worktree?
-    let start: (Worktree, Bool, String) -> Void
-    @State private var reason = ""
+struct HeldStart: Identifiable {
+    let worktree: Worktree
 
-    func body(content: Content) -> some View {
-        content
-            .alert(
-                "Start held PR flow",
-                isPresented: Binding(
-                    get: { worktree != nil },
-                    set: {
-                        if !$0 {
-                            worktree = nil
-                            reason = ""
-                        }
+    var id: UInt64 { worktree.id }
+}
+
+struct HeldStartSheet: View {
+    let machine: String
+    let worktree: Worktree
+    let start: (_ interactive: Bool, _ landHold: LandHold) -> Void
+    let onCancel: () -> Void
+    @State private var interactive = false
+
+    var body: some View {
+        LandHoldSheet(
+            title: "Start held PR flow",
+            message: "Start a PR flow on \(worktree.name) that pauses before landing.",
+            submitLabel: "Start",
+            seat: WorktreeSeat(machine: machine, worktree: worktree.id),
+            options: {
+                Section("Mode") {
+                    Picker("Flow mode", selection: $interactive) {
+                        Text("Auto").tag(false)
+                        Text("Interactive").tag(true)
                     }
-                ),
-                presenting: worktree
-            ) { target in
-                TextField("Optional hold reason", text: $reason)
-                Button("Start (auto)") {
-                    let entered = reason
-                    worktree = nil
-                    reason = ""
-                    start(target, false, entered)
+                    .pickerStyle(.segmented)
                 }
-                Button("Start (interactive)") {
-                    let entered = reason
-                    worktree = nil
-                    reason = ""
-                    start(target, true, entered)
-                }
-                Button("Cancel", role: .cancel) {
-                    worktree = nil
-                    reason = ""
-                }
-            } message: { target in
-                Text("Start a PR flow on \(target.name) that pauses before landing.")
-            }
+            },
+            onSubmit: { start(interactive, $0) },
+            onCancel: onCancel
+        )
     }
 }
 

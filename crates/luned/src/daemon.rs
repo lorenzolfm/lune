@@ -70,24 +70,26 @@ use crate::api::{
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
     ListQuickCommandsRequest, ListQuickCommandsResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSessionsRequest,
-    ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
-    ListWorktreeFilesRequest, ListWorktreeFilesResponse, MakeWorktreeRequest, MakeWorktreeResponse,
-    MoveFlowRequest, MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
-    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
-    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
-    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, ReadWorktreeFileRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListScratchRequest,
+    ListScratchResponse, ListSessionsRequest, ListSessionsResponse, ListSkillsRequest,
+    ListSkillsResponse, ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest,
+    ListWorktreeFilesResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
+    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
+    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
+    PromoteScratchRequest, PromoteScratchResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, ReadDiffRequest, ReadDiffResponse, ReadWorktreeFileRequest,
     ReadWorktreeFileResponse, RebaseRequest, RebaseResponse, ReloadResumeRequest,
     ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse, SayRequest,
     SearchSessionsRequest, SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest,
     SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest,
     SetReviewHiddenResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
     StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
-    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    StartScratchRequest, StartScratchResponse, StopOrchestratorRequest, StopOrchestratorResponse,
+    TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse,
+    TunnelFromClient, TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse,
+    UpdateAskViewRequest, UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -118,9 +120,9 @@ use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agent_defaults, agy, builds, checks, claude, claude_status, client, codex,
     custom_agents, devices, discovery, eza, fetches, flows, git, github, journal, keeps, log,
-    machine, needs, orchestrators, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, review_watch, sessions, skills, state, tailnet, talk, terminate, topics, watch,
-    work,
+    machine, needs, orchestrators, owns, pi, ports, printed, program, projects, push_devices,
+    release, remote, repositories, review_watch, sessions, skills, state, tailnet, talk, terminate,
+    topics, watch, work,
 };
 
 mod flow_terms;
@@ -356,7 +358,19 @@ pub async fn serve(
         bound.clone(),
         end,
     )));
-    let talk = talk::TalkHandle::start(core.clone(), projects_kept, Arc::clone(&ask_sessions))?;
+    let push_devices = Arc::new(if projects_kept {
+        push_devices::PushDeviceStore::open_default()
+    } else {
+        push_devices::PushDeviceStore::in_memory()
+    });
+    let talk = talk::TalkHandle::start_with_push_devices(
+        core.clone(),
+        projects_kept,
+        Arc::clone(&ask_sessions),
+        Arc::clone(&push_devices),
+        machine,
+        devices_file.clone(),
+    )?;
     owns::follow(
         core.clone(),
         layouts.clone(),
@@ -453,9 +467,12 @@ pub async fn serve(
         ask_sessions,
         hardware: Arc::default(),
         cloning: Arc::default(),
+        promoting: Arc::default(),
         ack_posts: Arc::default(),
         forwards,
         sessions: Arc::default(),
+        push_devices,
+        devices_file: devices_file.clone(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -865,9 +882,12 @@ struct Host {
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    promoting: Arc<Mutex<HashSet<Dir>>>,
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
     sessions: Arc<sessions::SessionIndex>,
+    push_devices: Arc<push_devices::PushDeviceStore>,
+    devices_file: Option<PathBuf>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -935,6 +955,34 @@ impl Drop for CloningGuard {
     fn drop(&mut self) {
         let mut active = self.cloning.lock().unwrap_or_else(PoisonError::into_inner);
         active.remove(&self.repository);
+    }
+}
+
+struct PromotingGuard {
+    promoting: Arc<Mutex<HashSet<Dir>>>,
+    dir: Dir,
+}
+
+impl PromotingGuard {
+    fn try_acquire(promoting: &Arc<Mutex<HashSet<Dir>>>, dir: &Dir) -> Option<PromotingGuard> {
+        let mut active = promoting.lock().unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(dir.clone()) {
+            return None;
+        }
+        Some(PromotingGuard {
+            promoting: Arc::clone(promoting),
+            dir: dir.clone(),
+        })
+    }
+}
+
+impl Drop for PromotingGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .promoting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.dir);
     }
 }
 
@@ -1251,6 +1299,145 @@ impl Daemon for Host {
             let worktree = start_project(&layouts, &folder, opens)
                 .map_err(|error| NewUnopened { folder, error })?;
             Ok(NewProjectResponse {
+                worktree: worktree.get(),
+            })
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn list_scratch(
+        &self,
+        request: Request<ListScratchRequest>,
+    ) -> Result<Response<ListScratchResponse>, Status> {
+        let ListScratchRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.list_scratch(ListScratchRequest { on: None }).await;
+        }
+        let folders = blocking(repositories::scratch::list_recent_scratch).await?;
+        let folders = folders
+            .into_iter()
+            .map(|folder| api::list_scratch_response::ScratchFolder {
+                path: folder.path.as_str().to_owned(),
+                name: folder.name,
+                modified_at: folder.modified_at.map(prost_types::Timestamp::from),
+            })
+            .collect();
+        Ok(Response::new(ListScratchResponse { folders }))
+    }
+
+    async fn start_scratch(
+        &self,
+        request: Request<StartScratchRequest>,
+    ) -> Result<Response<StartScratchResponse>, Status> {
+        let StartScratchRequest { on, prompt, opens } = request.into_inner();
+        if prompt.len() > repositories::scratch::PROMPT_BYTES_MAX {
+            return Err(InvalidRequest::new(format!(
+                "prompt is longer than {} bytes",
+                repositories::scratch::PROMPT_BYTES_MAX
+            ))
+            .into());
+        }
+        let opens = opens_first(opens)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .start_scratch(StartScratchRequest {
+                    on: None,
+                    prompt,
+                    opens: Some(opens.to_api()),
+                })
+                .await;
+        }
+        let opens = opens_here(opens)?;
+        let layouts = self.layouts.clone();
+        let (worktree, dir) = blocking(move || -> Result<_, DaemonError> {
+            let (dir, name) = repositories::scratch::create_scratch_folder(&prompt)
+                .map_err(PreconditionFailed::new)?;
+            let change =
+                lune_domain::projects::Ask::Change(lune_domain::projects::Change::OpenScratch {
+                    dir: dir.clone(),
+                    name: Some(name),
+                    opens,
+                });
+            let opened = (|| -> Result<WorktreeId, ChangeError> {
+                let changed = ask_layouts(&layouts, |answer| layouts::Command::Change {
+                    change,
+                    answer,
+                })?;
+                let Changed { outcome, .. } = changed?;
+                let (Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. }) =
+                    outcome
+                else {
+                    return Err(ChangeError::Invalid(InvalidRequest::new(format!(
+                        "starting scratch {dir} returned unexpected outcome {outcome:?}"
+                    ))));
+                };
+                Ok(worktree)
+            })();
+            match opened {
+                Ok(worktree) => Ok((worktree, dir)),
+                Err(error) => {
+                    let _ = repositories::scratch::cleanup_if_empty(&dir);
+                    Err(error.into())
+                }
+            }
+        })
+        .await??;
+        Ok(Response::new(StartScratchResponse {
+            worktree: worktree.get(),
+            dir: dir.as_str().to_owned(),
+        }))
+    }
+
+    type PromoteScratchStream = Counted<Result<PromoteScratchResponse, Status>>;
+
+    async fn promote_scratch(
+        &self,
+        request: Request<PromoteScratchRequest>,
+    ) -> Result<Response<Self::PromoteScratchStream>, Status> {
+        let PromoteScratchRequest {
+            on,
+            dir,
+            name,
+            opens,
+        } = request.into_inner();
+        let scratch_dir = Dir::parse(&dir).map_err(InvalidRequest::new)?;
+        let folder = repositories::NewFolder::parse(&name).map_err(InvalidRequest::new)?;
+        let opens = opens_first(opens)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let asked = PromoteScratchRequest {
+                on: None,
+                dir: scratch_dir.as_str().to_owned(),
+                name: folder.as_str().to_owned(),
+                opens: Some(opens.to_api()),
+            };
+            let answer = daemon.promote_scratch(asked).await?.into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let opens = opens_here(opens)?;
+        let canonical_scratch = blocking({
+            let scratch_dir = scratch_dir.clone();
+            move || repositories::scratch::validate_scratch_dir(&scratch_dir)
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        let Some(guard) = PromotingGuard::try_acquire(&self.promoting, &canonical_scratch) else {
+            return Err(PreconditionFailed::new(format!(
+                "{canonical_scratch} is already being promoted"
+            ))
+            .into());
+        };
+        let core = self.core.clone();
+        let layouts = self.layouts.clone();
+        let answer = late(move || -> Result<_, DaemonError> {
+            let _guard = guard;
+            let worktree_dir = repositories::promote_scratch(&canonical_scratch, &folder)?;
+            close_active_scratch(&core, &layouts, &canonical_scratch);
+            let worktree =
+                start_project(&layouts, &worktree_dir, opens).map_err(|error| NewUnopened {
+                    folder: worktree_dir,
+                    error,
+                })?;
+            Ok(PromoteScratchResponse {
                 worktree: worktree.get(),
             })
         });
@@ -1906,6 +2093,52 @@ impl Daemon for Host {
             )
         });
         Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn register_push_device(
+        &self,
+        request: Request<api::RegisterPushDeviceRequest>,
+    ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+        let device = self.verified_tailnet_device(&request).await?;
+        let req = request.into_inner();
+        let environment = match api::PushEnvironment::try_from(req.environment) {
+            Ok(api::PushEnvironment::Sandbox) => push_devices::PushEnvironment::Sandbox,
+            Ok(api::PushEnvironment::Production) => push_devices::PushEnvironment::Production,
+            Ok(api::PushEnvironment::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument(
+                    "push environment must be sandbox or production",
+                ));
+            }
+        };
+        let token = push_devices::PushToken::parse(&req.token).map_err(Status::invalid_argument)?;
+        let bundle_id = if req.bundle_id.trim().is_empty() {
+            None
+        } else {
+            Some(push_devices::BundleId::parse(&req.bundle_id).map_err(Status::invalid_argument)?)
+        };
+        let store = Arc::clone(&self.push_devices);
+        blocking(move || store.register(device, token, environment, bundle_id))
+            .await?
+            .map_err(push_store_status)?;
+        Ok(Response::new(api::RegisterPushDeviceResponse {}))
+    }
+
+    async fn unregister_push_device(
+        &self,
+        request: Request<api::UnregisterPushDeviceRequest>,
+    ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+        let device = self.verified_tailnet_device(&request).await?;
+        let raw_token = request.into_inner().token;
+        let expected_token = if raw_token.trim().is_empty() {
+            None
+        } else {
+            Some(push_devices::PushToken::parse(&raw_token).map_err(Status::invalid_argument)?)
+        };
+        let store = Arc::clone(&self.push_devices);
+        blocking(move || store.unregister(&device, expected_token.as_ref()))
+            .await?
+            .map_err(push_store_status)?;
+        Ok(Response::new(api::UnregisterPushDeviceResponse {}))
     }
 
     async fn issue_repositories(
@@ -4871,6 +5104,47 @@ fn opens_here(opens: Opens) -> Result<Opens, InvalidRequest> {
     }
 }
 
+fn close_active_scratch(
+    core: &SyncSender<Command>,
+    layouts: &SyncSender<layouts::Command>,
+    scratch_dir: &Dir,
+) {
+    for _ in 0..2 {
+        let Some(local) = core::ask(core, Command::HostLocal) else {
+            return;
+        };
+        let api::projects::Held::Kept(kept) = &*local.into_local().projects else {
+            return;
+        };
+        let close = kept.projects.iter().find_map(|project| {
+            let Some(api::project::Holds::Scratch(own)) = &project.holds else {
+                return None;
+            };
+            if project.dir != scratch_dir.as_str() {
+                return None;
+            }
+            let seen = own.terminals.iter().map(|t| t.id).collect();
+            Some(change_projects_request::CloseProject {
+                project: project.id,
+                worktrees: vec![own.id],
+                seen,
+            })
+        });
+        let Some(close) = close else {
+            return;
+        };
+        if !matches!(
+            change_made(
+                layouts,
+                change_projects_request::Change::CloseProject(close),
+            ),
+            Err(ChangeError::Failed(projects::Failed::Stale(_)))
+        ) {
+            return;
+        }
+    }
+}
+
 fn start_project(
     layouts: &SyncSender<layouts::Command>,
     folder: &Dir,
@@ -4926,7 +5200,51 @@ fn terminal_named(
     Ok((key, asked))
 }
 
+fn push_store_status(error: push_devices::PushStoreError) -> Status {
+    match error {
+        push_devices::PushStoreError::TooManyDevices { .. } => {
+            Status::resource_exhausted(error.to_string())
+        }
+        push_devices::PushStoreError::Persist(why) => {
+            log::say(&format!("push devices store write failed: {why}"));
+            Status::internal("push device registration could not be saved")
+        }
+    }
+}
+
 impl Host {
+    async fn verified_tailnet_device<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<devices::DeviceId, Status> {
+        let Some(info) = request.extensions().get::<tailnet::TailnetConnectInfo>() else {
+            return Err(Status::permission_denied(
+                "push device registration requires an allowlisted Tailscale peer",
+            ));
+        };
+        let Some(devices_file) = self.devices_file.clone() else {
+            return Err(Status::permission_denied(
+                "tailnet device allowlist is unavailable",
+            ));
+        };
+        let device = info.device().clone();
+        let check_device = device.clone();
+        let allowed = blocking(move || {
+            let list = devices::allowed(&devices_file)?;
+            Ok::<bool, String>(list.lets_in(&check_device))
+        })
+        .await?
+        .map_err(|why| {
+            log::say(&format!("tailnet device allowlist unreadable: {why}"));
+            Status::permission_denied("tailnet device allowlist could not be verified")
+        })?;
+        if !allowed {
+            return Err(Status::permission_denied(
+                "tailnet device is not in the allowlist",
+            ));
+        }
+        Ok(device)
+    }
     async fn indexed(
         &self,
         read: impl FnOnce(
@@ -4953,7 +5271,11 @@ impl Host {
                 .iter()
                 .flat_map(|project| {
                     let worktrees = match &project.holds {
-                        Some(api::project::Holds::Folder(own)) => std::slice::from_ref(own),
+                        Some(
+                            api::project::Holds::Folder(own)
+                            | api::project::Holds::Scratch(own)
+                            | api::project::Holds::Visit(own),
+                        ) => std::slice::from_ref(own),
                         Some(api::project::Holds::Clone(clone)) => &clone.worktrees[..],
                         None => &[],
                     };
@@ -5498,6 +5820,7 @@ fn automation_daemon_error(error: crate::automations::AutomationError) -> Daemon
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime};
@@ -5516,7 +5839,10 @@ mod tests {
     };
     use crate::asks::{AskMode, SessionModes, Step};
     use crate::core::{self, Wakes};
+    use crate::devices;
+    use crate::push_devices;
     use crate::remote::Standing;
+    use crate::tailnet;
 
     #[test]
     fn a_watch_request_says_who_waits() {
@@ -5672,9 +5998,12 @@ mod tests {
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
             cloning: Arc::default(),
+            promoting: Arc::default(),
             ack_posts: Arc::default(),
             forwards,
             sessions: Arc::default(),
+            push_devices: Arc::new(push_devices::PushDeviceStore::in_memory()),
+            devices_file: None,
         }
     }
 
@@ -6461,6 +6790,120 @@ mod tests {
             let committed = commit_stream.next().await.unwrap().unwrap();
             assert_ne!(committed.oid, "");
             assert_eq!(pending.recv_nudge(), dir);
+        });
+    }
+
+    #[test]
+    fn register_push_device_rejects_non_allowlisted_peers_and_persists_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let devices_path = dir.path().join(devices::FILE);
+        fs::write(&devices_path, "nAllowed1CNTRL my-iphone\n").unwrap();
+        fs::set_permissions(&devices_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let push_path = dir.path().join(push_devices::FILE);
+        let store = Arc::new(push_devices::PushDeviceStore::open_at(push_path.clone()));
+
+        let (core, _core_rx) = mpsc::sync_channel(1);
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let host = Host {
+            push_devices: Arc::clone(&store),
+            devices_file: Some(devices_path),
+            ..host_with(core, layouts)
+        };
+
+        let token = "a".repeat(64);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let no_peer = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Production as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            let err = host.register_push_device(no_peer).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+
+            let mut stranger = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Production as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            stranger
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nStranger2CNTRL".to_owned()).unwrap(),
+                ));
+            let err = host.register_push_device(stranger).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+            assert_eq!(store.snapshot().len(), 0);
+
+            let mut unspecified = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Unspecified as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            unspecified
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            let err = host.register_push_device(unspecified).await.unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+            assert_eq!(store.snapshot().len(), 0);
+
+            let mut allowed = Request::new(api::RegisterPushDeviceRequest {
+                token: token.clone(),
+                environment: api::PushEnvironment::Sandbox as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            allowed
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            host.register_push_device(allowed).await.unwrap();
+
+            let mode = fs::metadata(&push_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let regs = store.snapshot();
+            assert_eq!(regs.len(), 1);
+            assert_eq!(regs[0].environment, push_devices::PushEnvironment::Sandbox);
+
+            let mut unreg = Request::new(api::UnregisterPushDeviceRequest {
+                token: token.clone(),
+            });
+            unreg
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            host.unregister_push_device(unreg).await.unwrap();
+            assert_eq!(store.snapshot().len(), 0);
+
+            let (no_file_core, _rx1) = mpsc::sync_channel(1);
+            let (no_file_layouts, _rx2) = mpsc::sync_channel(1);
+            let host_without_allowlist = Host {
+                devices_file: None,
+                ..host_with(no_file_core, no_file_layouts)
+            };
+            let mut req = Request::new(api::RegisterPushDeviceRequest {
+                token,
+                environment: api::PushEnvironment::Production as i32,
+                bundle_id: push_devices::DEFAULT_BUNDLE_ID.to_owned(),
+            });
+            req.extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_test(
+                    devices::DeviceId::try_from("nAllowed1CNTRL".to_owned()).unwrap(),
+                ));
+            let err = host_without_allowlist
+                .register_push_device(req)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
         });
     }
 }

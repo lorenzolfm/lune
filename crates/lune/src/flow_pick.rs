@@ -7,9 +7,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::menu;
 use crate::moonlight;
 use crate::spots::Spots;
-use crate::{flow, menu};
 
 const GAP: usize = 2;
 
@@ -68,23 +68,49 @@ impl HoldChange {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rest {
+    OnFirst,
+    OnNone,
+}
+
+impl Rest {
+    const fn lit(self) -> Option<usize> {
+        match self {
+            Rest::OnFirst => Some(0),
+            Rest::OnNone => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowPick {
     worktree: WorktreeId,
     waits: Waits,
     flows: Arc<[ActiveFlow]>,
-    at: usize,
+    rest: Rest,
+    lit: Option<usize>,
 }
 
 impl FlowPick {
     #[must_use]
     pub fn new(worktree: WorktreeId, waits: Waits, active: &[ActiveFlow]) -> FlowPick {
+        FlowPick::resting(worktree, waits, active, Rest::OnFirst)
+    }
+
+    #[must_use]
+    pub fn optional(worktree: WorktreeId, waits: Waits, active: &[ActiveFlow]) -> FlowPick {
+        FlowPick::resting(worktree, waits, active, Rest::OnNone)
+    }
+
+    fn resting(worktree: WorktreeId, waits: Waits, active: &[ActiveFlow], rest: Rest) -> FlowPick {
         let others = active.iter().filter(|flow| flow.worktree != worktree);
         FlowPick {
             worktree,
             waits,
             flows: others.cloned().collect(),
-            at: 0,
+            rest,
+            lit: rest.lit(),
         }
     }
 
@@ -111,40 +137,47 @@ impl FlowPick {
     }
 
     fn matched(&self, typed: &str) -> Vec<&ActiveFlow> {
-        if flow::typed_target(typed).is_some() {
+        if AskedDependency::typed(typed).is_some() {
             return Vec::new();
         }
         self.flows.iter().filter(|it| it.matches(typed)).collect()
     }
 
     pub fn typed(&mut self) {
-        self.at = 0;
+        self.lit = self.rest.lit();
     }
 
     pub fn step(&mut self, by: isize, typed: &str) {
         let Some(last) = self.matched(typed).len().checked_sub(1) else {
             return;
         };
-        self.at = self.at.min(last).saturating_add_signed(by).min(last);
+        self.lit = match self.lit {
+            Some(0) if by < 0 => self.rest.lit(),
+            Some(at) => Some(at.min(last).saturating_add_signed(by).min(last)),
+            None => (by > 0).then_some(0),
+        };
     }
 
     pub fn light(&mut self, worktree: WorktreeId, typed: &str) -> bool {
         let matched = self.matched(typed);
         let at = matched.iter().position(|it| it.worktree == worktree);
-        if let Some(at) = at {
-            self.at = at;
+        if at.is_some() {
+            self.lit = at;
         }
         at.is_some()
     }
 
-    pub fn chosen(&self, typed: &str) -> Result<HoldChange, String> {
-        let after = if let Some(target) = flow::typed_target(typed) {
-            target?
-        } else {
+    #[must_use]
+    pub fn named(&self, typed: &str) -> Option<Result<AskedDependency, String>> {
+        AskedDependency::typed(typed).or_else(|| {
             let matched = self.matched(typed);
-            let picked = matched.get(self.at).ok_or(NO_MATCH)?;
-            AskedDependency::Worktree(picked.worktree)
-        };
+            let picked = matched.get(self.lit?)?;
+            Some(Ok(AskedDependency::Worktree(picked.worktree)))
+        })
+    }
+
+    pub fn chosen(&self, typed: &str) -> Result<HoldChange, String> {
+        let after = self.named(typed).ok_or(NO_MATCH)??;
         Ok(match self.waits {
             Waits::ToStart => HoldChange::Start(Some(after)),
             Waits::ToLand => HoldChange::Land(Some(StartLandHold::After(after))),
@@ -163,14 +196,14 @@ impl FlowPick {
         if matched.is_empty() || rows_max == 0 {
             return (Vec::new(), spots);
         }
-        let lit = self.at.min(matched.len() - 1);
+        let lit = self.lit.map(|at| at.min(matched.len() - 1));
         let drawn: Vec<Vec<Line<'static>>> = matched
             .iter()
             .enumerate()
-            .map(|(at, flow)| picked_lines(flow, at == lit, width))
+            .map(|(at, flow)| picked_lines(flow, lit == Some(at), width))
             .collect();
-        let mut first = lit;
-        let mut taken = drawn[lit].len();
+        let mut first = lit.unwrap_or(0);
+        let mut taken = drawn[first].len();
         while let Some(before) = first.checked_sub(1)
             && taken + drawn[before].len() <= rows_max
         {
@@ -254,6 +287,29 @@ mod tests {
         assert!(pick.light(wt(3), ""));
         assert_eq!(pick.chosen(""), after(3));
         assert!(!pick.light(wt(1), ""));
+    }
+
+    #[test]
+    fn an_optional_pick_names_no_flow_until_one_is_lit() {
+        let mut pick = FlowPick::optional(wt(1), Waits::ToLand, &active());
+        let after = |id| Some(Ok(AskedDependency::Worktree(wt(id))));
+        assert_eq!(pick.named(""), None);
+        assert!(said(&pick.lines("", 60, 8).0)[0].starts_with("Split the tests check"));
+        pick.step(-1, "");
+        assert_eq!(pick.named(""), None);
+        pick.step(1, "");
+        assert_eq!(pick.named(""), after(2));
+        assert!(said(&pick.lines("", 60, 8).0)[0].starts_with('▸'));
+        pick.step(1, "");
+        assert_eq!(pick.named(""), after(3));
+        pick.step(-1, "");
+        pick.step(-1, "");
+        assert_eq!(pick.named(""), None, "up from the first one lets go of it");
+        assert!(pick.light(wt(3), ""));
+        assert_eq!(pick.named(""), after(3));
+        pick.typed();
+        assert_eq!(pick.named("proofs"), None);
+        assert!(pick.named("#1602").is_some());
     }
 
     #[test]

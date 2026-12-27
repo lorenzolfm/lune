@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{
-    Device, ErrorKind, FromSample, Sample as _, SampleFormat, SizedSample, Stream,
-    SupportedStreamConfig,
+    Device, FromSample, Sample as _, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
 };
 
 use crate::echo::{CpalGuard, Echo, PlaybackMeter};
@@ -333,7 +332,7 @@ where
             meter.record_rms(rms);
         },
         move |error| {
-            if matches!(error.kind(), ErrorKind::Xrun | ErrorKind::DeviceChanged) {
+            if crate::hush::NONFATAL.contains(&error.kind()) {
                 return;
             }
             let why = format!("the speakers stopped: {error}");

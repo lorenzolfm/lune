@@ -250,7 +250,7 @@ extension FlowControlsTests {
                 coordinator.request(.abort, on: target, in: luned, feedback: feedback)
                 coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
                 coordinator.submitHoldEdit(
-                    of: target, reason: "wait", in: luned, feedback: feedback)
+                    of: target, landHold: .manual(reason: "wait"), in: luned, feedback: feedback)
                 coordinator.clearHold(of: target, in: luned, feedback: feedback)
                 coordinator.moveFlow(target, to: .first, in: luned, feedback: feedback)
                 coordinator.clearStartAfter(of: target, in: luned, feedback: feedback)

@@ -445,7 +445,7 @@ impl KeptProject {
         })
     }
 
-    fn of(project: &Project) -> KeptProject {
+    fn of(project: &Project) -> Option<KeptProject> {
         let holds = match &project.holds {
             Holds::Folder(own) => KeptHolds::Folder(KeptFolderWorktree::of(own)),
             Holds::Clone(rows) => {
@@ -460,13 +460,14 @@ impl KeptProject {
                     .map(|(folder, it)| KeptGitWorktree::of(folder, it));
                 KeptHolds::Git(rows.collect())
             }
+            Holds::Scratch(_) | Holds::Visit(_) => return None,
         };
-        KeptProject {
+        Some(KeptProject {
             id: project.id.to_string(),
             name: project.name.as_str().to_owned(),
             dir: project.dir.0.clone(),
             holds,
-        }
+        })
     }
 }
 
@@ -794,7 +795,11 @@ impl KeptRole {
 }
 
 pub fn written(projects: &Projects) -> String {
-    let projects = projects.projects.iter().map(KeptProject::of).collect();
+    let projects = projects
+        .projects
+        .iter()
+        .filter_map(KeptProject::of)
+        .collect();
     let kept = Kept {
         version: VERSION,
         projects,

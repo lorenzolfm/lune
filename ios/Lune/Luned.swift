@@ -20,21 +20,20 @@ final class Luned: OvernightQueueFetching {
     private let defaults: UserDefaults
     private let visitsPersistence: VisitsPersistence
     private let gatherCompute: @Sendable (GatherInput) -> Model?
+    private let startWatch: (Core, Observer) -> Void
     private var gatherer: ModelGatherer<GatherInput, Model?>?
     private var lastReached: [String: Date]
-    private var ids: [String: UInt64]
+    var ids: [String: UInt64]
     private var visits: Visits
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
+    var push = LunedPushState()
     @ObservationIgnored private let refreshGate = RefreshGate()
+    @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
 
     convenience init() {
-        self.init(
-            defaults: .standard,
-            visitsPersistence: VisitsPersistence(),
-            gatherWindow: .milliseconds(75),
-            gatherCompute: Luned.defaultGather)
+        self.init(defaults: .standard, visitsPersistence: VisitsPersistence())
     }
 
     init(
@@ -42,11 +41,13 @@ final class Luned: OvernightQueueFetching {
         visitsPersistence: VisitsPersistence,
         gatherWindow: Duration = .milliseconds(75),
         initialVisits: Visits? = nil,
-        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather
+        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather,
+        startWatch: @escaping (Core, Observer) -> Void = { $0.watch(observer: $1) }
     ) {
         self.defaults = defaults
         self.visitsPersistence = visitsPersistence
         self.gatherCompute = gatherCompute
+        self.startWatch = startWatch
         let hosts = watchable(
             kept: defaults.stringArray(forKey: Luned.hostsKey)
                 ?? defaults.string(forKey: Luned.hostKey).map { [$0] } ?? [])
@@ -92,9 +93,9 @@ final class Luned: OvernightQueueFetching {
 
     func remove(_ host: String) {
         guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
-        if case .watching(let core, _) = reaches[index].wire { core.stop() }
         let removed = reaches.remove(at: index)
-        refreshGate.complete(removed.id)
+        stopAndUnregisterPush(removed)
+        completeRefresh(removed.id)
         lastReached[host] = nil
         ids[host] = nil
         keep()
@@ -131,8 +132,21 @@ final class Luned: OvernightQueueFetching {
     }
 
     func refresh(via host: String) {
+        _ = renewed(host)
+    }
+
+    func refreshHost(via host: String, timeout: Duration = Luned.refreshTimeout) async {
+        guard !Task.isCancelled, let reach = renewed(host), case .watching = reach.wire
+        else { return }
+        await hostRefreshGates.wait(for: reach.id, timeout: timeout)
+        await waitForGather()
+    }
+
+    private func renewed(_ host: String) -> Reach? {
         precondition(!host.isEmpty)
-        guard watching, let index = reaches.firstIndex(where: { $0.host == host }) else { return }
+        guard watching, let index = reaches.firstIndex(where: { $0.host == host }) else {
+            return nil
+        }
         switch reaches[index].reached {
         case .unreached:
             restart(at: index)
@@ -142,6 +156,7 @@ final class Luned: OvernightQueueFetching {
         case .reached:
             reissue(at: index)
         }
+        return reaches[index]
     }
 
     private func restart(at index: Int) {
@@ -153,7 +168,7 @@ final class Luned: OvernightQueueFetching {
         assert(next.host == old.host)
         assert(next.telling === old.telling)
         reaches[index] = next
-        refreshGate.complete(old.id)
+        completeRefresh(old.id)
         start(next)
     }
 
@@ -171,7 +186,7 @@ final class Luned: OvernightQueueFetching {
         assert(next.host == old.host)
         assert(next.reached.isReached)
         reaches[index] = next
-        refreshGate.complete(old.id)
+        completeRefresh(old.id)
         start(next)
     }
 
@@ -203,7 +218,8 @@ final class Luned: OvernightQueueFetching {
     func unwatch() {
         watching = false
         watches += 1
-        refreshGate.finish()
+        push.clearAll()
+        finishRefreshes()
         for index in reaches.indices {
             guard case .watching(let core, let heard) = reaches[index].wire else { continue }
             core.stop()
@@ -223,12 +239,6 @@ final class Luned: OvernightQueueFetching {
 
     func waitForGather() async {
         await gatherer?.waitForIdle()
-    }
-
-    func projects(on machine: String) -> [Project] {
-        guard case .kept(let projects)? = model?.machines.first(where: { $0.name == machine })?.held
-        else { return [] }
-        return projects
     }
 
     func route(toOptional machine: String?) throws -> (core: Core, far: String?) {
@@ -267,9 +277,19 @@ extension Luned {
         }
     }
 
+    private func completeRefresh(_ id: UInt64) {
+        refreshGate.complete(id)
+        hostRefreshGates.complete(id)
+    }
+
+    private func finishRefreshes() {
+        refreshGate.finish()
+        hostRefreshGates.finish()
+    }
+
     private func start(_ reach: Reach) {
         guard case .watching(let core, _) = reach.wire else { return }
-        core.watch(observer: Watcher(luned: self, reach: reach.id, watch: watches))
+        startWatch(core, Watcher(luned: self, reach: reach.id, watch: watches))
     }
 
     private func keep() {
@@ -324,10 +344,12 @@ extension Luned {
             }
             return .told(telling)
         }
+        registerPushIfNeeded(reachId: reach)
     }
 
     fileprivate func lost(_ why: Explained, of reach: UInt64, in watch: UInt64) {
         hear(reach, in: watch) { host, heard in
+            push.clear(host: host)
             switch heard {
             case .reaching(let last):
                 return .lost(last, why: why, since: lastReached[host])
@@ -351,7 +373,7 @@ extension Luned {
         else { return }
         reaches[index].wire = .watching(core: core, heard: hearing(reaches[index].host, heard))
         regather()
-        refreshGate.complete(reach)
+        completeRefresh(reach)
     }
 }
 

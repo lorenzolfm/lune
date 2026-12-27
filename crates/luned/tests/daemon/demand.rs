@@ -1009,6 +1009,24 @@ impl Daemon for StandIn {
         Ok(Response::new(ListAgentsResponse::default()))
     }
 
+    async fn register_push_device(
+        &self,
+        _: Request<api::RegisterPushDeviceRequest>,
+    ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+        Err(Status::unimplemented(
+            "StandIn does not register push devices",
+        ))
+    }
+
+    async fn unregister_push_device(
+        &self,
+        _: Request<api::UnregisterPushDeviceRequest>,
+    ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+        Err(Status::unimplemented(
+            "StandIn does not unregister push devices",
+        ))
+    }
+
     async fn list_worktree_files(
         &self,
         _: Request<api::ListWorktreeFilesRequest>,
@@ -1025,6 +1043,29 @@ impl Daemon for StandIn {
         Err(Status::unimplemented(
             "StandIn does not read worktree files",
         ))
+    }
+
+    async fn list_scratch(
+        &self,
+        _: Request<api::ListScratchRequest>,
+    ) -> Result<Response<api::ListScratchResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not list scratch"))
+    }
+
+    async fn start_scratch(
+        &self,
+        _: Request<api::StartScratchRequest>,
+    ) -> Result<Response<api::StartScratchResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not start scratch"))
+    }
+
+    type PromoteScratchStream = tokio_stream::Empty<Result<api::PromoteScratchResponse, Status>>;
+
+    async fn promote_scratch(
+        &self,
+        _: Request<api::PromoteScratchRequest>,
+    ) -> Result<Response<Self::PromoteScratchStream>, Status> {
+        Err(Status::unimplemented("StandIn does not promote scratch"))
     }
 
     async fn watch(&self, _: Request<WatchRequest>) -> Result<Response<api::Host>, Status> {

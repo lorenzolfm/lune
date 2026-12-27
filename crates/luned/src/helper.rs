@@ -18,6 +18,16 @@ pub enum Helper {
     },
     #[command(
         hide = true,
+        about = "Promote a scratch folder into a wt repository and print its first worktree"
+    )]
+    PromoteScratch {
+        #[arg(value_name = "SCRATCH")]
+        scratch: String,
+        #[arg(value_parser = NewFolder::parse)]
+        name: NewFolder,
+    },
+    #[command(
+        hide = true,
         about = "Make a worktree of a branch, or of a pull request by its link, in a repository \
                  `wt clone` or `git clone` made, and print where it is, or where one of the \
                  branch is already. luned makes the worktree of a link pasted in lune's sidebar \
@@ -77,6 +87,15 @@ impl Helper {
     pub fn run(self) -> ExitCode {
         let said = match self {
             Helper::NewProject { name } => return repositories::make_project(&name),
+            Helper::PromoteScratch { scratch, name } => {
+                return match Dir::parse(&scratch) {
+                    Ok(scratch) => repositories::make_promoted_scratch(&scratch, &name),
+                    Err(why) => {
+                        eprintln!("{}{why}", links::WHY);
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             Helper::Worktree {
                 repo,
                 moved_off,

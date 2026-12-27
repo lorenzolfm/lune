@@ -30,6 +30,11 @@ pub const FLOW_NAME_REVIEW: &str = "review";
 
 pub const FLOW_NAME_FIX: &str = "fix";
 
+#[must_use]
+pub fn flow_lands(flow_name: &str) -> bool {
+    ![FLOW_NAME_REVIEW, FLOW_NAME_FIX].contains(&flow_name)
+}
+
 pub const REBASE_ATTEMPTS_MAX_DEFAULT: u32 = 3;
 
 pub const FIX_CHECKS_ATTEMPTS_MAX_DEFAULT: u32 = 3;
@@ -264,6 +269,14 @@ mod places;
 
 use places::FlowPlaces;
 pub use places::{FlowPlace, FlowStageKind, LANDING_LINE_BYTES_MAX, LandingPlace, LandingTurn};
+
+mod shared_turn;
+
+use shared_turn::SharedLines;
+pub use shared_turn::{
+    SharedAsk, SharedClaim, SharedRepository, TurnHeard, TurnHolder, TurnNeed, TurnStanding,
+    TurnWait,
+};
 
 mod ship_log;
 
@@ -2328,6 +2341,22 @@ pub enum AskedDependency {
 
 impl AskedDependency {
     #[must_use]
+    pub fn typed(said: &str) -> Option<Result<AskedDependency, String>> {
+        let said = said.trim();
+        if let Some(rest) = said.strip_prefix('#') {
+            let digits = rest.bytes().all(|byte| byte.is_ascii_digit());
+            let number = rest.parse::<NonZeroU32>().ok().filter(|_| digits);
+            return Some(
+                number
+                    .map(AskedDependency::PrNumber)
+                    .ok_or_else(|| format!("{said} is not a pull request number")),
+            );
+        }
+        let page = PullPage::of_link(said).ok()?;
+        Some(Ok(AskedDependency::Pr(page)))
+    }
+
+    #[must_use]
     pub fn to_api(&self) -> api::FlowTarget {
         use api::flow_target::Target;
         api::FlowTarget {
@@ -2389,13 +2418,30 @@ pub fn start_request(
     effort: Option<Effort>,
     terms: &AskedTerms,
 ) -> api::StartFlowRequest {
+    api::StartFlowRequest {
+        on: None,
+        worktree: worktree.get(),
+        flow_name,
+        mode: mode.to_api().into(),
+        harness: harness.harness().to_api().into(),
+        entry: Some(start_entry(prompt, effort, terms)),
+        review_skills: review_skills.to_api(),
+    }
+}
+
+#[must_use]
+pub fn start_entry(
+    prompt: Option<String>,
+    effort: Option<Effort>,
+    terms: &AskedTerms,
+) -> api::start_flow_request::Entry {
     use api::start_flow_request::{
         Entry, HeldStart, ImplementWithEffort, ManualHold, OrderedStart, held_start, ordered_start,
     };
     let manual = |reason: &Option<HoldReason>| ManualHold {
         reason: reason.as_ref().map(|why| why.as_str().to_owned()),
     };
-    let entry = match &terms.land_hold {
+    match &terms.land_hold {
         hold if terms.orders() => Entry::OrderedStart(OrderedStart {
             implement_prompt: prompt,
             effort: effort.map(|level| level.as_str().to_owned()),
@@ -2434,15 +2480,6 @@ pub fn start_request(
                 hold: Some(hold),
             })
         }
-    };
-    api::StartFlowRequest {
-        on: None,
-        worktree: worktree.get(),
-        flow_name,
-        mode: mode.to_api().into(),
-        harness: harness.harness().to_api().into(),
-        entry: Some(entry),
-        review_skills: review_skills.to_api(),
     }
 }
 
@@ -3272,6 +3309,7 @@ pub enum FlowEvent {
         pr: PullPage,
     },
     BranchCaughtUp(Result<(), String>),
+    LandingTurnLost(TurnWait),
     DaemonRestarted,
 }
 
@@ -9600,7 +9638,7 @@ impl FlowRun {
             FlowEvent::RebasePostConditionsChecked(result) => {
                 self.on_rebase_post_conditions(result, &mut effects);
             }
-            FlowEvent::BatchStacked { .. } => {}
+            FlowEvent::BatchStacked { .. } | FlowEvent::LandingTurnLost(_) => {}
             FlowEvent::ChecksFetched(result) => {
                 self.on_checks_fetched(result, now_secs, &mut effects);
             }
@@ -11011,6 +11049,14 @@ impl FlowRun {
                     LandPush::Standard(turn) => {
                         self.opened_draft = None;
                         turn.into_wait()
+                    }
+                    LandPush::Rebase { turn, .. } if self.opened_draft.is_some() => {
+                        self.network_wait = None;
+                        self.phase = FlowPhase::Landing(LandState::Pushing {
+                            turn: PushTurn::Held(turn),
+                        });
+                        effects.push(self.push_if_ahead());
+                        return;
                     }
                     LandPush::Rebase { turn, .. } => WaitTurn::Held(turn),
                 };
@@ -12972,6 +13018,8 @@ pub struct FlowRegistry {
     projects: Option<BTreeMap<WorktreeId, ProjectId>>,
     #[serde(skip)]
     project_names: BTreeMap<ProjectId, String>,
+    #[serde(skip)]
+    shared: SharedLines,
 }
 
 enum Awaited {
@@ -13014,6 +13062,7 @@ impl TryFrom<FlowRegistryOnDisk> for FlowRegistry {
             slots: FlowSlots::UNLIMITED,
             projects: None,
             project_names: BTreeMap::new(),
+            shared: SharedLines::default(),
         };
         if !ordered {
             registry.renumber(&order);
@@ -13387,6 +13436,9 @@ impl FlowRegistry {
             return false;
         };
         let own_pr = Self::known_pr(run);
+        if self.needs_shared_turn(worktree) {
+            return true;
+        }
         for (&id, other) in &self.flows {
             if id == worktree {
                 continue;
@@ -13480,6 +13532,9 @@ impl FlowRegistry {
                 }
             }
         }
+        if self.shares_turn(page) && !self.holds_shared_turn(worktree, page) {
+            return TurnAccess::Taken;
+        }
         TurnAccess::Free
     }
 
@@ -13514,6 +13569,9 @@ impl FlowRegistry {
         let Some(run) = self.flows.get(&worktree) else {
             return false;
         };
+        if run.awaits_turn() && self.needs_shared_turn(worktree) {
+            return self.waiting_push_behind_another(worktree) || self.awaits_shared_turn(worktree);
+        }
         if let Some(ticket) = run.phase.in_line_turn() {
             return self.turn_free_for(worktree, &ticket.pr) == TurnAccess::Taken;
         }
@@ -13666,7 +13724,11 @@ impl FlowRegistry {
         }
         let place = Self::line_place(run)?;
         let (holder, ahead_count) = self.turn_queue_state(worktree, Self::known_pr(run), place);
-        let ahead = Self::describe_ahead(holder, ahead_count);
+        let ahead = holder
+            .is_none()
+            .then(|| self.shared_turn_said(run, ahead_count))
+            .flatten()
+            .unwrap_or_else(|| Self::describe_ahead(holder, ahead_count));
         Some(clamp_reason(&format!("waiting its turn to land: {ahead}")))
     }
 
@@ -13674,6 +13736,11 @@ impl FlowRegistry {
         let place = Self::line_place(run)?;
         let page = Self::known_pr(run);
         let (holder, ahead_count) = self.turn_queue_state(worktree, page, place);
+        if holder.is_none()
+            && let Some(said) = self.shared_turn_said(run, ahead_count)
+        {
+            return Some(said);
+        }
         if holder.is_none()
             && let Some(first) = self.first_ahead(worktree, page, place)
         {
@@ -14911,6 +14978,7 @@ impl FlowRegistry {
         turn_access: TurnAccess,
     ) -> Vec<FlowEffect> {
         let mut effects = Vec::new();
+        let shares = self.shares_turn(&snapshot.url);
         let (ticket, mode, conflicting, blocked_on_review, can_rebase) = {
             let run = self
                 .flows
@@ -14954,10 +15022,16 @@ impl FlowRegistry {
                     return effects;
                 }
                 if turn_access == TurnAccess::Free {
-                    run.phase = FlowPhase::Landing(LandState::Pushing {
-                        turn: PushTurn::Held(ticket),
-                    });
-                    effects.push(run.push_if_ahead());
+                    if shares && run.policy.rebase_attempts_max > 0 {
+                        run.rebase_attempts = 1;
+                        run.phase = FlowPhase::Landing(LandState::Rebasing { turn: ticket });
+                        effects.push(FlowEffect::RunRebase { worktree });
+                    } else {
+                        run.phase = FlowPhase::Landing(LandState::Pushing {
+                            turn: PushTurn::Held(ticket),
+                        });
+                        effects.push(run.push_if_ahead());
+                    }
                 }
                 run.assert_invariants();
                 return effects;
@@ -15640,6 +15714,14 @@ impl FlowRegistry {
         let Some(phase_before) = self.flows.get(&worktree).map(|run| run.phase.clone()) else {
             return Vec::new();
         };
+        if let FlowEvent::LandingTurnLost(wait) = event {
+            self.lose_shared_turn(worktree, wait);
+            self.assert_turns();
+            return Vec::new();
+        }
+        if let FlowEvent::PrSnapshot { snapshot, .. } = &event {
+            self.learn_base(worktree, snapshot);
+        }
         let merged_before = self.merged_worktrees();
         if let FlowEvent::BatchStacked {
             outcome,
@@ -29543,5 +29625,434 @@ mod tests {
                 wt(99)
             ))
         );
+    }
+
+    const SHARED: &str = "github.com/acme/widget";
+
+    fn widget(id: u64) -> PullPage {
+        PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
+    }
+
+    fn widget_at(id: u64, head: char, merge_state: MergeStateStatus) -> PrSnapshot {
+        let mut snapshot = green(head, merge_state);
+        snapshot.url = widget(id);
+        snapshot
+    }
+
+    fn shared_repo() -> SharedRepository {
+        SharedRepository::parse(SHARED).unwrap()
+    }
+
+    fn sharing(flows: u64) -> FlowRegistry {
+        let mut registry = FlowRegistry::default();
+        assert!(registry.share_turns_in(BTreeSet::from([shared_repo()])));
+        for id in 1..=flows {
+            landing_in(&mut registry, id, FlowMode::Unattended, 'a');
+            let snapshot = widget_at(id, 'a', MergeStateStatus::Clean);
+            assert_eq!(polled(&mut registry, id, snapshot, 1100 + id), []);
+        }
+        registry
+    }
+
+    fn only_ask(registry: &FlowRegistry) -> SharedAsk {
+        let mut asks = registry.shared_asks();
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        asks.remove(0)
+    }
+
+    fn hear(registry: &mut FlowRegistry, standing: TurnStanding) -> TurnHeard {
+        let ask = only_ask(registry);
+        registry.hear_shared_turn(&ask, standing)
+    }
+
+    fn on_elo() -> TurnWait {
+        TurnWait::TakenBy(TurnHolder {
+            machine: "elo".to_owned(),
+            pull: Some(widget(12).number()),
+        })
+    }
+
+    fn detail_of(registry: &FlowRegistry, id: u64) -> String {
+        registry.summary(wt(id)).unwrap().detail.unwrap()
+    }
+
+    #[test]
+    fn a_ship_lands_in_a_shared_repository_only_with_the_shared_turn() {
+        let mut registry = sharing(1);
+        let ask = only_ask(&registry);
+        assert_eq!(
+            ask,
+            SharedAsk {
+                repository: shared_repo(),
+                base: "main".to_owned(),
+                worktree: wt(1),
+                pull: widget(1),
+                claim: SharedClaim::Take,
+            }
+        );
+        assert!(registry.awaits_turn_behind_another(wt(1)));
+        assert_eq!(registry.next_in_line_due(), []);
+        assert_eq!(registry.summary(wt(1)).unwrap().badge, "1/1 in line");
+        assert_eq!(
+            detail_of(&registry, 1),
+            "waiting its turn to land: next in line"
+        );
+
+        assert_eq!(
+            hear(&mut registry, TurnStanding::Waits(on_elo())),
+            TurnHeard::Changed
+        );
+        assert_eq!(
+            hear(&mut registry, TurnStanding::Waits(on_elo())),
+            TurnHeard::Unchanged
+        );
+        assert_eq!(
+            detail_of(&registry, 1),
+            "waiting its turn to land: !12 on elo lands first"
+        );
+        let clean = widget_at(1, 'a', MergeStateStatus::Clean);
+        assert_eq!(polled(&mut registry, 1, clean.clone(), 1200), []);
+
+        hear(&mut registry, TurnStanding::Held);
+        assert_eq!(registry.next_in_line_due(), [wt(1)]);
+        let effects = polled(&mut registry, 1, clean, 1300);
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{effects:?}"
+        );
+        assert_eq!(only_ask(&registry).claim, SharedClaim::Keep);
+    }
+
+    #[test]
+    fn only_the_front_of_this_machines_line_asks_for_the_shared_turn() {
+        let mut registry = sharing(3);
+        assert_eq!(only_ask(&registry).worktree, wt(1));
+        hear(&mut registry, TurnStanding::Waits(on_elo()));
+        assert_eq!(
+            detail_of(&registry, 3),
+            "waiting its turn to land: !12 on elo lands first, then 2 more"
+        );
+        hear(&mut registry, TurnStanding::Held);
+        assert_eq!(registry.next_in_line_due(), [wt(1)]);
+        assert!(registry.awaits_turn_behind_another(wt(2)));
+
+        registry.control(wt(1), FlowControl::Abort, 1500).unwrap();
+        let ask = only_ask(&registry);
+        assert_eq!((ask.worktree, ask.claim), (wt(2), SharedClaim::Take));
+        assert_eq!(registry.next_in_line_due(), []);
+        let clean = widget_at(2, 'a', MergeStateStatus::Clean);
+        assert_eq!(polled(&mut registry, 2, clean, 1600), []);
+    }
+
+    #[test]
+    fn a_ship_waits_and_says_so_while_the_shared_turn_cannot_be_asked_for() {
+        let mut registry = sharing(1);
+        let why = "Could not resolve host: github.com".to_owned();
+        hear(&mut registry, TurnStanding::Waits(TurnWait::Unreached(why)));
+        assert_eq!(
+            detail_of(&registry, 1),
+            "waiting its turn to land: could not ask for the shared turn: Could not resolve \
+             host: github.com"
+        );
+        assert!(registry.awaits_turn_behind_another(wt(1)));
+        let clean = widget_at(1, 'a', MergeStateStatus::Clean);
+        assert_eq!(polled(&mut registry, 1, clean, 1200), []);
+    }
+
+    fn waits_for_ci_with_the_shared_turn() -> FlowRegistry {
+        let mut registry = sharing(1);
+        hear(&mut registry, TurnStanding::Held);
+        let behind = widget_at(1, 'a', MergeStateStatus::Behind);
+        let effects = polled(&mut registry, 1, behind, 1200);
+        assert_eq!(effects, [FlowEffect::RunRebase { worktree: wt(1) }]);
+        registry.handle(
+            wt(1),
+            FlowEvent::RebaseFinished(RebaseOutcome::Clean { new_head: oid('b') }),
+            1210,
+        );
+        registry.handle(
+            wt(1),
+            FlowEvent::LeasePushFinished {
+                result: Ok(pushed(oid('b'))),
+                now_secs: 1220,
+            },
+            1220,
+        );
+        assert!(registry.get(wt(1)).unwrap().holds_turn());
+        assert_eq!(only_ask(&registry).claim, SharedClaim::Keep);
+        registry
+    }
+
+    #[test]
+    fn a_ship_that_loses_the_shared_turn_goes_back_in_line() {
+        for wait in [on_elo(), TurnWait::Asked] {
+            let mut registry = waits_for_ci_with_the_shared_turn();
+            let heard = hear(&mut registry, TurnStanding::Waits(wait));
+            assert_eq!(heard, TurnHeard::BackInLine);
+            assert!(registry.get(wt(1)).unwrap().phase().awaits_push());
+            assert_eq!(only_ask(&registry).claim, SharedClaim::Take);
+            let clean = widget_at(1, 'b', MergeStateStatus::Clean);
+            assert_eq!(polled(&mut registry, 1, clean.clone(), 1300), []);
+
+            hear(&mut registry, TurnStanding::Held);
+            let effects = polled(&mut registry, 1, clean, 1400);
+            assert_eq!(effects, [FlowEffect::RunRebase { worktree: wt(1) }]);
+        }
+    }
+
+    #[test]
+    fn a_renewal_that_does_not_arrive_leaves_ci_running_but_a_refused_merge_goes_back_in_line() {
+        let mut registry = waits_for_ci_with_the_shared_turn();
+        let unreached = TurnWait::Unreached("timed out".to_owned());
+        let heard = hear(&mut registry, TurnStanding::Waits(unreached.clone()));
+        assert_eq!(heard, TurnHeard::Changed);
+        assert!(registry.get(wt(1)).unwrap().holds_turn());
+
+        let clean = widget_at(1, 'b', MergeStateStatus::Clean);
+        let effects = polled(&mut registry, 1, clean, 1300);
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{effects:?}"
+        );
+        let lost = FlowEvent::LandingTurnLost(unreached);
+        assert_eq!(registry.handle(wt(1), lost, 1310), []);
+        assert!(registry.get(wt(1)).unwrap().phase().awaits_push());
+        assert!(detail_of(&registry, 1).ends_with("timed out"));
+        assert!(registry.awaits_turn_behind_another(wt(1)));
+    }
+
+    #[test]
+    fn a_push_refused_without_the_shared_turn_goes_in_line() {
+        let mut registry = FlowRegistry::default();
+        registry.share_turns_in(BTreeSet::from([shared_repo()]));
+        let mut spec = FlowSpec::default_spec();
+        spec.stages.retain(|stage| stage.kind == StageKind::Land);
+        registry
+            .start(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        let lost = FlowEvent::LandingTurnLost(TurnWait::Asked);
+        assert_eq!(registry.handle(wt(1), lost, 1000), []);
+        assert_eq!(registry.shared_asks(), []);
+        assert_eq!(registry.next_in_line_due(), [wt(1)]);
+
+        let behind = widget_at(1, 'a', MergeStateStatus::Behind);
+        assert_eq!(polled(&mut registry, 1, behind, 1100), []);
+        assert_eq!(only_ask(&registry).pull, widget(1));
+        assert_eq!(registry.next_in_line_due(), []);
+    }
+
+    #[test]
+    fn a_ship_that_pauses_fixes_ci_or_aborts_no_longer_asks_for_the_shared_turn() {
+        let mut paused = waits_for_ci_with_the_shared_turn();
+        paused.control(wt(1), FlowControl::Pause, 1300).unwrap();
+        assert_eq!(paused.shared_asks(), []);
+
+        let mut aborted = waits_for_ci_with_the_shared_turn();
+        aborted.control(wt(1), FlowControl::Abort, 1300).unwrap();
+        assert_eq!(aborted.shared_asks(), []);
+
+        let mut fixing = waits_for_ci_with_the_shared_turn();
+        let mut failed = widget_at(1, 'b', MergeStateStatus::Clean);
+        failed.checks = Some(Checks {
+            pending: 0,
+            failed: 1,
+            passed: 2,
+        });
+        let effects = polled(&mut fixing, 1, failed, 1300);
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::KeepChecks { .. }]),
+            "{effects:?}"
+        );
+        assert_eq!(fixing.shared_asks(), []);
+    }
+
+    #[test]
+    fn a_pull_request_moved_to_another_base_asks_for_that_bases_turn() {
+        let mut registry = waits_for_ci_with_the_shared_turn();
+        let mut moved = widget_at(1, 'b', MergeStateStatus::Clean);
+        moved.base_name = "release".to_owned();
+        moved.checks = Some(Checks {
+            pending: 1,
+            failed: 0,
+            passed: 0,
+        });
+        polled(&mut registry, 1, moved, 1300);
+        let ask = only_ask(&registry);
+        assert_eq!(
+            (ask.base.as_str(), ask.claim),
+            ("release", SharedClaim::Keep)
+        );
+        let earlier = SharedAsk {
+            base: "main".to_owned(),
+            ..ask
+        };
+        let heard = registry.hear_shared_turn(&earlier, TurnStanding::Held);
+        assert_eq!(heard, TurnHeard::Unchanged);
+        hear(&mut registry, TurnStanding::Waits(TurnWait::Asked));
+        assert_eq!(only_ask(&registry).claim, SharedClaim::Take);
+    }
+
+    #[test]
+    fn a_draft_with_the_shared_turn_is_rebased_and_pushed_before_it_is_marked_ready() {
+        let mut run = implemented_as_draft();
+        finish_step(&mut run, 21);
+        let mut registry = FlowRegistry::default();
+        registry.share_turns_in(BTreeSet::from([SharedRepository::of_page(&page())]));
+        run.place = 1;
+        registry.flows.insert(wt(2), run);
+        let reviewed = FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean));
+        let effects = registry.handle(wt(2), reviewed, 1100);
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::CloseStepView { .. }]),
+            "a draft waits in line without a push: {effects:?}"
+        );
+        assert!(registry.get(wt(2)).unwrap().phase().awaits_push());
+        let mut draft = green('a', MergeStateStatus::Draft);
+        draft.state = PrState::Draft;
+        assert_eq!(polled(&mut registry, 2, draft.clone(), 1200), []);
+
+        hear(&mut registry, TurnStanding::Held);
+        let effects = polled(&mut registry, 2, draft, 1300);
+        assert_eq!(effects, [FlowEffect::RunRebase { worktree: wt(2) }]);
+        let rebased = RebaseOutcome::Clean { new_head: oid('b') };
+        registry.handle(wt(2), FlowEvent::RebaseFinished(rebased), 1310);
+        let effects = registry.handle(
+            wt(2),
+            FlowEvent::LeasePushFinished {
+                result: Ok(pushed(oid('b'))),
+                now_secs: 1320,
+            },
+            1320,
+        );
+        assert_eq!(
+            effects,
+            [FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: Some(page()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_repository_that_shares_no_turn_asks_for_none() {
+        let mut registry = FlowRegistry::default();
+        registry.share_turns_in(BTreeSet::from([SharedRepository::parse(
+            "github.com/acme/other",
+        )
+        .unwrap()]));
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let clean = widget_at(1, 'a', MergeStateStatus::Clean);
+        let effects = polled(&mut registry, 1, clean, 1100);
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{effects:?}"
+        );
+        assert_eq!(registry.shared_asks(), []);
+        assert_eq!(registry.turn_need(wt(1)), TurnNeed::Unshared);
+    }
+
+    #[test]
+    fn a_batch_leader_that_loses_the_shared_turn_lets_its_riders_go() {
+        let mut registry = sharing(2);
+        for id in [1, 2] {
+            let behind = widget_at(id, 'a', MergeStateStatus::Behind);
+            assert_eq!(polled(&mut registry, id, behind, 1200), []);
+        }
+        hear(&mut registry, TurnStanding::Held);
+        let behind = widget_at(1, 'a', MergeStateStatus::Behind);
+        let effects = polled(&mut registry, 1, behind, 1300);
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::StackBatch { .. }]),
+            "{effects:?}"
+        );
+        assert!(registry.get(wt(2)).unwrap().phase().is_in_batch());
+        registry.handle(wt(1), FlowEvent::LandingTurnLost(on_elo()), 1310);
+        assert!(registry.get(wt(1)).unwrap().phase().awaits_push());
+        assert!(
+            registry
+                .get(wt(2))
+                .unwrap()
+                .phase()
+                .in_line_turn()
+                .is_some()
+        );
+        assert_eq!(only_ask(&registry).worktree, wt(1));
+    }
+
+    #[test]
+    fn a_rebased_ship_that_loses_the_shared_turn_before_push_keeps_its_expected_head() {
+        let mut registry = sharing(1);
+        hear(&mut registry, TurnStanding::Held);
+        let behind = widget_at(1, 'a', MergeStateStatus::Behind);
+        assert_eq!(
+            polled(&mut registry, 1, behind, 1200),
+            [FlowEffect::RunRebase { worktree: wt(1) }]
+        );
+        let push_effects = registry.handle(
+            wt(1),
+            FlowEvent::RebaseFinished(RebaseOutcome::Clean { new_head: oid('b') }),
+            1210,
+        );
+        assert_eq!(
+            push_effects,
+            [FlowEffect::PushForceWithLease {
+                worktree: wt(1),
+                expected_head: oid('b'),
+            }]
+        );
+
+        assert_eq!(
+            registry.handle(wt(1), FlowEvent::LandingTurnLost(on_elo()), 1215),
+            []
+        );
+        assert!(matches!(
+            registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingTurn {
+                resumes: RebaseResume::PushRebase { expected_head },
+                ..
+            }) if *expected_head == oid('b')
+        ));
+        assert_eq!(
+            detail_of(&registry, 1),
+            "waiting its turn to land: !12 on elo lands first"
+        );
+        assert_eq!(only_ask(&registry).claim, SharedClaim::Take);
+
+        hear(&mut registry, TurnStanding::Held);
+        let again = widget_at(1, 'a', MergeStateStatus::Behind);
+        assert_eq!(
+            polled(&mut registry, 1, again, 1300),
+            [FlowEffect::PushForceWithLease {
+                worktree: wt(1),
+                expected_head: oid('b'),
+            }]
+        );
+    }
+
+    #[test]
+    fn aborting_front_flow_clears_stale_shared_turn_detail_for_next_flow() {
+        let mut registry = sharing(2);
+        let mut second_release = widget_at(2, 'a', MergeStateStatus::Clean);
+        second_release.base_name = "release".to_owned();
+        assert_eq!(polled(&mut registry, 2, second_release, 1150), []);
+
+        hear(&mut registry, TurnStanding::Waits(on_elo()));
+        assert_eq!(
+            detail_of(&registry, 2),
+            "waiting its turn to land: !12 on elo lands first, then 1 more"
+        );
+
+        registry.control(wt(1), FlowControl::Abort, 1200).unwrap();
+        assert_eq!(
+            detail_of(&registry, 2),
+            "waiting its turn to land: next in line"
+        );
+        assert_eq!(only_ask(&registry).base, "release");
     }
 }

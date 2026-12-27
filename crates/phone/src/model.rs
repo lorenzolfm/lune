@@ -4,11 +4,11 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::flows::DependencySummary;
+use lune_domain::flows::{AskedDependency, DependencySummary, flow_lands};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
-use lune_protocol::github::ParsedPullRequests;
+use lune_protocol::github::{ParsedPullRequests, PullPage};
 use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
 use lune_protocol::project_colour;
@@ -52,6 +52,31 @@ pub struct TerminalKey {
     machine: String,
     id: NonZeroU32,
     made: Made,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PushEnvironment {
+    Sandbox,
+    Production,
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn terminal_key_from_parts(
+    machine: &str,
+    id: u32,
+    made_nanos: u64,
+) -> Option<Arc<TerminalKey>> {
+    let machine = machine.trim();
+    if machine.is_empty() {
+        return None;
+    }
+    let id = NonZeroU32::new(id)?;
+    Some(Arc::new(TerminalKey {
+        machine: machine.to_owned(),
+        id,
+        made: Made::from_nanos(made_nanos),
+    }))
 }
 
 #[uniffi::export]
@@ -431,10 +456,63 @@ pub struct Flow {
     pub land_after: Option<String>,
 }
 
+#[uniffi::export]
+impl Flow {
+    #[must_use]
+    pub fn lands(&self) -> bool {
+        flow_lands(&self.flow_name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum LandAfterTarget {
+    Worktree { id: u64 },
+    PrNumber { number: u32 },
+    PrUrl { url: String },
+}
+
+impl From<AskedDependency> for LandAfterTarget {
+    fn from(after: AskedDependency) -> LandAfterTarget {
+        match after {
+            AskedDependency::Worktree(id) => LandAfterTarget::Worktree { id: id.get() },
+            AskedDependency::PrNumber(number) => LandAfterTarget::PrNumber {
+                number: number.get(),
+            },
+            AskedDependency::Pr(page) => LandAfterTarget::PrUrl {
+                url: page.url().to_owned(),
+            },
+        }
+    }
+}
+
+impl TryFrom<LandAfterTarget> for AskedDependency {
+    type Error = String;
+
+    fn try_from(target: LandAfterTarget) -> Result<AskedDependency, String> {
+        match target {
+            LandAfterTarget::Worktree { id } => WorktreeId::of(id)
+                .map(AskedDependency::Worktree)
+                .ok_or_else(|| "worktree has id 0".to_owned()),
+            LandAfterTarget::PrNumber { number } => NonZeroU32::new(number)
+                .map(AskedDependency::PrNumber)
+                .ok_or_else(|| "a pull request number is positive".to_owned()),
+            LandAfterTarget::PrUrl { url } => PullPage::of_link(&url).map(AskedDependency::Pr),
+        }
+    }
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn land_after_typed(typed: &str) -> Option<LandAfterTarget> {
+    let after = AskedDependency::typed(typed)?.ok()?;
+    Some(after.into())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum LandHold {
     Unheld,
     Manual { reason: Option<String> },
+    LandAfter { target: LandAfterTarget },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -1230,7 +1308,11 @@ fn project_of(
         worktree.views = kept;
     };
     let holds = match &project.holds {
-        Some(project::Holds::Folder(worktree)) => {
+        Some(
+            project::Holds::Folder(worktree)
+            | project::Holds::Scratch(worktree)
+            | project::Holds::Visit(worktree),
+        ) => {
             let mut worktree = worktree_of(machine, worktree, checkouts, conflicts, noting);
             take_pinned(&mut worktree);
             if project_orchestrator.is_none()
@@ -4506,6 +4588,30 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_target_crosses_to_the_phone_and_back_as_the_same_dependency() {
+        let url = "https://github.com/lorenzolfm/lune/pull/42".to_owned();
+        let number = LandAfterTarget::PrNumber { number: 42 };
+        assert_eq!(land_after_typed(" #42 "), Some(number.clone()));
+        let page = LandAfterTarget::PrUrl { url };
+        for link in [
+            "https://github.com/lorenzolfm/lune/pull/42",
+            "http://www.github.com/lorenzolfm/lune/pull/42/files",
+            "github.com/lorenzolfm/lune/pull/42#issuecomment-9",
+        ] {
+            assert_eq!(land_after_typed(link), Some(page.clone()), "{link}");
+        }
+        for untold in ["", "#", "#0", "#+1", "wait", "https://example.com/pull/42"] {
+            assert_eq!(land_after_typed(untold), None, "{untold}");
+        }
+        for target in [number, page, LandAfterTarget::Worktree { id: 7 }] {
+            let asked = AskedDependency::try_from(target.clone()).unwrap();
+            assert_eq!(LandAfterTarget::from(asked), target);
+        }
+        assert!(AskedDependency::try_from(LandAfterTarget::Worktree { id: 0 }).is_err());
+        assert!(AskedDependency::try_from(LandAfterTarget::PrNumber { number: 0 }).is_err());
+    }
+
+    #[test]
     fn flow_of_normalizes_whitespace_only_detail_to_none() {
         let summary = api::FlowSummary {
             worktree: 5,
@@ -5042,5 +5148,15 @@ mod tests {
         let placements = Placements::empty("nixos");
         let far = TerminalKey::of("devbox", &key(7)).unwrap();
         let _ = placements.get(&far);
+    }
+
+    #[test]
+    fn terminal_key_from_parts_builds_valid_key_and_rejects_empty_or_zero_id() {
+        let built = terminal_key_from_parts(" devbox ", 7, 123_456).expect("valid terminal key");
+        assert_eq!(built.machine(), "devbox");
+        assert_eq!(built.id.get(), 7);
+        assert_eq!(built.made, Made::from_nanos(123_456));
+        assert!(terminal_key_from_parts("   ", 7, 123_456).is_none());
+        assert!(terminal_key_from_parts("devbox", 0, 123_456).is_none());
     }
 }

@@ -3,10 +3,23 @@ import SwiftUI
 
 struct StatusDot: View {
     let tint: Color
-    let status: String
+    let status: String?
+    @ScaledMetric(relativeTo: .subheadline) private var diameter: CGFloat = 9
+
+    init(tint: Color, status: String? = nil) {
+        if let status {
+            precondition(!status.isEmpty, "status dot label must not be empty")
+        }
+        self.tint = tint
+        self.status = status
+    }
 
     var body: some View {
-        Circle().fill(tint).frame(width: 9, height: 9).accessibilityLabel(status)
+        Circle()
+            .fill(tint)
+            .frame(width: diameter, height: diameter)
+            .accessibilityLabel(status ?? "")
+            .accessibilityHidden(status == nil)
     }
 }
 

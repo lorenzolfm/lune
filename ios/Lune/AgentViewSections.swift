@@ -22,8 +22,11 @@ struct AgentStatusHeader: View {
                 VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                     AdaptiveRowHeader {
                         HStack(spacing: Palette.Spacing.inline) {
-                            StatusDot(tint: agent.mark.tint, status: agent.mark.words)
-                                .accessibilityHidden(agent.mark.words == agent.status.words)
+                            StatusDot(
+                                tint: agent.mark.tint,
+                                status: agent.mark.words == agent.status.words
+                                    ? nil : agent.mark.words
+                            )
                             Text(agent.status.words)
                                 .font(Palette.Typography.rowSubtitle)
                                 .foregroundStyle(Palette.status(waits: agent.waits))
@@ -53,6 +56,33 @@ struct AgentStatusHeader: View {
     }
 }
 
+enum ScreenDisclosure {
+    case automatic
+    case expanded
+    case collapsed
+
+    func isExpanded(hasMessage: Bool) -> Bool {
+        switch self {
+        case .automatic: !hasMessage
+        case .expanded: true
+        case .collapsed: false
+        }
+    }
+}
+
+struct AgentScreenWrapToggle: View {
+    @Binding var isWrapped: Bool
+
+    var body: some View {
+        Toggle(isOn: $isWrapped) {
+            Text("Wrap")
+                .touchTarget()
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+    }
+}
+
 struct AgentScreenCard: View {
     let screen: String
     @Binding var isExpanded: Bool
@@ -63,9 +93,7 @@ struct AgentScreenCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Spacer()
-                    Toggle("Wrap", isOn: $wrapScreen)
-                        .toggleStyle(.button)
-                        .controlSize(.small)
+                    AgentScreenWrapToggle(isWrapped: $wrapScreen)
                 }
                 if wrapScreen {
                     Text(screen)
@@ -116,6 +144,26 @@ struct AgentMenuChoices: View {
                 .touchTarget()
             }
             .accessibilitySelected(isChosen)
+        }
+    }
+}
+
+struct AgentScreenPlaceholderView: View {
+    let placeholder: AgentScreenPlaceholder
+
+    var body: some View {
+        switch placeholder {
+        case .loading:
+            LabeledProgressView("Loading agent screen")
+        case .reaching(let machine):
+            LabeledProgressView("Reaching \(machine)…")
+        case .offline:
+            Section {
+                ContentUnavailableView(
+                    "Screen unavailable offline",
+                    systemImage: "wifi.exclamationmark",
+                    description: Text("The agent screen will load when this machine reconnects."))
+            }
         }
     }
 }

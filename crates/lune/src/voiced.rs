@@ -41,7 +41,7 @@ pub const VOICE: Result<Voiced, NoVoice> = Err(NoVoice);
 
 #[cfg(feature = "voice")]
 pub fn ears(_: Voiced, model: SpeechFile, echo: Echo) -> Ears {
-    Ears::new(model, echo)
+    Ears::new(model, echo, luned::log::say)
 }
 
 #[cfg(feature = "voice")]

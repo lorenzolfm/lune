@@ -165,7 +165,9 @@ fn open_worktree(owned: &Owned, dir: &Path) -> u64 {
     };
     let project = kept.projects.iter().find(|p| p.id == project_id).unwrap();
     match project.holds.as_ref().unwrap() {
-        api::project::Holds::Folder(wt) => wt.id,
+        api::project::Holds::Folder(wt)
+        | api::project::Holds::Scratch(wt)
+        | api::project::Holds::Visit(wt) => wt.id,
         api::project::Holds::Clone(_) => panic!("expected folder project"),
     }
 }
@@ -311,7 +313,11 @@ pub fn sleeping_terminal_in_host(owned: &Owned, view_id: u64) -> Option<terminal
     };
     for project in kept.projects {
         let worktrees = match project.holds {
-            Some(api::project::Holds::Folder(wt)) => vec![wt],
+            Some(
+                api::project::Holds::Folder(wt)
+                | api::project::Holds::Scratch(wt)
+                | api::project::Holds::Visit(wt),
+            ) => vec![wt],
             Some(api::project::Holds::Clone(clone)) => clone.worktrees,
             None => Vec::new(),
         };

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
@@ -170,7 +170,7 @@ impl Folders {
         let Some(root) = self.folder(harness) else {
             return Ok(None);
         };
-        let looked = lookup(harness, root, std::slice::from_ref(id));
+        let looked = lookup(harness, root, std::slice::from_ref(id), runs_in);
         let found = looked
             .path(id)
             .map_err(|why| io::Error::other(why.to_owned()))?
@@ -1159,7 +1159,7 @@ impl Reading {
                 .map(|(id, _)| id.clone())
                 .collect();
             let root = folders.folder(harness).filter(|_| !unnamed.is_empty());
-            let looked = root.map(|root| lookup(harness, root, &unnamed));
+            let looked = root.map(|root| lookup(harness, root, &unnamed, runs_in));
             for (id, located) in wanted {
                 let found = match located {
                     Located::Named(path) => Ok(Some(path)),
@@ -1226,7 +1226,7 @@ impl Holds {
 
 #[derive(Clone, Copy)]
 enum HarnessRun<'a> {
-    Claude,
+    Claude(&'a Cwd),
     Antigravity,
     Pi(Option<&'a TranscriptFile>),
     Codex,
@@ -1235,7 +1235,7 @@ enum HarnessRun<'a> {
 impl HarnessRun<'_> {
     const fn harness(&self) -> TranscriptHarness {
         match self {
-            HarnessRun::Claude => TranscriptHarness::Claude,
+            HarnessRun::Claude(_) => TranscriptHarness::Claude,
             HarnessRun::Antigravity => TranscriptHarness::Antigravity,
             HarnessRun::Pi(_) => TranscriptHarness::Pi,
             HarnessRun::Codex => TranscriptHarness::Codex,
@@ -1245,7 +1245,7 @@ impl HarnessRun<'_> {
 
 #[derive(Debug, Default)]
 struct Runs {
-    claude: bool,
+    claude: BTreeSet<Cwd>,
     antigravity: bool,
     pi: Holds,
     codex: bool,
@@ -1255,7 +1255,9 @@ impl Runs {
     fn run(&mut self, run: HarnessRun<'_>) {
         let reader = run.harness();
         match run {
-            HarnessRun::Claude => self.claude = true,
+            HarnessRun::Claude(cwd) => {
+                self.claude.insert(cwd.clone());
+            }
             HarnessRun::Antigravity => self.antigravity = true,
             HarnessRun::Pi(transcript) => self.pi.run(transcript),
             HarnessRun::Codex => self.codex = true,
@@ -1268,7 +1270,7 @@ impl Runs {
 
     fn runs_in(&self, harness: TranscriptHarness) -> bool {
         match harness {
-            TranscriptHarness::Claude => self.claude,
+            TranscriptHarness::Claude => !self.claude.is_empty(),
             TranscriptHarness::Antigravity => self.antigravity,
             TranscriptHarness::Pi => self.pi != Holds::NotRun,
             TranscriptHarness::Codex => self.codex,
@@ -1314,7 +1316,7 @@ impl RunsIn {
                 "only pi names its transcript"
             );
             let run = match reader {
-                TranscriptHarness::Claude => HarnessRun::Claude,
+                TranscriptHarness::Claude => HarnessRun::Claude(&agent.cwd),
                 TranscriptHarness::Antigravity => HarnessRun::Antigravity,
                 TranscriptHarness::Pi => HarnessRun::Pi(agent.transcript.as_ref()),
                 TranscriptHarness::Codex => HarnessRun::Codex,
@@ -1323,6 +1325,12 @@ impl RunsIn {
         }
         assert!(known.len() <= agents.len(), "at most one entry per agent");
         RunsIn { known }
+    }
+
+    #[must_use]
+    pub fn claude_cwds(&self, id: &SessionId) -> &BTreeSet<Cwd> {
+        const EMPTY: &BTreeSet<Cwd> = &BTreeSet::new();
+        self.known.get(id).map_or(EMPTY, |runs| &runs.claude)
     }
 
     #[must_use]
@@ -1391,16 +1399,43 @@ impl Lookup {
     }
 }
 
-fn lookup(harness: TranscriptHarness, root: &Folder, ids: &[SessionId]) -> Lookup {
+fn lookup(
+    harness: TranscriptHarness,
+    root: &Folder,
+    ids: &[SessionId],
+    runs_in: &RunsIn,
+) -> Lookup {
     match harness {
-        TranscriptHarness::Claude => {
-            let dirs = project_dirs(&root.join("projects"));
-            Lookup::each(ids, |id| found_in(&dirs, id))
-        }
+        TranscriptHarness::Claude => claude_sessions(root, ids, runs_in),
         TranscriptHarness::Antigravity => Lookup::each(ids, |id| agy_file(root, id)),
         TranscriptHarness::Pi => pi_sessions(root, ids, PI_ENTRIES_MAX),
         TranscriptHarness::Codex => codex_sessions(root, ids),
     }
+}
+
+fn claude_sessions(claude: &Folder, ids: &[SessionId], runs_in: &RunsIn) -> Lookup {
+    assert!(ids.len() <= IDS_MAX, "a claude lookup stays within IDS_MAX");
+    let projects = claude.join("projects");
+    let mut dirs = None;
+    let mut entries = HashMap::new();
+    for id in ids {
+        if entries.contains_key(id) {
+            continue;
+        }
+        let expected = runs_in
+            .claude_cwds(id)
+            .iter()
+            .find_map(|cwd| find_in_expected_dir(&projects, cwd, id));
+        let found = expected.or_else(|| {
+            let scanned = dirs.get_or_insert_with(|| project_dirs(&projects));
+            found_in(scanned, id)
+        });
+        if let Some(path) = found {
+            entries.insert(id.clone(), Ok(path));
+        }
+    }
+    assert!(entries.len() <= ids.len());
+    Lookup::Resolved(entries)
 }
 
 fn codex_sessions(codex: &Folder, ids: &[SessionId]) -> Lookup {
@@ -2315,6 +2350,338 @@ pub fn digest_end(end: &TranscriptEnd, steps_max: StepsMax) -> Digest {
     };
     assert!(digest.steps.len() <= steps_max.get());
     digest
+}
+
+pub const SUGGESTED_COMMANDS_MAX: usize = 20;
+const SUGGESTED_COMMAND_BYTES_MAX: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SuggestedCommand(String);
+
+impl SuggestedCommand {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lines: Vec<String> = raw
+            .lines()
+            .map(|line| {
+                let stripped = line
+                    .trim_start()
+                    .strip_prefix("$ ")
+                    .unwrap_or(line)
+                    .trim_end();
+                stripped
+                    .chars()
+                    .filter(|&ch| (!ch.is_control() || ch == '\t') && !is_bidi_control(ch))
+                    .collect::<String>()
+            })
+            .collect();
+        let start = lines.iter().position(|line| !line.trim().is_empty())?;
+        let end = lines
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .expect("non-empty line at start exists");
+        let joined = lines[start..=end].join("\n");
+        assert!(!joined.is_empty(), "trimmed non-empty line produces text");
+        if joined.len() > SUGGESTED_COMMAND_BYTES_MAX {
+            return None;
+        }
+        Some(Self(joined))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl Deref for SuggestedCommand {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SuggestedCommand {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SuggestedCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[must_use]
+pub fn suggested_commands(end: &TranscriptEnd) -> Vec<SuggestedCommand> {
+    let texts = recent_assistant_texts(end);
+    let parsed: Vec<ParsedAssistantText<'_>> = texts
+        .iter()
+        .map(|text| parse_assistant_text(text))
+        .collect();
+    let mut seen: HashSet<SuggestedCommand> = HashSet::new();
+    let mut commands = Vec::new();
+    for entry in &parsed {
+        for block in entry.shell_blocks.iter().rev() {
+            let Some(command) = SuggestedCommand::parse(block) else {
+                continue;
+            };
+            if seen.insert(command.clone()) {
+                commands.push(command);
+                if commands.len() == SUGGESTED_COMMANDS_MAX {
+                    assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
+                    return commands;
+                }
+            }
+        }
+    }
+    if !commands.is_empty() {
+        assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
+        return commands;
+    }
+    for entry in &parsed {
+        for line in entry.outside_lines.iter().rev() {
+            let Some(rest) = line.trim_start().strip_prefix("$ ") else {
+                continue;
+            };
+            let Some(command) = SuggestedCommand::parse(rest) else {
+                continue;
+            };
+            if seen.insert(command.clone()) {
+                commands.push(command);
+                if commands.len() == SUGGESTED_COMMANDS_MAX {
+                    break;
+                }
+            }
+        }
+        if commands.len() == SUGGESTED_COMMANDS_MAX {
+            break;
+        }
+    }
+    assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
+    commands
+}
+
+fn recent_assistant_texts(end: &TranscriptEnd) -> Vec<String> {
+    let mut texts = Vec::new();
+    match end {
+        TranscriptEnd::Claude(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true) || record["type"] != "assistant" {
+                    continue;
+                }
+                for block in record["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                {
+                    if block["type"] != "text" {
+                        continue;
+                    }
+                    if let Some(text) = block["text"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        texts.push(text.to_owned());
+                    }
+                }
+            }
+        }
+        TranscriptEnd::Codex(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true) {
+                    continue;
+                }
+                match codex_record(&record) {
+                    Some(CodexRecord::AssistantTexts(items)) => {
+                        for item in items.into_iter().rev() {
+                            texts.push(item.as_str().to_owned());
+                        }
+                    }
+                    Some(CodexRecord::TaskComplete {
+                        last_message: Some(last),
+                    }) => {
+                        texts.push(last.as_str().to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TranscriptEnd::Pi(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true) || record["type"] != "message" {
+                    continue;
+                }
+                let message = &record["message"];
+                if message["role"] != "assistant" {
+                    continue;
+                }
+                for block in message["content"].as_array().into_iter().flatten().rev() {
+                    if block["type"] != "text" {
+                        continue;
+                    }
+                    if let Some(text) = block["text"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        texts.push(text.to_owned());
+                    }
+                }
+            }
+        }
+        TranscriptEnd::Antigravity(lines) => {
+            for line in lines.as_str().lines().rev() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if record["isSidechain"].as_bool() == Some(true)
+                    || record["type"] != "PLANNER_RESPONSE"
+                {
+                    continue;
+                }
+                if let Some(text) = record["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    texts.push(text.to_owned());
+                }
+            }
+        }
+    }
+    texts
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceMarker {
+    Backtick,
+    Tilde,
+}
+
+impl FenceMarker {
+    const fn ch(self) -> char {
+        match self {
+            Self::Backtick => '`',
+            Self::Tilde => '~',
+        }
+    }
+}
+
+enum OpenFence<'a> {
+    Shell {
+        marker: FenceMarker,
+        min_count: usize,
+        body: Vec<&'a str>,
+    },
+    Other {
+        marker: FenceMarker,
+        min_count: usize,
+    },
+}
+
+struct ParsedAssistantText<'a> {
+    shell_blocks: Vec<String>,
+    outside_lines: Vec<&'a str>,
+}
+
+fn parse_assistant_text(text: &str) -> ParsedAssistantText<'_> {
+    let mut shell_blocks = Vec::new();
+    let mut outside_lines = Vec::new();
+    let mut open: Option<OpenFence<'_>> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        match &mut open {
+            Some(OpenFence::Shell {
+                marker,
+                min_count,
+                body,
+            }) => {
+                if is_closing_fence(trimmed, *marker, *min_count) {
+                    shell_blocks.push(body.join("\n"));
+                    open = None;
+                } else {
+                    body.push(line);
+                }
+            }
+            Some(OpenFence::Other { marker, min_count }) => {
+                if is_closing_fence(trimmed, *marker, *min_count) {
+                    open = None;
+                }
+            }
+            None => {
+                if let Some((marker, min_count, info)) = opening_fence(trimmed) {
+                    open = Some(if is_shell_fence_info(info) {
+                        OpenFence::Shell {
+                            marker,
+                            min_count,
+                            body: Vec::new(),
+                        }
+                    } else {
+                        OpenFence::Other { marker, min_count }
+                    });
+                } else {
+                    outside_lines.push(line);
+                }
+            }
+        }
+    }
+    ParsedAssistantText {
+        shell_blocks,
+        outside_lines,
+    }
+}
+
+fn opening_fence(trimmed: &str) -> Option<(FenceMarker, usize, &str)> {
+    let marker = match trimmed.chars().next()? {
+        '`' => FenceMarker::Backtick,
+        '~' => FenceMarker::Tilde,
+        _ => return None,
+    };
+    let ch = marker.ch();
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    if marker == FenceMarker::Backtick && info.contains('`') {
+        return None;
+    }
+    Some((marker, count, info))
+}
+
+fn is_closing_fence(trimmed: &str, marker: FenceMarker, min_count: usize) -> bool {
+    let ch = marker.ch();
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    count >= min_count && trimmed[count..].trim().is_empty()
+}
+
+fn is_shell_fence_info(info: &str) -> bool {
+    let tag = info.split_whitespace().next().unwrap_or("");
+    tag.is_empty()
+        || matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "sh" | "bash" | "zsh" | "shell" | "fish" | "console" | "shellsession" | "bash-session"
+        )
+}
+
+const fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4966,5 +5333,426 @@ mod tests {
             &mut codex_overflow
         ));
         assert_eq!(codex_overflow.len(), 1);
+    }
+
+    #[test]
+    fn runs_in_records_and_deduplicates_claude_cwds() {
+        let id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let pi_id = SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let unknown = SessionId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+        let first_cwd = Cwd::parse("/work/alpha").unwrap();
+        let second_cwd = Cwd::parse("/work/beta").unwrap();
+
+        let mut first = agent(&id, Harness::ClaudeCode, None);
+        first.cwd = first_cwd.clone();
+        let mut duplicate = agent(&id, Harness::ClaudeCode, None);
+        duplicate.cwd = first_cwd.clone();
+        let mut second = agent(&id, Harness::ClaudeCode, None);
+        second.cwd = second_cwd.clone();
+        let pi = agent(&pi_id, Harness::Pi, None);
+
+        let runs_in = RunsIn::of(&[first.clone(), duplicate.clone(), second.clone(), pi.clone()]);
+        let reversed = RunsIn::of(&[second, duplicate, first, pi]);
+        let expected_cwds = BTreeSet::from([first_cwd.clone(), second_cwd.clone()]);
+        assert_eq!(runs_in.claude_cwds(&id), &expected_cwds);
+        assert_eq!(
+            runs_in.claude_cwds(&id).iter().cloned().collect::<Vec<_>>(),
+            vec![first_cwd.clone(), second_cwd.clone()]
+        );
+        assert_eq!(
+            reversed
+                .claude_cwds(&id)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![first_cwd, second_cwd]
+        );
+        assert!(runs_in.claude_cwds(&pi_id).is_empty());
+        assert!(runs_in.claude_cwds(&unknown).is_empty());
+    }
+
+    #[test]
+    fn claude_lookup_prefers_canonical_cwd_independent_of_agent_order() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let projects = claude.join("projects");
+        let id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let alpha_cwd = Cwd::parse("/work/alpha").unwrap();
+        let beta_cwd = Cwd::parse("/work/beta").unwrap();
+
+        let alpha_dir = projects.join(claude_project_dir_name(&alpha_cwd));
+        let beta_dir = projects.join(claude_project_dir_name(&beta_cwd));
+        fs::create_dir_all(&alpha_dir).unwrap();
+        fs::create_dir_all(&beta_dir).unwrap();
+
+        let alpha_path = alpha_dir.join(format!("{}.jsonl", id.as_str()));
+        let beta_path = beta_dir.join(format!("{}.jsonl", id.as_str()));
+        fs::write(&alpha_path, "{}\n").unwrap();
+        fs::write(&beta_path, "{}\n").unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            ..Folders::default()
+        };
+        let mut alpha = agent(&id, Harness::ClaudeCode, None);
+        alpha.cwd = alpha_cwd;
+        let mut beta = agent(&id, Harness::ClaudeCode, None);
+        beta.cwd = beta_cwd;
+
+        for agents in [[alpha.clone(), beta.clone()], [beta, alpha]] {
+            let runs_in = RunsIn::of(&agents);
+            assert_eq!(
+                folders
+                    .find(TranscriptHarness::Claude, &id, &runs_in)
+                    .unwrap(),
+                Some(alpha_path.clone())
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_lookup_probes_expected_dir_without_scanning_projects() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let projects = claude.join("projects");
+        let id_a = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let id_b = SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let cwd_a = Cwd::parse("/work/repo-a").unwrap();
+        let cwd_b_miss = Cwd::parse("/work/repo-b-old").unwrap();
+        let cwd_b_hit = Cwd::parse("/work/repo-b-new").unwrap();
+
+        let dir_a = projects.join(claude_project_dir_name(&cwd_a));
+        let dir_b = projects.join(claude_project_dir_name(&cwd_b_hit));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let line_a = json!({"type": "user", "message": {"role": "user", "content": "from a"}});
+        let line_b = json!({"type": "user", "message": {"role": "user", "content": "from b"}});
+        let path_a = dir_a.join(format!("{}.jsonl", id_a.as_str()));
+        let path_b = dir_b.join(format!("{}.jsonl", id_b.as_str()));
+        fs::write(&path_a, format!("{line_a}\n")).unwrap();
+        fs::write(&path_b, format!("{line_b}\n")).unwrap();
+
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            ..Folders::default()
+        };
+        let mut agent_a = agent(&id_a, Harness::ClaudeCode, None);
+        agent_a.cwd = cwd_a;
+        let mut agent_b_miss = agent(&id_b, Harness::ClaudeCode, None);
+        agent_b_miss.cwd = cwd_b_miss;
+        let mut agent_b_hit = agent(&id_b, Harness::ClaudeCode, None);
+        agent_b_hit.cwd = cwd_b_hit;
+        let runs_in = RunsIn::of(&[agent_a, agent_b_miss, agent_b_hit]);
+
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &id_a, &runs_in)
+                .unwrap(),
+            Some(path_a)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &id_b, &runs_in)
+                .unwrap(),
+            Some(path_b)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &id_a, &RunsIn::default())
+                .unwrap(),
+            None
+        );
+
+        let ends = Reading::new(vec![id_a.clone(), id_b.clone()], 4096)
+            .unwrap()
+            .ends(&folders, &runs_in);
+        assert_eq!(
+            ends.get(&id_a),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(line_a.to_string()).unwrap()
+            )))
+        );
+        assert_eq!(
+            ends.get(&id_b),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(line_b.to_string()).unwrap()
+            )))
+        );
+
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn claude_lookup_falls_back_to_project_scan_on_cwd_miss_and_mixed_batches() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let projects = claude.join("projects");
+
+        let hit_id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let moved_id = SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let historical_id = SessionId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+        let missing_id = SessionId::parse("44444444-4444-4444-8444-444444444444").unwrap();
+
+        let hit_cwd = Cwd::parse("/work/hit").unwrap();
+        let moved_actual_cwd = Cwd::parse("/work/moved-origin").unwrap();
+        let moved_running_cwd = Cwd::parse("/work/moved-resumed").unwrap();
+        let historical_cwd = Cwd::parse("/work/historical").unwrap();
+
+        let hit_dir = projects.join(claude_project_dir_name(&hit_cwd));
+        let moved_dir = projects.join(claude_project_dir_name(&moved_actual_cwd));
+        let historical_dir = projects.join(claude_project_dir_name(&historical_cwd));
+        fs::create_dir_all(&hit_dir).unwrap();
+        fs::create_dir_all(&moved_dir).unwrap();
+        fs::create_dir_all(&historical_dir).unwrap();
+
+        let hit_line = json!({"type": "user", "message": {"role": "user", "content": "hit"}});
+        let moved_line = json!({"type": "user", "message": {"role": "user", "content": "moved"}});
+        let historical_line =
+            json!({"type": "user", "message": {"role": "user", "content": "historical"}});
+
+        let hit_path = hit_dir.join(format!("{}.jsonl", hit_id.as_str()));
+        let moved_path = moved_dir.join(format!("{}.jsonl", moved_id.as_str()));
+        let historical_path = historical_dir.join(format!("{}.jsonl", historical_id.as_str()));
+        fs::write(&hit_path, format!("{hit_line}\n")).unwrap();
+        fs::write(&moved_path, format!("{moved_line}\n")).unwrap();
+        fs::write(&historical_path, format!("{historical_line}\n")).unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            ..Folders::default()
+        };
+        let mut hit_agent = agent(&hit_id, Harness::ClaudeCode, None);
+        hit_agent.cwd = hit_cwd;
+        let mut moved_agent = agent(&moved_id, Harness::ClaudeCode, None);
+        moved_agent.cwd = moved_running_cwd;
+        let runs_in = RunsIn::of(&[hit_agent, moved_agent]);
+
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &hit_id, &runs_in)
+                .unwrap(),
+            Some(hit_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &moved_id, &runs_in)
+                .unwrap(),
+            Some(moved_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &historical_id, &runs_in)
+                .unwrap(),
+            Some(historical_path.clone())
+        );
+        assert_eq!(
+            folders
+                .find(
+                    TranscriptHarness::Claude,
+                    &historical_id,
+                    &RunsIn::default()
+                )
+                .unwrap(),
+            Some(historical_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Claude, &missing_id, &runs_in)
+                .unwrap(),
+            None
+        );
+
+        let ends = Reading::new(
+            vec![
+                hit_id.clone(),
+                moved_id.clone(),
+                historical_id.clone(),
+                missing_id.clone(),
+            ],
+            4096,
+        )
+        .unwrap()
+        .ends(&folders, &runs_in);
+        assert_eq!(ends.len(), 3);
+        assert_eq!(
+            ends.get(&hit_id),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(hit_line.to_string()).unwrap()
+            )))
+        );
+        assert_eq!(
+            ends.get(&moved_id),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(moved_line.to_string()).unwrap()
+            )))
+        );
+        assert_eq!(
+            ends.get(&historical_id),
+            Some(&Ok(TranscriptEnd::Claude(
+                TailLines::new(historical_line.to_string()).unwrap()
+            )))
+        );
+        assert!(!ends.contains_key(&missing_id));
+    }
+
+    fn claude_assistant_line(text: &str) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "text", "text": text }
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    fn suggested_strings(end: &TranscriptEnd) -> Vec<String> {
+        suggested_commands(end)
+            .into_iter()
+            .map(SuggestedCommand::into_string)
+            .collect()
+    }
+
+    #[test]
+    fn suggested_commands_extracts_fenced_shell_blocks_newest_first_and_deduplicates() {
+        let older = claude_assistant_line(
+            "Try this:\n```bash\n$ cargo fmt --all\n```\nAnd ignore Rust:\n```rust\nfn main() {}\n```\nOr:\n```\ngit status\n```",
+        );
+        let newer = claude_assistant_line(
+            "Now run:\n```sh\n$ cargo test -p lune \\\n  --lib\n```\nRepeat:\n```zsh\ncargo fmt --all\n```",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{older}\n{newer}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "cargo fmt --all".to_owned(),
+                "cargo test -p lune \\\n  --lib".to_owned(),
+                "git status".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_supports_console_fish_shell_and_strips_prompts() {
+        let msg = claude_assistant_line(
+            "```console\n$ git fetch origin\n$ git rebase origin/main\n```\n```fish\nset -gx RUST_LOG debug\n```\n```shell\necho ok\n```",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "echo ok".to_owned(),
+                "set -gx RUST_LOG debug".to_owned(),
+                "git fetch origin\ngit rebase origin/main".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_falls_back_to_standalone_dollar_lines() {
+        let msg = claude_assistant_line(
+            "Run these commands:\n$ cargo check\nThen run:\n  $ cargo test --workspace\nDone.",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "cargo test --workspace".to_owned(),
+                "cargo check".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_fallback_ignores_dollar_lines_inside_non_shell_fences() {
+        let msg = claude_assistant_line(
+            "Example:\n```rust\nlet sample = \"\n$ rm -rf /tmp/fake\n\";\n```\nReal:\n$ cargo check\n",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(suggested_strings(&end), vec!["cargo check".to_owned()]);
+    }
+
+    #[test]
+    fn suggested_commands_handles_codex_pi_antigravity_and_empty_transcripts() {
+        let codex_line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "```sh\ncargo clippy\n```" }
+                ]
+            }
+        })
+        .to_string();
+        let codex_sidechain = serde_json::json!({
+            "type": "response_item",
+            "isSidechain": true,
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "```sh\necho sidechain\n```" }
+                ]
+            }
+        })
+        .to_string();
+        let codex = TranscriptEnd::Codex(
+            TailLines::new(format!("{codex_line}\n{codex_sidechain}\n")).unwrap(),
+        );
+        assert_eq!(suggested_strings(&codex), vec!["cargo clippy".to_owned()]);
+
+        let pi_line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "```bash\nnix flake check\n```" }
+                ]
+            }
+        })
+        .to_string();
+        let pi = TranscriptEnd::Pi(TailLines::new(format!("{pi_line}\n")).unwrap());
+        assert_eq!(suggested_strings(&pi), vec!["nix flake check".to_owned()]);
+
+        let agy_line = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "content": "Run:\n$ ls -la\n"
+        })
+        .to_string();
+        let agy = TranscriptEnd::Antigravity(TailLines::new(format!("{agy_line}\n")).unwrap());
+        assert_eq!(suggested_strings(&agy), vec!["ls -la".to_owned()]);
+
+        let empty = TranscriptEnd::Claude(TailLines::new(String::new()).unwrap());
+        assert_eq!(suggested_strings(&empty), Vec::<String>::new());
+    }
+
+    #[test]
+    fn suggested_commands_sanitizes_control_and_bidi_characters_and_caps_count() {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for idx in 0..(SUGGESTED_COMMANDS_MAX + 5) {
+            let _ = writeln!(text, "```sh\necho \x07\u{202E}item-{idx}\n```");
+        }
+        let line = claude_assistant_line(&text);
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{line}\n")).unwrap());
+        let commands = suggested_commands(&end);
+        assert_eq!(commands.len(), SUGGESTED_COMMANDS_MAX);
+        assert_eq!(
+            commands[0].as_str(),
+            format!("echo item-{}", SUGGESTED_COMMANDS_MAX + 4)
+        );
+        assert!(commands.iter().all(|cmd| {
+            !cmd.chars()
+                .any(|ch| (ch.is_control() && ch != '\n' && ch != '\t') || is_bidi_control(ch))
+        }));
     }
 }

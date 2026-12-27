@@ -5,6 +5,12 @@ extension Luned {
         indexed?.agent(at: terminal)
     }
 
+    func projects(on machine: String) -> [Project] {
+        guard case .kept(let projects)? = model?.machines.first(where: { $0.name == machine })?.held
+        else { return [] }
+        return projects
+    }
+
     func project(at seat: ProjectSeat) -> Project? {
         projects(on: seat.machine).first { $0.tag.id == seat.project }
     }

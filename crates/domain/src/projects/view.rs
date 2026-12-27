@@ -593,6 +593,23 @@ pub struct Prompted {
 }
 
 impl Prompted {
+    pub fn new(
+        harness: Harness,
+        words: String,
+        launch_options: LaunchOptions,
+    ) -> Result<Prompted, String> {
+        if words.trim().is_empty() {
+            return Err("an agent is asked for with no words".to_owned());
+        }
+        let argv = Argv::launch(harness, &launch_options, Some(words.clone()))?;
+        Ok(Prompted {
+            harness,
+            words,
+            launch_options,
+            argv,
+        })
+    }
+
     pub fn of_api(
         api::Prompted {
             harness,
@@ -601,17 +618,8 @@ impl Prompted {
         }: api::Prompted,
     ) -> Result<Prompted, String> {
         let harness = Harness::said(Some(harness))?;
-        if words.trim().is_empty() {
-            return Err("an agent is asked for with no words".to_owned());
-        }
         let launch_options = LaunchOptions::of_api(launch_options)?;
-        let argv = Argv::launch(harness, &launch_options, Some(words.clone()))?;
-        Ok(Prompted {
-            harness,
-            words,
-            launch_options,
-            argv,
-        })
+        Prompted::new(harness, words, launch_options)
     }
 
     pub fn with_defaults(&self, defaults: &LaunchOptions) -> Result<Prompted, String> {

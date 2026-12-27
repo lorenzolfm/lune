@@ -2500,6 +2500,16 @@ impl Known {
                 let given = self.branch(dir).unwrap_or_else(|| dir.last());
                 api::project::Holds::Folder(worktree(dir.clone(), given, own.as_ref()))
             }
+            Holds::Scratch(own) => {
+                let dir = project.dir();
+                let given = project.name().as_str();
+                api::project::Holds::Scratch(worktree(dir.clone(), given, own.as_ref()))
+            }
+            Holds::Visit(own) => {
+                let dir = project.dir();
+                let given = dir.last();
+                api::project::Holds::Visit(worktree(dir.clone(), given, own.as_ref()))
+            }
             Holds::Clone(rows) => {
                 let listing = self.listing(project.dir(), |listed| {
                     let opened: BTreeSet<&Subfolder> = rows.iter().map(|(it, _)| it).collect();
@@ -3355,34 +3365,45 @@ enum AgentChange {
 
 fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
     let named = agent_named(agent);
-    let (kind, said, detail) = match change {
+    let (kind, said, detail, reason) = match change {
         AgentChange::Waits(waits) => {
-            let detail = match waits {
-                BlockedReason::Permission => "a permission prompt",
-                BlockedReason::Question => "an answer",
-                BlockedReason::Auth => "a sign-in",
-                BlockedReason::Dialog => "a dialog",
-                BlockedReason::Other(_) | BlockedReason::Unspecified => "you",
+            let (detail, reason) = match waits {
+                BlockedReason::Permission => ("a permission prompt", "permission"),
+                BlockedReason::Question => ("an answer", "question"),
+                BlockedReason::Auth => ("a sign-in", "auth"),
+                BlockedReason::Dialog => ("a dialog", "dialog"),
+                BlockedReason::Other(_) | BlockedReason::Unspecified => ("you", "wants"),
             };
             (
                 Kind::AgentWaiting,
                 format!("waits on {detail}"),
                 Some(detail),
+                Some(reason),
             )
         }
         AgentChange::StopsWaiting => (
             Kind::AgentStoppedWaiting,
             "no longer waits".to_owned(),
             None,
+            None,
         ),
-        AgentChange::Ends => (Kind::AgentEnded, "ended".to_owned(), None),
+        AgentChange::Ends => (Kind::AgentEnded, "ended".to_owned(), None, None),
     };
     let line = format!("agent pid {} in {} {said}", agent.pid, agent.cwd);
-    let noted = Noted::of(kind).agent(&named).worktree(&agent.cwd);
-    let noted = match detail {
-        Some(detail) => noted.detail(detail),
-        None => noted,
-    };
+    let mut noted = Noted::of(kind).agent(&named).worktree(&agent.cwd);
+    if let Some(detail) = detail {
+        noted = noted.detail(detail);
+    }
+    if let Some(reason) = reason {
+        noted = noted.reason(reason);
+    }
+    if let Some(terminal) = agent.terminal.as_ref()
+        && let Some(id) = std::num::NonZeroU32::new(terminal.id)
+        && let Some(made_at) = terminal.made_at
+        && let Ok(made) = lune_protocol::made::Made::read(made_at)
+    {
+        noted = noted.terminal(id, made);
+    }
     (line, noted)
 }
 

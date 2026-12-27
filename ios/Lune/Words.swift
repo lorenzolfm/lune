@@ -28,8 +28,80 @@ enum AgentScreenReading: Equatable {
     }
 }
 
+enum AgentScreenPlaceholder: Equatable {
+    case loading
+    case reaching(machine: String)
+    case offline
+}
+
+enum AgentScreen<Content> {
+    case empty
+    case loaded(Content)
+    case failed(String, cached: Content?)
+
+    var content: Content? {
+        switch self {
+        case .empty: nil
+        case .loaded(let content): content
+        case .failed(_, let cached): cached
+        }
+    }
+
+    var hasContent: Bool {
+        content != nil
+    }
+
+    var error: String? {
+        if case .failed(let why, _) = self { why } else { nil }
+    }
+
+    var disconnected: Self {
+        content.map(Self.loaded) ?? .empty
+    }
+
+    mutating func beginLoad() {
+        self = disconnected
+    }
+
+    mutating func finishLoad(_ content: Content) {
+        self = .loaded(content)
+    }
+
+    @discardableResult
+    mutating func failLoad(_ why: String, availability: AgentAvailability) -> Bool {
+        guard availability.isReached else {
+            self = disconnected
+            return false
+        }
+        self = .failed(why, cached: content)
+        return true
+    }
+
+    func visibleError(for availability: AgentAvailability) -> String? {
+        guard availability.isReached else { return nil }
+        return error
+    }
+
+    func placeholder(for availability: AgentAvailability) -> AgentScreenPlaceholder? {
+        guard content == nil else { return nil }
+        switch availability {
+        case .exited:
+            return nil
+        case .reached:
+            return error == nil ? .loading : nil
+        case .reaching(let request):
+            return .reaching(machine: request.identity.machine)
+        case .offline:
+            return .offline
+        }
+    }
+}
+
+extension AgentScreen: Equatable where Content: Equatable {}
+
 enum AgentAvailability: Equatable {
     case exited
+    case reaching(AgentScreenRequest)
     case offline(AgentScreenRequest)
     case reached(AgentScreenRequest, route: At)
 
@@ -46,10 +118,13 @@ enum AgentAvailability: Equatable {
         precondition(
             agent.machine == machine.name,
             "agent and machine must belong to the same host")
-        if machine.reached.isReached {
+        switch machine.reached {
+        case .reached:
             assert(!machine.at.via.isEmpty, "reached route host must not be empty")
             self = .reached(request, route: machine.at)
-        } else {
+        case .reaching:
+            self = .reaching(request)
+        case .unreached:
             self = .offline(request)
         }
     }
@@ -57,7 +132,8 @@ enum AgentAvailability: Equatable {
     var agentID: AgentID? {
         switch self {
         case .exited: nil
-        case .offline(let request), .reached(let request, _): request.identity
+        case .reaching(let request), .offline(let request), .reached(let request, _):
+            request.identity
         }
     }
 
@@ -73,14 +149,25 @@ enum AgentAvailability: Equatable {
         isReached
     }
 
+    func composerAccess(busy: Bool) -> ComposerAccess {
+        guard !busy else { return .locked }
+        switch self {
+        case .exited: return .locked
+        case .reaching, .offline: return .draftOnly
+        case .reached: return .full
+        }
+    }
+
     var showsWaitingContent: Bool {
         hasAgent
     }
 
-    var staleFooter: String? {
+    func staleFooter(hasScreen: Bool) -> String? {
         switch self {
-        case .offline:
-            "Agent status and screen may be out of date until this machine reconnects."
+        case .reaching, .offline:
+            hasScreen
+                ? "Agent status and screen may be out of date until this machine reconnects."
+                : "Agent status may be out of date until this machine reconnects."
         case .exited, .reached:
             nil
         }

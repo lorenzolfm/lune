@@ -23,6 +23,9 @@ service Daemon {
   rpc ListGithubRepositories(ListGithubRepositoriesRequest) returns (stream ListGithubRepositoriesResponse);
   rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
   rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
+  rpc ListScratch(ListScratchRequest) returns (ListScratchResponse);
+  rpc StartScratch(StartScratchRequest) returns (StartScratchResponse);
+  rpc PromoteScratch(PromoteScratchRequest) returns (stream PromoteScratchResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc ListWorktreeFiles(ListWorktreeFilesRequest) returns (ListWorktreeFilesResponse);
   rpc ReadWorktreeFile(ReadWorktreeFileRequest) returns (ReadWorktreeFileResponse);
@@ -116,6 +119,8 @@ service Daemon {
   rpc GitPush(GitPushRequest) returns (stream GitPushResponse);
   rpc CreatePullRequest(CreatePullRequestRequest) returns (stream CreatePullRequestResponse);
   rpc DraftSourceControl(DraftSourceControlRequest) returns (stream DraftSourceControlResponse);
+  rpc RegisterPushDevice(RegisterPushDeviceRequest) returns (RegisterPushDeviceResponse);
+  rpc UnregisterPushDevice(UnregisterPushDeviceRequest) returns (UnregisterPushDeviceResponse);
 }
 
 message On {
@@ -236,6 +241,42 @@ message NewProjectRequest {
 }
 
 message NewProjectResponse {
+  uint64 worktree = 1;
+}
+
+message ListScratchRequest {
+  On on = 1;
+}
+
+message ListScratchResponse {
+  repeated ScratchFolder folders = 1;
+
+  message ScratchFolder {
+    string path = 1;
+    string name = 2;
+    google.protobuf.Timestamp modified_at = 3;
+  }
+}
+
+message StartScratchRequest {
+  On on = 1;
+  string prompt = 2;
+  Opens opens = 3;
+}
+
+message StartScratchResponse {
+  uint64 worktree = 1;
+  string dir = 2;
+}
+
+message PromoteScratchRequest {
+  On on = 1;
+  string dir = 2;
+  string name = 3;
+  Opens opens = 4;
+}
+
+message PromoteScratchResponse {
   uint64 worktree = 1;
 }
 
@@ -1062,6 +1103,8 @@ message Project {
   oneof holds {
     Worktree folder = 5;
     Clone clone = 6;
+    Worktree scratch = 7;
+    Worktree visit = 8;
   }
 
   message Clone {
@@ -1235,6 +1278,9 @@ message ChangeProjectsRequest {
     WakeView wake_view = 21;
     ReorderTerminals reorder_terminals = 22;
     RenameByKey rename_by_key = 23;
+    MoveView move_view = 24;
+    OpenVisit open_visit = 25;
+    OpenScratch open_scratch = 26;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1344,6 +1390,22 @@ message ChangeProjectsRequest {
 
   message WakeView {
     fixed64 view = 1;
+  }
+
+  message MoveView {
+    fixed64 view = 1;
+    fixed64 worktree = 2;
+  }
+
+  message OpenVisit {
+    string dir = 1;
+    Opens opens = 2;
+  }
+
+  message OpenScratch {
+    string dir = 1;
+    optional string name = 2;
+    Opens opens = 3;
   }
 }
 
@@ -3468,3 +3530,23 @@ message QuickPromptCommand {
   string prompt = 1;
   optional Harness harness = 2;
 }
+
+enum PushEnvironment {
+  PUSH_ENVIRONMENT_UNSPECIFIED = 0;
+  PUSH_ENVIRONMENT_SANDBOX = 1;
+  PUSH_ENVIRONMENT_PRODUCTION = 2;
+}
+
+message RegisterPushDeviceRequest {
+  string token = 1;
+  PushEnvironment environment = 2;
+  string bundle_id = 3;
+}
+
+message RegisterPushDeviceResponse {}
+
+message UnregisterPushDeviceRequest {
+  string token = 1;
+}
+
+message UnregisterPushDeviceResponse {}

@@ -74,6 +74,18 @@ struct NewAgentLaunchChoices {
         effortLevels = LunePhone.effortLevels(harness: harness)
     }
 
+    var launchOptions: LaunchOptions? {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedModel.isEmpty && effort.isEmpty && permissionMode == nil {
+            return nil
+        }
+        return LaunchOptions(
+            model: trimmedModel.isEmpty ? nil : trimmedModel,
+            effort: effort.isEmpty ? nil : effort,
+            permissionMode: permissionMode
+        )
+    }
+
     private func notice() -> String? {
         permissionMode.flatMap { LunePhone.permissionNotice(harness: harness, mode: $0) }
     }
@@ -104,20 +116,28 @@ struct NewAgentLaunchState: Equatable {
         self.isLanded = isLanded
     }
 
+    var composerAccess: ComposerAccess {
+        guard !isLanded, !isLocked else { return .locked }
+        switch reach {
+        case .reached: return .full
+        case .reaching, .offline: return .draftOnly
+        }
+    }
+
     var ready: Bool {
-        !isLanded && reach == .reached && hasBranch
+        composerAccess.canSend && hasBranch
     }
 
     var canStart: Bool {
-        ready && !isLocked && hasPrompt
+        ready && hasPrompt
     }
 
     var canDictate: Bool {
-        !isLanded && !isLocked && reach == .reached
+        composerAccess.canDictate
     }
 
     var bottomBarHint: String? {
-        guard !isLanded, !isLocked else { return nil }
+        guard composerAccess != .locked else { return nil }
         switch reach {
         case .reached: return missingFieldHint
         case .reaching: return "Reaching \(machine)…"
@@ -135,6 +155,34 @@ struct NewAgentLaunchState: Equatable {
             return "Enter or dictate a prompt to start."
         case (true, true):
             return nil
+        }
+    }
+}
+
+enum NewAgentDismissGuard: Equatable {
+    case clean
+    case draft
+    case launching
+    case landed
+
+    init(_ launch: NewAgentLaunchState, choices: NewAgentLaunchChoices, isDictating: Bool) {
+        if launch.isLanded {
+            self = .landed
+        } else if launch.isLocked {
+            self = .launching
+        } else if launch.hasBranch || launch.hasPrompt || choices.launchOptions != nil
+            || isDictating
+        {
+            self = .draft
+        } else {
+            self = .clean
+        }
+    }
+
+    var blocksInteractiveDismiss: Bool {
+        switch self {
+        case .clean, .landed: false
+        case .draft, .launching: true
         }
     }
 }

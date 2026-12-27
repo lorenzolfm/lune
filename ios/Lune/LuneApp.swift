@@ -4,7 +4,9 @@ import UIKit
 
 @main
 struct LuneApp: App {
+    @UIApplicationDelegateAdaptor(LuneAppDelegate.self) private var appDelegate
     @State private var luned = Luned()
+    @State private var pushRouter = PushRouter()
     @State private var sensory = SensoryBus()
     @State private var announcements = AnnouncementBus()
     @Environment(\.scenePhase) private var phase
@@ -27,12 +29,24 @@ struct LuneApp: App {
                 }
             }
             .environment(luned)
+            .environment(pushRouter)
             .environment(sensory)
             .environment(announcements)
             .background(SensoryBusHost(bus: sensory))
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
             .symbolRenderingMode(.monochrome)
+            .onAppear {
+                pushRouter.setResolver { [luned] deepLink in
+                    luned.resolveTerminal(for: deepLink)
+                }
+                appDelegate.attach(luned: luned, pushRouter: pushRouter)
+            }
+            .onChange(of: luned.hasModel) { _, ready in
+                if ready {
+                    _ = pushRouter.consumePendingIfReady(hasModel: true)
+                }
+            }
         }
         .onChange(of: phase, initial: true) { _, now in
             if now == .active {
@@ -46,26 +60,38 @@ struct LuneApp: App {
 
 private struct MainTabs: View {
     @Environment(Luned.self) private var luned
+    @Environment(PushRouter.self) private var pushRouter
     @State private var asking = false
     @State private var machines = false
     @State private var chats = ChatHistory()
 
     var body: some View {
-        TabView {
-            Tab("Inbox", systemImage: "tray") {
-                root("Inbox") { InboxTab() }
+        @Bindable var router = pushRouter
+        TabView(selection: $router.selectedTab) {
+            Tab("Inbox", systemImage: "tray", value: MainTab.inbox) {
+                inboxRoot("Inbox", path: $router.inboxPath) { InboxTab() }
             }
             .badge(luned.waitingBadgeCount)
-            Tab("Work", systemImage: "folder") {
+            Tab("Work", systemImage: "folder", value: MainTab.work) {
                 root("Work") { TreeTab() }
             }
-            Tab("Flows", systemImage: "arrow.triangle.branch") {
+            Tab("Flows", systemImage: "arrow.triangle.branch", value: MainTab.flows) {
                 root("Flows") { FlowsTab() }
             }
             .badge(luned.flowsBadgeCount)
-            Tab("Usage", systemImage: "chart.bar") {
+            Tab("Usage", systemImage: "chart.bar", value: MainTab.usage) {
                 root("Usage") { UsageTab() }
             }
+        }
+        .onAppear {
+            _ = pushRouter.consumePendingIfReady(hasModel: luned.hasModel)
+        }
+        .onChange(of: pushRouter.pendingDeepLink) { _, _ in
+            _ = pushRouter.consumePendingIfReady(hasModel: luned.hasModel)
+        }
+        .onChange(of: pushRouter.routeSequence) { _, _ in
+            asking = false
+            machines = false
         }
         .sheet(isPresented: $asking) {
             AskSheet(asking: $asking, chats: $chats)
@@ -79,6 +105,28 @@ private struct MainTabs: View {
                         }
                     }
             }
+        }
+    }
+
+    private func inboxRoot<Content: View>(
+        _ title: String,
+        path: Binding<NavigationPath>,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        NavigationStack(path: path) {
+            content()
+                .navigationTitle(title)
+                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
+                .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
+                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Machines", systemImage: "desktopcomputer") { machines = true }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Ask", systemImage: "square.and.pencil") { asking = true }
+                    }
+                }
         }
     }
 

@@ -26,13 +26,13 @@ use crossterm::event::{
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
 use lune_diff::viewer::{CommentBatch, CommentBuffer};
-use lune_domain::agent::FlowHarness;
+use lune_domain::agent::{FlowHarness, LaunchOptions};
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
 use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    self, Argv, Arranged, Dir, Name, Opens, ProjectId, ViewId, WorktreeId,
+    self, Argv, Arranged, Dir, Name, Opens, ProjectId, Prompted, ViewId, WorktreeId,
 };
 use lune_domain::rows;
 use lune_protocol::copy::{
@@ -65,6 +65,7 @@ use luned::review_post::{
 };
 use luned::sayings::STALE;
 use luned::tasks::AbortOnDrop;
+use luned::transcripts::{self, Reading, SessionId, SuggestedCommand, TAILS_BYTES};
 use luned::work;
 use luned::{Destination, Direction, Growth, Towards};
 use ratatui::backend::CrosstermBackend;
@@ -253,8 +254,9 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
+#[cfg(test)]
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
-
+#[cfg(test)]
 const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
@@ -321,6 +323,11 @@ pub enum Event {
         on: Machine,
         started: Result<(WorktreeId, ViewId), String>,
     },
+    WelcomeLoaded {
+        on: Machine,
+        repositories: Option<Vec<luned::repositories::Repository>>,
+        scratch: Option<Vec<luned::repositories::scratch::ScratchFolder>>,
+    },
     Unclosed {
         on: Machine,
         act: Act,
@@ -386,6 +393,10 @@ pub enum Event {
         menu: MenuId,
         printed: Result<Printed, String>,
     },
+    SuggestedCommands {
+        number: SuggestedCommandsId,
+        commands: Result<Vec<SuggestedCommand>, String>,
+    },
     Checks {
         menu: MenuId,
         checks: Result<checks::Failing, String>,
@@ -414,6 +425,10 @@ pub enum Event {
     Landed {
         on: Machine,
         landed: Result<Vec<Landed>, String>,
+    },
+    InboxEnded {
+        on: Machine,
+        ended: Result<Vec<crate::inbox::EndedEvent>, String>,
     },
     AutomationDetailLoaded {
         target: dashboard::AutomationTarget,
@@ -976,6 +991,7 @@ enum InsertTarget {
     Terminal(LockedView),
     AwaitingOrUnlaid,
     Home(home::Key),
+    Welcome,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1200,12 +1216,19 @@ mod pane {
         Insert(InsertTarget),
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WelcomeSide {
+        Sidebar,
+        Normal,
+        Insert,
+    }
+
     #[expect(
         clippy::large_enum_variant,
         reason = "lune holds one right side, shown at a time"
     )]
     enum Inner {
-        SidebarOnly,
+        SidebarOnly(WelcomeSide),
         Split { right: Right, side: SplitSide },
     }
 
@@ -1213,16 +1236,18 @@ mod pane {
 
     impl Pane {
         pub(super) fn sidebar_only() -> Pane {
-            Pane(Inner::SidebarOnly)
+            Pane(Inner::SidebarOnly(WelcomeSide::Sidebar))
         }
 
         pub(super) fn is_sidebar_only(&self) -> bool {
-            matches!(self.0, Inner::SidebarOnly)
+            matches!(self.0, Inner::SidebarOnly(_))
         }
 
         pub(super) fn side(&self) -> SplitSide {
             match &self.0 {
-                Inner::SidebarOnly => SplitSide::Sidebar(SidebarSide::Pinned),
+                Inner::SidebarOnly(WelcomeSide::Sidebar) => SplitSide::Sidebar(SidebarSide::Pinned),
+                Inner::SidebarOnly(WelcomeSide::Normal) => SplitSide::Session(ViewMode::Normal),
+                Inner::SidebarOnly(WelcomeSide::Insert) => SplitSide::Session(ViewMode::Insert),
                 Inner::Split { side, .. } => *side,
             }
         }
@@ -1243,27 +1268,32 @@ mod pane {
 
         pub(super) fn right(&self) -> Option<&Right> {
             match &self.0 {
-                Inner::SidebarOnly => None,
+                Inner::SidebarOnly(_) => None,
                 Inner::Split { right, .. } => Some(right),
             }
         }
 
         pub(super) fn insert_target(&self) -> Option<InsertTarget> {
-            self.right().and_then(Right::insert_target)
+            match &self.0 {
+                Inner::SidebarOnly(_) => Some(InsertTarget::Welcome),
+                Inner::Split { right, .. } => right.insert_target(),
+            }
         }
 
         pub(super) fn focus_state(&self) -> PaneFocus {
             match &self.0 {
-                Inner::SidebarOnly
+                Inner::SidebarOnly(WelcomeSide::Sidebar)
                 | Inner::Split {
                     side: SplitSide::Sidebar(_),
                     ..
                 } => PaneFocus::Sidebar,
-                Inner::Split {
+                Inner::SidebarOnly(WelcomeSide::Normal)
+                | Inner::Split {
                     side:
                         SplitSide::Session(ViewMode::Normal) | SplitSide::Collapsed(ViewMode::Normal),
                     ..
                 } => PaneFocus::Normal,
+                Inner::SidebarOnly(WelcomeSide::Insert) => PaneFocus::Insert(InsertTarget::Welcome),
                 Inner::Split {
                     right,
                     side:
@@ -1278,7 +1308,22 @@ mod pane {
 
         pub(super) fn set_side(&mut self, next: SplitSide) -> SplitSide {
             match &mut self.0 {
-                Inner::SidebarOnly => SplitSide::Sidebar(SidebarSide::Pinned),
+                Inner::SidebarOnly(side) => match next {
+                    SplitSide::Sidebar(_) => {
+                        *side = WelcomeSide::Sidebar;
+                        SplitSide::Sidebar(SidebarSide::Pinned)
+                    }
+                    SplitSide::Session(ViewMode::Normal)
+                    | SplitSide::Collapsed(ViewMode::Normal) => {
+                        *side = WelcomeSide::Normal;
+                        SplitSide::Session(ViewMode::Normal)
+                    }
+                    SplitSide::Session(ViewMode::Insert)
+                    | SplitSide::Collapsed(ViewMode::Insert) => {
+                        *side = WelcomeSide::Insert;
+                        SplitSide::Session(ViewMode::Insert)
+                    }
+                },
                 Inner::Split { right, side } => {
                     *side = next.normalize_for_insert(right.insert_target().is_some());
                     *side
@@ -1291,14 +1336,14 @@ mod pane {
                 .side()
                 .normalize_for_insert(next.insert_target().is_some());
             match std::mem::replace(&mut self.0, Inner::Split { right: next, side }) {
-                Inner::SidebarOnly => None,
+                Inner::SidebarOnly(_) => None,
                 Inner::Split { right, .. } => Some(right),
             }
         }
 
         pub(super) fn drop_right(&mut self) -> Option<Right> {
-            match std::mem::replace(&mut self.0, Inner::SidebarOnly) {
-                Inner::SidebarOnly => None,
+            match std::mem::replace(&mut self.0, Inner::SidebarOnly(WelcomeSide::Sidebar)) {
+                Inner::SidebarOnly(_) => None,
                 Inner::Split { right, .. } => Some(right),
             }
         }
@@ -1339,7 +1384,7 @@ mod pane {
                     right: Right::Worktree(viewed),
                     ..
                 } => Some(viewed),
-                Inner::SidebarOnly
+                Inner::SidebarOnly(_)
                 | Inner::Split {
                     right: Right::Home(_) | Right::Making(_),
                     ..
@@ -1359,6 +1404,7 @@ mod pane {
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
                         | Over::CommentTargets(_)
+                        | Over::SuggestedCommands(_)
                         | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
@@ -1381,6 +1427,7 @@ mod pane {
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
                         | Over::CommentTargets(_)
+                        | Over::SuggestedCommands(_)
                         | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
@@ -1406,6 +1453,7 @@ enum Over {
     ReviewPost(ReviewPost),
     PastReviews(PastReviewsPicker),
     CommentTargets(CommentTargetPicker),
+    SuggestedCommands(SuggestedCommandPicker),
     QuitConfirm(QuitConfirm),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
@@ -1427,6 +1475,68 @@ struct CommentTargetPicker {
     batch: CommentBatch,
     cursor: usize,
     scroll: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuggestedCommandsId(NonZeroU64);
+
+impl SuggestedCommandsId {
+    fn next(previous: Option<Self>) -> Self {
+        let value = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev
+                .0
+                .checked_add(1)
+                .expect("suggested commands id does not wrap"),
+        };
+        Self(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SuggestedCommandsFlight {
+    #[default]
+    Unused,
+    Idle(SuggestedCommandsId),
+    Pending(SuggestedCommandsId),
+}
+
+impl SuggestedCommandsFlight {
+    fn start(&mut self) -> SuggestedCommandsId {
+        let previous = match *self {
+            Self::Unused => None,
+            Self::Idle(id) | Self::Pending(id) => Some(id),
+        };
+        let next = SuggestedCommandsId::next(previous);
+        *self = Self::Pending(next);
+        next
+    }
+
+    fn take(&mut self, id: SuggestedCommandsId) -> bool {
+        match *self {
+            Self::Pending(pending) if pending == id => {
+                *self = Self::Idle(id);
+                true
+            }
+            Self::Unused | Self::Idle(_) | Self::Pending(_) => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SuggestedCommandPicker {
+    first: SuggestedCommand,
+    second: SuggestedCommand,
+    rest: Vec<SuggestedCommand>,
+    cursor: usize,
+    scroll: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SuggestedCommandOutcome {
+    Continue,
+    Cancel,
+    Copy(SuggestedCommand),
 }
 
 enum CommentTargetOutcome {
@@ -1507,33 +1617,35 @@ enum QuitConfirmOutcome {
 }
 
 impl QuitConfirm {
-    fn key(key: &KeyEvent) -> QuitConfirmOutcome {
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+    fn key(key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> QuitConfirmOutcome {
+        if key.kind != KeyEventKind::Press {
             return QuitConfirmOutcome::Continue;
         }
-        match key.code {
-            KeyCode::Char('y') => QuitConfirmOutcome::Confirm,
-            KeyCode::Char('n' | 'q') | KeyCode::Esc => QuitConfirmOutcome::Cancel,
+        match menu::PaneKey::of(key, shortcuts) {
+            menu::PaneKey::Ctrl('y') | menu::PaneKey::Shortcut('y') => QuitConfirmOutcome::Confirm,
+            menu::PaneKey::Shortcut('n' | 'q') | menu::PaneKey::Bare(KeyCode::Esc) => {
+                QuitConfirmOutcome::Cancel
+            }
             _ => QuitConfirmOutcome::Continue,
         }
     }
 
-    fn draw(&self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+    fn draw(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
         let box_room = brief::BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 4 {
             return None;
         }
+        let yes = menu::pane_hint('y', shortcuts).unwrap_or(menu::Hint::Ctrl('y'));
         let keys = [
             Line::default(),
-            menu::keys_line(
-                inner,
-                &[
-                    (menu::Hint::Char('y'), "Quit anyway"),
-                    (menu::Hint::Esc, "Cancel"),
-                ],
-            ),
+            menu::keys_line(inner, &[(yes, "Quit anyway"), (menu::Hint::Esc, "Cancel")]),
         ];
         let mut lines = warning_lines(self.risk.warning(), inner, room - keys.len());
         lines.extend(keys);
@@ -1570,42 +1682,36 @@ impl CommentTargetPicker {
         }
     }
 
-    fn key(&mut self, key: &KeyEvent) -> CommentTargetOutcome {
+    fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> CommentTargetOutcome {
         if key.kind == KeyEventKind::Release {
             return CommentTargetOutcome::Continue;
         }
-        let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
         let len = self.targets.len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if bare => CommentTargetOutcome::Cancel,
-            KeyCode::Char('j') | KeyCode::Down if bare => {
+        match menu::PaneKey::of(key, shortcuts) {
+            menu::PaneKey::Bare(KeyCode::Esc) | menu::PaneKey::Shortcut('q') => {
+                CommentTargetOutcome::Cancel
+            }
+            menu::PaneKey::Shortcut('j') | menu::PaneKey::Bare(KeyCode::Down) => {
                 if self.cursor + 1 < len {
                     self.cursor += 1;
                 }
                 CommentTargetOutcome::Continue
             }
-            KeyCode::Char('k') | KeyCode::Up if bare => {
+            menu::PaneKey::Shortcut('k') | menu::PaneKey::Bare(KeyCode::Up) => {
                 self.cursor = self.cursor.saturating_sub(1);
                 CommentTargetOutcome::Continue
             }
-            KeyCode::Char('g') | KeyCode::Home if bare => {
+            menu::PaneKey::Shortcut('g') | menu::PaneKey::Bare(KeyCode::Home) => {
                 self.cursor = 0;
                 CommentTargetOutcome::Continue
             }
-            KeyCode::Char('G') if shift || bare => {
+            menu::PaneKey::Shortcut('G') | menu::PaneKey::Bare(KeyCode::End) => {
                 if len > 0 {
                     self.cursor = len - 1;
                 }
                 CommentTargetOutcome::Continue
             }
-            KeyCode::End if bare => {
-                if len > 0 {
-                    self.cursor = len - 1;
-                }
-                CommentTargetOutcome::Continue
-            }
-            KeyCode::Enter if bare => {
+            menu::PaneKey::Bare(KeyCode::Enter) => {
                 let Some(target) = self.targets.get(self.cursor).cloned() else {
                     return CommentTargetOutcome::Cancel;
                 };
@@ -1705,6 +1811,157 @@ impl CommentTargetPicker {
         };
         crate::cursor::navigation_at(buffer, content_area, active_row)
     }
+}
+
+impl SuggestedCommandPicker {
+    fn new(first: SuggestedCommand, second: SuggestedCommand, rest: Vec<SuggestedCommand>) -> Self {
+        Self {
+            first,
+            second,
+            rest,
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        2 + self.rest.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SuggestedCommand> {
+        [&self.first, &self.second]
+            .into_iter()
+            .chain(self.rest.iter())
+    }
+
+    fn selected(&self) -> &SuggestedCommand {
+        match self.cursor {
+            0 => &self.first,
+            1 => &self.second,
+            other => &self.rest[other - 2],
+        }
+    }
+
+    fn key(&mut self, key: &KeyEvent) -> SuggestedCommandOutcome {
+        if key.kind == KeyEventKind::Release {
+            return SuggestedCommandOutcome::Continue;
+        }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let len = self.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if bare => SuggestedCommandOutcome::Cancel,
+            KeyCode::Char('j') | KeyCode::Down if bare => {
+                if self.cursor + 1 < len {
+                    self.cursor += 1;
+                }
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Char('k') | KeyCode::Up if bare => {
+                self.cursor = self.cursor.saturating_sub(1);
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Char('g') | KeyCode::Home if bare => {
+                self.cursor = 0;
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Char('G') if shift || bare => {
+                self.cursor = len - 1;
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::End if bare => {
+                self.cursor = len - 1;
+                SuggestedCommandOutcome::Continue
+            }
+            KeyCode::Enter | KeyCode::Char('y') if bare => {
+                SuggestedCommandOutcome::Copy(self.selected().clone())
+            }
+            _ => SuggestedCommandOutcome::Continue,
+        }
+    }
+
+    fn draw(&mut self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = brief::BoxRoom::of(area)?;
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 5 {
+            return None;
+        }
+        let footer = [
+            Line::default(),
+            menu::keys_line(
+                inner,
+                &[
+                    (menu::Hint::Enter, "Copy"),
+                    (menu::Hint::Char('y'), "Copy"),
+                    (menu::Hint::Esc, "Cancel"),
+                ],
+            ),
+        ];
+        assert!(footer.len() < room);
+        let body_room = room - footer.len();
+        let count = self.len();
+        self.cursor = self.cursor.min(count - 1);
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + body_room {
+            self.scroll = self.cursor + 1 - body_room;
+        }
+        let max_scroll = count.saturating_sub(body_room);
+        self.scroll = self.scroll.min(max_scroll);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (idx, command) in self.iter().enumerate().skip(self.scroll).take(body_room) {
+            let active = idx == self.cursor;
+            let state = moonlight::SelectionState::focused_if(active);
+            let style = Style::new()
+                .fg(if active {
+                    moonlight::CYAN
+                } else {
+                    moonlight::INK
+                })
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            let preview = suggested_command_preview(command, inner.saturating_sub(2));
+            let line = Line::from(vec![Span::styled(format!(" {preview}"), style)]);
+            lines.push(moonlight::selection_line(line, state, state.box_ground()));
+        }
+        lines.extend(footer);
+        let right = format!("{count} commands");
+        let box_area = box_room.draw(buffer, "Copy suggested command", &right, &lines);
+        let content_area = crate::cursor::box_content(box_area);
+        let active_row = self.cursor.saturating_sub(self.scroll);
+        crate::cursor::navigation_at(buffer, content_area, active_row)
+    }
+}
+
+fn sanitize_preview_line(line: &str) -> String {
+    line.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn suggested_command_preview(command: &SuggestedCommand, room: usize) -> String {
+    let mut lines = command.as_str().lines();
+    let first = sanitize_preview_line(lines.next().unwrap_or(""));
+    let extra = lines.count();
+    if extra == 0 {
+        return sidebar::cut(&first, room);
+    }
+    let noun = if extra == 1 { "line" } else { "lines" };
+    let suffix = format!(" (+{extra} {noun})");
+    let suffix_width = crate::sweep::cells(&suffix);
+    if let Some(head_room) = room.checked_sub(suffix_width)
+        && head_room > 0
+    {
+        let head = sidebar::cut(&first, head_room);
+        return format!("{head}{suffix}");
+    }
+    sidebar::cut(&format!("{first}{suffix}"), room)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3022,6 +3279,25 @@ enum MakeWorktree {
         on: Machine,
         folder: worktrees::Folder,
     },
+    Visit {
+        on: Machine,
+        folder: worktrees::Folder,
+    },
+    StartScratch {
+        on: Machine,
+        prompt: String,
+        opens: Opens,
+    },
+    OpenScratch {
+        on: Machine,
+        dir: Dir,
+    },
+    PromoteScratch {
+        on: Machine,
+        dir: Dir,
+        folder: NewFolder,
+        opens: Opens,
+    },
     ToResume {
         on: Machine,
         folder: Dir,
@@ -3071,6 +3347,10 @@ impl MakeWorktree {
             MakeWorktree::Branch { .. }
             | MakeWorktree::Add { .. }
             | MakeWorktree::At { .. }
+            | MakeWorktree::Visit { .. }
+            | MakeWorktree::StartScratch { .. }
+            | MakeWorktree::OpenScratch { .. }
+            | MakeWorktree::PromoteScratch { .. }
             | MakeWorktree::ToResume { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
@@ -3220,6 +3500,11 @@ enum Effect {
         worktree: WorktreeId,
         path: RelativePath,
     },
+    SuggestedCommands {
+        number: SuggestedCommandsId,
+        on: Machine,
+        session: SessionId,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -3282,6 +3567,11 @@ enum Effect {
         on: Machine,
         view: ViewId,
     },
+    MoveView {
+        on: Machine,
+        view: ViewId,
+        worktree: WorktreeId,
+    },
     StartOrchestrator {
         on: Machine,
         target: Target,
@@ -3319,6 +3609,9 @@ enum Effect {
         on: Machine,
     },
     ListLanded {
+        on: Machine,
+    },
+    ListInboxEnded {
         on: Machine,
     },
     RemoveOvernightOrder {
@@ -3689,6 +3982,7 @@ fn wall_secs(wall: SystemTime) -> i128 {
 
 pub struct App {
     pane: Pane,
+    welcome: crate::welcome::Launcher,
     window_move: WindowMove,
     locked: LockedViews,
     homes: home::Homes,
@@ -3726,6 +4020,7 @@ pub struct App {
     cached_flow_board: Option<CachedFlowBoard>,
     board_tab: Option<BoardTab>,
     landed: LandedToday,
+    inbox_ended: BTreeMap<Machine, OvernightListing>,
     here_name: String,
     pointer: Option<Position>,
     clip_pending: Option<Clip>,
@@ -3744,6 +4039,7 @@ pub struct App {
     review_posts: Option<ReviewPostId>,
     unfiled: issue::Kept,
     pickers: u64,
+    suggested_commands: SuggestedCommandsFlight,
     inputs: u64,
     dictations: Option<NonZeroU64>,
     image: images::Going,
@@ -4394,6 +4690,7 @@ impl Runner {
             let effects = app.take_effects();
             if effects.is_empty() {
                 self.drop_closed_search(app);
+                self.load_welcome_if_needed(app);
                 return Ok(());
             }
             for effect in effects {
@@ -4405,6 +4702,17 @@ impl Runner {
             "running app effects settles within {EFFECTS_PASSES_MAX} passes"
         );
         Ok(())
+    }
+
+    fn load_welcome_if_needed(&mut self, app: &mut App) {
+        if app.pane.right().is_some() || !app.welcome.needs_load() {
+            return;
+        }
+        app.welcome.mark_loading();
+        self.perform_load_welcome(app, Machine::Local);
+        for remote in app.configured_remotes.iter().cloned().collect::<Vec<_>>() {
+            self.perform_load_welcome(app, Machine::Remote(remote));
+        }
     }
 
     fn drop_closed_search(&mut self, app: &App) {
@@ -5221,6 +5529,52 @@ impl Runner {
                     });
                 }));
             }
+            Effect::SuggestedCommands {
+                number,
+                on,
+                session,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::SuggestedCommands {
+                                number,
+                                commands: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::SuggestedCommands {
+                                number,
+                                commands: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let reading = Reading::new(vec![session.clone()], TAILS_BYTES)
+                        .expect("one full tail fits");
+                    let commands = match brief::read(&luned, &on, &reading) {
+                        Ok(mut ends) => match ends.remove(&session) {
+                            Some(Ok(end)) => Ok(transcripts::suggested_commands(&end)),
+                            Some(Err(why)) => Err(why),
+                            None => Ok(Vec::new()),
+                        },
+                        Err(why) => Err(why),
+                    };
+                    events.deliver(Event::SuggestedCommands { number, commands });
+                }));
+            }
             Effect::Picker { number, ask } => {
                 if matches!(ask, picker::Ask::Sessions { .. }) {
                     self.sessions = None;
@@ -5319,6 +5673,9 @@ impl Runner {
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
+            Effect::MoveView { on, view, worktree } => {
+                self.perform_move_view(app, on, view, worktree, now);
+            }
             Effect::StartOrchestrator { on, target } => {
                 self.perform_start_orchestrator(app, on, target, now);
             }
@@ -5582,6 +5939,26 @@ impl Runner {
                         let response =
                             Luned::at(luned, on, reach::ANSWER)?.journal(since, kinds)?;
                         Ok(landed_of_api(&response))
+                    },
+                );
+            }
+            Effect::ListInboxEnded { on } => {
+                let since = now
+                    .system
+                    .checked_sub(sections::DONE_FOR)
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let wall = now.system;
+                self.ask_overnight(
+                    app,
+                    now,
+                    on,
+                    ActionKind::ListInboxEnded,
+                    |on, ended| Event::InboxEnded { on, ended },
+                    move |luned, on| {
+                        let kinds = vec![crate::inbox::ENDED_KIND.to_owned()];
+                        let response =
+                            Luned::at(luned, on, reach::ANSWER)?.journal(since, kinds)?;
+                        Ok(crate::inbox::ended_of_api(&response, wall))
                     },
                 );
             }
@@ -6130,6 +6507,39 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
+                MakeWorktree::Visit { on, folder } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::open_visit(&luned, &on, &folder)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::StartScratch { on, prompt, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "scratch");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::start_scratch(&luned, &on, &prompt, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::OpenScratch { on, dir } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "scratch");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::open_scratch(&luned, &on, &dir)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::PromoteScratch {
+                    on,
+                    dir,
+                    folder,
+                    opens,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::promote_scratch(&luned, &on, &dir, &folder, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
                 MakeWorktree::ToResume { on, folder, argv } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
@@ -6484,6 +6894,44 @@ impl Runner {
         }));
     }
 
+    fn perform_move_view(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        view: ViewId,
+        worktree: WorktreeId,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("move view: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("move view: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let result = doubted(MOVE_PANICKED, || {
+                worktrees::move_view(&luned, &on, view, worktree)
+            });
+            if let Err(unchanged) = result {
+                let note = Said::new(format!(
+                    "move view: {}",
+                    unchanged.said("could not move view", "the view may have moved")
+                ))
+                .expect("a move view failure says why");
+                events.deliver(Event::Notice(Level::Error, note));
+            }
+        }));
+    }
+
     fn perform_start_orchestrator(
         &mut self,
         app: &mut App,
@@ -6515,6 +6963,35 @@ impl Runner {
                 Ok((worktree, view))
             });
             events.deliver(Event::OrchestratorStarted { on, started });
+        }));
+    }
+
+    fn perform_load_welcome(&mut self, app: &mut App, on: Machine) {
+        let Ok(luned) = self.luned().map(Path::to_owned) else {
+            app.welcome.invalidate();
+            return;
+        };
+        let Ok(slot) = jobs::try_slot() else {
+            app.welcome.invalidate();
+            return;
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let mut repositories = None;
+            let mut scratch = None;
+            if let Ok(mut client) = Luned::at(&luned, &on, reach::ANSWER) {
+                if let Ok(found) = client.repositories() {
+                    repositories = Some(found.repositories);
+                }
+                if let Ok(folders) = client.scratch_folders() {
+                    scratch = Some(folders);
+                }
+            }
+            events.deliver(Event::WelcomeLoaded {
+                on,
+                repositories,
+                scratch,
+            });
         }));
     }
 
@@ -6708,6 +7185,7 @@ impl App {
         let echo = voiced::Echo::default();
         App {
             pane,
+            welcome: crate::welcome::Launcher::new(),
             window_move: WindowMove::Idle,
             locked: LockedViews::default(),
             homes: home::Homes::default(),
@@ -6745,6 +7223,7 @@ impl App {
             cached_flow_board: None,
             board_tab: None,
             landed: LandedToday::default(),
+            inbox_ended: BTreeMap::new(),
             here_name: machines::local_name(),
             pointer: None,
             clip_pending: None,
@@ -6763,6 +7242,7 @@ impl App {
             review_posts: None,
             unfiled: issue::Kept::default(),
             pickers: 0,
+            suggested_commands: SuggestedCommandsFlight::default(),
             inputs: 0,
             dictations: None,
             image: images::Going::default(),
@@ -7139,6 +7619,13 @@ impl App {
                 },
                 now,
             ),
+            Effect::SuggestedCommands { number, .. } => self.apply_at(
+                Event::SuggestedCommands {
+                    number,
+                    commands: Err(why),
+                },
+                now,
+            ),
             Effect::Checks { menu, .. } => self.apply_at(
                 Event::Checks {
                     menu,
@@ -7294,6 +7781,9 @@ impl App {
             Effect::WakeView { .. } => {
                 self.notice_at(Level::Error, format!("wake: {why}"), now);
             }
+            Effect::MoveView { .. } => {
+                self.notice_at(Level::Error, format!("move view: {why}"), now);
+            }
             Effect::StartOrchestrator { .. } => {
                 self.notice_at(Level::Error, unstarted(&why), now);
             }
@@ -7357,6 +7847,15 @@ impl App {
             Effect::ListLanded { on } => {
                 let landed = Err(why);
                 self.apply_at(Event::Landed { on, landed }, now);
+            }
+            Effect::ListInboxEnded { on } => {
+                if let Some(listing) = self.inbox_ended.get_mut(&on)
+                    && listing.answer == OvernightAnswer::Outdated
+                {
+                    listing.answer = OvernightAnswer::Awaited;
+                }
+                let ended = Err(why);
+                self.apply_at(Event::InboxEnded { on, ended }, now);
             }
             Effect::ListOvernightQueue { on } => {
                 if let Some(listing) = self.overnight_listings.get_mut(&on)
@@ -8259,6 +8758,7 @@ impl App {
                     .into_iter()
                     .flatten()
                     .collect();
+                let remotes_changed = self.configured_remotes != configured;
                 let removed = self
                     .configured_remotes
                     .iter()
@@ -8267,6 +8767,9 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
+                if removed {
+                    self.welcome.retain_remotes(&self.configured_remotes);
+                }
                 let now_unreached: HashSet<Destination> = host
                     .remotes
                     .iter()
@@ -8283,9 +8786,16 @@ impl App {
                     })
                     .cloned()
                     .collect();
+                if remotes_changed || !reconnected_remotes.is_empty() {
+                    self.welcome.invalidate();
+                }
                 self.unreached_remotes = now_unreached;
                 let configured_remotes = &self.configured_remotes;
                 self.overnight_listings.retain(|on, listing| {
+                    listing.answer != OvernightAnswer::Heard
+                        || overnight_machine_in(on, configured_remotes)
+                });
+                self.inbox_ended.retain(|on, listing| {
                     listing.answer != OvernightAnswer::Heard
                         || overnight_machine_in(on, configured_remotes)
                 });
@@ -8309,6 +8819,12 @@ impl App {
                 self.sidebar.heard(host, now.system);
                 if self.shows_overnight_queue() {
                     self.ask_overnight_queue(now.steady, false);
+                }
+                if self.sidebar.showing() == Showing::Inbox {
+                    for dest in &reconnected_remotes {
+                        self.ask_inbox_ended_on(Machine::Remote(dest.clone()), now.steady, true);
+                    }
+                    self.ask_inbox_ended(now.steady, false);
                 }
                 self.ask_landed_after_merges(now.steady);
                 changed |= self.hear_restart_notices(restart_notices);
@@ -8460,6 +8976,14 @@ impl App {
                 self.orchestrator_started(on, started, now);
                 true
             }
+            Event::WelcomeLoaded {
+                on,
+                repositories,
+                scratch,
+            } => {
+                self.welcome.apply_loaded(&on, repositories, scratch);
+                true
+            }
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
                 self.queue_effect(Effect::BrowseLink(link.into()));
@@ -8608,6 +9132,7 @@ impl App {
             Event::Reviews(listed) => self.heard_reviews(listed),
             Event::OvernightQueue { on, listed } => self.heard_overnight_queue(on, listed, now),
             Event::Landed { on, landed } => self.heard_landed(on, landed, now),
+            Event::InboxEnded { on, ended } => self.heard_inbox_ended(on, ended, now),
             Event::OvernightQueueChanged { on, changed } => {
                 match changed {
                     Ok(notice) => self.sidebar.notify(Level::Info, notice),
@@ -8740,6 +9265,54 @@ impl App {
                 {
                     if let Some(brief) = briefing.written(written) {
                         let _ = self.read_brief(&brief);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::SuggestedCommands { number, commands } => {
+                if self.suggested_commands.take(number) {
+                    match commands {
+                        Err(why) => {
+                            self.sidebar
+                                .notify(Level::Error, format!("copy suggested command: {why}"));
+                        }
+                        Ok(commands) => {
+                            let mut iter = commands.into_iter();
+                            match (iter.next(), iter.next()) {
+                                (None, _) => {
+                                    self.sidebar.notify(
+                                        Level::Info,
+                                        "no suggested command found in transcript".to_owned(),
+                                    );
+                                }
+                                (Some(command), None) => {
+                                    let _ = self.clip(Clip::Excerpt(command.into()));
+                                }
+                                (Some(first), Some(second)) => {
+                                    if matches!(self.over, None | Some(Over::SuggestedCommands(_)))
+                                    {
+                                        let picker = SuggestedCommandPicker::new(
+                                            first,
+                                            second,
+                                            iter.collect(),
+                                        );
+                                        self.give(
+                                            self.pane.side(),
+                                            Some(Over::SuggestedCommands(picker)),
+                                            now.system,
+                                        );
+                                    } else {
+                                        self.sidebar.notify(
+                                            Level::Info,
+                                            "copy suggested command: close the current dialog and try again"
+                                                .to_owned(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     true
                 } else {
@@ -9237,6 +9810,7 @@ impl App {
                 | Over::ReviewPost(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
@@ -9253,7 +9827,10 @@ impl App {
     fn focused_terminal_view(&self) -> Option<LockedView> {
         match self.right_insert_target() {
             Some(InsertTarget::Terminal(view)) => Some(view),
-            Some(InsertTarget::AwaitingOrUnlaid | InsertTarget::Home(_)) | None => None,
+            Some(
+                InsertTarget::AwaitingOrUnlaid | InsertTarget::Home(_) | InsertTarget::Welcome,
+            )
+            | None => None,
         }
     }
 
@@ -9705,6 +10282,9 @@ impl App {
         if self.has_flow_board() {
             self.ask_landed(now, false);
         }
+        if self.sidebar.showing() == Showing::Inbox {
+            self.ask_inbox_ended(now, false);
+        }
         dirty
     }
 
@@ -9806,6 +10386,61 @@ impl App {
         };
         if answer == OvernightAnswer::Outdated {
             self.ask_landed_on(on, now.steady, true);
+        }
+        changed
+    }
+
+    fn ask_inbox_ended(&mut self, now: Instant, at_once: bool) {
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.get().reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        for on in wanted {
+            self.ask_inbox_ended_on(on, now, at_once);
+        }
+    }
+
+    fn ask_inbox_ended_on(&mut self, on: Machine, now: Instant, at_once: bool) {
+        let listing = self.inbox_ended.entry(on.clone()).or_default();
+        if listing.answer != OvernightAnswer::Heard {
+            if at_once {
+                listing.answer = OvernightAnswer::Outdated;
+            }
+            return;
+        }
+        let recent = listing
+            .asked
+            .is_some_and(|asked| now.saturating_duration_since(asked) < LANDED_EVERY);
+        if recent && !at_once {
+            return;
+        }
+        listing.asked = Some(now);
+        listing.answer = OvernightAnswer::Awaited;
+        self.queue_effect(Effect::ListInboxEnded { on });
+    }
+
+    fn heard_inbox_ended(
+        &mut self,
+        on: Machine,
+        ended: Result<Vec<crate::inbox::EndedEvent>, String>,
+        now: Moment,
+    ) -> bool {
+        let configured = self.overnight_machine_configured(&on);
+        let listing = self.inbox_ended.entry(on.clone()).or_default();
+        let answer = mem::take(&mut listing.answer);
+        assert_ne!(
+            answer,
+            OvernightAnswer::Heard,
+            "only asked inbox journals are heard"
+        );
+        if !configured {
+            let _ = self.inbox_ended.remove(&on);
+            return false;
+        }
+        let changed = self
+            .sidebar
+            .inbox_ended_listed(on.clone(), ended, now.system);
+        if answer == OvernightAnswer::Outdated {
+            self.ask_inbox_ended_on(on, now.steady, true);
         }
         changed
     }
@@ -10143,6 +10778,7 @@ impl App {
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
                     | Over::CommentTargets(_)
+                    | Over::SuggestedCommands(_)
                     | Over::QuitConfirm(_)
                     | Over::Forwards(_)
                     | Over::Update(_)
@@ -10301,8 +10937,9 @@ impl App {
                     return true;
                 }
                 Some(Over::Issue(issue)) => {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
                     let number = issue.number();
-                    match issue.key(key) {
+                    match issue.key(key, shortcuts) {
                         issue::Keyed::Nothing => {}
                         issue::Keyed::Draft => self.draft_issue(),
                         issue::Keyed::CancelDraft(attempt) => {
@@ -10314,7 +10951,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Ack(ack)) => {
-                    match ack.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match ack.key(key, shortcuts) {
                         ack::Keyed::Nothing => {}
                         ack::Keyed::Post => self.post_ack(),
                         ack::Keyed::Yank(url) => self.yank(Some(url)),
@@ -10323,7 +10961,8 @@ impl App {
                     return true;
                 }
                 Some(Over::ReviewPost(post)) => {
-                    match post.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match post.key(key, shortcuts) {
                         review_post::Keyed::Nothing => {}
                         review_post::Keyed::Post(submitting) => {
                             self.queue_effect(Effect::PostReviewComments(submitting));
@@ -10345,7 +10984,8 @@ impl App {
                     return true;
                 }
                 Some(Over::PastReviews(picker)) => {
-                    match picker.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match picker.key(key, shortcuts) {
                         PastReviewsOutcome::Continue => {}
                         PastReviewsOutcome::Close => self.give(self.pane.side(), None, now.system),
                         PastReviewsOutcome::Open(saved) => {
@@ -10356,7 +10996,8 @@ impl App {
                     return true;
                 }
                 Some(Over::CommentTargets(picker)) => {
-                    match picker.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match picker.key(key, shortcuts) {
                         CommentTargetOutcome::Continue => {}
                         CommentTargetOutcome::Cancel => {
                             self.give(self.pane.side(), None, now.system);
@@ -10385,8 +11026,22 @@ impl App {
                     }
                     return true;
                 }
+                Some(Over::SuggestedCommands(picker)) => {
+                    match picker.key(key) {
+                        SuggestedCommandOutcome::Continue => {}
+                        SuggestedCommandOutcome::Cancel => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                        SuggestedCommandOutcome::Copy(command) => {
+                            self.give(self.pane.side(), None, now.system);
+                            let _ = self.clip(Clip::Excerpt(command.into()));
+                        }
+                    }
+                    return true;
+                }
                 Some(Over::QuitConfirm(confirm)) => {
-                    match QuitConfirm::key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match QuitConfirm::key(key, shortcuts) {
                         QuitConfirmOutcome::Continue => {}
                         QuitConfirmOutcome::Cancel => {
                             self.give(self.pane.side(), None, now.system);
@@ -10400,7 +11055,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Picker(picker)) => {
-                    let did = picker.key(key);
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let did = picker.key(key, shortcuts);
                     self.picked(did, now);
                     return true;
                 }
@@ -10410,7 +11066,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Update(modal)) => {
-                    let keyed = modal.key(key);
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let keyed = modal.key(key, shortcuts);
                     self.updated(keyed, now.system);
                     return true;
                 }
@@ -10616,8 +11273,9 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 let open = self.log.as_mut().expect("the log holds the keys");
-                match open.window.key(key, self.sidebar.notices()) {
+                match open.window.key(key, self.sidebar.notices(), shortcuts) {
                     log_window::Keyed::Nothing => {}
                     log_window::Keyed::Close => {
                         self.log = None;
@@ -10752,6 +11410,9 @@ impl App {
                 && let Some(turn) = self.homes.shown_mut(home_key).stop_turn(&mut self.asks)
             {
                 self.effects.cancel_ask(turn);
+                return true;
+            }
+            if matches!(route.target, InsertTarget::Welcome) && self.welcome.clear_if_active() {
                 return true;
             }
             self.leave_insert_to_sidebar(route, moment);
@@ -11178,10 +11839,55 @@ impl App {
         Palette { context, agent }
     }
 
+    fn handle_welcome_action(
+        &mut self,
+        action: crate::welcome::WelcomeAction,
+        now: SystemTime,
+    ) -> bool {
+        match action {
+            crate::welcome::WelcomeAction::None => false,
+            crate::welcome::WelcomeAction::Changed => true,
+            crate::welcome::WelcomeAction::StartScratch { on, prompt } => {
+                let opens = if prompt.trim().is_empty() {
+                    self.first_agent()
+                } else {
+                    Prompted::new(
+                        self.sidebar.kept_harness(),
+                        prompt.clone(),
+                        LaunchOptions::default(),
+                    )
+                    .map_or_else(|_| self.first_agent(), Opens::Agent)
+                };
+                self.make_worktree(MakeWorktree::StartScratch { on, prompt, opens });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenProject { on, place } => {
+                let _ = self.go(&on, &place, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenRepository { on, folder } => {
+                self.make_worktree(MakeWorktree::At { on, folder });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+            crate::welcome::WelcomeAction::OpenScratch { on, dir } => {
+                self.make_worktree(MakeWorktree::OpenScratch { on, dir });
+                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                true
+            }
+        }
+    }
+
     #[must_use]
     fn key_to_session(&mut self, key: &PressedKey, now: SystemTime) -> bool {
         if self.in_talk() {
             self.hush();
+        }
+        if self.pane.right().is_none() {
+            let listing = self.sidebar.listing();
+            let action = self.welcome.key(key.event(), &listing);
+            return self.handle_welcome_action(action, now);
         }
         if key.code() == KeyCode::Enter
             && key.modifiers().is_empty()
@@ -11639,6 +12345,9 @@ impl App {
 
     #[must_use]
     fn paste(&mut self, text: &str) -> bool {
+        if self.pane.right().is_none() {
+            return self.welcome.paste(text);
+        }
         self.pane
             .with_right_mut(|right| match right {
                 Right::Worktree(right) => right.paste(text),
@@ -11771,6 +12480,7 @@ impl App {
     }
 
     fn replace_right(&mut self, next: Right) {
+        self.welcome.invalidate();
         let old = self.pane.replace_right(next);
         self.finish_dropped(old);
     }
@@ -12415,6 +13125,7 @@ impl App {
                 Over::Ack(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
@@ -12522,7 +13233,14 @@ impl App {
                     self.session_mouse(mouse, now);
                     return;
                 }
-                None => return,
+                None => {
+                    if down {
+                        self.enter_insert(now.system);
+                    }
+                    let action = self.welcome.mouse(mouse);
+                    let _ = self.handle_welcome_action(action, now.system);
+                    return;
+                }
             }
         }
         if self.pane.collapsed() {
@@ -12554,10 +13272,11 @@ impl App {
                 self.follow(asked, now);
             }
             Hit::Picker(number, pick) => {
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 if let Some(Over::Picker(picker)) = &mut self.over
                     && picker.number() == number
                 {
-                    let did = picker.click(pick);
+                    let did = picker.click(pick, shortcuts);
                     self.picked(did, now);
                 }
             }
@@ -12868,6 +13587,45 @@ impl App {
                     let _ = self.handle_review_action(ReviewAction::ResolveNeed(need), wall);
                 }
             }
+            Asked::ResolveNeed(target) => {
+                self.queue_effect(Effect::ResolveNeed(target));
+            }
+            Asked::RefreshInbox => {
+                self.ask_inbox_ended(now.steady, true);
+            }
+            Asked::DashboardToggleAutomationPause => {
+                if let Some(target) = self
+                    .viewed()
+                    .and_then(Viewed::dashboard_automation)
+                    .cloned()
+                {
+                    let _ = self
+                        .handle_review_action(ReviewAction::ToggleAutomationPause(target), wall);
+                }
+            }
+            Asked::DashboardRunAutomationNow => {
+                if let Some(target) = self
+                    .viewed()
+                    .and_then(Viewed::dashboard_automation)
+                    .cloned()
+                {
+                    let _ = self.handle_review_action(ReviewAction::RunAutomationNow(target), wall);
+                }
+            }
+            Asked::FileCommand(command) => {
+                let action = self
+                    .pane
+                    .with_viewed_mut(|viewed| viewed.file_command(command))
+                    .unwrap_or(crate::file_view::FileAction::None);
+                match action {
+                    crate::file_view::FileAction::None => {}
+                    crate::file_view::FileAction::Redraw => self.pacing.mark_dirty(),
+                    crate::file_view::FileAction::Edit { path, line } => {
+                        let _ =
+                            self.handle_review_action(ReviewAction::EditFile { path, line }, wall);
+                    }
+                }
+            }
             Asked::ScrollbackCommand(command) => {
                 if matches!(self.holder(), Holder::Terminal(ViewMode::Normal))
                     && let Some(keyed) = self
@@ -12960,6 +13718,25 @@ impl App {
             }
             Asked::NewWorktreeAt { on, folder, branch } => {
                 self.make_worktree(MakeWorktree::BranchedAt { on, folder, branch });
+                self.enter_insert(wall);
+            }
+            Asked::PromoteScratch { on, dir, folder } => {
+                let target = folder.target();
+                let opens = self.first_agent();
+                if self.make_worktree(MakeWorktree::PromoteScratch {
+                    on: on.clone(),
+                    dir,
+                    folder,
+                    opens,
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("promoting scratch to {target}"),
+                        Machine::Remote(destination) => {
+                            format!("promoting scratch to {target} on {destination}")
+                        }
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
                 self.enter_insert(wall);
             }
             Asked::Rename { on, rename } => {
@@ -13187,6 +13964,14 @@ impl App {
                     harness,
                 });
             }
+            Asked::CopySuggestedCommand { on, session } => {
+                let number = self.suggested_commands.start();
+                self.queue_effect(Effect::SuggestedCommands {
+                    number,
+                    on,
+                    session,
+                });
+            }
             Asked::Ask(context) => {
                 let number = self.next_ask();
                 let ask = Ask::new(number, &context, &self.dir);
@@ -13226,6 +14011,9 @@ impl App {
                 if showing == Showing::Flows {
                     self.ask_overnight_queue(now.steady, true);
                 }
+                if showing == Showing::Inbox {
+                    self.ask_inbox_ended(now.steady, true);
+                }
                 let keep = self.pane.side().sidebar_browsing();
                 self.give(SplitSide::Sidebar(keep), None, wall);
             }
@@ -13238,6 +14026,9 @@ impl App {
                 if queued {
                     self.retire_unconfigured_remote(&target);
                 }
+            }
+            Asked::MoveView { on, view, worktree } => {
+                self.queue_effect(Effect::MoveView { on, view, worktree });
             }
             Asked::MoveFlow { on, asked } => self.move_flow(on, asked, wall),
             Asked::Quit => {
@@ -14036,7 +14827,14 @@ impl App {
         let drawer = self
             .source_control_of(on, worktree)
             .expect("the diff panel of the worktree is open");
-        for action in [drawer.open(), drawer.start(intent)] {
+        let opened = drawer.open();
+        let started =
+            if intent == SourceControlIntent::Refresh && !matches!(opened, DrawerAction::None) {
+                DrawerAction::None
+            } else {
+                drawer.start(intent)
+            };
+        for action in [opened, started] {
             match action {
                 DrawerAction::Ask(ask) => self.ask_source_control(on, worktree, ask, now),
                 DrawerAction::None | DrawerAction::FixCommitWithAgent(_) => {}
@@ -15404,6 +16202,10 @@ impl App {
                 self.make_worktree(MakeWorktree::At { on, folder });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
+            Picked::Visit { on, folder } => {
+                self.make_worktree(MakeWorktree::Visit { on, folder });
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
             Picked::Clone { on, repository } => {
                 let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::Clone {
@@ -16544,10 +17346,16 @@ impl App {
         match (self.pane.side(), direction) {
             (SplitSide::Sidebar(_), Direction::Left) => {}
             (SplitSide::Sidebar(_), Direction::Right) => {
-                self.enter_normal(now);
+                if self.pane.right().is_none() {
+                    self.enter_insert(now);
+                } else {
+                    self.enter_normal(now);
+                }
             }
             (SplitSide::Session(_) | SplitSide::Collapsed(_), Direction::Left) => {
-                if self.home().is_some() || matches!(self.pane.right(), Some(Right::Making(_))) {
+                if self.home().is_some()
+                    || matches!(self.pane.right(), Some(Right::Making(_)) | None)
+                {
                     self.step_to_sidebar(no_box, now);
                 } else {
                     self.step_asked(direction, now);
@@ -16835,6 +17643,7 @@ impl App {
 
     fn unview(&mut self, now: SystemTime) {
         self.drop_shown();
+        self.welcome.invalidate();
         self.sidebar.unseat(now);
         self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now);
     }
@@ -17301,6 +18110,7 @@ impl App {
                 Over::Brief(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -17778,6 +18588,10 @@ impl App {
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
         let shortcuts = self.sidebar.single_key_shortcuts();
+        let welcome_focused = matches!(
+            self.pane.focus_state(),
+            PaneFocus::Insert(InsertTarget::Welcome)
+        );
         let mut views_clean = Some(views_clean);
         let (right_cursor, overlays) = self
             .pane
@@ -17797,14 +18611,12 @@ impl App {
                     }
                     Right::Making(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
-                        match self.sidebar.making(shown.menu) {
-                            Some(making) => {
-                                let frame = SpinnerFrame::at(now.system);
-                                cadence.merge(making.draw(buffer, views, frame));
-                            }
-                            None => {
-                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
-                            }
+                        if let Some(making) = self.sidebar.making(shown.menu) {
+                            let frame = SpinnerFrame::at(now.system);
+                            cadence.merge(making.draw(buffer, views, frame));
+                        } else {
+                            let listing = self.sidebar.listing();
+                            let _ = self.welcome.draw(buffer, views, &listing, false);
                         }
                         let making_cursor =
                             crate::cursor::navigation_on_row(buffer, views, views.y);
@@ -17817,8 +18629,10 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
-                let empty_cursor = crate::cursor::navigation_on_row(buffer, views, views.y);
+                let listing = self.sidebar.listing();
+                let prompt_cursor = self.welcome.draw(buffer, views, &listing, welcome_focused);
+                let empty_cursor = prompt_cursor
+                    .or_else(|| crate::cursor::navigation_on_row(buffer, views, views.y));
                 (empty_cursor, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -17855,7 +18669,7 @@ impl App {
             Some(open) => {
                 let (log_cadence, log_cursor) =
                     open.window
-                        .draw(buffer, right, self.sidebar.notices(), now.system);
+                        .draw(buffer, right, self.sidebar.notices(), now.system, shortcuts);
                 cadence.merge(log_cadence);
                 (Drawn::Nothing, log_cursor)
             }
@@ -17880,12 +18694,12 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Ack(ack)) => {
-                let (ack_cadence, cursor) = ack.draw(buffer, right, now.system);
+                let (ack_cadence, cursor) = ack.draw(buffer, right, now.system, shortcuts);
                 cadence.merge(ack_cadence);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::ReviewPost(post)) => {
-                let (post_cadence, cursor) = post.draw(buffer, right, now.system);
+                let (post_cadence, cursor) = post.draw(buffer, right, now.system, shortcuts);
                 cadence.merge(post_cadence);
                 (Drawn::Nothing, cursor, None)
             }
@@ -17897,12 +18711,17 @@ impl App {
                 let cursor = picker.draw(buffer, right);
                 (Drawn::Nothing, cursor, None)
             }
+            Some(Over::SuggestedCommands(picker)) => {
+                let cursor = picker.draw(buffer, right);
+                (Drawn::Nothing, cursor, None)
+            }
             Some(Over::QuitConfirm(confirm)) => {
-                let cursor = confirm.draw(buffer, right);
+                let cursor = confirm.draw(buffer, right, shortcuts);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Picker(picker)) => {
-                let (drawn, picker_cadence, cursor) = picker.draw(buffer, right, now.system);
+                let (drawn, picker_cadence, cursor) =
+                    picker.draw(buffer, right, now.system, shortcuts);
                 cadence.merge(picker_cadence);
                 (drawn, cursor, None)
             }
@@ -17912,7 +18731,7 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Update(modal)) => {
-                let cursor = modal.draw(buffer, right);
+                let cursor = modal.draw(buffer, right, shortcuts);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Dictation(dictation, under)) => {
@@ -17938,7 +18757,8 @@ impl App {
             }
             None => match self.sidebar.floating() {
                 Some(Floating::Menu(menu)) => {
-                    let (drawn, menu_cadence, cursor) = menu.draw(buffer, right, now.system);
+                    let (drawn, menu_cadence, cursor) =
+                        menu.draw(buffer, right, now.system, shortcuts);
                     cadence.merge(menu_cadence);
                     (drawn, None, cursor)
                 }
@@ -18043,6 +18863,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
+#[cfg(test)]
 fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
@@ -21644,8 +22465,8 @@ mod tests {
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar(SidebarSide::Pinned),
-            "an empty pane keeps focus on the sidebar"
+            SplitSide::Session(ViewMode::Insert),
+            "the welcome pane takes insert focus for typing"
         );
         assert_eq!(app.revive_machine(), Machine::Local);
 
@@ -25489,7 +26310,12 @@ mod tests {
         let Some(Over::Picker(picker)) = &app.over else {
             panic!("projects picker stays open after NO_LUNED refusal");
         };
-        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        let (_, cadence, _) = picker.draw(
+            &mut buffer,
+            Rect::new(0, 0, 100, 24),
+            now.system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(
             !cadence.spinning(),
             "projects picker stops spinning when luned is absent"
@@ -25557,7 +26383,12 @@ mod tests {
         let Some(Over::Picker(picker)) = &app.over else {
             panic!("projects picker stays open after overflow refusal");
         };
-        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        let (_, cadence, _) = picker.draw(
+            &mut buffer,
+            Rect::new(0, 0, 100, 24),
+            now.system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(
             !cadence.spinning(),
             "picker stops spinning when EFFECTS_MAX refuses its ask"
@@ -32635,7 +33466,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
             };
             let area = Rect::new(0, 0, 100, 30);
             let mut buffer = Buffer::empty(area);
-            let _ = picker.draw(&mut buffer, area, now.system);
+            let _ = picker.draw(
+                &mut buffer,
+                area,
+                now.system,
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             (0..area.height)
                 .map(|y| {
                     (0..area.width)
@@ -32953,7 +33789,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         };
         let area = Rect::new(0, 0, 100, 30);
         let mut buffer = Buffer::empty(area);
-        let _ = picker.draw(&mut buffer, area, now.system);
+        let _ = picker.draw(
+            &mut buffer,
+            area,
+            now.system,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let shown = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -40331,5 +41172,435 @@ diff --git a/src/lib.rs b/src/lib.rs
         updated.stage = lune_domain::reviews::ReviewStage::Posted;
         assert!(poll(&mut app, Ok(vec![updated.clone()])));
         assert!(!poll(&mut app, Ok(vec![updated])));
+    }
+
+    #[test]
+    fn welcome_launcher_accepts_focused_typing_paste_and_starts_prompted_scratch() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        for ch in "start server".chars() {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(ch)))),
+                now,
+            );
+        }
+        assert_eq!(app.welcome.prompt(), "start server");
+
+        app.handle_at(Event::Input(Input::Paste(" now".to_owned())), now);
+        assert_eq!(app.welcome.prompt(), "start server now");
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::StartScratch {
+                    on: Machine::Local,
+                    prompt,
+                    opens: Opens::Agent(_),
+                }) if prompt == "start server now"
+            )),
+            "Enter on Welcome starts a prompted scratch run: {effects:?}"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('a')))),
+            now,
+        );
+        assert_eq!(app.welcome.prompt(), "a");
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert_eq!(app.welcome.prompt(), "");
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+    }
+
+    fn cmd(raw: &str) -> SuggestedCommand {
+        SuggestedCommand::parse(raw).expect("test command is valid")
+    }
+
+    fn request_suggested_commands(
+        app: &mut App,
+        session: &str,
+        now: Moment,
+    ) -> SuggestedCommandsId {
+        let session = SessionId::parse(session).unwrap();
+        app.follow(
+            Asked::CopySuggestedCommand {
+                on: Machine::Local,
+                session: session.clone(),
+            },
+            now,
+        );
+        app.take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SuggestedCommands {
+                    number,
+                    on,
+                    session: asked,
+                } => {
+                    assert_eq!(on, Machine::Local);
+                    assert_eq!(asked, session);
+                    Some(number)
+                }
+                _ => None,
+            })
+            .expect("follow must queue SuggestedCommands effect")
+    }
+
+    #[test]
+    fn suggested_command_copies_single_command_immediately() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let number =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000001", now);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number,
+                commands: Ok(vec![cmd("cargo test -p lune")]),
+            },
+            now,
+        );
+        assert!(app.over.is_none());
+        assert_eq!(app.copies.excerpt(), Some("cargo test -p lune"));
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::WriteTerminal(TerminalWrite::Osc52(_))))
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::CopyClipboard(text) if text == "cargo test -p lune"
+        )));
+    }
+
+    #[test]
+    fn suggested_command_opens_picker_for_multiple_commands_and_copies_selected() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let number =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000002", now);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number,
+                commands: Ok(vec![
+                    cmd("cargo fmt --all"),
+                    cmd("cargo clippy\ncargo test"),
+                ]),
+            },
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::SuggestedCommands(_))));
+        assert_eq!(app.copies.excerpt(), None);
+
+        let screen = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
+        assert!(
+            screen.contains("Copy suggested command"),
+            "screen:\n{screen}"
+        );
+        assert!(screen.contains("cargo fmt --all"), "screen:\n{screen}");
+        assert!(
+            screen.contains("cargo clippy (+1 line)"),
+            "screen:\n{screen}"
+        );
+
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(app.over.is_none());
+        assert_eq!(app.copies.excerpt(), None);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number,
+                commands: Ok(vec![
+                    cmd("cargo fmt --all"),
+                    cmd("cargo clippy\ncargo test"),
+                ]),
+            },
+            now,
+        );
+        assert!(
+            app.over.is_none(),
+            "replayed SuggestedCommands event must be ignored after consumption"
+        );
+
+        let next_number =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000002", now);
+        assert_ne!(next_number, number);
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: next_number,
+                commands: Ok(vec![
+                    cmd("cargo fmt --all"),
+                    cmd("cargo clippy\ncargo test"),
+                ]),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('y')))),
+            now,
+        );
+        assert!(app.over.is_none());
+        assert_eq!(app.copies.excerpt(), Some("cargo clippy\ncargo test"));
+    }
+
+    #[test]
+    fn suggested_command_empty_error_stale_and_active_modal_leave_state_safe() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let first =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        let second =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        assert_ne!(first, second);
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: first,
+                commands: Ok(vec![cmd("echo stale")]),
+            },
+            now,
+        );
+        assert_eq!(app.copies.excerpt(), None);
+        assert!(app.over.is_none());
+
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: second,
+                commands: Ok(Vec::new()),
+            },
+            now,
+        );
+        assert_eq!(app.copies.excerpt(), None);
+        assert!(app.over.is_none());
+
+        let third =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: third,
+                commands: Err("remote unreachable".to_owned()),
+            },
+            now,
+        );
+        assert_eq!(app.copies.excerpt(), None);
+        assert!(app.over.is_none());
+
+        let fourth =
+            request_suggested_commands(&mut app, "00000000-0000-0000-0000-000000000003", now);
+        app.give(
+            app.pane.side(),
+            Some(Over::QuitConfirm(QuitConfirm {
+                risk: QuitRisk::Unsaved,
+                restart: None,
+            })),
+            now.system,
+        );
+        app.handle_at(
+            Event::SuggestedCommands {
+                number: fourth,
+                commands: Ok(vec![cmd("echo one"), cmd("echo two")]),
+            },
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::QuitConfirm(_))),
+            "late SuggestedCommands must not clobber an active modal"
+        );
+    }
+
+    #[test]
+    fn suggested_command_preview_sanitizes_tabs_and_preserves_multiline_suffix() {
+        let tabbed = cmd("echo\tfoo");
+        let preview = suggested_command_preview(&tabbed, 30);
+        assert_eq!(preview, "echo foo");
+        assert!(!preview.chars().any(char::is_control));
+
+        let long_multiline = cmd(&format!("{}\nrm -rf /tmp/example", "a".repeat(80)));
+        let preview = suggested_command_preview(&long_multiline, 30);
+        assert!(preview.ends_with(" (+1 line)"), "preview: {preview:?}");
+        assert!(crate::sweep::cells(&preview) <= 30, "preview: {preview:?}");
+    }
+
+    #[test]
+    fn inbox_ended_prunes_removed_remotes_and_does_not_requeue_on_fail_effect() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let remote_dest: Destination = "box-1".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        let host_with_remote = luned::api::Host {
+            remotes: vec![luned::api::Remote {
+                destination: remote_dest.to_string(),
+                reached: Some(luned::api::remote::Reached::Host(
+                    luned::api::remote::Host::default(),
+                )),
+            }],
+            ..luned::api::Host::default()
+        };
+        app.apply_at(Event::Daemon(Ok(host_with_remote)), now);
+        app.follow(Asked::Section(Showing::Inbox), now);
+        let queued = app.take_effects();
+        assert!(
+            queued
+                .iter()
+                .any(|e| matches!(e, Effect::ListInboxEnded { on } if *on == remote)),
+            "{queued:?}"
+        );
+
+        app.ask_inbox_ended_on(remote.clone(), now.steady, true);
+        assert_eq!(
+            app.inbox_ended.get(&remote).map(|l| l.answer),
+            Some(OvernightAnswer::Outdated)
+        );
+        app.refuse_effect(
+            Effect::ListInboxEnded { on: remote.clone() },
+            "queue full".to_owned(),
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .all(|e| !matches!(e, Effect::ListInboxEnded { on } if *on == remote))
+        );
+        assert_eq!(
+            app.inbox_ended.get(&remote).map(|l| l.answer),
+            Some(OvernightAnswer::Heard)
+        );
+
+        app.apply_at(Event::Daemon(Ok(luned::api::Host::default())), now);
+        assert!(!app.inbox_ended.contains_key(&remote));
+    }
+
+    #[test]
+    fn quit_confirm_and_comment_target_picker_respect_single_key_shortcuts() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let bare = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        for mode in [Enabled, Alt, Disabled] {
+            assert!(matches!(
+                QuitConfirm::key(&KeyEvent::from(KeyCode::Enter), mode),
+                QuitConfirmOutcome::Continue
+            ));
+        }
+        assert!(matches!(
+            QuitConfirm::key(&bare('y'), Disabled),
+            QuitConfirmOutcome::Continue
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&bare('y'), Alt),
+            QuitConfirmOutcome::Continue
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&alt('y'), Alt),
+            QuitConfirmOutcome::Confirm
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&ctrl('y'), Disabled),
+            QuitConfirmOutcome::Confirm
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&bare('q'), Disabled),
+            QuitConfirmOutcome::Continue
+        ));
+        assert!(matches!(
+            QuitConfirm::key(&KeyEvent::from(KeyCode::Esc), Disabled),
+            QuitConfirmOutcome::Cancel
+        ));
+
+        let confirm = QuitConfirm {
+            risk: QuitRisk::Unsaved,
+            restart: None,
+        };
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        let _ = confirm.draw(&mut buf, area, Disabled);
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("<Ctrl y>"), "{rendered}");
+
+        let target_a = WorktreeAgent {
+            key: TerminalKey {
+                id: std::num::NonZeroU32::new(1).unwrap(),
+                made: lune_domain::mux::OwnMade::from_nanos(1),
+            },
+            pid: 10,
+            label: "claude".to_owned(),
+            status: lune_protocol::agent_status::AgentStatus::Idle,
+        };
+        let target_b = WorktreeAgent {
+            key: TerminalKey {
+                id: std::num::NonZeroU32::new(2).unwrap(),
+                made: lune_domain::mux::OwnMade::from_nanos(2),
+            },
+            pid: 20,
+            label: "codex".to_owned(),
+            status: lune_protocol::agent_status::AgentStatus::Idle,
+        };
+        let mut comments = CommentBuffer::new();
+        comments
+            .add(
+                lune_diff::viewer::CommentAnchor::new(
+                    lune_diff::patch::FilePath::parse("src/lib.rs").unwrap(),
+                    lune_diff::viewer::LineRange::single(1),
+                    lune_diff::viewer::CommentSide::Right,
+                    lune_diff::viewer::ExcerptText::new("let x = 1;".to_owned()).unwrap(),
+                ),
+                "check this",
+            )
+            .unwrap();
+        let batch = comments.format_batch(4096).unwrap();
+        let mut picker = CommentTargetPicker::new(
+            Machine::Local,
+            WorktreeId::of(1).unwrap(),
+            vec![target_a, target_b],
+            batch,
+        );
+        for ch in ['j', 'k', 'g', 'q'] {
+            assert!(matches!(
+                picker.key(&bare(ch), Disabled),
+                CommentTargetOutcome::Continue
+            ));
+        }
+        assert_eq!(picker.cursor, 0);
+        assert!(matches!(
+            picker.key(&KeyEvent::from(KeyCode::Down), Disabled),
+            CommentTargetOutcome::Continue
+        ));
+        assert_eq!(picker.cursor, 1);
+        assert!(matches!(
+            picker.key(&KeyEvent::from(KeyCode::Enter), Disabled),
+            CommentTargetOutcome::Selected { target, .. } if target.label == "codex"
+        ));
     }
 }

@@ -32,6 +32,7 @@ use luned::Destination;
 use luned::files::{
     FILE_PREVIEW_BYTES_MAX, FileBody, ListedWorktreeFiles, ReadFileContent, WORKTREE_FILES_MAX,
 };
+use luned::keys::SingleKeyShortcuts;
 use luned::links::{self, Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::program::{self, Cancel, Wanted};
@@ -201,6 +202,8 @@ pub struct Housed {
 #[derive(Clone, Debug)]
 pub enum Holds {
     Folder(Worktree),
+    Scratch(Worktree),
+    Visit(Worktree),
     Clone {
         worktrees: Vec<Worktree>,
         unopened: Unopened,
@@ -217,7 +220,9 @@ impl Housed {
 
     fn worktrees(&self) -> &[Worktree] {
         match &self.holds {
-            Holds::Folder(own) => std::slice::from_ref(own),
+            Holds::Folder(own) | Holds::Scratch(own) | Holds::Visit(own) => {
+                std::slice::from_ref(own)
+            }
             Holds::Clone { worktrees, .. } => worktrees,
         }
     }
@@ -229,6 +234,8 @@ impl Housed {
                 ..
             } => folders,
             Holds::Folder(_)
+            | Holds::Scratch(_)
+            | Holds::Visit(_)
             | Holds::Clone {
                 unopened: Unopened::Unlisted(_),
                 ..
@@ -238,9 +245,9 @@ impl Housed {
 
     fn refuses_new_worktree(&self) -> Option<String> {
         match &self.holds {
-            Holds::Folder(_) => Some(projects::folder_has_one_worktree(
-                self.project.listed().name(),
-            )),
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => Some(
+                projects::folder_has_one_worktree(self.project.listed().name()),
+            ),
             Holds::Clone { .. } => None,
         }
     }
@@ -589,6 +596,10 @@ pub enum Picked {
         folder: Dir,
     },
     Make {
+        on: Machine,
+        folder: Folder,
+    },
+    Visit {
         on: Machine,
         folder: Folder,
     },
@@ -3213,23 +3224,30 @@ impl Picker {
         command: Arc<QuickCommand>,
         mode: QuickCommandMode,
         config: CheckoutConfig,
+        shortcuts: SingleKeyShortcuts,
     ) -> Picked {
-        match key.code {
-            KeyCode::Char('y' | 'Y') if bare_press(key) => {
-                self.pick_quick_command(command, QuickCommandAction::Run(mode), Some(config))
-            }
-            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') if bare_press(key) => {
-                Picked::Nothing
-            }
-            _ => {
-                self.set_command_stage(CommandStage::TrustQuickCommand {
-                    command,
-                    mode,
-                    config,
-                });
-                Picked::Nothing
+        if key.kind == KeyEventKind::Press {
+            match menu::PaneKey::of(key, shortcuts) {
+                menu::PaneKey::Shortcut('y' | 'Y') | menu::PaneKey::Ctrl('y') => {
+                    return self.pick_quick_command(
+                        command,
+                        QuickCommandAction::Run(mode),
+                        Some(config),
+                    );
+                }
+                menu::PaneKey::Bare(KeyCode::Esc | KeyCode::Backspace)
+                | menu::PaneKey::Shortcut('n' | 'N') => {
+                    return Picked::Nothing;
+                }
+                _ => {}
             }
         }
+        self.set_command_stage(CommandStage::TrustQuickCommand {
+            command,
+            mode,
+            config,
+        });
+        Picked::Nothing
     }
 
     fn set_command_stage(&mut self, next: CommandStage) {
@@ -3246,7 +3264,7 @@ impl Picker {
         *stage = next;
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Picked {
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> Picked {
         let control = key.modifiers == KeyModifiers::CONTROL;
         if control && key.code == KeyCode::Char('c') {
             self.cancel_skills_ask();
@@ -3256,11 +3274,11 @@ impl Picker {
         let picked = match &mut self.mode {
             Mode::Commands { stage, .. } => {
                 let stage = std::mem::replace(stage, CommandStage::search());
-                self.command_key(key, stage)
+                self.command_key(key, stage, shortcuts)
             }
             Mode::Browse { stage, .. } => {
                 let stage = std::mem::replace(stage, BrowseStage::search());
-                self.browse_key(key, stage)
+                self.browse_key(key, stage, shortcuts)
             }
         };
         self.rebuild_active_if_dirty();
@@ -3268,7 +3286,12 @@ impl Picker {
         picked
     }
 
-    fn browse_key(&mut self, key: &KeyEvent, stage: BrowseStage) -> Picked {
+    fn browse_key(
+        &mut self,
+        key: &KeyEvent,
+        stage: BrowseStage,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Picked {
         match stage {
             BrowseStage::Search { error: _ } => self.search_key(key),
             BrowseStage::Planning {
@@ -3292,14 +3315,28 @@ impl Picker {
                 session,
                 scope,
                 plan,
-                ..
+                asks,
             } => {
-                let yes = key.code == KeyCode::Char('y') && plain(key);
-                if yes {
-                    self.plan_browse(on, session, scope, Some(plan))
-                } else {
-                    Picked::Nothing
+                if key.kind == KeyEventKind::Press {
+                    match menu::PaneKey::of(key, shortcuts) {
+                        menu::PaneKey::Shortcut('y') | menu::PaneKey::Ctrl('y') => {
+                            return self.plan_browse(on, session, scope, Some(plan));
+                        }
+                        menu::PaneKey::Bare(KeyCode::Esc | KeyCode::Backspace)
+                        | menu::PaneKey::Shortcut('n') => {
+                            return Picked::Nothing;
+                        }
+                        _ => {}
+                    }
                 }
+                self.set_browse_stage(BrowseStage::Asking {
+                    on,
+                    session,
+                    scope,
+                    plan,
+                    asks,
+                });
+                Picked::Nothing
             }
             BrowseStage::Prompt { .. } if (key.code, key.modifiers) == actions::PALETTE => {
                 Picked::Close
@@ -3325,7 +3362,12 @@ impl Picker {
         }
     }
 
-    fn command_key(&mut self, key: &KeyEvent, stage: CommandStage) -> Picked {
+    fn command_key(
+        &mut self,
+        key: &KeyEvent,
+        stage: CommandStage,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Picked {
         match stage {
             CommandStage::Search { error: _ } => self.search_key(key),
             CommandStage::Planning { .. }
@@ -3364,14 +3406,14 @@ impl Picker {
                 scope,
                 plan,
                 asks,
-            } => self.palette_asking_key(key, on, session, scope, plan, asks),
+            } => self.palette_asking_key(key, on, session, scope, plan, asks, shortcuts),
             CommandStage::TrustQuickCommand {
                 command,
                 mode,
                 config,
-            } => self.trust_quick_command_key(key, command, mode, config),
+            } => self.trust_quick_command_key(key, command, mode, config, shortcuts),
             CommandStage::Swept(swept) => {
-                let (stage, picked) = Picker::swept_key(key, swept);
+                let (stage, picked) = Picker::swept_key(key, swept, shortcuts);
                 self.set_command_stage(stage);
                 picked
             }
@@ -3859,11 +3901,11 @@ impl Picker {
         }
     }
 
-    pub fn click(&mut self, pick: Pick) -> Picked {
+    pub fn click(&mut self, pick: Pick, shortcuts: SingleKeyShortcuts) -> Picked {
         let pick = match pick {
-            Pick::Key(key) => return self.key(&key),
+            Pick::Key(key) => return self.key(&key, shortcuts),
             Pick::Skill(name) => return self.pick_skill(&name),
-            Pick::Flow(worktree) => return self.pick_flow(worktree),
+            Pick::Flow(worktree) => return self.pick_flow(worktree, shortcuts),
             other => other,
         };
         match &mut self.mode {
@@ -4012,7 +4054,7 @@ impl Picker {
         }
     }
 
-    fn pick_flow(&mut self, worktree: WorktreeId) -> Picked {
+    fn pick_flow(&mut self, worktree: WorktreeId, shortcuts: SingleKeyShortcuts) -> Picked {
         let Mode::Commands {
             stage: CommandStage::Prompt { prompt, .. },
             ..
@@ -4021,7 +4063,7 @@ impl Picker {
             return Picked::Nothing;
         };
         if prompt.light_flow(worktree) {
-            self.key(&KeyEvent::from(KeyCode::Enter))
+            self.key(&KeyEvent::from(KeyCode::Enter), shortcuts)
         } else {
             Picked::Nothing
         }
@@ -4256,13 +4298,15 @@ impl Picker {
         scope: close::Scope,
         plan: Plan,
         asks: String,
+        shortcuts: SingleKeyShortcuts,
     ) -> Picked {
-        if bare_press(key) {
-            match key.code {
-                KeyCode::Char('y') => {
+        if key.kind == KeyEventKind::Press {
+            match menu::PaneKey::of(key, shortcuts) {
+                menu::PaneKey::Shortcut('y') | menu::PaneKey::Ctrl('y') => {
                     return self.plan_palette(on, session, scope, Some(plan));
                 }
-                KeyCode::Char('n') | KeyCode::Backspace | KeyCode::Esc => {
+                menu::PaneKey::Shortcut('n')
+                | menu::PaneKey::Bare(KeyCode::Backspace | KeyCode::Esc) => {
                     return Picked::Nothing;
                 }
                 _ => {}
@@ -4278,10 +4322,14 @@ impl Picker {
         Picked::Nothing
     }
 
-    fn swept_key(key: &KeyEvent, swept: Swept) -> (CommandStage, Picked) {
-        if bare_press(key) {
-            match key.code {
-                KeyCode::Char('y') => match swept {
+    fn swept_key(
+        key: &KeyEvent,
+        swept: Swept,
+        shortcuts: SingleKeyShortcuts,
+    ) -> (CommandStage, Picked) {
+        if key.kind == KeyEventKind::Press {
+            match menu::PaneKey::of(key, shortcuts) {
+                menu::PaneKey::Shortcut('y') | menu::PaneKey::Ctrl('y') => match swept {
                     Swept::Confirmable(sweep) => {
                         return (
                             CommandStage::search(),
@@ -4292,7 +4340,8 @@ impl Picker {
                         return (CommandStage::Swept(Swept::Empty(plan)), Picked::Nothing);
                     }
                 },
-                KeyCode::Char('n') | KeyCode::Backspace | KeyCode::Esc => {
+                menu::PaneKey::Shortcut('n')
+                | menu::PaneKey::Bare(KeyCode::Backspace | KeyCode::Esc) => {
                     return (CommandStage::search(), Picked::Nothing);
                 }
                 _ => {}
@@ -4656,6 +4705,7 @@ impl Picker {
         buffer: &mut Buffer,
         over: Rect,
         wall: SystemTime,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let area = match &self.mode {
@@ -4700,7 +4750,8 @@ impl Picker {
                     }
                     ChainTarget::Named(name) => there(name, on),
                 };
-                let (spots, cursor) = self.draw_prompt_chain(buffer, &layout, prompt, &aimed);
+                let (spots, cursor) =
+                    self.draw_prompt_chain(buffer, &layout, prompt, &aimed, shortcuts);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4713,7 +4764,8 @@ impl Picker {
             }
             DrawStage::Skills { skills } => {
                 let aimed = self.aimed_at();
-                let (spots, cursor) = self.draw_skills_chain(buffer, &layout, skills, &aimed);
+                let (spots, cursor) =
+                    self.draw_skills_chain(buffer, &layout, skills, &aimed, shortcuts);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4726,7 +4778,8 @@ impl Picker {
             }
             DrawStage::FlowSkills { skills } => {
                 let aimed = self.aimed_at();
-                let (spots, cursor) = self.draw_flow_skills(buffer, &layout, skills, &aimed);
+                let (spots, cursor) =
+                    self.draw_flow_skills(buffer, &layout, skills, &aimed, shortcuts);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4745,6 +4798,7 @@ impl Picker {
                     layout.help,
                     scope.title(),
                     &aimed,
+                    shortcuts,
                     |size| menu::wrap(asks, size.columns, Style::new().fg(NAME)),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
@@ -4766,6 +4820,7 @@ impl Picker {
                     layout.help,
                     "Trust repository command",
                     &aimed,
+                    shortcuts,
                     |size| trust_lines(command, config, size),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
@@ -4786,6 +4841,7 @@ impl Picker {
                     layout.help,
                     "Delete merged",
                     swept.repository_name(),
+                    shortcuts,
                     |size| swept.lines(size),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
@@ -4811,6 +4867,7 @@ impl Picker {
                     layout.help,
                     wait.title(),
                     right,
+                    shortcuts,
                     |size| menu::waiting(&doing, size.columns, Style::new().fg(NAME), frame),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
@@ -4882,7 +4939,7 @@ impl Picker {
             prompt,
             cursor_col,
         );
-        spots.extend(self.draw_help(buffer, layout.help));
+        spots.extend(self.draw_help(buffer, layout.help, shortcuts));
         (
             Drawn::Picker {
                 number: self.number,
@@ -5108,6 +5165,7 @@ impl Picker {
         help: Option<Rect>,
         title: &str,
         right: &str,
+        shortcuts: SingleKeyShortcuts,
         body: impl FnOnce(PanelSize) -> Vec<Line<'static>>,
     ) -> Spots<Pick> {
         let panel = Rect::new(
@@ -5138,7 +5196,7 @@ impl Picker {
                 buffer.set_line(panel.x, panel.y, first, panel.width);
             }
         }
-        self.draw_help(buffer, help)
+        self.draw_help(buffer, help, shortcuts)
     }
 
     fn draw_prompt_chain(
@@ -5147,6 +5205,7 @@ impl Picker {
         layout: &Layout,
         prompt: &Prompt,
         aimed: &str,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
         let mut picked = Spots::default();
         if let Some(full) = layout.full {
@@ -5181,7 +5240,7 @@ impl Picker {
             ""
         };
         let cursor = draw_input(buffer, layout, aimed, right, line, cursor_col);
-        picked.extend(self.draw_help(buffer, layout.help));
+        picked.extend(self.draw_help(buffer, layout.help, shortcuts));
         (picked, cursor)
     }
 
@@ -5191,6 +5250,7 @@ impl Picker {
         layout: &Layout,
         skills: &SkillsChain,
         aimed: &str,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
         let mut spots = Spots::default();
         let search = skills.search();
@@ -5222,7 +5282,7 @@ impl Picker {
         let (prompt, cursor_col) = typed(sidebar::query(skills.typed(), width), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
         let cursor = draw_input(buffer, layout, aimed, right, prompt, cursor_col);
-        spots.extend(self.draw_help(buffer, layout.help));
+        spots.extend(self.draw_help(buffer, layout.help, shortcuts));
         (spots, cursor)
     }
 
@@ -5232,6 +5292,7 @@ impl Picker {
         layout: &Layout,
         skills: &FlowSkillsState,
         aimed: &str,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
         let mut spots = Spots::default();
         let search = &skills.search;
@@ -5281,7 +5342,7 @@ impl Picker {
         let (prompt, cursor_col) = typed(sidebar::query(search.term(), width), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
         let cursor = draw_input(buffer, layout, aimed, right, prompt, cursor_col);
-        spots.extend(self.draw_help(buffer, layout.help));
+        spots.extend(self.draw_help(buffer, layout.help, shortcuts));
         (spots, cursor)
     }
 
@@ -5581,7 +5642,7 @@ impl Picker {
                 on: on.clone(),
                 folder: Folder::from(repository.path()),
             },
-            ProjectKey::Folder { on, folder } => Picked::Make {
+            ProjectKey::Folder { on, folder } => Picked::Visit {
                 on: on.clone(),
                 folder: folder.clone(),
             },
@@ -7847,7 +7908,9 @@ impl Picker {
         };
         let name = housed.project.listed().name();
         match &housed.holds {
-            Holds::Folder(_) => projects::folder_has_one_worktree(name),
+            Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => {
+                projects::folder_has_one_worktree(name)
+            }
             Holds::Clone {
                 unopened: Unopened::Unlisted(why),
                 ..
@@ -7964,11 +8027,10 @@ impl Picker {
                     ProjectKey::Folder { on, folder } => {
                         let mut caption = vec![Span::raw(" ")];
                         caption.extend(machined(on, inner));
-                        caption.push(Span::styled("new project", grey));
+                        caption.push(Span::styled("open here", grey));
                         let words = format!(
-                            "Enter makes the project of {folder}, named for it or for the \
-                             repository it is in, and goes to it. In a folder of a project \
-                             already, it goes to that project",
+                            "Enter opens a quick visit in {folder} without keeping it as a \
+                             project. In a folder of a project already, it goes to that project",
                         );
                         framed(buffer, area, row.shown(), "", said(caption, &words));
                     }
@@ -8394,7 +8456,7 @@ impl Picker {
                             PromptRight::Enter(Cow::Owned(there(&format!("Make \"{name}\""), on)))
                         }
                         ProjectKey::Folder { on, .. } => {
-                            PromptRight::Enter(Cow::Owned(there("Make the project", on)))
+                            PromptRight::Enter(Cow::Owned(there("Open here", on)))
                         }
                         ProjectKey::GitHub { on, repository } => PromptRight::Enter(Cow::Owned(
                             there(&format!("Clone into {}", repository.target()), on),
@@ -8498,11 +8560,16 @@ impl Picker {
         }
     }
 
-    fn draw_help(&self, buffer: &mut Buffer, help: Option<Rect>) -> Spots<Pick> {
+    fn draw_help(
+        &self,
+        buffer: &mut Buffer,
+        help: Option<Rect>,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Spots<Pick> {
         let Some(help) = help else {
             return Spots::default();
         };
-        let (keys, spots) = menu::keyed(usize::from(help.width), &self.keys());
+        let (keys, spots) = menu::keyed(usize::from(help.width), &self.keys(shortcuts));
         buffer.set_line(help.x, help.y, &keys, help.width);
         spots.map(Pick::Key).placed(help)
     }
@@ -8529,13 +8596,14 @@ impl Picker {
         }
     }
 
-    fn keys(&self) -> Vec<(Hint, &'static str)> {
+    fn keys(&self, shortcuts: SingleKeyShortcuts) -> Vec<(Hint, &'static str)> {
+        let confirm_hint = menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'));
         match &self.mode {
             Mode::Commands { domain, stage } => match stage {
                 CommandStage::Asking { .. }
                 | CommandStage::TrustQuickCommand { .. }
                 | CommandStage::Swept(Swept::Confirmable(_)) => {
-                    vec![(Hint::Char('y'), "Yes"), (Hint::Esc, "Back")]
+                    vec![(confirm_hint, "Yes"), (Hint::Esc, "Back")]
                 }
                 CommandStage::Planning { .. }
                 | CommandStage::Waiting { .. }
@@ -8595,7 +8663,7 @@ impl Picker {
             },
             Mode::Browse { browse, stage } => match stage {
                 BrowseStage::Asking { .. } => {
-                    vec![(Hint::Char('y'), "Yes"), (Hint::AnyOtherKey, "No")]
+                    vec![(confirm_hint, "Yes"), (Hint::Esc, "Cancel")]
                 }
                 BrowseStage::Planning { .. } => vec![(Hint::Esc, "Give up")],
                 BrowseStage::Prompt { prompt, .. } => {
@@ -9188,7 +9256,7 @@ fn new_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
 }
 
 fn folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
-    typed_row_line(row, "new project".to_owned(), width)
+    typed_row_line(row, "open here".to_owned(), width)
 }
 
 fn typed_row_line<K>(row: &Row<K>, tag: String, width: usize) -> Line<'static> {
@@ -9597,7 +9665,9 @@ mod tests {
 
     fn worktrees_mut(housed: &mut Housed) -> &mut [Worktree] {
         match &mut housed.holds {
-            Holds::Folder(own) => std::slice::from_mut(own),
+            Holds::Folder(own) | Holds::Scratch(own) | Holds::Visit(own) => {
+                std::slice::from_mut(own)
+            }
             Holds::Clone { worktrees, .. } => worktrees,
         }
     }
@@ -9786,7 +9856,10 @@ mod tests {
     }
 
     fn super_k(picker: &mut Picker) -> Picked {
-        picker.key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER))
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        )
     }
 
     fn opened(listing: Listing) -> Picker {
@@ -9796,11 +9869,17 @@ mod tests {
     }
 
     fn press(picker: &mut Picker, code: KeyCode) -> Picked {
-        picker.key(&KeyEvent::new(code, KeyModifiers::NONE))
+        picker.key(
+            &KeyEvent::new(code, KeyModifiers::NONE),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        )
     }
 
     fn control(picker: &mut Picker, c: char) -> Picked {
-        picker.key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        picker.key(
+            &KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        )
     }
 
     fn typed(picker: &mut Picker, text: &str) {
@@ -9819,7 +9898,12 @@ mod tests {
     fn drawn(picker: &Picker) -> Buffer {
         let over = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(over);
-        picker.draw(&mut buffer, over, now());
+        picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         buffer
     }
 
@@ -10390,7 +10474,12 @@ mod tests {
     fn clicks(picker: &Picker, key: &str) -> (Vec<(String, Option<Pick>)>, Option<Pick>) {
         let over = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(over);
-        let (drawn, _, _) = picker.draw(&mut buffer, over, now());
+        let (drawn, _, _) = picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(drawn.boxed(), Some(Picker::area(over)));
         let pick = |at| {
             drawn.at(at).map(|hit| match hit {
@@ -10435,16 +10524,31 @@ mod tests {
         assert_eq!(tab, Some(Pick::Key(KeyEvent::from(KeyCode::Tab))));
         assert_eq!(clicks(&picker, "<↓↑>").1, None);
         let main = go(Machine::Local, main_place());
-        assert_eq!(picker.click(row("lune › main")), main);
-        assert_eq!(picker.click(row("lune › fix")), Picked::Close);
+        assert_eq!(
+            picker.click(row("lune › main"), luned::keys::SingleKeyShortcuts::Enabled),
+            main
+        );
+        assert_eq!(
+            picker.click(row("lune › fix"), luned::keys::SingleKeyShortcuts::Enabled),
+            Picked::Close
+        );
         typed(&mut picker, "api");
-        assert_eq!(picker.click(row("lune › main")), Picked::Nothing);
+        assert_eq!(
+            picker.click(row("lune › main"), luned::keys::SingleKeyShortcuts::Enabled),
+            Picked::Nothing
+        );
         press(&mut picker, KeyCode::Backspace);
         press(&mut picker, KeyCode::Backspace);
         press(&mut picker, KeyCode::Backspace);
-        assert_eq!(picker.click(row("lune › main")), main);
+        assert_eq!(
+            picker.click(row("lune › main"), luned::keys::SingleKeyShortcuts::Enabled),
+            main
+        );
         control(&mut picker, 'r');
-        assert_eq!(picker.click(row("web › api")), Picked::Nothing);
+        assert_eq!(
+            picker.click(row("web › api"), luned::keys::SingleKeyShortcuts::Enabled),
+            Picked::Nothing
+        );
         let rename = clicks(&picker, "<ENTER>").1;
         assert_eq!(rename, Some(Pick::Key(KeyEvent::from(KeyCode::Enter))));
     }
@@ -11093,7 +11197,12 @@ mod tests {
 
         let over = Rect::new(0, 0, 40, 30);
         let mut buffer = Buffer::empty(over);
-        picker.draw(&mut buffer, over, now());
+        picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let area = Picker::area(over);
         let inner = |rect: Rect| Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
         let results = inner(Layout::of(inner(area)).results.unwrap());
@@ -11390,7 +11499,7 @@ mod tests {
 
         let path = || directory("/home/you/lune");
         let super_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER);
-        picker.key(&super_o);
+        picker.key(&super_o, luned::keys::SingleKeyShortcuts::Enabled);
         picker.heard(heard_here(Ok(vec![repository("/home/you/lune")])));
         picker.ticked(picker.due().unwrap());
         let list = || Ask::List {
@@ -11414,8 +11523,11 @@ mod tests {
             listed: failed,
         });
         assert_eq!(picker.due(), None);
-        picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
-        picker.key(&super_o);
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        picker.key(&super_o, luned::keys::SingleKeyShortcuts::Enabled);
         picker.ticked(picker.due().unwrap());
         assert_eq!(picker.asks(), [list()]);
     }
@@ -11430,7 +11542,10 @@ mod tests {
             List::Agents,
             "Ctrl j is the views' Down"
         );
-        picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(picker.mode.list(), List::Worktrees);
         control(&mut picker, 'd');
         assert_eq!(
@@ -11438,7 +11553,10 @@ mod tests {
             List::Worktrees,
             "Ctrl d is the terminal's"
         );
-        picker.key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(picker.mode.list(), List::Projects);
         control(&mut picker, 'b');
         assert_eq!(picker.mode.list(), List::Agents);
@@ -11641,21 +11759,21 @@ mod tests {
         assert_eq!(grouped(&picker), ["── desk", "+", "── nixos", "+"]);
         let (lines, _) = list(&picker);
         let words: Vec<&str> = lines[1].split_whitespace().collect();
-        assert_eq!(words, ["▸", "+", "~/code/app", "new", "project"]);
-        assert!(said(&picker).contains("Enter makes the project of ~/code/app, named for it"));
+        assert_eq!(words, ["▸", "+", "~/code/app", "open", "here"]);
+        assert!(said(&picker).contains("Enter opens a quick visit in ~/code/app"));
         assert!(
-            said(&picker).contains("<ENTER> Make the project"),
+            said(&picker).contains("<ENTER> Open here"),
             "{}",
             said(&picker)
         );
         let folder = crate::worktrees::Folder::typed("~/code/app").unwrap();
-        let made = |on| Picked::Make {
+        let visited = |on| Picked::Visit {
             on,
             folder: folder.clone(),
         };
-        assert_eq!(press(&mut picker, KeyCode::Enter), made(Machine::Local));
+        assert_eq!(press(&mut picker, KeyCode::Enter), visited(Machine::Local));
         press(&mut picker, KeyCode::Down);
-        assert_eq!(press(&mut picker, KeyCode::Enter), made(nixos()));
+        assert_eq!(press(&mut picker, KeyCode::Enter), visited(nixos()));
         retyped(&mut picker, "/home/you/lune/");
         let held_here = ["── nixos", "+"];
         assert_eq!(
@@ -11752,7 +11870,10 @@ mod tests {
     fn the_preview_lists_what_eza_says_is_in_the_folder() {
         let path = "/home/you/lune";
         let mut picker = opened(works());
-        picker.key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         picker.heard(heard_here(Ok(Vec::new())));
         picker.asks();
         let due = picker.due().unwrap();
@@ -13056,15 +13177,19 @@ mod tests {
         };
         let mut picker = palette_on(works(), aimed);
         assert!(
-            picker.keys().contains(&(Hint::Enter, "Open")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Enter, "Open")),
             "group domain shows Open: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         typed(&mut picker, "ask");
         assert!(
-            picker.keys().contains(&(Hint::Enter, "Run")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Enter, "Run")),
             "leaf domain shows Run: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
     }
 
@@ -13128,7 +13253,10 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert_eq!(rows(&picker), ["notes › old"]);
 
-        picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let all = rows(&picker);
         assert!(
             all.iter().any(|row| row.contains("fix")),
@@ -13167,9 +13295,11 @@ mod tests {
 
         assert_eq!(lit(&picker), "lune");
         assert!(
-            picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "a housed project offers Ctrl r: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         control(&mut picker, 'r');
         let asked = said(&picker);
@@ -13212,9 +13342,11 @@ mod tests {
 
         down_to(&mut picker, "notes");
         assert!(
-            picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "an empty housed project offers Ctrl r: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         control(&mut picker, 'r');
         typed(&mut picker, "jots");
@@ -13229,9 +13361,11 @@ mod tests {
 
         down_to(&mut picker, "unopened");
         assert!(
-            !picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            !picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "an unopened repository does not offer Ctrl r: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         control(&mut picker, 'r');
         assert_eq!(
@@ -13254,9 +13388,11 @@ mod tests {
 
         typed(&mut picker, "/tmp/new-project");
         assert!(
-            !picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            !picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "a typed folder does not offer Ctrl r: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         control(&mut picker, 'r');
         assert_eq!(
@@ -13391,7 +13527,10 @@ mod tests {
         assert_eq!(shown[2], "hello");
 
         assert_eq!(
-            picker.click(Pick::Row(stale_key)),
+            picker.click(
+                Pick::Row(stale_key),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Picked::Go {
                 on: Machine::Local,
                 place: Place::Worktree(WorktreePlace {
@@ -13434,15 +13573,19 @@ mod tests {
     fn worktrees_picker_shows_rename_hint_only_on_renameable_rows() {
         let mut picker = opened(works());
         assert!(
-            picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "a worktree row offers Ctrl r: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         typed(&mut picker, "new-branch");
         assert!(
-            !picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            !picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "a typed new branch does not offer Ctrl r: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
 
         let empty_machine = Listing {
@@ -13454,9 +13597,11 @@ mod tests {
         };
         let machine_picker = opened(empty_machine);
         assert!(
-            !machine_picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            !machine_picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Ctrl('r'), "Rename")),
             "a machine row does not offer Ctrl r: {:?}",
-            machine_picker.keys()
+            machine_picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
     }
 
@@ -13504,7 +13649,7 @@ mod tests {
         );
         assert!(finding.contains("claude"), "{finding}");
         assert_eq!(
-            picker.keys(),
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled),
             vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Start"),
@@ -13674,7 +13819,12 @@ mod tests {
         });
         let area = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(area);
-        let (Drawn::Picker { spots, .. }, _, _) = picker.draw(&mut buffer, area, UNIX_EPOCH) else {
+        let (Drawn::Picker { spots, .. }, _, _) = picker.draw(
+            &mut buffer,
+            area,
+            UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        ) else {
             panic!("palette draws a picker");
         };
         let tigerstyle = skills::Name::new("tigerstyle".to_owned()).unwrap();
@@ -13702,7 +13852,7 @@ mod tests {
             ),
         };
         assert_eq!(
-            picker.click(clicked),
+            picker.click(clicked, luned::keys::SingleKeyShortcuts::Enabled),
             Picked::Done {
                 done: expected,
                 origin: Origin::Views,
@@ -13886,7 +14036,12 @@ mod tests {
     fn under_cursor(picker: &Picker) -> String {
         let over = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(over);
-        let (_, _, cursor) = picker.draw(&mut buffer, over, now());
+        let (_, _, cursor) = picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let cursor = cursor.expect("a picker that takes text places its cursor");
         buffer[cursor.position].symbol().to_owned()
     }
@@ -13932,10 +14087,14 @@ mod tests {
         assert!(step1.contains("─ New worktree"), "{step1}");
         assert!(step1.contains("─ Project ─"), "{step1}");
         assert!(
-            picker.keys().contains(&(Hint::Enter, "Next"))
-                && picker.keys().contains(&(Hint::Esc, "Back")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Enter, "Next"))
+                && picker
+                    .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                    .contains(&(Hint::Esc, "Back")),
             "step 1 hints: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         assert_eq!(lit_in_palette(&picker), "lune");
 
@@ -13951,10 +14110,14 @@ mod tests {
         assert!(step2.contains("─ notes ─"), "{step2}");
         assert!(step2.contains("its branch:"), "{step2}");
         assert!(
-            picker.keys().contains(&(Hint::Enter, "Make"))
-                && picker.keys().contains(&(Hint::Esc, "Back")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Enter, "Make"))
+                && picker
+                    .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                    .contains(&(Hint::Esc, "Back")),
             "step 2 hints: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
 
         typed(&mut picker, "fx");
@@ -14101,9 +14264,11 @@ mod tests {
     fn new_worktree_in_from_menu_closes_on_back_from_step_1_and_supports_clicks_and_super_k() {
         let mut picker = Picker::new_worktree_in(1, works(), Machine::Local, at_host());
         assert!(
-            picker.keys().contains(&(Hint::Esc, "Close")),
+            picker
+                .keys(luned::keys::SingleKeyShortcuts::Enabled)
+                .contains(&(Hint::Esc, "Close")),
             "opened from menu closes on Esc from step 1: {:?}",
-            picker.keys()
+            picker.keys(luned::keys::SingleKeyShortcuts::Enabled)
         );
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Close);
 
@@ -14129,7 +14294,13 @@ mod tests {
             .unwrap()
             .key
             .to_project_key();
-        assert_eq!(picker.click(Pick::ProjectRow(notes_key)), Picked::Nothing);
+        assert_eq!(
+            picker.click(
+                Pick::ProjectRow(notes_key),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
+            Picked::Nothing
+        );
         assert!(said(&picker).contains("─ notes ─"), "{}", said(&picker));
         assert_eq!(super_k(&mut picker), Picked::Close);
     }
@@ -14211,7 +14382,10 @@ mod tests {
 
         let repeat_y =
             KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
-        assert_eq!(picker.key(&repeat_y), Picked::Nothing);
+        assert_eq!(
+            picker.key(&repeat_y, luned::keys::SingleKeyShortcuts::Enabled),
+            Picked::Nothing
+        );
         assert!(said(&picker).contains("Close the view? 1 agent, 1 busy"));
 
         for back_key in [KeyCode::Backspace, KeyCode::Char('n'), KeyCode::Esc] {
@@ -14376,7 +14550,12 @@ mod tests {
         );
         assert!(picker.awaits(menu));
         let mut buffer = Buffer::empty(Rect::new(0, 0, 200, 50));
-        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 200, 50), UNIX_EPOCH);
+        let (_, cadence, _) = picker.draw(
+            &mut buffer,
+            Rect::new(0, 0, 200, 50),
+            UNIX_EPOCH,
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(cadence.spinning(), "waiting palette spins");
         let shown = said(&picker);
         assert!(shown.contains("─ Delete merged ─"), "{shown}");
@@ -14872,10 +15051,13 @@ mod tests {
         let mut picker = Picker::file_issue(1, works(), Machine::Local, at_host());
         typed(&mut picker, "~/relative-only");
         assert_eq!(
-            picker.click(Pick::ProjectRow(ProjectKey::Folder {
-                on: Machine::Local,
-                folder: crate::worktrees::Folder::typed("~/relative-only").unwrap(),
-            })),
+            picker.click(
+                Pick::ProjectRow(ProjectKey::Folder {
+                    on: Machine::Local,
+                    folder: crate::worktrees::Folder::typed("~/relative-only").unwrap(),
+                }),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Picked::Nothing
         );
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
@@ -14975,9 +15157,10 @@ mod tests {
         assert!(shown.contains("[ ] /security-audit"), "{shown}");
 
         assert_eq!(
-            picker.click(Pick::Skill(
-                skills::Name::new("security-audit".to_owned()).unwrap()
-            )),
+            picker.click(
+                Pick::Skill(skills::Name::new("security-audit".to_owned()).unwrap()),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Picked::Nothing
         );
         let shown = said(&picker);
@@ -15019,7 +15202,10 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert!(said(&picker).contains("─ Ship skills ─"));
         assert_eq!(
-            picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            picker.key(
+                &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Picked::Nothing
         );
         let shown = said(&picker);
@@ -15049,9 +15235,15 @@ mod tests {
         press(&mut picker, KeyCode::Enter);
         typed(&mut picker, "pr auto");
         press(&mut picker, KeyCode::Enter);
-        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(
-            picker.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            picker.key(
+                &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                luned::keys::SingleKeyShortcuts::Enabled
+            ),
             Picked::Done {
                 done: Done::StartFlow {
                     on: Machine::Local,
@@ -15140,7 +15332,10 @@ mod tests {
         assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
         assert!(shown.contains("2 selected"), "{shown}");
 
-        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         let shown = said(&picker);
         assert!(
@@ -15208,7 +15403,10 @@ mod tests {
         );
         assert!(shown.contains("[ ] /claude-only"), "{shown}");
 
-        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         typed(&mut picker, "claude-only");
         press(&mut picker, KeyCode::Char(' '));
         assert_eq!(
@@ -15605,7 +15803,10 @@ mod tests {
         );
         assert_eq!(picker.dirty.worktrees, Some(true));
 
-        picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(picker.rebuild_counts.worktrees, before_tab.worktrees + 1);
         assert_eq!(picker.dirty.worktrees, None);
         let all = rows(&picker);
@@ -15619,7 +15820,10 @@ mod tests {
         );
 
         let before_palette = picker.rebuild_counts;
-        picker.key(&KeyEvent::new(actions::PALETTE.0, actions::PALETTE.1));
+        picker.key(
+            &KeyEvent::new(actions::PALETTE.0, actions::PALETTE.1),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(picker.rebuild_counts.actions, before_palette.actions + 1);
         assert_eq!(picker.rebuild_counts.worktrees, before_palette.worktrees);
         assert_eq!(picker.rebuild_counts.agents, before_palette.agents);
@@ -16004,7 +16208,12 @@ mod tests {
 
         let over = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(over);
-        let (_, cadence, _) = picker.draw(&mut buffer, over, now());
+        let (_, cadence, _) = picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(cadence.spinning(), "history spinner spins while asking");
         let shown = said(&picker);
         assert!(shown.contains("Fix session picker"), "{shown}");
@@ -16018,7 +16227,12 @@ mod tests {
             }])),
         });
         let mut after_buffer = Buffer::empty(over);
-        let (_, after_cadence, _) = picker.draw(&mut after_buffer, over, now());
+        let (_, after_cadence, _) = picker.draw(
+            &mut after_buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         assert!(!after_cadence.spinning());
         assert!(said(&picker).contains("Alpha session"));
     }
@@ -16041,7 +16255,12 @@ mod tests {
         for (width, height) in [(120_u16, 30_u16), (160_u16, 40_u16)] {
             let over = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(over);
-            picker.draw(&mut buffer, over, now());
+            picker.draw(
+                &mut buffer,
+                over,
+                now(),
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             let area = Picker::area(over);
             let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
             let preview = Layout::of(inner).preview.unwrap();
@@ -16062,7 +16281,12 @@ mod tests {
             press(&mut picker, KeyCode::PageDown);
             press(&mut picker, KeyCode::PageDown);
             let mut scrolled = Buffer::empty(over);
-            picker.draw(&mut scrolled, over, now());
+            picker.draw(
+                &mut scrolled,
+                over,
+                now(),
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             let scrolled_text = text(&scrolled, preview).join("\n");
             assert!(
                 scrolled_text.contains("PROMPT_START") || scrolled_text.contains("PROMPT_END"),
@@ -16072,7 +16296,12 @@ mod tests {
             press(&mut picker, KeyCode::PageUp);
             press(&mut picker, KeyCode::PageUp);
             let mut returned = Buffer::empty(over);
-            picker.draw(&mut returned, over, now());
+            picker.draw(
+                &mut returned,
+                over,
+                now(),
+                luned::keys::SingleKeyShortcuts::Enabled,
+            );
             let returned_text = text(&returned, preview).join("\n");
             assert!(
                 returned_text.contains("Match (4 hits)"),
@@ -16217,7 +16446,12 @@ mod tests {
         let picker = history_of(works(), vec![found]);
         let over = Rect::new(0, 0, 120, 30);
         let mut buffer = Buffer::empty(over);
-        picker.draw(&mut buffer, over, now());
+        picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
         let shown = text(&buffer, buffer.area).join("\n");
         assert!(shown.contains("Enter resumes:"), "{shown}");
         assert!(shown.contains("needle"), "{shown}");
@@ -16636,5 +16870,61 @@ mod tests {
         });
         let rendered = said(&picker);
         assert!(rendered.contains("binary file (2048 bytes)"), "{rendered}");
+    }
+
+    #[test]
+    fn picker_confirmation_stages_respect_single_key_shortcuts_modes() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled};
+
+        let mut picker = Picker::open(1, List::Worktrees, works(), Machine::Local, at_host());
+        let config = checkout(CheckoutFile::Repository);
+        picker.mode = Mode::Commands {
+            domain: None,
+            stage: CommandStage::TrustQuickCommand {
+                command: Arc::new(quick_command(
+                    QuickCommandSource::Checkout(config.clone()),
+                    QuickCommandMode::TAB,
+                    "cargo test",
+                )),
+                mode: QuickCommandMode::TAB,
+                config,
+            },
+        };
+
+        let render_in = |picker: &Picker, mode| {
+            let area = Rect::new(0, 0, 80, 20);
+            let mut buf = Buffer::empty(area);
+            let _ = picker.draw(&mut buf, area, SystemTime::UNIX_EPOCH, mode);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert!(render_in(&picker, Alt).contains("<Alt y>"));
+        assert!(render_in(&picker, Disabled).contains("<Ctrl y>"));
+        assert_eq!(
+            picker.key(&KeyEvent::from(KeyCode::Char('y')), Disabled),
+            Picked::Nothing
+        );
+        assert_eq!(
+            picker.key(&KeyEvent::from(KeyCode::Char('n')), Disabled),
+            Picked::Nothing
+        );
+        assert_eq!(
+            picker.key(&KeyEvent::from(KeyCode::Char('y')), Alt),
+            Picked::Nothing
+        );
+        assert!(matches!(
+            picker.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                Disabled,
+            ),
+            Picked::QuickCommand(_)
+        ));
     }
 }

@@ -1,6 +1,12 @@
 import LunePhone
 import SwiftUI
 
+struct Tackling: Identifiable {
+    let project: Project
+
+    var id: UInt64 { project.tag.id }
+}
+
 struct ProjectView: View {
     let seat: ProjectSeat
     @Environment(Luned.self) private var luned
@@ -8,13 +14,13 @@ struct ProjectView: View {
     @State private var asking: AskPlace?
     @State private var startingAgent = false
     @State private var openedDestination: NewAgentDestination?
-    @State private var tackling = false
+    @State private var tackling: Tackling?
     @State private var confirmation: DestructiveConfirmation?
     @State private var closings: Set<UInt64> = []
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: ActionFailure?
     @State private var queuedFlow: String?
-    @State private var heldStartWorktree: Worktree?
+    @State private var heldStart: HeldStart?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -32,9 +38,11 @@ struct ProjectView: View {
                 )
             }
             if let project {
-                if let why = project.holds.unlisted {
+                if let machine, let why = project.holds.unlisted {
                     Section {
-                        ErrorNotice(why, retry: { retryUnlisted(via: machine?.at.via) })
+                        ListingRetryNotice(
+                            why: why, machine: machine,
+                            spoken: .retryingWorktrees(in: project.tag.name))
                     }
                 }
                 if let orchestrator = project.orchestrator {
@@ -88,10 +96,12 @@ struct ProjectView: View {
         }
         .navigationTitle(project?.tag.name ?? "Project")
         .toolbar {
-            if project != nil {
+            if let project {
                 Menu("Start", systemImage: "plus") {
                     Button("New agent", systemImage: "sparkles") { startingAgent = true }
-                    Button("Tackle issues and pulls", systemImage: "checklist") { tackling = true }
+                    Button("Tackle issues and pulls", systemImage: "checklist") {
+                        tackling = Tackling(project: project)
+                    }
                 }
             }
         }
@@ -111,24 +121,26 @@ struct ProjectView: View {
         .navigationDestination(item: $openedDestination) {
             NewAgentDestinationView(destination: $0)
         }
-        .sheet(isPresented: $tackling) {
-            if let project {
-                NavigationStack { WorkView(machine: seat.machine, project: project) }
-            }
+        .sheet(item: $tackling) { opened in
+            NavigationStack { WorkView(machine: seat.machine, project: opened.project) }
         }
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
             feedback: flowFeedback(failureTitle: FlowControlFeedback.updateFailureTitle)
         )
-        .modifier(
-            StartHeldFlowAlert(worktree: $heldStartWorktree) { target, interactive, reason in
-                performFlow(
-                    .start(interactive: interactive, landHold: .manual(reason: reason)),
-                    in: target
-                )
-            }
-        )
+        .sheet(item: $heldStart) { held in
+            HeldStartSheet(
+                machine: seat.machine,
+                worktree: held.worktree,
+                start: { interactive, landHold in
+                    heldStart = nil
+                    performFlow(
+                        .start(interactive: interactive, landHold: landHold), in: held.worktree)
+                },
+                onCancel: { heldStart = nil }
+            )
+        }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
         .announceOfflineMachines(machine.map { [$0] } ?? [])
@@ -202,7 +214,7 @@ extension ProjectView {
                 }
             )
         case .startHeld:
-            heldStartWorktree = worktree
+            heldStart = HeldStart(worktree: worktree)
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
@@ -233,14 +245,6 @@ extension ProjectView {
     private func fail(_ title: String, detail: String) {
         failed = ActionFailure(title, detail: detail)
         sensory.fire(.error)
-    }
-
-    private func retryUnlisted(via host: String?) {
-        if let host {
-            luned.refresh(via: host)
-        } else {
-            Task { await luned.refresh() }
-        }
     }
 
     private func worktreeBusy(for worktree: Worktree) -> WorktreeBusy? {
