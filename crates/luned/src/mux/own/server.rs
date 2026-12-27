@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind, IoSlice};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -1206,6 +1207,7 @@ pub fn followed(
             return Ok(Followed::Incompatible);
         }
     };
+    let mux = matched.pid.map(MuxInstance);
     let streams = matched.streams(Room::asked().map_err(|status| refused(&status))?);
     let since = Instant::now();
     let watched = tasks.block_on(streams.watch());
@@ -1216,14 +1218,22 @@ pub fn followed(
             Heard::Listing(listing) => listing,
             Heard::Ended(followed) => return Ok(followed),
         };
+        let placed_up_to = NonZeroU32::new(listing.placed_up_to);
         let (terminals, mut unread, unsaid) = terminals(listing.terminals);
-        let whole = unread.is_empty();
+        let scope = if unread.is_empty() {
+            let watermark = mux
+                .zip(placed_up_to)
+                .map(|(mux, placed_up_to)| PlacedWatermark::new(mux, placed_up_to));
+            ListingScope::Whole { watermark }
+        } else {
+            ListingScope::Partial
+        };
         unread.extend(unsaid);
         if !told(
             unread,
             TerminalsListed {
                 terminals,
-                whole,
+                scope,
                 since,
             },
         ) {
@@ -1232,11 +1242,52 @@ pub fn followed(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuxInstance(Pid);
+
+impl MuxInstance {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_raw(pid: i32) -> MuxInstance {
+        MuxInstance(Pid::from_raw(pid).expect("test mux pid is non-zero"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedWatermark {
+    mux: MuxInstance,
+    placed_up_to: NonZeroU32,
+}
+
+impl PlacedWatermark {
+    #[must_use]
+    pub fn new(mux: MuxInstance, placed_up_to: NonZeroU32) -> PlacedWatermark {
+        PlacedWatermark { mux, placed_up_to }
+    }
+
+    #[must_use]
+    pub fn covers(self, mux: Option<MuxInstance>, key: TerminalKey) -> bool {
+        mux == Some(self.mux) && self.placed_up_to >= key.id
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListingScope {
+    Partial,
+    Whole { watermark: Option<PlacedWatermark> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalsListed {
     pub terminals: BTreeMap<TerminalKey, Terminal>,
-    pub whole: bool,
+    pub scope: ListingScope,
     pub since: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedTags {
+    pub tags: Vec<(Tag, TerminalKey)>,
+    pub mux: Option<MuxInstance>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1414,7 +1465,7 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        Self::made_in_worktree(cwd, runs, None, tag, size)
+        Self::made_in_worktree(cwd, runs, None, tag, size).map(|(key, _)| key)
     }
 
     pub(crate) fn made_in_worktree(
@@ -1423,7 +1474,7 @@ impl Terminals {
         codex_worktree: Option<&Dir>,
         tag: Tag,
         size: Size,
-    ) -> Result<TerminalKey, Failure> {
+    ) -> Result<(TerminalKey, Option<MuxInstance>), Failure> {
         let opens = opens(cwd, runs, codex_worktree);
         let (columns, rows) = size.get();
         let size = Some(api::Size {
@@ -1435,8 +1486,9 @@ impl Terminals {
             tag: tag.into_bytes(),
             size,
         };
-        let (_, made) = on_started(|server| server.make(request.clone()))?;
-        TerminalKey::read(made.terminal).map_err(Failure::Unread)
+        let (server, made) = on_started(|server| server.make(request.clone()))?;
+        let key = TerminalKey::read(made.terminal).map_err(Failure::Unread)?;
+        Ok((key, server.pid.map(MuxInstance)))
     }
 
     pub fn tagged(&self, tag: &[u8]) -> Result<Option<TerminalKey>, Failure> {
@@ -1447,7 +1499,13 @@ impl Terminals {
     }
 
     pub fn tags(&self) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
-        tags_of(listed()?)
+        Self::tags_with_mux().map(|listed| listed.tags)
+    }
+
+    pub(crate) fn tags_with_mux() -> Result<ListedTags, Failure> {
+        let (listed, mux) = listed_with_mux()?;
+        let tags = tags_of(listed)?;
+        Ok(ListedTags { tags, mux })
     }
 
     pub fn ensure_answering(&self) -> Result<(), Failure> {
@@ -1817,10 +1875,19 @@ pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Tag, TerminalKe
 }
 
 fn listed() -> Result<Vec<api::Terminal>, Failure> {
-    listed_at(&socket()?)
+    listed_with_mux().map(|(terminals, _)| terminals)
 }
 
+fn listed_with_mux() -> Result<(Vec<api::Terminal>, Option<MuxInstance>), Failure> {
+    listed_at_with_mux(&socket()?)
+}
+
+#[cfg(test)]
 fn listed_at(socket: &Path) -> Result<Vec<api::Terminal>, Failure> {
+    listed_at_with_mux(socket).map(|(terminals, _)| terminals)
+}
+
+fn listed_at_with_mux(socket: &Path) -> Result<(Vec<api::Terminal>, Option<MuxInstance>), Failure> {
     let deadline = Instant::now() + MAKING;
     loop {
         if Instant::now() >= deadline {
@@ -1829,11 +1896,11 @@ fn listed_at(socket: &Path) -> Result<Vec<api::Terminal>, Failure> {
             ));
         }
         let Some(server) = tasks::shared().block_on(Server::here_at(socket))? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let listed = server.ask(|mut client| async move { client.list(api::ListRequest {}).await });
         match listed {
-            Ok(listed) => return Ok(listed.terminals),
+            Ok(listed) => return Ok((listed.terminals, server.pid.map(MuxInstance))),
             Err(status) if server.goes(&status) => gone_by(&server, deadline)?,
             Err(status) => return Err(refused(&status)),
         }

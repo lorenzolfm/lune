@@ -267,6 +267,7 @@ struct Harness {
     ended: Option<Ending>,
     empty: OracleEmpty,
     last_terminal: Option<TerminalId>,
+    placed_terminal: Option<TerminalId>,
     last_client: Option<ClientId>,
     last_arrival: Option<Arrival>,
     slots: BTreeMap<TerminalId, OracleSlot>,
@@ -296,6 +297,7 @@ impl Harness {
             ended: None,
             empty: OracleEmpty::Waits,
             last_terminal: None,
+            placed_terminal: None,
             last_client: None,
             last_arrival: None,
             slots: BTreeMap::new(),
@@ -581,6 +583,10 @@ impl Harness {
                     })),
                 );
                 assert!(matches!(previous, Some(OracleSlot::Starting)));
+                self.placed_terminal = Some(
+                    self.placed_terminal
+                        .map_or(key.id, |placed| placed.max(key.id)),
+                );
                 self.empty = OracleEmpty::Ends;
                 true
             }
@@ -1126,7 +1132,23 @@ impl Harness {
             });
         }
         assert!(terminals.len() <= TERMINALS_MAX);
-        api::Listing { terminals }
+        let placed_up_to = match self.placed_terminal {
+            None => 0,
+            Some(placed) => {
+                let lowest_starting = self
+                    .slots
+                    .iter()
+                    .find_map(|(&id, slot)| matches!(slot, OracleSlot::Starting).then_some(id));
+                match lowest_starting {
+                    Some(starting) => placed.said().min(starting.said() - 1),
+                    None => placed.said(),
+                }
+            }
+        };
+        api::Listing {
+            terminals,
+            placed_up_to,
+        }
     }
 
     fn verify(&mut self) {

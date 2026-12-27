@@ -16,7 +16,7 @@ use super::{Command, tag, tagged};
 use crate::config_file::{self, ConfigStamp};
 use crate::log;
 use crate::mcp::{EphemeralFile, McpRegistry, ProjectName};
-use crate::mux::own::server::Terminals;
+use crate::mux::own::server::{ListedTags, MuxInstance, Terminals};
 use crate::mux::{Failure, Runs};
 use crate::shells::Shell;
 
@@ -118,6 +118,7 @@ pub enum Shut {
 
 pub struct MadeTerminal {
     pub key: TerminalKey,
+    pub mux: Option<MuxInstance>,
     pub mcp_artifact: Option<EphemeralFile>,
 }
 
@@ -133,7 +134,7 @@ pub enum Answer {
     Shut(ShutCall, Closed),
     Reaped(ReapCall, Result<(), String>),
     Slept(SleepCall, Slept),
-    Tags(TagsCall, Result<Vec<(Tag, TerminalKey)>, String>),
+    Tags(TagsCall, Result<ListedTags, String>),
 }
 
 pub enum Slept {
@@ -612,8 +613,9 @@ fn answer(id: CallId, call: Call, mcp_cache: &mut McpCache) -> Answer {
                 call: MakeCall(id),
                 terminal,
                 made: made
-                    .map(|key| MadeTerminal {
+                    .map(|(key, mux)| MadeTerminal {
                         key,
+                        mux,
                         mcp_artifact: prepared.artifact,
                     })
                     .map_err(|failure| failure.to_string()),
@@ -632,7 +634,7 @@ fn answer(id: CallId, call: Call, mcp_cache: &mut McpCache) -> Answer {
             Answer::Slept(SleepCall(id), slept)
         }
         Call::Tags => {
-            let tags = Terminals.tags().map_err(|failure| failure.to_string());
+            let tags = Terminals::tags_with_mux().map_err(|failure| failure.to_string());
             Answer::Tags(TagsCall(id), tags)
         }
     }
@@ -824,6 +826,7 @@ mod tests {
                         id: 1.try_into().unwrap(),
                         made: lune_domain::mux::OwnMade::from_nanos(1),
                     },
+                    mux: None,
                     mcp_artifact: prepared.artifact,
                 }),
                 at: Instant::now(),

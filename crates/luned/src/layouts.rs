@@ -44,7 +44,9 @@ use tokio::sync::{mpsc as answers, oneshot};
 
 use crate::api::{self, show_request, show_response};
 use crate::core::{self, Command as Core, Located, Shown, SleepFacts};
-use crate::mux::own::server::{self, Is, TerminalsListed};
+use crate::mux::own::server::{
+    self, Is, ListedTags, ListingScope, MuxInstance, PlacedWatermark, TerminalsListed,
+};
 use crate::program::{self, Ran as Looked};
 use crate::projects::{self, Changed, Failed, Outcome, Store};
 use crate::restart::{RestartFailure, SideOutcome};
@@ -969,6 +971,7 @@ pub fn start(
         hold_arrivals: 0,
         known: BTreeMap::new(),
         listed: BTreeMap::new(),
+        listed_watermark: None,
         looked: false,
         restore_round: BTreeSet::new(),
         restore_last_at: None,
@@ -1023,6 +1026,7 @@ struct Layouts {
     hold_arrivals: u64,
     known: BTreeMap<TerminalViewId, Known>,
     listed: BTreeMap<TerminalKey, server::Terminal>,
+    listed_watermark: Option<PlacedWatermark>,
     looked: bool,
     restore_round: BTreeSet<TerminalViewId>,
     restore_last_at: Option<Instant>,
@@ -1784,18 +1788,38 @@ impl Known {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeardMade {
+    Kept,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
-    Made(Instant),
+    Made {
+        at: Instant,
+        mux: Option<MuxInstance>,
+    },
     Seen,
 }
 
 impl Known {
     fn made_since(&self, since: Instant) -> bool {
         match self.heard {
-            Heard::Made(made) => made >= since,
+            Heard::Made { at, .. } => at >= since,
             Heard::Seen => false,
         }
     }
+
+    fn covered_by(&self, watermark: Option<PlacedWatermark>) -> bool {
+        match (self.heard, watermark) {
+            (Heard::Made { mux, .. }, Some(watermark)) => watermark.covers(mux, self.key),
+            _ => false,
+        }
+    }
+}
+
+fn ended_before_answer(terminal: TerminalViewId) -> String {
+    format!("terminal {terminal} ended before lune-mux answered")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2059,7 +2083,7 @@ impl Layouts {
                 );
                 let none = TerminalsListed {
                     terminals: BTreeMap::new(),
-                    whole: true,
+                    scope: ListingScope::Whole { watermark: None },
                     since,
                 };
                 self.heard_listed(none);
@@ -2071,6 +2095,7 @@ impl Layouts {
                 );
                 self.retain_known(|_, known| known.made_since(since));
                 self.listed.clear();
+                self.listed_watermark = None;
             }
             Command::Worktrees { root, listed, seen } => {
                 let listed = Change::Listed {
@@ -2256,6 +2281,7 @@ impl Layouts {
                 self.looked = true;
                 self.retain_known(|_, known| !gone(known));
                 self.listed.clear();
+                self.listed_watermark = None;
                 self.on_mux_lost_terminals(&lost_views);
             }
             Command::MuxLooked { answer } => {
@@ -2347,9 +2373,11 @@ impl Layouts {
                     "terminal {terminal} is made by the call that asked for it"
                 );
                 let (key, artifact) = match made {
-                    Ok(MadeTerminal { key, mcp_artifact }) => {
-                        (Ok(key), mcp_artifact.map(|file| (key, file)))
-                    }
+                    Ok(MadeTerminal {
+                        key,
+                        mux,
+                        mcp_artifact,
+                    }) => (Ok((key, mux)), mcp_artifact.map(|file| (key, file))),
                     Err(why) => (Err(why), None),
                 };
                 match making.then {
@@ -2461,15 +2489,15 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         inner: Size,
-        key: Result<TerminalKey, String>,
+        key: Result<(TerminalKey, Option<MuxInstance>), String>,
         at: Instant,
         remade: Option<Remade>,
-    ) -> Result<(), String> {
+    ) -> Result<HeardMade, String> {
         assert!(
             !self.awaiting.makes(terminal),
             "terminal {terminal} is made by the one call just answered"
         );
-        let key = key?;
+        let (key, mux) = key?;
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -2487,7 +2515,15 @@ impl Layouts {
         }
         match self.known.get_mut(&terminal) {
             None => {
-                self.made(terminal, key, at, Some(inner), remade);
+                if !self.listed.contains_key(&key)
+                    && self
+                        .listed_watermark
+                        .is_some_and(|watermark| watermark.covers(mux, key))
+                {
+                    self.end_covered_missing(terminal, remade.map(|it| it.at));
+                    return Ok(HeardMade::Ended);
+                }
+                self.made_on(terminal, key, mux, at, Some(inner), remade);
                 if self.listed.contains_key(&key) {
                     let known = self
                         .known
@@ -2509,7 +2545,25 @@ impl Layouts {
             self.known.contains_key(&terminal),
             "terminal {terminal} is known once lune-mux has made it"
         );
-        Ok(())
+        Ok(HeardMade::Kept)
+    }
+
+    fn end_covered_missing(&mut self, terminal: TerminalViewId, remade_at: Option<Instant>) {
+        assert!(
+            !self.known.contains_key(&terminal),
+            "a covered missing terminal is ended before becoming known"
+        );
+        self.wake_follower();
+        if self.flows.is_some() {
+            self.queue_flow_exit(terminal.view(), lune_domain::flows::TerminalExit::Unknown);
+            self.flush_flow_exits();
+        }
+        if self.is_ship_log(terminal.view()) {
+            self.log_ended_at(terminal, remade_at);
+        } else if let Err(failed) = self.closed_with(terminal.view(), CloseSource::Ended(None)) {
+            let stays = format!("terminal {terminal} ended, and stays in its layout");
+            self.troubles.say(format!("{stays}: {}", failed.said()));
+        }
     }
 
     fn holding(&self, terminal: TerminalViewId) -> Holding {
@@ -2534,7 +2588,7 @@ impl Layouts {
         &mut self,
         opening: Opening,
         opener: Opener,
-        key: Result<TerminalKey, String>,
+        key: Result<(TerminalKey, Option<MuxInstance>), String>,
         at: Instant,
     ) {
         let Opening { terminal, inner } = opening;
@@ -2550,24 +2604,42 @@ impl Layouts {
                 }
             }
             Opener::Flow { replaces, answer } => {
-                self.replace(replaces, made.map(|()| view), answer);
+                let result = match made {
+                    Ok(HeardMade::Kept) => Ok(view),
+                    Ok(HeardMade::Ended) => Err(ended_before_answer(terminal)),
+                    Err(why) => Err(why),
+                };
+                self.replace(replaces, result, answer);
             }
             Opener::Orchestrator { opened, answer } => {
-                let _ = answer.send(made.map(|()| opened));
+                let result = match made {
+                    Ok(HeardMade::Kept) => Ok(opened),
+                    Ok(HeardMade::Ended) => Err(ended_before_answer(terminal)),
+                    Err(why) => Err(why),
+                };
+                let _ = answer.send(result);
             }
             Opener::Terminal { answer } => {
-                let result = made.map(|()| {
-                    let known = self.known.get(&terminal).expect("a made terminal is known");
-                    OpenedTerminal {
-                        view,
-                        key: known.key,
+                let result = match made {
+                    Ok(HeardMade::Kept) => {
+                        let known = self.known.get(&terminal).expect("a made terminal is known");
+                        Ok(OpenedTerminal {
+                            view,
+                            key: known.key,
+                        })
                     }
-                });
+                    Ok(HeardMade::Ended) => Err(ended_before_answer(terminal)),
+                    Err(why) => Err(why),
+                };
                 let _ = answer.send(result);
             }
             Opener::Change(ChangeOpens::Found(worktree), answer) => {
                 let said = match made {
-                    Ok(()) => projects::Opened::View(view),
+                    Ok(HeardMade::Kept) => projects::Opened::View(view),
+                    Ok(HeardMade::Ended) => projects::Opened::Unopened(unopened_in(
+                        worktree,
+                        &ended_before_answer(terminal),
+                    )),
                     Err(why) => projects::Opened::Unopened(unopened_in(worktree, &why)),
                 };
                 self.answer_change(
@@ -2580,10 +2652,15 @@ impl Layouts {
             }
             Opener::Change(ChangeOpens::First(first), answer) => {
                 let changed = match made {
-                    Ok(()) => Ok(Outcome::Worktree {
+                    Ok(HeardMade::Kept) => Ok(Outcome::Worktree {
                         worktree: first.worktree,
                         opened: None,
                     }),
+                    Ok(HeardMade::Ended) => Err(Failed::Unopened(self.first_unopened(
+                        &first,
+                        terminal,
+                        &ended_before_answer(terminal),
+                    ))),
                     Err(why) => Err(Failed::Unopened(
                         self.first_unopened(&first, terminal, &why),
                     )),
@@ -2621,7 +2698,7 @@ impl Layouts {
         &mut self,
         restoring: Restoring,
         remaker: Remaker,
-        key: Result<TerminalKey, String>,
+        key: Result<(TerminalKey, Option<MuxInstance>), String>,
         at: Instant,
     ) {
         let Restoring {
@@ -2631,17 +2708,17 @@ impl Layouts {
             care,
             continue_plan,
         } = restoring;
-        let restored_key = key.as_ref().ok().copied();
+        let restored_key = key.as_ref().ok().map(|(key, _)| *key);
         let remade = Remade {
             at,
             restored: restore.map(|it| it.restored_at(at)),
         };
         let made = self.heard_made(terminal, inner, key, at, Some(remade));
-        if made.is_ok() {
+        if matches!(made, Ok(HeardMade::Kept)) {
             self.cared(terminal, care);
         }
         match (remaker, made) {
-            (Remaker::Round, Ok(())) => match continue_plan {
+            (Remaker::Round, Ok(HeardMade::Kept)) => match continue_plan {
                 Some(ContinuePlan::Deliver(spec)) => {
                     if let Some(key) = restored_key {
                         self.ensure_agent_restart_wave();
@@ -2666,6 +2743,21 @@ impl Layouts {
                 }
                 None => {}
             },
+            (Remaker::Round, Ok(HeardMade::Ended)) => {
+                match continue_plan {
+                    Some(ContinuePlan::Deliver(spec)) => {
+                        self.record_agent_restart_failure(
+                            spec.label,
+                            crate::answers::ContinueSkip::TerminalGone.to_string(),
+                        );
+                    }
+                    Some(ContinuePlan::Skipped { label, reason }) => {
+                        self.record_agent_restart_failure(label, reason);
+                    }
+                    None => {}
+                }
+                self.maybe_finish_agent_restart_wave();
+            }
             (Remaker::Round, Err(why)) => {
                 match continue_plan {
                     Some(ContinuePlan::Deliver(spec)) => {
@@ -2678,10 +2770,16 @@ impl Layouts {
                 }
                 let said = self.restore_attempts.failed(terminal.view(), &why);
                 self.troubles.say(said);
+                self.maybe_finish_agent_restart_wave();
             }
-            (Remaker::Revive(revival, answer), Ok(())) => {
+            (Remaker::Revive(revival, answer), Ok(HeardMade::Kept)) => {
                 let changed = self.revived(&revival.worktree, terminal.view());
                 self.answer_change(answer, Ok(changed));
+            }
+            (Remaker::Revive(revival, answer), Ok(HeardMade::Ended)) => {
+                let why = ended_before_answer(terminal);
+                let failed = Failed::Refused(unopened_in(revival.worktree.id(), &why));
+                self.answer_change(answer, Err(failed));
             }
             (Remaker::Revive(revival, answer), Err(why)) => {
                 let Revival {
@@ -3283,6 +3381,7 @@ impl Layouts {
             self.troubles.say(format!("{stays}: {why}"));
             return unopened;
         }
+        self.forget_closed_project(project);
         let projects = self
             .store
             .projects()
@@ -4264,12 +4363,17 @@ impl Layouts {
     }
 
     fn log_ended(&mut self, log: TerminalViewId) {
-        assert!(self.is_ship_log(log.view()));
-        let after = self
+        let remade_at = self
             .known
             .get(&log)
             .and_then(|known| known.remade.as_ref())
-            .map(|remade| remade.at.elapsed());
+            .map(|remade| remade.at);
+        self.log_ended_at(log, remade_at);
+    }
+
+    fn log_ended_at(&mut self, log: TerminalViewId, remade_at: Option<Instant>) {
+        assert!(self.is_ship_log(log.view()));
+        let after = remade_at.map(|at| at.elapsed());
         self.remove_known(log);
         match after {
             Some(after) if after < RESTORE_SETTLE => {
@@ -4726,7 +4830,7 @@ impl Layouts {
         match self.known.get(&terminal) {
             Some(known) => match self.listed.get(&known.key) {
                 Some(listed) => matches!(listed.is, Is::Running { .. }),
-                None => matches!(known.heard, Heard::Made(_)),
+                None => matches!(known.heard, Heard::Made { .. }),
             },
             None => false,
         }
@@ -5198,7 +5302,7 @@ impl Layouts {
         };
         let log = self.is_ship_log(view);
         let Some(listed) = self.listed.get(&known.key) else {
-            return !log && matches!(known.heard, Heard::Made(_));
+            return !log && matches!(known.heard, Heard::Made { .. });
         };
         match &listed.is {
             Is::Ended { .. } => false,
@@ -5891,11 +5995,23 @@ impl Layouts {
         sized: Option<Size>,
         remade: Option<Remade>,
     ) {
+        self.made_on(terminal, key, None, at, sized, remade);
+    }
+
+    fn made_on(
+        &mut self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        mux: Option<MuxInstance>,
+        at: Instant,
+        sized: Option<Size>,
+        remade: Option<Remade>,
+    ) {
         assert!(
             at <= Instant::now(),
             "a terminal is made before it is heard"
         );
-        let heard = Heard::Made(at);
+        let heard = Heard::Made { at, mux };
         let known = Known {
             key,
             heard,
@@ -5911,6 +6027,10 @@ impl Layouts {
             self.known.insert(terminal, known).is_none(),
             "terminal {terminal} is made once"
         );
+        self.wake_follower();
+    }
+
+    fn wake_follower(&mut self) {
         match self.follower.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) => {}
             Err(TrySendError::Disconnected(())) => {
@@ -6015,16 +6135,12 @@ impl Layouts {
         self.awaited();
     }
 
-    fn adopt(
-        &mut self,
-        lost: BTreeMap<ViewId, TerminalViewId>,
-        tags: Result<Vec<(lune_protocol::tag::Tag, TerminalKey)>, String>,
-    ) {
+    fn adopt(&mut self, lost: BTreeMap<ViewId, TerminalViewId>, tags: Result<ListedTags, String>) {
         assert!(
             self.restore_round.is_empty(),
             "a round begins once its terminals are looked for"
         );
-        let tags = match tags {
+        let ListedTags { tags, mux } = match tags {
             Ok(tags) => tags,
             Err(failure) => {
                 for terminal in lost.keys() {
@@ -6048,7 +6164,22 @@ impl Layouts {
             {
                 continue;
             }
-            self.made(terminal, key, Instant::now(), None, None);
+            if !self.listed.contains_key(&key)
+                && self
+                    .listed_watermark
+                    .is_some_and(|watermark| watermark.covers(mux, key))
+            {
+                self.end_covered_missing(terminal, None);
+                continue;
+            }
+            self.made_on(terminal, key, mux, Instant::now(), None, None);
+            if self.listed.contains_key(&key) {
+                let known = self
+                    .known
+                    .get_mut(&terminal)
+                    .expect("an adopted terminal is known");
+                known.heard = Heard::Seen;
+            }
         }
         let lost: BTreeSet<TerminalViewId> = lost.into_values().collect();
         assert!(adopted.is_subset(&lost), "only a lost terminal is adopted");
@@ -7709,9 +7840,13 @@ impl Layouts {
     fn heard_listed(&mut self, listed: TerminalsListed) {
         let TerminalsListed {
             mut terminals,
-            whole,
+            scope,
             since,
         } = listed;
+        let (whole, watermark) = match scope {
+            ListingScope::Whole { watermark } => (true, watermark),
+            ListingScope::Partial => (false, None),
+        };
         self.looked |= whole;
         if whole {
             self.slept.retain(|key| terminals.contains_key(key));
@@ -7724,6 +7859,7 @@ impl Layouts {
         }
         let Some(projects) = self.store.projects() else {
             self.listed = terminals;
+            self.listed_watermark = watermark;
             return;
         };
         let mut found: BTreeMap<TerminalViewId, (TerminalKey, Option<Size>)> = BTreeMap::new();
@@ -7772,7 +7908,9 @@ impl Layouts {
         let closing = |terminal: TerminalViewId| awaiting.closes(terminal);
         let ended: Vec<TerminalViewId> = if whole {
             let gone = |(terminal, known): &(&TerminalViewId, &Known)| {
-                !found.contains_key(*terminal) && known.heard == Heard::Seen && !closing(**terminal)
+                !found.contains_key(*terminal)
+                    && (known.heard == Heard::Seen || known.covered_by(watermark))
+                    && !closing(**terminal)
             };
             self.known
                 .iter()
@@ -7833,6 +7971,7 @@ impl Layouts {
             "no two terminals share a key of lune-mux"
         );
         let before = std::mem::replace(&mut self.listed, terminals);
+        self.listed_watermark = watermark;
         if self.flows.is_some() {
             let newly_ended: Vec<(ViewId, lune_domain::flows::TerminalExit)> = self
                 .known
@@ -11558,6 +11697,7 @@ mod tests {
             hold_arrivals: 0,
             known: BTreeMap::new(),
             listed: BTreeMap::new(),
+            listed_watermark: None,
             looked: false,
             restore_round: BTreeSet::new(),
             restore_last_at: None,
@@ -11625,13 +11765,20 @@ mod tests {
                 Ok(()),
                 "{how}: a terminal made while another is seen wakes the follower"
             );
-            let Heard::Made(since) = layouts.known[&made].heard else {
+            let Heard::Made { at: since, .. } = layouts.known[&made].heard else {
                 panic!("{how}: a made terminal is heard as made");
             };
             let before = since.checked_sub(Duration::from_nanos(1)).unwrap();
-            layouts
-                .known
-                .insert(stale, known(key(2), Heard::Made(before)));
+            layouts.known.insert(
+                stale,
+                known(
+                    key(2),
+                    Heard::Made {
+                        at: before,
+                        mux: None,
+                    },
+                ),
+            );
 
             layouts.heard(went(since));
             assert_eq!(
@@ -11725,6 +11872,7 @@ mod tests {
             terminal: log,
             made: Ok(MadeTerminal {
                 key,
+                mux: None,
                 mcp_artifact: None,
             }),
             at: Instant::now(),
@@ -12315,7 +12463,7 @@ mod tests {
         drop(told);
         layouts.heard_listed(TerminalsListed {
             terminals: BTreeMap::from([(key, confirmed)]),
-            whole: true,
+            scope: ListingScope::Whole { watermark: None },
             since: Instant::now(),
         });
         assert!(
@@ -12433,7 +12581,7 @@ mod tests {
         );
         layouts.heard_listed(TerminalsListed {
             terminals: BTreeMap::from([(key, listed_term.clone())]),
-            whole: true,
+            scope: ListingScope::Whole { watermark: None },
             since: Instant::now(),
         });
         assert!(
@@ -12451,12 +12599,12 @@ mod tests {
         );
         layouts.heard_listed(TerminalsListed {
             terminals: BTreeMap::from([(key, listed_term.clone())]),
-            whole: true,
+            scope: ListingScope::Whole { watermark: None },
             since: Instant::now(),
         });
         layouts.heard_listed(TerminalsListed {
             terminals: BTreeMap::new(),
-            whole: true,
+            scope: ListingScope::Whole { watermark: None },
             since: Instant::now(),
         });
         assert!(
@@ -12483,7 +12631,7 @@ mod tests {
         };
         layouts.heard_listed(TerminalsListed {
             terminals: BTreeMap::from([(live, listed_term)]),
-            whole: true,
+            scope: ListingScope::Whole { watermark: None },
             since: Instant::now(),
         });
         assert!(layouts.known.contains_key(&terminal));
@@ -12564,7 +12712,7 @@ mod tests {
             listed.tag = tag(view);
             TerminalsListed {
                 terminals: keys.iter().map(|key| (*key, listed.clone())).collect(),
-                whole: true,
+                scope: ListingScope::Whole { watermark: None },
                 since: Instant::now(),
             }
         };
@@ -15292,6 +15440,7 @@ mod tests {
             terminal,
             made: Ok(MadeTerminal {
                 key: mux_key(1),
+                mux: None,
                 mcp_artifact: Some(tracked),
             }),
             at: Instant::now(),
@@ -15328,6 +15477,7 @@ mod tests {
             terminal: closed,
             made: Ok(MadeTerminal {
                 key: mux_key(2),
+                mux: None,
                 mcp_artifact: Some(orphan),
             }),
             at: Instant::now(),
@@ -15574,5 +15724,577 @@ mod tests {
             layouts.move_view(other_view.view(), closing_wt),
             Err(Failed::Refused(_))
         ));
+    }
+
+    fn watermark_test_layouts(
+        scratch: &Path,
+    ) -> (
+        Layouts,
+        WorktreeId,
+        Dir,
+        mpsc::Receiver<Core>,
+        mpsc::Receiver<()>,
+        Box<dyn std::any::Any>,
+    ) {
+        let (core, told) = mpsc::sync_channel(64);
+        let (follower, woken) = mpsc::sync_channel(8);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
+        let home_dir = scratch.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(home.clone(), None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("adding folder makes a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        (layouts, worktree, home, told, woken, keep_calls)
+    }
+
+    fn open_shell_in_worktree(
+        layouts: &mut Layouts,
+        worktree: WorktreeId,
+    ) -> (
+        TerminalViewId,
+        oneshot::Receiver<Result<OpenedTerminal, String>>,
+    ) {
+        let (answer, rx) = oneshot::channel();
+        layouts.heard(Command::OpenTerminal {
+            worktree,
+            placement: TerminalPlacement::Tab,
+            opens: Opens::Shell,
+            name: None,
+            ask: None,
+            answer,
+        });
+        let terminal = *layouts
+            .awaiting
+            .making
+            .keys()
+            .next_back()
+            .expect("OpenTerminal queues a Make call");
+        (terminal, rx)
+    }
+
+    #[test]
+    fn shell_that_exits_while_make_is_in_flight_ends_in_both_race_orders() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, _home, _told, _woken, _keep_calls) =
+            watermark_test_layouts(scratch.path());
+
+        let mux = MuxInstance::from_raw(4242);
+        let since = Instant::now();
+        let whole = |mux: MuxInstance, up_to: u32| ListingScope::Whole {
+            watermark: Some(PlacedWatermark::new(mux, NonZeroU32::new(up_to).unwrap())),
+        };
+
+        let (order1, mut order1_rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let key1 = mux_key(1);
+        let mut listed1 = running(None, Some(Doing::Ready));
+        listed1.tag = tag(order1.view());
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([(key1, listed1)]),
+            scope: whole(mux, 1),
+            since,
+        });
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: whole(mux, 1),
+            since,
+        });
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&order1].call,
+            terminal: order1,
+            made: Ok(MadeTerminal {
+                key: key1,
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(order1_rx.try_recv().unwrap().is_err());
+        assert!(!layouts.known.contains_key(&order1));
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(order1.view())
+                .is_none(),
+            "order 1: terminal listed while in flight then gone is closed on Answer::Made"
+        );
+
+        let (order2, mut order2_rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let key2 = mux_key(2);
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&order2].call,
+            terminal: order2,
+            made: Ok(MadeTerminal {
+                key: key2,
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(order2_rx.try_recv().unwrap().is_ok());
+        assert!(layouts.known.contains_key(&order2));
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: ListingScope::Partial,
+            since,
+        });
+        assert!(
+            layouts.known.contains_key(&order2),
+            "partial listing must not end Heard::Made terminal"
+        );
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: ListingScope::Whole { watermark: None },
+            since,
+        });
+        assert!(
+            layouts.known.contains_key(&order2),
+            "listing without placed_up_to must not end Heard::Made terminal"
+        );
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: whole(MuxInstance::from_raw(9999), 2),
+            since,
+        });
+        assert!(
+            layouts.known.contains_key(&order2),
+            "listing from a different mux instance must not end Heard::Made terminal"
+        );
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: whole(mux, 2),
+            since,
+        });
+        assert!(!layouts.known.contains_key(&order2));
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(order2.view())
+                .is_none(),
+            "order 2: covered missing terminal is closed on whole listing"
+        );
+
+        let (order2b, mut order2b_rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let key3 = mux_key(3);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: whole(mux, 3),
+            since,
+        });
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&order2b].call,
+            terminal: order2b,
+            made: Ok(MadeTerminal {
+                key: key3,
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(order2b_rx.try_recv().unwrap().is_err());
+        assert!(!layouts.known.contains_key(&order2b));
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(order2b.view())
+                .is_none(),
+            "order 2b: terminal placed and closed between snapshots is closed on Answer::Made"
+        );
+
+        let (cross_mux, mut cross_mux_rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let new_mux = MuxInstance::from_raw(5353);
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&cross_mux].call,
+            terminal: cross_mux,
+            made: Ok(MadeTerminal {
+                key: mux_key(1),
+                mux: Some(new_mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(cross_mux_rx.try_recv().unwrap().is_ok());
+        assert!(
+            layouts.known.contains_key(&cross_mux),
+            "stale watermark from old mux instance must not end terminal made in new mux"
+        );
+    }
+
+    #[test]
+    fn restored_shell_covered_by_watermark_closes_without_retrying() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, _home, _told, _woken, _keep_calls) =
+            watermark_test_layouts(scratch.path());
+        let (terminal, _open_rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let call = layouts.awaiting.making[&terminal].call;
+        layouts.awaiting.making.insert(
+            terminal,
+            Making {
+                call,
+                then: OnMade::Restore(
+                    Restoring {
+                        terminal,
+                        inner: UNSHOWN_SIZE,
+                        restore: None,
+                        care: Aftercare {
+                            forget_home: false,
+                            clear_resume: false,
+                            ran: None,
+                        },
+                        continue_plan: Some(ContinuePlan::Deliver(ContinueSpec {
+                            label: "claude in home".to_owned(),
+                            program: "claude".to_owned(),
+                            harness: Some(Harness::ClaudeCode),
+                        })),
+                    },
+                    Remaker::Round,
+                ),
+            },
+        );
+
+        let mux = MuxInstance::from_raw(7777);
+        let since = Instant::now();
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: ListingScope::Whole {
+                watermark: Some(PlacedWatermark::new(mux, NonZeroU32::new(5).unwrap())),
+            },
+            since,
+        });
+
+        layouts.heard_answer(Answer::Made {
+            call,
+            terminal,
+            made: Ok(MadeTerminal {
+                key: mux_key(5),
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(!layouts.known.contains_key(&terminal));
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(terminal.view())
+                .is_none(),
+            "restored shell already covered and missing closes cleanly"
+        );
+        assert!(
+            layouts.restore_round.is_empty() && !layouts.awaiting.makes(terminal),
+            "covered restored shell schedules no retry"
+        );
+        assert!(
+            layouts.agent_restart_wave.is_none(),
+            "agent restart wave finishes once the last covered restored shell ends"
+        );
+        let _ = worktree;
+    }
+
+    #[test]
+    fn adopted_shell_carries_mux_and_ends_when_covered_by_watermark() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, _home, _told, _woken, _keep_calls) =
+            watermark_test_layouts(scratch.path());
+        let mux = MuxInstance::from_raw(6161);
+        let since = Instant::now();
+
+        let (later_exit, _rx1) = open_shell_in_worktree(&mut layouts, worktree);
+        layouts.awaiting.making.remove(&later_exit);
+        let key1 = mux_key(1);
+        layouts.adopt(
+            BTreeMap::from([(later_exit.view(), later_exit)]),
+            Ok(ListedTags {
+                tags: vec![(tag(later_exit.view()), key1)],
+                mux: Some(mux),
+            }),
+        );
+        assert!(layouts.known.contains_key(&later_exit));
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: ListingScope::Whole {
+                watermark: Some(PlacedWatermark::new(mux, NonZeroU32::new(1).unwrap())),
+            },
+            since,
+        });
+        assert!(
+            !layouts.known.contains_key(&later_exit),
+            "adopted shell carries mux and ends on covered whole listing"
+        );
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(later_exit.view())
+                .is_none(),
+            "adopted shell that exited is closed from its layout"
+        );
+
+        let (already_gone, _rx2) = open_shell_in_worktree(&mut layouts, worktree);
+        layouts.awaiting.making.remove(&already_gone);
+        let key2 = mux_key(2);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: ListingScope::Whole {
+                watermark: Some(PlacedWatermark::new(mux, NonZeroU32::new(2).unwrap())),
+            },
+            since,
+        });
+        layouts.adopt(
+            BTreeMap::from([(already_gone.view(), already_gone)]),
+            Ok(ListedTags {
+                tags: vec![(tag(already_gone.view()), key2)],
+                mux: Some(mux),
+            }),
+        );
+        assert!(
+            !layouts.known.contains_key(&already_gone),
+            "adopted shell already covered and missing does not enter known"
+        );
+        assert!(
+            layouts.restore_round.is_empty(),
+            "adopted shell already covered and missing is not re-queued for restore"
+        );
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(already_gone.view())
+                .is_none(),
+            "adopted shell already covered and missing is closed from its layout"
+        );
+    }
+
+    #[test]
+    fn covered_missing_make_reports_error_to_flow_orchestrator_revive_and_backs_off_ship_log() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, _home, _told, _woken, _keep_calls) =
+            watermark_test_layouts(scratch.path());
+        let mux = MuxInstance::from_raw(8181);
+        let since = Instant::now();
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::new(),
+            scope: ListingScope::Whole {
+                watermark: Some(PlacedWatermark::new(mux, NonZeroU32::new(10).unwrap())),
+            },
+            since,
+        });
+
+        let (flow_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let flow_call = layouts.awaiting.making[&flow_terminal].call;
+        let (flow_tx, mut flow_rx) = oneshot::channel();
+        layouts.awaiting.making.insert(
+            flow_terminal,
+            Making {
+                call: flow_call,
+                then: OnMade::Open(
+                    Opening {
+                        terminal: flow_terminal,
+                        inner: UNSHOWN_SIZE,
+                    },
+                    Opener::Flow {
+                        replaces: None,
+                        answer: flow_tx,
+                    },
+                ),
+            },
+        );
+        layouts.heard_answer(Answer::Made {
+            call: flow_call,
+            terminal: flow_terminal,
+            made: Ok(MadeTerminal {
+                key: mux_key(1),
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(
+            flow_rx.try_recv().unwrap().is_err(),
+            "flow opener receives Err instead of a closed ViewId"
+        );
+
+        let (found_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let found_call = layouts.awaiting.making[&found_terminal].call;
+        let (found_tx, mut found_rx) = oneshot::channel();
+        layouts.awaiting.making.insert(
+            found_terminal,
+            Making {
+                call: found_call,
+                then: OnMade::Open(
+                    Opening {
+                        terminal: found_terminal,
+                        inner: UNSHOWN_SIZE,
+                    },
+                    Opener::Change(ChangeOpens::Found(worktree), found_tx),
+                ),
+            },
+        );
+        layouts.heard_answer(Answer::Made {
+            call: found_call,
+            terminal: found_terminal,
+            made: Ok(MadeTerminal {
+                key: mux_key(2),
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(
+            matches!(
+                found_rx.try_recv().unwrap(),
+                Ok(Changed {
+                    outcome: Outcome::Found {
+                        opened: Some(projects::Opened::Unopened(_)),
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "ChangeOpens::Found reports Unopened instead of a closed ViewId"
+        );
+
+        let (revive_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let revive_call = layouts.awaiting.making[&revive_terminal].call;
+        let (revive_tx, mut revive_rx) = oneshot::channel();
+        let entry = layouts
+            .snapshot_view(revive_terminal.view(), CloseSource::Ended(None))
+            .unwrap();
+        layouts.awaiting.making.insert(
+            revive_terminal,
+            Making {
+                call: revive_call,
+                then: OnMade::Restore(
+                    Restoring {
+                        terminal: revive_terminal,
+                        inner: UNSHOWN_SIZE,
+                        restore: None,
+                        care: Aftercare {
+                            forget_home: false,
+                            clear_resume: false,
+                            ran: None,
+                        },
+                        continue_plan: None,
+                    },
+                    Remaker::Revive(
+                        Box::new(Revival {
+                            entry,
+                            worktree: RevivedWorktree::Existing(worktree),
+                            staged: false,
+                        }),
+                        revive_tx,
+                    ),
+                ),
+            },
+        );
+        layouts.heard_answer(Answer::Made {
+            call: revive_call,
+            terminal: revive_terminal,
+            made: Ok(MadeTerminal {
+                key: mux_key(3),
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(
+            matches!(revive_rx.try_recv().unwrap(), Err(Failed::Refused(_))),
+            "Remaker::Revive reports Refused instead of a closed ViewId"
+        );
+
+        let (orch_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let orch_call = layouts.awaiting.making[&orch_terminal].call;
+        let project = layouts.kept().unwrap().find(worktree).unwrap().0.id();
+        let (orch_tx, mut orch_rx) = oneshot::channel();
+        layouts.awaiting.making.insert(
+            orch_terminal,
+            Making {
+                call: orch_call,
+                then: OnMade::Open(
+                    Opening {
+                        terminal: orch_terminal,
+                        inner: UNSHOWN_SIZE,
+                    },
+                    Opener::Orchestrator {
+                        opened: crate::orchestrators::OpenedOrchestrator {
+                            project,
+                            project_name: "home".to_owned(),
+                            worktree,
+                            view: orch_terminal.view(),
+                            role: lune_domain::projects::Role::ProjectOrchestrator,
+                            created: true,
+                            replaced: None,
+                        },
+                        answer: orch_tx,
+                    },
+                ),
+            },
+        );
+        layouts.heard_answer(Answer::Made {
+            call: orch_call,
+            terminal: orch_terminal,
+            made: Ok(MadeTerminal {
+                key: mux_key(4),
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(
+            orch_rx.try_recv().unwrap().is_err(),
+            "orchestrator opener receives Err instead of registering a closed ViewId"
+        );
+
+        let log = layouts.ship_log(worktree).unwrap();
+        let shipped_call = layouts.awaiting.making[&log].call;
+        layouts.heard_answer(Answer::Made {
+            call: shipped_call,
+            terminal: log,
+            made: Ok(MadeTerminal {
+                key: mux_key(5),
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert_eq!(
+            layouts.restore_attempts.failures.get(&log.view()).copied(),
+            Some(1),
+            "ship log covered missing before RESTORE_SETTLE charges a crash attempt instead of resetting backoff"
+        );
     }
 }
