@@ -14,7 +14,7 @@ struct ProjectView: View {
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: ActionFailure?
     @State private var queuedFlow: String?
-    @State private var heldStartWorktree: Worktree?
+    @State private var heldStart: HeldStart?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -123,14 +123,18 @@ struct ProjectView: View {
             flowCoordinator,
             feedback: flowFeedback(failureTitle: FlowControlFeedback.updateFailureTitle)
         )
-        .modifier(
-            StartHeldFlowAlert(worktree: $heldStartWorktree) { target, interactive, reason in
-                performFlow(
-                    .start(interactive: interactive, landHold: .manual(reason: reason)),
-                    in: target
-                )
-            }
-        )
+        .sheet(item: $heldStart) { held in
+            HeldStartSheet(
+                machine: seat.machine,
+                worktree: held.worktree,
+                start: { interactive, landHold in
+                    heldStart = nil
+                    performFlow(
+                        .start(interactive: interactive, landHold: landHold), in: held.worktree)
+                },
+                onCancel: { heldStart = nil }
+            )
+        }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
         .announceOfflineMachines(machine.map { [$0] } ?? [])
@@ -204,7 +208,7 @@ extension ProjectView {
                 }
             )
         case .startHeld:
-            heldStartWorktree = worktree
+            heldStart = HeldStart(worktree: worktree)
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(

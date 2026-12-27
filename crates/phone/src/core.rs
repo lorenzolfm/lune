@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use lune_domain::flows::{
-    HoldReason, MoveTo, StartLandHold, move_request, set_hold_request, set_start_after_request,
+    AskedTerms, HoldReason, MoveTo, StartLandHold, move_request, set_hold_request,
+    set_start_after_request, start_entry,
 };
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
@@ -834,38 +835,7 @@ impl Core {
         land_hold: LandHold,
     ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
-        let mode = if interactive {
-            api::FlowMode::Interactive
-        } else {
-            api::FlowMode::Unattended
-        };
-        let entry = match (land_hold, prompt) {
-            (LandHold::Manual { reason }, implement_prompt) => {
-                let reason = hold_reason(reason.as_deref())
-                    .map_err(Unanswered::refused)?
-                    .map(|why| why.as_str().to_owned());
-                api::start_flow_request::Entry::HeldStart(api::start_flow_request::HeldStart {
-                    implement_prompt,
-                    effort: None,
-                    hold: Some(api::start_flow_request::held_start::Hold::Manual(
-                        api::start_flow_request::ManualHold { reason },
-                    )),
-                })
-            }
-            (LandHold::Unheld, Some(words)) => {
-                api::start_flow_request::Entry::ImplementPrompt(words)
-            }
-            (LandHold::Unheld, None) => api::start_flow_request::Entry::PullRequest(()),
-        };
-        let request = api::StartFlowRequest {
-            on: self::on(on),
-            worktree,
-            flow_name: None,
-            mode: mode.into(),
-            harness: api::Harness::Unspecified.into(),
-            entry: Some(entry),
-            review_skills: None,
-        };
+        let request = start_flow_request(on, worktree, interactive, prompt, land_hold)?;
         self.on_runtime(async move {
             let reply = rpc
                 .unary(Refusals::Changes, |mut daemon| async move {
@@ -888,16 +858,7 @@ impl Core {
         land_hold: LandHold,
     ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
-        let hold = match land_hold {
-            LandHold::Unheld => None,
-            LandHold::Manual { reason } => Some(StartLandHold::Manual(
-                hold_reason(reason.as_deref()).map_err(Unanswered::refused)?,
-            )),
-        };
-        let owner =
-            WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
-        let mut request = set_hold_request(owner, hold.as_ref());
-        request.on = self::on(on);
+        let request = set_flow_hold_request(on, worktree, land_hold)?;
         self.on_runtime(async move {
             let reply = rpc
                 .unary(Refusals::Changes, |mut daemon| async move {
@@ -1549,6 +1510,54 @@ fn hold_reason(typed: Option<&str>) -> Result<Option<HoldReason>, String> {
         .transpose()
 }
 
+fn asked_land_hold(land_hold: LandHold) -> Result<Option<StartLandHold>, Unanswered> {
+    let hold = match land_hold {
+        LandHold::Unheld => return Ok(None),
+        LandHold::Manual { reason } => hold_reason(reason.as_deref()).map(StartLandHold::Manual),
+        LandHold::LandAfter { target } => target.try_into().map(StartLandHold::After),
+    };
+    hold.map(Some).map_err(Unanswered::refused)
+}
+
+fn start_flow_request(
+    on: Option<String>,
+    worktree: u64,
+    interactive: bool,
+    prompt: Option<String>,
+    land_hold: LandHold,
+) -> Result<api::StartFlowRequest, Unanswered> {
+    let mode = if interactive {
+        api::FlowMode::Interactive
+    } else {
+        api::FlowMode::Unattended
+    };
+    let terms = AskedTerms {
+        land_hold: asked_land_hold(land_hold)?,
+        ..AskedTerms::default()
+    };
+    Ok(api::StartFlowRequest {
+        on: self::on(on),
+        worktree,
+        flow_name: None,
+        mode: mode.into(),
+        harness: api::Harness::Unspecified.into(),
+        entry: Some(start_entry(prompt, None, &terms)),
+        review_skills: None,
+    })
+}
+
+fn set_flow_hold_request(
+    on: Option<String>,
+    worktree: u64,
+    land_hold: LandHold,
+) -> Result<api::SetFlowHoldRequest, Unanswered> {
+    let hold = asked_land_hold(land_hold)?;
+    let owner = WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
+    let mut request = set_hold_request(owner, hold.as_ref());
+    request.on = self::on(on);
+    Ok(request)
+}
+
 fn clear_start_after_request(
     on: Option<String>,
     worktree: u64,
@@ -1607,6 +1616,7 @@ fn switch_taken(asked: Option<Harness>, flow: Option<&api::FlowSummary>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::LandAfterTarget;
 
     #[test]
     fn chat_only_accepts_text_after_the_expected_agent_identifies_its_session() {
@@ -2208,5 +2218,166 @@ mod tests {
             "stopping the second core ends its watch",
             &restarted_drop_rx,
         );
+    }
+
+    #[test]
+    fn start_flow_request_encodes_land_after_targets_and_rejects_invalid_ones() {
+        use api::start_flow_request::{Entry, HeldStart, held_start};
+
+        let after_wt = start_flow_request(
+            Some("mac".to_owned()),
+            7,
+            true,
+            Some("ship it".to_owned()),
+            LandHold::LandAfter {
+                target: LandAfterTarget::Worktree { id: 42 },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_wt.on,
+            Some(On {
+                destination: "mac".to_owned(),
+            })
+        );
+        assert_eq!(after_wt.worktree, 7);
+        assert_eq!(after_wt.mode, i32::from(api::FlowMode::Interactive));
+        assert_eq!(
+            after_wt.entry,
+            Some(Entry::HeldStart(HeldStart {
+                implement_prompt: Some("ship it".to_owned()),
+                effort: None,
+                hold: Some(held_start::Hold::AfterWorktree(42)),
+            }))
+        );
+
+        let after_pr = start_flow_request(
+            None,
+            7,
+            false,
+            None,
+            LandHold::LandAfter {
+                target: LandAfterTarget::PrNumber { number: 1606 },
+            },
+        )
+        .unwrap();
+        assert_eq!(after_pr.mode, i32::from(api::FlowMode::Unattended));
+        assert_eq!(
+            after_pr.entry,
+            Some(Entry::HeldStart(HeldStart {
+                implement_prompt: None,
+                effort: None,
+                hold: Some(held_start::Hold::AfterPrNumber(1606)),
+            }))
+        );
+
+        let url = "https://github.com/lorenzolfm/lune/pull/1606";
+        let after_url = start_flow_request(
+            None,
+            7,
+            false,
+            None,
+            LandHold::LandAfter {
+                target: LandAfterTarget::PrUrl {
+                    url: format!(" {url} "),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_url.entry,
+            Some(Entry::HeldStart(HeldStart {
+                implement_prompt: None,
+                effort: None,
+                hold: Some(held_start::Hold::AfterPrUrl(url.to_owned())),
+            }))
+        );
+
+        assert!(matches!(
+            start_flow_request(
+                None,
+                7,
+                false,
+                None,
+                LandHold::LandAfter {
+                    target: LandAfterTarget::Worktree { id: 0 },
+                },
+            ),
+            Err(Unanswered::Refused { .. })
+        ));
+        assert!(matches!(
+            start_flow_request(
+                None,
+                7,
+                false,
+                None,
+                LandHold::LandAfter {
+                    target: LandAfterTarget::PrNumber { number: 0 },
+                },
+            ),
+            Err(Unanswered::Refused { .. })
+        ));
+        assert!(matches!(
+            start_flow_request(
+                None,
+                7,
+                false,
+                None,
+                LandHold::LandAfter {
+                    target: LandAfterTarget::PrUrl {
+                        url: "not-a-pr-url".to_owned(),
+                    },
+                },
+            ),
+            Err(Unanswered::Refused { .. })
+        ));
+    }
+
+    #[test]
+    fn set_flow_hold_request_encodes_land_after_targets_and_clear() {
+        use api::set_flow_hold_request::Hold;
+
+        let after_wt = set_flow_hold_request(
+            Some("mac".to_owned()),
+            7,
+            LandHold::LandAfter {
+                target: LandAfterTarget::Worktree { id: 19 },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_wt.on,
+            Some(On {
+                destination: "mac".to_owned(),
+            })
+        );
+        assert_eq!(after_wt.worktree, 7);
+        assert_eq!(after_wt.hold, Some(Hold::AfterWorktree(19)));
+
+        let after_pr = set_flow_hold_request(
+            None,
+            7,
+            LandHold::LandAfter {
+                target: LandAfterTarget::PrNumber { number: 42 },
+            },
+        )
+        .unwrap();
+        assert_eq!(after_pr.hold, Some(Hold::AfterPrNumber(42)));
+
+        let url = "https://github.com/lorenzolfm/lune/pull/42";
+        let after_url = set_flow_hold_request(
+            None,
+            7,
+            LandHold::LandAfter {
+                target: LandAfterTarget::PrUrl {
+                    url: url.to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(after_url.hold, Some(Hold::AfterPrUrl(url.to_owned())));
+
+        let cleared = set_flow_hold_request(None, 7, LandHold::Unheld).unwrap();
+        assert_eq!(cleared.hold, Some(Hold::Clear(())));
     }
 }

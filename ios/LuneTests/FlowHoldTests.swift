@@ -6,6 +6,7 @@ import Testing
 @MainActor
 struct FlowHoldTests {
     private func flow(
+        named flowName: String = "pr",
         state: FlowState,
         detail: String? = nil,
         controls: [FlowControl] = [],
@@ -18,7 +19,7 @@ struct FlowHoldTests {
         Flow(
             harness: .claudeCode,
             harnessNext: nil,
-            flowName: "pr",
+            flowName: flowName,
             title: nil,
             progress: "1/3",
             activeView: nil,
@@ -134,6 +135,50 @@ struct FlowHoldTests {
         #expect(
             paused.holdEditMessage(worktree: "feat")
                 == "Pause feat before landing until released.")
+    }
+
+    @Test func aTypedPullRequestIsReadAsTheOtherClientsReadIt() {
+        let typed = { LandAfterChoice.typed($0).target(among: []) }
+        let page = LandAfterTarget.prUrl(url: "https://github.com/lorenzolfm/lune/pull/1606")
+        #expect(typed("#42") == .prNumber(number: 42))
+        #expect(typed(" #1606 ") == .prNumber(number: 1606))
+        #expect(typed("https://github.com/lorenzolfm/lune/pull/1606") == page)
+        #expect(typed("github.com/lorenzolfm/lune/pull/1606/files") == page)
+        #expect(typed("https://github.com/lorenzolfm/lune/issues/1606") == nil)
+        #expect(typed("https://example.com/pull/1606") == nil)
+        #expect(typed("#0") == nil)
+        #expect(typed("#abc") == nil)
+        #expect(typed("") == nil)
+    }
+
+    @Test func onlyAFlowThatStillRunsAndLandsCanBeLandedAfter() {
+        let entry = { (worktree: UInt64, machine: String, flow: Flow) in
+            FlowEntry(
+                machine: machine,
+                project: ProjectTag(id: 1, name: "lune", colour: .blue),
+                worktree: worktree,
+                worktreeName: "feat-\(worktree)",
+                flow: flow,
+                terminal: nil)
+        }
+        let running = flow(state: .running)
+        let flows = [
+            entry(1, "mac", running),
+            entry(2, "mac", running),
+            entry(3, "mac", flow(named: "review", state: .running)),
+            entry(4, "mac", flow(named: "fix", state: .running)),
+            entry(5, "mac", flow(state: .merged)),
+            entry(6, "linux", running),
+        ].landingBefore(WorktreeSeat(machine: "mac", worktree: 1))
+        #expect(flows.map(\.worktree) == [2])
+
+        var choice = LandAfterChoice.flow(worktree: 2)
+        #expect(choice.target(among: flows) == .worktree(id: 2))
+        #expect(choice.target(among: []) == nil)
+        choice.typedText = ""
+        #expect(choice == .flow(worktree: 2))
+        choice.typedText = "#7"
+        #expect(choice.target(among: flows) == .prNumber(number: 7))
     }
 
     @Test func onlyNumberedFlowsOfferQueueActionsAndBlockedOnesSayWhatTheyStartAfter() {

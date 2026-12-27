@@ -216,6 +216,7 @@ pub struct FlowLine {
     pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
     pub up_next: Option<NonZeroU32>,
+    pub pending_hold: Option<String>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
 }
@@ -785,6 +786,7 @@ fn flow_line(
         awaiting_idle: flow.awaiting_idle.as_deref().map(sanitize_inline),
         limit_resets_at: flow.limit_resets_at,
         up_next: flow.up_next,
+        pending_hold: flow.pending_hold_said().as_deref().map(sanitize_inline),
         since: flow.since,
         jump,
     }

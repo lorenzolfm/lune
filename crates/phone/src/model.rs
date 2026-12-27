@@ -4,11 +4,11 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::flows::DependencySummary;
+use lune_domain::flows::{AskedDependency, DependencySummary, flow_lands};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
-use lune_protocol::github::ParsedPullRequests;
+use lune_protocol::github::{ParsedPullRequests, PullPage};
 use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
 use lune_protocol::project_colour;
@@ -431,10 +431,63 @@ pub struct Flow {
     pub land_after: Option<String>,
 }
 
+#[uniffi::export]
+impl Flow {
+    #[must_use]
+    pub fn lands(&self) -> bool {
+        flow_lands(&self.flow_name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum LandAfterTarget {
+    Worktree { id: u64 },
+    PrNumber { number: u32 },
+    PrUrl { url: String },
+}
+
+impl From<AskedDependency> for LandAfterTarget {
+    fn from(after: AskedDependency) -> LandAfterTarget {
+        match after {
+            AskedDependency::Worktree(id) => LandAfterTarget::Worktree { id: id.get() },
+            AskedDependency::PrNumber(number) => LandAfterTarget::PrNumber {
+                number: number.get(),
+            },
+            AskedDependency::Pr(page) => LandAfterTarget::PrUrl {
+                url: page.url().to_owned(),
+            },
+        }
+    }
+}
+
+impl TryFrom<LandAfterTarget> for AskedDependency {
+    type Error = String;
+
+    fn try_from(target: LandAfterTarget) -> Result<AskedDependency, String> {
+        match target {
+            LandAfterTarget::Worktree { id } => WorktreeId::of(id)
+                .map(AskedDependency::Worktree)
+                .ok_or_else(|| "worktree has id 0".to_owned()),
+            LandAfterTarget::PrNumber { number } => NonZeroU32::new(number)
+                .map(AskedDependency::PrNumber)
+                .ok_or_else(|| "a pull request number is positive".to_owned()),
+            LandAfterTarget::PrUrl { url } => PullPage::of_link(&url).map(AskedDependency::Pr),
+        }
+    }
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn land_after_typed(typed: &str) -> Option<LandAfterTarget> {
+    let after = AskedDependency::typed(typed)?.ok()?;
+    Some(after.into())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum LandHold {
     Unheld,
     Manual { reason: Option<String> },
+    LandAfter { target: LandAfterTarget },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -4503,6 +4556,30 @@ mod tests {
         assert_eq!(waits("starts after #7 lands"), None);
         let limited = "waiting for GitHub (retry in 30s): rate limited";
         assert_eq!(waits(limited).as_deref(), Some(limited));
+    }
+
+    #[test]
+    fn a_typed_target_crosses_to_the_phone_and_back_as_the_same_dependency() {
+        let url = "https://github.com/lorenzolfm/lune/pull/42".to_owned();
+        let number = LandAfterTarget::PrNumber { number: 42 };
+        assert_eq!(land_after_typed(" #42 "), Some(number.clone()));
+        let page = LandAfterTarget::PrUrl { url };
+        for link in [
+            "https://github.com/lorenzolfm/lune/pull/42",
+            "http://www.github.com/lorenzolfm/lune/pull/42/files",
+            "github.com/lorenzolfm/lune/pull/42#issuecomment-9",
+        ] {
+            assert_eq!(land_after_typed(link), Some(page.clone()), "{link}");
+        }
+        for untold in ["", "#", "#0", "#+1", "wait", "https://example.com/pull/42"] {
+            assert_eq!(land_after_typed(untold), None, "{untold}");
+        }
+        for target in [number, page, LandAfterTarget::Worktree { id: 7 }] {
+            let asked = AskedDependency::try_from(target.clone()).unwrap();
+            assert_eq!(LandAfterTarget::from(asked), target);
+        }
+        assert!(AskedDependency::try_from(LandAfterTarget::Worktree { id: 0 }).is_err());
+        assert!(AskedDependency::try_from(LandAfterTarget::PrNumber { number: 0 }).is_err());
     }
 
     #[test]

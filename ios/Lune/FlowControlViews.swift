@@ -163,36 +163,27 @@ private struct FlowHoldEditModifier: ViewModifier {
     let coordinator: FlowControlCoordinator
     let feedback: FlowControlFeedback
     @Environment(Luned.self) private var luned
-    @State private var holdReason = ""
 
     func body(content: Content) -> some View {
         content
-            .alert(
-                "Hold before land",
-                isPresented: Binding(
-                    get: { coordinator.pendingHoldEdit != nil },
-                    set: {
-                        if !$0 {
-                            coordinator.dismissHoldEdit()
-                            holdReason = ""
-                        }
-                    }
-                ),
-                presenting: coordinator.pendingHoldEdit
+            .sheet(
+                item: Binding(
+                    get: { coordinator.pendingHoldEdit },
+                    set: { if $0 == nil { coordinator.dismissHoldEdit() } }
+                )
             ) { target in
-                TextField("Optional hold reason", text: $holdReason)
-                Button("Save hold") {
-                    let entered = holdReason
-                    holdReason = ""
-                    coordinator.submitHoldEdit(
-                        of: target, reason: entered, in: luned, feedback: feedback)
-                }
-                Button("Cancel", role: .cancel) {
-                    holdReason = ""
-                    coordinator.dismissHoldEdit()
-                }
-            } message: { target in
-                Text(target.flow.holdEditMessage(worktree: target.worktreeName))
+                LandHoldSheet(
+                    title: "Hold before land",
+                    message: target.flow.holdEditMessage(worktree: target.worktreeName),
+                    submitLabel: "Save hold",
+                    seat: target.seat,
+                    options: { EmptyView() },
+                    onSubmit: { landHold in
+                        coordinator.submitHoldEdit(
+                            of: target, landHold: landHold, in: luned, feedback: feedback)
+                    },
+                    onCancel: { coordinator.dismissHoldEdit() }
+                )
             }
     }
 }

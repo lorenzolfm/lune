@@ -1697,15 +1697,23 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                 if avail >= label.len() {
                     segs.push(Seg::new(format!("  {label}"), style));
                     let rest = avail - label.len();
-                    if let Some(detail) = detail.as_deref()
-                        && rest > DETAIL_SEP_CELLS
-                    {
-                        let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
+                    let said = [detail.as_deref(), item.flow.pending_hold.as_deref()];
+                    let said: Vec<&str> = said.into_iter().flatten().collect();
+                    if rest > DETAIL_SEP_CELLS {
+                        let clipped = clip_width(&said.join(" · "), rest - DETAIL_SEP_CELLS);
                         let clipped = clipped.trim_end();
                         if !clipped.is_empty() {
                             segs.push(Seg::new(format!(" · {clipped}"), mute()));
                         }
                     }
+                }
+            } else if let Some(hold) = item.flow.pending_hold.as_deref() {
+                let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+                let avail = inner.saturating_sub(used).saturating_sub(2);
+                let clipped = clip_width(hold, avail);
+                let clipped = clipped.trim_end();
+                if !clipped.is_empty() {
+                    segs.push(Seg::new(format!("  {clipped}"), mute()));
                 }
             }
             let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
