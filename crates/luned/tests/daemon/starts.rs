@@ -597,10 +597,9 @@ fn a_clone_s_root_picked_from_the_projects_shows_its_home() {
         .unwrap()
         .to_owned();
     eventually("the projects list the clone's root", || {
-        (window.shows("─ Projects")
-            && window.shows(r#"<ENTER> Make "project""#)
-            && window.shows(&tmp))
-        .then_some(())
+        let screen = window.screen();
+        let has = |text: &str| screen.iter().any(|line| line.contains(text));
+        (has("─ Projects") && has(r#"<ENTER> Make "project""#) && has(&tmp)).then_some(())
     });
     window.send("\r");
     eventually("lune shows the project's home", || {
