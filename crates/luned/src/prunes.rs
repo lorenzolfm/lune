@@ -1129,15 +1129,8 @@ fn at_once<T: Sync, S, R: Send>(
         .collect()
 }
 
-fn push_target(common: &OsDir, branch: &ShortBranch) -> Result<Option<RemoteBranch>, PruneError> {
-    let mut git = Git::of(common, "for-each-ref");
-    git.arg("--format=%(push:remotename)%00%(push)");
-    let said = git_says(
-        git.named([format!("refs/heads/{branch}")]).run(GIT_SAYS),
-        "for-each-ref",
-    )?;
-    let said = String::from_utf8_lossy(&said);
-    let Some((remote, tracking)) = said.trim_end().split_once('\0') else {
+fn parse_push_target(rest: &str) -> Result<Option<RemoteBranch>, PruneError> {
+    let Some((remote, tracking)) = rest.trim_end().split_once('\0') else {
         return Ok(None);
     };
     let Some(there) = tracking.strip_prefix(&format!("refs/remotes/{remote}/")) else {
@@ -1154,6 +1147,51 @@ fn push_target(common: &OsDir, branch: &ShortBranch) -> Result<Option<RemoteBran
         ))
     })?;
     Ok(Some(RemoteBranch { remote, branch }))
+}
+
+fn parse_push_targets(
+    said: &[u8],
+    wanted: &HashMap<String, ShortBranch>,
+) -> Result<HashMap<ShortBranch, RemoteBranch>, PruneError> {
+    let said = String::from_utf8_lossy(said);
+    let mut targets = HashMap::new();
+    for line in said.lines() {
+        let Some((refname, rest)) = line.split_once('\0') else {
+            continue;
+        };
+        let Some(branch) = wanted.get(refname) else {
+            continue;
+        };
+        if let Some(target) = parse_push_target(rest)? {
+            targets.insert(branch.clone(), target);
+        }
+    }
+    Ok(targets)
+}
+
+fn push_targets(
+    common: &OsDir,
+    branches: &[&ShortBranch],
+) -> Result<HashMap<ShortBranch, RemoteBranch>, PruneError> {
+    if branches.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut wanted = HashMap::with_capacity(branches.len());
+    let mut refs = Vec::with_capacity(branches.len());
+    for &branch in branches {
+        let refname = format!("refs/heads/{branch}");
+        if wanted.insert(refname.clone(), branch.clone()).is_none() {
+            refs.push(refname);
+        }
+    }
+    let mut git = Git::of(common, "for-each-ref");
+    git.arg("--format=%(refname)%00%(push:remotename)%00%(push)");
+    let said = git_says(git.named(refs).run(GIT_SAYS), "for-each-ref")?;
+    parse_push_targets(&said, &wanted)
+}
+
+fn push_target(common: &OsDir, branch: &ShortBranch) -> Result<Option<RemoteBranch>, PruneError> {
+    Ok(push_targets(common, &[branch])?.remove(branch))
 }
 
 fn default_heard(common: &OsDir, remote: &RemoteName) -> Result<Option<ShortBranch>, PruneError> {
@@ -1655,25 +1693,54 @@ fn sorted_out<'a>(
     batched: Option<&Batched>,
 ) -> Result<Sorted<'a>, String> {
     let merged_count = merged.len();
-    let mut protected: Option<ProtectedBranches> = None;
+    let stayed: Vec<Result<Option<String>, String>> = at_once(
+        &merged,
+        || (),
+        |(), (on, pulled): &(OnBranch<'_>, Pulled)| {
+            stays(
+                on.listed,
+                on.folder,
+                all,
+                common,
+                &pulled.head,
+                Removal::Prune(occupied),
+            )
+            .map_err(|why| why.to_string())
+        },
+    )
+    .into_iter()
+    .map(|answer| answer.and_then(|why| why))
+    .collect();
+    let first_clean = merged
+        .iter()
+        .zip(&stayed)
+        .find_map(|((on, _), stay)| matches!(stay, Ok(None)).then_some(on));
+    let mut protected = None;
+    let targets = if let Some(first_on) = first_clean {
+        let raw_default = match batched {
+            Some(batched) => batched.viewed.default_branch.clone(),
+            None => github::default_branch(first_on.folder)?,
+        };
+        let default = ShortBranch::parse(&raw_default)
+            .map_err(|why| format!("repository default branch is invalid: {why}"))?;
+        protected = Some(ProtectedBranches::new(default));
+        let clean_branches: Vec<&ShortBranch> = merged
+            .iter()
+            .zip(&stayed)
+            .filter_map(|((on, _), stay)| matches!(stay, Ok(None)).then_some(on.branch))
+            .collect();
+        push_targets(common, &clean_branches).map_err(|why| why.to_string())?
+    } else {
+        HashMap::new()
+    };
     let mut defaults: HashMap<RemoteName, Result<Option<ShortBranch>, PruneError>> = HashMap::new();
     let mut going = Vec::new();
-    for (on, pulled) in merged {
+    for ((on, pulled), stay) in merged.into_iter().zip(stayed) {
         let (folder, number) = (on.folder.as_str().to_owned(), pulled.pull_request.number());
-        let why = match stays(
-            on.listed,
-            on.folder,
-            all,
-            common,
-            &pulled.head,
-            Removal::Prune(occupied),
-        ) {
+        let why = match stay {
             Ok(why) => why,
             Err(why) => {
-                plan.unasked.push(Unasked {
-                    folder,
-                    why: why.to_string(),
-                });
+                plan.unasked.push(Unasked { folder, why });
                 continue;
             }
         };
@@ -1685,18 +1752,10 @@ fn sorted_out<'a>(
             });
             continue;
         }
-        let protected = if let Some(protected) = &mut protected {
-            protected
-        } else {
-            let raw_default = match batched {
-                Some(batched) => batched.viewed.default_branch.clone(),
-                None => github::default_branch(on.folder)?,
-            };
-            let default = ShortBranch::parse(&raw_default)
-                .map_err(|why| format!("repository default branch is invalid: {why}"))?;
-            protected.insert(ProtectedBranches::new(default))
-        };
-        let target = push_target(common, on.branch).map_err(|why| why.to_string())?;
+        let protected = protected
+            .as_mut()
+            .expect("clean merged worktree resolved the default branch");
+        let target = targets.get(on.branch).cloned();
         let far = target.as_ref().map(|target| {
             let remote = &target.remote;
             defaults
@@ -4466,5 +4525,337 @@ mod tests {
             unstarted.to_string(),
             "git status could not be run: missing git"
         );
+    }
+
+    #[test]
+    fn push_targets_on_empty_input_does_not_run_git() {
+        let nowhere = OsDir::parse("/nowhere/does-not-exist").unwrap();
+        let targets = push_targets(&nowhere, &[]).unwrap();
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn push_targets_resolves_multiple_prefix_sharing_and_missing_branches() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let (up, repository) = (scratch.join("up"), scratch.join("r"));
+        ran(
+            &scratch,
+            &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
+        );
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        ran(
+            &repository,
+            &["remote", "add", "origin", up.to_str().unwrap()],
+        );
+        ran(&repository, &["push", "-q", "-u", "origin", "main"]);
+        ran(&repository, &["config", "push.default", "upstream"]);
+        ran(&repository, &["branch", "foo/bar"]);
+        ran(&repository, &["branch", "foo/baz"]);
+        ran(&repository, &["branch", "local-only"]);
+        ran(&repository, &["push", "-q", "-u", "origin", "foo/bar"]);
+        ran(
+            &repository,
+            &["push", "-q", "-u", "origin", "foo/baz:remote-baz"],
+        );
+        let common = common_in(&repository);
+        let foo = branch("foo");
+        let foo_bar = branch("foo/bar");
+        let foo_other = branch("foo/baz");
+        let local_only = branch("local-only");
+        let missing = branch("deleted-branch");
+
+        let only_prefix = push_targets(&common, &[&foo]).unwrap();
+        assert!(only_prefix.is_empty());
+        assert_eq!(push_target(&common, &foo).unwrap(), None);
+
+        let single_bar = push_target(&common, &foo_bar).unwrap();
+        assert_eq!(single_bar, Some(on_origin("foo/bar")));
+
+        let all = push_targets(
+            &common,
+            &[&foo, &foo_bar, &foo_other, &local_only, &missing, &foo_bar],
+        )
+        .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.get(&foo), None);
+        assert_eq!(all.get(&foo_bar), Some(&on_origin("foo/bar")));
+        assert_eq!(all.get(&foo_other), Some(&on_origin("remote-baz")));
+        assert_eq!(all.get(&local_only), None);
+        assert_eq!(all.get(&missing), None);
+    }
+
+    #[test]
+    fn parse_push_targets_rejects_invalid_remote_and_branch_names() {
+        let wanted = HashMap::from([("refs/heads/foo".to_owned(), branch("foo"))]);
+
+        let unrequested_invalid =
+            b"refs/heads/foo\0origin\0refs/remotes/origin/foo\nrefs/heads/foo/bar\0.\0refs/remotes/./bar\n";
+        let parsed = parse_push_targets(unrequested_invalid, &wanted).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get(&branch("foo")), Some(&on_origin("foo")));
+
+        let bad_remote = b"refs/heads/foo\0.\0refs/remotes/./foo\n";
+        let error = parse_push_targets(bad_remote, &wanted).unwrap_err();
+        assert!(matches!(error, PruneError::Parse(_)));
+        assert!(
+            error
+                .to_string()
+                .starts_with("git for-each-ref named an invalid push remote: "),
+            "{error}"
+        );
+
+        let bad_branch = b"refs/heads/foo\0origin\0refs/remotes/origin/bad:name\n";
+        let error = parse_push_targets(bad_branch, &wanted).unwrap_err();
+        assert!(matches!(error, PruneError::Parse(_)));
+        assert!(
+            error
+                .to_string()
+                .starts_with("git for-each-ref named an invalid push branch: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sorted_out_keeps_input_order_across_parallel_stays_and_batched_push_targets() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let (up, repository) = (scratch.join("up"), scratch.join("r"));
+        ran(
+            &scratch,
+            &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
+        );
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        ran(
+            &repository,
+            &["remote", "add", "origin", up.to_str().unwrap()],
+        );
+        ran(&repository, &["push", "-q", "-u", "origin", "main"]);
+        ran(&repository, &["remote", "set-head", "origin", "main"]);
+        ran(&repository, &["config", "push.default", "upstream"]);
+
+        let spec = [
+            ("wt-01", "push-default", true, Some("main")),
+            ("wt-02", "dirty-one", false, Some("dirty-one")),
+            ("wt-03", "feat/one", false, Some("feat/one")),
+            ("wt-04", "locked-one", false, Some("locked-one")),
+            ("wt-05", "feat/two", false, Some("feat/two")),
+            ("wt-06", "local-clean", false, None),
+            ("wt-07", "wrong-head", false, Some("wrong-head")),
+            ("wt-08", "clean-a", false, Some("clean-a")),
+            ("wt-09", "clean-b", false, Some("clean-b")),
+            ("wt-10", "clean-c", false, Some("clean-c")),
+            ("wt-11", "clean-d", false, Some("clean-d")),
+            ("wt-12", "clean-e", false, Some("clean-e")),
+        ];
+        for (folder_name, branch_name, _, remote_branch) in spec {
+            let wt = scratch.join(folder_name);
+            ran(
+                &repository,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch_name,
+                    wt.to_str().unwrap(),
+                ],
+            );
+            if let Some(remote_branch) = remote_branch {
+                if remote_branch == "main" {
+                    ran(
+                        &repository,
+                        &["branch", "--set-upstream-to=origin/main", branch_name],
+                    );
+                } else {
+                    ran(
+                        &repository,
+                        &[
+                            "push",
+                            "-q",
+                            "-u",
+                            "origin",
+                            &format!("{branch_name}:{remote_branch}"),
+                        ],
+                    );
+                }
+            }
+        }
+        fs::write(scratch.join("wt-02/untracked.txt"), "dirty\n").unwrap();
+        ran(
+            &repository,
+            &["worktree", "lock", scratch.join("wt-04").to_str().unwrap()],
+        );
+
+        let common = common_in(&repository);
+        let listed = worktrees(&common).unwrap();
+        let head_bytes = git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap();
+        let head = String::from_utf8(head_bytes).unwrap();
+        let head = head.trim_end();
+        let on_by_branch: HashMap<&str, OnBranch<'_>> = listed
+            .iter()
+            .filter_map(OnBranch::of)
+            .map(|on| (on.branch.as_str(), on))
+            .collect();
+
+        let mut merged = Vec::new();
+        for (index, (_, branch_name, _, _)) in spec.iter().enumerate() {
+            let on = on_by_branch[branch_name];
+            let pr_number = u64::try_from(index + 1).unwrap();
+            let mut pr = pulled(
+                Some("me"),
+                if *branch_name == "wrong-head" {
+                    ABC
+                } else {
+                    head
+                },
+            );
+            pr.pull_request.page =
+                PullPage::parse(&format!("https://github.com/o/n/pull/{pr_number}")).unwrap();
+            pr.head_name = (*branch_name).to_owned();
+            merged.push((on, pr));
+        }
+
+        let occupied = Occupied {
+            views: Vec::new(),
+            agents: Vec::new(),
+            lunes: Vec::new(),
+        };
+        let batched = Batched {
+            viewed: ViewedRepository {
+                own: RepositoryName::parse("github.com", "o", "n").unwrap(),
+                default_branch: "main".to_owned(),
+                fork: None,
+            },
+            own: HashMap::new(),
+            parent: HashMap::new(),
+        };
+        let mut plan = Plan {
+            repository: repository.to_str().unwrap().to_owned(),
+            goes: Vec::new(),
+            kept: Vec::new(),
+            unasked: Vec::new(),
+        };
+        let sorted = sorted_out(
+            &mut plan,
+            merged,
+            &listed,
+            &occupied,
+            &common,
+            Some(&batched),
+        )
+        .unwrap();
+
+        assert!(plan.unasked.is_empty(), "{:?}", plan.unasked);
+        let kept_summary: Vec<(&str, u32, &str)> = plan
+            .kept
+            .iter()
+            .map(|kept| {
+                (
+                    Path::new(&kept.folder)
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    kept.number.get().get(),
+                    kept.why.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept_summary,
+            vec![
+                ("wt-01", 1, DEFAULT),
+                ("wt-02", 2, CHANGED),
+                ("wt-04", 4, LOCKED),
+                ("wt-07", 7, NOT_AT_HEAD),
+            ]
+        );
+
+        let Sorted::Going { going, protected } = sorted else {
+            panic!("expected going worktrees");
+        };
+        assert_eq!(protected.default, branch("main"));
+        assert_eq!(
+            protected.remotes.get(&remote("origin")),
+            Some(&branch("main"))
+        );
+        let going_summary: Vec<(&str, Option<RemoteBranch>)> = going
+            .iter()
+            .map(|(on, _, target)| (on.branch.as_str(), target.clone()))
+            .collect();
+        assert_eq!(
+            going_summary,
+            vec![
+                ("feat/one", Some(on_origin("feat/one"))),
+                ("feat/two", Some(on_origin("feat/two"))),
+                ("local-clean", None),
+                ("clean-a", Some(on_origin("clean-a"))),
+                ("clean-b", Some(on_origin("clean-b"))),
+                ("clean-c", Some(on_origin("clean-c"))),
+                ("clean-d", Some(on_origin("clean-d"))),
+                ("clean-e", Some(on_origin("clean-e"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn sorted_out_with_no_clean_merged_worktrees_skips_default_and_push_targets() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("r");
+        let wt = scratch.join("wt-dirty");
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        ran(
+            &repository,
+            &["worktree", "add", "-q", "-b", "dirty", wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("dirty.txt"), "dirty\n").unwrap();
+
+        let common = common_in(&repository);
+        let listed = worktrees(&common).unwrap();
+        let head_bytes = git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap();
+        let head = String::from_utf8(head_bytes).unwrap();
+        let on = listed
+            .iter()
+            .filter_map(OnBranch::of)
+            .find(|on| on.branch.as_str() == "dirty")
+            .unwrap();
+        let occupied = Occupied {
+            views: Vec::new(),
+            agents: Vec::new(),
+            lunes: Vec::new(),
+        };
+        let mut plan = Plan {
+            repository: repository.to_str().unwrap().to_owned(),
+            goes: Vec::new(),
+            kept: Vec::new(),
+            unasked: Vec::new(),
+        };
+        let sorted = sorted_out(
+            &mut plan,
+            vec![(on, pulled(Some("me"), head.trim_end()))],
+            &listed,
+            &occupied,
+            &common,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(sorted, Sorted::Nothing));
+        assert_eq!(plan.unasked, []);
+        assert_eq!(plan.kept.len(), 1);
+        assert_eq!(plan.kept[0].why, CHANGED);
     }
 }
