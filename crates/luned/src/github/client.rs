@@ -3,7 +3,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::flows::{FlowTitle, GitOid};
@@ -987,11 +987,12 @@ pub struct GitHubClient {
     jitter_counter: AtomicU64,
 }
 
-static SHARED: OnceLock<GitHubClient> = OnceLock::new();
+static SHARED: LazyLock<GitHubClient> =
+    LazyLock::new(|| GitHubClient::new(BudgetConfig::default(), Arc::new(GhTransport)));
 
 #[must_use]
 pub fn shared() -> &'static GitHubClient {
-    SHARED.get_or_init(|| GitHubClient::new(BudgetConfig::default(), Arc::new(GhTransport)))
+    &SHARED
 }
 
 impl GitHubClient {

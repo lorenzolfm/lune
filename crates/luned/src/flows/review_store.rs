@@ -6,7 +6,7 @@ use std::fs::{self, File, Metadata, TryLockError};
 use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -114,8 +114,9 @@ impl ReviewMetadataCache {
 }
 
 fn review_cache() -> &'static Mutex<ReviewMetadataCache> {
-    static CACHE: OnceLock<Mutex<ReviewMetadataCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(ReviewMetadataCache::default()))
+    static CACHE: LazyLock<Mutex<ReviewMetadataCache>> =
+        LazyLock::new(|| Mutex::new(ReviewMetadataCache::default()));
+    &CACHE
 }
 
 fn stat_regular_file(path: &Path) -> Result<Option<Metadata>, ()> {

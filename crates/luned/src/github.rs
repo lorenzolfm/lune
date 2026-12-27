@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -755,8 +755,9 @@ impl LocalRepositoryCache {
 }
 
 fn local_repositories() -> &'static LocalRepositoryCache {
-    static CACHE: OnceLock<LocalRepositoryCache> = OnceLock::new();
-    CACHE.get_or_init(|| LocalRepositoryCache::new(LOCAL_REPO_CACHE_TTL, LOCAL_REPO_CACHE_MAX))
+    static CACHE: LazyLock<LocalRepositoryCache> =
+        LazyLock::new(|| LocalRepositoryCache::new(LOCAL_REPO_CACHE_TTL, LOCAL_REPO_CACHE_MAX));
+    &CACHE
 }
 
 fn git_common_dir_fast(dir: &Path) -> Option<OsDir> {

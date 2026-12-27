@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::ValueEnum;
@@ -30,7 +30,39 @@ const EXIT_CODE_REFUSED: u8 = 126;
 const EXIT_CODE_NOT_FOUND: u8 = 127;
 
 static GUARD_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static REVIEW_GUARD_POLICY: OnceLock<ReviewGuardPolicy> = OnceLock::new();
+static REVIEW_GUARD_POLICY: LazyLock<ReviewGuardPolicy> = LazyLock::new(|| {
+    let parsed: ReviewGuardPolicy = serde_json::from_str(REVIEW_GUARD_POLICY_JSON)
+        .expect("embedded review guard policy JSON is valid");
+    assert!(!parsed.git_readonly_subcommands.is_empty());
+    assert!(!parsed.git_safe_global_bare_flags.is_empty());
+    assert!(!parsed.git_safe_global_value_flags.is_empty());
+    assert!(!parsed.git_safe_config_exact.is_empty());
+    assert_ne!(parsed.git_safe_config_prefixes.len(), 0);
+    for exact in &parsed.git_safe_config_exact {
+        assert_ne!(exact, "");
+        assert!(!exact.bytes().any(|byte| byte.is_ascii_uppercase()));
+    }
+    for prefix in &parsed.git_safe_config_prefixes {
+        assert!(prefix.ends_with('.'));
+        assert!(!prefix.bytes().any(|byte| byte.is_ascii_uppercase()));
+    }
+    assert!(!parsed.git_branch_readonly_bare_flags.is_empty());
+    assert!(!parsed.git_branch_readonly_value_flags.is_empty());
+    assert!(!parsed.git_branch_readonly_inline_value_flags.is_empty());
+    assert!(!parsed.git_config_readonly_action_flags.is_empty());
+    assert!(!parsed.git_config_readonly_subcommands.is_empty());
+    assert!(!parsed.git_config_readonly_bare_flags.is_empty());
+    assert!(!parsed.git_config_readonly_value_flags.is_empty());
+    assert!(!parsed.git_dangerous_env_vars.is_empty());
+    assert_ne!(parsed.git_dangerous_env_prefixes.len(), 0);
+    assert!(!parsed.git_hash_object_readonly_bare_flags.is_empty());
+    assert!(!parsed.git_hash_object_readonly_value_flags.is_empty());
+    assert!(!parsed.gh_readonly_subcommands.is_empty());
+    assert!(!parsed.gh_api_readonly_bool_flags.is_empty());
+    assert!(!parsed.gh_api_readonly_value_flags.is_empty());
+    assert!(!parsed.shell_readonly_commands.is_empty());
+    parsed
+});
 
 const _: () = {
     assert!(GUARD_DIR_ATTEMPTS_MAX > 0);
@@ -225,39 +257,7 @@ struct ReviewGuardPolicy {
 }
 
 fn policy() -> &'static ReviewGuardPolicy {
-    REVIEW_GUARD_POLICY.get_or_init(|| {
-        let parsed: ReviewGuardPolicy = serde_json::from_str(REVIEW_GUARD_POLICY_JSON)
-            .expect("embedded review guard policy JSON is valid");
-        assert!(!parsed.git_readonly_subcommands.is_empty());
-        assert!(!parsed.git_safe_global_bare_flags.is_empty());
-        assert!(!parsed.git_safe_global_value_flags.is_empty());
-        assert!(!parsed.git_safe_config_exact.is_empty());
-        assert_ne!(parsed.git_safe_config_prefixes.len(), 0);
-        for exact in &parsed.git_safe_config_exact {
-            assert_ne!(exact, "");
-            assert!(!exact.bytes().any(|byte| byte.is_ascii_uppercase()));
-        }
-        for prefix in &parsed.git_safe_config_prefixes {
-            assert!(prefix.ends_with('.'));
-            assert!(!prefix.bytes().any(|byte| byte.is_ascii_uppercase()));
-        }
-        assert!(!parsed.git_branch_readonly_bare_flags.is_empty());
-        assert!(!parsed.git_branch_readonly_value_flags.is_empty());
-        assert!(!parsed.git_branch_readonly_inline_value_flags.is_empty());
-        assert!(!parsed.git_config_readonly_action_flags.is_empty());
-        assert!(!parsed.git_config_readonly_subcommands.is_empty());
-        assert!(!parsed.git_config_readonly_bare_flags.is_empty());
-        assert!(!parsed.git_config_readonly_value_flags.is_empty());
-        assert!(!parsed.git_dangerous_env_vars.is_empty());
-        assert_ne!(parsed.git_dangerous_env_prefixes.len(), 0);
-        assert!(!parsed.git_hash_object_readonly_bare_flags.is_empty());
-        assert!(!parsed.git_hash_object_readonly_value_flags.is_empty());
-        assert!(!parsed.gh_readonly_subcommands.is_empty());
-        assert!(!parsed.gh_api_readonly_bool_flags.is_empty());
-        assert!(!parsed.gh_api_readonly_value_flags.is_empty());
-        assert!(!parsed.shell_readonly_commands.is_empty());
-        parsed
-    })
+    &REVIEW_GUARD_POLICY
 }
 
 #[derive(Debug)]

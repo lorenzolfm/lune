@@ -9580,12 +9580,10 @@ struct SpawnLog {
 }
 
 #[cfg(test)]
-static SPAWN_LOG: std::sync::LazyLock<Mutex<Option<SpawnLog>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
+static SPAWN_LOG: Mutex<Option<SpawnLog>> = Mutex::new(None);
 
 #[cfg(test)]
-static SPAWN_TEST_LOCK: std::sync::LazyLock<Mutex<()>> =
-    std::sync::LazyLock::new(|| Mutex::new(()));
+static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 fn command_in_scope(command: &Command, scope: &Path) -> bool {
