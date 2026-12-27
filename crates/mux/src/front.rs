@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use rustix::fs::{Mode, OFlags};
@@ -103,6 +104,7 @@ pub fn of_terminal(snapshot: Snapshot, program: ProcessId, group: Group) -> Fron
         group,
         &tree,
         &modes_at,
+        &process::sleeps,
     )
 }
 
@@ -111,12 +113,17 @@ fn of_terminal_with(
     initial_device: pty::Device,
     program: ProcessId,
     group: Group,
-    walk: &dyn Fn(ProcessId) -> ProcessTree,
+    walk: &dyn Fn(ProcessId, pty::Device) -> ProcessTree,
     read_modes: &dyn Fn(pty::Device) -> Option<Modes>,
+    read_sleeps: &dyn Fn(ProcessId) -> String,
 ) -> Front {
-    let mut processes = walk(program);
+    let shell = group.leader() == program;
+    if (!initial_modes.lines && shell) || (initial_modes.lines && !initial_modes.echo) {
+        return Front::Asking;
+    }
+    let mut processes = walk(program, initial_device);
     let front = processes.in_front(group);
-    let said = of(initial_modes, &front, group.leader() == program);
+    let said = of(initial_modes, &front, shell, read_sleeps);
     if said != Front::Interactive {
         return said;
     }
@@ -127,17 +134,23 @@ fn of_terminal_with(
     for hop in 1..=RELAYS_MAX {
         let modes = read_modes(terminal.device);
         let Some(inner) = terminal.front else {
-            return behind(modes, &[]);
+            return behind(modes, &[], read_sleeps);
         };
+        if let Some(current_modes) = modes
+            && current_modes.lines
+            && !current_modes.echo
+        {
+            return Front::Asking;
+        }
         visited[hop] = terminal.device;
-        processes = walk(child_pid);
+        processes = walk(child_pid, terminal.device);
         let front = processes.in_front(inner);
         let said = match modes {
-            Some(current_modes) => match by_modes(current_modes, &front) {
+            Some(current_modes) => match by_modes(current_modes, &front, read_sleeps) {
                 Front::Interactive => Front::Interactive,
                 other => return other,
             },
-            None => behind(None, &front),
+            None => behind(None, &front, read_sleeps),
         };
         let Some(next) = processes.inner_behind(inner, &visited[..=hop]) else {
             return said;
@@ -147,19 +160,29 @@ fn of_terminal_with(
     Front::Interactive
 }
 
-fn of(modes: Modes, front: &[&Process], shell: bool) -> Front {
-    match by_modes(modes, front) {
+fn of(
+    modes: Modes,
+    front: &[&Process],
+    shell: bool,
+    read_sleeps: &dyn Fn(ProcessId) -> String,
+) -> Front {
+    match by_modes(modes, front, read_sleeps) {
         Front::Interactive if shell => Front::Asking,
         front => front,
     }
 }
 
-fn by_modes(modes: Modes, front: &[&Process]) -> Front {
+fn by_modes(modes: Modes, front: &[&Process], read_sleeps: &dyn Fn(ProcessId) -> String) -> Front {
     let Modes { lines, echo } = modes;
     let reading = || {
-        front
-            .iter()
-            .any(|process| READING.contains(&process.sleeps.as_str()))
+        front.iter().any(|process| {
+            if process.sleeps.is_empty() {
+                let sleeps = read_sleeps(process.pid);
+                READING.contains(&sleeps.as_str())
+            } else {
+                READING.contains(&process.sleeps.as_str())
+            }
+        })
     };
     if !lines {
         Front::Interactive
@@ -170,9 +193,13 @@ fn by_modes(modes: Modes, front: &[&Process]) -> Front {
     }
 }
 
-fn behind(modes: Option<Modes>, front: &[&Process]) -> Front {
+fn behind(
+    modes: Option<Modes>,
+    front: &[&Process],
+    read_sleeps: &dyn Fn(ProcessId) -> String,
+) -> Front {
     if let Some(modes) = modes {
-        return by_modes(modes, front);
+        return by_modes(modes, front, read_sleeps);
     }
     if takes_over(front) {
         Front::Interactive
@@ -196,23 +223,40 @@ fn takes_over(front: &[&Process]) -> bool {
     all_shells
 }
 
-fn tree(root: ProcessId) -> ProcessTree {
-    let Some(first) = process::process(root) else {
+fn tree(root: ProcessId, device: pty::Device) -> ProcessTree {
+    tree_with(root, device, &process::process, &process::children)
+}
+
+fn tree_with(
+    root: ProcessId,
+    device: pty::Device,
+    read_process: &dyn Fn(ProcessId) -> Option<Process>,
+    read_children: &dyn Fn(ProcessId) -> Vec<ProcessId>,
+) -> ProcessTree {
+    let Some(first) = read_process(root) else {
         return ProcessTree::bounded(Vec::new());
     };
+    let mut seen = HashSet::from([first.pid]);
     let mut processes = vec![first];
     let mut next = 0;
     while next < processes.len() {
         let pid = processes[next].pid;
+        let foreign_terminal = processes[next]
+            .terminal
+            .is_some_and(|terminal| terminal.device != device);
         next += 1;
-        for child in process::children(pid) {
+        if foreign_terminal {
+            continue;
+        }
+        for child in read_children(pid) {
             if processes.len() == PROCESSES_MAX {
                 return ProcessTree::bounded(processes);
             }
-            if processes.iter().any(|seen| seen.pid == child) {
+            if seen.contains(&child) {
                 continue;
             }
-            if let Some(child) = process::process(child).filter(|child| child.parent == Some(pid)) {
+            if let Some(child) = read_process(child).filter(|child| child.parent == Some(pid)) {
+                seen.insert(child.pid);
                 processes.push(child);
             }
         }
@@ -270,23 +314,33 @@ mod tests {
         echo: false,
     };
 
+    fn no_sleeps(_pid: ProcessId) -> String {
+        String::new()
+    }
+
     #[test]
     fn the_modes_and_a_read_say_what_the_command_does() {
         let sleeping = process(2, "sleep", "hrtimer_nanosleep");
         let reading = process(3, "python3", "n_tty_read");
         let socket = process(4, "curl", "wait_woken");
-        assert_eq!(of(KEYS, &[&sleeping], false), Front::Interactive);
-        assert_eq!(of(HIDDEN, &[&sleeping], false), Front::Asking);
-        assert_eq!(of(LINES, &[&sleeping], false), Front::Working);
-        assert_eq!(of(LINES, &[&sleeping, &reading], false), Front::Asking);
-        assert_eq!(of(LINES, &[&socket], false), Front::Asking);
+        assert_eq!(
+            of(KEYS, &[&sleeping], false, &no_sleeps),
+            Front::Interactive
+        );
+        assert_eq!(of(HIDDEN, &[&sleeping], false, &no_sleeps), Front::Asking);
+        assert_eq!(of(LINES, &[&sleeping], false, &no_sleeps), Front::Working);
+        assert_eq!(
+            of(LINES, &[&sleeping, &reading], false, &no_sleeps),
+            Front::Asking
+        );
+        assert_eq!(of(LINES, &[&socket], false, &no_sleeps), Front::Asking);
     }
 
     #[test]
     fn the_shell_in_front_a_key_at_a_time_asks() {
         let fish = process(2, "fish", "");
-        assert_eq!(of(KEYS, &[&fish], true), Front::Asking);
-        assert_eq!(of(LINES, &[&fish], true), Front::Working);
+        assert_eq!(of(KEYS, &[&fish], true, &no_sleeps), Front::Asking);
+        assert_eq!(of(LINES, &[&fish], true, &no_sleeps), Front::Working);
     }
 
     #[test]
@@ -298,18 +352,21 @@ mod tests {
         let nix = process(6, "nix", "");
         let rg = process(7, "rg", "");
         let ssh = process(8, "ssh", "");
-        assert_eq!(behind(None, &[]), Front::Working);
-        assert_eq!(behind(None, &[&vim]), Front::Interactive);
-        assert_eq!(behind(None, &[&vim, &rg]), Front::Interactive);
-        assert_eq!(behind(None, &[&make]), Front::Working);
-        assert_eq!(behind(None, &[&bash]), Front::Interactive);
-        assert_eq!(behind(None, &[&bash, &zsh]), Front::Interactive);
-        assert_eq!(behind(None, &[&bash, &nix]), Front::Working);
-        assert_eq!(behind(None, &[&bash, &nix, &zsh]), Front::Working);
-        assert_eq!(behind(None, &[&bash, &vim]), Front::Interactive);
-        assert_eq!(behind(None, &[&bash, &ssh]), Front::Interactive);
-        assert_eq!(behind(Some(HIDDEN), &[&make]), Front::Asking);
-        assert_eq!(behind(Some(KEYS), &[&make]), Front::Interactive);
+        assert_eq!(behind(None, &[], &no_sleeps), Front::Working);
+        assert_eq!(behind(None, &[&vim], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(None, &[&vim, &rg], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(None, &[&make], &no_sleeps), Front::Working);
+        assert_eq!(behind(None, &[&bash], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &zsh], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &nix], &no_sleeps), Front::Working);
+        assert_eq!(
+            behind(None, &[&bash, &nix, &zsh], &no_sleeps),
+            Front::Working
+        );
+        assert_eq!(behind(None, &[&bash, &vim], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(None, &[&bash, &ssh], &no_sleeps), Front::Interactive);
+        assert_eq!(behind(Some(HIDDEN), &[&make], &no_sleeps), Front::Asking);
+        assert_eq!(behind(Some(KEYS), &[&make], &no_sleeps), Front::Interactive);
     }
 
     fn pid(raw: u32) -> ProcessId {
@@ -342,22 +399,18 @@ mod tests {
         }
     }
 
-    fn subtree(all: &[Process], root: ProcessId) -> ProcessTree {
-        let Some(first) = all.iter().find(|process| process.pid == root).cloned() else {
-            return ProcessTree::bounded(Vec::new());
-        };
-        let mut found = vec![first];
-        let mut found_index = 0;
-        while found_index < found.len() {
-            let parent = found[found_index].pid;
-            found_index += 1;
-            for child in all.iter().filter(|process| process.parent == Some(parent)) {
-                if !found.iter().any(|seen| seen.pid == child.pid) {
-                    found.push(child.clone());
-                }
-            }
-        }
-        ProcessTree::bounded(found)
+    fn subtree(all: &[Process], root: ProcessId, current_device: pty::Device) -> ProcessTree {
+        tree_with(
+            root,
+            current_device,
+            &|target| all.iter().find(|process| process.pid == target).cloned(),
+            &|parent| {
+                all.iter()
+                    .filter(|process| process.parent == Some(parent))
+                    .map(|process| process.pid)
+                    .collect()
+            },
+        )
     }
 
     #[test]
@@ -385,8 +438,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| subtree(&working_tree, root),
+                &|root, current| subtree(&working_tree, root, current),
                 &|_| None,
+                &no_sleeps,
             ),
             Front::Working
         );
@@ -403,8 +457,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| subtree(&interactive_shell, root),
+                &|root, current| subtree(&interactive_shell, root, current),
                 &|_| None,
+                &no_sleeps,
             ),
             Front::Interactive
         );
@@ -442,8 +497,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(110),
-                &|root| subtree(&nested_working, root),
+                &|root, current| subtree(&nested_working, root, current),
                 &|seen| (seen == middle).then_some(KEYS),
+                &no_sleeps,
             ),
             Front::Working
         );
@@ -462,8 +518,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(110),
-                &|root| subtree(&nested_interactive, root),
+                &|root, current| subtree(&nested_interactive, root, current),
                 &|_| None,
+                &no_sleeps,
             ),
             Front::Interactive
         );
@@ -497,14 +554,15 @@ mod tests {
                 device(100),
                 pid(10),
                 group(11),
-                &|root| {
+                &|root, current| {
                     walks.set(walks.get() + 1);
-                    subtree(&at_limit, root)
+                    subtree(&at_limit, root, current)
                 },
                 &|_| {
                     mode_reads.set(mode_reads.get() + 1);
                     None
                 },
+                &no_sleeps,
             ),
             Front::Working
         );
@@ -529,14 +587,15 @@ mod tests {
                     device(100),
                     pid(10),
                     group(11),
-                    &|root| {
+                    &|root, current| {
                         walks.set(walks.get() + 1);
-                        subtree(&over_limit, root)
+                        subtree(&over_limit, root, current)
                     },
                     &|_| {
                         mode_reads.set(mode_reads.get() + 1);
                         None
                     },
+                    &no_sleeps,
                 ),
                 Front::Interactive
             );
@@ -573,14 +632,15 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| {
+                &|root, current| {
                     walks.set(walks.get() + 1);
-                    subtree(&cyclic, root)
+                    subtree(&cyclic, root, current)
                 },
                 &|_| {
                     mode_reads.set(mode_reads.get() + 1);
                     None
                 },
+                &no_sleeps,
             ),
             Front::Working
         );
@@ -611,8 +671,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| subtree(&tree, root),
+                &|root, current| subtree(&tree, root, current),
                 &|_| None,
+                &no_sleeps,
             ),
             Front::Working
         );
@@ -622,8 +683,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| subtree(&tree, root),
+                &|root, current| subtree(&tree, root, current),
                 &|_| Some(HIDDEN),
+                &no_sleeps,
             ),
             Front::Asking
         );
@@ -654,8 +716,9 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| subtree(&editor_with_terminal, root),
+                &|root, current| subtree(&editor_with_terminal, root, current),
                 &|_| None,
+                &no_sleeps,
             ),
             Front::Interactive
         );
@@ -673,10 +736,285 @@ mod tests {
                 outer,
                 pid(100),
                 group(200),
-                &|root| subtree(&shell_with_background_relay, root),
+                &|root, current| subtree(&shell_with_background_relay, root, current),
                 &|_| None,
+                &no_sleeps,
             ),
             Front::Interactive
         );
+    }
+
+    #[test]
+    fn raw_shell_and_hidden_echo_prompts_short_circuit_without_walking() {
+        use std::cell::Cell;
+
+        let outer = device(100);
+        let walks = Cell::new(0usize);
+        let sleeps_reads = Cell::new(0usize);
+
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(100),
+                &|_, _| {
+                    walks.set(walks.get() + 1);
+                    ProcessTree::bounded(Vec::new())
+                },
+                &|_| None,
+                &|_| {
+                    sleeps_reads.set(sleeps_reads.get() + 1);
+                    String::new()
+                },
+            ),
+            Front::Asking
+        );
+        assert_eq!(walks.get(), 0);
+        assert_eq!(sleeps_reads.get(), 0);
+
+        assert_eq!(
+            of_terminal_with(
+                HIDDEN,
+                outer,
+                pid(100),
+                group(200),
+                &|_, _| {
+                    walks.set(walks.get() + 1);
+                    ProcessTree::bounded(Vec::new())
+                },
+                &|_| None,
+                &|_| {
+                    sleeps_reads.set(sleeps_reads.get() + 1);
+                    String::new()
+                },
+            ),
+            Front::Asking
+        );
+        assert_eq!(walks.get(), 0);
+        assert_eq!(sleeps_reads.get(), 0);
+    }
+
+    #[test]
+    fn sleeps_is_queried_lazily_only_in_canonical_echo_mode_for_front_group() {
+        use std::cell::RefCell;
+
+        let outer = device(100);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(200)),
+        });
+        let processes = vec![
+            node(100, 1, 100, "fish", outer_terminal),
+            node(150, 100, 150, "bg", outer_terminal),
+            node(200, 100, 200, "sh", outer_terminal),
+            node(201, 200, 200, "python3", outer_terminal),
+            node(202, 201, 200, "helper", outer_terminal),
+        ];
+
+        let queried = RefCell::new(Vec::new());
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(200),
+                &|root, current| subtree(&processes, root, current),
+                &|_| None,
+                &|target| {
+                    queried.borrow_mut().push(target);
+                    "n_tty_read".to_owned()
+                },
+            ),
+            Front::Interactive
+        );
+        assert!(queried.borrow().is_empty());
+
+        assert_eq!(
+            of_terminal_with(
+                LINES,
+                outer,
+                pid(100),
+                group(200),
+                &|root, current| subtree(&processes, root, current),
+                &|_| None,
+                &|target| {
+                    queried.borrow_mut().push(target);
+                    if target == pid(201) {
+                        "n_tty_read".to_owned()
+                    } else {
+                        "hrtimer_nanosleep".to_owned()
+                    }
+                },
+            ),
+            Front::Asking
+        );
+        assert_eq!(*queried.borrow(), vec![pid(200), pid(201)]);
+
+        queried.borrow_mut().clear();
+        assert_eq!(
+            of_terminal_with(
+                LINES,
+                outer,
+                pid(100),
+                group(200),
+                &|root, current| subtree(&processes, root, current),
+                &|_| None,
+                &|target| {
+                    queried.borrow_mut().push(target);
+                    "hrtimer_nanosleep".to_owned()
+                },
+            ),
+            Front::Working
+        );
+        assert_eq!(*queried.borrow(), vec![pid(200), pid(201), pid(202)]);
+    }
+
+    #[test]
+    fn tree_prunes_foreign_pty_subtrees_while_keeping_relay_targets_and_deduplicating() {
+        use std::cell::RefCell;
+
+        let outer = device(100);
+        let foreign = device(200);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(200)),
+        });
+        let foreign_terminal = Some(Terminal {
+            device: foreign,
+            front: Some(group(300)),
+        });
+        let all = [
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(210, 200, 210, "helper", None),
+            node(300, 210, 300, "sudo", foreign_terminal),
+            node(301, 300, 301, "bash", foreign_terminal),
+            node(302, 301, 301, "sleep", foreign_terminal),
+        ];
+
+        let children_queried = RefCell::new(Vec::new());
+        let process_queried = RefCell::new(Vec::new());
+        let walked = tree_with(
+            pid(100),
+            outer,
+            &|target| {
+                process_queried.borrow_mut().push(target);
+                all.iter().find(|process| process.pid == target).cloned()
+            },
+            &|parent| {
+                children_queried.borrow_mut().push(parent);
+                let mut kids: Vec<ProcessId> = all
+                    .iter()
+                    .filter(|process| process.parent == Some(parent))
+                    .map(|process| process.pid)
+                    .collect();
+                if let Some(&first) = kids.first() {
+                    kids.push(first);
+                }
+                kids
+            },
+        );
+
+        let walked_pids: Vec<ProcessId> = walked.0.iter().map(|process| process.pid).collect();
+        assert_eq!(walked_pids, vec![pid(100), pid(200), pid(210), pid(300)]);
+        assert_eq!(
+            *children_queried.borrow(),
+            vec![pid(100), pid(200), pid(210)]
+        );
+        assert_eq!(
+            *process_queried.borrow(),
+            vec![pid(100), pid(200), pid(210), pid(300)]
+        );
+        assert_eq!(
+            walked.inner_behind(group(200), &[outer]),
+            Some((
+                pid(300),
+                Terminal {
+                    device: foreign,
+                    front: Some(group(300)),
+                }
+            ))
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn benchmark_front_detection_synthetic_and_live() {
+        use std::collections::HashMap;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let outer = device(100);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(100)),
+        });
+        let mut by_pid = HashMap::with_capacity(PROCESSES_MAX);
+        let mut by_parent: HashMap<ProcessId, Vec<ProcessId>> = HashMap::new();
+        by_pid.insert(pid(100), node(100, 1, 100, "fish", outer_terminal));
+        for raw in 101..u32::try_from(100 + PROCESSES_MAX).unwrap() {
+            let parent_raw = 100 + (raw - 101) / 4;
+            let p = node(raw, parent_raw, 200, "worker", outer_terminal);
+            by_parent.entry(pid(parent_raw)).or_default().push(p.pid);
+            by_pid.insert(p.pid, p);
+        }
+
+        let synthetic_iters = 500usize;
+        let t_syn = Instant::now();
+        let mut total_nodes = 0usize;
+        for _ in 0..synthetic_iters {
+            let walked = tree_with(
+                pid(100),
+                outer,
+                &|target| by_pid.get(&target).cloned(),
+                &|parent| by_parent.get(&parent).cloned().unwrap_or_default(),
+            );
+            total_nodes += walked.0.len();
+        }
+        let syn_us = t_syn.elapsed().as_micros();
+        assert_eq!(total_nodes, synthetic_iters * PROCESSES_MAX);
+        eprintln!(
+            "synthetic_512: {synthetic_iters} walks in {syn_us}us ({}us/walk)",
+            syn_us / u128::try_from(synthetic_iters).unwrap()
+        );
+
+        let mut child = Command::new("sh")
+            .args(["-c", "for i in $(seq 1 30); do sleep 30 & done; wait"])
+            .spawn()
+            .expect("sh starts");
+        std::thread::sleep(Duration::from_millis(250));
+
+        let root = pid(child.id());
+        let shell_group = Group::of_process(root);
+        let other_group = group(child.id() + 1);
+        let live_iters = 100usize;
+        for (label, modes, target_group) in [
+            ("raw_shell", KEYS, shell_group),
+            ("hidden_echo", HIDDEN, other_group),
+            ("raw_tui", KEYS, other_group),
+            ("canon_echo", LINES, other_group),
+        ] {
+            let snap = Snapshot {
+                modes,
+                device: outer,
+            };
+            let t_live = Instant::now();
+            let mut last = Front::Working;
+            for _ in 0..live_iters {
+                last = of_terminal(snap, root, target_group);
+            }
+            let live_us = t_live.elapsed().as_micros();
+            eprintln!(
+                "live_30_{label}: {live_iters} calls in {live_us}us ({}us/call) -> {last:?}",
+                live_us / u128::try_from(live_iters).unwrap()
+            );
+        }
+
+        let _ = Command::new("pkill")
+            .args(["-P", &child.id().to_string()])
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

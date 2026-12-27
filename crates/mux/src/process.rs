@@ -10,7 +10,7 @@ mod os;
 #[path = "process/macos.rs"]
 mod os;
 
-pub use os::{children, owner_info, process, same_root};
+pub use os::{children, owner_info, process, same_root, sleeps};
 
 pub const CHILDREN_MAX: usize = 256;
 
@@ -331,6 +331,18 @@ mod tests {
         assert_eq!(process(child_pid), None);
         assert_eq!(argv(child_pid), None);
         assert_eq!(children(child_pid), Vec::<ProcessId>::new());
+    }
+
+    #[test]
+    fn process_leaves_sleeps_empty_and_sleeps_handles_gone_process() {
+        let me = pid(std::process::id());
+        let read = process(me).expect("this process reads");
+        assert_eq!(read.sleeps, "");
+
+        let mut child = Command::new("true").spawn().expect("true starts");
+        let child_pid = pid(child.id());
+        child.wait().expect("it ends");
+        assert_eq!(sleeps(child_pid), "");
     }
 
     fn sh_ran<E: Debug>(pid: ProcessId, shown: impl Fn(Option<Argv>) -> E) -> Argv {

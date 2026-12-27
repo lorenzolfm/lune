@@ -28,6 +28,10 @@ pub fn process(pid: ProcessId) -> Option<Process> {
     })
 }
 
+pub fn sleeps(_pid: ProcessId) -> String {
+    String::new()
+}
+
 pub fn children(pid: ProcessId) -> Vec<ProcessId> {
     lune_macos_proc::child_pids(pid.as_signed(), CHILDREN_MAX)
         .into_iter()
