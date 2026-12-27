@@ -167,15 +167,17 @@ pub struct Ears {
     model: SpeechFile,
     loaded: Option<Session>,
     echo: Echo,
+    log: fn(&str),
 }
 
 impl Ears {
     #[must_use]
-    pub fn new(model: SpeechFile, echo: Echo) -> Self {
+    pub fn new(model: SpeechFile, echo: Echo, log: fn(&str)) -> Self {
         Self {
             model,
             loaded: None,
             echo,
+            log,
         }
     }
 
@@ -186,22 +188,12 @@ impl Ears {
         timing: SpeechTiming,
         said: &dyn Fn(Hearing),
     ) -> Result<String, String> {
-        heard(
-            &self.model,
-            &mut self.loaded,
-            &self.echo,
-            stop,
-            ends,
-            timing,
-            said,
-        )
+        heard(self, stop, ends, timing, said)
     }
 }
 
 fn heard(
-    model: &SpeechFile,
-    loaded: &mut Option<Session>,
-    echo: &Echo,
+    ears: &mut Ears,
     stop: &Receiver<()>,
     ends: Ends,
     timing: SpeechTiming,
@@ -209,12 +201,12 @@ fn heard(
 ) -> Result<String, String> {
     timing.assert_valid();
     let (sender, heard) = mpsc::channel();
-    let (mic, mode) = Mic::open_for(sender, echo, ends == Ends::Over)?;
-    let session = if let Some(session) = loaded {
+    let (mic, mode) = Mic::open_for(sender, &ears.echo, ends == Ends::Over, ears.log)?;
+    let session = if let Some(session) = &mut ears.loaded {
         session
     } else {
         said(Hearing::Loading);
-        loaded.insert(load(model)?)
+        ears.loaded.insert(load(&ears.model)?)
     };
     said(Hearing::Listening);
     let mut started = Instant::now();
@@ -258,7 +250,7 @@ fn heard(
         }
         let incoming = if let Some((detector, preroll)) = &mut waiting {
             preroll.push(&samples);
-            let Some(onset) = detector.hear(&samples, echo.recent_playback_rms()) else {
+            let Some(onset) = detector.hear(&samples, ears.echo.recent_playback_rms()) else {
                 continue;
             };
             let kept = preroll.take_recent(onset);
