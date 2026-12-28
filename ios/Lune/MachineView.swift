@@ -170,10 +170,15 @@ struct MachineReorder {
     @discardableResult
     func move(fromOffsets moved: IndexSet, toOffset before: Int) -> Bool {
         let previous = luned.hosts
+        guard !moved.isEmpty,
+            moved.allSatisfy({ previous.indices.contains($0) }),
+            (0...previous.count).contains(before)
+        else { return false }
         var hosts = previous
         hosts.move(fromOffsets: moved, toOffset: before)
         guard hosts != previous else { return false }
         luned.order(hosts)
+        assert(luned.hosts == hosts)
         sensory.fire(.selection)
         if let spoken = Spoken.reorderedMachines(
             from: previous, to: hosts, moved: moved)
@@ -218,14 +223,11 @@ struct ReachWords: View {
     }
 
     @discardableResult
-    func triggerInlineRetry(
-        directReach: Reached?,
-        sensory: SensoryBus,
-        reconnect: (String) -> Void
-    ) -> Bool {
-        guard showsInlineRetry(directReach: directReach) else { return false }
+    func triggerInlineRetry(using luned: Luned, sensory: SensoryBus) -> Bool {
+        guard showsInlineRetry(directReach: luned.directReach(via: via)),
+            luned.reconnect(via)
+        else { return false }
         sensory.fire(.impact(weight: .light))
-        reconnect(via)
         return true
     }
 
@@ -254,11 +256,7 @@ struct ReachWords: View {
                         explained.summary,
                         retry: showsInlineRetry(directReach: directReach)
                             ? {
-                                triggerInlineRetry(
-                                    directReach: directReach,
-                                    sensory: sensory,
-                                    reconnect: { luned.reconnect($0) }
-                                )
+                                triggerInlineRetry(using: luned, sensory: sensory)
                             } : nil
                     )
                 } else {

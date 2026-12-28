@@ -123,12 +123,14 @@ final class Luned: OvernightQueueFetching {
         gatherNow()
     }
 
-    func reconnect(_ host: String) {
+    @discardableResult
+    func reconnect(_ host: String) -> Bool {
         guard watching, let index = reaches.firstIndex(where: { $0.host == host }),
             case .unreached = reaches[index].reached
-        else { return }
+        else { return false }
         restart(at: index)
         gatherNow()
+        return true
     }
 
     func refresh(via host: String) {

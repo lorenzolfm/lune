@@ -5,55 +5,99 @@ import Testing
 
 @testable import Lune
 
+private final class RetryObserverStore {
+    var value: [Observer] = []
+}
+
+nonisolated private final class RetryFakeTelling: Telling, @unchecked Sendable {
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func id() -> UInt64? { nil }
+}
+
 @MainActor
 struct MachineViewPresentationTests {
     private var offline: Reached {
         .unreached(why: Explained("offline"), since: nil)
     }
 
-    @Test func inlineRetryFiresLightImpactBeforeReconnectingDirectUnreachedHost() {
-        let words = ReachWords(reached: offline, via: "mac")
-        let sensory = SensoryBus()
-        var reconnected: [String] = []
-        var feedbackDuringReconnect: SensoryFeedback?
-
-        let triggered = words.triggerInlineRetry(
-            directReach: offline,
-            sensory: sensory
-        ) { host in
-            feedbackDuringReconnect = sensory.cue.feedback
-            reconnected.append(host)
-        }
-
-        #expect(triggered)
-        #expect(feedbackDuringReconnect == .impact(weight: .light))
-        #expect(sensory.cue.feedback == .impact(weight: .light))
-        #expect(reconnected == ["mac"])
-    }
-
-    @Test func inlineRetryEmitsNoHapticWhenSuppressedOrNotDirectlyUnreached() {
-        let cases: [(ReachWords, Reached?)] = [
-            (ReachWords(reached: offline, via: "mac", showsRetry: false), offline),
-            (ReachWords(reached: offline, via: "hub"), .reached),
-            (ReachWords(reached: offline, via: "hub"), .reaching),
-            (ReachWords(reached: offline, via: "hub"), nil),
-            (ReachWords(reached: .reaching, via: "mac"), offline),
-            (ReachWords(reached: .reached, via: "mac"), offline),
-        ]
-
-        for (words, directReach) in cases {
-            let sensory = SensoryBus()
-            var reconnected: [String] = []
-            let triggered = words.triggerInlineRetry(
-                directReach: directReach,
-                sensory: sensory
-            ) { host in
-                reconnected.append(host)
+    @Test func inlineRetryReconnectsDirectUnreachedHostOnceAndSkipsStaleRepeatTap() async throws {
+        try await withObservedLuned(hosts: ["mac"]) { luned, observers in
+            observers.value[0].lost(why: Explained("offline"))
+            await waitUntil {
+                if case .unreached? = luned.directReach(via: "mac") { return true }
+                return false
             }
 
-            #expect(!triggered)
+            let words = ReachWords(reached: offline, via: "mac")
+            let sensory = SensoryBus()
+
+            #expect(words.triggerInlineRetry(using: luned, sensory: sensory))
+            let afterFirst = sensory.cue
+            #expect(afterFirst.feedback == .impact(weight: .light))
+            #expect(luned.directReach(via: "mac") == .reaching)
+            #expect(observers.value.count == 2)
+
+            #expect(!words.triggerInlineRetry(using: luned, sensory: sensory))
+            #expect(sensory.cue == afterFirst)
+            #expect(observers.value.count == 2)
+        }
+    }
+
+    @Test func inlineRetryEmitsNoHapticWhenNotWatching() async throws {
+        try await withObservedLuned(hosts: ["mac"]) { luned, observers in
+            observers.value[0].lost(why: Explained("offline"))
+            await waitUntil {
+                if case .unreached? = luned.directReach(via: "mac") { return true }
+                return false
+            }
+
+            luned.unwatch()
+            let words = ReachWords(reached: offline, via: "mac")
+            let sensory = SensoryBus()
+
+            #expect(!words.triggerInlineRetry(using: luned, sensory: sensory))
             #expect(sensory.cue == SensoryCue())
-            #expect(reconnected.isEmpty)
+            #expect(observers.value.count == 1)
+        }
+    }
+
+    @Test func inlineRetryEmitsNoHapticWhenSuppressedOrNotDirectlyUnreached() async throws {
+        try await withObservedLuned(hosts: ["mac", "hub", "slow"]) { luned, observers in
+            observers.value[0].lost(why: Explained("offline"))
+            observers.value[1].changed(telling: RetryFakeTelling())
+            await waitUntil {
+                if case .unreached? = luned.directReach(via: "mac"),
+                    luned.directReach(via: "hub") == .reached,
+                    luned.directReach(via: "slow") == .reaching
+                {
+                    return true
+                }
+                return false
+            }
+
+            let cases: [ReachWords] = [
+                ReachWords(reached: offline, via: "mac", showsRetry: false),
+                ReachWords(reached: offline, via: "hub"),
+                ReachWords(reached: offline, via: "slow"),
+                ReachWords(reached: offline, via: "missing"),
+                ReachWords(reached: .reaching, via: "mac"),
+                ReachWords(reached: .reached, via: "mac"),
+            ]
+
+            let countBefore = observers.value.count
+            for words in cases {
+                let sensory = SensoryBus()
+                #expect(!words.triggerInlineRetry(using: luned, sensory: sensory))
+                #expect(sensory.cue == SensoryCue())
+                #expect(observers.value.count == countBefore)
+            }
         }
     }
 
@@ -76,7 +120,7 @@ struct MachineViewPresentationTests {
         }
     }
 
-    @Test func dragReorderEmitsNoHapticWhenDroppedAtOriginalIndex() async throws {
+    @Test func dragReorderEmitsNoHapticOnNoOpOrOutOfBoundsMove() async throws {
         try await withLuned(watching: "mac", machines: []) { luned in
             try luned.add("linux")
             let sensory = SensoryBus()
@@ -85,9 +129,12 @@ struct MachineViewPresentationTests {
             let reorder = MachineReorder(
                 luned: luned, sensory: sensory, announcements: announcements)
 
-            let moved = reorder.move(fromOffsets: IndexSet(integer: 0), toOffset: 0)
-
-            #expect(!moved)
+            #expect(!reorder.move(fromOffsets: IndexSet(integer: 0), toOffset: 0))
+            #expect(!reorder.move(fromOffsets: IndexSet(integer: 0), toOffset: 1))
+            #expect(!reorder.move(fromOffsets: IndexSet(), toOffset: 0))
+            #expect(!reorder.move(fromOffsets: IndexSet(integer: 2), toOffset: 0))
+            #expect(!reorder.move(fromOffsets: IndexSet(integer: 0), toOffset: -1))
+            #expect(!reorder.move(fromOffsets: IndexSet(integer: 0), toOffset: 3))
             #expect(luned.hosts == ["mac", "linux"])
             #expect(sensory.cue == SensoryCue())
             #expect(posted.isEmpty)
@@ -126,5 +173,40 @@ struct MachineViewPresentationTests {
                 ]
             )
         }
+    }
+
+    private func withObservedLuned(
+        hosts: [String],
+        _ body: (Luned, RetryObserverStore) async throws -> Void
+    ) async throws {
+        let suiteName = "lune-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let observers = RetryObserverStore()
+        let luned = Luned(
+            defaults: defaults,
+            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
+            gatherWindow: .milliseconds(10),
+            initialVisits: FakeVisits(),
+            gatherCompute: { input in
+                Model(
+                    machines: input.watched.map { emptyMachine($0.luned, reached: $0.reached) },
+                    inbox: [], flows: [], needs: [], subscriptions: [])
+            },
+            startWatch: { _, observer in observers.value.append(observer) })
+        for host in hosts {
+            try luned.add(host)
+        }
+        luned.watch()
+        defer { luned.unwatch() }
+        await waitUntil { observers.value.count == hosts.count }
+        try await body(luned, observers)
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<100 where !condition() {
+            await Task.yield()
+        }
+        #expect(condition())
     }
 }
