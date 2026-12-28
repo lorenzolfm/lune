@@ -24,8 +24,10 @@ struct TerminalRetryButton: View {
     let retry: () -> Void
 
     var body: some View {
-        Button("Retry", action: retry)
-            .touchTarget()
+        Button(action: retry) {
+            Text("Retry")
+                .touchTarget()
+        }
     }
 }
 
