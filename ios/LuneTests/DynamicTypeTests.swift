@@ -93,12 +93,18 @@ struct DynamicTypeTests {
         let unwrapped = AgentScreenWrapToggle.Presentation(isWrapped: false)
         let wrapped = AgentScreenWrapToggle.Presentation(isWrapped: true)
 
+        #expect(unwrapped == .unwrapped)
+        #expect(wrapped == .wrapped)
         #expect(unwrapped != wrapped)
         #expect(unwrapped.symbolName == nil)
-        #expect(!unwrapped.isFilled)
+        #expect(unwrapped.fontWeight == .regular)
+        #expect(unwrapped.foregroundStyle == Palette.accent)
+        #expect(unwrapped.backgroundStyle == .clear)
         #expect(!unwrapped.hasSelectedBorder)
         #expect(wrapped.symbolName == "checkmark")
-        #expect(wrapped.isFilled)
+        #expect(wrapped.fontWeight == .semibold)
+        #expect(wrapped.foregroundStyle == Palette.ink)
+        #expect(wrapped.backgroundStyle == Palette.accent)
         #expect(wrapped.hasSelectedBorder)
     }
 }

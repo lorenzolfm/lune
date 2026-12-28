@@ -105,15 +105,47 @@ enum ScreenDisclosure {
 }
 
 struct AgentScreenWrapToggle: View {
-    struct Presentation: Equatable {
-        let symbolName: String?
-        let isFilled: Bool
-        let hasSelectedBorder: Bool
+    enum Presentation: Equatable {
+        case unwrapped
+        case wrapped
 
         init(isWrapped: Bool) {
-            self.symbolName = isWrapped ? "checkmark" : nil
-            self.isFilled = isWrapped
-            self.hasSelectedBorder = isWrapped
+            self = isWrapped ? .wrapped : .unwrapped
+        }
+
+        var symbolName: String? {
+            switch self {
+            case .unwrapped: nil
+            case .wrapped: "checkmark"
+            }
+        }
+
+        var fontWeight: Font.Weight {
+            switch self {
+            case .unwrapped: .regular
+            case .wrapped: .semibold
+            }
+        }
+
+        var foregroundStyle: Color {
+            switch self {
+            case .unwrapped: Palette.accent
+            case .wrapped: Palette.ink
+            }
+        }
+
+        var backgroundStyle: Color {
+            switch self {
+            case .unwrapped: .clear
+            case .wrapped: Palette.accent
+            }
+        }
+
+        var hasSelectedBorder: Bool {
+            switch self {
+            case .unwrapped: false
+            case .wrapped: true
+            }
         }
     }
 
@@ -125,18 +157,17 @@ struct AgentScreenWrapToggle: View {
             HStack(spacing: Palette.Spacing.inline) {
                 if let symbolName = presentation.symbolName {
                     Image(systemName: symbolName)
-                        .fontWeight(.semibold)
                         .accessibilityHidden(true)
                 }
                 Text("Wrap")
-                    .fontWeight(presentation.isFilled ? .semibold : .regular)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(presentation.isFilled ? Palette.ink : Palette.accent)
+            .fontWeight(presentation.fontWeight)
+            .foregroundStyle(presentation.foregroundStyle)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(
-                presentation.isFilled ? Palette.accent : .clear,
+                presentation.backgroundStyle,
                 in: RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
             )
             .controlBorder(
