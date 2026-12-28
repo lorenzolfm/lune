@@ -1,5 +1,4 @@
 use std::env;
-use std::sync::OnceLock;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -97,7 +96,7 @@ impl FileSearch {
         self.query.as_str().to_ascii_lowercase()
     }
 
-    fn recompute(&mut self, lines: &[CodeLine]) {
+    fn recompute(&mut self, lines: &CodeLines) {
         let needle = self.needle();
         self.active = 0;
         self.matches.clear();
@@ -106,9 +105,9 @@ impl FileSearch {
         }
         self.matches.extend(
             lines
-                .iter()
+                .texts()
                 .enumerate()
-                .filter(|(_, line)| line.text.to_ascii_lowercase().contains(&needle))
+                .filter(|(_, text)| text.to_ascii_lowercase().contains(&needle))
                 .map(|(index, _)| index),
         );
     }
@@ -137,31 +136,92 @@ impl FileSearch {
     }
 }
 
-#[derive(Clone, Debug)]
-struct CodeLine {
-    text: String,
-    tokens: OnceLock<Vec<TokenSpan>>,
-}
+mod code_lines {
+    use lune_diff::highlight::{Language, TokenSpan, highlight_line};
 
-impl CodeLine {
-    fn of(raw: &str) -> Self {
-        Self {
-            text: sanitize_line(raw),
-            tokens: OnceLock::new(),
+    use super::sanitize_line;
+
+    #[derive(Clone, Debug)]
+    struct CodeLine {
+        text: String,
+        tokens: Option<Vec<TokenSpan>>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct CodeLines {
+        language: Language,
+        lines: Vec<CodeLine>,
+    }
+
+    impl CodeLines {
+        pub(super) fn new(language: Language, content: &str) -> Self {
+            let lines = content
+                .lines()
+                .map(|raw| CodeLine {
+                    text: sanitize_line(raw),
+                    tokens: None,
+                })
+                .collect();
+            Self { language, lines }
+        }
+
+        pub(super) const fn language(&self) -> Language {
+            self.language
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.lines.len()
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.lines.is_empty()
+        }
+
+        pub(super) fn texts(&self) -> impl Iterator<Item = &str> {
+            self.lines.iter().map(|line| line.text.as_str())
+        }
+
+        pub(super) fn iter_highlighted(
+            &mut self,
+            start: usize,
+            count: usize,
+        ) -> impl Iterator<Item = (usize, &str, &[TokenSpan])> {
+            let language = self.language;
+            self.lines
+                .iter_mut()
+                .enumerate()
+                .skip(start)
+                .take(count)
+                .map(move |(index, line)| {
+                    let tokens = line
+                        .tokens
+                        .get_or_insert_with(|| highlight_line(&line.text, language));
+                    (index, line.text.as_str(), tokens.as_slice())
+                })
+        }
+
+        #[cfg(test)]
+        pub(super) fn cached_indices(&self) -> Vec<usize> {
+            self.lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| line.tokens.is_some().then_some(index))
+                .collect()
+        }
+
+        #[cfg(test)]
+        pub(super) fn line_at(&self, index: usize) -> (&str, Option<&[TokenSpan]>) {
+            let line = &self.lines[index];
+            (line.text.as_str(), line.tokens.as_deref())
         }
     }
-
-    fn tokens(&self, language: Language) -> &[TokenSpan] {
-        self.tokens
-            .get_or_init(|| highlight_line(&self.text, language))
-            .as_slice()
-    }
 }
+
+use code_lines::CodeLines;
 
 #[derive(Clone, Debug)]
 struct FileText {
-    language: Language,
-    lines: Vec<CodeLine>,
+    lines: CodeLines,
     cut_from: Option<u64>,
     scroll: usize,
     cursor: usize,
@@ -172,9 +232,8 @@ struct FileText {
 impl FileText {
     fn new(path: &RelativePath, content: &str, cut_from: Option<u64>) -> Self {
         let language = Language::from_path(path.as_str());
-        let lines = content.lines().map(CodeLine::of).collect();
+        let lines = CodeLines::new(language, content);
         Self {
-            language,
             lines,
             cut_from,
             scroll: 0,
@@ -317,7 +376,7 @@ impl FileText {
         } else {
             format!("{}/{}", self.cursor + 1, self.lines.len())
         };
-        let language = language_label(self.language);
+        let language = language_label(self.lines.language());
         draw_header(buffer, area, &format!(" {path}  [{language}]  {place}"));
 
         let footer = (area.height > HEADER_ROWS + FOOTER_ROWS).then(|| bottom - FOOTER_ROWS);
@@ -335,8 +394,9 @@ impl FileText {
 
         let digits = self.lines.len().max(1).to_string().len().max(3);
         let needle = self.search.needle();
-        let shown = self.lines.iter().enumerate().skip(self.scroll);
-        for (y, (index, line)) in (body..body_bottom).zip(shown) {
+        let visible = usize::from(body_bottom - body);
+        let shown = self.lines.iter_highlighted(self.scroll, visible);
+        for (y, (index, line, tokens)) in (body..body_bottom).zip(shown) {
             let backdrop = if index == self.cursor {
                 Some(moonlight::CURSOR)
             } else if self.search.matches.binary_search(&index).is_ok() {
@@ -351,7 +411,7 @@ impl FileText {
                 Style::new().fg(moonlight::MUTE)
             };
             let mut spans = vec![Span::styled(format!("{:>digits$}  ", index + 1), number)];
-            spans.extend(highlighted_spans(line, self.language, backdrop, &needle));
+            spans.extend(highlighted_spans(line, tokens, backdrop, &needle));
             draw_spans(buffer, area, y, &spans);
         }
 
@@ -645,13 +705,11 @@ const fn language_label(language: Language) -> &'static str {
 }
 
 fn highlighted_spans(
-    line: &CodeLine,
-    language: Language,
+    line: &str,
+    tokens: &[TokenSpan],
     bg: Option<Color>,
     needle: &str,
 ) -> Vec<Span<'static>> {
-    let tokens = line.tokens(language);
-    let line = line.text.as_str();
     let mut spans = Vec::new();
     let mut pos = 0usize;
     let query_hit = (!needle.is_empty())
@@ -749,7 +807,11 @@ pub fn highlight_snippet(
     content
         .lines()
         .take(max_lines)
-        .map(|raw| Line::from(highlighted_spans(&CodeLine::of(raw), language, None, "")))
+        .map(|raw| {
+            let text = sanitize_line(raw);
+            let tokens = highlight_line(&text, language);
+            Line::from(highlighted_spans(&text, &tokens, None, ""))
+        })
         .collect()
 }
 
@@ -1135,6 +1197,9 @@ mod tests {
 
     #[test]
     fn syntax_tokens_are_cached_lazily_only_for_drawn_lines() {
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FilePane>();
+
         let content = (0..20)
             .map(|index| format!("fn line_{index}() -> usize {{ {index} }}"))
             .collect::<Vec<_>>()
@@ -1145,11 +1210,7 @@ mod tests {
             let FilePaneState::Text(text) = &pane.state else {
                 panic!("expected text state");
             };
-            text.lines
-                .iter()
-                .enumerate()
-                .filter_map(|(index, line)| line.tokens.get().is_some().then_some(index))
-                .collect()
+            text.lines.cached_indices()
         };
 
         assert_eq!(cached_indices(&pane), Vec::<usize>::new());
@@ -1171,10 +1232,10 @@ mod tests {
             panic!("expected text state");
         };
         for index in [0, 1, 2, 17, 18, 19] {
-            let line = &text.lines[index];
+            let (line_text, cached) = text.lines.line_at(index);
             assert_eq!(
-                line.tokens.get().map(Vec::as_slice),
-                Some(highlight_line(&line.text, Language::Rust).as_slice())
+                cached,
+                Some(highlight_line(line_text, Language::Rust).as_slice())
             );
         }
     }
