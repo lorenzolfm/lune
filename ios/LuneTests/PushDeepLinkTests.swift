@@ -1,8 +1,32 @@
 import Foundation
 import LunePhone
+import Observation
+import SwiftUI
 import Testing
+import UIKit
 
 @testable import Lune
+
+@Observable
+@MainActor
+private final class PushDismissStage {
+    var sheetPresented = true
+    var item: String? = "draft"
+    var actionDismissCount = 0
+}
+
+private struct PushDismissProbe: View {
+    @Bindable var stage: PushDismissStage
+
+    var body: some View {
+        Color.clear
+            .dismissOnPushRoute($stage.sheetPresented)
+            .dismissOnPushRoute($stage.item)
+            .dismissOnPushRoute {
+                stage.actionDismissCount += 1
+            }
+    }
+}
 
 @MainActor
 struct PushDeepLinkTests {
@@ -122,10 +146,9 @@ struct PushDeepLinkTests {
         let opened = try #require(router.consumePendingIfReady(hasModel: true))
         #expect(router.pendingDeepLink == nil)
         #expect(router.selectedTab == .inbox)
-        #expect(router.inboxPath.count == 1)
+        #expect(router.inboxPath == [.agent(opened, initialMode: .summary)])
         #expect(opened.machine() == "mac-mini")
         #expect(opened.visitKey() == "12-987654")
-        #expect(router.lastOpenedTerminal == opened)
         #expect(router.routeSequence == 1)
     }
 
@@ -145,7 +168,10 @@ struct PushDeepLinkTests {
         #expect(router.pendingDeepLink == nil)
         #expect(router.selectedTab == .inbox)
         #expect(router.inboxPath.count == 1)
-        let opened = try #require(router.lastOpenedTerminal)
+        guard case .agent(let opened, initialMode: .summary)? = router.inboxPath.first else {
+            Issue.record("expected summary agent route on inboxPath")
+            return
+        }
         #expect(opened.machine() == "100.64.1.5")
         #expect(opened.visitKey() == "4-555")
         #expect(router.routeSequence == 1)
@@ -153,13 +179,18 @@ struct PushDeepLinkTests {
 
     @Test func pushDeepLinkResetsExistingInboxTerminalPathAndAllowsSubsequentPush() throws {
         let router = PushRouter()
-        let first = InboxTerminalDestination.session(
-            FakeTerminalKey(machine: "mac-mini", visitKey: "1-100"))
-        let second = InboxTerminalDestination.session(
-            FakeTerminalKey(machine: "mac-mini", visitKey: "2-200"))
+        let firstKey = FakeTerminalKey(machine: "mac-mini", visitKey: "1-100")
+        let secondKey = FakeTerminalKey(machine: "mac-mini", visitKey: "2-200")
+        let first = InboxTerminalDestination.session(firstKey)
+        let second = InboxTerminalDestination.session(secondKey)
 
         #expect(router.openInboxTerminal(first))
         #expect(router.inboxPath.count == 1)
+        if case .agent(let initial, initialMode: .terminal)? = router.inboxPath.first {
+            #expect(initial === firstKey)
+        } else {
+            Issue.record("expected terminal-mode agent route before push")
+        }
         #expect(router.routeSequence == 0)
 
         let deepLink = try #require(
@@ -167,7 +198,10 @@ struct PushDeepLinkTests {
         router.route(deepLink, hasModel: true)
         #expect(router.selectedTab == .inbox)
         #expect(router.inboxPath.count == 1)
-        let opened = try #require(router.lastOpenedTerminal)
+        guard case .agent(let opened, initialMode: .summary)? = router.inboxPath.first else {
+            Issue.record("expected push route to replace inboxPath with summary agent route")
+            return
+        }
         #expect(opened.machine() == "mac-mini")
         #expect(opened.visitKey() == "9-900")
         #expect(router.routeSequence == 1)
@@ -176,6 +210,70 @@ struct PushDeepLinkTests {
         #expect(router.inboxPath.isEmpty)
         #expect(router.openInboxTerminal(second))
         #expect(router.inboxPath.count == 1)
+        if case .agent(let next, initialMode: .terminal)? = router.inboxPath.first {
+            #expect(next === secondKey)
+        } else {
+            Issue.record("expected subsequent terminal-mode agent route on inboxPath")
+        }
         #expect(router.routeSequence == 1)
+    }
+
+    @Test func resetNavigationClearsInboxPathAndTabWithoutDroppingPendingDeepLink() throws {
+        let router = PushRouter()
+        let destination = InboxTerminalDestination.session(
+            FakeTerminalKey(machine: "mac-mini", visitKey: "3-300"))
+        let pending = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 8, terminalMade: 800))
+
+        router.selectedTab = .flows
+        #expect(router.openInboxTerminal(destination))
+        router.route(pending, hasModel: false)
+
+        router.resetNavigation()
+        #expect(router.selectedTab == .inbox)
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.pendingDeepLink == pending)
+    }
+
+    @Test func dismissOnPushRouteClearsPresentedModalsAndSurvivesMissingRouter() async throws {
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        let router = PushRouter()
+        let stage = PushDismissStage()
+        window.rootViewController = UIHostingController(
+            rootView: PushDismissProbe(stage: stage).environment(router))
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(
+            router.openInboxTerminal(
+                .session(FakeTerminalKey(machine: "mac-mini", visitKey: "5-500"))))
+        let deepLink = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 6, terminalMade: 600))
+        router.route(deepLink, hasModel: false)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(stage.sheetPresented)
+        #expect(stage.item == "draft")
+        #expect(stage.actionDismissCount == 0)
+
+        #expect(router.consumePendingIfReady(hasModel: true) != nil)
+        for _ in 0..<50
+        where stage.sheetPresented || stage.item != nil || stage.actionDismissCount == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!stage.sheetPresented)
+        #expect(stage.item == nil)
+        #expect(stage.actionDismissCount == 1)
+
+        let unattached = PushDismissStage()
+        window.rootViewController = UIHostingController(
+            rootView: PushDismissProbe(stage: unattached))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(unattached.sheetPresented)
+        #expect(unattached.item == "draft")
+        #expect(unattached.actionDismissCount == 0)
     }
 }

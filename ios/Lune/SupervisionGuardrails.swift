@@ -337,6 +337,7 @@ extension View {
         } message: { item in
             Text(item.message)
         }
+        .dismissOnPushRoute(confirmation)
     }
 
     func destructiveConfirmation<Item>(
@@ -364,5 +365,6 @@ extension View {
         } message: { shown in
             Text(shown.detail)
         }
+        .dismissOnPushRoute(failure)
     }
 }

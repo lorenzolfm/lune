@@ -180,5 +180,6 @@ extension View {
         } message: { _ in
             Text("Replacing your draft will discard the unsent text in the composer.")
         }
+        .dismissOnPushRoute(pending)
     }
 }

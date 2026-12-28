@@ -90,7 +90,6 @@ struct InboxView: View {
         .onChange(of: model.machines.map(MachineReach.init)) { _, _ in
             warningDismissals.reconcile(model: model)
         }
-        .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
         .toolbar {
             if InboxMachineFilter.canFilter(availableMachines: names) {
                 machineFilterMenu
@@ -160,17 +159,6 @@ struct InboxView: View {
         guard asking == nil else { return }
         sensory.fire(.impact(weight: .light))
         asking = place
-    }
-}
-
-extension InboxTerminalDestination {
-    @ViewBuilder fileprivate var page: some View {
-        switch self {
-        case .session(let terminal):
-            AgentSessionView(terminal: terminal, initialMode: .terminal)
-        case .terminal(let place):
-            TerminalPage(place: place)
-        }
     }
 }
 
