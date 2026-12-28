@@ -111,10 +111,6 @@ struct MachineProjectErrors: Equatable {
         _ = heard(machines)
     }
 
-    init(_ machines: [Machine]) {
-        self.init(machines.map(MachineProjectError.init))
-    }
-
     mutating func heard(_ machines: [MachineProjectError]) -> [Spoken] {
         var next: [String: String] = [:]
         var seen: Set<String> = []
