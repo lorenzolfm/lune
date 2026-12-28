@@ -18,6 +18,7 @@ use ratatui::text::Line;
 
 use crate::actions::{Chord, PressedKey};
 use crate::agents;
+use crate::aloud;
 use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
@@ -38,6 +39,11 @@ const PROMPT: &str = "› ";
 
 pub const COPY_KEY: Chord = (KeyCode::Char('y'), KeyModifiers::ALT);
 
+pub const READ_KEY: char = match aloud::KEY {
+    (KeyCode::Char(key), KeyModifiers::ALT) => key,
+    _ => panic!("the key that reads aloud is Alt and a letter, as the footer offers it"),
+};
+
 const STOPPED: &str = "stopped: the agent was ended where it was";
 
 const RAN_PREFIX_CELLS: usize = 4;
@@ -52,6 +58,15 @@ pub enum Mouse {
     Started,
     Active,
     Copied(Excerpt),
+    ReadAloud,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadAloud {
+    Now(String),
+    OnceWritten,
+    AskedBefore,
+    Nothing,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -506,6 +521,7 @@ enum BodyTailKey {
     },
     Turning {
         harness: Harness,
+        read_once_written: bool,
         frame: SpinnerFrame,
     },
 }
@@ -536,8 +552,14 @@ struct BodyCache {
 
 #[derive(Clone, Copy, Debug)]
 enum Tail {
-    Turning(Harness),
-    Prompt { caret: Caret, rows_below: usize },
+    Turning {
+        harness: Harness,
+        read_once_written: bool,
+    },
+    Prompt {
+        caret: Caret,
+        rows_below: usize,
+    },
 }
 
 impl Tail {
@@ -549,7 +571,10 @@ impl Tail {
         rows_max: usize,
     ) -> Tail {
         if let Some(turn) = turn {
-            return Tail::Turning(turn.harness);
+            return Tail::Turning {
+                harness: turn.harness,
+                read_once_written: turn.read_once_written,
+            };
         }
         let caret = typed.caret(inner);
         let from_top = caret.row == 0 && talk.is_empty();
@@ -589,8 +614,12 @@ impl LayoutCache {
         wall: SystemTime,
     ) -> &BodyCache {
         let tail = match tail {
-            Tail::Turning(harness) => BodyTailKey::Turning {
+            Tail::Turning {
                 harness,
+                read_once_written,
+            } => BodyTailKey::Turning {
+                harness,
+                read_once_written,
                 frame: sidebar::frame(wall),
             },
             Tail::Prompt { rows_below, .. } => BodyTailKey::Prompt {
@@ -680,6 +709,16 @@ struct ActiveTurn {
     id: TurnId,
     harness: Harness,
     turn_key: Option<u64>,
+    read_once_written: bool,
+    said: Option<Excerpt>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Readable {
+    #[default]
+    Nothing,
+    Unread(Excerpt),
+    Read,
 }
 
 #[derive(Debug)]
@@ -752,6 +791,7 @@ pub struct Ask {
     turn: Option<ActiveTurn>,
     talk: Talk,
     typed: Typed,
+    readable: Readable,
     confirm_discard: bool,
     layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
@@ -780,6 +820,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::default(),
+            readable: Readable::Nothing,
             confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -811,6 +852,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::default(),
+            readable: Readable::Nothing,
             confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -875,6 +917,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::new(initial),
+            readable: Readable::Nothing,
             confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -917,6 +960,43 @@ impl Ask {
 
     pub fn has_reply(&self) -> bool {
         self.talk.latest_reply().is_some()
+    }
+
+    pub fn offers_read_aloud(&self) -> bool {
+        match (&self.turn, &self.readable) {
+            (Some(turn), _) => !turn.read_once_written,
+            (None, Readable::Unread(_)) => true,
+            (None, Readable::Nothing | Readable::Read) => false,
+        }
+    }
+
+    pub fn clear_confirm_discard(&mut self) -> bool {
+        std::mem::take(&mut self.confirm_discard)
+    }
+
+    pub fn read_aloud(&mut self) -> ReadAloud {
+        self.confirm_discard = false;
+        if let Some(turn) = &mut self.turn {
+            if turn.read_once_written {
+                return ReadAloud::AskedBefore;
+            }
+            turn.read_once_written = true;
+            return ReadAloud::OnceWritten;
+        }
+        match std::mem::replace(&mut self.readable, Readable::Read) {
+            Readable::Unread(reply) => ReadAloud::Now((*reply).to_owned()),
+            Readable::Read => ReadAloud::AskedBefore,
+            Readable::Nothing => {
+                self.readable = Readable::Nothing;
+                ReadAloud::Nothing
+            }
+        }
+    }
+
+    fn set_unread(&mut self, text: String) {
+        if let Some(excerpt) = Excerpt::of(text) {
+            self.readable = Readable::Unread(excerpt);
+        }
     }
 
     fn edit_key(&mut self, key: &PressedKey) -> Edited {
@@ -1101,7 +1181,9 @@ impl Ask {
                         Ok(harness) => harness,
                         Err(why) => {
                             self.typed.restore(words);
-                            self.talk.push(Said::Wrong(format!("ask: {why}")));
+                            let wrong = format!("ask: {why}");
+                            self.talk.push(Said::Wrong(wrong.clone()));
+                            self.set_unread(wrong);
                             return None;
                         }
                     },
@@ -1133,7 +1215,9 @@ impl Ask {
         let asked = match asked {
             Ok(asked) => asked,
             Err(why) => {
-                self.talk.push(Said::Wrong(format!("ask: {why}")));
+                let wrong = format!("ask: {why}");
+                self.talk.push(Said::Wrong(wrong.clone()));
+                self.set_unread(wrong);
                 return None;
             }
         };
@@ -1143,6 +1227,8 @@ impl Ask {
             id: turn,
             harness: runner,
             turn_key: next_turn,
+            read_once_written: false,
+            said: None,
         });
         assert!(self.turning(), "preparing a turn marks the ask as turning");
         Some(Pending {
@@ -1153,15 +1239,13 @@ impl Ask {
         })
     }
 
-    pub fn heard(&mut self, turn: TurnId, heard: Heard) {
+    pub fn heard(&mut self, turn: TurnId, heard: Heard) -> Option<String> {
         if self.turning_turn() != Some(turn) {
-            return;
+            return None;
         }
         match heard {
             Heard::Step(Step::Session { id, runner }) => {
-                let Some(turn) = &mut self.turn else {
-                    return;
-                };
+                let turn = self.turn.as_mut()?;
                 match &mut self.mode {
                     AskMode::General { pinned, .. } => {
                         let harness = match CommandHarness::from_picked(runner) {
@@ -1170,7 +1254,7 @@ impl Ask {
                                 self.talk.push(Said::Wrong(format!(
                                     "ask: this session is not kept: {why}"
                                 )));
-                                return;
+                                return None;
                             }
                         };
                         turn.harness = harness.harness();
@@ -1187,6 +1271,7 @@ impl Ask {
                         };
                     }
                 }
+                None
             }
             Heard::Step(Step::Ran { id, command }) => {
                 self.talk.push(Said::Ran {
@@ -1194,32 +1279,48 @@ impl Ask {
                     command,
                     denied: false,
                 });
+                None
             }
             Heard::Step(Step::Denied(id)) => {
                 self.talk.mark_denied(&id);
+                None
             }
             Heard::Step(Step::Said(said)) => {
+                if let Some(excerpt) = Excerpt::of(said.clone())
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.said = Some(excerpt);
+                }
                 self.talk.push(Said::Agent(said));
+                None
             }
             Heard::Ended(outcome) => {
-                let Some(turn) = self.turn.take() else {
-                    return;
-                };
-                match outcome {
+                let turn = self.turn.take()?;
+                let reply = match outcome {
                     Ok(()) => {
                         if let (AskMode::General { turned, .. }, Some(key)) =
                             (&mut self.mode, turn.turn_key)
                         {
                             *turned = Some(key);
                         }
+                        turn.said
                     }
                     Err(why) => {
-                        self.talk.push(Said::Wrong(why));
+                        self.talk.push(Said::Wrong(why.clone()));
                         if let AskMode::General { turned, .. } = &mut self.mode {
                             *turned = None;
                         }
+                        Excerpt::of(why).or(turn.said)
                     }
+                };
+                if let Some(reply) = reply {
+                    if turn.read_once_written {
+                        self.readable = Readable::Read;
+                        return Some((*reply).to_owned());
+                    }
+                    self.readable = Readable::Unread(reply);
                 }
+                None
             }
         }
     }
@@ -1240,6 +1341,8 @@ impl Ask {
             id,
             harness,
             turn_key,
+            read_once_written: false,
+            said: None,
         });
         id
     }
@@ -1264,12 +1367,21 @@ impl Ask {
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && let DrawnAsk::Shown { footer_spots, .. } | DrawnAsk::FooterOnly { footer_spots } =
                 &self.drawn
-            && footer_spots
-                .at(at)
-                .is_some_and(|key| (key.code, key.modifiers) == COPY_KEY)
+            && let Some(key) = footer_spots.at(at)
         {
-            self.clear_selection();
-            return self.latest_reply().map_or(Mouse::Ignored, Mouse::Copied);
+            let chord = (key.code, key.modifiers);
+            if chord == COPY_KEY {
+                self.clear_selection();
+                return self.latest_reply().map_or(Mouse::Ignored, Mouse::Copied);
+            }
+            if chord == aloud::KEY {
+                self.clear_selection();
+                return if self.offers_read_aloud() {
+                    Mouse::ReadAloud
+                } else {
+                    Mouse::Ignored
+                };
+            }
         }
         let DrawnAsk::Shown {
             body, selecting, ..
@@ -1395,6 +1507,7 @@ impl Ask {
         over: Rect,
         picked: Harness,
         wall: SystemTime,
+        reads: bool,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some(box_room) = BoxRoom::of(over) else {
@@ -1423,6 +1536,9 @@ impl Ask {
         };
         if self.has_reply() && !self.confirm_discard {
             keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
+        }
+        if reads && self.offers_read_aloud() && !self.confirm_discard {
+            keys.insert(keys.len() - 1, (Hint::Alt(READ_KEY), "Read aloud"));
         }
         if switches && (unsupported.is_some() || room >= AGENT_ROOM_MIN) {
             footer.push(menu::agent_line(agents::Picked::ByYou(picked), inner));
@@ -1641,9 +1757,16 @@ fn build_body(
     let dim = Style::new().add_modifier(Modifier::DIM);
     let yours = Style::new().fg(ACCENT);
     let tail = match key.tail {
-        BodyTailKey::Turning { harness, frame } => {
-            let asked = headless::writer(harness, asks::MODEL);
-            menu::waiting(&format!("Asking {asked}…"), key.inner, dim, frame)
+        BodyTailKey::Turning {
+            harness,
+            read_once_written,
+            frame,
+        } => {
+            let mut asking = format!("Asking {}…", headless::writer(harness, asks::MODEL));
+            if read_once_written {
+                asking.push_str(" It is read aloud once written.");
+            }
+            menu::waiting(&asking, key.inner, dim, frame)
                 .into_iter()
                 .enumerate()
                 .map(|(index, line)| BodyRow {
@@ -2016,6 +2139,7 @@ mod tests {
             area,
             Harness::ClaudeCode,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != "z") {
             assert!(
@@ -2045,7 +2169,7 @@ mod tests {
 
     fn reversed_cells(ask: &mut Ask, area: Rect, wall: SystemTime) -> Vec<(u16, u16)> {
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, wall, false);
         let mut cells = Vec::new();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
@@ -2586,7 +2710,7 @@ mod tests {
         let mut paint = |width: u16, height: u16| {
             let area = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);
-            ask.draw(&mut buffer, area, Harness::ClaudeCode, drawn.system)
+            ask.draw(&mut buffer, area, Harness::ClaudeCode, drawn.system, false)
         };
         assert_eq!(
             paint(50, 4).0.wait(drawn, drawn),
@@ -2634,6 +2758,7 @@ mod tests {
             area,
             Harness::ClaudeCode,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         let (hit, text) = (drawn_body(&ask).hit(), drawn_body(&ask).text().rect());
 
@@ -2799,6 +2924,7 @@ mod tests {
             area,
             Harness::ClaudeCode,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         let text = drawn_body(&ask).text().rect();
         assert_eq!(buffer[(text.x, text.y)].symbol(), "…");
@@ -2845,6 +2971,7 @@ mod tests {
             area,
             Harness::ClaudeCode,
             SystemTime::UNIX_EPOCH,
+            false,
         );
         let text = drawn_body(&ask).text().rect();
         let denied_y = (text.y..text.bottom())
@@ -3060,7 +3187,13 @@ mod tests {
             let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
             let area = Rect::new(0, 0, 72, 12);
             let mut buffer = Buffer::empty(area);
-            ask.draw(&mut buffer, area, unsupported, SystemTime::UNIX_EPOCH);
+            ask.draw(
+                &mut buffer,
+                area,
+                unsupported,
+                SystemTime::UNIX_EPOCH,
+                false,
+            );
             let text = (0..area.height)
                 .map(|y| {
                     (0..area.width)
@@ -3114,7 +3247,7 @@ mod tests {
         let said = |ask: &mut Ask, picked| {
             let area = Rect::new(0, 0, 72, 12);
             let mut buffer = Buffer::empty(area);
-            ask.draw(&mut buffer, area, picked, SystemTime::UNIX_EPOCH);
+            ask.draw(&mut buffer, area, picked, SystemTime::UNIX_EPOCH, false);
             buffer
                 .content()
                 .iter()
@@ -3179,7 +3312,7 @@ mod tests {
                 for height in 0..14 {
                     let area = Rect::new(0, 0, width, height);
                     let mut buffer = Buffer::empty(area);
-                    ask.draw(&mut buffer, area, picked, SystemTime::UNIX_EPOCH);
+                    ask.draw(&mut buffer, area, picked, SystemTime::UNIX_EPOCH, false);
                 }
             }
         }
@@ -3256,7 +3389,7 @@ mod tests {
                     wall,
                 );
             } else {
-                ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
+                ask.draw(&mut buffer, area, Harness::ClaudeCode, wall, false);
             }
             let y = area.bottom() - 2;
             let x = (area.left()..area.right() - 1)
@@ -3278,7 +3411,7 @@ mod tests {
         let area = Rect::new(0, 0, 72, 12);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut before = Buffer::empty(area);
-        ask.draw(&mut before, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut before, area, Harness::ClaudeCode, t0, false);
         let before_text: String = (area.top()..area.bottom())
             .map(|y| {
                 (area.left()..area.right())
@@ -3292,7 +3425,7 @@ mod tests {
         ask.talk
             .push(Said::Agent("Final answer to copy.".to_owned()));
         let mut after = Buffer::empty(area);
-        ask.draw(&mut after, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut after, area, Harness::ClaudeCode, t0, false);
         let (copy_x, copy_y) = (area.top()..area.bottom())
             .find_map(|y| {
                 let cells: Vec<&str> = (area.left()..area.right())
@@ -3333,7 +3466,7 @@ mod tests {
         let area = Rect::new(0, 0, 72, 16);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut first = Buffer::empty(area);
-        ask.draw(&mut first, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut first, area, Harness::ClaudeCode, t0, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3346,7 +3479,7 @@ mod tests {
         for frame in 1..=10u64 {
             let wall = t0 + std::time::Duration::from_millis(frame * 100);
             let mut next = Buffer::empty(area);
-            ask.draw(&mut next, area, Harness::ClaudeCode, wall);
+            ask.draw(&mut next, area, Harness::ClaudeCode, wall, false);
             assert_eq!(next, first);
         }
         assert_eq!(
@@ -3361,7 +3494,7 @@ mod tests {
 
         ask.key(&key(KeyCode::Char('!')));
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3373,11 +3506,11 @@ mod tests {
         );
 
         ask.paste(" more");
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
         ask.dictated("words");
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
         ask.key(&key(KeyCode::Backspace));
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3388,7 +3521,7 @@ mod tests {
         );
 
         let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3397,7 +3530,7 @@ mod tests {
                 page_rebuilds: 6,
             }
         );
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3409,7 +3542,7 @@ mod tests {
         );
         for frame in 1..=5u64 {
             let wall = t0 + std::time::Duration::from_millis(frame * 100);
-            ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
+            ask.draw(&mut buffer, area, Harness::ClaudeCode, wall, false);
         }
         assert_eq!(
             ask.layout_stats(),
@@ -3431,7 +3564,7 @@ mod tests {
             }),
         );
         let mut harness_buf = Buffer::empty(area);
-        ask.draw(&mut harness_buf, area, Harness::ClaudeCode, t5);
+        ask.draw(&mut harness_buf, area, Harness::ClaudeCode, t5, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3449,7 +3582,7 @@ mod tests {
         assert!(rendered.contains("Asking pi…"), "{rendered}");
 
         ask.heard(turn, Heard::Step(Step::Denied("toolu_1".to_owned())));
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t5);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t5, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3463,7 +3596,7 @@ mod tests {
         let shifted = Rect::new(4, 2, 72, 16);
         let mut shifted_buf = Buffer::empty(shifted);
         let before_rect = drawn_body(&ask).text().rect();
-        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5);
+        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3480,7 +3613,7 @@ mod tests {
         );
 
         ask.unshown();
-        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5);
+        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3493,7 +3626,7 @@ mod tests {
 
         let resized = Rect::new(0, 0, 56, 12);
         let mut resized_buf = Buffer::empty(resized);
-        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5);
+        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3503,7 +3636,7 @@ mod tests {
             },
             "resizing terminal rewraps talk and rebuilds body and page"
         );
-        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5);
+        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5, false);
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
@@ -3556,7 +3689,7 @@ mod tests {
         let area = Rect::new(0, 0, 64, 12);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
 
         let talk_cache = ask
             .layout
@@ -3591,7 +3724,7 @@ mod tests {
         let area = Rect::new(0, 0, 72, 12);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut before = Buffer::empty(area);
-        ask.draw(&mut before, area, Harness::Codex, t0);
+        ask.draw(&mut before, area, Harness::Codex, t0, false);
 
         let mut turns = None;
         assert!(
@@ -3612,7 +3745,7 @@ mod tests {
         let area = Rect::new(0, 0, 50, 12);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut buf = Buffer::empty(area);
-        let (_, end_cursor) = ask.draw(&mut buf, area, Harness::ClaudeCode, t0);
+        let (_, end_cursor) = ask.draw(&mut buf, area, Harness::ClaudeCode, t0, false);
         let end_cursor = end_cursor.expect("prompt reports cursor");
 
         assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
@@ -3620,7 +3753,7 @@ mod tests {
         assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
         let stats_before_move = ask.layout_stats();
         let mut after_left_buf = Buffer::empty(area);
-        let (_, left_cursor) = ask.draw(&mut after_left_buf, area, Harness::ClaudeCode, t0);
+        let (_, left_cursor) = ask.draw(&mut after_left_buf, area, Harness::ClaudeCode, t0, false);
         let left_cursor = left_cursor.expect("cursor after Left");
         assert_eq!(left_cursor.position.y, end_cursor.position.y);
         assert_eq!(left_cursor.position.x, end_cursor.position.x - 3);
@@ -3635,7 +3768,7 @@ mod tests {
 
         assert_eq!(ask.key(&key(KeyCode::Home)), Keyed::Nothing);
         let mut home_buf = Buffer::empty(area);
-        let (_, home_cursor) = ask.draw(&mut home_buf, area, Harness::ClaudeCode, t0);
+        let (_, home_cursor) = ask.draw(&mut home_buf, area, Harness::ClaudeCode, t0, false);
         let home_cursor = home_cursor.expect("cursor after Home");
         assert_eq!(home_cursor.position.y, end_cursor.position.y);
         assert_eq!(home_cursor.position.x, end_cursor.position.x - 8);
@@ -3721,7 +3854,8 @@ mod tests {
                     ask.draw_docked(&mut buffer, area, height, "home", &[], true, t0)
                         .2
                 } else {
-                    ask.draw(&mut buffer, area, Harness::ClaudeCode, t0).1
+                    ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false)
+                        .1
                 };
                 let cursor = cursor.expect("prompt reports cursor");
                 if expected != ' ' {
@@ -3771,5 +3905,188 @@ mod tests {
             crossterm::event::KeyEventKind::Press,
         );
         assert_eq!(ctrl_c.key(&interrupt), Keyed::Dismiss);
+    }
+
+    #[test]
+    fn alt_u_in_ask_reads_immediately_or_once_written_and_resets_for_new_replies() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::Nothing);
+
+        let first = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert!(ask.offers_read_aloud());
+        assert_eq!(
+            ask.heard(first, Heard::Step(Step::Said("First answer.".to_owned()))),
+            None
+        );
+        assert_eq!(ask.heard(first, Heard::Ended(Ok(()))), None);
+        assert!(ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::Now("First answer.".to_owned()));
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+
+        let second = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert!(ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+        assert_eq!(
+            ask.heard(second, Heard::Step(Step::Said("Second answer.".to_owned()))),
+            None
+        );
+        assert_eq!(
+            ask.heard(second, Heard::Ended(Ok(()))),
+            Some("Second answer.".to_owned())
+        );
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+
+        let third = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        ask.stop(AskId::of(2));
+        assert!(!ask.turning());
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+        assert_eq!(ask.heard(third, Heard::Ended(Ok(()))), None);
+
+        let silent = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            ask.heard(
+                silent,
+                Heard::Step(Step::Ran {
+                    id: "tool_1".to_owned(),
+                    command: "ls".to_owned(),
+                }),
+            ),
+            None
+        );
+        assert_eq!(ask.heard(silent, Heard::Ended(Ok(()))), None);
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+
+        let failing_after_reply = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            ask.heard(
+                failing_after_reply,
+                Heard::Ended(Err("ask: timed out".to_owned())),
+            ),
+            Some("ask: timed out".to_owned())
+        );
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+
+        let mut failed = Ask::new(AskId::of(3), &view_row(), Path::new("/w"));
+        let failing = failed.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(failed.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            failed.heard(failing, Heard::Ended(Err("ask: failed".to_owned()))),
+            Some("ask: failed".to_owned())
+        );
+        assert_eq!(failed.read_aloud(), ReadAloud::AskedBefore);
+    }
+
+    #[test]
+    fn ask_footer_offers_alt_u_when_readable_shows_queued_text_and_clicks_read_aloud() {
+        let footer = |ask: &mut Ask, reads: bool| {
+            let area = Rect::new(0, 0, 84, 12);
+            let mut buffer = Buffer::empty(area);
+            ask.draw(
+                &mut buffer,
+                area,
+                Harness::ClaudeCode,
+                SystemTime::UNIX_EPOCH,
+                reads,
+            );
+            (0..area.height)
+                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect::<Vec<String>>()
+        };
+
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        assert!(
+            !footer(&mut ask, true)
+                .iter()
+                .any(|row| row.contains("Read aloud"))
+        );
+
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert!(
+            footer(&mut ask, true)
+                .iter()
+                .any(|row| row.contains("<Alt u> - Read aloud"))
+        );
+        assert!(
+            !footer(&mut ask, false)
+                .iter()
+                .any(|row| row.contains("Read aloud"))
+        );
+
+        let area = Rect::new(0, 0, 84, 12);
+        let mut buffer = Buffer::empty(area);
+        ask.draw(
+            &mut buffer,
+            area,
+            Harness::ClaudeCode,
+            SystemTime::UNIX_EPOCH,
+            true,
+        );
+        let (read_x, read_y) = (area.top()..area.bottom())
+            .find_map(|y| {
+                let cells: Vec<&str> = (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                cells
+                    .windows(10)
+                    .position(|window| window == ["R", "e", "a", "d", " ", "a", "l", "o", "u", "d"])
+                    .map(|col| (area.left() + u16::try_from(col).unwrap(), y))
+            })
+            .expect("Ask overlay footer draws Read aloud hint");
+        assert_eq!(
+            ask.mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: read_x,
+                row: read_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Mouse::ReadAloud
+        );
+
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            ask.mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: read_x,
+                row: read_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Mouse::Ignored
+        );
+        let queued_rows = footer(&mut ask, true);
+        assert!(
+            queued_rows
+                .iter()
+                .any(|row| row.contains("It is read aloud once written.")),
+            "{queued_rows:#?}"
+        );
+        assert!(
+            !queued_rows.iter().any(|row| row.contains("Read aloud")),
+            "{queued_rows:#?}"
+        );
+
+        assert_eq!(
+            ask.heard(turn, Heard::Step(Step::Said("Done.".to_owned()))),
+            None
+        );
+        assert_eq!(
+            ask.heard(turn, Heard::Ended(Ok(()))),
+            Some("Done.".to_owned())
+        );
+        assert!(
+            !footer(&mut ask, true)
+                .iter()
+                .any(|row| row.contains("Read aloud"))
+        );
     }
 }

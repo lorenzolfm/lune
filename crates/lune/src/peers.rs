@@ -103,6 +103,7 @@ enum ToHolder {
 enum ToVoiceHolder {
     Selected(String),
     Brief(String),
+    Ask(String),
     Control(Control),
     Dictating(bool),
 }
@@ -219,13 +220,16 @@ impl FromHolder {
 impl ToVoiceHolder {
     fn decoder() -> impl FnMut(&str) -> Option<Self> {
         let mut feedback = false;
+        let mut ask = false;
         move |text| {
-            let requested = std::mem::replace(&mut feedback, text.trim() == "stop-with-feedback");
-            Self::parse(text, requested)
+            let trimmed = text.trim();
+            let requested = std::mem::replace(&mut feedback, trimmed == "stop-with-feedback");
+            let for_ask = std::mem::replace(&mut ask, trimmed == "ask-next");
+            Self::parse(text, requested, for_ask)
         }
     }
 
-    fn parse(text: &str, feedback: bool) -> Option<ToVoiceHolder> {
+    fn parse(text: &str, feedback: bool, ask: bool) -> Option<ToVoiceHolder> {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "selected" => {
@@ -233,8 +237,13 @@ impl ToVoiceHolder {
                 ToVoiceHolder::Selected(String::from_utf8(selected).ok()?)
             }
             "brief" => {
-                let brief = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
-                ToVoiceHolder::Brief(String::from_utf8(brief).ok()?)
+                let written = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
+                let written = String::from_utf8(written).ok()?;
+                if ask {
+                    ToVoiceHolder::Ask(written)
+                } else {
+                    ToVoiceHolder::Brief(written)
+                }
             }
             "toggle" => ToVoiceHolder::Control(Control::Toggle),
             "stopped" if feedback => ToVoiceHolder::Control(Control::Stop),
@@ -255,6 +264,9 @@ impl ToVoiceHolder {
                 format!("selected {}\n", SELECTION.encode(selected))
             }
             ToVoiceHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
+            ToVoiceHolder::Ask(answer) => {
+                format!("ask-next\nbrief {}\n", SELECTION.encode(answer))
+            }
             ToVoiceHolder::Control(control) => match control {
                 Control::Toggle => "toggle\n",
                 Control::Hush => "stopped\n",
@@ -545,6 +557,11 @@ fn hear_voice(voiced: Voiced, number: u64, stream: UnixStream, events: &ToLoop) 
                 from: number,
                 brief,
             },
+            ToVoiceHolder::Ask(answer) => Event::ReadAsk {
+                voiced,
+                from: number,
+                answer,
+            },
             ToVoiceHolder::Control(control) => Event::ControlAloud {
                 voiced,
                 from: number,
@@ -823,6 +840,11 @@ impl VoiceReaching {
         let _ = self
             .told
             .send(ToVoiceHolder::Brief(brief[..end].to_owned()));
+    }
+
+    pub fn ask(&self, answer: &str) {
+        let end = answer.floor_char_boundary(SELECTED_BYTES);
+        let _ = self.told.send(ToVoiceHolder::Ask(answer[..end].to_owned()));
     }
 
     pub fn control(&self, control: Control) {
@@ -1130,6 +1152,8 @@ mod tests {
             ToVoiceHolder::Selected("two words\nand a line é".to_owned()),
             ToVoiceHolder::Brief(String::new()),
             ToVoiceHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
+            ToVoiceHolder::Ask(String::new()),
+            ToVoiceHolder::Ask("Answer:\n- ready é".to_owned()),
             ToVoiceHolder::Control(Control::Toggle),
             ToVoiceHolder::Control(Control::Hush),
             ToVoiceHolder::Control(Control::Stop),
@@ -1161,6 +1185,28 @@ mod tests {
             decode("stopped"),
             Some(ToVoiceHolder::Control(Control::Hush))
         );
+        let brief_line = ToVoiceHolder::Brief("summary".to_owned()).said();
+        assert_eq!(decode("ask-next"), None);
+        assert_eq!(
+            decode(&brief_line),
+            Some(ToVoiceHolder::Ask("summary".to_owned()))
+        );
+        assert_eq!(
+            decode(&brief_line),
+            Some(ToVoiceHolder::Brief("summary".to_owned()))
+        );
+        assert_eq!(decode("ask-next"), None);
+        assert_eq!(decode("invalid"), None);
+        assert_eq!(
+            decode(&brief_line),
+            Some(ToVoiceHolder::Brief("summary".to_owned()))
+        );
+        let older_lines: Vec<_> = ToVoiceHolder::Ask("fallback".to_owned())
+            .said()
+            .lines()
+            .filter_map(|line| ToVoiceHolder::parse(line, false, false))
+            .collect();
+        assert_eq!(older_lines, [ToVoiceHolder::Brief("fallback".to_owned())]);
         for text in ["", "hello", "brief !!", "focused", "nothing-to-read"] {
             assert_eq!(ToVoiceHolder::decoder()(text), None, "{text:?}");
         }

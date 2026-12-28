@@ -108,6 +108,7 @@ const SHOWN_CHARS: usize = 200;
 pub enum Whose {
     Selection,
     Brief,
+    Ask,
     Said { on: Machine },
 }
 
@@ -185,6 +186,7 @@ impl Shown {
                 let who = match whose {
                     Whose::Selection => "selection".to_owned(),
                     Whose::Brief => "brief".to_owned(),
+                    Whose::Ask => "ask".to_owned(),
                     Whose::Said { on: Machine::Local } => machines::local_name(),
                     Whose::Said {
                         on: Machine::Remote(on),
@@ -701,17 +703,21 @@ impl Aloud {
     }
 
     pub fn brief(&mut self, written: &str) -> Result<(), Unread> {
+        self.read_written(Whose::Brief, written)
+    }
+
+    pub fn ask(&mut self, written: &str) -> Result<(), Unread> {
+        self.read_written(Whose::Ask, written)
+    }
+
+    fn read_written(&mut self, whose: Whose, written: &str) -> Result<(), Unread> {
         let text = sentences(written);
         if text.is_empty() {
             return Err(Unread::Nothing(NothingToRead));
         }
         let _ = self.queue.unpause();
         let came = Some(Instant::now());
-        self.queue.after(Waiting {
-            whose: Whose::Brief,
-            text,
-            came,
-        });
+        self.queue.after(Waiting { whose, text, came });
         if let Some(why) = self.go_on() {
             return Err(Unread::Refused(why));
         }
@@ -1648,6 +1654,24 @@ mod tests {
         assert_eq!(next.whose, Whose::Brief);
     }
 
+    #[cfg(feature = "voice")]
+    #[test]
+    fn an_ask_answer_waits_its_turn_with_markdown_cleaned_and_rejects_empty() {
+        let (mut aloud, quiet) = aloud_reading();
+        assert_eq!(aloud.ask("- answer: **ready**"), Ok(()));
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        assert!(!quiet.cut.load(Ordering::Relaxed));
+        assert!(!aloud.queue.paused);
+        let next = aloud.queue.next(Instant::now()).expect("the answer waits");
+        assert_eq!(next.whose, Whose::Ask);
+        assert_eq!(next.spoken, "answer: ready.");
+        assert_eq!(aloud.ask("──"), Err(Unread::Nothing(NothingToRead)));
+        assert!(
+            !aloud.queue.waits(),
+            "an ask answer with nothing to say waits for nothing"
+        );
+    }
+
     #[test]
     fn what_is_being_read_has_a_line_of_whose_it_is_and_what_it_says() {
         let line = |whose| {
@@ -1673,6 +1697,7 @@ mod tests {
             format!("{MARK} far · the tests pass")
         );
         assert_eq!(line(Whose::Brief), format!("{MARK} brief · the tests pass"));
+        assert_eq!(line(Whose::Ask), format!("{MARK} ask · the tests pass"));
     }
 
     #[test]
