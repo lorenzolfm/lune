@@ -16,6 +16,7 @@ const _: () = assert!(DEFAULTS_ENTRIES_MAX >= Harness::ALL.len());
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDefaults {
     pub presets: LaunchPresets,
+    pub prompt_runner: Option<Harness>,
     pub warnings: Vec<String>,
 }
 
@@ -33,15 +34,36 @@ pub(crate) fn load_for(harness: Harness) -> LaunchOptions {
     loaded.presets.get(harness).clone()
 }
 
+#[must_use]
+pub(crate) fn prompt_runner() -> Option<Harness> {
+    let loaded = load();
+    for warning in &loaded.warnings {
+        log::say(&format!("config.toml: {warning}"));
+    }
+    loaded.prompt_runner
+}
+
 fn load_from(path: &Path) -> AgentDefaults {
     match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(content)) => parse(&content),
         Ok(None) => AgentDefaults::default(),
         Err(error) => AgentDefaults {
             presets: LaunchPresets::default(),
+            prompt_runner: None,
             warnings: vec![error.format_with_path(path)],
         },
     }
+}
+
+fn parse_prompt_runner(path: &str, value: &Value) -> Result<Harness, String> {
+    let Some(name) = value.as_str() else {
+        return Err(format!(
+            "{path}: expected harness string (claude, pi, agy, or codex)"
+        ));
+    };
+    Harness::from_config_key(name).ok_or_else(|| {
+        format!("{path}: unknown harness {name:?}; expected claude, pi, agy, or codex")
+    })
 }
 
 fn parse(content: &str) -> AgentDefaults {
@@ -53,11 +75,20 @@ fn parse(content: &str) -> AgentDefaults {
             return loaded;
         }
     };
-    let Some(defaults) = table
-        .get("agents")
-        .and_then(Value::as_table)
-        .and_then(|agents| agents.get("defaults"))
-    else {
+    let Some(agents) = table.get("agents") else {
+        return loaded;
+    };
+    let Some(agents) = agents.as_table() else {
+        loaded.warnings.push("[agents] must be a table".to_owned());
+        return loaded;
+    };
+    if let Some(runner) = agents.get("prompt_runner") {
+        match parse_prompt_runner("agents.prompt_runner", runner) {
+            Ok(harness) => loaded.prompt_runner = Some(harness),
+            Err(why) => loaded.warnings.push(why),
+        }
+    }
+    let Some(defaults) = agents.get("defaults") else {
         return loaded;
     };
     let Some(defaults) = defaults.as_table() else {
@@ -93,7 +124,7 @@ fn parse(content: &str) -> AgentDefaults {
                 .push(format!("agents.defaults.{key}: {why}"));
         }
     }
-    assert!(loaded.warnings.len() <= DEFAULTS_ENTRIES_MAX);
+    assert!(loaded.warnings.len() <= DEFAULTS_ENTRIES_MAX + 1);
     loaded
 }
 
@@ -241,5 +272,38 @@ permission_mode = "full-access"
         let loaded = load_from(&path);
         assert_eq!(loaded.presets, LaunchPresets::default());
         assert_eq!(loaded.warnings.len(), 1);
+    }
+
+    #[test]
+    fn parses_prompt_runner_override_in_agents() {
+        for (name, expected) in [
+            ("claude", Harness::ClaudeCode),
+            ("pi", Harness::Pi),
+            ("agy", Harness::Antigravity),
+            ("codex", Harness::Codex),
+        ] {
+            let in_agents = parse(&format!("[agents]\nprompt_runner = {name:?}\n"));
+            assert!(in_agents.warnings.is_empty(), "{:?}", in_agents.warnings);
+            assert_eq!(in_agents.prompt_runner, Some(expected));
+        }
+
+        let in_defaults = parse("[agents.defaults]\nprompt_runner = \"codex\"\n");
+        assert_eq!(in_defaults.warnings.len(), 1, "{:?}", in_defaults.warnings);
+        assert_eq!(in_defaults.prompt_runner, None);
+    }
+
+    #[test]
+    fn invalid_prompt_runner_warns_and_leaves_override_unset() {
+        let unknown = parse("[agents]\nprompt_runner = \"unknown\"\n");
+        assert_eq!(unknown.warnings.len(), 1, "{:?}", unknown.warnings);
+        assert_eq!(unknown.prompt_runner, None);
+
+        let non_string = parse("[agents]\nprompt_runner = 42\n");
+        assert_eq!(non_string.warnings.len(), 1, "{:?}", non_string.warnings);
+        assert_eq!(non_string.prompt_runner, None);
+
+        let bad_agents = parse("agents = 42\n");
+        assert_eq!(bad_agents.warnings.len(), 1, "{:?}", bad_agents.warnings);
+        assert_eq!(bad_agents.prompt_runner, None);
     }
 }

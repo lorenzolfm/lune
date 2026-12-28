@@ -1,4 +1,5 @@
 const ALLOWED_RAW: unknown = JSON.parse("LUNE_ALLOWED");
+const EXACT_RAW: unknown = JSON.parse("LUNE_EXACT");
 const DENIED = "LUNE_DENIED";
 const ENTRY = "LUNE_ENTRY";
 const COMMAND_BYTES_MAX = 16 * 1024;
@@ -28,9 +29,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseAllowed(raw: unknown): readonly string[] {
+function parseCommands(raw: unknown, allowEmpty: boolean): readonly string[] {
   invariant(Array.isArray(raw), "allowed command list must be an array");
-  invariant(raw.length > 0, "allowed command list must not be empty");
+  invariant(allowEmpty || raw.length > 0, "allowed command list must not be empty");
   const prefixes: string[] = [];
   for (const item of raw) {
     invariant(typeof item === "string", "allowed command prefix must be a string");
@@ -42,7 +43,8 @@ function parseAllowed(raw: unknown): readonly string[] {
   return prefixes;
 }
 
-const ALLOWED: readonly string[] = parseAllowed(ALLOWED_RAW);
+const ALLOWED: readonly string[] = parseCommands(ALLOWED_RAW, false);
+const EXACT: readonly string[] = parseCommands(EXACT_RAW, true);
 invariant(DENIED.length > 0, "denied reason must not be empty");
 invariant(ENTRY.length > 0, "gate entry name must not be empty");
 
@@ -70,7 +72,10 @@ function allowed(tool: unknown, input: unknown): boolean {
   if (SHELL.test(command)) {
     return false;
   }
-  return ALLOWED.some((prefix) => command === prefix || command.startsWith(`${prefix} `));
+  return (
+    EXACT.some((exact) => command === exact) ||
+    ALLOWED.some((prefix) => command === prefix || command.startsWith(`${prefix} `))
+  );
 }
 
 export default function (pi: Pi): void {

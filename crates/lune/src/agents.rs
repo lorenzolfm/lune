@@ -215,7 +215,9 @@ impl Kept {
 
     #[must_use]
     pub fn launch_choices(&self) -> (LaunchChoices, Vec<String>) {
-        let AgentDefaults { presets, warnings } = match self.defaults_from {
+        let AgentDefaults {
+            presets, warnings, ..
+        } = match self.defaults_from {
             DefaultsFrom::Nowhere => AgentDefaults::default(),
             DefaultsFrom::Config => luned::agent_defaults::load(),
         };

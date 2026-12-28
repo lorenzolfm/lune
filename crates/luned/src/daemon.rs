@@ -5515,15 +5515,8 @@ impl Host {
                 });
                 Runs::Codex { transcript }
             }
-            api::Harness::Pi => {
-                let why = format!("terminal {id} runs Pi, whose menus luned does not read");
-                Runs::Unread(why)
-            }
-            api::Harness::Antigravity => {
-                let why =
-                    format!("terminal {id} runs Antigravity, whose menus luned does not read");
-                Runs::Unread(why)
-            }
+            api::Harness::Pi => Runs::Pi,
+            api::Harness::Antigravity => Runs::Antigravity,
             api::Harness::Custom => {
                 let name = agent.custom_harness_name().unwrap_or("a custom agent");
                 let why = format!("terminal {id} runs {name}, whose menus luned does not read");

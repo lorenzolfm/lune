@@ -237,9 +237,19 @@ const GATE: &str = include_str!("pi/gate.ts");
 
 const GATE_ALLOWED: &str = "\"LUNE_ALLOWED\"";
 
+const GATE_EXACT: &str = "\"LUNE_EXACT\"";
+
 const GATE_DENIED: &str = "\"LUNE_DENIED\"";
 
 const GATE_ENTRY: &str = "\"LUNE_ENTRY\"";
+
+const TALK_EXACT_COMMANDS: [&str; 5] = [
+    "lune talk queue",
+    "lune talk",
+    "lune talk --briefed",
+    "lune needs",
+    "lune needs --json",
+];
 
 pub const DENIED: &str = "lune: its ask box runs none but lune's own commands, one in each call";
 
@@ -412,7 +422,12 @@ const _: () = assert!(
     !PI_SESSIONS_FOLDER.is_empty(),
     "pi session folder name is not empty"
 );
+const _: () = assert!(
+    all_commands_valid(&TALK_EXACT_COMMANDS),
+    "each exact talk command is non-empty, trimmed, and holds no shell or control character"
+);
 const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_ALLOWED.as_bytes()) == 1);
+const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_EXACT.as_bytes()) == 1);
 const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_DENIED.as_bytes()) == 1);
 const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_ENTRY.as_bytes()) == 1);
 
@@ -487,11 +502,49 @@ impl CommandHarness {
         }
     }
 
+    pub fn for_talk(harness: Harness) -> Result<Self, String> {
+        match harness {
+            Harness::ClaudeCode => Ok(Self::ClaudeCode),
+            Harness::Pi => Ok(Self::Pi),
+            Harness::Antigravity | Harness::Codex => Err(format!(
+                "talk supports claude and pi only, not {}; switch to claude or pi",
+                harness.program()
+            )),
+        }
+    }
+
     #[must_use]
     pub const fn harness(self) -> Harness {
         match self {
             Self::ClaudeCode => Harness::ClaudeCode,
             Self::Pi => Harness::Pi,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandAllowlist {
+    prefixes: &'static [&'static str],
+    exact: &'static [&'static str],
+}
+
+impl CommandAllowlist {
+    const fn for_general(scope: AskScope) -> Self {
+        Self {
+            prefixes: scope.allowed_commands(),
+            exact: &[],
+        }
+    }
+
+    const fn for_talk(tools_mode: TalkTools) -> Self {
+        let prefixes: &'static [&'static str] = match tools_mode {
+            TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
+            TalkTools::Interactive(AskScope::Local) => &TALK_ALLOWED_COMMANDS,
+            TalkTools::Interactive(AskScope::Tailnet) => &TAILNET_TALK_ALLOWED_COMMANDS,
+        };
+        Self {
+            prefixes,
+            exact: &TALK_EXACT_COMMANDS,
         }
     }
 }
@@ -893,6 +946,7 @@ enum AskKind {
         scope: AskScope,
         words: Said,
         turn: Turn,
+        harness: CommandHarness,
     },
     Review {
         turn: ReviewTurn,
@@ -1256,10 +1310,24 @@ impl Asked {
     }
 
     pub fn talk_turn(scope: AskScope, words: &str, turn: Turn) -> Result<Asked, String> {
+        Asked::talk_turn_with(scope, words, turn, CommandHarness::ClaudeCode)
+    }
+
+    pub fn talk_turn_with(
+        scope: AskScope,
+        words: &str,
+        turn: Turn,
+        harness: CommandHarness,
+    ) -> Result<Asked, String> {
         let words = parse_trimmed_said("words", words, "nothing asked")?;
         Ok(Asked {
             cwd: None,
-            kind: AskKind::Talk { scope, words, turn },
+            kind: AskKind::Talk {
+                scope,
+                words,
+                turn,
+                harness,
+            },
             launch_options: LaunchOptions::default(),
         })
     }
@@ -1289,8 +1357,7 @@ impl Asked {
     #[must_use]
     pub const fn runner(&self) -> Harness {
         match &self.kind {
-            AskKind::General { harness, .. } => harness.harness(),
-            AskKind::Talk { .. } => Harness::ClaudeCode,
+            AskKind::General { harness, .. } | AskKind::Talk { harness, .. } => harness.harness(),
             AskKind::Chat { harness, .. } | AskKind::Review { harness, .. } => *harness,
         }
     }
@@ -1313,11 +1380,7 @@ impl Asked {
 
     #[must_use]
     pub const fn harness(&self) -> Harness {
-        match &self.kind {
-            AskKind::General { harness, .. } => harness.harness(),
-            AskKind::Chat { harness, .. } | AskKind::Review { harness, .. } => *harness,
-            AskKind::Talk { .. } => Harness::ClaudeCode,
-        }
+        self.runner()
     }
 
     pub fn with_defaults(&mut self, defaults: &LaunchOptions) -> Result<(), String> {
@@ -1401,17 +1464,12 @@ impl Asked {
                 return Err("talk: highlighted text is not allowed".to_owned());
             }
             let parsed_harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
-            if parsed_harness != Harness::ClaudeCode {
-                return Err(format!(
-                    "talk: only Claude Code runs Talk, not {}",
-                    parsed_harness.program()
-                ));
-            }
+            let talk_harness = CommandHarness::for_talk(parsed_harness)?;
             let turn = Turn::new(turn, before)?;
             launch_options
-                .validate(Harness::ClaudeCode)
+                .validate(talk_harness.harness())
                 .map_err(|why| format!("launch_options: {why}"))?;
-            let mut asked = Asked::talk_turn(scope, &words, turn)?;
+            let mut asked = Asked::talk_turn_with(scope, &words, turn, talk_harness)?;
             asked.launch_options = launch_options;
             return Ok((on, asked));
         }
@@ -1508,6 +1566,7 @@ impl Asked {
                 scope: _,
                 words,
                 turn,
+                harness,
             } => AskWire::General(AskRequest {
                 on,
                 cwd: None,
@@ -1518,7 +1577,7 @@ impl Asked {
                 before: turn.before(),
                 marked_issues: Vec::new(),
                 marked_pulls: Vec::new(),
-                harness: Some(Harness::ClaudeCode.to_api().into()),
+                harness: Some(harness.harness().to_api().into()),
                 talk: true,
                 chat_words: None,
                 launch_options: self.launch_options.to_api(),
@@ -1559,7 +1618,10 @@ impl Asked {
                 harness: CommandHarness::ClaudeCode,
                 ..
             } => self.cwd.clone().map(AskTrustTarget::ClaudeWorktreeCwd),
-            AskKind::Talk { .. } => Some(AskTrustTarget::TalkFolder),
+            AskKind::Talk {
+                harness: CommandHarness::ClaudeCode,
+                ..
+            } => Some(AskTrustTarget::TalkFolder),
             AskKind::Chat {
                 harness: Harness::Antigravity,
                 ..
@@ -1569,6 +1631,10 @@ impl Asked {
                 ..
             } => Some(AskTrustTarget::AgyBareFolder),
             AskKind::General {
+                harness: CommandHarness::Pi,
+                ..
+            }
+            | AskKind::Talk {
                 harness: CommandHarness::Pi,
                 ..
             }
@@ -1665,7 +1731,12 @@ impl Asked {
                     gate: Some(gate),
                 })
             }
-            AskKind::Talk { scope, words, turn } => {
+            AskKind::Talk {
+                scope,
+                words,
+                turn,
+                harness,
+            } => {
                 let root = talk::folder()?;
                 let folder = talk::Folder::at(root);
                 let failed = |error: io::Error| {
@@ -1675,19 +1746,15 @@ impl Asked {
                 let session = folder
                     .resolve_headless_session(talk::transcript)
                     .map_err(failed)?;
-                let command = claude_talk(
+                talk_run(
+                    *harness,
                     folder.root(),
                     &session,
                     Some(*turn),
                     TalkTools::Interactive(*scope),
                     &self.launch_options,
-                );
-                Ok(Run {
-                    command,
-                    reader: Reader::Claude,
-                    stdin: words.as_str().to_owned(),
-                    gate: None,
-                })
+                    words.as_str(),
+                )
             }
             AskKind::Chat {
                 words,
@@ -1991,18 +2058,20 @@ enum TalkTools {
 }
 
 fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
-    let prefixes: &[&str] = match tools_mode {
-        TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
-        TalkTools::Interactive(AskScope::Local) => &TALK_ALLOWED_COMMANDS,
-        TalkTools::Interactive(AskScope::Tailnet) => &TAILNET_TALK_ALLOWED_COMMANDS,
-    };
-    let mut tools = Vec::with_capacity(prefixes.len() + 5);
-    tools.push("Bash(lune talk queue)".to_owned());
-    tools.push("Bash(lune talk)".to_owned());
-    tools.push("Bash(lune talk --briefed)".to_owned());
-    tools.push("Bash(lune needs)".to_owned());
-    tools.push("Bash(lune needs --json)".to_owned());
-    tools.extend(prefixes.iter().map(|command| format!("Bash({command}:*)")));
+    let allowlist = CommandAllowlist::for_talk(tools_mode);
+    let mut tools = Vec::with_capacity(allowlist.prefixes.len() + allowlist.exact.len());
+    tools.extend(
+        allowlist
+            .exact
+            .iter()
+            .map(|command| format!("Bash({command})")),
+    );
+    tools.extend(
+        allowlist
+            .prefixes
+            .iter()
+            .map(|command| format!("Bash({command}:*)")),
+    );
     tools
 }
 
@@ -2051,20 +2120,101 @@ fn claude_talk(
     claude
 }
 
-pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, String), String> {
+fn pi_talk(
+    folder: &Path,
+    gate_path: &Path,
+    session_dir: &Path,
+    session: &HeadlessSession,
+    turn: Option<Turn>,
+    tools_mode: TalkTools,
+    options: &LaunchOptions,
+) -> Command {
+    let mut pi = Command::new(Harness::Pi.program());
+    pi.args(["-p", "--mode", "json"])
+        .args(headless::PI_BARE)
+        .arg("--session-dir")
+        .arg(session_dir);
+    if let Some(model) = &options.model {
+        pi.args(["--model", model.as_str()]);
+    }
+    if let Some(effort) = options.effort {
+        pi.args(effort.args_for_harness(Harness::Pi));
+    }
+    pi.args(["--tools", "bash", "--extension"]).arg(gate_path);
+    pi.arg("--append-system-prompt")
+        .arg(talk_system(tools_mode));
+    pi.args(["--session-id", session.session().as_str()]);
+    if let Some(turn) = turn {
+        turn.name_in(&mut pi);
+    }
+    Asked::placed_env(&mut pi);
+    pi.current_dir(folder);
+    pi
+}
+
+fn talk_run(
+    harness: CommandHarness,
+    folder: &Path,
+    session: &HeadlessSession,
+    turn: Option<Turn>,
+    tools_mode: TalkTools,
+    options: &LaunchOptions,
+    words: &str,
+) -> Result<Run, String> {
+    let allowlist = CommandAllowlist::for_talk(tools_mode);
+    match harness {
+        CommandHarness::ClaudeCode => Ok(Run {
+            command: claude_talk(folder, session, turn, tools_mode, options),
+            reader: Reader::Claude,
+            stdin: words.to_owned(),
+            gate: None,
+        }),
+        CommandHarness::Pi => {
+            let gate = gate_for(allowlist).map_err(|error| ungated(&error))?;
+            let session_dir = pi_sessions_folder()?;
+            let command = pi_talk(
+                folder,
+                gate.path(),
+                &session_dir,
+                session,
+                turn,
+                tools_mode,
+                options,
+            );
+            Ok(Run {
+                command,
+                reader: Reader::pi_gated(),
+                stdin: words.to_owned(),
+                gate: Some(gate),
+            })
+        }
+    }
+}
+
+pub(crate) fn run_talk_brief_with(
+    folder: &talk::Folder,
+    harness: CommandHarness,
+) -> Result<(talk::Session, String), String> {
     let failed = |error: io::Error| format!("Talk's folder {}: {error}", folder.root().display());
     folder.prepare().map_err(failed)?;
     let resolved = folder
         .resolve_headless_session(talk::transcript)
         .map_err(failed)?;
     let session = resolved.session().clone();
-    let command = claude_talk(
+    let Run {
+        command,
+        reader,
+        stdin,
+        gate: _held,
+    } = talk_run(
+        harness,
         folder.root(),
         &resolved,
         None,
         TalkTools::BriefOnly,
         &LaunchOptions::default(),
-    );
+        talk::BRIEF,
+    )?;
     let wanted = Wanted::always();
     let said = Mutex::new(String::new());
     let hear = |step: Step| {
@@ -2096,8 +2246,8 @@ pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, St
     };
     let outcome = talk(
         command,
-        Reader::Claude,
-        talk::BRIEF,
+        reader,
+        &stdin,
         TURN,
         LINES_PER_TURN_MAX,
         &wanted,
@@ -2114,17 +2264,27 @@ pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, St
 }
 
 fn gate(scope: AskScope) -> io::Result<NamedTempFile> {
-    let allowed_json = json!(json!(scope.allowed_commands()).to_string()).to_string();
+    gate_for(CommandAllowlist::for_general(scope))
+}
+
+fn gate_for(allowlist: CommandAllowlist) -> io::Result<NamedTempFile> {
+    let allowed_json = json!(json!(allowlist.prefixes).to_string()).to_string();
+    let exact_json = json!(json!(allowlist.exact).to_string()).to_string();
     let denied_json = json!(DENIED).to_string();
     let entry_json = json!(ENTRY).to_string();
+    assert!(!allowed_json.contains(GATE_EXACT));
     assert!(!allowed_json.contains(GATE_DENIED));
     assert!(!allowed_json.contains(GATE_ENTRY));
+    assert!(!exact_json.contains(GATE_DENIED));
+    assert!(!exact_json.contains(GATE_ENTRY));
     assert!(!denied_json.contains(GATE_ENTRY));
     let script = GATE
         .replacen(GATE_ALLOWED, &allowed_json, 1)
+        .replacen(GATE_EXACT, &exact_json, 1)
         .replacen(GATE_DENIED, &denied_json, 1)
         .replacen(GATE_ENTRY, &entry_json, 1);
     assert!(!script.contains(GATE_ALLOWED));
+    assert!(!script.contains(GATE_EXACT));
     assert!(!script.contains(GATE_DENIED));
     assert!(!script.contains(GATE_ENTRY));
     assert!(!script.contains("LUNE_"));
@@ -4482,10 +4642,25 @@ console.log(JSON.stringify(results));
             CommandHarness::from_picked(Harness::Pi),
             Ok(CommandHarness::Pi)
         );
+        assert_eq!(
+            CommandHarness::for_talk(Harness::ClaudeCode),
+            Ok(CommandHarness::ClaudeCode)
+        );
+        assert_eq!(
+            CommandHarness::for_talk(Harness::Pi),
+            Ok(CommandHarness::Pi)
+        );
         for unsupported in [Harness::Antigravity, Harness::Codex] {
             let err = CommandHarness::from_picked(unsupported).unwrap_err();
             assert!(err.contains("claude") && err.contains("pi"), "{err}");
             assert!(err.contains(unsupported.program()), "{err}");
+
+            let talk_err = CommandHarness::for_talk(unsupported).unwrap_err();
+            assert!(
+                talk_err.contains("claude") && talk_err.contains("pi"),
+                "{talk_err}"
+            );
+            assert!(talk_err.contains(unsupported.program()), "{talk_err}");
 
             let request = AskRequest {
                 harness: Some(unsupported.to_api().into()),
@@ -5013,7 +5188,15 @@ console.log(JSON.stringify(results));
                 ..base.clone()
             },
             AskRequest {
-                harness: Some(Harness::Pi.to_api().into()),
+                harness: Some(Harness::Codex.to_api().into()),
+                ..base.clone()
+            },
+            AskRequest {
+                harness: Some(Harness::Antigravity.to_api().into()),
+                ..base.clone()
+            },
+            AskRequest {
+                harness: Some(99),
                 ..base.clone()
             },
         ] {
@@ -5022,6 +5205,100 @@ console.log(JSON.stringify(results));
 
         let dir = Path::new("/state/lune/Talk");
         let id = talk::Session::of_bytes([0xcd; 16]);
+        for harness in [CommandHarness::ClaudeCode, CommandHarness::Pi] {
+            let req = AskRequest {
+                harness: Some(harness.harness().to_api().into()),
+                ..base.clone()
+            };
+            let (_, parsed_talk) = Asked::of(req).unwrap();
+            assert_eq!(parsed_talk.runner(), harness.harness());
+            assert!(parsed_talk.is_talk());
+            assert_eq!(
+                Asked::of(parsed_talk.asked(None).unwrap()).unwrap().1,
+                parsed_talk
+            );
+            for tools in [
+                TalkTools::Interactive(AskScope::Local),
+                TalkTools::Interactive(AskScope::Tailnet),
+                TalkTools::BriefOnly,
+            ] {
+                for session in [
+                    HeadlessSession::Fresh(id.clone()),
+                    HeadlessSession::Resumed(id.clone()),
+                ] {
+                    let run = talk_run(
+                        harness,
+                        dir,
+                        &session,
+                        None,
+                        tools,
+                        &LaunchOptions::default(),
+                        "brief me",
+                    )
+                    .unwrap();
+                    assert_eq!(run.command.get_program(), harness.harness().program());
+                    assert_eq!(run.command.get_current_dir(), Some(dir));
+                    if harness == CommandHarness::Pi {
+                        let pi_args = args(&run.command);
+                        assert!(
+                            pi_args
+                                .windows(2)
+                                .any(|w| w == ["--session-id", id.as_str()]),
+                            "pi talk passes --session-id for both fresh and resumed sessions: {pi_args:?}"
+                        );
+                        assert!(run.gate.is_some());
+                    }
+                }
+            }
+        }
+        let brief_gate = gate_for(CommandAllowlist::for_talk(TalkTools::BriefOnly)).unwrap();
+        let runner = r#"
+import { pathToFileURL } from "node:url";
+
+const [, file, casesJson] = process.argv;
+const { default: factory } = await import(pathToFileURL(file).href);
+const handlers = new Map();
+factory({
+  appendEntry: () => {},
+  on: (name, handler) => handlers.set(name, handler),
+});
+await handlers.get("session_start")();
+const toolCall = handlers.get("tool_call");
+const results = [];
+for (const event of JSON.parse(casesJson)) {
+  results.push(await toolCall(event));
+}
+console.log(JSON.stringify(results));
+"#;
+        let brief_cases = json!([
+            {"toolName": "bash", "input": {"command": "lune talk"}},
+            {"toolName": "bash", "input": {"command": "lune talk queue"}},
+            {"toolName": "bash", "input": {"command": "lune needs --json"}},
+            {"toolName": "bash", "input": {"command": "lune journal --since 1h"}},
+            {"toolName": "bash", "input": {"command": "lune talk --reset"}},
+            {"toolName": "bash", "input": {"command": "lune talk queue add foo"}},
+            {"toolName": "bash", "input": {"command": "lune prune --yes"}},
+            {"toolName": "bash", "input": {"command": "lune talk && rm -rf /"}},
+        ]);
+        let brief_out = Command::new("node")
+            .args(["--input-type=module", "--eval", runner])
+            .arg(brief_gate.path())
+            .arg(brief_cases.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            brief_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&brief_out.stderr)
+        );
+        let brief_results: Vec<Value> = serde_json::from_slice(&brief_out.stdout).unwrap();
+        for (index, result) in brief_results[..4].iter().enumerate() {
+            assert!(result.is_null(), "allowed brief case {index}: {result}");
+        }
+        let blocked = json!({"block": true, "reason": DENIED});
+        for (index, result) in brief_results[4..].iter().enumerate() {
+            assert_eq!(result, &blocked, "blocked brief case {}", index + 4);
+        }
         let fresh = claude_talk(
             dir,
             &HeadlessSession::Fresh(id.clone()),

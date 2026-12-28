@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
@@ -9,9 +8,10 @@ use lune_protocol::said::Said;
 use tokio::sync::watch::Receiver;
 
 use crate::agent::{Agent, Name};
+use crate::agent_defaults;
 use crate::core::{self, Command};
-use crate::headless::{self, AnswerWith, NonEmpty, OneAnswer};
-use crate::program;
+use crate::headless::{self, AnswerWith, Harness, NonEmpty, OneAnswer};
+use crate::program::{self, Ran};
 use crate::transcripts::{
     self, Asked, Digest, Folders, RunsIn, SessionId, ShareBytes, StepsMax, TITLE_CHARS, Tail,
     TailLimits, TranscriptFile, TranscriptHarness, one_line,
@@ -522,29 +522,80 @@ fn unwrapped(text: &str) -> &str {
     inner.map_or(bare, unwrapped)
 }
 
-fn written(prompt: &str) -> Result<Said, String> {
-    let not_run = |error: io::Error| format!("claude could not be run: {error}");
-    let answer = headless::one_answer(OneAnswer {
-        target: AnswerWith::ClaudeCode { model: MODEL },
+const fn topic_harness(row: TranscriptHarness, override_runner: Option<Harness>) -> Harness {
+    match override_runner {
+        Some(harness) => harness,
+        None => row.harness(),
+    }
+}
+
+fn written_command(
+    harness: Harness,
+    prompt: &str,
+) -> Result<(std::process::Command, std::process::Stdio), String> {
+    let program_name = harness.program();
+    headless::one_answer(OneAnswer {
+        target: AnswerWith::of(harness, MODEL),
         system: SYSTEM,
         prompt,
-    });
-    let (mut claude, stdin) = answer.map_err(not_run)?;
-    if let Some(home) = env::var_os("HOME") {
-        claude.current_dir(home);
+    })
+    .map_err(|error| format!("{program_name} could not be run: {error}"))
+}
+
+fn written_running(
+    harness: Harness,
+    mut agent: std::process::Command,
+    stdin: std::process::Stdio,
+) -> Result<Said, String> {
+    let program_name = harness.program();
+    let ran = program::run_reading(&mut agent, WRITING, stdin)
+        .map_err(|error| format!("{program_name} could not be run: {error}"))?;
+    match harness {
+        Harness::Antigravity => {
+            let stdout = ran
+                .answer_why_on_either()
+                .map_err(|why| format!("{program_name}: {why}"))?;
+            match headless::agy_stream_answer(&stdout) {
+                Ok(headless::AgyAnswer::Said(text)) => topic_of(text.as_bytes()),
+                Ok(headless::AgyAnswer::StoppedAtTool) => {
+                    Err(format!("{program_name}: stopped at a tool"))
+                }
+                Ok(headless::AgyAnswer::Failed(why)) => Err(format!("{program_name}: {why}")),
+                Err(why) => Err(format!("{program_name}: invalid output: {why:?}")),
+            }
+        }
+        Harness::Codex => match ran {
+            Ran::Stuck => Err(format!("{program_name}: did not finish in time")),
+            Ran::Ended {
+                status,
+                stdout,
+                stderr,
+            } => {
+                if !status.success() {
+                    let why = headless::codex_failure(&stderr, status);
+                    return Err(format!("{program_name}: {why}"));
+                }
+                topic_of(&stdout)
+            }
+        },
+        Harness::ClaudeCode | Harness::Pi => topic_of(
+            &ran.answer_why_on_either()
+                .map_err(|why| format!("{program_name}: {why}"))?,
+        ),
     }
-    let ran = program::run_reading(&mut claude, WRITING, stdin).map_err(not_run)?;
-    topic_of(
-        &ran.answer_why_on_either()
-            .map_err(|why| format!("claude: {why}"))?,
-    )
+}
+
+fn written(harness: Harness, prompt: &str) -> Result<Said, String> {
+    let (agent, stdin) = written_command(harness, prompt)?;
+    written_running(harness, agent, stdin)
 }
 
 fn start(Due { key, prompt }: Due, wrote: &Sender<Wrote>) -> io::Result<()> {
     let wrote = wrote.clone();
+    let harness = topic_harness(key.harness(), agent_defaults::prompt_runner());
     let writing = thread::Builder::new().name("topic".to_owned());
     writing.spawn(move || {
-        let said = written(&prompt);
+        let said = written(harness, &prompt);
         let _ = wrote.send(Wrote { key, said });
     })?;
     Ok(())
@@ -1727,5 +1778,46 @@ mod tests {
             from_auto.contains("The topic the row goes by now: Auto title"),
             "{from_auto}"
         );
+    }
+
+    #[test]
+    fn topic_harness_honors_override_and_falls_back_to_row_harness() {
+        for row in TranscriptHarness::ALL {
+            assert_eq!(topic_harness(row, None), row.harness());
+            for override_runner in Harness::ALL {
+                assert_eq!(topic_harness(row, Some(override_runner)), override_runner);
+            }
+        }
+    }
+
+    #[test]
+    fn written_dispatches_each_built_in_harness_in_bare_folder() {
+        let bare = headless::bare_folder().unwrap();
+        let dir = TempDir::new().unwrap();
+        for harness in Harness::ALL {
+            let (command, stdin) = written_command(harness, "<session>fix auth</session>").unwrap();
+            assert_eq!(command.get_program(), harness.program());
+            assert_eq!(command.get_current_dir(), Some(bare.as_path()));
+            if harness != Harness::ClaudeCode {
+                assert_ne!(command.get_program(), Harness::ClaudeCode.program());
+            }
+
+            let script = dir.path().join(format!("fake-{}", harness.program()));
+            let body = match harness {
+                Harness::Antigravity => {
+                    "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Auth flow fix\"}}'\n"
+                }
+                Harness::ClaudeCode | Harness::Pi | Harness::Codex => {
+                    "#!/bin/sh\nprintf 'Auth flow fix\\n'\n"
+                }
+            };
+            fs::write(&script, body).unwrap();
+            fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+
+            let mut fake = std::process::Command::new(&script);
+            fake.current_dir(&bare);
+            let said = written_running(harness, fake, stdin).unwrap();
+            assert_eq!(said.as_str(), "Auth flow fix");
+        }
     }
 }

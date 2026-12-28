@@ -20,7 +20,7 @@ const CODEX_ID: &str = "01a223e1-1914-7891-893b-a1ce5b19251a";
 
 const SWEEPS: Span = Span::of(SWEEP.saturating_mul(3));
 
-fn claude_that_names_topics(host: &Host) {
+fn plain_that_names_topics(host: &Host, program: &str) {
     let told = told_file(host);
     let text = format!(
         r#"prompt=$(cat)
@@ -33,7 +33,35 @@ esac
 "#,
         told = told.display()
     );
-    script(&host.bin().join("claude"), &text);
+    script(&host.bin().join(program), &text);
+}
+
+fn claude_that_names_topics(host: &Host) {
+    plain_that_names_topics(host, "claude");
+}
+
+fn pi_that_names_topics(host: &Host) {
+    plain_that_names_topics(host, "pi");
+}
+
+fn codex_that_names_topics(host: &Host) {
+    plain_that_names_topics(host, "codex");
+}
+
+fn agy_that_names_topics(host: &Host) {
+    let told = told_file(host);
+    let text = format!(
+        r#"prompt=$(cat)
+{{ echo "cwd=$(pwd -P)"; printf '%s\n' "$@"; echo stdin:; printf '%s\n' "$prompt"; echo end-of-call; }} >> '{told}'
+case "$prompt" in
+    *please-fail*) echo 'Not logged in' >&2; exit 1 ;;
+    *'now the tabs'*) printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Tab order"}}}}' ;;
+    *) printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"\"Session folds.\""}}}}' ;;
+esac
+"#,
+        told = told.display()
+    );
+    script(&host.bin().join("agy"), &text);
 }
 
 fn told_file(host: &Host) -> PathBuf {
@@ -161,9 +189,9 @@ fn a_window_has_the_daemon_name_the_topic_on_each_new_prompt(_: Slot) {
     let [call] = called.as_slice() else {
         panic!("{called:?}");
     };
-    let home = fs::canonicalize(host.home.path()).unwrap();
+    let first_line = call.lines().next().unwrap_or_default();
     assert!(
-        call.starts_with(&format!("cwd={}\n", home.display())),
+        first_line.starts_with("cwd=") && first_line.ends_with("/lune/bare"),
         "{call}"
     );
     let flags = [
@@ -288,7 +316,7 @@ fn agy_prompted(host: &Host, step: usize, words: &str) {
 
 fn a_window_has_the_daemon_name_an_agy_agent_s_topic_on_each_new_prompt(_: Slot) {
     let host = Host::new();
-    claude_that_names_topics(&host);
+    agy_that_names_topics(&host);
     let agy_dir = host.home.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&agy_dir).unwrap();
     assert!(!host.home.path().join(".claude").exists());
@@ -385,7 +413,7 @@ fn a_window_has_the_daemon_name_the_topic_of_a_pi_that_names_its_session_file(_:
 fn pi_topic_is_named_on_each_new_prompt(agent_folder: &str, names_its_file: bool) {
     let host = Host::new();
     let session = pi_session(&host.home.path().join(agent_folder));
-    claude_that_names_topics(&host);
+    pi_that_names_topics(&host);
     let pi_dir = host.home.path().join(".pi/agent");
     fs::create_dir_all(&pi_dir).unwrap();
     assert!(!host.home.path().join(".claude").exists());
@@ -464,7 +492,7 @@ fn codex_prompted(path: &Path, words: &str) {
 
 fn a_window_has_the_daemon_name_a_codex_agent_s_topic_on_each_new_prompt(_: Slot) {
     let mut owned = Owned::new();
-    claude_that_names_topics(&owned.host);
+    codex_that_names_topics(&owned.host);
     owned.spawn_mux(|_| {});
 
     let codex = owned.host.home.path().join(".codex");

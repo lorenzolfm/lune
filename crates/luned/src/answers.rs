@@ -54,10 +54,12 @@ enum Asked {
     Escape,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Runs {
     Claude { transcript: Option<PathBuf> },
     Codex { transcript: Option<PathBuf> },
+    Pi,
+    Antigravity,
     Unread(String),
 }
 
@@ -143,6 +145,14 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
             let asks = seen_asks(&screen, PromptStyle::Codex);
             (asks, transcript.as_deref().and_then(codex_said_in))
         }
+        Runs::Pi => {
+            let asks = seen_asks(&screen, PromptStyle::Pi);
+            (asks, None)
+        }
+        Runs::Antigravity => {
+            let asks = seen_asks(&screen, PromptStyle::Antigravity);
+            (asks, None)
+        }
     };
     Ok(WaitingResponse {
         screen,
@@ -156,6 +166,8 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
     let style = match runs {
         Runs::Claude { .. } => PromptStyle::Claude,
         Runs::Codex { .. } => PromptStyle::Codex,
+        Runs::Pi => PromptStyle::Pi,
+        Runs::Antigravity => PromptStyle::Antigravity,
         Runs::Unread(why) => return Err(Unanswered::Refused(why.clone())),
     };
     let Answer { shown, asked } = answer;
@@ -272,7 +284,9 @@ pub fn deliver_continue(
     let style = match harness {
         Some(Harness::ClaudeCode) => Some(PromptStyle::Claude),
         Some(Harness::Codex) => Some(PromptStyle::Codex),
-        Some(Harness::Pi | Harness::Antigravity) | None => None,
+        Some(Harness::Pi) => Some(PromptStyle::Pi),
+        Some(Harness::Antigravity) => Some(PromptStyle::Antigravity),
+        None => None,
     };
     for attempt in 0..DELIVER_TRIES_MAX {
         let terminal = Terminals
@@ -768,5 +782,37 @@ mod tests {
         ];
         let parsed = SendInput::parse(valid).expect("valid send input");
         assert_eq!(parsed.0.len(), 2);
+    }
+
+    #[test]
+    fn pi_and_antigravity_screens_map_to_words_and_menus() {
+        use waiting_response::Asks;
+
+        let pi_words = seen_asks("❯ waiting for input\n", PromptStyle::Pi);
+        assert_eq!(pi_words, Asks::Words(()));
+
+        let pi_menu = seen_asks(" Confirm?\n → 1. Yes\n   2. No\n", PromptStyle::Pi);
+        assert_eq!(
+            pi_menu,
+            Asks::Menu(waiting_response::Menu {
+                choices: vec!["Yes".to_owned(), "No".to_owned()],
+                chosen: 0,
+            })
+        );
+
+        let agy_words = seen_asks("> enter prompt\n", PromptStyle::Antigravity);
+        assert_eq!(agy_words, Asks::Words(()));
+
+        let agy_menu = seen_asks(
+            " Allow tool?\n   1. Yes\n ● 2. No\n",
+            PromptStyle::Antigravity,
+        );
+        assert_eq!(
+            agy_menu,
+            Asks::Menu(waiting_response::Menu {
+                choices: vec!["Yes".to_owned(), "No".to_owned()],
+                chosen: 1,
+            })
+        );
     }
 }
