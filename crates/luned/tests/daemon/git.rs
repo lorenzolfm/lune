@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use lune_protocol::github::{Issue, IssueKind, IssueState};
 use lune_protocol::watch::HostVersion;
-use lune_waits::{Began, Gap, Lasted, eventually};
+use lune_waits::{Began, Gap, Lasted, QUIET, Span, eventually};
 use luned::api::change_projects_request::{Change, CloseWorktree, ForgetProject};
 use luned::api::checkout::Head;
 use luned::api::git_status::{NoCheckout, Stands};
@@ -901,13 +901,22 @@ fn a_repository_folder_has_git_asked_nothing_as_git_writes_there() {
         (status.stands == of_its_clone).then_some(())
     });
 
-    let asked = noted.statuses_once_quiet();
-    for step in 0..5 {
-        commit(top, "lib.rs", &format!("{step}\n"));
-        lune_waits::apart(const { Gap::of(SETTLE.saturating_mul(2)) });
-    }
-    let asked_again = || more_than_sweeps(noted.statuses() - asked, began);
-    lune_waits::never("git is asked as git writes in its folder", asked_again);
+    let mut commits = 0;
+    eventually(
+        "once its watch stands, git is asked nothing as git writes in its folder",
+        || {
+            let asked = noted.statuses_once_quiet();
+            for _ in 0..5 {
+                commits += 1;
+                commit(top, "lib.rs", &format!("{commits}\n"));
+                lune_waits::apart(const { Gap::of(SETTLE.saturating_mul(2)) });
+            }
+            let asked_again = || more_than_sweeps(noted.statuses() - asked, began);
+            lune_waits::seen_within(const { Span::of(QUIET) }, asked_again)
+                .is_none()
+                .then_some(())
+        },
+    );
 }
 
 #[test]

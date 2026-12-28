@@ -11,13 +11,13 @@ use lune_domain::projects::{
     Ask, BARE, Change, Dir, Id, Listed, Opens, PROJECTS_MAX, Spot, WorktreeId,
 };
 use notify::event::ModifyKind;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{Event, EventKind};
 
 use crate::api;
 use crate::core::{self, Command};
 use crate::layouts;
 use crate::mux::own::server::MADE;
-use crate::watch::{self, Troubles};
+use crate::watch::{self, Missed, Placed, Placing, Troubles};
 
 mod file;
 pub(crate) mod spot;
@@ -344,18 +344,25 @@ struct WatchSync {
     watched: BTreeSet<Dir>,
 }
 
+impl WatchSync {
+    fn unwatched() -> WatchSync {
+        WatchSync {
+            all: true,
+            ..WatchSync::default()
+        }
+    }
+}
+
 #[derive(Default)]
 enum WorktreeWatches {
     #[default]
     Idle,
     Watching {
-        _watcher: RecommendedWatcher,
+        placing: Placing,
         events: Arc<Mutex<WorktreeWord>>,
         folders: Arc<WatchedFolders>,
-        paths: BTreeMap<PathBuf, PathState>,
-    },
-    Unwatched {
-        failed: BTreeMap<PathBuf, String>,
+        desired: BTreeSet<PathBuf>,
+        refused: Option<String>,
     },
 }
 
@@ -380,8 +387,9 @@ impl WorktreeWatches {
     fn is_watching(&self, path: &Path) -> bool {
         matches!(
             self,
-            WorktreeWatches::Watching { paths, .. }
-                if matches!(paths.get(path), Some(PathState::Watched))
+            WorktreeWatches::Watching { placing, desired, .. }
+                if desired.contains(path)
+                    && matches!(placing.placed(), Placed::Stands(missed) if !missed.contains_key(path))
         )
     }
 
@@ -446,130 +454,128 @@ impl WorktreeWatches {
             *self = WorktreeWatches::Idle;
             return WatchSync::default();
         }
-        match self {
-            WorktreeWatches::Idle => {}
-            WorktreeWatches::Watching {
-                events,
-                paths,
-                folders: active,
-                ..
-            } => {
-                let taken =
-                    std::mem::take(&mut *events.lock().unwrap_or_else(PoisonError::into_inner));
-                if taken != WorktreeWord::Rescan
-                    && paths.keys().eq(desired.iter())
-                    && **active == folders
-                {
-                    for state in paths.values() {
-                        if let PathState::Failed(trouble) = state {
-                            troubles.say(trouble.clone());
-                        }
+        let mut now_refused = None;
+        if let WorktreeWatches::Watching {
+            placing,
+            events,
+            folders: active,
+            desired: asked,
+            refused,
+        } = self
+            && **active == folders
+            && *asked == desired
+        {
+            match placing.placed() {
+                Placed::NotYet => {
+                    if let Some(why) = refused {
+                        troubles.say(why.clone());
                     }
-                    let watched = fully_watched(&clone_paths, paths);
-                    return WatchSync {
-                        all: taken == WorktreeWord::All,
-                        dirty: match taken {
-                            WorktreeWord::Changed(roots) => roots,
-                            _ => BTreeSet::new(),
-                        },
-                        watched,
-                    };
+                    return WatchSync::unwatched();
                 }
-            }
-            WorktreeWatches::Unwatched { failed } => {
-                if failed.keys().eq(desired.iter()) {
-                    for trouble in failed.values() {
-                        troubles.say(trouble.clone());
+                Placed::Stands(missed) => {
+                    let taken =
+                        std::mem::take(&mut *events.lock().unwrap_or_else(PoisonError::into_inner));
+                    let paths = path_states(&desired, missed);
+                    if taken != WorktreeWord::Rescan && paths.keys().eq(desired.iter()) {
+                        for state in paths.values() {
+                            if let PathState::Failed(trouble) = state {
+                                troubles.say(trouble.clone());
+                            }
+                        }
+                        return WatchSync {
+                            all: taken == WorktreeWord::All,
+                            dirty: match taken {
+                                WorktreeWord::Changed(roots) => roots,
+                                _ => BTreeSet::new(),
+                            },
+                            watched: fully_watched(&clone_paths, &paths),
+                        };
                     }
-                    return WatchSync::default();
+                }
+                Placed::Refused(error) if watch::missing(error) => {}
+                Placed::Refused(error) => {
+                    let why = format!("worktrees are read on the sweep alone: {error}");
+                    troubles.say(why.clone());
+                    now_refused = Some(why);
                 }
             }
         }
-        *self = WorktreeWatches::Idle;
-        let events = Arc::new(Mutex::new(WorktreeWord::Quiet));
-        let handler_events = Arc::clone(&events);
-        let folders = Arc::new(folders);
-        let handler_folders = Arc::clone(&folders);
-        let wake = wake.clone();
-        let handler = move |event: notify::Result<Event>| {
-            let word = worktree_word(&event, &handler_folders);
-            if word == WorktreeWord::Quiet {
-                return;
-            }
-            handler_events
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .merge(word);
-            match wake.try_send(()) {
-                Ok(()) | Err(TrySendError::Full(()) | TrySendError::Disconnected(())) => {}
-            }
-        };
-        let config = notify::Config::default().with_follow_symlinks(false);
-        let mut watcher = match RecommendedWatcher::new(handler, config) {
-            Ok(watcher) => watcher,
+        *self = match WorktreeWatches::placed(folders, desired, wake, now_refused) {
+            Ok(placed) => placed,
             Err(error) => {
                 troubles.say(format!("worktrees are read on the sweep alone: {error}"));
-                return WatchSync::default();
+                WorktreeWatches::Idle
             }
         };
-        let mut paths = BTreeMap::new();
-        let mut watched_any = false;
-        let mut adding = watcher.paths_mut();
-        for path in &desired {
-            match adding.add(path, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    paths.insert(path.clone(), PathState::Watched);
-                    watched_any = true;
-                }
-                Err(error) if watch::missing(&error) => {}
-                Err(error) => {
-                    let why = format!("{} is read on the sweep alone: {error}", path.display());
-                    paths.insert(path.clone(), PathState::Failed(why));
-                }
-            }
-        }
-        if let Err(error) = adding.commit() {
-            troubles.say(format!("worktrees are read on the sweep alone: {error}"));
-            return WatchSync::default();
-        }
-        assert!(
-            paths.len() <= WATCHED_PATHS_MAX,
-            "watched and unwatched folders stay within bound"
-        );
-        for state in paths.values() {
-            if let PathState::Failed(trouble) = state {
-                troubles.say(trouble.clone());
-            }
-        }
-        let covered = if watched_any {
-            let covered = fully_watched(&clone_paths, &paths);
-            *self = WorktreeWatches::Watching {
-                _watcher: watcher,
-                folders,
-                events,
-                paths,
-            };
-            covered
-        } else if paths.is_empty() {
-            *self = WorktreeWatches::Idle;
-            BTreeSet::new()
-        } else {
-            let failed = paths
-                .into_iter()
-                .filter_map(|(path, state)| match state {
-                    PathState::Failed(why) => Some((path, why)),
-                    PathState::Watched => None,
-                })
-                .collect();
-            *self = WorktreeWatches::Unwatched { failed };
-            BTreeSet::new()
-        };
-        WatchSync {
-            all: true,
-            dirty: BTreeSet::new(),
-            watched: covered,
-        }
+        WatchSync::unwatched()
     }
+
+    fn placed(
+        folders: WatchedFolders,
+        desired: BTreeSet<PathBuf>,
+        wake: &SyncSender<()>,
+        refused: Option<String>,
+    ) -> io::Result<WorktreeWatches> {
+        let events = Arc::new(Mutex::new(WorktreeWord::Quiet));
+        let folders = Arc::new(folders);
+        let take = {
+            let (events, wake) = (Arc::clone(&events), wake.clone());
+            move |word| {
+                events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .merge(word);
+                match wake.try_send(()) {
+                    Ok(()) | Err(TrySendError::Full(()) | TrySendError::Disconnected(())) => {}
+                }
+            }
+        };
+        let hears = {
+            let (take, folders) = (take.clone(), Arc::clone(&folders));
+            move |event: &notify::Result<Event>| {
+                let word = worktree_word(event, &folders);
+                if word != WorktreeWord::Quiet {
+                    take(word);
+                }
+            }
+        };
+        let stands = move |placed: Placed<'_>| {
+            if let Placed::Stands(missed) = placed
+                && !missed.values().any(|error| watch::missing(error))
+            {
+                take(WorktreeWord::All);
+            }
+        };
+        Ok(WorktreeWatches::Watching {
+            placing: watch::shared()?.watch(desired.clone(), hears, stands)?,
+            events,
+            folders,
+            desired,
+            refused,
+        })
+    }
+}
+
+fn path_states(desired: &BTreeSet<PathBuf>, missed: &Missed) -> BTreeMap<PathBuf, PathState> {
+    let paths: BTreeMap<PathBuf, PathState> = desired
+        .iter()
+        .filter_map(|path| {
+            let state = match missed.get(path) {
+                None => PathState::Watched,
+                Some(error) if watch::missing(error) => return None,
+                Some(error) => {
+                    let why = format!("{} is read on the sweep alone: {error}", path.display());
+                    PathState::Failed(why)
+                }
+            };
+            Some((path.clone(), state))
+        })
+        .collect();
+    assert!(
+        paths.len() <= WATCHED_PATHS_MAX,
+        "watched and unwatched folders stay within bound"
+    );
+    paths
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -666,7 +672,20 @@ mod tests {
         lune_waits::eventually_told(what, || watch::make_again(folder), || woken.try_recv().ok());
     }
 
+    fn stood(
+        watches: &mut WorktreeWatches,
+        roots: &[&Dir],
+        wake: &SyncSender<()>,
+        troubles: &mut Troubles,
+    ) -> WatchSync {
+        lune_waits::eventually("the watch stands", || {
+            let synced = watches.sync(roots.iter().copied(), wake, troubles);
+            (!synced.watched.is_empty()).then_some(synced)
+        })
+    }
+
     fn settled(
+        within: &Path,
         watches: &mut WorktreeWatches,
         roots: &[&Dir],
         wake: &SyncSender<()>,
@@ -675,12 +694,14 @@ mod tests {
     ) {
         use lune_waits::{QUIET, Span};
 
+        watch::told_so_far(within);
         lune_waits::eventually("the watch settles", || {
             let quiet =
                 lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok())
                     .is_none();
             let synced = watches.sync(roots.iter().copied(), wake, troubles);
-            (quiet && !synced.all && synced.dirty.is_empty()).then_some(())
+            let stands = !synced.watched.is_empty();
+            (quiet && stands && !synced.all && synced.dirty.is_empty()).then_some(())
         });
     }
 
@@ -858,18 +879,36 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
-        let settles = || lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
-        let first = watches.sync([&root], &wake, &mut troubles);
+        let settles = || {
+            watch::told_so_far(scratch.path());
+            lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
+        };
+        let first = stood(&mut watches, &[&root], &wake, &mut troubles);
+        assert!(first.all);
         assert!(first.watched.contains(&root));
-        settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
+        settled(
+            scratch.path(),
+            &mut watches,
+            &[&root],
+            &wake,
+            &woken,
+            &mut troubles,
+        );
 
         let worktrees = bare.join(WORKTREES_FOLDER);
         made_and_heard("creating worktrees wakes the watch", &worktrees, &woken);
-        let rebuilt = watches.sync([&root], &wake, &mut troubles);
+        let rebuilt = stood(&mut watches, &[&root], &wake, &mut troubles);
         assert!(rebuilt.all);
         assert!(rebuilt.watched.contains(&root));
         assert!(watches.is_watching(&worktrees));
-        settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
+        settled(
+            scratch.path(),
+            &mut watches,
+            &[&root],
+            &wake,
+            &woken,
+            &mut troubles,
+        );
 
         let feat = worktrees.join("feat");
         made_and_heard("adding a worktree wakes the watch", &feat, &woken);
@@ -916,14 +955,24 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
-        let settles = || lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
+        let settles = || {
+            watch::told_so_far(scratch.path());
+            lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
+        };
 
-        let initial = watches.sync([&alpha, &beta], &wake, &mut troubles);
+        let initial = stood(&mut watches, &[&alpha, &beta], &wake, &mut troubles);
         assert_eq!(
             initial.watched,
             BTreeSet::from([alpha.clone(), beta.clone()])
         );
-        settled(&mut watches, &[&alpha, &beta], &wake, &woken, &mut troubles);
+        settled(
+            scratch.path(),
+            &mut watches,
+            &[&alpha, &beta],
+            &wake,
+            &woken,
+            &mut troubles,
+        );
 
         let idle = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert!(!idle.all);
@@ -985,12 +1034,26 @@ mod tests {
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
         assert!(watches.sync([&alpha, &beta], &wake, &mut troubles).all);
-        settled(&mut watches, &[&alpha, &beta], &wake, &woken, &mut troubles);
+        settled(
+            scratch.path(),
+            &mut watches,
+            &[&alpha, &beta],
+            &wake,
+            &woken,
+            &mut troubles,
+        );
         made_and_heard("both roots share a watch", &worktrees.join("first"), &woken);
         let both = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert_eq!(both.dirty, BTreeSet::from([alpha.clone(), beta]));
         assert!(watches.sync([&alpha], &wake, &mut troubles).all);
-        settled(&mut watches, &[&alpha], &wake, &woken, &mut troubles);
+        settled(
+            scratch.path(),
+            &mut watches,
+            &[&alpha],
+            &wake,
+            &woken,
+            &mut troubles,
+        );
         let second = worktrees.join("second");
         fs::create_dir(&second).unwrap();
         lune_waits::eventually_told(

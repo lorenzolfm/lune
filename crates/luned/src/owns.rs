@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -8,14 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::mux::TerminalKey;
-use notify::RecursiveMode;
 
 use crate::core;
 use crate::custom_agents::CustomAgentRegistry;
 use crate::layouts;
 use crate::mux::own::server::{self, Followed, Is, SOCKET};
 use crate::talk::TalkHandle;
-use crate::watch::{self, Troubles};
+use crate::watch::{self, Target, TargetWatch, Troubles};
 
 const UNREACHED_TRIES: u32 = 50;
 
@@ -33,8 +32,6 @@ pub fn follow(
     thread::Builder::new()
         .name("owns".to_owned())
         .spawn(move || {
-            let mut watcher = None;
-            let mut watching = Troubles::default();
             let mut troubles = Troubles::default();
             let mut told_mux = BTreeMap::new();
             let mut seen_first_listing = false;
@@ -46,16 +43,16 @@ pub fn follow(
                     None
                 }
             };
-            let folder: Option<PathBuf> =
-                socket.as_deref().and_then(Path::parent).map(Path::to_owned);
+            let mut watched = socket.as_deref().and_then(Path::parent).map(|folder| {
+                TargetWatch::new(Target::Files {
+                    dir: folder.to_owned(),
+                    names: &[SOCKET],
+                })
+            });
             let mut unreached = 0;
             loop {
-                if let Some(folder) = &folder
-                    && watcher.is_none()
-                {
-                    let mode = RecursiveMode::NonRecursive;
-                    watcher = watch::watching(folder, mode, is_socket, &wake, &mut watching);
-                    watching.done();
+                if let Some(watched) = &mut watched {
+                    watched.sync(&wake);
                 }
                 let since = Instant::now();
                 let followed = server::followed(|unread, terminals| {
@@ -164,10 +161,6 @@ fn tell_mux(
     }
     *told = now;
     true
-}
-
-fn is_socket(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == SOCKET)
 }
 
 #[cfg(test)]
