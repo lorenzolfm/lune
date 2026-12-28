@@ -288,6 +288,64 @@ supply folder trust for that launch. Lune defers to folder trust decisions in
 the local user, selected profile, and system configuration files. When Lune
 supplies trust, Codex 0.177.3 uses its embedded server for the session.
 
+## Quickstart
+
+See [`docs/quickstart.md`](docs/quickstart.md) for four short task-oriented
+recipes:
+
+- [**Your first multi-agent session**](docs/quickstart.md#your-first-multi-agent-session):
+  start `lune`, run parallel agents in separate worktrees with `lune start '#42'`,
+  navigate with `Esc`, `s` and `Space k o`, and check `lune journal --since 2h`.
+- [**Shipping an issue**](docs/quickstart.md#shipping-an-issue): launch an
+  unattended implement-review-land flow with `lune start --ship '#42'`, track it
+  on the Board (`Space l b`), and steer it with `Space s`.
+- [**Reviewing a pull request**](docs/quickstart.md#reviewing-a-pull-request):
+  audit any PR with `lune review`, triage findings (`Space r f`), and post
+  comments or `ACK`/`utACK`.
+- [**Migrating from tmux, Zellij, or Conductor**](docs/quickstart.md#migrating-from-tmux-zellij-or-conductor):
+  how `luned` and `lune-mux` map to tmux/Zellij sessions, tabs and panes, and
+  how `lune` manages worktrees in both `git clone` and `wt clone` repositories.
+
+## Local-first and privacy
+
+`lune` runs entirely on your own machines with **zero cloud servers**, no
+account and no telemetry.
+
+- **Local processes and sockets**: `lune`, `luned` and `lune-mux` talk over
+  local Unix sockets (`luned.sock`, `mux.sock`, `alerts.sock` and `voice.sock`)
+  under `$XDG_RUNTIME_DIR/lune` (or `/tmp/lune-<uid>` / your macOS temp folder),
+  which also holds `luned.log`.
+- **Your own SSH bridges**: remote machines added with `lune ssh <destination>`
+  connect directly over your own `ssh` (`ssh -T <destination> lune bridge`),
+  including remote port forwarding.
+- **Optional Tailscale access for the iPhone app**: when `tailscaled` is
+  running and `HOME` is your account's own home directory (so isolated runs
+  with an alternate `HOME` stay off the tailnet), `luned` listens on your
+  tailnet address on port `7473`, admits only devices that Tailscale identifies
+  as the same user and that you explicitly allowlist in your local `devices`
+  file, and serves only a narrowed subset of RPCs.
+- **Local state, worktrees and models**: projects, hosts, device allowlists,
+  `lune.log`, journal entries (`journal.jsonl`), saved reviews and open needs
+  stay on disk under `$XDG_STATE_HOME/lune` (`~/.local/state/lune` by default).
+  Managed `git clone` worktrees live under `$XDG_DATA_HOME/lune/worktrees`
+  (`~/.local/share/lune/worktrees` by default), and fetched voice models live
+  under `$XDG_DATA_HOME/lune/models`.
+- **On-device voice**: dictation (`Alt r`) and read-aloud (`Alt u`, `lune say`)
+  run locally through `lune-voice` using SHA-256-pinned speech and TTS models
+  downloaded on demand from Hugging Face; audio is never sent to a cloud speech
+  API.
+- **What leaves your machine**: code, diffs and agent transcripts leave your
+  machine only when the agent CLIs you choose (`claude`, `pi`, `agy`, `codex`)
+  talk directly to their configured AI providers, or when `git`, `gh` (and
+  optional `LINEAR_API_KEY` lookups for Linear issue titles) talk directly to
+  your configured hosts. If you opt in to iPhone push alerts via
+  `[notifications.apns]` in `config.toml`, `luned` sends alert title/body and
+  machine/terminal metadata directly to Apple Push Notification service
+  (`api.push.apple.com`).
+
+See [`docs/architecture.md`](docs/architecture.md) for the full process, socket
+and state-file layout.
+
 ## Run
 
 ```sh
