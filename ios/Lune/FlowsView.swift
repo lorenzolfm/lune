@@ -103,7 +103,7 @@ struct FlowsView: View {
                 hasVisibleFlows: !visible.isEmpty,
                 hasOvernight: !overnight.isEmpty,
                 hasOvernightFailures: !overnightFailures.isEmpty,
-                isLoadingOvernight: !overnightCoordinator.loading.isEmpty,
+                isLoadingOvernight: overnightCoordinator.isLoading(for: model.machines),
                 hasAwayMachines: !away.isEmpty
             )
             MoonList {
@@ -241,13 +241,12 @@ struct FlowsView: View {
                         }
                     },
                     onRetry: { machine in
-                        Task {
-                            await overnightCoordinator.load(
-                                on: machine,
-                                in: luned,
-                                announcements: announcements
-                            )
-                        }
+                        overnightCoordinator.retry(
+                            on: machine,
+                            reached: luned.isMachineReached(machine),
+                            in: luned,
+                            announcements: announcements
+                        )
                     }
                 )
             }

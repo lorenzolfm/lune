@@ -135,18 +135,17 @@ struct OvernightQueueSection: View {
                 }
                 let needsYouCount = entry.needsYouCount
                 if needsYouCount > 0 {
-                    let pruning = pruningMachines.contains(entry.machine)
-                    Button(role: .destructive) {
-                        onPrune(entry.machine, needsYouCount)
-                    } label: {
-                        if pruning {
-                            InlineBusyLabel("Clearing orders…", announces: false)
-                        } else {
+                    if pruningMachines.contains(entry.machine) {
+                        InlineBusyLabel("Clearing orders…", announces: false)
+                    } else {
+                        Button(role: .destructive) {
+                            onPrune(entry.machine, needsYouCount)
+                        } label: {
                             Label("Clear orders that need you", systemImage: "trash")
                                 .font(Palette.Typography.rowSubtitle)
                         }
+                        .disabled(!MachineReachability.canMutate(reached: reached))
                     }
-                    .disabled(!MachineReachability.canMutate(reached: reached, busy: pruning))
                 }
             } header: {
                 InboxSectionHeader(
