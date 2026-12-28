@@ -54,6 +54,7 @@ struct AgentSessionView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .accessibilityLabel("Session view")
+            .sensoryFeedback(.selection, trigger: session.mode)
             .padding(.horizontal)
             .padding(.vertical, 8)
             .background(Palette.ink)

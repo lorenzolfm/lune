@@ -31,6 +31,31 @@ struct InboxTerminalRoutingTests {
         #expect(session.terminalMounted)
     }
 
+    @Test func sessionModeChangesOnSwitchAndStaysStableOnRepeatedSelection() {
+        var session = AgentSessionState()
+        let initial = session.mode
+        session.mode = .summary
+        #expect(session.mode == initial)
+
+        let beforeTerminal = session.mode
+        session.mode = .terminal
+        #expect(session.mode != beforeTerminal)
+        #expect(session.mode == .terminal)
+
+        let activeTerminal = session.mode
+        session.mode = .terminal
+        #expect(session.mode == activeTerminal)
+
+        let beforeSummary = session.mode
+        session.mode = .summary
+        #expect(session.mode != beforeSummary)
+        #expect(session.mode == .summary)
+
+        let activeSummary = session.mode
+        session.mode = .summary
+        #expect(session.mode == activeSummary)
+    }
+
     @Test func seatedAgentTerminalActionOpensAgentSessionInTerminalMode() {
         let terminal = FakeTerminalKey(machine: "mac", visitKey: "2-200")
         let agent = sampleAgent(terminal: terminal, name: "claude", seated: true)

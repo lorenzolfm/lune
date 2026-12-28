@@ -20,6 +20,17 @@ struct TerminalPage: View {
     }
 }
 
+struct TerminalRetryButton: View {
+    let retry: () -> Void
+
+    var body: some View {
+        Button(action: retry) {
+            Text("Retry")
+                .touchTarget()
+        }
+    }
+}
+
 struct TerminalContent: View {
     let terminal: TerminalKey
     let isActive: Bool
@@ -124,7 +135,7 @@ struct TerminalContent: View {
             } description: {
                 Text(why)
             } actions: {
-                Button("Retry", action: retry)
+                TerminalRetryButton(retry: retry)
             }
         }
     }
