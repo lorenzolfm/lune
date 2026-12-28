@@ -186,10 +186,50 @@ impl Listing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MachineReach {
+    #[default]
+    Reachable,
+    Reaching,
+    Here,
+    Unreached(&'static str),
+}
+
+impl MachineReach {
+    #[must_use]
+    pub const fn away_word(self) -> Option<&'static str> {
+        match self {
+            MachineReach::Reachable => None,
+            MachineReach::Reaching => Some("reaching…"),
+            MachineReach::Here => Some("this machine"),
+            MachineReach::Unreached(word) => Some(word),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_away(self) -> bool {
+        self.away_word().is_some()
+    }
+
+    #[must_use]
+    pub const fn can_reconnect(self) -> bool {
+        matches!(self, MachineReach::Unreached(_))
+    }
+
+    fn badge(self) -> (&'static str, Style) {
+        match self {
+            MachineReach::Reachable => ("reachable", Style::new().fg(moonlight::GREEN)),
+            MachineReach::Reaching => ("reaching…", Style::new().fg(moonlight::YELLOW)),
+            MachineReach::Here => ("this machine", Style::new().fg(moonlight::MUTE)),
+            MachineReach::Unreached(word) => (word, Style::new().fg(ERROR)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Shelved {
     pub on: Machine,
-    pub away: Option<&'static str>,
+    pub reach: MachineReach,
     pub projects: Vec<Housed>,
 }
 
@@ -1201,7 +1241,7 @@ pub enum Pick {
 pub enum MachineKey {
     Machine {
         on: Machine,
-        away: Option<&'static str>,
+        reach: MachineReach,
         projects: usize,
     },
     Add,
@@ -3018,7 +3058,7 @@ impl Picker {
     }
 
     fn out_of_reach(&self, on: &Machine) -> Option<String> {
-        self.shelved(on)?.away?;
+        self.shelved(on)?.reach.away_word()?;
         Some(format!(
             "luned does not reach {} now",
             self.machine_name(on)
@@ -6937,12 +6977,10 @@ impl Picker {
 
     fn reconnect_selected_machine(&self) -> Picked {
         match self.machines.selected().map(|row| &row.key) {
-            Some(MachineKey::Machine {
-                on, away: Some(_), ..
-            }) => Picked::ReconnectMachine(on.clone()),
-            Some(MachineKey::Machine { away: None, .. } | MachineKey::Add) | None => {
-                Picked::Nothing
+            Some(MachineKey::Machine { on, reach, .. }) if reach.can_reconnect() => {
+                Picked::ReconnectMachine(on.clone())
             }
+            Some(MachineKey::Machine { .. } | MachineKey::Add) | None => Picked::Nothing,
         }
     }
 
@@ -6956,6 +6994,7 @@ impl Picker {
             Machine::Local if self.listing.this.is_empty() => "local".to_owned(),
             on => self.machine_name(on),
         };
+        let local_away = self.listing.away.is_some();
         let mut entries: Vec<(MachineKey, String, &'static str)> = self
             .listing
             .shelves
@@ -6966,10 +7005,15 @@ impl Picker {
                     Machine::Local => "local",
                     Machine::Remote(_) => "remote ssh",
                 };
+                let reach = if shelved.on == Machine::Local && local_away {
+                    MachineReach::Unreached("unreachable")
+                } else {
+                    shelved.reach
+                };
                 (
                     MachineKey::Machine {
                         on: shelved.on.clone(),
-                        away: shelved.away,
+                        reach,
                         projects: shelved.projects.len(),
                     },
                     name,
@@ -6978,11 +7022,15 @@ impl Picker {
             })
             .collect();
         if entries.is_empty() {
-            let away = self.listing.away.as_ref().map(|_| "unreachable");
+            let reach = if local_away {
+                MachineReach::Unreached("unreachable")
+            } else {
+                MachineReach::Reachable
+            };
             entries.push((
                 MachineKey::Machine {
                     on: Machine::Local,
-                    away,
+                    reach,
                     projects: 0,
                 },
                 machine_label(&Machine::Local),
@@ -7002,7 +7050,7 @@ impl Picker {
                 let mut found = Vec::new();
                 for (index, (key, name, kind)) in entries.iter().enumerate() {
                     let status = match key {
-                        MachineKey::Machine { away, .. } => away.unwrap_or("reachable"),
+                        MachineKey::Machine { reach, .. } => reach.badge().0,
                         MachineKey::Add => "",
                     };
                     if let Some((score, hits)) = fuzzy.hits(name) {
@@ -7318,7 +7366,7 @@ impl Picker {
         let mut machines = Vec::new();
         for shelved in &self.listing.shelves {
             let on = &shelved.on;
-            if shelved.projects.is_empty() && (tagged || shelved.away.is_some()) {
+            if shelved.projects.is_empty() && (tagged || shelved.reach.is_away()) {
                 machines.push(Row::plain(
                     Key::Machine { on: on.clone() },
                     self.machine_name(on),
@@ -8005,16 +8053,17 @@ impl Picker {
     }
 
     fn machine_row_line(row: &Row<MachineKey>, width: usize) -> Line<'static> {
+        if width == 0 {
+            return Line::default();
+        }
         let hit_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
         let normal_style = Style::new().fg(moonlight::TEXT);
         let mute_style = Style::new().fg(moonlight::MUTE);
         let (badge_text, badge_style, detail) = match &row.key {
-            MachineKey::Machine { away, projects, .. } => {
-                let (status, style) = match away {
-                    None => ("reachable", Style::new().fg(moonlight::GREEN)),
-                    Some("unreachable") => ("unreachable", Style::new().fg(ERROR)),
-                    Some(status) => (*status, Style::new().fg(moonlight::YELLOW)),
-                };
+            MachineKey::Machine {
+                reach, projects, ..
+            } => {
+                let (status, style) = reach.badge();
                 let count = if *projects == 1 {
                     "1 project".to_owned()
                 } else {
@@ -8024,14 +8073,30 @@ impl Picker {
             }
             MachineKey::Add => ("ssh", Style::new().fg(ACCENT), "add host".to_owned()),
         };
-        let suffix = format!("  {badge_text}  {detail}");
-        let name_room = width.saturating_sub(suffix.width());
         let name = row.shown();
+        let min_name = name.width().min(4).min(width);
+        let badge_gap = 2 + badge_text.width();
+        let detail_gap = 2 + detail.width();
+        let (show_badge, show_detail, name_room) = if width >= min_name + badge_gap + detail_gap {
+            (true, true, width - badge_gap - detail_gap)
+        } else if width >= min_name + badge_gap {
+            (true, false, width - badge_gap)
+        } else {
+            (false, false, width)
+        };
+        let truncated = name.width() > name_room;
+        let char_budget = if truncated {
+            name_room.saturating_sub(1)
+        } else {
+            name_room
+        };
         let mut spans = Vec::new();
+        let mut current = String::new();
+        let mut current_style = normal_style;
         let mut used = 0usize;
         for (idx, ch) in name.chars().enumerate() {
             let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used + ch_width > name_room {
+            if used + ch_width > char_budget {
                 break;
             }
             let style = if row.hits.binary_search(&idx).is_ok() {
@@ -8039,19 +8104,40 @@ impl Picker {
             } else {
                 normal_style
             };
-            spans.push(Span::styled(ch.to_string(), style));
+            if style != current_style {
+                if !current.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut current), current_style));
+                }
+                current_style = style;
+            }
+            current.push(ch);
             used += ch_width;
         }
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(badge_text.to_owned(), badge_style));
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(detail, mute_style));
-        Line::from(spans)
+        if !current.is_empty() {
+            spans.push(Span::styled(current, current_style));
+        }
+        if truncated && name_room > 0 {
+            spans.push(Span::styled("…", mute_style));
+        }
+        if show_badge {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(badge_text.to_owned(), badge_style));
+        }
+        if show_detail {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(detail, mute_style));
+        }
+        let line = Line::from(spans);
+        assert!(
+            line.width() <= width,
+            "machine row line fits within its width"
+        );
+        line
     }
 
     fn draw_machine_preview(&self, buffer: &mut Buffer, area: Rect) {
         let grey = Style::new().fg(moonlight::MUTE);
-        let inner = usize::from(area.width.saturating_sub(BORDER_LINES + 2)).max(1);
+        let inner = usize::from(area.width.saturating_sub(BORDER_LINES)).max(1);
         let Some(row) = self.machines.selected() else {
             let lines = vec![Line::styled(" nothing highlighted", grey)];
             framed(buffer, area, "Preview", "", lines);
@@ -8059,14 +8145,11 @@ impl Picker {
         };
         match &row.key {
             MachineKey::Machine {
-                on, away, projects, ..
+                on,
+                reach,
+                projects,
             } => {
-                let status = away.unwrap_or("reachable");
-                let status_style = match away {
-                    None => Style::new().fg(moonlight::GREEN),
-                    Some("unreachable") => Style::new().fg(ERROR),
-                    Some(_) => Style::new().fg(moonlight::YELLOW),
-                };
+                let (status, status_style) = reach.badge();
                 let kind = match on {
                     Machine::Local => "Local machine",
                     Machine::Remote(_) => "Remote SSH host",
@@ -8100,7 +8183,7 @@ impl Picker {
                 }
                 lines.push(Line::default());
                 let mut actions = vec!["Enter focuses this machine in the sidebar."];
-                if away.is_some() {
+                if reach.can_reconnect() {
                     actions.push("Ctrl+r triggers an immediate reconnect.");
                 }
                 if matches!(on, Machine::Remote(_)) {
@@ -8356,7 +8439,9 @@ impl Picker {
         let dim = Style::new().add_modifier(Modifier::DIM);
         match key {
             IssueProjectKey::Housed { on, dir, .. } => {
-                let away = self.shelved(on).and_then(|shelved| shelved.away).is_some();
+                let away = self
+                    .shelved(on)
+                    .is_some_and(|shelved| shelved.reach.is_away());
                 place_line(row, dir.as_str(), if away { dim } else { bold }, width)
             }
             IssueProjectKey::Repository { repository, .. } => {
@@ -8386,7 +8471,9 @@ impl Picker {
         let grey = Style::new().fg(moonlight::MUTE);
         match &row.key {
             ProjectKey::Housed { on, dir, .. } => {
-                let away = self.shelved(on).and_then(|shelved| shelved.away).is_some();
+                let away = self
+                    .shelved(on)
+                    .is_some_and(|shelved| shelved.reach.is_away());
                 place_line(row, dir.as_str(), if away { dim } else { bold }, width)
             }
             ProjectKey::Repository { repository, .. } => {
@@ -8462,7 +8549,9 @@ impl Picker {
         let (lead, name_style, right) = match &row.key {
             Key::Worktree { on, place } => {
                 let worktree = self.row_worktree(on, place);
-                let away = self.shelved(on).and_then(|shelved| shelved.away);
+                let away = self
+                    .shelved(on)
+                    .and_then(|shelved| shelved.reach.away_word());
                 let usable = width.saturating_sub(fixed(0));
                 let machined = row.name.is_machined();
                 let spare = if machined {
@@ -8496,7 +8585,9 @@ impl Picker {
                 (None, style, right)
             }
             Key::Project { on, lone, .. } => {
-                let away = self.shelved(on).and_then(|shelved| shelved.away);
+                let away = self
+                    .shelved(on)
+                    .and_then(|shelved| shelved.reach.away_word());
                 let right = if row.name.is_machined() {
                     let usable = width.saturating_sub(fixed(0));
                     match usable.checked_sub(row.shown().width()) {
@@ -8527,13 +8618,17 @@ impl Picker {
                 (None, if away.is_some() { dim } else { bold }, right)
             }
             Key::Unopened { on, .. } => {
-                let away = self.shelved(on).and_then(|shelved| shelved.away);
+                let away = self
+                    .shelved(on)
+                    .and_then(|shelved| shelved.reach.away_word());
                 let mut right = self.tag(on, away);
                 right.push(Span::styled(UNOPENED, grey));
                 (None, dim, right)
             }
             Key::Machine { on } => {
-                let away = self.shelved(on).and_then(|shelved| shelved.away);
+                let away = self
+                    .shelved(on)
+                    .and_then(|shelved| shelved.reach.away_word());
                 let said = match away {
                     Some(word) => Span::styled(word, Style::new().fg(ERROR)),
                     None => Span::styled("no projects", grey),
@@ -9520,16 +9615,19 @@ impl Picker {
                     }
                     Browse::Machines => {
                         let selected = self.machines.selected().map(|row| &row.key);
-                        let enter = match selected {
-                            Some(MachineKey::Add) => "Add",
-                            _ => "Focus",
-                        };
-                        let mut hints = vec![
-                            (Hint::Moves, "Move"),
-                            (Hint::Enter, enter),
-                            (Hint::Tab, BrowseKind::Machines.next().title()),
-                        ];
-                        if matches!(selected, Some(MachineKey::Machine { away: Some(_), .. })) {
+                        let mut hints = vec![(Hint::Moves, "Move")];
+                        if let Some(selected) = selected {
+                            let enter = match selected {
+                                MachineKey::Add => "Add",
+                                MachineKey::Machine { .. } => "Focus",
+                            };
+                            hints.push((Hint::Enter, enter));
+                        }
+                        hints.push((Hint::Tab, BrowseKind::Machines.next().title()));
+                        if matches!(
+                            selected,
+                            Some(MachineKey::Machine { reach, .. }) if reach.can_reconnect()
+                        ) {
                             hints.push((Hint::Ctrl('r'), "Reconnect"));
                         }
                         if matches!(
@@ -10527,7 +10625,7 @@ mod tests {
     fn shelved(on: Machine, projects: Vec<Housed>) -> Shelved {
         Shelved {
             on,
-            away: None,
+            reach: MachineReach::Reachable,
             projects,
         }
     }
@@ -11760,7 +11858,7 @@ mod tests {
                 vec![worktree(worktree_id(5, 1), "stale", Some(10), &[7])],
             )],
         );
-        far.away = Some("unreachable");
+        far.reach = MachineReach::Unreached("unreachable");
         let gateway = worktree(worktree_id(4, 1), "gateway", Some(60), &[6]);
         let shelves = vec![
             shelved(Machine::Local, vec![lune()]),
@@ -12079,7 +12177,7 @@ mod tests {
                 housed("notes", 20, Vec::new()),
             ],
         );
-        mac_shelf.away = Some("unreachable");
+        mac_shelf.reach = MachineReach::Unreached("unreachable");
         let listing = Listing {
             this: "here".to_owned(),
             shown: Some((Machine::Local, shown_place)),
@@ -18604,22 +18702,22 @@ mod tests {
             shelves: vec![
                 Shelved {
                     on: Machine::Local,
-                    away: None,
+                    reach: MachineReach::Reachable,
                     projects: vec![housed("lune", 1, Vec::new()), housed("web", 2, Vec::new())],
                 },
                 Shelved {
                     on: Machine::Remote(reachable_dest.clone()),
-                    away: None,
+                    reach: MachineReach::Reachable,
                     projects: vec![housed("api", 3, Vec::new())],
                 },
                 Shelved {
                     on: Machine::Remote(reaching_dest.clone()),
-                    away: Some("reaching…"),
+                    reach: MachineReach::Reaching,
                     projects: Vec::new(),
                 },
                 Shelved {
                     on: Machine::Remote(away_dest.clone()),
-                    away: Some("unreachable"),
+                    reach: MachineReach::Unreached("unreachable"),
                     projects: Vec::new(),
                 },
             ],
@@ -18664,17 +18762,17 @@ mod tests {
             shelves: vec![
                 Shelved {
                     on: Machine::Local,
-                    away: None,
+                    reach: MachineReach::Reachable,
                     projects: vec![housed("lune", 1, Vec::new())],
                 },
                 Shelved {
                     on: Machine::Remote(reachable_dest.clone()),
-                    away: None,
+                    reach: MachineReach::Reachable,
                     projects: Vec::new(),
                 },
                 Shelved {
                     on: Machine::Remote(away_dest.clone()),
-                    away: Some("unreachable"),
+                    reach: MachineReach::Unreached("unreachable"),
                     projects: Vec::new(),
                 },
             ],
@@ -18751,5 +18849,131 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert_eq!(picker.mode.list(), List::Machines);
         assert!(said(&picker).contains("─ Machines"), "{}", said(&picker));
+    }
+
+    #[test]
+    fn machines_browse_marks_local_unreachable_when_daemon_disconnects_with_shelves() {
+        let listing = Listing {
+            this: "workstation".to_owned(),
+            away: Some("connection refused".to_owned()),
+            shelves: vec![Shelved {
+                on: Machine::Local,
+                reach: MachineReach::Reachable,
+                projects: vec![housed("lune", 1, Vec::new())],
+            }],
+            ..Listing::default()
+        };
+        let mut picker = Picker::open(1, List::Machines, listing, Machine::Local, at_host());
+        let screen = said(&picker);
+        assert!(screen.contains("unreachable"), "{screen}");
+        assert!(!screen.contains("Local machine · reachable"), "{screen}");
+        assert!(screen.contains("<Ctrl r> - Reconnect"), "{screen}");
+        assert_eq!(
+            control(&mut picker, 'r'),
+            Picked::ReconnectMachine(Machine::Local)
+        );
+    }
+
+    #[test]
+    fn machines_browse_gates_reconnect_on_reaching_and_here_and_styles_non_255_errors() {
+        let reaching_dest: Destination = "ops@edge".parse().unwrap();
+        let here_dest: Destination = "localhost".parse().unwrap();
+        let missing_lune_dest: Destination = "dev@old".parse().unwrap();
+        let listing = Listing {
+            this: "workstation".to_owned(),
+            shelves: vec![
+                Shelved {
+                    on: Machine::Remote(reaching_dest),
+                    reach: MachineReach::Reaching,
+                    projects: Vec::new(),
+                },
+                Shelved {
+                    on: Machine::Remote(here_dest),
+                    reach: MachineReach::Here,
+                    projects: Vec::new(),
+                },
+                Shelved {
+                    on: Machine::Remote(missing_lune_dest.clone()),
+                    reach: MachineReach::Unreached("no lune there"),
+                    projects: Vec::new(),
+                },
+            ],
+            ..Listing::default()
+        };
+        let mut picker = Picker::open(1, List::Machines, listing, Machine::Local, at_host());
+
+        let reaching_screen = said(&picker);
+        assert!(
+            !reaching_screen.contains("<Ctrl r> - Reconnect"),
+            "{reaching_screen}"
+        );
+        assert_eq!(control(&mut picker, 'r'), Picked::Nothing);
+
+        press(&mut picker, KeyCode::Down);
+        let here_screen = said(&picker);
+        assert!(here_screen.contains("this machine"), "{here_screen}");
+        assert!(
+            !here_screen.contains("<Ctrl r> - Reconnect"),
+            "{here_screen}"
+        );
+        assert_eq!(control(&mut picker, 'r'), Picked::Nothing);
+
+        press(&mut picker, KeyCode::Down);
+        let missing_screen = said(&picker);
+        assert!(missing_screen.contains("no lune there"), "{missing_screen}");
+        assert!(
+            missing_screen.contains("<Ctrl r> - Reconnect"),
+            "{missing_screen}"
+        );
+        assert_eq!(
+            control(&mut picker, 'r'),
+            Picked::ReconnectMachine(Machine::Remote(missing_lune_dest))
+        );
+        assert_eq!(
+            MachineReach::Unreached("no lune there").badge(),
+            ("no lune there", Style::new().fg(ERROR))
+        );
+        assert_eq!(
+            MachineReach::Here.badge(),
+            ("this machine", Style::new().fg(moonlight::MUTE))
+        );
+        assert_eq!(
+            MachineReach::Reaching.badge(),
+            ("reaching…", Style::new().fg(moonlight::YELLOW))
+        );
+    }
+
+    #[test]
+    fn machine_row_line_fits_narrow_widths_and_truncates_with_ellipsis() {
+        let dest: Destination = "alice@very-long-build-machine.example.com".parse().unwrap();
+        let row = Row::named(
+            MachineKey::Machine {
+                on: Machine::Remote(dest),
+                reach: MachineReach::Unreached("lune there failed"),
+                projects: 12,
+            },
+            label::Named::whole("alice@very-long-build-machine.example.com".to_owned()),
+            vec![0, 1, 2],
+        );
+        for width in [0, 1, 4, 8, 16, 28, 40, 80] {
+            let line = Picker::machine_row_line(&row, width);
+            assert!(
+                line.width() <= width,
+                "width {width} overflowed with {}",
+                line.width()
+            );
+            if width >= 4 {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(text.starts_with("ali"), "width {width}: {text:?}");
+            }
+        }
+        let medium = Picker::machine_row_line(&row, 40);
+        let medium_text: String = medium.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(medium_text.contains('…'), "{medium_text:?}");
+        assert!(medium_text.contains("lune there failed"), "{medium_text:?}");
+        assert_eq!(
+            medium.spans[0].style,
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        );
     }
 }

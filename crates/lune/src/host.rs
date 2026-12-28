@@ -62,7 +62,6 @@ use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
 use luned::sayings::STALE;
-use luned::tasks::AbortOnDrop;
 use luned::transcripts::{self, Reading, SessionId, SuggestedCommand, TAILS_BYTES};
 use luned::work;
 use luned::{Destination, Direction, Growth, Towards};
@@ -4491,6 +4490,22 @@ fn is_user_activity(input: &Input) -> bool {
     }
 }
 
+struct RemoteReconnect {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RemoteReconnect {
+    fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+}
+
+impl Drop for RemoteReconnect {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Runner {
     luned: Option<RuntimeFolder>,
     events: Events,
@@ -4505,15 +4520,8 @@ struct Runner {
     ack_inspect: Option<(AckId, Asking)>,
     review_post_inspect: Option<(ReviewPostId, Asking)>,
     sessions: Option<picker::SessionsJob>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held to abort the daemon watch task when Runner drops"
-        )
-    )]
-    watch: Option<AbortOnDrop<()>>,
-    watch_reconnect: Option<crate::watch::Reconnect>,
+    watch: Option<crate::watch::Watch>,
+    reconnects: HashMap<Destination, RemoteReconnect>,
     _watching: Vec<folder_watch::Watch>,
     diff_panel_watch: Option<WorktreeWatch>,
     last_input_noted: Option<Instant>,
@@ -4523,7 +4531,7 @@ impl Runner {
     fn new(
         luned: Option<RuntimeFolder>,
         events: Events,
-        watch: Option<AbortOnDrop<()>>,
+        watch: Option<crate::watch::Watch>,
         watching: Vec<folder_watch::Watch>,
     ) -> Runner {
         Runner {
@@ -4541,7 +4549,7 @@ impl Runner {
             review_post_inspect: None,
             sessions: None,
             watch,
-            watch_reconnect: None,
+            reconnects: HashMap::new(),
             _watching: watching,
             diff_panel_watch: None,
             last_input_noted: None,
@@ -5775,6 +5783,8 @@ impl Runner {
                 }
             }
             Effect::RetireRemotes(configured) => {
+                self.reconnects
+                    .retain(|destination, _| configured.contains(destination));
                 if self.movers.has_remote() || self.renamers.has_remote() {
                     self.movers.retain_remotes(&configured);
                     self.renamers.retain_remotes(&configured);
@@ -5792,6 +5802,7 @@ impl Runner {
             },
             Effect::Forget(destination) => match machines::forget(&destination) {
                 Ok(_) => {
+                    self.reconnects.remove(&destination);
                     let machine = Machine::Remote(destination);
                     self.movers.retire(&machine);
                     self.renamers.retire(&machine);
@@ -5801,25 +5812,40 @@ impl Runner {
                 }
             },
             Effect::ReconnectMachine(Machine::Local) => {
-                if let Some(reconnect) = &self.watch_reconnect {
-                    reconnect.now();
+                if let Some(watch) = &self.watch {
+                    watch.reconnect();
+                } else if let Err(why) = self.luned() {
+                    app.notice_at(Level::Error, format!("reconnect local: {why}"), now);
                 }
             }
             Effect::ReconnectMachine(Machine::Remote(destination)) => {
-                if let Ok(luned) = self.luned() {
-                    let luned = luned.to_path_buf();
-                    let destination = destination.to_string();
-                    drop(luned::tasks::shared().spawn(async move {
-                        if let Ok(current) = crate::daemon::current(&luned).await {
-                            let request = luned::api::ListOrchestratorsRequest {
-                                on: Some(luned::api::On { destination }),
-                            };
-                            let _ = current
-                                .daemon
-                                .list_orchestrators(crate::daemon::ASKING, request)
-                                .await;
-                        }
-                    }));
+                self.reconnects.retain(|_, running| !running.is_finished());
+                if self.reconnects.contains_key(&destination) {
+                    return Ok(());
+                }
+                match self.luned() {
+                    Ok(luned) => {
+                        let luned = luned.to_path_buf();
+                        let target = destination.to_string();
+                        let task = luned::tasks::shared().spawn(async move {
+                            if let Ok(current) = crate::daemon::current(&luned).await {
+                                let request = luned::api::ListOrchestratorsRequest {
+                                    on: Some(luned::api::On {
+                                        destination: target,
+                                    }),
+                                };
+                                let _ = current
+                                    .daemon
+                                    .list_orchestrators(crate::daemon::ASKING, request)
+                                    .await;
+                            }
+                        });
+                        self.reconnects
+                            .insert(destination, RemoteReconnect { task });
+                    }
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("reconnect {destination}: {why}"), now);
+                    }
                 }
             }
             Effect::BrowseLink(link) => {
@@ -7465,21 +7491,14 @@ impl App {
             }
             None => {}
         }
-        let (watch, watch_reconnect) = match luned.as_ref() {
-            Some(folder) => {
-                let reconnect = crate::watch::Reconnect::new();
-                let handle = crate::watch::start_with_reconnect(
-                    folder.as_path().to_owned(),
-                    events.to_loop(),
-                    luned::LocalWatch::Window,
-                    reconnect.clone(),
-                );
-                (Some(handle), Some(reconnect))
-            }
-            None => (None, None),
-        };
-        let mut runtime = Runner::new(luned, events, watch, watching);
-        runtime.watch_reconnect = watch_reconnect;
+        let watch = luned.as_ref().map(|folder| {
+            crate::watch::start(
+                folder.as_path().to_owned(),
+                events.to_loop(),
+                luned::LocalWatch::Window,
+            )
+        });
+        let runtime = Runner::new(luned, events, watch, watching);
         (app, runtime)
     }
 
@@ -42453,6 +42472,34 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::Forget(forgotten) if *forgotten == dest)),
             "Delete on remote host while local is focused queues Effect::Forget: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_machine_notices_when_luned_is_unavailable() {
+        let mut app = App::new(100, 24);
+        let (events, _inbox) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let now = Moment::now();
+        let dest: Destination = "dev@box".parse().unwrap();
+
+        app.queue_effect(Effect::ReconnectMachine(Machine::Remote(dest.clone())));
+        runner.perform(&mut app, &mut out, now).unwrap();
+        let first = app.sidebar.notices().toasts().next().unwrap();
+        assert!(
+            first.text().contains(&format!("reconnect {dest}:")),
+            "{}",
+            first.text()
+        );
+
+        app.queue_effect(Effect::ReconnectMachine(Machine::Local));
+        runner.perform(&mut app, &mut out, now).unwrap();
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert!(
+            newest.text().contains("reconnect local:"),
+            "{}",
+            newest.text()
         );
     }
 }

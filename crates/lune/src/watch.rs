@@ -32,6 +32,27 @@ impl Reconnect {
     }
 }
 
+pub struct Watch {
+    _task: AbortOnDrop<()>,
+    reconnect: Reconnect,
+}
+
+impl Watch {
+    pub fn reconnect(&self) {
+        self.reconnect.now();
+    }
+}
+
+#[must_use]
+pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) -> Watch {
+    let reconnect = Reconnect::new();
+    let task = start_with_reconnect(folder, events, waiter, reconnect.clone());
+    Watch {
+        _task: task,
+        reconnect,
+    }
+}
+
 pub fn start_with_reconnect(
     folder: PathBuf,
     events: ToLoop,
