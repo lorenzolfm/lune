@@ -127,7 +127,7 @@ use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
 use crate::peers;
 use crate::picker::{
-    self, List, Palette, Picked, Picker, QuickCommandAction, QuickCommandCall, QuickCommandPick,
+    self, List, Palette, Picked, Picker, QuickCommandCall, QuickCommandPick, QuickCommandRun,
 };
 use crate::printed::{self, Printed};
 use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
@@ -16374,7 +16374,7 @@ impl App {
                 self.make_worktree(MakeWorktree::ToResume { on, folder, argv });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
-            Picked::QuickCommand(pick) => self.run_quick_command(*pick, now),
+            Picked::QuickCommand(pick) => self.run_quick_command(pick, now),
             Picked::OpenFile { on, worktree, path } => {
                 self.go_worktree(&on, worktree, None, wall);
                 self.with_shown(|right| right.open_file(path));
@@ -16386,33 +16386,35 @@ impl App {
 
     fn run_quick_command(&mut self, pick: QuickCommandPick, now: Moment) {
         self.give(self.pane.side(), None, now.system);
-        let QuickCommandAction::Run(mode) = pick.action else {
-            self.yank(Some(pick.command.insert_text()));
-            return;
+        let QuickCommandRun {
+            context,
+            label,
+            execution,
+            trusts,
+        } = match pick {
+            QuickCommandPick::Copy { text } => {
+                self.yank(Some(text));
+                return;
+            }
+            QuickCommandPick::Run(run) => *run,
         };
-        let call = match picker::plan_quick_command(
-            &pick.context,
-            pick.agent,
-            pick.override_harness,
-            &pick.command,
-            mode,
-        ) {
-            Ok(plan) => plan.call,
+        let call = match picker::plan_quick_command(&context, &label, &execution) {
+            Ok(call) => call,
             Err(why) => {
                 self.notice_at(Level::Error, why, now);
                 return;
             }
         };
-        if let Some(worktree) = pick.context.worktree_id() {
-            let row = pick.context.view_row();
+        if let Some(worktree) = context.worktree_id() {
+            let row = context.view_row();
             let view = row.and_then(|row| row.shelved.as_ref()).map(|it| it.id);
-            self.go_worktree(pick.context.machine(), worktree, view, now.system);
+            self.go_worktree(context.machine(), worktree, view, now.system);
         }
         self.give(self.pane.side().session(ViewMode::Insert), None, now.system);
         self.queue_effect(Effect::QuickCommand(QuickCommandJob {
-            on: pick.context.machine().clone(),
-            label: pick.command.label.clone(),
-            trusts: pick.trusts,
+            on: context.machine().clone(),
+            label,
+            trusts,
             call,
         }));
     }
@@ -24429,7 +24431,10 @@ mod tests {
         }
     }
 
-    fn quick_command_pick(context: menu::Context, action: QuickCommandAction) -> Picked {
+    fn quick_command_pick(
+        context: menu::Context,
+        mode: luned::quick_commands::QuickCommandMode,
+    ) -> Picked {
         let source = luned::api::quick_command::Source::Global(());
         let runs = luned::api::quick_shell_command::Runs::Script("npm run dev".to_owned());
         let shell = luned::api::QuickShellCommand { runs: Some(runs) };
@@ -24446,23 +24451,24 @@ mod tests {
         };
         let loaded = luned::quick_commands::LoadedQuickCommands::of_api(listed).unwrap();
         let command = loaded.commands.into_iter().next().unwrap();
-        Picked::QuickCommand(Box::new(QuickCommandPick {
+        let execution = picker::QuickCommandExecution::resolve(
+            &command,
+            mode,
+            None,
+            agents::Harness::ClaudeCode,
+        )
+        .unwrap();
+        Picked::QuickCommand(QuickCommandPick::Run(Box::new(QuickCommandRun {
             context,
-            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
-            override_harness: None,
-            command: Arc::new(command),
-            action,
+            label: command.label,
+            execution,
             trusts: None,
-        }))
+        })))
     }
 
-    fn prompt_quick_command_pick(
-        context: menu::Context,
-        agent: agents::Harness,
+    fn prompt_quick_command(
         pinned: Option<agents::Harness>,
-        override_harness: Option<agents::Harness>,
-        action: QuickCommandAction,
-    ) -> QuickCommandPick {
+    ) -> luned::quick_commands::QuickCommand {
         let source = luned::api::quick_command::Source::Global(());
         let prompt = luned::api::QuickPromptCommand {
             prompt: "review the diff".to_owned(),
@@ -24480,15 +24486,7 @@ mod tests {
             warnings: Vec::new(),
         };
         let loaded = luned::quick_commands::LoadedQuickCommands::of_api(listed).unwrap();
-        let command = loaded.commands.into_iter().next().unwrap();
-        QuickCommandPick {
-            context,
-            agent: agents::Picked::ByYou(agent),
-            override_harness,
-            command: Arc::new(command),
-            action,
-            trusts: None,
-        }
+        loaded.commands.into_iter().next().unwrap()
     }
 
     #[test]
@@ -24496,7 +24494,6 @@ mod tests {
         use luned::quick_commands::QuickCommandMode;
 
         let context = worktree_context(200);
-        let run = QuickCommandAction::Run(QuickCommandMode::TAB);
         let expected = |harness: agents::Harness| {
             Some(luned::api::Opens {
                 runs: Some(luned::api::opens::Runs::Agent(luned::api::Prompted {
@@ -24507,58 +24504,73 @@ mod tests {
             })
         };
 
-        let unpinned =
-            prompt_quick_command_pick(context.clone(), agents::Harness::Pi, None, None, run);
-        let plan = picker::plan_quick_command(
-            &unpinned.context,
-            unpinned.agent,
-            unpinned.override_harness,
-            &unpinned.command,
-            QuickCommandMode::TAB,
-        )
-        .unwrap();
-        let QuickCommandCall::Open(request) = plan.call else {
-            panic!("unpinned prompt opens an agent");
-        };
-        assert_eq!(request.opens, expected(agents::Harness::Pi));
+        for (pinned, override_harness, fallback, want) in [
+            (None, None, agents::Harness::Pi, agents::Harness::Pi),
+            (
+                Some(agents::Harness::Codex),
+                None,
+                agents::Harness::Pi,
+                agents::Harness::Codex,
+            ),
+            (
+                Some(agents::Harness::Codex),
+                Some(agents::Harness::ClaudeCode),
+                agents::Harness::Pi,
+                agents::Harness::ClaudeCode,
+            ),
+        ] {
+            let command = prompt_quick_command(pinned);
+            let execution = picker::QuickCommandExecution::resolve(
+                &command,
+                QuickCommandMode::TAB,
+                override_harness,
+                fallback,
+            )
+            .unwrap();
+            let call = picker::plan_quick_command(&context, &command.label, &execution).unwrap();
+            let QuickCommandCall::Open(request) = call else {
+                panic!("prompt opens an agent");
+            };
+            assert_eq!(request.opens, expected(want));
+        }
 
-        let pinned = prompt_quick_command_pick(
-            context.clone(),
-            agents::Harness::Pi,
-            Some(agents::Harness::Codex),
-            None,
-            run,
-        );
-        let plan = picker::plan_quick_command(
-            &pinned.context,
-            pinned.agent,
-            pinned.override_harness,
-            &pinned.command,
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+        let command = prompt_quick_command(Some(agents::Harness::Codex));
+        let execution = picker::QuickCommandExecution::resolve(
+            &command,
             QuickCommandMode::TAB,
-        )
-        .unwrap();
-        let QuickCommandCall::Open(request) = plan.call else {
-            panic!("pinned prompt opens an agent");
-        };
-        assert_eq!(request.opens, expected(agents::Harness::Codex));
-
-        let overridden = prompt_quick_command_pick(
-            context,
-            agents::Harness::Pi,
-            Some(agents::Harness::Codex),
             Some(agents::Harness::ClaudeCode),
-            run,
-        );
-        let plan = picker::plan_quick_command(
-            &overridden.context,
-            overridden.agent,
-            overridden.override_harness,
-            &overridden.command,
-            QuickCommandMode::TAB,
+            agents::Harness::Pi,
         )
         .unwrap();
-        let QuickCommandCall::Open(request) = plan.call else {
-            panic!("overridden prompt opens an agent");
+        app.picked(
+            Picked::QuickCommand(QuickCommandPick::Run(Box::new(QuickCommandRun {
+                context,
+                label: command.label,
+                execution,
+                trusts: None,
+            }))),
+            now,
+        );
+        let effects = app.take_effects();
+        let jobs: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::QuickCommand(job) => Some(job),
+                _ => None,
+            })
+            .collect();
+        let [
+            QuickCommandJob {
+                call: QuickCommandCall::Open(request),
+                ..
+            },
+        ] = jobs.as_slice()
+        else {
+            panic!("one overridden prompt opens, not {effects:?}");
         };
         assert_eq!(request.opens, expected(agents::Harness::ClaudeCode));
     }
@@ -24589,7 +24601,7 @@ mod tests {
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(two_project_host())), now);
         let _ = app.take_effects();
-        let split = QuickCommandAction::Run(QuickCommandMode::SPLIT_DOWN);
+        let split = QuickCommandMode::SPLIT_DOWN;
 
         app.picked(quick_command_pick(worktree_context(200), split), now);
 
@@ -24635,10 +24647,7 @@ mod tests {
             let _ = app.take_effects();
             let context = menu::Context::of_machine(Machine::Local, menu::Origin::Views);
 
-            app.picked(
-                quick_command_pick(context, QuickCommandAction::Run(mode)),
-                now,
-            );
+            app.picked(quick_command_pick(context, mode), now);
 
             let effects = app.take_effects();
             assert!(
@@ -24660,7 +24669,9 @@ mod tests {
         let _ = app.take_effects();
 
         app.picked(
-            quick_command_pick(worktree_context(200), QuickCommandAction::Copy),
+            Picked::QuickCommand(QuickCommandPick::Copy {
+                text: "npm run dev".to_owned(),
+            }),
             now,
         );
         app.handle(Event::Notice(
