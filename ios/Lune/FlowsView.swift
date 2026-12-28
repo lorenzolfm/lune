@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
@@ -51,6 +52,7 @@ struct FlowsView: View {
     @State private var confirmation: DestructiveConfirmation?
     @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
+    @State private var surface = UUID()
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
@@ -213,7 +215,10 @@ struct FlowsView: View {
                 await loadOvernightQueues(on: reachedMachines)
             }
         }
-        .onAppear { overnightCoordinator.isVisible = true }
+        .onAppear {
+            overnightCoordinator.surface = surface
+            overnightCoordinator.isVisible = true
+        }
         .onDisappear { overnightCoordinator.isVisible = false }
         .task(id: overnightRefresh) { [overnightRefresh] in
             guard case .load(let machines) = overnightRefresh else { return }
@@ -229,7 +234,7 @@ struct FlowsView: View {
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-        .announceOfflineMachines(model.machines)
+        .announceOfflineMachines(model.machines, surface: surface)
     }
 
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
