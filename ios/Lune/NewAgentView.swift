@@ -152,8 +152,8 @@ struct NewAgentView: View {
                 Text("Auto").tag(PermissionMode?.some(.auto))
                 Text("Full access").tag(PermissionMode?.some(.fullAccess))
             }
-            if let notice = launchChoices.permissionNotice {
-                NewAgentPermissionNotice(notice: notice)
+            if let notice = launchChoices.permissionNotice.flatMap(NewAgentPermissionNotice.init) {
+                notice
             }
         }
     }
@@ -199,7 +199,7 @@ extension NewAgentView {
                 }
             }
             Button(action: start) {
-                NewAgentStartButtonLabel(isLocked: outbox.locked)
+                NewAgentStartButtonLabel(isLocked: launchState.isLocked)
             }
             .prominentAction()
             .disabled(!launchState.canStart)
@@ -313,6 +313,12 @@ struct NewAgentPermissionNotice: View {
     static let foregroundColor = Palette.mute
 
     let notice: String
+
+    init?(_ notice: String) {
+        let trimmed = notice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        self.notice = trimmed
+    }
 
     var body: some View {
         Text(notice)
