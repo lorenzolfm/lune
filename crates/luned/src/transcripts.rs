@@ -2422,51 +2422,48 @@ impl fmt::Display for SuggestedCommand {
 #[must_use]
 pub fn suggested_commands(end: &TranscriptEnd) -> Vec<SuggestedCommand> {
     let texts = recent_assistant_texts(end);
-    let parsed: Vec<ParsedAssistantText<'_>> = texts
+    let parsed: Vec<ParsedAssistantText> = texts
         .iter()
         .map(|text| parse_assistant_text(text))
         .collect();
     let mut seen: HashSet<SuggestedCommand> = HashSet::new();
     let mut commands = Vec::new();
-    for entry in &parsed {
-        for block in entry.shell_blocks.iter().rev() {
-            let Some(command) = SuggestedCommand::parse(block) else {
-                continue;
-            };
-            if seen.insert(command.clone()) {
-                commands.push(command);
-                if commands.len() == SUGGESTED_COMMANDS_MAX {
-                    assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
-                    return commands;
-                }
-            }
-        }
-    }
-    if !commands.is_empty() {
-        assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
-        return commands;
-    }
-    for entry in &parsed {
-        for line in entry.outside_lines.iter().rev() {
-            let Some(rest) = line.trim_start().strip_prefix("$ ") else {
-                continue;
-            };
-            let Some(command) = SuggestedCommand::parse(rest) else {
-                continue;
-            };
-            if seen.insert(command.clone()) {
-                commands.push(command);
-                if commands.len() == SUGGESTED_COMMANDS_MAX {
-                    break;
-                }
-            }
-        }
-        if commands.len() == SUGGESTED_COMMANDS_MAX {
-            break;
-        }
+    collect_suggested_candidates(
+        parsed
+            .iter()
+            .flat_map(|entry| entry.primary.iter().rev().map(String::as_str)),
+        &mut seen,
+        &mut commands,
+    );
+    if commands.len() < SUGGESTED_COMMANDS_MAX {
+        collect_suggested_candidates(
+            parsed
+                .iter()
+                .flat_map(|entry| entry.untagged.iter().rev().map(String::as_str)),
+            &mut seen,
+            &mut commands,
+        );
     }
     assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
     commands
+}
+
+fn collect_suggested_candidates<'a>(
+    candidates: impl Iterator<Item = &'a str>,
+    seen: &mut HashSet<SuggestedCommand>,
+    commands: &mut Vec<SuggestedCommand>,
+) {
+    for raw in candidates {
+        if commands.len() == SUGGESTED_COMMANDS_MAX {
+            break;
+        }
+        let Some(command) = SuggestedCommand::parse(raw) else {
+            continue;
+        };
+        if seen.insert(command.clone()) {
+            commands.push(command);
+        }
+    }
 }
 
 fn recent_assistant_texts(end: &TranscriptEnd) -> Vec<String> {
@@ -2586,20 +2583,25 @@ enum OpenFence<'a> {
         min_count: usize,
         body: Vec<&'a str>,
     },
+    Untagged {
+        marker: FenceMarker,
+        min_count: usize,
+        body: Vec<&'a str>,
+    },
     Other {
         marker: FenceMarker,
         min_count: usize,
     },
 }
 
-struct ParsedAssistantText<'a> {
-    shell_blocks: Vec<String>,
-    outside_lines: Vec<&'a str>,
+struct ParsedAssistantText {
+    primary: Vec<String>,
+    untagged: Vec<String>,
 }
 
-fn parse_assistant_text(text: &str) -> ParsedAssistantText<'_> {
-    let mut shell_blocks = Vec::new();
-    let mut outside_lines = Vec::new();
+fn parse_assistant_text(text: &str) -> ParsedAssistantText {
+    let mut primary = Vec::new();
+    let mut untagged = Vec::new();
     let mut open: Option<OpenFence<'_>> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -2610,7 +2612,19 @@ fn parse_assistant_text(text: &str) -> ParsedAssistantText<'_> {
                 body,
             }) => {
                 if is_closing_fence(trimmed, *marker, *min_count) {
-                    shell_blocks.push(body.join("\n"));
+                    primary.push(body.join("\n"));
+                    open = None;
+                } else {
+                    body.push(line);
+                }
+            }
+            Some(OpenFence::Untagged {
+                marker,
+                min_count,
+                body,
+            }) => {
+                if is_closing_fence(trimmed, *marker, *min_count) {
+                    untagged.push(body.join("\n"));
                     open = None;
                 } else {
                     body.push(line);
@@ -2629,19 +2643,27 @@ fn parse_assistant_text(text: &str) -> ParsedAssistantText<'_> {
                             min_count,
                             body: Vec::new(),
                         }
+                    } else if is_untagged_fence_info(info) {
+                        OpenFence::Untagged {
+                            marker,
+                            min_count,
+                            body: Vec::new(),
+                        }
                     } else {
                         OpenFence::Other { marker, min_count }
                     });
-                } else {
-                    outside_lines.push(line);
+                } else if let Some(rest) = trimmed.strip_prefix("$ ") {
+                    primary.push(rest.to_owned());
                 }
             }
         }
     }
-    ParsedAssistantText {
-        shell_blocks,
-        outside_lines,
+    if let Some(OpenFence::Shell { body, .. }) = open
+        && body.iter().any(|line| !line.trim().is_empty())
+    {
+        primary.push(body.join("\n"));
     }
+    ParsedAssistantText { primary, untagged }
 }
 
 fn opening_fence(trimmed: &str) -> Option<(FenceMarker, usize, &str)> {
@@ -2670,11 +2692,14 @@ fn is_closing_fence(trimmed: &str, marker: FenceMarker, min_count: usize) -> boo
 
 fn is_shell_fence_info(info: &str) -> bool {
     let tag = info.split_whitespace().next().unwrap_or("");
-    tag.is_empty()
-        || matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "sh" | "bash" | "zsh" | "shell" | "fish" | "console" | "shellsession" | "bash-session"
-        )
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "shell" | "fish" | "console" | "shellsession" | "bash-session"
+    )
+}
+
+fn is_untagged_fence_info(info: &str) -> bool {
+    info.split_whitespace().next().is_none()
 }
 
 const fn is_bidi_control(ch: char) -> bool {
@@ -5754,5 +5779,88 @@ mod tests {
             !cmd.chars()
                 .any(|ch| (ch.is_control() && ch != '\n' && ch != '\t') || is_bidi_control(ch))
         }));
+    }
+
+    #[test]
+    fn suggested_commands_ranks_newer_dollar_line_ahead_of_older_fences_across_turns() {
+        let older_explicit = claude_assistant_line("Run first:\n```bash\ncargo fmt --all\n```");
+        let older_untagged = claude_assistant_line("Tree:\n```\nsrc/\n  main.rs\n```");
+        let newer_dollar = claude_assistant_line("Now run:\n$ cargo test -p luned --lib\n");
+        let end = TranscriptEnd::Claude(
+            TailLines::new(format!(
+                "{older_explicit}\n{older_untagged}\n{newer_dollar}\n"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "cargo test -p luned --lib".to_owned(),
+                "cargo fmt --all".to_owned(),
+                "src/\n  main.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_interleaves_explicit_fences_and_dollar_lines_in_reverse_order() {
+        let msg = claude_assistant_line(
+            "Step 1:\n```sh\ngit fetch origin\n```\nStep 2:\n$ git rebase origin/main\nStep 3:\n```bash\ncargo check\n```\nStep 4:\n  $ cargo test\n",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec![
+                "cargo test".to_owned(),
+                "cargo check".to_owned(),
+                "git rebase origin/main".to_owned(),
+                "git fetch origin".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_deprioritizes_untagged_fences_below_primary_candidates() {
+        let msg =
+            claude_assistant_line("Run:\n$ cargo check\nLayout:\n```\ncrates/\n  luned/\n```\n");
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec!["cargo check".to_owned(), "crates/\n  luned/".to_owned(),]
+        );
+
+        let untagged_only = claude_assistant_line("Try:\n```\ngit diff --stat\n```\n");
+        let only_end = TranscriptEnd::Claude(TailLines::new(format!("{untagged_only}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&only_end),
+            vec!["git diff --stat".to_owned()]
+        );
+
+        let duplicate =
+            claude_assistant_line("Primary:\n$ git status\nRepeated:\n```\ngit status\n```\n");
+        let dup_end = TranscriptEnd::Claude(TailLines::new(format!("{duplicate}\n")).unwrap());
+        assert_eq!(suggested_strings(&dup_end), vec!["git status".to_owned()]);
+    }
+
+    #[test]
+    fn suggested_commands_flushes_unclosed_explicit_shell_fence_at_eof_only() {
+        let unclosed_shell =
+            claude_assistant_line("Streaming:\n```bash\n$ cargo clippy --all-targets");
+        let shell_end =
+            TranscriptEnd::Claude(TailLines::new(format!("{unclosed_shell}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&shell_end),
+            vec!["cargo clippy --all-targets".to_owned()]
+        );
+
+        let empty_unclosed_shell = claude_assistant_line("Streaming:\n```sh\n   \n");
+        let empty_end =
+            TranscriptEnd::Claude(TailLines::new(format!("{empty_unclosed_shell}\n")).unwrap());
+        assert_eq!(suggested_strings(&empty_end), Vec::<String>::new());
+
+        let unclosed_untagged = claude_assistant_line("Streaming:\n```\ngit status");
+        let untagged_end =
+            TranscriptEnd::Claude(TailLines::new(format!("{unclosed_untagged}\n")).unwrap());
+        assert_eq!(suggested_strings(&untagged_end), Vec::<String>::new());
     }
 }
