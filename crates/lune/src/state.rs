@@ -13,7 +13,7 @@ use std::time::Duration;
 use luned::log;
 pub use luned::state::Unset;
 
-use crate::folder_watch::Watch;
+use crate::folder_watch::{System, Watch};
 use crate::host::{Event, ToLoop};
 
 pub const PATHS_MAX: usize = 64;
@@ -479,6 +479,7 @@ pub fn unfinished() -> String {
 }
 
 pub fn watch(
+    system: &System,
     dirs: &[&Path],
     events: ToLoop,
     mut load: impl FnMut(&Changes) -> Loaded + Send + 'static,
@@ -490,6 +491,7 @@ pub fn watch(
     let heard = Arc::new(CloseOnDrop(Arc::clone(&queue)));
     let polled = Arc::clone(&heard);
     let watch = Watch::on(
+        system,
         dirs,
         |_| true,
         move |change| heard.0.push(change),
@@ -514,7 +516,12 @@ pub fn watch(
     Ok(watch)
 }
 
-pub fn watch_file(file: &Path, events: ToLoop, event: fn() -> Event) -> notify::Result<Watch> {
+pub fn watch_file(
+    system: &System,
+    file: &Path,
+    events: ToLoop,
+    event: fn() -> Event,
+) -> notify::Result<Watch> {
     let dir = file
         .parent()
         .ok_or_else(|| notify::Error::generic("a file in no folder"))?;
@@ -549,7 +556,7 @@ pub fn watch_file(file: &Path, events: ToLoop, event: fn() -> Event) -> notify::
             }
         }
     };
-    Watch::on(&[dir], wanted, heard, polled)
+    Watch::on(system, &[dir], wanted, heard, polled)
 }
 
 #[cfg(test)]

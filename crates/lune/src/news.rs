@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_protocol::said::Said;
 use luned::folder;
 
-use crate::folder_watch::Watch;
+use crate::folder_watch::{System, Watch};
 use crate::host::{Event, ToLoop};
 use crate::ledger::{self, Key, Ledger, Mark, Marks, Session};
 use crate::live::{Lists, Missing};
@@ -540,10 +540,10 @@ impl Targets {
     }
 }
 
-pub fn watch(news: &News, events: ToLoop) -> notify::Result<Watch> {
+pub fn watch(system: &System, news: &News, events: ToLoop) -> notify::Result<Watch> {
     let dirs = news.dirs();
     let targets = news.targets();
-    state::watch(&dirs, events, move |changes| {
+    state::watch(system, &dirs, events, move |changes| {
         let Some(targets) = targets.as_ref() else {
             return Loaded {
                 event: None,
@@ -1002,21 +1002,36 @@ mod tests {
 
     #[test]
     fn news_made_elsewhere_is_heard_and_applied_incrementally() {
-        use lune_waits::{eventually, goes_quiet};
+        use crate::folder_watch::simulated::{Answer, Simulated};
+        use lune_waits::eventually;
+        use notify::EventKind;
+        use notify::event::CreateKind;
 
         let scratch = tempfile::tempdir().unwrap();
         let runtime = scratch.path().join("lune");
         let mut here = News::within(&runtime);
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here, events.to_loop()).unwrap();
-        goes_quiet("the news watch goes quiet", || heard.try_recv().ok());
+        let simulated = Simulated::that(Answer::Stands);
+        let watcher = watch(&simulated.system(), &here, events.to_loop()).unwrap();
+        watcher.wait_until_ready();
+        eventually("the folders of the news are watched", || {
+            let mut dirs = here.dirs().into_iter();
+            dirs.all(|dir| simulated.watches(dir)).then_some(())
+        });
 
         let mut peer = News::within(&runtime);
         peer.mark_unread(view(1), at(400));
-        eventually("news marked elsewhere", || match heard.try_recv().ok()? {
-            Event::News(update) => here.apply(*update).then_some(()),
-            _ => None,
+        let made = EventKind::Create(CreateKind::File);
+        let file = runtime.join("unread").join(view(1).name());
+        assert!(simulated.tells(made, &file));
+        let update = eventually("news marked elsewhere", || match heard.try_recv().ok()? {
+            Event::News(update) => {
+                let one = matches!(update.unread, Some(ledger::Update::Delta { .. }));
+                one.then_some(update)
+            }
+            _ => panic!("expected Event::News"),
         });
+        assert!(here.apply(*update));
         assert!(here.is_unread(view(1)));
     }
 }

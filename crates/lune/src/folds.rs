@@ -3,7 +3,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::folder_watch::Watch;
+use crate::folder_watch::{System, Watch};
 use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
 pub use crate::scopes::Update;
@@ -111,8 +111,8 @@ impl Folds {
     }
 }
 
-pub fn watch(folds: &Folds, events: ToLoop) -> notify::Result<Watch> {
-    scopes::watch(&folds.scopes, events, Event::Folds)
+pub fn watch(system: &System, folds: &Folds, events: ToLoop) -> notify::Result<Watch> {
+    scopes::watch(system, &folds.scopes, events, Event::Folds)
 }
 
 #[cfg(test)]
@@ -120,10 +120,13 @@ mod tests {
     use std::fs;
 
     use lune_domain::projects::{ProjectId, WorktreeId};
-    use lune_waits::{eventually, goes_quiet};
+    use lune_waits::eventually;
     use luned::Destination;
+    use notify::EventKind;
+    use notify::event::CreateKind;
 
     use super::*;
+    use crate::folder_watch::simulated::{Answer, Simulated};
 
     fn project(id: u64) -> Fold<'static> {
         Fold::Project(&Machine::Local, ProjectId::of(id).unwrap())
@@ -255,29 +258,54 @@ mod tests {
         assert_eq!(folds.set(project(1), true), FoldSet::Unchanged);
     }
 
+    fn stands_on(simulated: &Simulated, folds: &Folds) {
+        eventually("the folders of the folds are watched", || {
+            let mut dirs = folds.dirs().into_iter();
+            dirs.all(|dir| simulated.watches(dir)).then_some(())
+        });
+    }
+
+    fn told_of(simulated: &Simulated, folds: &Folds, fold: Fold<'_>) {
+        let (kept, name) = fold.file();
+        let dirs = folds.dirs();
+        let dir = match kept {
+            scopes::Kept::Sessions => dirs[0],
+            scopes::Kept::Machines => dirs[1],
+        };
+        assert!(simulated.tells(EventKind::Create(CreateKind::File), &dir.join(name)));
+    }
+
     #[test]
     fn a_fold_made_elsewhere_is_heard() {
         let scratch = tempfile::tempdir().unwrap();
-        let mut here = within(scratch.path());
+        let root = scratch.path().join("linked");
+        fs::create_dir(scratch.path().join("kept")).unwrap();
+        std::os::unix::fs::symlink(scratch.path().join("kept"), &root).unwrap();
+        let mut here = within(&root);
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here, events.to_loop()).unwrap();
-        goes_quiet("the watch hears no reload here as a change", || {
-            here.reload();
-            heard.try_recv().ok()
+        let simulated = Simulated::that(Answer::Stands);
+        let watcher = watch(&simulated.system(), &here, events.to_loop()).unwrap();
+        watcher.wait_until_ready();
+        stands_on(&simulated, &here);
+        assert!(!here.reload());
+        lune_waits::never("a reload is heard as a change", || {
+            heard.try_recv().ok().map(drop)
         });
 
-        let applied = |here: &mut Folds| match heard.try_recv().ok()? {
-            Event::Folds(update) => here.apply(update).then_some(()),
-            _ => panic!("expected Event::Folds"),
-        };
-        within(scratch.path()).set(project(1), true);
-        eventually("a fold made elsewhere", || applied(&mut here));
-        assert!(here.contains(project(1)));
         let vps = Machine::Remote("vps".parse().unwrap());
         let far = Fold::Worktree(&vps, WorktreeId::of(2).unwrap());
-        within(scratch.path()).set(far, true);
-        eventually("a fold made on another machine", || applied(&mut here));
-        assert!(here.contains(far));
+        for fold in [project(1), far] {
+            assert!(!here.contains(fold));
+            within(&root).set(fold, true);
+            told_of(&simulated, &here, fold);
+            let update = eventually("a fold made elsewhere", || match heard.try_recv().ok()? {
+                Event::Folds(update @ Update::Delta { .. }) => Some(update),
+                Event::Folds(Update::Snapshot { .. }) => None,
+                _ => panic!("expected Event::Folds"),
+            });
+            assert!(here.apply(update));
+            assert!(here.contains(fold));
+        }
     }
 
     #[test]
@@ -285,13 +313,16 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let here = within(scratch.path());
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here, events.to_loop()).unwrap();
-        goes_quiet("the watch goes quiet", || heard.try_recv().ok());
+        let simulated = Simulated::that(Answer::Stands);
+        let watcher = watch(&simulated.system(), &here, events.to_loop()).unwrap();
+        watcher.wait_until_ready();
+        stands_on(&simulated, &here);
         for _ in 0..crate::host::EVENTS_MAX {
             events.to_loop().send(Event::News(Box::default())).unwrap();
         }
 
         within(scratch.path()).set(project(1), true);
+        told_of(&simulated, &here, project(1));
         for _ in 0..crate::host::EVENTS_MAX {
             assert!(matches!(heard.try_recv(), Ok(Event::News(_))));
         }

@@ -104,7 +104,7 @@ use crate::flow_board::{self, BoardAction, BoardTab, LANDED_KIND, LANDED_MAX, La
 use crate::flow_moves::FlowMove;
 use crate::flow_pick::HoldChange;
 use crate::flow_waits::WaitChange;
-use crate::folder_watch;
+use crate::folder_watch::{self, System};
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
 use crate::hands_free::{self, Mic, Talking};
@@ -6356,7 +6356,12 @@ impl Runner {
         else {
             return;
         };
-        match WorktreeWatch::start(&directory, worktree, self.events.to_loop()) {
+        match WorktreeWatch::start(
+            &System::native(),
+            &directory,
+            worktree,
+            self.events.to_loop(),
+        ) {
             Ok(handle) => self.diff_panel_watch = Some(handle),
             Err(error) => {
                 log::say(&error);
@@ -7327,19 +7332,20 @@ impl App {
             desktop,
         } = arriving;
         let (width, width_unread) = Width::kept(state_folder);
+        let system = System::native();
         let folds = Folds::shared(state_folder);
         let folds_watched = (!folds.dirs().is_empty())
-            .then(|| folds::watch(&folds, events.to_loop()))
+            .then(|| folds::watch(&system, &folds, events.to_loop()))
             .transpose();
         let mutes = Mutes::shared(state_folder);
         let mutes_watched = (!mutes.dirs().is_empty())
-            .then(|| mutes::watch(&mutes, events.to_loop()))
+            .then(|| mutes::watch(&system, &mutes, events.to_loop()))
             .transpose();
-        let news_watched = news::watch(&news, events.to_loop());
+        let news_watched = news::watch(&system, &news, events.to_loop());
         let (agent, agent_unread) = Kept::shared(state_folder);
         let agent_watched = agent
             .file()
-            .map(|file| agents::watch(file, events.to_loop()))
+            .map(|file| agents::watch(&system, file, events.to_loop()))
             .transpose();
         let now = Moment::now();
         let (luned, lost) = match folder {
