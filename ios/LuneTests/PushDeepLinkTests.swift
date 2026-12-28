@@ -1,5 +1,6 @@
 import Foundation
 import LunePhone
+import SwiftUI
 import Testing
 
 @testable import Lune
@@ -148,6 +149,34 @@ struct PushDeepLinkTests {
         let opened = try #require(router.lastOpenedTerminal)
         #expect(opened.machine() == "100.64.1.5")
         #expect(opened.visitKey() == "4-555")
+        #expect(router.routeSequence == 1)
+    }
+
+    @Test func pushDeepLinkResetsInboxTerminalPathAndAllowsSubsequentInboxTerminalPush() throws {
+        let router = PushRouter()
+        let firstTerminal = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 2, terminalMade: 200)?.terminalKey())
+        let nextTerminal = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 10, terminalMade: 1000)?.terminalKey())
+        let deepLink = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 9, terminalMade: 900))
+
+        #expect(router.openInboxTerminal(.session(firstTerminal)))
+        #expect(router.inboxPath.count == 1)
+        #expect(router.routeSequence == 0)
+
+        router.route(deepLink, hasModel: true)
+        #expect(router.selectedTab == .inbox)
+        #expect(router.inboxPath.count == 1)
+        let opened = try #require(router.lastOpenedTerminal)
+        #expect(opened.machine() == "mac-mini")
+        #expect(opened.visitKey() == "9-900")
+        #expect(router.routeSequence == 1)
+
+        router.inboxPath = NavigationPath()
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.openInboxTerminal(.session(nextTerminal)))
+        #expect(router.inboxPath.count == 1)
         #expect(router.routeSequence == 1)
     }
 }

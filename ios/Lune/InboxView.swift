@@ -3,7 +3,7 @@ import SwiftUI
 
 struct InboxView: View {
     let model: Model
-    @State private var openedTerminal: InboxTerminalDestination?
+    @Environment(PushRouter.self) private var pushRouter
     @State private var only: String?
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
@@ -19,7 +19,6 @@ struct InboxView: View {
             onAsk: openAsk
         )
         .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
-        .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
             if model.machines.count > 1 {
                 let machine = shown(in: model)
@@ -54,6 +53,7 @@ struct InboxView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
+        .dismissOnPushRoute($asking)
         .actionFailureAlert($failed)
         .sensoryFeedback(.impact(weight: .light), trigger: triageTriggers)
     }
@@ -63,9 +63,8 @@ struct InboxView: View {
     }
 
     private func openTerminal(_ destination: InboxTerminalDestination) {
-        guard openedTerminal == nil else { return }
+        guard pushRouter.openInboxTerminal(destination) else { return }
         triageTriggers &+= 1
-        openedTerminal = destination
     }
 
     private func openAsk(_ place: AskPlace) {
