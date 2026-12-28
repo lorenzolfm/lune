@@ -62,7 +62,7 @@ struct WorktreeHeader: View {
     let close: () -> Void
 
     var body: some View {
-        HStack {
+        AdaptiveRowHeader(alignment: .center) {
             VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                 AdaptiveStack(spacing: Palette.Spacing.inline) {
                     Text(worktree.name)
@@ -115,62 +115,68 @@ struct WorktreeHeader: View {
                         .textCase(nil)
                 }
             }
-            Spacer()
-            if let busy {
-                InlineBusyLabel(busy.label, announces: false)
-                    .textCase(nil)
+        } trailing: {
+            AdaptiveStack(spacing: Palette.Spacing.inline) {
+                if let busy {
+                    InlineBusyLabel(busy.label, announces: false)
+                        .textCase(nil)
+                }
+                actionsMenu
             }
-            let actionsDisabled = !MachineReachability.canMutate(
-                reached: reached, busy: busy != nil)
-            Menu {
-                if let flow = worktree.flow.active, flow.hasMenuActions {
-                    Section("Flow") {
-                        FlowControlButtons(
-                            flow: flow,
-                            disabled: actionsDisabled,
-                            perform: { control, harness in
-                                performFlow(.control(control, harness: harness, flow: flow))
-                            },
-                            onEditHold: {
-                                performFlow(.editHold(flow: flow))
-                            },
-                            onClearHold: {
-                                performFlow(.clearHold(flow: flow))
-                            },
-                            onMoveFlow: { target in
-                                performFlow(.moveFlow(target: target, flow: flow))
-                            },
-                            onClearStartAfter: {
-                                performFlow(.clearStartAfter(flow: flow))
-                            }
-                        )
-                    }
+        }
+    }
+
+    private var actionsMenu: some View {
+        let actionsDisabled = !MachineReachability.canMutate(
+            reached: reached, busy: busy != nil)
+        return Menu {
+            if let flow = worktree.flow.active, flow.hasMenuActions {
+                Section("Flow") {
+                    FlowControlButtons(
+                        flow: flow,
+                        disabled: actionsDisabled,
+                        perform: { control, harness in
+                            performFlow(.control(control, harness: harness, flow: flow))
+                        },
+                        onEditHold: {
+                            performFlow(.editHold(flow: flow))
+                        },
+                        onClearHold: {
+                            performFlow(.clearHold(flow: flow))
+                        },
+                        onMoveFlow: { target in
+                            performFlow(.moveFlow(target: target, flow: flow))
+                        },
+                        onClearStartAfter: {
+                            performFlow(.clearStartAfter(flow: flow))
+                        }
+                    )
                 }
-                if worktree.flow.canStartNew {
-                    Section("Flow") {
-                        Button("Start PR flow (auto)", systemImage: "bolt") {
-                            performFlow(.start(interactive: false))
-                        }
-                        .disabled(actionsDisabled)
-                        Button("Start PR flow (interactive)", systemImage: "play.circle") {
-                            performFlow(.start(interactive: true))
-                        }
-                        .disabled(actionsDisabled)
-                        Button("Start PR flow (held)…", systemImage: "hand.raised") {
-                            performFlow(.startHeld)
-                        }
-                        .disabled(actionsDisabled)
+            }
+            if worktree.flow.canStartNew {
+                Section("Flow") {
+                    Button("Start PR flow (auto)", systemImage: "bolt") {
+                        performFlow(.start(interactive: false))
                     }
-                }
-                Button("Ask here", systemImage: "bubble.left", action: ask)
-                    .disabled(busy == .closing)
-                Button("Close worktree", systemImage: "xmark", role: .destructive, action: close)
                     .disabled(actionsDisabled)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .accessibilityLabel(Self.menuAccessibilityLabel(for: worktree.name))
-                    .touchTarget()
+                    Button("Start PR flow (interactive)", systemImage: "play.circle") {
+                        performFlow(.start(interactive: true))
+                    }
+                    .disabled(actionsDisabled)
+                    Button("Start PR flow (held)…", systemImage: "hand.raised") {
+                        performFlow(.startHeld)
+                    }
+                    .disabled(actionsDisabled)
+                }
             }
+            Button("Ask here", systemImage: "bubble.left", action: ask)
+                .disabled(busy == .closing)
+            Button("Close worktree", systemImage: "xmark", role: .destructive, action: close)
+                .disabled(actionsDisabled)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .accessibilityLabel(Self.menuAccessibilityLabel(for: worktree.name))
+                .touchTarget()
         }
     }
 
