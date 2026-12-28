@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -13,9 +14,8 @@ use luned::review_post::{
 
 use crate::{agreed, review_cli};
 
-const INPUT_LINE_BYTES_MAX: usize = 1024;
-
-const _: () = assert!(INPUT_LINE_BYTES_MAX > 0);
+const INPUT_LINE_BYTES_MAX: NonZeroUsize =
+    NonZeroUsize::new(1024).expect("input line bound is non-zero");
 
 pub fn run(link: &str) -> ExitCode {
     let state_dir = match luned::state::folder() {
@@ -619,7 +619,7 @@ mod tests {
             Ok(None)
         );
 
-        let too_long = vec![b'a'; INPUT_LINE_BYTES_MAX + 1];
+        let too_long = vec![b'a'; INPUT_LINE_BYTES_MAX.get() + 1];
         let mut long_cursor = Cursor::new(too_long.as_slice());
         assert!(review_cli::read_bounded_line(&mut long_cursor, INPUT_LINE_BYTES_MAX).is_err());
 
