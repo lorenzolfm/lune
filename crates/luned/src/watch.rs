@@ -302,7 +302,7 @@ impl TargetWatch {
     }
 }
 
-fn swept_alone(dir: &Path, error: &dyn fmt::Display) -> String {
+pub(crate) fn swept_alone(dir: &Path, error: &dyn fmt::Display) -> String {
     format!("{} is read on the sweep alone: {error}", dir.display())
 }
 

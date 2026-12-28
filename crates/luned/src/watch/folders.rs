@@ -9,7 +9,7 @@ use std::thread;
 use notify::event::Flag;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use super::settle;
+use super::{settle, wake};
 
 const STREAM_FOLLOWS_PATHS: bool = cfg!(target_os = "macos");
 
@@ -17,9 +17,13 @@ static SHARED: Mutex<Option<Folders>> = Mutex::new(None);
 
 pub type Missed = BTreeMap<PathBuf, Arc<notify::Error>>;
 
-type Outcome = Result<Missed, Arc<notify::Error>>;
 type Hears = Arc<dyn Fn(&notify::Result<Event>) + Send + Sync>;
 type Told = Box<dyn FnOnce(Placed<'_>) + Send>;
+
+enum Outcome {
+    Stands(Missed),
+    Refused(Arc<notify::Error>),
+}
 
 pub struct Started<W> {
     pub watcher: W,
@@ -94,14 +98,12 @@ impl Folders {
         assert_ne!(folders.len(), 0, "a watch is on some folder");
         let outcome = Arc::new(OnceLock::new());
         let placing = Placing {
-            asked: folders.len(),
             outcome: Arc::clone(&outcome),
-            routes: self.routes.clone(),
-            id: self.routes.ask(Watch {
+            folders: self.clone(),
+            id: self.routes.ask(Asked {
                 folders,
-                found: BTreeMap::new(),
                 hears: Arc::new(hears),
-                told: Some(Box::new(told)),
+                told: Box::new(told),
                 outcome,
             }),
         };
@@ -116,9 +118,8 @@ impl Folders {
 
 pub struct Placing {
     id: u64,
-    asked: usize,
     outcome: Arc<OnceLock<Outcome>>,
-    routes: Routes,
+    folders: Folders,
 }
 
 pub enum Placed<'a> {
@@ -127,17 +128,11 @@ pub enum Placed<'a> {
     Refused(&'a notify::Error),
 }
 
-impl Placed<'_> {
-    fn of(outcome: &Outcome, asked: usize) -> Placed<'_> {
+impl<'a> From<&'a Outcome> for Placed<'a> {
+    fn from(outcome: &'a Outcome) -> Placed<'a> {
         match outcome {
-            Err(error) => Placed::Refused(error),
-            Ok(missed) => {
-                assert!(missed.len() <= asked, "a folder is missed once");
-                match missed.values().next() {
-                    Some(error) if missed.len() == asked => Placed::Refused(error),
-                    Some(_) | None => Placed::Stands(missed),
-                }
-            }
+            Outcome::Stands(missed) => Placed::Stands(missed),
+            Outcome::Refused(error) => Placed::Refused(error),
         }
     }
 }
@@ -145,23 +140,28 @@ impl Placed<'_> {
 impl Placing {
     #[must_use]
     pub fn placed(&self) -> Placed<'_> {
-        match self.outcome.get() {
-            None => Placed::NotYet,
-            Some(outcome) => Placed::of(outcome, self.asked),
-        }
+        self.outcome.get().map_or(Placed::NotYet, Placed::from)
     }
 
     #[cfg(test)]
     pub fn waited_for(&self) -> Placed<'_> {
-        Placed::of(self.outcome.wait(), self.asked)
+        Placed::from(self.outcome.wait())
     }
 }
 
 impl Drop for Placing {
     fn drop(&mut self) {
-        let let_go = self.routes.locked().asked.remove(&self.id);
-        drop(let_go);
+        let Folders { routes, edited } = &self.folders;
+        if routes.let_go(self.id) == Left::Nobody {
+            wake(edited);
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Somebody,
+    Nobody,
 }
 
 #[derive(Clone, Default)]
@@ -170,15 +170,20 @@ pub struct Routes(Arc<Mutex<Watches>>);
 #[derive(Default)]
 struct Watches {
     made: u64,
-    asked: BTreeMap<u64, Watch>,
+    asked: BTreeMap<u64, Asked>,
+    standing: BTreeMap<u64, Route>,
 }
 
-struct Watch {
+struct Asked {
     folders: BTreeSet<PathBuf>,
-    found: BTreeMap<PathBuf, PathBuf>,
     hears: Hears,
-    told: Option<Told>,
+    told: Told,
     outcome: Arc<OnceLock<Outcome>>,
+}
+
+struct Route {
+    folders: BTreeMap<PathBuf, PathBuf>,
+    hears: Hears,
 }
 
 struct Found {
@@ -187,7 +192,17 @@ struct Found {
     missed: Missed,
 }
 
-impl Watch {
+impl Asked {
+    fn answered(self, outcome: Outcome) -> impl FnOnce() {
+        let Asked {
+            told, outcome: set, ..
+        } = self;
+        assert!(set.set(outcome).is_ok(), "a watch is placed once");
+        move || told(set.get().expect("its outcome was just set").into())
+    }
+}
+
+impl Route {
     fn heard(&self, event: &Event) -> Option<Event> {
         let paths: Vec<PathBuf> = event
             .paths
@@ -201,21 +216,11 @@ impl Watch {
     }
 
     fn named(&self, path: &Path) -> Option<PathBuf> {
-        if let Some(folder) = self.found.get(path) {
+        if let Some(folder) = self.folders.get(path) {
             return Some(folder.clone());
         }
-        let folder = self.found.get(path.parent()?)?;
+        let folder = self.folders.get(path.parent()?)?;
         Some(folder.join(path.file_name()?))
-    }
-
-    fn placed(&mut self, outcome: Outcome) -> impl FnOnce() + use<> {
-        let (asked, set) = (self.folders.len(), Arc::clone(&self.outcome));
-        let told = self.told.take().expect("a watch is placed once");
-        assert!(set.set(outcome).is_ok(), "a watch is placed once");
-        move || {
-            let outcome = set.get().expect("its outcome was just set");
-            told(Placed::of(outcome, asked));
-        }
     }
 }
 
@@ -230,13 +235,26 @@ impl Routes {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ask(&self, watch: Watch) -> u64 {
+    fn ask(&self, asked: Asked) -> u64 {
         let mut watches = self.locked();
         let id = watches.made;
         watches.made += 1;
-        let before = watches.asked.insert(id, watch);
+        let before = watches.asked.insert(id, asked);
         assert!(before.is_none(), "each watch has an id of its own");
         id
+    }
+
+    fn let_go(&self, id: u64) -> Left {
+        let mut watches = self.locked();
+        let let_go = (watches.asked.remove(&id), watches.standing.remove(&id));
+        let left = if watches.asked.is_empty() && watches.standing.is_empty() {
+            Left::Nobody
+        } else {
+            Left::Somebody
+        };
+        drop(watches);
+        drop(let_go);
+        left
     }
 
     fn tell(&self, event: &notify::Result<Event>) {
@@ -246,15 +264,14 @@ impl Routes {
             .filter(|event| !event.need_rescan() && !event.paths.is_empty());
         let told: Vec<(Hears, Option<notify::Result<Event>>)> = self
             .locked()
-            .asked
+            .standing
             .values()
-            .filter(|watch| !watch.found.is_empty())
-            .filter_map(|watch| {
+            .filter_map(|route| {
                 let heard = match named {
-                    Some(event) => Some(Ok(watch.heard(event)?)),
+                    Some(event) => Some(Ok(route.heard(event)?)),
                     None => None,
                 };
-                Some((Arc::clone(&watch.hears), heard))
+                Some((Arc::clone(&route.hears), heard))
             })
             .collect();
         for (hears, heard) in &told {
@@ -267,12 +284,11 @@ impl Routes {
         let lost = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
         let told: Vec<(Hears, bool)> = self
             .locked()
-            .asked
+            .standing
             .values()
-            .filter(|watch| !watch.found.is_empty())
-            .map(|watch| {
-                let covered = watch.found.keys().all(|folder| covers.contains(folder));
-                (Arc::clone(&watch.hears), covered)
+            .map(|route| {
+                let covered = route.folders.keys().all(|folder| covers.contains(folder));
+                (Arc::clone(&route.hears), covered)
             })
             .collect();
         for (hears, covered) in told {
@@ -281,14 +297,13 @@ impl Routes {
     }
 
     fn found(&self) -> Vec<Found> {
-        let unplaced: Vec<(u64, BTreeSet<PathBuf>)> = self
+        let asked: Vec<(u64, BTreeSet<PathBuf>)> = self
             .locked()
             .asked
             .iter()
-            .filter(|(_, watch)| watch.outcome.get().is_none())
-            .map(|(&id, watch)| (id, watch.folders.clone()))
+            .map(|(&id, asked)| (id, asked.folders.clone()))
             .collect();
-        unplaced
+        asked
             .into_iter()
             .map(|(id, folders)| {
                 let (mut found, mut missed) = (BTreeMap::new(), Missed::new());
@@ -314,45 +329,59 @@ impl Routes {
 
     fn standing(&self) -> BTreeSet<PathBuf> {
         let watches = self.locked();
-        let folders = watches.asked.values().flat_map(|watch| watch.found.keys());
-        folders.cloned().collect()
+        let routes = watches.standing.values();
+        routes
+            .flat_map(|route| route.folders.keys())
+            .cloned()
+            .collect()
     }
 
     fn stand(&self, placed: Vec<Found>, missed: &Missed) {
-        let mut told = Vec::new();
-        {
-            let mut watches = self.locked();
-            for found in placed {
-                let Some(watch) = watches.asked.get_mut(&found.id) else {
-                    continue;
-                };
-                let mut lacks = found.missed;
-                for (real, folder) in found.folders {
-                    if let Some(error) = missed.get(&real) {
-                        lacks.insert(folder, Arc::clone(error));
-                    } else {
-                        watch.found.insert(real, folder);
-                    }
+        self.answer(placed, |asked, found| {
+            let mut lacks = found.missed;
+            let mut folders = BTreeMap::new();
+            for (real, folder) in found.folders {
+                if let Some(error) = missed.get(&real) {
+                    lacks.insert(folder, Arc::clone(error));
+                } else {
+                    folders.insert(real, folder);
                 }
-                told.push(watch.placed(Ok(lacks)));
             }
-        }
-        for tell in told {
-            tell();
-        }
+            if folders.is_empty() {
+                let mut errors = lacks.into_values();
+                let error = errors.next().expect("a folder stands or is missed");
+                return (None, Outcome::Refused(error));
+            }
+            let hears = Arc::clone(&asked.hears);
+            (Some(Route { folders, hears }), Outcome::Stands(lacks))
+        });
     }
 
-    fn refuse(&self, refused: &[Found], error: notify::Error) {
+    fn refuse(&self, refused: Vec<Found>, error: notify::Error) {
         let error = Arc::new(error);
-        let mut told = Vec::new();
-        {
-            let mut watches = self.locked();
-            for found in refused {
-                if let Some(watch) = watches.asked.get_mut(&found.id) {
-                    told.push(watch.placed(Err(Arc::clone(&error))));
-                }
+        self.answer(refused, |_, _| (None, Outcome::Refused(Arc::clone(&error))));
+    }
+
+    fn answer(
+        &self,
+        found: Vec<Found>,
+        mut place: impl FnMut(&Asked, Found) -> (Option<Route>, Outcome),
+    ) {
+        let mut told = Vec::with_capacity(found.len());
+        let mut watches = self.locked();
+        for found in found {
+            let id = found.id;
+            let Some(asked) = watches.asked.remove(&id) else {
+                continue;
+            };
+            let (route, outcome) = place(&asked, found);
+            if let Some(route) = route {
+                let before = watches.standing.insert(id, route);
+                assert!(before.is_none(), "a watch is placed once");
             }
+            told.push(asked.answered(outcome));
         }
+        drop(watches);
         for tell in told {
             tell();
         }
@@ -379,30 +408,47 @@ where
 
     fn place(&mut self) {
         let found = self.routes.found();
-        let mut wanted: BTreeSet<PathBuf> = found
+        let (covered, uncovered): (Vec<Found>, Vec<Found>) =
+            found.into_iter().partition(|found| self.is_covered(found));
+        self.routes.stand(covered, &Missed::new());
+        let mut wanted = self.routes.standing();
+        if uncovered.is_empty() {
+            if wanted.is_empty() {
+                self.covers.clear();
+                self.standing = None;
+            }
+            return;
+        }
+        let asked: BTreeSet<PathBuf> = uncovered
             .iter()
             .flat_map(|found| found.folders.keys().cloned())
             .collect();
-        if wanted.is_empty() || (STREAM_FOLLOWS_PATHS && wanted.is_subset(&self.covers)) {
-            self.routes.stand(found, &Missed::new());
-            return;
-        }
-        wanted.extend(self.routes.standing());
+        wanted.extend(asked.iter().cloned());
         match (self.start)(&wanted, self.routes.clone()) {
             Ok(Started { watcher, missed }) => {
                 let missed: Missed = missed
                     .into_iter()
                     .map(|(folder, error)| (folder, Arc::new(error)))
                     .collect();
+                if asked.iter().all(|folder| missed.contains_key(folder)) {
+                    drop(watcher);
+                    self.routes.stand(uncovered, &missed);
+                    return;
+                }
                 wanted.retain(|folder| !missed.contains_key(folder));
                 self.covers = wanted;
                 let before = self.standing.replace(watcher);
                 self.routes.tell_restarted(&self.covers);
-                self.routes.stand(found, &missed);
+                self.routes.stand(uncovered, &missed);
                 drop(before);
             }
-            Err(error) => self.routes.refuse(&found, error),
+            Err(error) => self.routes.refuse(uncovered, error),
         }
+    }
+
+    fn is_covered(&self, found: &Found) -> bool {
+        let mut folders = found.folders.keys();
+        folders.all(|folder| STREAM_FOLLOWS_PATHS && self.covers.contains(folder))
     }
 }
 
@@ -486,13 +532,18 @@ mod tests {
     #[test]
     fn watches_asked_for_together_share_one_stream_and_hold_nobody_up() {
         let (scratch, system) = (tempfile::tempdir().unwrap(), System::begun());
-        let [first, second] = ["first", "second"].map(|name| folder(scratch.path(), name));
+        let [slow, first, second] =
+            ["slow", "first", "second"].map(|name| folder(scratch.path(), name));
+        let (_slow, _, slow_stands) = system.watch(&slow);
+        let _ = heard("the system takes its time", &system.asked);
         let (one, heard_one, one_stands) = system.watch(&first);
         let (two, heard_two, two_stands) = system.watch(&second);
         assert!(matches!(one.placed(), Placed::NotYet));
+        system.starts(Vec::new());
+        assert!(heard("the slow one stands", &slow_stands));
 
         let (asked, routes) = heard("one stream is asked for", &system.asked);
-        assert_eq!(asked, BTreeSet::from([first.clone(), second.clone()]));
+        assert_eq!(asked, BTreeSet::from([slow, first.clone(), second.clone()]));
         assert!(matches!(two.placed(), Placed::NotYet));
         system.starts(Vec::new());
         assert!(heard("the first stands", &one_stands));
@@ -584,6 +635,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_the_system_will_not_watch_leaves_the_stream_that_stands() {
+        let (scratch, system) = (tempfile::tempdir().unwrap(), System::begun());
+        let [first, second] = ["first", "second"].map(|name| folder(scratch.path(), name));
+        let (_one, heard_one, one_stands) = system.watch(&first);
+        let _ = heard("a stream is asked for", &system.asked);
+        system.starts(Vec::new());
+        assert!(heard("the first stands", &one_stands));
+
+        let (two, _, two_stands) = system.watch(&second);
+        let _ = heard("another stream is asked for", &system.asked);
+        system.starts(vec![(second, notify::Error::generic("no room"))]);
+        assert!(!heard("the second is refused", &two_stands));
+        assert!(matches!(two.placed(), Placed::Refused(_)));
+        let () = heard("the new stream goes", &system.dropped);
+        assert!(
+            heard_one.try_recv().is_err(),
+            "nothing restarted, so the first has nothing to read again"
+        );
+    }
+
+    #[test]
     fn a_folder_that_did_not_start_is_missed_alone() {
         let (scratch, system) = (tempfile::tempdir().unwrap(), System::begun());
         let [first, second] = ["first", "second"].map(|name| folder(scratch.path(), name));
@@ -656,18 +728,53 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_set_of_folders_lets_its_thread_and_stream_go() {
+    fn a_watch_on_a_folder_already_covered_waits_for_no_other() {
         let (scratch, system) = (tempfile::tempdir().unwrap(), System::begun());
-        let (_watch, _, stands) = system.watch(&folder(scratch.path(), "folder"));
+        let [first, second] = ["first", "second"].map(|name| folder(scratch.path(), name));
+        let (_one, _, one_stands) = system.watch(&first);
+        let _ = heard("a stream is asked for", &system.asked);
+        let (_again, _, again_stands) = system.watch(&first);
+        let (_two, _, two_stands) = system.watch(&second);
+        system.starts(Vec::new());
+        assert!(heard("the first stands", &one_stands));
+
+        let _ = heard("another stream is asked for", &system.asked);
+        if STREAM_FOLLOWS_PATHS {
+            assert!(heard("the first stands again at once", &again_stands));
+        }
+        assert!(two_stands.try_recv().is_err());
+        let refusal = notify::Error::generic("unable to start FSEvent stream");
+        assert!(system.answers.send(Err(refusal)).is_ok());
+        assert!(!heard("the second is refused", &two_stands));
+    }
+
+    #[test]
+    fn a_stream_goes_once_nobody_watches_and_its_thread_with_its_folders() {
+        let (scratch, system) = (tempfile::tempdir().unwrap(), System::begun());
+        let first = folder(scratch.path(), "folder");
+        let (watch, _, stands) = system.watch(&first);
         let _ = heard("a stream is asked for", &system.asked);
         system.starts(Vec::new());
         assert!(heard("the watch stands", &stands));
+        drop(watch);
+        let () = heard("the stream goes with the last watch", &system.dropped);
+
+        let (watch, _, stands) = system.watch(&first);
+        let _ = heard("a stream is asked for again", &system.asked);
+        system.starts(Vec::new());
+        assert!(heard("the watch stands again", &stands));
         let System {
-            folders, dropped, ..
+            folders,
+            asked,
+            dropped,
+            ..
         } = system;
         drop(folders);
-        eventually("the stream goes with its folders", || {
-            dropped.try_recv().ok()
+        drop(watch);
+        let () = heard("the stream goes with its folders", &dropped);
+        eventually("the thread goes with its folders", || {
+            let gone = matches!(asked.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            gone.then_some(())
         });
     }
 }
