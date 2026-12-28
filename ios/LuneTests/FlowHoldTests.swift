@@ -264,12 +264,7 @@ private struct StagedLandAfterOptions: View {
 
     var body: some View {
         VStack {
-            ForEach(stage.flows, id: \.seat) { entry in
-                let choice = LandAfterChoice.flow(worktree: entry.worktree)
-                LandAfterFlowOption(entry: entry, isSelected: stage.after == choice) {
-                    stage.after = choice
-                }
-            }
+            LandAfterFlowOptions(flows: stage.flows, after: $stage.after)
         }
     }
 }
@@ -349,7 +344,7 @@ struct LandHoldSheetAccessibilityTests {
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(
             rootView: StagedLandAfterOptions(stage: stage))
-        window.makeKeyAndVisible()
+        window.isHidden = false
         defer { window.isHidden = true }
         try await until {
             stage.flows.allSatisfy { optionNode(named: $0.headline, in: window) != nil }
@@ -365,8 +360,10 @@ struct LandHoldSheetAccessibilityTests {
         try await withStage(stage) { window in
             let firstNode = try #require(optionNode(named: first.headline, in: window))
             let secondNode = try #require(optionNode(named: second.headline, in: window))
+            let firstSelectedLabel = firstNode.accessibilityLabel
+            let secondUnselectedLabel = secondNode.accessibilityLabel
             #expect(firstNode.accessibilityTraits.contains(.selected))
-            #expect(!(firstNode.accessibilityLabel ?? "").contains("Selected"))
+            #expect(!(firstSelectedLabel ?? "").contains("Selected"))
             #expect(!secondNode.accessibilityTraits.contains(.selected))
 
             stage.after = .flow(worktree: 2)
@@ -379,7 +376,10 @@ struct LandHoldSheetAccessibilityTests {
                         .selected) ?? false
                 return !firstSelected && secondSelected
             }
+            let updatedFirst = try #require(optionNode(named: first.headline, in: window))
             let updatedSecond = try #require(optionNode(named: second.headline, in: window))
+            #expect(updatedFirst.accessibilityLabel == firstSelectedLabel)
+            #expect(updatedSecond.accessibilityLabel == secondUnselectedLabel)
             #expect(!(updatedSecond.accessibilityLabel ?? "").contains("Selected"))
 
             stage.after.typedText = "#42"

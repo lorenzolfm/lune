@@ -42,30 +42,35 @@ extension [FlowEntry] {
     }
 }
 
-struct LandAfterFlowOption: View {
-    let entry: FlowEntry
-    let isSelected: Bool
-    let select: () -> Void
+struct LandAfterFlowOptions: View {
+    let flows: [FlowEntry]
+    @Binding var after: LandAfterChoice
 
     var body: some View {
-        Button(action: select) {
-            HStack {
-                VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                    Text(entry.headline)
-                        .foregroundStyle(.primary)
-                    Text(entry.placeLine)
-                        .font(Palette.Typography.metadata)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
+        ForEach(flows, id: \.seat) { entry in
+            let choice = LandAfterChoice.flow(worktree: entry.worktree)
+            let isSelected = after == choice
+            Button {
+                after = choice
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                        Text(entry.headline)
+                            .foregroundStyle(.primary)
+                        Text(entry.placeLine)
+                            .font(Palette.Typography.metadata)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(.tint)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
+            .accessibilitySelected(isSelected)
         }
-        .accessibilitySelected(isSelected)
     }
 }
 
@@ -153,12 +158,7 @@ struct LandHoldSheet<Options: View>: View {
         let flows = activeFlows
         if !flows.isEmpty {
             Section("Active flows") {
-                ForEach(flows, id: \.seat) { entry in
-                    let choice = LandAfterChoice.flow(worktree: entry.worktree)
-                    LandAfterFlowOption(entry: entry, isSelected: after == choice) {
-                        after = choice
-                    }
-                }
+                LandAfterFlowOptions(flows: flows, after: $after)
             }
         }
     }
