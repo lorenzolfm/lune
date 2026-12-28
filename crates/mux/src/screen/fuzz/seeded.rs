@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 
 use super::{
     AssembledFrame, BottomSeen, COLUMNS_MAX, COLUMNS_MIN, DICTIONARY, ROWS_MAX, ROWS_MIN, Screen,
-    Seen, Size, View, check_bottom_frame, check_scrolled_frame, fuzz_key_fixed, write_both,
+    ScrolledSeen, Size, View, check_bottom_frame, check_scrolled_frame, fuzz_key_fixed, write_both,
 };
 use crate::screen::{RgbColor, SCROLLBACK_BYTES_NONE};
 
@@ -40,6 +40,7 @@ const SHORT_SEEDS: &[u64] = &[
     7,
     13,
     21,
+    31,
     42,
     64,
     99,
@@ -400,7 +401,7 @@ fn run_seed(seed: u64, steps: usize) -> (View, AssembledFrame) {
     let mut reference = Screen::new(initial_size, scrollback_bytes).expect("reference created");
     let mut bottom: Option<BottomSeen> = None;
     let mut lagging: Option<BottomSeen> = None;
-    let mut scrolled: Option<Seen> = None;
+    let mut scrolled: Option<ScrolledSeen> = None;
     let mut payload = Vec::with_capacity(WRITE_BYTES_MAX);
 
     check_bottom_frame(

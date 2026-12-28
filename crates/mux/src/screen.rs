@@ -6,8 +6,9 @@ mod input;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use libghostty_vt::effect::{
@@ -223,16 +224,73 @@ struct DrawDelta {
     rows: Vec<u16>,
 }
 
+static SCREEN_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrolledAnchor {
-    pub top: usize,
-    pub scrollback_rows: usize,
+struct ScreenId(u64);
+
+impl ScreenId {
+    fn next() -> ScreenId {
+        let id = SCREEN_ID.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(id, 0, "screen ids do not wrap around");
+        ScreenId(id)
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ScrolledCache<'a> {
-    pub view: &'a View,
-    pub anchor: ScrolledAnchor,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollbackGeneration(u64);
+
+impl ScrollbackGeneration {
+    fn next(self) -> ScrollbackGeneration {
+        ScrollbackGeneration(
+            self.0
+                .checked_add(1)
+                .expect("a screen invalidates scrollback fewer than u64::MAX times"),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrolledAnchor {
+    top: usize,
+    scrollback_rows: NonZeroUsize,
+}
+
+impl ScrolledAnchor {
+    #[must_use]
+    pub fn top(self) -> usize {
+        self.top
+    }
+
+    #[must_use]
+    pub fn scrollback_rows(self) -> usize {
+        self.scrollback_rows.get()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrolledView {
+    view: View,
+    screen_id: ScreenId,
+    generation: ScrollbackGeneration,
+    anchor: ScrolledAnchor,
+}
+
+impl ScrolledView {
+    #[must_use]
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    #[must_use]
+    pub fn into_view(self) -> View {
+        self.view
+    }
+
+    #[must_use]
+    pub fn anchor(&self) -> ScrolledAnchor {
+        self.anchor
+    }
 }
 
 struct Kept {
@@ -471,6 +529,14 @@ pub struct Written {
     pub copied: Option<ClipboardOp>,
     pub pushed: Pushed,
     pub resized: bool,
+    pub evicted: bool,
+}
+
+impl Written {
+    #[must_use]
+    pub fn scrollback_invalidated(&self) -> bool {
+        self.resized || self.evicted || matches!(self.pushed, Pushed::Lost)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,6 +568,7 @@ impl Pushed {
 }
 
 pub struct Screen {
+    id: ScreenId,
     answering: Answering,
     size: Size,
     marks: Marks,
@@ -510,6 +577,7 @@ pub struct Screen {
     render: RenderState<'static>,
     kept: Option<Kept>,
     draw_last: Draw,
+    scrollback_generation: ScrollbackGeneration,
     epoch: u64,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
@@ -550,6 +618,7 @@ impl Screen {
         made?;
         assert!(answers.is_empty(), "a new screen answered {answers:?}");
         Ok(Screen {
+            id: ScreenId::next(),
             answering,
             size,
             marks: Marks::default(),
@@ -558,6 +627,7 @@ impl Screen {
             render: RenderState::new()?,
             kept: None,
             draw_last: Draw(0),
+            scrollback_generation: ScrollbackGeneration(0),
             epoch: 1,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
@@ -565,6 +635,10 @@ impl Screen {
             scratch_cells: Vec::new(),
             input: input::Encoders::new()?,
         })
+    }
+
+    fn invalidate_scrollback(&mut self) {
+        self.scrollback_generation = self.scrollback_generation.next();
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<Written, Error> {
@@ -593,27 +667,38 @@ impl Screen {
                 terminal.resize(columns, rows, 0, 0)?;
             }
             assert_eq!((terminal.cols()?, terminal.rows()?), (columns, rows));
-            let pushed = end
+            let (pushed, evicted) = end
                 .and_then(|end| end.pushed(terminal))
-                .unwrap_or(Pushed::Lost);
-            Ok((marks, resume_reports, pushed))
+                .unwrap_or((Pushed::Lost, false));
+            Ok((marks, resume_reports, pushed, evicted))
         });
         let copied = self.copied.borrow_mut().take();
         if resized_back {
             self.kept = None;
         }
-        let (marks, resume_reports, pushed) = wrote?;
+        let (marks, resume_reports, pushed, evicted) = match wrote {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                self.invalidate_scrollback();
+                return Err(error);
+            }
+        };
         if !bytes.is_empty() {
             self.epoch = self.epoch.wrapping_add(1);
         }
-        Ok(Written {
+        let written = Written {
             answers,
             marks,
             resume_reports,
             copied,
             pushed,
             resized: resized_back,
-        })
+            evicted,
+        };
+        if written.scrollback_invalidated() {
+            self.invalidate_scrollback();
+        }
+        Ok(written)
     }
 
     #[must_use]
@@ -633,6 +718,7 @@ impl Screen {
     pub fn resize(&mut self, size: Size) -> Result<Answers, Error> {
         let (columns, rows) = size.get();
         self.kept = None;
+        self.invalidate_scrollback();
         let (resized, answers) = self
             .answering
             .drive(|terminal| terminal.resize(columns, rows, 0, 0));
@@ -830,14 +916,14 @@ impl Screen {
     }
 
     pub fn scrolled(&mut self, back: usize) -> Result<View, Error> {
-        self.scrolled_from(back, None)
+        self.scrolled_from(back, None).map(ScrolledView::into_view)
     }
 
     pub fn scrolled_from(
         &mut self,
         back: usize,
-        cached: Option<ScrolledCache<'_>>,
-    ) -> Result<View, Error> {
+        cached: Option<&ScrolledView>,
+    ) -> Result<ScrolledView, Error> {
         assert!(back > 0, "a view back is above the bottom");
         let scrollback = self.scrollback();
         assert!(back <= scrollback, "{back} rows back");
@@ -845,11 +931,25 @@ impl Screen {
         let row_count = usize::from(rows);
         let top = scrollback - back;
         let scrollback_count = back.min(row_count);
-        let reusable = cached.filter(|cache| cache.view.size() == self.size);
+        let scrollback_rows =
+            NonZeroUsize::new(scrollback_count).expect("a scrolled view shows scrollback");
+        let reusable = cached.filter(|cache| {
+            cache.screen_id == self.id
+                && cache.generation == self.scrollback_generation
+                && cache.view.size() == self.size
+        });
         if let Some(cache) = reusable {
             assert!(
-                cache.anchor.scrollback_rows <= cache.view.lines().len(),
+                cache.anchor.scrollback_rows.get() <= cache.view.lines().len(),
                 "cached scrollback rows exceed view height"
+            );
+            assert!(
+                cache
+                    .anchor
+                    .top
+                    .checked_add(cache.anchor.scrollback_rows.get())
+                    .is_some_and(|end| end <= scrollback),
+                "cached scrollback anchor exceeds scrollback"
             );
         }
         let mut lines = Vec::with_capacity(row_count);
@@ -858,7 +958,7 @@ impl Screen {
             let screen_y = top + view_y;
             let reused = reusable.and_then(|cache| {
                 let offset = screen_y.checked_sub(cache.anchor.top)?;
-                (offset < cache.anchor.scrollback_rows).then(|| &cache.view.lines()[offset])
+                (offset < cache.anchor.scrollback_rows.get()).then(|| &cache.view.lines()[offset])
             });
             if let Some(line) = reused {
                 lines.push(line.clone());
@@ -888,15 +988,24 @@ impl Screen {
             None
         };
         assert_eq!(lines.len(), row_count);
-        Ok(View {
-            size: self.size,
-            lines,
-            cursor,
+        Ok(ScrolledView {
+            view: View {
+                size: self.size,
+                lines,
+                cursor,
+            },
+            screen_id: self.id,
+            generation: self.scrollback_generation,
+            anchor: ScrolledAnchor {
+                top,
+                scrollback_rows,
+            },
         })
     }
 
     #[cfg(any(test, feature = "screen-fuzz"))]
     fn whole(&mut self) -> Result<View, Error> {
+        self.kept = None;
         let terminal = self.answering.terminal();
         let (columns, rows) = self.size.get();
         let (column_count, row_count) = (usize::from(columns), usize::from(rows));
@@ -1066,13 +1175,14 @@ fn shown_only<'t, 'alloc, 'cb>(
 
 struct ScrollbackEnd {
     screen: libghostty_vt::screen::Screen,
+    rows_before: usize,
     last: Option<TrackedGridRef>,
 }
 
 impl ScrollbackEnd {
     fn of(terminal: &Terminal<'_, '_>) -> Result<ScrollbackEnd, Error> {
-        let rows = terminal.scrollback_rows()?;
-        let last = match rows.checked_sub(1) {
+        let rows_before = terminal.scrollback_rows()?;
+        let last = match rows_before.checked_sub(1) {
             Some(index) => {
                 let y = u32::try_from(index).expect("a scrollback row fits a screen coordinate");
                 Some(terminal.track_grid_ref(Point::Screen(Coordinate { x: 0, y }))?)
@@ -1081,23 +1191,28 @@ impl ScrollbackEnd {
         };
         Ok(ScrollbackEnd {
             screen: terminal.active_screen()?,
+            rows_before,
             last,
         })
     }
 
-    fn pushed(&self, terminal: &Terminal<'_, '_>) -> Result<Pushed, Error> {
+    fn pushed(&self, terminal: &Terminal<'_, '_>) -> Result<(Pushed, bool), Error> {
         if terminal.active_screen()? != self.screen {
-            return Ok(Pushed::Lost);
+            return Ok((Pushed::Lost, false));
         }
         let rows = terminal.scrollback_rows()?;
         let Some(last) = &self.last else {
-            return Ok(Pushed::Rows(rows));
+            return Ok((Pushed::Rows(rows), false));
         };
         let Some(at) = last.point(Space::Screen)? else {
-            return Ok(Pushed::Lost);
+            return Ok((Pushed::Lost, false));
         };
         let kept = usize::try_from(at.y).expect("a screen coordinate fits a usize") + 1;
-        Ok(rows.checked_sub(kept).map_or(Pushed::Lost, Pushed::Rows))
+        let evicted = kept != self.rows_before;
+        Ok(match rows.checked_sub(kept) {
+            Some(pushed) => (Pushed::Rows(pushed), evicted),
+            None => (Pushed::Lost, false),
+        })
     }
 }
 
@@ -2670,30 +2785,72 @@ mod tests {
         let scrollback = screen.scrollback();
         assert!(scrollback >= 4);
 
-        let mut prev_view = screen.scrolled(2).unwrap();
-        assert_eq!(prev_view, viewport_scrolled_reference(&mut reference, 2));
+        let mut prev = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(prev.view(), &viewport_scrolled_reference(&mut reference, 2));
         assert_eq!(
-            prev_view.cursor().map(|cursor| (cursor.row, cursor.column)),
+            prev.view()
+                .cursor()
+                .map(|cursor| (cursor.row, cursor.column)),
             Some((3, 2))
         );
-        let mut prev_anchor = ScrolledAnchor {
-            top: scrollback - 2,
-            scrollback_rows: 2,
-        };
+        assert_eq!(prev.anchor().top(), scrollback - 2);
+        assert_eq!(prev.anchor().scrollback_rows(), 2);
 
         for next_back in [3, 4, 2, 1, 4, 3] {
-            let cache = ScrolledCache {
-                view: &prev_view,
-                anchor: prev_anchor,
-            };
-            let view = screen.scrolled_from(next_back, Some(cache)).unwrap();
+            let next = screen.scrolled_from(next_back, Some(&prev)).unwrap();
             let expected = viewport_scrolled_reference(&mut reference, next_back);
-            assert_eq!(view, expected, "mismatch at back={next_back}");
-            prev_view = view;
-            prev_anchor = ScrolledAnchor {
-                top: scrollback - next_back,
-                scrollback_rows: next_back.min(4),
-            };
+            assert_eq!(next.view(), &expected, "mismatch at back={next_back}");
+            assert_eq!(next.anchor().top(), scrollback - next_back);
+            assert_eq!(next.anchor().scrollback_rows(), next_back.min(4));
+            prev = next;
+        }
+
+        let mut other = scrolling(14, 4);
+        assert_eq!(
+            answered(&mut other, b"o0\r\no1\r\no2\r\no3\r\no4\r\no5\r\no6"),
+            b""
+        );
+        let foreign = other.scrolled_from(2, None).unwrap();
+        let ignoring_foreign = screen.scrolled_from(2, Some(&foreign)).unwrap();
+        assert_eq!(
+            ignoring_foreign.view(),
+            &viewport_scrolled_reference(&mut reference, 2)
+        );
+
+        let before_clear = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(
+            answered(
+                &mut screen,
+                b"\x1b[3Jnew0\r\nnew1\r\nnew2\r\nnew3\r\nnew4\r\nnew5"
+            ),
+            b""
+        );
+        assert_eq!(
+            answered(
+                &mut reference,
+                b"\x1b[3Jnew0\r\nnew1\r\nnew2\r\nnew3\r\nnew4\r\nnew5"
+            ),
+            b""
+        );
+        let after_clear = screen.scrolled_from(2, Some(&before_clear)).unwrap();
+        assert_eq!(
+            after_clear.view(),
+            &viewport_scrolled_reference(&mut reference, 2)
+        );
+
+        let before_roundtrip_resize = screen.scrolled_from(2, None).unwrap();
+        let _ = screen.resize(size(6, 4)).unwrap();
+        let _ = screen.resize(size(14, 4)).unwrap();
+        let _ = reference.resize(size(6, 4)).unwrap();
+        let _ = reference.resize(size(14, 4)).unwrap();
+        if screen.scrollback() >= 2 {
+            let after_roundtrip_resize = screen
+                .scrolled_from(2, Some(&before_roundtrip_resize))
+                .unwrap();
+            assert_eq!(
+                after_roundtrip_resize.view(),
+                &viewport_scrolled_reference(&mut reference, 2)
+            );
         }
 
         assert_eq!(answered(&mut screen, b"\x1b[4;1Htail"), b"");
@@ -2704,6 +2861,12 @@ mod tests {
 
         let mut capped = Screen::new(size(200, 4), 1).unwrap();
         let mut capped_ref = Screen::new(size(200, 4), 1).unwrap();
+        for index in 0..8 {
+            let line = format!("warm-{index:02}\r\n");
+            let _ = capped.write(line.as_bytes()).unwrap();
+            let _ = capped_ref.write(line.as_bytes()).unwrap();
+        }
+        let stale_before_eviction = capped.scrolled_from(3, None).unwrap();
         let mut saw_eviction = false;
         for chunk in 0..200 {
             let mut batch = String::new();
@@ -2715,13 +2878,10 @@ mod tests {
                     (index % 200) + 16
                 );
             }
-            let before = capped.scrollback();
             let written = capped.write(batch.as_bytes()).unwrap();
             let _ = capped_ref.write(batch.as_bytes()).unwrap();
-            let after = capped.scrollback();
-            if let Pushed::Rows(pushed) = written.pushed
-                && before + pushed != after
-            {
+            if written.evicted {
+                assert!(written.scrollback_invalidated());
                 saw_eviction = true;
                 break;
             }
@@ -2730,11 +2890,36 @@ mod tests {
         let cap_scrollback = capped.scrollback();
         for back in [1, 3, 4, cap_scrollback.min(8)] {
             assert_eq!(
-                capped.scrolled(back).unwrap(),
-                viewport_scrolled_reference(&mut capped_ref, back),
+                capped
+                    .scrolled_from(back, Some(&stale_before_eviction))
+                    .unwrap()
+                    .view(),
+                &viewport_scrolled_reference(&mut capped_ref, back),
                 "post-eviction mismatch at back={back}"
             );
         }
+    }
+
+    #[test]
+    fn whole_invalidates_kept_before_subsequent_partial_overlap_scrolled_reads() {
+        let mut screen = scrolling(12, 4);
+        assert_eq!(
+            answered(&mut screen, b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5"),
+            b""
+        );
+        let first = screen.scrolled(2).unwrap();
+        assert_eq!(glyphs(&first.lines()[2])[..2], [narrow("r"), narrow("2")]);
+
+        assert_eq!(answered(&mut screen, b"\x1b[1;1HEDIT"), b"");
+        let whole = screen.whole().unwrap();
+        assert_eq!(
+            glyphs(&whole.lines()[0])[..4],
+            [narrow("E"), narrow("D"), narrow("I"), narrow("T")]
+        );
+
+        let second = screen.scrolled(2).unwrap();
+        assert_eq!(second.lines()[2], whole.lines()[0]);
+        assert_eq!(second.lines()[3], whole.lines()[1]);
     }
 
     #[test]
