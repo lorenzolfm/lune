@@ -178,11 +178,10 @@ mod tests {
         let inside = Within::Worktree(project(1), worktree(2));
 
         assert!(within(scratch.path()).toggle(&Machine::Local, inside).muted);
-        let Event::Mutes(update) = eventually("a mute made elsewhere", || heard.try_recv().ok())
-        else {
-            panic!("expected Event::Mutes");
-        };
-        assert!(here.apply(update));
+        eventually("a mute made elsewhere", || match heard.try_recv().ok()? {
+            Event::Mutes(update) => here.apply(update).then_some(()),
+            _ => panic!("expected Event::Mutes"),
+        });
         assert_eq!(here.silencing(&Machine::Local, inside), Some(inside));
         let next = within(scratch.path());
         assert_eq!(next.silencing(&Machine::Local, inside), Some(inside));

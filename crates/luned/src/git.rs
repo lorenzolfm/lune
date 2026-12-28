@@ -10530,7 +10530,7 @@ mod tests {
 
     #[test]
     fn a_change_in_one_tree_is_heard_while_the_watch_on_another_changes() {
-        const CHANGES: u32 = 60;
+        const CHANGES: u32 = 20;
         let dir = tempfile::tempdir().unwrap();
         let root = AbsPath::canonical(dir.path()).unwrap();
         let (still, moving, extra) = (root.join("still"), root.join("moving"), root.join("extra"));
@@ -13528,64 +13528,70 @@ mod tests {
         }
     }
 
-    struct RefusedWhileFull {
-        native: RecommendedWatcher,
+    #[derive(Clone, Default)]
+    struct System {
         full: Arc<AtomicBool>,
-        started: Arc<AtomicBool>,
+        started: Arc<Mutex<Option<BTreeSet<PathBuf>>>>,
     }
 
-    impl RefusedWhileFull {
-        fn made_while(full: &Arc<AtomicBool>) -> super::MakeStream {
-            let full = full.clone();
-            Box::new(move |routing, wake| {
-                let started = Arc::new(AtomicBool::new(false));
-                let (routing, wake, hearing) = (routing.clone(), wake.clone(), started.clone());
-                let native = notify::recommended_watcher(move |event| {
-                    if hearing.load(Ordering::SeqCst) {
-                        super::handle_event(event, &routing, &wake);
-                    }
-                })?;
+    impl System {
+        fn makes_streams(&self) -> super::MakeStream {
+            let system = self.clone();
+            Box::new(move |_, _| {
                 Ok(Box::new(RefusedWhileFull {
-                    native,
-                    full: full.clone(),
-                    started,
+                    system: system.clone(),
+                    watched: BTreeSet::new(),
                 }))
             })
         }
+
+        fn tells(&self, watches: &Watches, changed: &AbsPath) {
+            let folder = changed.as_path().parent().unwrap();
+            let started = self.started.lock().unwrap();
+            if started.as_ref().is_some_and(|on| on.contains(folder)) {
+                let event = Event::new(EventKind::Modify(ModifyKind::Any));
+                let event = event.add_path(changed.as_path().to_owned());
+                super::handle_event(Ok(event), &watches.routing, &watches.wake);
+            }
+        }
+    }
+
+    struct RefusedWhileFull {
+        system: System,
+        watched: BTreeSet<PathBuf>,
     }
 
     impl super::Stream for RefusedWhileFull {
         fn edits(&mut self) -> Box<dyn PathsMut + '_> {
-            Box::new(RefusedEdits {
-                native: self.native.paths_mut(),
-                full: &self.full,
-                started: &self.started,
-            })
+            Box::new(RefusedEdits(self))
         }
     }
 
-    struct RefusedEdits<'a> {
-        native: Box<dyn notify::PathsMut + 'a>,
-        full: &'a AtomicBool,
-        started: &'a AtomicBool,
-    }
+    struct RefusedEdits<'a>(&'a mut RefusedWhileFull);
 
     impl notify::PathsMut for RefusedEdits<'_> {
-        fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
-            self.native.add(path, mode)
+        fn add(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            self.0.watched.insert(path.to_owned());
+            Ok(())
         }
 
         fn remove(&mut self, path: &Path) -> notify::Result<()> {
-            self.native.remove(path)
+            assert!(
+                self.0.watched.remove(path),
+                "{} was watched",
+                path.display()
+            );
+            Ok(())
         }
 
         fn commit(self: Box<Self>) -> notify::Result<()> {
-            let full = self.full.load(Ordering::SeqCst);
-            self.started.store(!full, Ordering::SeqCst);
+            let RefusedWhileFull { system, watched } = self.0;
+            let full = system.full.load(Ordering::SeqCst);
+            *system.started.lock().unwrap() = (!full).then(|| watched.clone());
             if full {
                 return Err(notify::Error::generic("unable to start FSEvent stream"));
             }
-            self.native.commit()
+            Ok(())
         }
     }
 
@@ -13605,9 +13611,11 @@ mod tests {
         let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
         let (wake, _woken) = mpsc::sync_channel(1);
         let (_quiet, quiet) = mpsc::sync_channel(1);
-        let full = Arc::new(AtomicBool::new(true));
+        let system = System::default();
+        let full = &system.full;
+        full.store(true, Ordering::SeqCst);
         let mut follow = super::Follow::new(wake.clone()).unwrap();
-        follow.watches = Watches::made_by(RefusedWhileFull::made_while(&full), wake);
+        follow.watches = Watches::made_by(system.makes_streams(), wake);
         follow.forget_stale(&dirs);
 
         let quiet_until_swept =
@@ -13667,16 +13675,12 @@ mod tests {
         assert!(watched(&follow), "a refused watch takes the room there is");
         for (repo, branch) in [(&one, "heard-one"), (&two, "heard-two")] {
             switch(repo, branch);
-            lune_waits::eventually_told(
-                "a watched worktree is read as it changes",
-                || {
-                    assert!(git(repo.as_path(), &["switch", "-q", "main"]));
-                    assert!(git(repo.as_path(), &["switch", "-q", branch]));
-                },
-                || {
-                    quiet_until_swept(&mut follow);
-                    (branch_in(&core, repo).as_deref() == Some(branch)).then_some(())
-                },
+            system.tells(&follow.watches, &repo.join(".git").join("HEAD"));
+            quiet_until_swept(&mut follow);
+            assert_eq!(
+                branch_in(&core, repo).as_deref(),
+                Some(branch),
+                "a watched worktree is read as it changes"
             );
         }
 

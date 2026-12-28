@@ -379,6 +379,7 @@ fn claude_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
            setInterval(() => {{}}, 1000);\n\
          }}\n",
         node = node.display(),
@@ -518,6 +519,7 @@ fn pi_auto_sleeps_when_out_of_view_and_wakes_with_session_flags() {
          }};\n\
          handlers.get('session_start')?.({{ reason: 'startup' }}, ctx);\n\
          handlers.get('agent_end')?.({{}}, ctx);\n\
+         process.stdout.write('ready\\n');\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
         resumed = resumed_args.display(),
@@ -598,6 +600,7 @@ fn agy_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
            }});\n\
            execFileSync('{hook}', [], {{ input: payload }});\n\
          }}\n\
+         process.stdout.write('ready\\n');\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
         resumed = resumed_args.display(),
@@ -846,6 +849,7 @@ fn manual_sleep_persists_across_daemon_restart_and_wakes_on_command() {
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
          }}\n\
+         process.stdout.write('ready\\n');\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
         resumed = resumed_args.display(),

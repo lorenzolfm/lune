@@ -635,7 +635,7 @@ pub(crate) fn make_again(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use std::future::Future as _;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::task::{Context, Waker};
 
     use lune_waits::{OUTLASTING, eventually, eventually_told, goes_quiet, never};
@@ -851,7 +851,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let dir = told_folder(root.path());
-        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
         let pid = child.id();
         let reads = Arc::new(AtomicUsize::new(0));
         let path = dir.clone();

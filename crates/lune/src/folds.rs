@@ -120,7 +120,7 @@ mod tests {
     use std::fs;
 
     use lune_domain::projects::{ProjectId, WorktreeId};
-    use lune_waits::{eventually, goes_quiet, never};
+    use lune_waits::{eventually, goes_quiet};
     use luned::Destination;
 
     use super::*;
@@ -261,29 +261,23 @@ mod tests {
         let mut here = within(scratch.path());
         let (events, heard) = crate::host::events();
         let _watcher = watch(&here, events.to_loop()).unwrap();
-        let settles = || goes_quiet("the watch goes quiet", || heard.try_recv().ok());
-        settles();
-        here.reload();
-        never("a reload here is heard as a change", || {
-            heard.try_recv().ok().map(drop)
+        goes_quiet("the watch hears no reload here as a change", || {
+            here.reload();
+            heard.try_recv().ok()
         });
 
+        let applied = |here: &mut Folds| match heard.try_recv().ok()? {
+            Event::Folds(update) => here.apply(update).then_some(()),
+            _ => panic!("expected Event::Folds"),
+        };
         within(scratch.path()).set(project(1), true);
-        let Event::Folds(update) = eventually("a fold made elsewhere", || heard.try_recv().ok())
-        else {
-            panic!("expected Event::Folds");
-        };
-        assert!(here.apply(update) && here.contains(project(1)));
-        settles();
+        eventually("a fold made elsewhere", || applied(&mut here));
+        assert!(here.contains(project(1)));
         let vps = Machine::Remote("vps".parse().unwrap());
-        within(scratch.path()).set(Fold::Worktree(&vps, WorktreeId::of(2).unwrap()), true);
-        let Event::Folds(far) =
-            eventually("a fold made on another machine", || heard.try_recv().ok())
-        else {
-            panic!("expected Event::Folds");
-        };
-        let two = WorktreeId::of(2).unwrap();
-        assert!(here.apply(far) && here.contains(Fold::Worktree(&vps, two)));
+        let far = Fold::Worktree(&vps, WorktreeId::of(2).unwrap());
+        within(scratch.path()).set(far, true);
+        eventually("a fold made on another machine", || applied(&mut here));
+        assert!(here.contains(far));
     }
 
     #[test]
