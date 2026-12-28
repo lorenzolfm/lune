@@ -6006,9 +6006,8 @@ impl Runner {
                     ActionKind::ListInboxEnded,
                     |on, ended| Event::InboxEnded { on, ended },
                     move |luned, on| {
-                        let kinds = vec![crate::inbox::ENDED_KIND.to_owned()];
                         let response =
-                            Luned::at(luned, on, reach::ANSWER)?.journal(since, kinds)?;
+                            Luned::at(luned, on, reach::ANSWER)?.journal(since, Vec::new())?;
                         Ok(crate::inbox::ended_of_api(&response, wall))
                     },
                 );

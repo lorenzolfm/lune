@@ -297,12 +297,20 @@ pub(crate) const REVIEWS_SECTION_KEYS: [(Label, &str); 2] = [
     ),
 ];
 
-pub(crate) const INBOX_SECTION_KEYS: [(Label, &str); 2] = [
+pub(crate) const INBOX_SECTION_KEYS: [(Label, &str); 4] = [
     (
         Label::char(crate::inbox::RESOLVE_NEED),
         "Mark need done (Inbox)",
     ),
     (Label::char(crate::inbox::REFRESH), "Refresh feed (Inbox)"),
+    (
+        Label::char(crate::inbox::TOGGLE_ACTIVITY),
+        "Toggle Activity feed (Inbox)",
+    ),
+    (
+        Label::char(crate::inbox::CYCLE_FILTER),
+        "Cycle Activity filter (Inbox)",
+    ),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -1102,6 +1110,8 @@ impl BareKey {
                 && character != HIDE_REVIEW
                 && character != TOGGLE_HIDDEN_REVIEWS
                 && character != crate::inbox::REFRESH
+                && character != crate::inbox::TOGGLE_ACTIVITY
+                && character != crate::inbox::CYCLE_FILTER
             {
                 return None;
             }
