@@ -61,6 +61,13 @@ struct AskPlace: Identifiable, Hashable {
         case .folder(let path): "Claude answers in \(path)"
         }
     }
+
+    func openConversation(in luned: Luned, activeMachine: String?) throws -> Conversation {
+        switch target {
+        case .talk: try luned.talk(on: activeMachine)
+        case .folder(let cwd): try luned.converse(on: machine, in: cwd)
+        }
+    }
 }
 
 enum Opening {
@@ -104,25 +111,6 @@ enum BriefStatus: Equatable {
     var isPreparing: Bool {
         if case .preparing = self { return true }
         return false
-    }
-
-    var failure: String? {
-        if case .failed(_, let message, _) = self { message } else { nil }
-    }
-
-    var settledSpoken: SettledSpoken? {
-        switch self {
-        case .empty:
-            nil
-        case .loading:
-            SettledSpoken(Spoken("Loading brief…", .low), settles: AnnouncementBus.busySettle)
-        case .preparing:
-            SettledSpoken(Spoken("Preparing brief…", .low), settles: AnnouncementBus.busySettle)
-        case .ready:
-            SettledSpoken(Spoken("Brief ready"))
-        case .failed(_, let message, _):
-            SettledSpoken(Spoken.error(message))
-        }
     }
 
     var isEmpty: Bool {
