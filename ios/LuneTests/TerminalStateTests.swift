@@ -150,4 +150,89 @@ struct TerminalStateTests {
         #expect(viewing(isActive: true, opens: 1) != viewing(isActive: true, opens: 2))
         #expect(viewing(isActive: false, opens: 1) == viewing(isActive: false, opens: 2))
     }
+
+    @Test func applyingUnscrolledDeltaReplacesOnlyChangedRows() {
+        var grid = gridWithRows(["a", "b", "c", "d"])
+        let cursor = TerminalCursor(row: 1, column: 2, shape: .block)
+        grid.apply(
+            GridDelta(
+                scroll: nil,
+                rows: [ChangedRow(index: 1, row: Row(runs: [], text: "B"))],
+                cursor: cursor,
+                scrolledBack: 1,
+                scrollback: 10))
+        #expect(grid.rows.map(\.text) == ["a", "B", "c", "d"])
+        #expect(grid.cursor == cursor)
+        #expect(grid.scrolledBack == 1)
+        #expect(grid.scrollback == 10)
+    }
+
+    @Test func applyingUpwardScrollDeltaShiftsRowsUpAndWritesRevealedRows() {
+        var grid = gridWithRows(["a", "b", "c", "d"])
+        grid.apply(
+            GridDelta(
+                scroll: .up(rows: 1),
+                rows: [ChangedRow(index: 3, row: Row(runs: [], text: "e"))],
+                cursor: nil,
+                scrolledBack: 0,
+                scrollback: 12))
+        #expect(grid.rows.map(\.text) == ["b", "c", "d", "e"])
+        #expect(grid.scrolledBack == 0)
+        #expect(grid.scrollback == 12)
+    }
+
+    @Test func applyingDownwardScrollDeltaShiftsRowsDownAndWritesRevealedRows() {
+        var grid = gridWithRows(["b", "c", "d", "e"])
+        grid.apply(
+            GridDelta(
+                scroll: .down(rows: 2),
+                rows: [
+                    ChangedRow(index: 0, row: Row(runs: [], text: "x")),
+                    ChangedRow(index: 1, row: Row(runs: [], text: "y")),
+                ],
+                cursor: nil,
+                scrolledBack: 2,
+                scrollback: 12))
+        #expect(grid.rows.map(\.text) == ["x", "y", "b", "c"])
+        #expect(grid.scrolledBack == 2)
+        #expect(grid.scrollback == 12)
+    }
+
+    @Test func applyingCoalescedScrollDeltasUpdatesSurvivingAndRevealedRows() {
+        var grid = gridWithRows(["a", "b", "c", "d"])
+        grid.apply(
+            GridDelta(
+                scroll: .up(rows: 1),
+                rows: [
+                    ChangedRow(index: 0, row: Row(runs: [], text: "B")),
+                    ChangedRow(index: 3, row: Row(runs: [], text: "e")),
+                ],
+                cursor: nil,
+                scrolledBack: 0,
+                scrollback: 20))
+        #expect(grid.rows.map(\.text) == ["B", "c", "d", "e"])
+
+        grid.apply(
+            GridDelta(
+                scroll: nil,
+                rows: [
+                    ChangedRow(index: 0, row: Row(runs: [], text: "p")),
+                    ChangedRow(index: 1, row: Row(runs: [], text: "q")),
+                ],
+                cursor: nil,
+                scrolledBack: 0,
+                scrollback: 20))
+        #expect(grid.rows.map(\.text) == ["p", "q", "d", "e"])
+    }
+}
+
+private func gridWithRows(_ texts: [String]) -> TerminalGrid {
+    TerminalGrid(
+        width: 80,
+        rows: texts.map { Row(runs: [], text: $0) },
+        cursor: nil,
+        scrolledBack: 0,
+        scrollback: 0,
+        foreground: Rgb(red: 255, green: 255, blue: 255),
+        background: Rgb(red: 0, green: 0, blue: 0))
 }
