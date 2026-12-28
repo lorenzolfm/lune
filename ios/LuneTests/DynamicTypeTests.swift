@@ -107,4 +107,28 @@ struct DynamicTypeTests {
         #expect(wrapped.backgroundStyle == Palette.accent)
         #expect(wrapped.hasSelectedBorder)
     }
+
+    @Test func worktreeHeaderReflowsAtAccessibilityDynamicType() {
+        let worktree = sampleWorktree(id: 1, name: "feature-adaptive-header")
+        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let header = WorktreeHeader(
+            worktree: worktree,
+            ask: {},
+            busy: .updatingFlow,
+            reached: true,
+            performFlow: { _ in },
+            close: {})
+
+        let standardHost = UIHostingController(rootView: header.dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: header.dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: bounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: bounds)
+
+        #expect(standardSize.width <= bounds.width)
+        #expect(standardSize.height > 0)
+        #expect(accessibilitySize.width <= bounds.width)
+        #expect(accessibilitySize.height > standardSize.height)
+    }
 }
