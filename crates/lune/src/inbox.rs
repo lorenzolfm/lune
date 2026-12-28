@@ -308,22 +308,28 @@ impl InboxEntry {
     }
 
     fn display_preview(&self) -> Cow<'_, str> {
-        let is_error = matches!(
-            self.kind,
+        match self.kind {
             InboxKind::Waiting {
                 severity: WaitingSeverity::Error,
                 ..
+            } => {
+                if self
+                    .preview
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("error"))
+                {
+                    Cow::Borrowed(self.preview.as_str())
+                } else {
+                    Cow::Owned(format!("Error: {}", self.preview))
+                }
             }
-        );
-        if is_error
-            && !self
-                .preview
-                .get(..5)
-                .is_some_and(|head| head.eq_ignore_ascii_case("error"))
-        {
-            Cow::Owned(format!("Error: {}", self.preview))
-        } else {
-            Cow::Borrowed(self.preview.as_str())
+            InboxKind::Need { .. }
+            | InboxKind::Waiting {
+                severity: WaitingSeverity::Blocked,
+                ..
+            }
+            | InboxKind::FinishedView { .. }
+            | InboxKind::FinishedEnded { .. } => Cow::Borrowed(self.preview.as_str()),
         }
     }
 
