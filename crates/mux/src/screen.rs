@@ -6,8 +6,9 @@ mod input;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use libghostty_vt::effect::{
@@ -16,13 +17,12 @@ use libghostty_vt::effect::{
     SecondaryDeviceAttributes, TertiaryDeviceAttributes,
 };
 use libghostty_vt::fmt::{Extras, Format, Formatter};
-use libghostty_vt::grid_ref::TrackedGridRef;
+use libghostty_vt::grid_ref::{GridRef, TrackedGridRef};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point, Space};
 use libghostty_vt::render::{CellIteration, CellIterator, RowIteration, RowIterator};
 use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::selection::Selection;
-use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::Grapheme;
@@ -224,13 +224,81 @@ struct DrawDelta {
     rows: Vec<u16>,
 }
 
+static SCREEN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScreenId(u64);
+
+impl ScreenId {
+    fn next() -> ScreenId {
+        let id = SCREEN_ID.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(id, 0, "screen ids do not wrap around");
+        ScreenId(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollbackGeneration(u64);
+
+impl ScrollbackGeneration {
+    fn next(self) -> ScrollbackGeneration {
+        ScrollbackGeneration(
+            self.0
+                .checked_add(1)
+                .expect("a screen invalidates scrollback fewer than u64::MAX times"),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrolledAnchor {
+    top: usize,
+    scrollback_rows: NonZeroUsize,
+}
+
+impl ScrolledAnchor {
+    #[must_use]
+    pub fn top(self) -> usize {
+        self.top
+    }
+
+    #[must_use]
+    pub fn scrollback_rows(self) -> usize {
+        self.scrollback_rows.get()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrolledView {
+    view: View,
+    screen_id: ScreenId,
+    generation: ScrollbackGeneration,
+    anchor: ScrolledAnchor,
+}
+
+impl ScrolledView {
+    #[must_use]
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    #[must_use]
+    pub fn into_view(self) -> View {
+        self.view
+    }
+
+    #[must_use]
+    pub fn anchor(&self) -> ScrolledAnchor {
+        self.anchor
+    }
+}
+
 struct Kept {
     view: View,
     line_hashes: Vec<u64>,
     changed_draws: Vec<Draw>,
     draw_whole: Draw,
     draw: Draw,
-    reread: Reread,
     deltas: VecDeque<DrawDelta>,
     delta_base: Draw,
 }
@@ -243,12 +311,6 @@ impl Kept {
         }
         self.deltas.push_back(delta);
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reread {
-    DirtyRows,
-    EveryRow,
 }
 
 pub struct Drawn<'s> {
@@ -467,6 +529,14 @@ pub struct Written {
     pub copied: Option<ClipboardOp>,
     pub pushed: Pushed,
     pub resized: bool,
+    pub evicted: bool,
+}
+
+impl Written {
+    #[must_use]
+    pub fn scrollback_invalidated(&self) -> bool {
+        self.resized || self.evicted || matches!(self.pushed, Pushed::Lost)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +568,7 @@ impl Pushed {
 }
 
 pub struct Screen {
+    id: ScreenId,
     answering: Answering,
     size: Size,
     marks: Marks,
@@ -506,6 +577,7 @@ pub struct Screen {
     render: RenderState<'static>,
     kept: Option<Kept>,
     draw_last: Draw,
+    scrollback_generation: ScrollbackGeneration,
     epoch: u64,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
@@ -546,6 +618,7 @@ impl Screen {
         made?;
         assert!(answers.is_empty(), "a new screen answered {answers:?}");
         Ok(Screen {
+            id: ScreenId::next(),
             answering,
             size,
             marks: Marks::default(),
@@ -554,6 +627,7 @@ impl Screen {
             render: RenderState::new()?,
             kept: None,
             draw_last: Draw(0),
+            scrollback_generation: ScrollbackGeneration(0),
             epoch: 1,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
@@ -561,6 +635,10 @@ impl Screen {
             scratch_cells: Vec::new(),
             input: input::Encoders::new()?,
         })
+    }
+
+    fn invalidate_scrollback(&mut self) {
+        self.scrollback_generation = self.scrollback_generation.next();
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<Written, Error> {
@@ -589,27 +667,38 @@ impl Screen {
                 terminal.resize(columns, rows, 0, 0)?;
             }
             assert_eq!((terminal.cols()?, terminal.rows()?), (columns, rows));
-            let pushed = end
+            let (pushed, evicted) = end
                 .and_then(|end| end.pushed(terminal))
-                .unwrap_or(Pushed::Lost);
-            Ok((marks, resume_reports, pushed))
+                .unwrap_or((Pushed::Lost, false));
+            Ok((marks, resume_reports, pushed, evicted))
         });
         let copied = self.copied.borrow_mut().take();
         if resized_back {
             self.kept = None;
         }
-        let (marks, resume_reports, pushed) = wrote?;
+        let (marks, resume_reports, pushed, evicted) = match wrote {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                self.invalidate_scrollback();
+                return Err(error);
+            }
+        };
         if !bytes.is_empty() {
             self.epoch = self.epoch.wrapping_add(1);
         }
-        Ok(Written {
+        let written = Written {
             answers,
             marks,
             resume_reports,
             copied,
             pushed,
             resized: resized_back,
-        })
+            evicted,
+        };
+        if written.scrollback_invalidated() {
+            self.invalidate_scrollback();
+        }
+        Ok(written)
     }
 
     #[must_use]
@@ -629,6 +718,7 @@ impl Screen {
     pub fn resize(&mut self, size: Size) -> Result<Answers, Error> {
         let (columns, rows) = size.get();
         self.kept = None;
+        self.invalidate_scrollback();
         let (resized, answers) = self
             .answering
             .drive(|terminal| terminal.resize(columns, rows, 0, 0));
@@ -737,16 +827,8 @@ impl Screen {
             kept.view.cursor = cursor;
             let mut updates: Vec<(usize, Line)> = Vec::new();
             let mut y_min = 0;
-            loop {
-                let next = match kept.reread {
-                    Reread::EveryRow => iteration.next().map(|row| (y_min, row)),
-                    Reread::DirtyRows => {
-                        iteration.next_dirty().map(|(y, row)| (usize::from(y), row))
-                    }
-                };
-                let Some((y, row)) = next else {
-                    break;
-                };
+            while let Some((y, row)) = iteration.next_dirty().map(|(y, row)| (usize::from(y), row))
+            {
                 assert!(y >= y_min, "rows ascend, but {y} came after {}", y_min - 1);
                 assert!(y < row_count, "row {y} of the screen's {row_count}");
                 y_min = y + 1;
@@ -765,10 +847,6 @@ impl Screen {
                     changed = true;
                 }
             }
-            if kept.reread == Reread::EveryRow {
-                assert_eq!(y_min, row_count, "a look back reads every row");
-            }
-            kept.reread = Reread::DirtyRows;
             if !updates.is_empty() {
                 let mut after_hashes = kept.line_hashes.clone();
                 let mut update_index = vec![None; row_count];
@@ -822,7 +900,6 @@ impl Screen {
                 changed_draws: vec![draw; row_count],
                 draw_whole: draw,
                 draw,
-                reread: Reread::DirtyRows,
                 deltas: VecDeque::new(),
                 delta_base: draw,
             }
@@ -839,26 +916,96 @@ impl Screen {
     }
 
     pub fn scrolled(&mut self, back: usize) -> Result<View, Error> {
+        self.scrolled_from(back, None).map(ScrolledView::into_view)
+    }
+
+    pub fn scrolled_from(
+        &mut self,
+        back: usize,
+        cached: Option<&ScrolledView>,
+    ) -> Result<ScrolledView, Error> {
         assert!(back > 0, "a view back is above the bottom");
-        assert!(back <= self.scrollback(), "{back} rows back");
-        let delta = isize::try_from(back).map_err(|_| Error::InvalidValue)?;
-        self.scroll(ScrollViewport::Delta(-delta));
-        let view = self.whole();
-        self.scroll(ScrollViewport::Bottom);
-        if let Some(kept) = &mut self.kept {
-            kept.reread = Reread::EveryRow;
+        let scrollback = self.scrollback();
+        assert!(back <= scrollback, "{back} rows back");
+        let (columns, rows) = self.size.get();
+        let row_count = usize::from(rows);
+        let top = scrollback - back;
+        let scrollback_count = back.min(row_count);
+        let scrollback_rows =
+            NonZeroUsize::new(scrollback_count).expect("a scrolled view shows scrollback");
+        let reusable = cached.filter(|cache| {
+            cache.screen_id == self.id
+                && cache.generation == self.scrollback_generation
+                && cache.view.size() == self.size
+        });
+        if let Some(cache) = reusable {
+            assert!(
+                cache.anchor.scrollback_rows.get() <= cache.view.lines().len(),
+                "cached scrollback rows exceed view height"
+            );
+            assert!(
+                cache
+                    .anchor
+                    .top
+                    .checked_add(cache.anchor.scrollback_rows.get())
+                    .is_some_and(|end| end <= scrollback),
+                "cached scrollback anchor exceeds scrollback"
+            );
         }
-        view
+        let mut lines = Vec::with_capacity(row_count);
+        let terminal = self.answering.terminal();
+        for view_y in 0..scrollback_count {
+            let screen_y = top + view_y;
+            let reused = reusable.and_then(|cache| {
+                let offset = screen_y.checked_sub(cache.anchor.top)?;
+                (offset < cache.anchor.scrollback_rows.get()).then(|| &cache.view.lines()[offset])
+            });
+            if let Some(line) = reused {
+                lines.push(line.clone());
+            } else {
+                let y = u32::try_from(screen_y).map_err(|_| Error::InvalidValue)?;
+                lines.push(read_styled_row(
+                    terminal,
+                    columns,
+                    RowPoint::Screen(y),
+                    &mut self.scratch_text,
+                )?);
+            }
+        }
+        self.scratch_text.clear();
+        let cursor = if back < row_count {
+            let drawn = self.drawn()?;
+            let active_count = row_count - back;
+            lines.extend(drawn.view().lines()[..active_count].iter().cloned());
+            drawn.view().cursor().and_then(|cursor| {
+                let shifted_row = usize::from(cursor.row).checked_add(back)?;
+                (shifted_row < row_count).then(|| Cursor {
+                    row: row_index(shifted_row),
+                    ..cursor
+                })
+            })
+        } else {
+            None
+        };
+        assert_eq!(lines.len(), row_count);
+        Ok(ScrolledView {
+            view: View {
+                size: self.size,
+                lines,
+                cursor,
+            },
+            screen_id: self.id,
+            generation: self.scrollback_generation,
+            anchor: ScrolledAnchor {
+                top,
+                scrollback_rows,
+            },
+        })
     }
 
-    fn scroll(&mut self, to: ScrollViewport) {
-        let ((), answers) = self
-            .answering
-            .drive(|terminal| terminal.scroll_viewport(to));
-        assert!(answers.is_empty(), "scrolling answered {answers:?}");
-    }
-
+    #[cfg(any(test, feature = "screen-fuzz"))]
     fn whole(&mut self) -> Result<View, Error> {
+        self.kept = None;
         let terminal = self.answering.terminal();
         let (columns, rows) = self.size.get();
         let (column_count, row_count) = (usize::from(columns), usize::from(rows));
@@ -1028,13 +1175,14 @@ fn shown_only<'t, 'alloc, 'cb>(
 
 struct ScrollbackEnd {
     screen: libghostty_vt::screen::Screen,
+    rows_before: usize,
     last: Option<TrackedGridRef>,
 }
 
 impl ScrollbackEnd {
     fn of(terminal: &Terminal<'_, '_>) -> Result<ScrollbackEnd, Error> {
-        let rows = terminal.scrollback_rows()?;
-        let last = match rows.checked_sub(1) {
+        let rows_before = terminal.scrollback_rows()?;
+        let last = match rows_before.checked_sub(1) {
             Some(index) => {
                 let y = u32::try_from(index).expect("a scrollback row fits a screen coordinate");
                 Some(terminal.track_grid_ref(Point::Screen(Coordinate { x: 0, y }))?)
@@ -1043,23 +1191,28 @@ impl ScrollbackEnd {
         };
         Ok(ScrollbackEnd {
             screen: terminal.active_screen()?,
+            rows_before,
             last,
         })
     }
 
-    fn pushed(&self, terminal: &Terminal<'_, '_>) -> Result<Pushed, Error> {
+    fn pushed(&self, terminal: &Terminal<'_, '_>) -> Result<(Pushed, bool), Error> {
         if terminal.active_screen()? != self.screen {
-            return Ok(Pushed::Lost);
+            return Ok((Pushed::Lost, false));
         }
         let rows = terminal.scrollback_rows()?;
         let Some(last) = &self.last else {
-            return Ok(Pushed::Rows(rows));
+            return Ok((Pushed::Rows(rows), false));
         };
         let Some(at) = last.point(Space::Screen)? else {
-            return Ok(Pushed::Lost);
+            return Ok((Pushed::Lost, false));
         };
         let kept = usize::try_from(at.y).expect("a screen coordinate fits a usize") + 1;
-        Ok(rows.checked_sub(kept).map_or(Pushed::Lost, Pushed::Rows))
+        let evicted = kept != self.rows_before;
+        Ok(match rows.checked_sub(kept) {
+            Some(pushed) => (Pushed::Rows(pushed), evicted),
+            None => (Pushed::Lost, false),
+        })
     }
 }
 
@@ -1125,9 +1278,7 @@ enum CellGlyph {
     TwoBlanks,
 }
 
-fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
-    let raw = cell.raw_cell()?;
-    let mut style = cell.style()?;
+fn cell_bg_style(raw: libghostty_vt::screen::Cell, mut style: Style) -> Result<Style, Error> {
     match raw.content_tag()? {
         CellContentTag::BgColorPalette => {
             style.bg_color = StyleColor::Palette(raw.bg_color_palette()?);
@@ -1136,6 +1287,17 @@ fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
         CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
     }
     Ok(style)
+}
+
+fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
+    cell_bg_style(cell.raw_cell()?, cell.style()?)
+}
+
+fn grid_ref_style(
+    grid_ref: &GridRef<'_>,
+    raw: libghostty_vt::screen::Cell,
+) -> Result<Style, Error> {
+    cell_bg_style(raw, grid_ref.style()?)
 }
 
 fn classify_cell(
@@ -1229,7 +1391,33 @@ impl RowPoint {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RowStyle {
+    Plain,
+    Styled,
+}
+
 fn read_row(terminal: &Terminal<'_, '_>, columns: u16, row: RowPoint) -> Result<Line, Error> {
+    let mut text = String::new();
+    read_row_with_style(terminal, columns, row, RowStyle::Plain, &mut text)
+}
+
+fn read_styled_row(
+    terminal: &Terminal<'_, '_>,
+    columns: u16,
+    row: RowPoint,
+    text: &mut String,
+) -> Result<Line, Error> {
+    read_row_with_style(terminal, columns, row, RowStyle::Styled, text)
+}
+
+fn read_row_with_style(
+    terminal: &Terminal<'_, '_>,
+    columns: u16,
+    row: RowPoint,
+    row_style: RowStyle,
+    text: &mut String,
+) -> Result<Line, Error> {
     assert!(columns > 0);
     assert!(columns <= crate::asked::SIDE_MAX);
     let column_count = usize::from(columns);
@@ -1239,13 +1427,13 @@ fn read_row(terminal: &Terminal<'_, '_>, columns: u16, row: RowPoint) -> Result<
     let mut padded = false;
     let mut wraps = false;
     let mut stack_buffer = ['\0'; 16];
-    let mut text = String::new();
     for x in 0..columns {
         let grid_ref = terminal.grid_ref(row.at(x))?;
         if x == 0 {
             wraps = grid_ref.row()?.is_wrapped()?;
         }
-        let wide = grid_ref.cell()?.wide()?;
+        let raw = grid_ref.cell()?;
+        let wide = raw.wide()?;
         text.clear();
         match grid_ref.graphemes(&mut stack_buffer) {
             Ok(0) => {}
@@ -1260,23 +1448,30 @@ fn read_row(terminal: &Terminal<'_, '_>, columns: u16, row: RowPoint) -> Result<
             }
             Err(error) => return Err(error),
         }
-        let glyph = classify_cell(wide, &text, visited, column_count, spacer_owed);
+        let glyph = classify_cell(wide, text, visited, column_count, spacer_owed);
         spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
             CellGlyph::Padding => padded = true,
-            CellGlyph::One(glyph) => kept.push(Cell {
-                glyph,
-                style: Style::default(),
-            }),
+            CellGlyph::One(glyph) => {
+                let style = match row_style {
+                    RowStyle::Plain => Style::default(),
+                    RowStyle::Styled => grid_ref_style(&grid_ref, raw)?,
+                };
+                kept.push(Cell { glyph, style });
+            }
             CellGlyph::TwoBlanks => {
+                let style = match row_style {
+                    RowStyle::Plain => Style::default(),
+                    RowStyle::Styled => grid_ref_style(&grid_ref, raw)?,
+                };
                 kept.push(Cell {
                     glyph: Glyph::Blank,
-                    style: Style::default(),
+                    style,
                 });
                 kept.push(Cell {
                     glyph: Glyph::Blank,
-                    style: Style::default(),
+                    style,
                 });
             }
         }
@@ -2550,5 +2745,211 @@ mod tests {
             at_back_6.since_changed(&at_back_4),
             Since::Changed(_)
         ));
+    }
+
+    fn viewport_scrolled_reference(screen: &mut Screen, back: usize) -> View {
+        let delta = isize::try_from(back).unwrap();
+        let ((), answers) = screen.answering.drive(|terminal| {
+            terminal.scroll_viewport(libghostty_vt::terminal::ScrollViewport::Delta(-delta));
+        });
+        assert!(answers.is_empty());
+        let view = screen.whole().unwrap();
+        let ((), answers) = screen.answering.drive(|terminal| {
+            terminal.scroll_viewport(libghostty_vt::terminal::ScrollViewport::Bottom);
+        });
+        assert!(answers.is_empty());
+        view
+    }
+
+    #[test]
+    fn scrolled_and_scrolled_from_match_viewport_render_across_styles_overlap_deltas_and_eviction()
+    {
+        use std::fmt::Write as _;
+        let mut screen = scrolling(14, 4);
+        let mut reference = scrolling(14, 4);
+        let long_cluster = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let payload = format!(
+            "\x1b[1;3;4;31;44mbold\x1b[0m \x1b[48;5;200m   \x1b[0m\r\n\
+             \x1b[48;2;12;34;56m\x1b[Krgb-bg\x1b[0m\r\n\
+             \x1b[38;2;255;128;0ma b e\u{0301} 中👍🏽\x1b[0m\r\n\
+             {long_cluster} z\r\n\
+             1234567890123👍\r\n\
+             \x1b[41m\x1b[K\x1b[0m\r\n\
+             active-0\r\n\
+             active-1\x1b[2;3H"
+        );
+        assert_eq!(answered(&mut screen, payload.as_bytes()), b"");
+        assert_eq!(answered(&mut reference, payload.as_bytes()), b"");
+        let _ = screen.drawn().unwrap();
+
+        let scrollback = screen.scrollback();
+        assert!(scrollback >= 4);
+
+        let mut prev = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(prev.view(), &viewport_scrolled_reference(&mut reference, 2));
+        assert_eq!(
+            prev.view()
+                .cursor()
+                .map(|cursor| (cursor.row, cursor.column)),
+            Some((3, 2))
+        );
+        assert_eq!(prev.anchor().top(), scrollback - 2);
+        assert_eq!(prev.anchor().scrollback_rows(), 2);
+
+        for next_back in [3, 4, 2, 1, 4, 3] {
+            let next = screen.scrolled_from(next_back, Some(&prev)).unwrap();
+            let expected = viewport_scrolled_reference(&mut reference, next_back);
+            assert_eq!(next.view(), &expected, "mismatch at back={next_back}");
+            assert_eq!(next.anchor().top(), scrollback - next_back);
+            assert_eq!(next.anchor().scrollback_rows(), next_back.min(4));
+            prev = next;
+        }
+
+        let mut other = scrolling(14, 4);
+        assert_eq!(
+            answered(&mut other, b"o0\r\no1\r\no2\r\no3\r\no4\r\no5\r\no6"),
+            b""
+        );
+        let foreign = other.scrolled_from(2, None).unwrap();
+        let ignoring_foreign = screen.scrolled_from(2, Some(&foreign)).unwrap();
+        assert_eq!(
+            ignoring_foreign.view(),
+            &viewport_scrolled_reference(&mut reference, 2)
+        );
+
+        let before_clear = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(
+            answered(
+                &mut screen,
+                b"\x1b[3Jnew0\r\nnew1\r\nnew2\r\nnew3\r\nnew4\r\nnew5"
+            ),
+            b""
+        );
+        assert_eq!(
+            answered(
+                &mut reference,
+                b"\x1b[3Jnew0\r\nnew1\r\nnew2\r\nnew3\r\nnew4\r\nnew5"
+            ),
+            b""
+        );
+        let after_clear = screen.scrolled_from(2, Some(&before_clear)).unwrap();
+        assert_eq!(
+            after_clear.view(),
+            &viewport_scrolled_reference(&mut reference, 2)
+        );
+
+        let before_roundtrip_resize = screen.scrolled_from(2, None).unwrap();
+        let _ = screen.resize(size(6, 4)).unwrap();
+        let _ = screen.resize(size(14, 4)).unwrap();
+        let _ = reference.resize(size(6, 4)).unwrap();
+        let _ = reference.resize(size(14, 4)).unwrap();
+        if screen.scrollback() >= 2 {
+            let after_roundtrip_resize = screen
+                .scrolled_from(2, Some(&before_roundtrip_resize))
+                .unwrap();
+            assert_eq!(
+                after_roundtrip_resize.view(),
+                &viewport_scrolled_reference(&mut reference, 2)
+            );
+        }
+
+        assert_eq!(answered(&mut screen, b"\x1b[4;1Htail"), b"");
+        assert_eq!(answered(&mut reference, b"\x1b[4;1Htail"), b"");
+        let clipped = screen.scrolled(1).unwrap();
+        assert_eq!(clipped, viewport_scrolled_reference(&mut reference, 1));
+        assert_eq!(clipped.cursor(), None);
+
+        let mut capped = Screen::new(size(200, 4), 1).unwrap();
+        let mut capped_ref = Screen::new(size(200, 4), 1).unwrap();
+        for index in 0..8 {
+            let line = format!("warm-{index:02}\r\n");
+            let _ = capped.write(line.as_bytes()).unwrap();
+            let _ = capped_ref.write(line.as_bytes()).unwrap();
+        }
+        let stale_before_eviction = capped.scrolled_from(3, None).unwrap();
+        let mut saw_eviction = false;
+        for chunk in 0..200 {
+            let mut batch = String::new();
+            for line in 0..32 {
+                let index = chunk * 32 + line;
+                let _ = write!(
+                    batch,
+                    "\x1b[38;5;{}mcap-{index:04}\x1b[0m\r\n",
+                    (index % 200) + 16
+                );
+            }
+            let written = capped.write(batch.as_bytes()).unwrap();
+            let _ = capped_ref.write(batch.as_bytes()).unwrap();
+            if written.evicted {
+                assert!(written.scrollback_invalidated());
+                saw_eviction = true;
+                break;
+            }
+        }
+        assert!(saw_eviction, "expected small scrollback cap to evict rows");
+        let cap_scrollback = capped.scrollback();
+        for back in [1, 3, 4, cap_scrollback.min(8)] {
+            assert_eq!(
+                capped
+                    .scrolled_from(back, Some(&stale_before_eviction))
+                    .unwrap()
+                    .view(),
+                &viewport_scrolled_reference(&mut capped_ref, back),
+                "post-eviction mismatch at back={back}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_invalidates_kept_before_subsequent_partial_overlap_scrolled_reads() {
+        let mut screen = scrolling(12, 4);
+        assert_eq!(
+            answered(&mut screen, b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5"),
+            b""
+        );
+        let first = screen.scrolled(2).unwrap();
+        assert_eq!(glyphs(&first.lines()[2])[..2], [narrow("r"), narrow("2")]);
+
+        assert_eq!(answered(&mut screen, b"\x1b[1;1HEDIT"), b"");
+        let whole = screen.whole().unwrap();
+        assert_eq!(
+            glyphs(&whole.lines()[0])[..4],
+            [narrow("E"), narrow("D"), narrow("I"), narrow("T")]
+        );
+
+        let second = screen.scrolled(2).unwrap();
+        assert_eq!(second.lines()[2], whole.lines()[0]);
+        assert_eq!(second.lines()[3], whole.lines()[1]);
+    }
+
+    #[test]
+    fn scrolled_preserves_dirty_row_iteration_in_drawn() {
+        let mut screen = scrolling(20, 6);
+        for index in 0..14 {
+            let line = format!("row-{index:02}\r\n");
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+        }
+        assert_eq!(answered(&mut screen, b"\x1b[4;1H"), b"");
+        let first_draw = screen.drawn().unwrap().draw();
+
+        let _ = screen.scrolled(2).unwrap();
+        let _ = screen.scrolled(6).unwrap();
+        let snapshot = screen.render.update(screen.answering.terminal()).unwrap();
+        let mut iter = screen.rows.update(&snapshot).unwrap();
+        let dirty_after_scrolled: Vec<u16> =
+            std::iter::from_fn(|| iter.next_dirty().map(|(y, _)| y)).collect();
+        assert_eq!(dirty_after_scrolled, Vec::<u16>::new());
+        snapshot.clean().unwrap();
+
+        assert_eq!(answered(&mut screen, b"\rSECOND"), b"");
+        let _ = screen.scrolled(6).unwrap();
+        let snapshot = screen.render.update(screen.answering.terminal()).unwrap();
+        let mut iter = screen.rows.update(&snapshot).unwrap();
+        let dirty_after_one_edit: Vec<u16> =
+            std::iter::from_fn(|| iter.next_dirty().map(|(y, _)| y)).collect();
+        assert_eq!(dirty_after_one_edit, vec![3]);
+
+        let drawn = screen.drawn().unwrap();
+        assert_eq!(drawn.since(first_draw), Since::Changed(vec![3]));
     }
 }

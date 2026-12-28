@@ -4,7 +4,7 @@ mod seeded;
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::made::Made;
 
-use super::{Draw, Ending, Pushed, RowShift, Screen, Since, Size, View};
+use super::{Draw, Ending, Pushed, RowShift, Screen, ScrolledView, Since, Size, View};
 use crate::api;
 use crate::asked::{SIDE_MAX, TerminalKey};
 use crate::frame::{self, Flags, Scrollback};
@@ -509,6 +509,11 @@ struct Seen {
     frame: AssembledFrame,
 }
 
+struct ScrolledSeen {
+    scrolled: ScrolledView,
+    frame: AssembledFrame,
+}
+
 struct BottomSeen {
     draw: Draw,
     seen: Seen,
@@ -584,7 +589,7 @@ fn check_bottom_frame<'w>(
     reference: &mut Screen,
     watcher: &'w mut Option<BottomSeen>,
     lagging: Option<&mut Option<BottomSeen>>,
-    scrolled: Option<&Seen>,
+    scrolled: Option<&ScrolledSeen>,
 ) -> &'w BottomSeen {
     assert_eq!(screen.size(), reference.size());
     let expected_size = screen.size();
@@ -616,7 +621,7 @@ fn check_bottom_frame<'w>(
         check_watcher_against_drawn(key, &drawn, &whole_view, &expected_whole, flags, lagging);
     }
     if let Some(seen) = scrolled {
-        let return_since = drawn.view().since(&seen.view);
+        let return_since = drawn.view().since(seen.scrolled.view());
         let return_frame = frame::said(key, drawn.view(), &return_since, flags);
         let applied_return = apply_frame(Some(&seen.frame), &return_frame)
             .expect("returning from scrollback to bottom frame applies cleanly");
@@ -632,13 +637,17 @@ fn check_scrolled_frame(
     key: TerminalKey,
     screen: &mut Screen,
     back: usize,
-    watcher: &mut Option<Seen>,
+    watcher: &mut Option<ScrolledSeen>,
 ) -> View {
     let scrollback = screen.scrollback();
     assert!(back > 0);
     assert!(back <= scrollback);
-    let view = screen.scrolled(back).expect("screen scrolls back cleanly");
-    assert_view_lines_valid(&view, screen.size());
+    let cached = watcher.as_ref().map(|before| &before.scrolled);
+    let scrolled = screen
+        .scrolled_from(back, cached)
+        .expect("screen scrolls back cleanly");
+    let view = scrolled.view();
+    assert_view_lines_valid(view, screen.size());
     let flags = Flags {
         clusters: screen.clusters(),
         tracks: screen.tracks_mouse(),
@@ -647,10 +656,10 @@ fn check_scrolled_frame(
     };
     let (since, previous_frame) = match watcher.as_ref() {
         None => (Since::Whole, None),
-        Some(before) => (view.since(&before.view), Some(&before.frame)),
+        Some(before) => (view.since(before.scrolled.view()), Some(&before.frame)),
     };
-    let incremental = frame::said(key, &view, &since, flags);
-    let expected_wire = frame::said(key, &view, &Since::Whole, flags);
+    let incremental = frame::said(key, view, &since, flags);
+    let expected_wire = frame::said(key, view, &Since::Whole, flags);
     let expected_whole =
         apply_frame(None, &expected_wire).expect("whole scrolled frame applies cleanly");
     let applied = apply_frame(previous_frame, &incremental)
@@ -659,11 +668,12 @@ fn check_scrolled_frame(
         applied, expected_whole,
         "scrolled changed-row frame diverged from whole frame"
     );
-    *watcher = Some(Seen {
-        view: view.clone(),
+    let cloned = view.clone();
+    *watcher = Some(ScrolledSeen {
+        scrolled,
         frame: applied,
     });
-    view
+    cloned
 }
 
 fn write_both(screen: &mut Screen, reference: &mut Screen, bytes: &[u8]) {
