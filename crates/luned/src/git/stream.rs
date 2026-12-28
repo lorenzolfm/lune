@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -137,6 +137,22 @@ struct Restarts<P, S> {
     again: Duration,
 }
 
+enum Lacks {
+    Nothing,
+    Folders(Vec<PathBuf>),
+    Everything,
+}
+
+impl Lacks {
+    fn may_stand_now(&self) -> bool {
+        match self {
+            Lacks::Nothing => false,
+            Lacks::Folders(missed) => missed.iter().any(|path| path.exists()),
+            Lacks::Everything => true,
+        }
+    }
+}
+
 impl<W, P, S> Restarts<P, S>
 where
     P: FnMut(&Paths) -> notify::Result<Started<W>>,
@@ -145,41 +161,42 @@ where
     fn follow(mut self, edited: &Receiver<()>) {
         let mut paths = Paths::new();
         let mut standing = None;
-        let mut missed: Vec<(PathBuf, notify::Error)> = Vec::new();
-        let mut refused = false;
+        let mut lacks = Lacks::Nothing;
         let mut troubles = Troubles::default();
         loop {
-            let waits = refused || !missed.is_empty();
-            let edited = if waits {
-                match edited.recv_timeout(self.again) {
-                    Ok(()) => true,
-                    Err(RecvTimeoutError::Timeout) => false,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            } else {
-                match edited.recv() {
-                    Ok(()) => true,
-                    Err(RecvError) => return,
-                }
+            let woken = match lacks {
+                Lacks::Nothing => edited.recv().map_err(RecvTimeoutError::from),
+                Lacks::Folders(_) | Lacks::Everything => edited.recv_timeout(self.again),
             };
-            let edits = {
+            let tried_again = match woken {
+                Ok(()) => false,
+                Err(RecvTimeoutError::Timeout) => lacks.may_stand_now(),
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            let (latest, edits) = {
                 let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(latest) = asked.paths.take() {
-                    paths = latest;
-                }
-                asked.edits
+                (asked.paths.take(), asked.edits)
             };
-            if !edited && !refused && !missed.iter().any(|(path, _)| path.exists()) {
+            if latest.is_none() && !tried_again {
                 continue;
             }
+            paths = latest.unwrap_or(paths);
             let before = match (self.place)(&paths) {
-                Ok(placed) => {
-                    refused = false;
-                    missed = placed.missed;
-                    standing.replace(placed.watcher)
+                Ok(Started { watcher, missed }) => {
+                    for (path, error) in &missed {
+                        if !watch::missing(error) {
+                            troubles.say(watch::swept_alone(path, error));
+                        }
+                    }
+                    lacks = if missed.is_empty() {
+                        Lacks::Nothing
+                    } else {
+                        Lacks::Folders(missed.into_iter().map(|(path, _)| path).collect())
+                    };
+                    standing.replace(watcher)
                 }
                 Err(error) => {
-                    refused = true;
+                    lacks = Lacks::Everything;
                     troubles.say(format!("git is read on the sweep alone: {error}"));
                     troubles.done();
                     continue;
@@ -343,6 +360,22 @@ mod tests {
         assert_eq!(heard("the folder is back", &system.asked), [gone]);
         system.answers.send(Ok(Vec::new())).unwrap();
         let () = heard("the next stream stands", &system.stood);
+    }
+
+    #[test]
+    fn a_wake_with_nothing_edited_restarts_nothing() {
+        let (edited, heard) = mpsc::sync_channel(1);
+        edited.send(()).unwrap();
+        drop(edited);
+        let restarts = Restarts {
+            asked: Arc::default(),
+            place: |_: &Paths| -> notify::Result<Started<()>> {
+                unreachable!("no path was asked for")
+            },
+            stands: || unreachable!("no stream was started"),
+            again: OUTLASTING,
+        };
+        restarts.follow(&heard);
     }
 
     #[test]
