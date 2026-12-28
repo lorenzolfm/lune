@@ -44,6 +44,10 @@ const ADMITTED_MAX: usize = 16;
 
 const CONNECTED_MAX: usize = 16;
 
+const PAIRING_CONNECTED_MAX: usize = 4;
+
+const PAIRING_CONNECTION_MAX: Duration = Duration::from_secs(30);
+
 const PINGED_EVERY: Duration = Duration::from_secs(20);
 
 const PONGED_WITHIN: Duration = Duration::from_secs(10);
@@ -248,6 +252,11 @@ impl TailnetConnectInfo {
     }
 
     #[must_use]
+    pub const fn mode(&self) -> TailnetMode {
+        self.mode
+    }
+
+    #[must_use]
     pub const fn is_pairing_only(&self) -> bool {
         matches!(self.mode, TailnetMode::PairingOnly)
     }
@@ -304,6 +313,7 @@ struct Admission {
     pairing: Arc<PairingManager>,
     admitting: Arc<Semaphore>,
     connected: Arc<Semaphore>,
+    pairing_connected: Arc<Semaphore>,
     admitted: mpsc::Sender<io::Result<Admitted>>,
     epoch: watch::Receiver<()>,
 }
@@ -377,6 +387,7 @@ async fn admit_all(
 ) {
     let admitting = Arc::new(Semaphore::new(ADMITTING_MAX));
     let connected = Arc::new(Semaphore::new(CONNECTED_MAX));
+    let pairing_connected = Arc::new(Semaphore::new(PAIRING_CONNECTED_MAX));
     let mut listening = Listening::Not;
     let mut followed = Followed::default();
     let mut said: Option<String> = None;
@@ -395,10 +406,10 @@ async fn admit_all(
                 None
             }
             Seen::Owned { machine, host } => {
-                state.set_host(Some(host));
                 listening.stop().await;
                 match listen(&machine).await {
                     Ok(listeners) => {
+                        state.set_host(Some(host));
                         say_listening(&machine, &devices_file);
                         let (epoch, admitted_in) = watch::channel(());
                         let admission = Admission {
@@ -408,6 +419,7 @@ async fn admit_all(
                             pairing: Arc::clone(&pairing),
                             admitting: Arc::clone(&admitting),
                             connected: Arc::clone(&connected),
+                            pairing_connected: Arc::clone(&pairing_connected),
                             admitted: admitted.clone(),
                             epoch: admitted_in,
                         };
@@ -422,7 +434,10 @@ async fn admit_all(
                         };
                         None
                     }
-                    Err(why) => Some(why),
+                    Err(why) => {
+                        state.set_host(None);
+                        Some(why)
+                    }
                 }
             }
             Seen::Unowned(why) => {
@@ -505,12 +520,6 @@ async fn accept(listener: TcpListener, admission: Admission) {
                 continue;
             }
         };
-        let Ok(connection) = Arc::clone(&admission.connected).try_acquire_owned() else {
-            log::say(&format!(
-                "{peer} is turned away: {CONNECTED_MAX} devices are connected"
-            ));
-            continue;
-        };
         let Ok(lookup) = Arc::clone(&admission.admitting).try_acquire_owned() else {
             log::say(&format!(
                 "{peer} is turned away: {ADMITTING_MAX} are being looked up"
@@ -535,6 +544,32 @@ async fn accept(listener: TcpListener, admission: Admission) {
             .await
             {
                 Ok(admitted_peer) => {
+                    let connection = match admitted_peer.mode {
+                        TailnetMode::Allowed => {
+                            let Ok(permit) = Arc::clone(&admission.connected).try_acquire_owned()
+                            else {
+                                log::say(&format!(
+                                    "{peer} is turned away: {CONNECTED_MAX} devices are connected"
+                                ));
+                                drop(lookup);
+                                return;
+                            };
+                            permit
+                        }
+                        TailnetMode::PairingOnly => {
+                            let Ok(permit) =
+                                Arc::clone(&admission.pairing_connected).try_acquire_owned()
+                            else {
+                                log::say(&format!(
+                                    "{peer} is turned away: {PAIRING_CONNECTED_MAX} pairing \
+                                     devices are connected"
+                                ));
+                                drop(lookup);
+                                return;
+                            };
+                            permit
+                        }
+                    };
                     let mode_label = match admitted_peer.mode {
                         TailnetMode::Allowed => "admitted",
                         TailnetMode::PairingOnly => "admitted for pairing",
@@ -702,14 +737,29 @@ fn machine_and_host_of(body: &[u8]) -> Result<(Machine, String), String> {
     };
     let trimmed_dns = dns_name.trim().trim_end_matches('.');
     let trimmed_host = host_name.trim().trim_end_matches('.');
-    let host = if !trimmed_dns.is_empty() {
+    let host = if is_valid_tailnet_hostname(trimmed_dns) {
         trimmed_dns.to_owned()
-    } else if !trimmed_host.is_empty() {
+    } else if is_valid_tailnet_hostname(trimmed_host) {
         trimmed_host.to_owned()
     } else {
         first_address.0.to_string()
     };
     Ok((Machine { user, addresses }, host))
+}
+
+fn is_valid_tailnet_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 #[cfg(test)]
@@ -741,10 +791,37 @@ impl Admitted {
         device: DeviceId,
         name: String,
         mode: TailnetMode,
-        mut epoch: watch::Receiver<()>,
+        epoch: watch::Receiver<()>,
         connection: OwnedSemaphorePermit,
     ) -> Admitted {
-        let unlistened = async move { while epoch.changed().await.is_ok() {} };
+        let lifetime = match mode {
+            TailnetMode::Allowed => None,
+            TailnetMode::PairingOnly => Some(PAIRING_CONNECTION_MAX),
+        };
+        Self::with_lifetime(stream, device, name, mode, epoch, lifetime, connection)
+    }
+
+    fn with_lifetime(
+        stream: TcpStream,
+        device: DeviceId,
+        name: String,
+        mode: TailnetMode,
+        mut epoch: watch::Receiver<()>,
+        lifetime: Option<Duration>,
+        connection: OwnedSemaphorePermit,
+    ) -> Admitted {
+        let unlistened = async move {
+            let ended = async { while epoch.changed().await.is_ok() {} };
+            match lifetime {
+                Some(max) => {
+                    tokio::select! {
+                        () = ended => {}
+                        () = tokio::time::sleep(max) => {}
+                    }
+                }
+                None => ended.await,
+            }
+        };
         Admitted {
             stream,
             device,
@@ -1332,5 +1409,34 @@ mod tests {
             r#"{"BackendState":"Running","Self":{"UserID":7,"TailscaleIPs":["100.101.2.3"]}}"#;
         let (_, host) = machine_and_host_of(ip_only.as_bytes()).unwrap();
         assert_eq!(host, "100.101.2.3");
+
+        let spaces_in_host = r#"{"BackendState":"Running","Self":{"UserID":7,"HostName":"Lorenzo's MacBook Pro","TailscaleIPs":["100.101.2.3"]}}"#;
+        let (_, host) = machine_and_host_of(spaces_in_host.as_bytes()).unwrap();
+        assert_eq!(host, "100.101.2.3");
+    }
+
+    #[test]
+    fn pairing_only_connection_ends_when_its_lifetime_elapses() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _device = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let connection = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let (_epoch, admitted_in) = watch::channel(());
+            let mut admitted = Admitted::with_lifetime(
+                stream,
+                id("nPhone1CNTRL"),
+                "phone".to_owned(),
+                TailnetMode::PairingOnly,
+                admitted_in,
+                Some(Duration::ZERO),
+                connection,
+            );
+            let mut buf = [0; 4];
+            let err = admitted.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        });
     }
 }

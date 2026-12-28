@@ -48,7 +48,14 @@ struct LuneApp: App {
                 }
             }
             .onOpenURL { url in
-                guard let link = PairingLink(url: url) else { return }
+                guard PairingLink.isPairingURL(url) else { return }
+                guard let link = PairingLink(url: url) else {
+                    let why = "That link is not a valid Lune pairing link."
+                    pairing.alertMessage = why
+                    announcements.post(Spoken.error(why))
+                    sensory.fire(.error)
+                    return
+                }
                 Task {
                     _ = await pairing.pair(
                         link,

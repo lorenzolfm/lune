@@ -43,6 +43,12 @@ pub struct ClaimedDevice {
     pub label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    Claimed(ClaimedDevice),
+    Failed(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionId(u64);
 
@@ -69,16 +75,20 @@ pub struct StartedSession {
     pub id: SessionId,
     pub token: PairingToken,
     pub expires_at: Instant,
-    pub claimed: oneshot::Receiver<ClaimedDevice>,
+    pub claimed: oneshot::Receiver<ClaimOutcome>,
 }
 
 pub struct ClaimedSession {
-    notify: oneshot::Sender<ClaimedDevice>,
+    notify: oneshot::Sender<ClaimOutcome>,
 }
 
 impl ClaimedSession {
     pub fn notify(self, device: ClaimedDevice) {
-        let _ = self.notify.send(device);
+        let _ = self.notify.send(ClaimOutcome::Claimed(device));
+    }
+
+    pub fn fail(self, reason: String) {
+        let _ = self.notify.send(ClaimOutcome::Failed(reason));
     }
 }
 
@@ -86,7 +96,7 @@ struct ActiveSession {
     id: SessionId,
     token: PairingToken,
     expires_at: Instant,
-    notify: oneshot::Sender<ClaimedDevice>,
+    notify: oneshot::Sender<ClaimOutcome>,
 }
 
 struct State {
@@ -286,8 +296,13 @@ mod tests {
             label: "phone.tail1.ts.net".to_owned(),
         });
         let notified = session.claimed.try_recv().unwrap();
-        assert_eq!(notified.id, device_id("nPhone1CNTRL"));
-        assert_eq!(notified.label, "phone.tail1.ts.net");
+        assert_eq!(
+            notified,
+            ClaimOutcome::Claimed(ClaimedDevice {
+                id: device_id("nPhone1CNTRL"),
+                label: "phone.tail1.ts.net".to_owned(),
+            })
+        );
 
         assert_eq!(
             manager
@@ -325,6 +340,21 @@ mod tests {
         assert_eq!(
             manager.claim_at(&token, start).err(),
             Some(PairingError::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn claim_failure_notifies_waiter_with_reason() {
+        let manager = PairingManager::new();
+        let start = Instant::now();
+        let mut session = manager.start_at(start).unwrap();
+        let token = session.token.as_str().to_owned();
+
+        let claimed = manager.claim_at(&token, start).unwrap();
+        claimed.fail("allowlist full".to_owned());
+        assert_eq!(
+            session.claimed.try_recv().unwrap(),
+            ClaimOutcome::Failed("allowlist full".to_owned())
         );
     }
 

@@ -58,17 +58,7 @@ fn percent_encode_query(input: &str) -> String {
 }
 
 pub fn run(args: &DevicesArgs, folder: &Path) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("lune: failed to start runtime: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(run_async(&args.action, folder))
+    luned::tasks::shared().block_on(run_async(&args.action, folder))
 }
 
 async fn run_async(action: &Action, folder: &Path) -> ExitCode {
@@ -130,18 +120,23 @@ async fn pair(daemon: &luned::Shared) -> ExitCode {
     );
 
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    if let Ok(mut signals) = signal_hook::iterator::Signals::new([
+    let signals_handle = match signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,
     ]) {
-        std::thread::spawn(move || {
-            if signals.forever().next().is_some() {
-                let _ = cancel_tx.send(());
-            }
-        });
-    }
+        Ok(mut signals) => {
+            let handle = signals.handle();
+            std::thread::spawn(move || {
+                if signals.forever().next().is_some() {
+                    let _ = cancel_tx.send(());
+                }
+            });
+            Some(handle)
+        }
+        Err(_) => None,
+    };
 
-    tokio::select! {
+    let code = tokio::select! {
         next = stream.next() => match next {
             Some(Ok(message)) => match message.event {
                 Some(luned::api::start_pairing_response::Event::Claimed(device)) => {
@@ -153,8 +148,8 @@ async fn pair(daemon: &luned::Shared) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Some(luned::api::start_pairing_response::Event::Expired(())) => {
-                    println!("Pairing token expired.");
-                    ExitCode::SUCCESS
+                    eprintln!("Pairing token expired.");
+                    ExitCode::FAILURE
                 }
                 _ => {
                     eprintln!("lune: unexpected pairing event from luned");
@@ -166,16 +161,20 @@ async fn pair(daemon: &luned::Shared) -> ExitCode {
                 ExitCode::FAILURE
             }
             None => {
-                println!("Pairing canceled.");
-                ExitCode::SUCCESS
+                eprintln!("lune: pairing session ended unexpectedly");
+                ExitCode::FAILURE
             }
         },
         _ = cancel_rx => {
             drop(stream);
             println!("Pairing canceled.");
-            ExitCode::SUCCESS
+            ExitCode::FAILURE
         }
+    };
+    if let Some(handle) = signals_handle {
+        handle.close();
     }
+    code
 }
 
 async fn list(daemon: &luned::Shared) -> ExitCode {
@@ -204,8 +203,14 @@ async fn list(daemon: &luned::Shared) -> ExitCode {
 }
 
 async fn revoke(daemon: &luned::Shared, id: &str) -> ExitCode {
+    let trimmed = id.trim();
     let response = match daemon
-        .revoke_device(daemon::ASKING, RevokeDeviceRequest { id: id.to_owned() })
+        .revoke_device(
+            daemon::ASKING,
+            RevokeDeviceRequest {
+                id: trimmed.to_owned(),
+            },
+        )
         .await
     {
         Ok(response) => response,
@@ -215,9 +220,9 @@ async fn revoke(daemon: &luned::Shared, id: &str) -> ExitCode {
         }
     };
     if response.removed {
-        println!("Revoked {id}.");
+        println!("Revoked {trimmed}.");
     } else {
-        println!("{id} was not paired.");
+        println!("{trimmed} was not paired.");
     }
     ExitCode::SUCCESS
 }

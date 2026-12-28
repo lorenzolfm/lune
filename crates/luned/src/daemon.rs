@@ -131,7 +131,7 @@ mod over_tailnet;
 pub(crate) mod status;
 mod watching;
 
-use over_tailnet::OverTailnet;
+use over_tailnet::{OverTailnet, TailnetGate};
 use status::{
     BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
     IdField, InternalError, InvalidRequest, NewUnopened, PreconditionFailed, RequestField,
@@ -516,7 +516,14 @@ pub async fn serve(
             Arc::clone(&tailnet_state),
             Arc::clone(&tailnet_wake),
         );
-        let served = router(tailnet::server())
+        let served = configure_server(tailnet::server())
+            .layer(layer_fn(|routes| {
+                client::Within::new(
+                    TailnetGate::new(routes),
+                    ANSWERING_MAX,
+                    status::answer_timed_out,
+                )
+            }))
             .add_service(DaemonServer::new(OverTailnet(Arc::clone(&host))))
             .add_service(DaemonFramesServer::new(OverTailnet(Arc::clone(&host))))
             .serve_with_incoming_shutdown(incoming, closed);
@@ -2168,19 +2175,18 @@ impl Daemon for Host {
                 "tailnet device pairing is unavailable because luned is off the tailnet",
             ));
         }
-        let host = match self.tailnet_state.host() {
-            Some(host) => host,
-            None => match tailnet::current_host().await {
-                Ok(host) => {
-                    self.tailnet_state.set_host(Some(host.clone()));
-                    host
-                }
+        let host = if let Some(host) = self.tailnet_state.host() {
+            host
+        } else {
+            self.tailnet_wake.notify_one();
+            match tailnet::current_host().await {
+                Ok(host) => host,
                 Err(why) => {
                     return Err(Status::failed_precondition(format!(
                         "Tailscale is not ready for pairing: {why}"
                     )));
                 }
-            },
+            }
         };
         let session = self.pairing.start().map_err(|error| match error {
             pairing::PairingError::TooManyActive { .. } => {
@@ -2212,7 +2218,7 @@ impl Daemon for Host {
                 }
                 claimed = &mut claimed => {
                     match claimed {
-                        Ok(device) => Some(api::StartPairingResponse {
+                        Ok(pairing::ClaimOutcome::Claimed(device)) => Ok(api::StartPairingResponse {
                             event: Some(api::start_pairing_response::Event::Claimed(
                                 api::PairedDevice {
                                     id: device.id.to_string(),
@@ -2220,19 +2226,20 @@ impl Daemon for Host {
                                 },
                             )),
                         }),
-                        Err(_) => None,
+                        Ok(pairing::ClaimOutcome::Failed(why)) => {
+                            Err(Status::failed_precondition(why))
+                        }
+                        Err(_) => Err(Status::internal("pairing session ended unexpectedly")),
                     }
                 }
                 () = tokio::time::sleep_until(expires_at) => {
                     pairing.cancel(session_id);
-                    Some(api::StartPairingResponse {
+                    Ok(api::StartPairingResponse {
                         event: Some(api::start_pairing_response::Event::Expired(())),
                     })
                 }
             };
-            if let Some(response) = outcome {
-                let _ = tx.send(Ok(response)).await;
-            }
+            let _ = tx.send(outcome).await;
         });
         Ok(Response::new(self.counted(ReceiverStream::new(rx))))
     }
@@ -2275,15 +2282,15 @@ impl Daemon for Host {
         let removed = blocking(move || devices::revoke(&devices_file, &revoke_id))
             .await?
             .map_err(devices_write_status)?;
+        if removed {
+            log::say(&format!("revoked tailnet device {device_id}"));
+            self.tailnet_wake.notify_one();
+        }
         let store = Arc::clone(&self.push_devices);
         let push_id = device_id.clone();
         blocking(move || store.unregister(&push_id, None))
             .await?
             .map_err(push_store_status)?;
-        if removed {
-            log::say(&format!("revoked tailnet device {device_id}"));
-            self.tailnet_wake.notify_one();
-        }
         Ok(Response::new(api::RevokeDeviceResponse { removed }))
     }
 
@@ -2310,9 +2317,19 @@ impl Daemon for Host {
             .map_err(|error| Status::permission_denied(error.to_string()))?;
         let add_id = device_id.clone();
         let add_name = peer_name.clone();
-        let entry = blocking(move || devices::add(&devices_file, &add_id, &add_name))
-            .await?
-            .map_err(devices_write_status)?;
+        let entry = match blocking(move || devices::add(&devices_file, &add_id, &add_name)).await {
+            Ok(Ok(entry)) => entry,
+            Ok(Err(error)) => {
+                let status = devices_write_status(error);
+                claimed.fail(status.message().to_owned());
+                return Err(status);
+            }
+            Err(error) => {
+                let status = Status::from(error);
+                claimed.fail(status.message().to_owned());
+                return Err(status);
+            }
+        };
         log::say(&format!("paired tailnet device {}", entry.id));
         claimed.notify(pairing::ClaimedDevice {
             id: entry.id,
@@ -7541,6 +7558,43 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert_eq!(listed.devices, Vec::new());
+
+            for idx in 0..devices::DEVICES_MAX {
+                devices::add(
+                    &devices_path,
+                    &devices::DeviceId::try_from(format!("nFill{idx}CNTRL")).unwrap(),
+                    "filled",
+                )
+                .unwrap();
+            }
+            let mut full_stream = host
+                .start_pairing(Request::new(api::StartPairingRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let first_full = full_stream.next().await.unwrap().unwrap();
+            let Some(api::start_pairing_response::Event::Started(started_full)) = first_full.event
+            else {
+                panic!("expected Started event");
+            };
+            let mut full_claim = Request::new(api::ClaimPairingRequest {
+                token: started_full.token,
+            });
+            full_claim
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_pairing_test(
+                    devices::DeviceId::try_from("nOverflowCNTRL".to_owned()).unwrap(),
+                    "overflow.tail1.ts.net".to_owned(),
+                ));
+            let err = host.claim_pairing(full_claim).await.unwrap_err();
+            assert_eq!(err.code(), Code::ResourceExhausted);
+            let stream_err = full_stream.next().await.unwrap().unwrap_err();
+            assert_eq!(stream_err.code(), Code::FailedPrecondition);
+            assert!(
+                stream_err.message().contains("16"),
+                "{}",
+                stream_err.message()
+            );
         });
     }
 }

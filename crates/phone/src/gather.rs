@@ -125,6 +125,13 @@ fn same_name(one: &str, other: &str) -> bool {
 }
 
 #[uniffi::export]
+#[must_use]
+pub fn matched_host(named: &str, watched: &[String]) -> Option<String> {
+    let name = tailnet_name(named).ok()?;
+    watched.iter().find(|it| same_name(it, &name)).cloned()
+}
+
+#[uniffi::export]
 pub fn admitted(named: &str, watched: &[String]) -> Result<String, Unanswered> {
     let name = tailnet_name(named)?;
     assert!(!name.is_empty(), "a machine has a name");
@@ -898,5 +905,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn matched_host_finds_exact_case_and_short_magicdns_equivalents() {
+        let watched = vec!["desktop".to_owned(), "MacBook.tail1.ts.net".to_owned()];
+        assert_eq!(
+            matched_host("desktop.tail1.ts.net", &watched),
+            Some("desktop".to_owned())
+        );
+        assert_eq!(
+            matched_host("macbook.tail1.ts.net", &watched),
+            Some("MacBook.tail1.ts.net".to_owned())
+        );
+        assert_eq!(
+            matched_host("macbook", &watched),
+            Some("MacBook.tail1.ts.net".to_owned())
+        );
+        assert_eq!(matched_host("other.tail1.ts.net", &watched), None);
+        assert_eq!(matched_host("", &watched), None);
     }
 }

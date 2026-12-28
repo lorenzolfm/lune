@@ -1,9 +1,15 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use lune_domain::projects::{Dir, Opens, PROJECTS_MAX, WORKTREES_MAX};
 use lune_protocol::said::Said;
+use tonic::body::Body;
+use tonic::codegen::http;
 use tonic::{Request, Response, Status, Streaming};
+use tower::{BoxError, Service};
 
 use super::Host;
 use super::status::{BridgeError, InvalidRequest, RequestField, TailnetOpensError, UnservedCall};
@@ -38,6 +44,62 @@ use crate::mux::own::api::FromViewer;
 use crate::remote::Destination;
 
 pub(super) struct OverTailnet(pub(super) Arc<Host>);
+
+const CLAIM_PAIRING_PATH: &str = "/lune.v1.Daemon/ClaimPairing";
+
+#[derive(Clone, Debug)]
+pub(super) struct TailnetGate<S> {
+    inner: S,
+}
+
+impl<S> TailnetGate<S> {
+    pub(super) fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S, B> Service<http::Request<B>> for TailnetGate<S>
+where
+    S: Service<http::Request<B>, Response = http::Response<Body>>,
+    S::Error: Into<BoxError>,
+    S::Future: Send + 'static,
+{
+    type Response = http::Response<Body>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let decision = match request
+            .extensions()
+            .get::<crate::tailnet::TailnetConnectInfo>()
+        {
+            Some(info) => match info.mode() {
+                crate::tailnet::TailnetMode::Allowed => Ok(()),
+                crate::tailnet::TailnetMode::PairingOnly => {
+                    if request.uri().path() == CLAIM_PAIRING_PATH {
+                        Ok(())
+                    } else {
+                        Err(Status::permission_denied(
+                            "device must complete pairing before calling this RPC",
+                        ))
+                    }
+                }
+            },
+            None => Err(Status::permission_denied(
+                "tailnet RPC requires a verified Tailscale peer",
+            )),
+        };
+        if let Err(status) = decision {
+            return Box::pin(std::future::ready(Ok(status.into_http())));
+        }
+        let fut = self.inner.call(request);
+        Box::pin(async move { fut.await.map_err(Into::into) })
+    }
+}
 
 fn unserved(call: &str) -> UnservedCall {
     let call = Said::new(call.to_owned()).expect("unserved call name is non-empty");
@@ -4090,6 +4152,78 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert_eq!(claimed.host, "desktop.tail1.ts.net");
+        });
+    }
+
+    #[test]
+    fn tailnet_gate_blocks_missing_info_and_non_claim_rpcs_for_pairing_only() {
+        use tonic::codegen::http;
+        use tower::Service as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let echo = tower::service_fn(|_req: http::Request<tonic::body::Body>| async {
+                Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::Body::empty()))
+            });
+            let mut gate = super::TailnetGate::new(echo);
+
+            let unverified = http::Request::builder()
+                .uri("/lune.v1.Daemon/WatchChanges")
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            let resp = gate.call(unverified).await.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok()),
+                Some("7")
+            );
+
+            let mut pairing_watch = http::Request::builder()
+                .uri("/lune.v1.Daemon/WatchChanges")
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            pairing_watch.extensions_mut().insert(
+                crate::tailnet::TailnetConnectInfo::for_pairing_test(
+                    crate::devices::DeviceId::try_from("nPhone7CNTRL".to_owned()).unwrap(),
+                    "phone.tail1.ts.net".to_owned(),
+                ),
+            );
+            let resp = gate.call(pairing_watch).await.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok()),
+                Some("7")
+            );
+
+            let mut pairing_claim = http::Request::builder()
+                .uri("/lune.v1.Daemon/ClaimPairing")
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            pairing_claim.extensions_mut().insert(
+                crate::tailnet::TailnetConnectInfo::for_pairing_test(
+                    crate::devices::DeviceId::try_from("nPhone7CNTRL".to_owned()).unwrap(),
+                    "phone.tail1.ts.net".to_owned(),
+                ),
+            );
+            let resp = gate.call(pairing_claim).await.unwrap();
+            assert!(resp.headers().get("grpc-status").is_none());
+
+            let mut allowed_watch = http::Request::builder()
+                .uri("/lune.v1.Daemon/WatchChanges")
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            allowed_watch
+                .extensions_mut()
+                .insert(crate::tailnet::TailnetConnectInfo::for_test(
+                    crate::devices::DeviceId::try_from("nPhone7CNTRL".to_owned()).unwrap(),
+                ));
+            let resp = gate.call(allowed_watch).await.unwrap();
+            assert!(resp.headers().get("grpc-status").is_none());
         });
     }
 }

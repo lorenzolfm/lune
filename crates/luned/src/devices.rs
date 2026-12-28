@@ -192,20 +192,22 @@ pub fn add(path: &Path, id: &DeviceId, label: &str) -> Result<DeviceEntry, Devic
         Err(why) => return Err(DevicesWriteError::Io(format!("{}: {why}", path.display()))),
     };
     let clean_label = sanitize_label(label);
-    let entry = DeviceEntry {
-        id: id.clone(),
-        label: clean_label.clone(),
-    };
-    if let Some(existing) = entries.iter_mut().find(|item| item.id == *id) {
+    let entry = if let Some(existing) = entries.iter_mut().find(|item| item.id == *id) {
         if !clean_label.is_empty() {
             existing.label = clean_label;
         }
+        existing.clone()
     } else {
         if entries.len() >= DEVICES_MAX {
             return Err(DevicesWriteError::Full { max: DEVICES_MAX });
         }
+        let entry = DeviceEntry {
+            id: id.clone(),
+            label: clean_label,
+        };
         entries.push(entry.clone());
-    }
+        entry
+    };
     write_entries(path, &entries)?;
     Ok(entry)
 }
@@ -469,7 +471,10 @@ mod tests {
         assert_eq!(listed, vec![added]);
         assert!(allowed(&path).unwrap().lets_in(&id("nPhone1CNTRL")));
 
-        add(&path, &id("nPhone1CNTRL"), "renamed").unwrap();
+        let renamed = add(&path, &id("nPhone1CNTRL"), "renamed").unwrap();
+        assert_eq!(renamed.label, "renamed");
+        let preserved = add(&path, &id("nPhone1CNTRL"), "").unwrap();
+        assert_eq!(preserved.label, "renamed");
         let listed = list(&path).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].label, "renamed");
