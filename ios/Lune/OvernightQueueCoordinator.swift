@@ -54,6 +54,10 @@ final class OvernightQueueCoordinator {
         }
     }
 
+    func isLoading(for machines: [Machine]) -> Bool {
+        machines.contains { $0.reached.isReached && loading.contains($0.name) }
+    }
+
     func pruneRemoved(keeping machines: [String]) {
         let kept = Set(machines)
         queues = queues.filter { kept.contains($0.key) }
@@ -83,6 +87,30 @@ final class OvernightQueueCoordinator {
             reloading.insert(machine)
             return
         }
+        await runLoad(on: machine, in: luned, announcements: announcements)
+    }
+
+    @discardableResult
+    func retry(
+        on machine: String, reached: Bool, in luned: some OvernightQueueFetching,
+        announcements: AnnouncementBus
+    ) -> Task<Void, Never>? {
+        guard
+            OvernightQueueSection.retryStatus(
+                reached: reached,
+                loading: loading.contains(machine)
+            ) == .ready
+        else { return nil }
+        let inserted = loading.insert(machine).inserted
+        assert(inserted)
+        return Task {
+            await runLoad(on: machine, in: luned, announcements: announcements)
+        }
+    }
+
+    private func runLoad(
+        on machine: String, in luned: some OvernightQueueFetching, announcements: AnnouncementBus
+    ) async {
         defer {
             loading.remove(machine)
             let reloadAsked = reloading.remove(machine) != nil

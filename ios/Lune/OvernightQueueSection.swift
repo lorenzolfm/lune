@@ -100,21 +100,29 @@ struct OvernightQueueSection: View {
         return byMachine
     }
 
+    static func retryStatus(reached: Bool, loading: Bool) -> RetryStatus {
+        if loading { return .retrying }
+        return reached ? .ready : .blocked
+    }
+
     var body: some View {
         let failuresByMachine = self.failuresByMachine
         let entryMachines = Set(entries.map(\.machine))
         let standaloneFailures = failures.filter { !entryMachines.contains($0.machine) }
         ForEach(entries, id: \.machine) { entry in
             Section {
+                let reached = reachedMachines.contains(entry.machine)
                 if let failure = failuresByMachine[entry.machine] {
                     ErrorNotice(
                         "Couldn’t refresh overnight queue: \(failure)",
                         retry: { onRetry(entry.machine) },
-                        retryStatus: loadingMachines.contains(entry.machine) ? .blocked : .ready
+                        retryStatus: Self.retryStatus(
+                            reached: reached,
+                            loading: loadingMachines.contains(entry.machine)
+                        )
                     )
                 }
                 OvernightSummaryRow(entry: entry)
-                let reached = reachedMachines.contains(entry.machine)
                 ForEach(entry.queue.orders, id: \.issueUrl) { order in
                     OvernightOrderRow(
                         order: order,
@@ -127,17 +135,17 @@ struct OvernightQueueSection: View {
                 }
                 let needsYouCount = entry.needsYouCount
                 if needsYouCount > 0 {
-                    let pruning = pruningMachines.contains(entry.machine)
-                    Button(role: .destructive) {
-                        onPrune(entry.machine, needsYouCount)
-                    } label: {
-                        Label(
-                            pruning ? "Clearing orders…" : "Clear orders that need you",
-                            systemImage: "trash"
-                        )
-                        .font(Palette.Typography.rowSubtitle)
+                    if pruningMachines.contains(entry.machine) {
+                        InlineBusyLabel("Clearing orders…", announces: false)
+                    } else {
+                        Button(role: .destructive) {
+                            onPrune(entry.machine, needsYouCount)
+                        } label: {
+                            Label("Clear orders that need you", systemImage: "trash")
+                                .font(Palette.Typography.rowSubtitle)
+                        }
+                        .disabled(!MachineReachability.canMutate(reached: reached))
                     }
-                    .disabled(!MachineReachability.canMutate(reached: reached, busy: pruning))
                 }
             } header: {
                 InboxSectionHeader(
@@ -151,13 +159,13 @@ struct OvernightQueueSection: View {
                 ErrorNotice(
                     "Couldn’t load overnight queue: \(failure.message)",
                     retry: { onRetry(failure.machine) },
-                    retryStatus: loadingMachines.contains(failure.machine) ? .blocked : .ready
+                    retryStatus: Self.retryStatus(
+                        reached: reachedMachines.contains(failure.machine),
+                        loading: loadingMachines.contains(failure.machine)
+                    )
                 )
             } header: {
-                InboxSectionHeader(
-                    title: "Overnight queue · \(failure.machine)",
-                    count: 0,
-                    hue: .mute)
+                Text("Overnight queue · \(failure.machine)")
             }
         }
     }
@@ -275,9 +283,13 @@ private struct OvernightOrderRow: View {
                 )
                 .font(Palette.Typography.rowTitle)
             } trailing: {
-                Text(busy ? "Updating…" : order.night)
-                    .font(Palette.Typography.metadata)
-                    .foregroundStyle(Palette.mute)
+                if busy {
+                    InlineBusyLabel("Updating…", announces: false)
+                } else {
+                    Text(order.night)
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(Palette.mute)
+                }
             }
             HStack(spacing: 7) {
                 StatusDot(tint: status.tint)

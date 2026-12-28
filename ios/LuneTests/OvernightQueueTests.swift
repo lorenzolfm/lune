@@ -368,7 +368,7 @@ private enum FakeOvernightError: Error {
     case disconnected
 }
 
-private final class FakeOvernightQueueFetcher: OvernightQueueFetching {
+final class FakeOvernightQueueFetcher: OvernightQueueFetching {
     private var calls: [String: Int] = [:]
     private var pending: [String: [CheckedContinuation<OvernightQueue?, Error>]] = [:]
 
