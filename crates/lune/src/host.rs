@@ -16384,9 +16384,9 @@ impl App {
             self.yank(Some(pick.command.insert_text()));
             return;
         };
-        let call = match picker::quick_command_call(&pick.context, pick.agent, &pick.command, mode)
+        let call = match picker::plan_quick_command(&pick.context, pick.agent, &pick.command, mode)
         {
-            Ok(call) => call,
+            Ok(plan) => plan.call,
             Err(why) => {
                 self.notice_at(Level::Error, why, now);
                 return;

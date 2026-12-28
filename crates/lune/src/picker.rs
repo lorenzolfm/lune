@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_domain::agent::{FlowHarness, Harness};
+use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     self, FlowMode, FlowSpec, FlowTitle, ReviewSkills, ShipReviewSkills, SkillName,
 };
@@ -550,30 +550,50 @@ pub enum QuickCommandCall {
     Insert(luned::api::SendInputRequest),
 }
 
-pub fn quick_command_call(
+#[derive(Debug)]
+pub struct QuickCommandPlan {
+    pub call: QuickCommandCall,
+    pub action: run_cli::TrustAction,
+}
+
+pub fn plan_quick_command(
     context: &Context,
     agent: agents::Picked,
     command: &QuickCommand,
     mode: QuickCommandMode,
-) -> Result<QuickCommandCall, String> {
+) -> Result<QuickCommandPlan, String> {
     let view = context.view_row().map(|view| view.key);
     match mode {
         QuickCommandMode::Insert => {
             let view = view.ok_or("focus a terminal to insert a quick command")?;
-            run_cli::insert_request(command, view).map(QuickCommandCall::Insert)
+            let request = run_cli::insert_request(command, view)?;
+            Ok(QuickCommandPlan {
+                call: QuickCommandCall::Insert(request),
+                action: run_cli::TrustAction::Insert,
+            })
         }
         QuickCommandMode::Open(place) => {
             let worktree = context
                 .worktree_id()
                 .ok_or("focus a worktree to run a quick command")?;
-            let opens = match &command.kind {
-                QuickCommandKind::Shell(shell) => Opens::Command(shell.argv().clone()),
+            let (opens, action) = match &command.kind {
+                QuickCommandKind::Shell(shell) => (
+                    Opens::Command(shell.argv().clone()),
+                    run_cli::TrustAction::RunShell,
+                ),
                 QuickCommandKind::Prompt(prompt) => {
-                    prompt.opens_in(prompt.harness.unwrap_or(agent.harness()))?
+                    let harness = prompt.harness.unwrap_or(agent.harness());
+                    (
+                        prompt.opens_in(harness)?,
+                        run_cli::TrustAction::AskAgent(harness),
+                    )
                 }
             };
             let request = run_cli::open_request(command, &opens, place, worktree, view);
-            Ok(QuickCommandCall::Open(request))
+            Ok(QuickCommandPlan {
+                call: QuickCommandCall::Open(request),
+                action,
+            })
         }
     }
 }
@@ -1789,6 +1809,7 @@ enum CommandStage {
     TrustQuickCommand {
         command: Arc<QuickCommand>,
         mode: QuickCommandMode,
+        action: run_cli::TrustAction,
         config: CheckoutConfig,
     },
 }
@@ -2249,8 +2270,7 @@ enum DrawStage<'a> {
     },
     TrustQuickCommand {
         command: &'a QuickCommand,
-        mode: QuickCommandMode,
-        harness: Option<Harness>,
+        action: run_cli::TrustAction,
         config: &'a CheckoutConfig,
     },
     Swept {
@@ -3229,16 +3249,20 @@ impl Picker {
             && let Some(config) = command.source.checkout()
             && self.untrusted_configs.contains(config)
         {
-            if let Err(why) =
-                quick_command_call(&self.palette.context, self.palette.agent, &command, mode)
-            {
-                self.set_command_stage(CommandStage::Search { error: Some(why) });
-                return Picked::Nothing;
-            }
+            let plan =
+                match plan_quick_command(&self.palette.context, self.palette.agent, &command, mode)
+                {
+                    Ok(plan) => plan,
+                    Err(why) => {
+                        self.set_command_stage(CommandStage::Search { error: Some(why) });
+                        return Picked::Nothing;
+                    }
+                };
             let config = config.clone();
             self.set_command_stage(CommandStage::TrustQuickCommand {
                 command,
                 mode,
+                action: plan.action,
                 config,
             });
             return Picked::Nothing;
@@ -3266,6 +3290,7 @@ impl Picker {
         key: &KeyEvent,
         command: Arc<QuickCommand>,
         mode: QuickCommandMode,
+        action: run_cli::TrustAction,
         config: CheckoutConfig,
         shortcuts: SingleKeyShortcuts,
     ) -> Picked {
@@ -3288,6 +3313,7 @@ impl Picker {
         self.set_command_stage(CommandStage::TrustQuickCommand {
             command,
             mode,
+            action,
             config,
         });
         Picked::Nothing
@@ -3453,8 +3479,9 @@ impl Picker {
             CommandStage::TrustQuickCommand {
                 command,
                 mode,
+                action,
                 config,
-            } => self.trust_quick_command_key(key, command, mode, config, shortcuts),
+            } => self.trust_quick_command_key(key, command, mode, action, config, shortcuts),
             CommandStage::Swept(swept) => {
                 let (stage, picked) = Picker::swept_key(key, swept, shortcuts);
                 self.set_command_stage(stage);
@@ -4857,8 +4884,7 @@ impl Picker {
             }
             DrawStage::TrustQuickCommand {
                 command,
-                mode,
-                harness,
+                action,
                 config,
             } => {
                 let aimed = self.aimed_at();
@@ -4873,7 +4899,7 @@ impl Picker {
                     title,
                     &aimed,
                     shortcuts,
-                    |size| trust_lines(command, config, mode, harness, size),
+                    |size| trust_lines(command, config, action, size),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
                 return (
@@ -5017,22 +5043,14 @@ impl Picker {
                 },
                 CommandStage::TrustQuickCommand {
                     command,
-                    mode,
+                    action,
                     config,
-                } => {
-                    let harness = match (&command.kind, *mode) {
-                        (QuickCommandKind::Prompt(prompt), QuickCommandMode::Open(_)) => {
-                            Some(prompt.harness.unwrap_or(self.palette.agent.harness()))
-                        }
-                        _ => None,
-                    };
-                    DrawStage::TrustQuickCommand {
-                        command,
-                        mode: *mode,
-                        harness,
-                        config,
-                    }
-                }
+                    ..
+                } => DrawStage::TrustQuickCommand {
+                    command,
+                    action: *action,
+                    config,
+                },
                 CommandStage::Swept(swept) => DrawStage::Swept { swept },
                 CommandStage::Waiting { wait, .. } => DrawStage::Waiting { wait },
                 CommandStage::PickProject {
@@ -9017,13 +9035,12 @@ fn found_quick_command(
 fn trust_lines(
     command: &QuickCommand,
     config: &CheckoutConfig,
-    mode: QuickCommandMode,
-    harness: Option<Harness>,
+    action: run_cli::TrustAction,
     size: PanelSize,
 ) -> Vec<Line<'static>> {
     let asking = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     let mut lines = menu::wrap(
-        &run_cli::trust_question(command, config, mode, harness),
+        &run_cli::trust_question(command, config, action),
         size.columns,
         asking,
     );
@@ -16855,7 +16872,7 @@ mod tests {
         let command = quick_command(source, QuickCommandMode::TAB, "one\n\n  two\nthree");
         let lines = |rows| {
             let size = PanelSize { columns: 200, rows };
-            let lines = trust_lines(&command, &config, command.mode, None, size);
+            let lines = trust_lines(&command, &config, run_cli::TrustAction::RunShell, size);
             assert!(lines.len() <= rows);
             lines.iter().map(ToString::to_string).collect::<Vec<_>>()
         };
@@ -16946,7 +16963,7 @@ mod tests {
             }),
         };
         let mut palette = at_fix(Origin::Views);
-        palette.agent = agents::Picked::ByYou(Harness::Codex);
+        palette.agent = agents::Picked::ByYou(agents::Harness::Codex);
         let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, palette);
         let (_, ask) = quick_commands_asked(&mut picker);
         picker.heard(Heard::QuickCommands {
@@ -16979,11 +16996,11 @@ mod tests {
             scope_tag: None,
             kind: QuickCommandKind::Prompt(PromptCommand {
                 prompt: PromptText::parse("Summarize changes").unwrap(),
-                harness: Some(Harness::Pi),
+                harness: Some(agents::Harness::Pi),
             }),
         };
         let mut palette = at_fix(Origin::Views);
-        palette.agent = agents::Picked::ByYou(Harness::Codex);
+        palette.agent = agents::Picked::ByYou(agents::Harness::Codex);
         let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, palette);
         let (_, ask) = quick_commands_asked(&mut picker);
         picker.heard(Heard::QuickCommands {
@@ -17140,6 +17157,7 @@ mod tests {
                     "cargo test",
                 )),
                 mode: QuickCommandMode::TAB,
+                action: run_cli::TrustAction::RunShell,
                 config,
             },
         };
