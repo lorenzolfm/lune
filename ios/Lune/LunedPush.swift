@@ -71,7 +71,7 @@ extension Luned {
         push.clear(host: reach.host)
     }
 
-    func resolveTerminal(for deepLink: PushDeepLink) -> TerminalKey? {
+    func resolveTerminal(for deepLink: PushDeepLink.Terminal) -> TerminalKey? {
         if let machineId = deepLink.machineId,
             let host = reaches.first(where: { ids[$0.host] == machineId })?.host
         {

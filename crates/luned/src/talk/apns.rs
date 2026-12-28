@@ -3,6 +3,7 @@ use std::fs::OpenOptions;
 use std::io::Read as _;
 #[cfg(test)]
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,6 +39,7 @@ use crate::push_devices::{
 };
 
 const KEY_BYTES_MAX: u64 = 16 * 1024;
+const APNS_PAYLOAD_BYTES_MAX: usize = 4 * 1024;
 const RESPONSE_BYTES_MAX: usize = 4 * 1024;
 const IN_FLIGHT_MAX: usize = 16;
 const DEVICE_FANOUT_MAX: usize = PUSH_DEVICES_MAX;
@@ -48,6 +50,7 @@ const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const APNS_PORT: u16 = 443;
 
 const _: () = assert!(KEY_BYTES_MAX > 0);
+const _: () = assert!(APNS_PAYLOAD_BYTES_MAX > 0);
 const _: () = assert!(RESPONSE_BYTES_MAX > 0);
 const _: () = assert!(IN_FLIGHT_MAX > 0);
 const _: () = assert!(DEVICE_FANOUT_MAX > 0);
@@ -370,21 +373,41 @@ struct ApsAlert<'a> {
 }
 
 #[derive(Serialize)]
-struct LuneUserInfo<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<&'static str>,
+struct LuneTerminal {
+    terminal_id: NonZeroU32,
+    terminal_made: String,
+}
+
+#[derive(Serialize)]
+struct LuneContext<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    machine_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    terminal_id: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    terminal_made: Option<String>,
+    machine_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LuneUserInfo<'a> {
+    FlowPaused {
+        #[serde(flatten)]
+        context: LuneContext<'a>,
+    },
+    AgentWaiting {
+        #[serde(flatten)]
+        context: LuneContext<'a>,
+        #[serde(flatten)]
+        terminal: Option<LuneTerminal>,
+    },
+}
+
+fn trimmed_non_empty(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 #[derive(Deserialize)]
@@ -503,37 +526,63 @@ impl ApnsTransport {
         machine_id: Option<MachineId>,
         sound_enabled: bool,
     ) -> Result<Vec<u8>, String> {
-        let kind = match notice.cause {
-            CauseKey::Auth { .. } | CauseKey::Worktree { .. } => Some("flow_paused"),
-            CauseKey::Agent { .. } => Some("agent_waiting"),
-        };
-        let (terminal_id, terminal_made) = match notice.terminal {
-            Some(terminal) => (
-                Some(terminal.id.get()),
-                Some(terminal.made.nanos().to_string()),
-            ),
-            None => (None, None),
-        };
-        let payload = ApnsPayload {
-            aps: Aps {
-                alert: ApsAlert {
-                    title: &notice.title,
-                    body: &notice.body,
+        let machine = machine_name.and_then(trimmed_non_empty);
+        let machine_id = machine_id.map(|id| id.to_string());
+        let project = notice.project.as_deref().and_then(trimmed_non_empty);
+        let worktree = notice.worktree.as_deref().and_then(trimmed_non_empty);
+        let serialize = |project, worktree| {
+            let context = LuneContext {
+                machine,
+                machine_id: machine_id.as_deref(),
+                project,
+                worktree,
+            };
+            let lune = match notice.cause {
+                CauseKey::Auth { .. } | CauseKey::Worktree { .. } => {
+                    LuneUserInfo::FlowPaused { context }
+                }
+                CauseKey::Agent { .. } => LuneUserInfo::AgentWaiting {
+                    context,
+                    terminal: notice.terminal.map(|terminal| LuneTerminal {
+                        terminal_id: terminal.id,
+                        terminal_made: terminal.made.nanos().to_string(),
+                    }),
                 },
-                sound: sound_enabled.then_some("default"),
-            },
-            lune: LuneUserInfo {
-                kind,
-                machine: machine_name,
-                machine_id: machine_id.map(|id| id.to_string()),
-                terminal_id,
-                terminal_made,
-                project: notice.project.as_deref(),
-                worktree: notice.worktree.as_deref(),
-            },
+            };
+            let payload = ApnsPayload {
+                aps: Aps {
+                    alert: ApsAlert {
+                        title: &notice.title,
+                        body: &notice.body,
+                    },
+                    sound: sound_enabled.then_some("default"),
+                },
+                lune,
+            };
+            serde_json::to_vec(&payload)
+                .map_err(|error| format!("apns payload not serialized: {error}"))
         };
-        serde_json::to_vec(&payload)
-            .map_err(|error| format!("apns payload not serialized: {error}"))
+
+        let bytes = serialize(project, worktree)?;
+        if bytes.len() <= APNS_PAYLOAD_BYTES_MAX {
+            return Ok(bytes);
+        }
+        if worktree.is_some() {
+            let without_worktree = serialize(project, None)?;
+            if without_worktree.len() <= APNS_PAYLOAD_BYTES_MAX {
+                return Ok(without_worktree);
+            }
+        }
+        if project.is_some() {
+            let without_place = serialize(None, None)?;
+            if without_place.len() <= APNS_PAYLOAD_BYTES_MAX {
+                return Ok(without_place);
+            }
+        }
+        Err(format!(
+            "apns payload exceeds {APNS_PAYLOAD_BYTES_MAX} bytes ({} bytes)",
+            bytes.len()
+        ))
     }
 }
 
@@ -1331,6 +1380,57 @@ mod tests {
         assert_eq!(json["lune"]["terminal_made"], "123456789");
         assert_eq!(json["lune"]["project"], "lune");
         assert_eq!(json["lune"]["worktree"], "/work/lune");
+    }
+
+    #[test]
+    fn build_payload_omits_terminal_on_flow_paused_blank_strings_and_oversized_worktree() {
+        let paused_with_terminal = PushNotice {
+            title: "lune: step failed".to_owned(),
+            body: "cargo test failed".to_owned(),
+            cause: CauseKey::Worktree {
+                worktree: "/work/lune-fix".to_owned(),
+                reason: "step failed".to_owned(),
+            },
+            category: NotificationCategory::Error,
+            terminal: Some(NotedTerminal {
+                id: NonZeroU32::new(7).unwrap(),
+                made: Made::from_nanos(123_456_789),
+            }),
+            project: Some("   ".to_owned()),
+            worktree: Some("  ".to_owned()),
+            pr: None,
+        };
+        let raw =
+            ApnsTransport::build_payload(&paused_with_terminal, Some("   "), None, true).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["lune"]["kind"], "flow_paused");
+        assert!(json["lune"].get("machine").is_none());
+        assert!(json["lune"].get("project").is_none());
+        assert!(json["lune"].get("worktree").is_none());
+        assert!(json["lune"].get("terminal_id").is_none());
+        assert!(json["lune"].get("terminal_made").is_none());
+
+        let huge_path = format!("/work/{}", "a".repeat(APNS_PAYLOAD_BYTES_MAX));
+        let oversized = PushNotice {
+            title: "lune: step failed".to_owned(),
+            body: "cargo test failed".to_owned(),
+            cause: CauseKey::Worktree {
+                worktree: huge_path.clone(),
+                reason: "step failed".to_owned(),
+            },
+            category: NotificationCategory::Error,
+            terminal: None,
+            project: Some("lune".to_owned()),
+            worktree: Some(huge_path),
+            pr: None,
+        };
+        let bounded =
+            ApnsTransport::build_payload(&oversized, Some("mac-mini"), None, true).unwrap();
+        assert!(bounded.len() <= APNS_PAYLOAD_BYTES_MAX);
+        let bounded_json: serde_json::Value = serde_json::from_slice(&bounded).unwrap();
+        assert_eq!(bounded_json["lune"]["kind"], "flow_paused");
+        assert_eq!(bounded_json["lune"]["project"], "lune");
+        assert!(bounded_json["lune"].get("worktree").is_none());
     }
 
     fn sample_notice(body: &str) -> PushNotice {

@@ -41,13 +41,15 @@ struct LuneApp: App {
                     luned.resolveTerminal(for: deepLink)
                 }
                 appDelegate.attach(luned: luned, pushRouter: pushRouter)
-                if luned.hasModel {
+                if luned.hasModel, phase == .active {
                     appDelegate.requestAuthorizationIfNeeded()
                 }
             }
             .onChange(of: luned.hasModel) { _, ready in
                 if ready {
-                    appDelegate.requestAuthorizationIfNeeded()
+                    if phase == .active {
+                        appDelegate.requestAuthorizationIfNeeded()
+                    }
                     _ = pushRouter.consumePendingIfReady(hasModel: true)
                 } else {
                     pushRouter.resetNavigation()
@@ -57,6 +59,9 @@ struct LuneApp: App {
         .onChange(of: phase, initial: true) { _, now in
             if now == .active {
                 luned.watch()
+                if luned.hasModel {
+                    appDelegate.syncAuthorizationWhenActive()
+                }
             } else {
                 luned.unwatch()
             }
@@ -82,7 +87,7 @@ private struct MainTabs: View {
                 root("Work") { TreeTab() }
             }
             Tab("Flows", systemImage: "arrow.triangle.branch", value: MainTab.flows) {
-                root("Flows") { FlowsTab() }
+                root("Flows", path: $router.flowsPath) { FlowsTab() }
             }
             .badge(luned.flowsBadgeCount)
             Tab("Usage", systemImage: "chart.bar", value: MainTab.usage) {
@@ -139,21 +144,37 @@ private struct MainTabs: View {
         -> some View
     {
         NavigationStack {
-            content()
-                .navigationTitle(title)
-                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-                .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
-                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
-                .navigationDestination(for: InboxRoute.self) { $0.page }
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Machines", systemImage: "desktopcomputer") { machines = true }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Ask", systemImage: "square.and.pencil") { asking = true }
-                    }
-                }
+            tabContent(title, content: content)
         }
+    }
+
+    private func root<Content: View>(
+        _ title: String,
+        path: Binding<NavigationPath>,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        NavigationStack(path: path) {
+            tabContent(title, content: content)
+        }
+    }
+
+    private func tabContent<Content: View>(_ title: String, @ViewBuilder content: () -> Content)
+        -> some View
+    {
+        content()
+            .navigationTitle(title)
+            .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
+            .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
+            .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+            .navigationDestination(for: InboxRoute.self) { $0.page }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Machines", systemImage: "desktopcomputer") { machines = true }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Ask", systemImage: "square.and.pencil") { asking = true }
+                }
+            }
     }
 }
 
