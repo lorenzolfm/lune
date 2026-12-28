@@ -761,7 +761,7 @@ impl SharedTurns {
         &mut self,
         asks: &[SharedAsk],
         now: Instant,
-        folder: impl Fn(&SharedAsk) -> Result<Dir, String>,
+        folder: impl Fn(WorktreeId) -> Result<Dir, String>,
     ) -> (Vec<TurnJob>, Vec<TurnUpdate>) {
         assert!(asks.len() <= FLOWS_MAX);
         let mut ask_by_key: BTreeMap<TurnKey, &SharedAsk> = BTreeMap::new();
@@ -841,7 +841,7 @@ impl SharedTurns {
                 })));
                 continue;
             }
-            match folder(ask) {
+            match folder(ask.worktree) {
                 Ok(dir) => {
                     entry.in_flight = true;
                     jobs.push(TurnJob(TurnJobKind::Ask(AskJob {
@@ -2691,8 +2691,8 @@ mod tests {
 
         let asks = beta.registry.shared_asks();
         let t1 = t0 + Duration::from_secs(5);
-        let (jobs, immediate) = beta.turns.plan(&asks, t1, |ask| {
-            Err(format!("unknown worktree {}", ask.worktree))
+        let (jobs, immediate) = beta.turns.plan(&asks, t1, |worktree| {
+            Err(format!("unknown worktree {worktree}"))
         });
         assert!(jobs.is_empty());
         assert_eq!(immediate.len(), 1);
