@@ -40,7 +40,8 @@ use crate::pty::{Led, Pty, Queue, Raise, SignalKey};
 use crate::ran::{Job, Now, Shell};
 use crate::resume_exec;
 use crate::screen::{
-    Answers, ClipboardOp, Draw, Drawn, Looked, Pushed, Screen, Since, View, Wheel,
+    Answers, ClipboardOp, Draw, Drawn, Looked, Pushed, Screen, ScrolledAnchor, ScrolledCache,
+    Since, View, Wheel,
 };
 use crate::unread::{Kept, Oldest, Refused, TYPED_BYTES_MAX, Unread};
 
@@ -600,6 +601,7 @@ pub fn start(
                     closed,
                     woken,
                     screen,
+                    scrollback: 0,
                     program: Program::Runs(Box::new(Running {
                         pty,
                         unread: Unread::default(),
@@ -652,7 +654,11 @@ struct Shown {
 #[derive(Clone)]
 enum At {
     Bottom(Draw),
-    Back { view: Arc<View>, fresh: bool },
+    Back {
+        view: Arc<View>,
+        anchor: Option<ScrolledAnchor>,
+        fresh: bool,
+    },
 }
 
 struct Watcher {
@@ -699,6 +705,7 @@ struct Thread {
     closed: Arc<AtomicBool>,
     woken: UnixStream,
     screen: Screen,
+    scrollback: usize,
     program: Program,
     buffer: Box<[u8]>,
     watchers: Vec<Watcher>,
@@ -1595,9 +1602,10 @@ impl Thread {
         }
         self.answered(&answers);
         let scrollback = self.screen.scrollback();
+        self.scrollback = scrollback;
         for watcher in &mut self.watchers {
             watcher.back = watcher.back.min(scrollback);
-            watcher.stale_back();
+            watcher.clear_back_anchor();
         }
         self.dirty = true;
         Ok(())
@@ -1906,6 +1914,7 @@ impl Thread {
         self.dirty = false;
         let (clusters, tracks) = (self.screen.clusters(), self.screen.tracks_mouse());
         let scrollback = self.screen.scrollback();
+        self.scrollback = scrollback;
         let mut ready = Vec::with_capacity(self.watchers.len());
         for (index, watcher) in self.watchers.iter_mut().enumerate() {
             if watcher.viewer.frames.has_frame_room() {
@@ -1957,17 +1966,27 @@ impl Thread {
                 continue;
             }
             if !views.iter().any(|(at, _)| *at == back) {
-                let view = Arc::new(self.screen.scrolled(back).map_err(io::Error::other)?);
+                let cached = watcher.back_cache();
+                let view = Arc::new(
+                    self.screen
+                        .scrolled_from(back, cached)
+                        .map_err(io::Error::other)?,
+                );
                 views.push((back, view));
             }
         }
         let size = self.screen.size();
+        let rows = usize::from(size.get().1);
         let mut batches: Vec<ScrolledBatch> = Vec::new();
         for &index in &ready {
             let watcher = &mut self.watchers[index];
             if watcher.back == 0 {
                 continue;
             }
+            let anchor = ScrolledAnchor {
+                top: scrollback - watcher.back,
+                scrollback_rows: watcher.back.min(rows),
+            };
             let flags = Flags {
                 clusters,
                 tracks,
@@ -2000,7 +2019,7 @@ impl Thread {
                 .map(|since| (since, view))
             };
             let Some((since, view)) = change else {
-                watcher.freshen_back();
+                watcher.freshen_back(anchor);
                 watcher.owed = false;
                 continue;
             };
@@ -2012,7 +2031,11 @@ impl Thread {
                 watcher.apply_sent(
                     sent,
                     Shown {
-                        at: At::Back { view, fresh: true },
+                        at: At::Back {
+                            view,
+                            anchor: Some(anchor),
+                            fresh: true,
+                        },
                         flags,
                     },
                 );
@@ -2024,6 +2047,7 @@ impl Thread {
             } else {
                 batches.push(ScrolledBatch {
                     view,
+                    anchor,
                     flags,
                     groups: vec![SinceGroup::new(index, since)],
                 });
@@ -2033,6 +2057,7 @@ impl Thread {
             let shown = Shown {
                 at: At::Back {
                     view: Arc::clone(&batch.view),
+                    anchor: Some(batch.anchor),
                     fresh: true,
                 },
                 flags: batch.flags,
@@ -2050,25 +2075,36 @@ impl Thread {
     }
 
     fn advance_watchers(&mut self, pushed: Pushed, resized: bool) {
+        let scrollback_before = self.scrollback;
         let scrollback = self.screen.scrollback();
+        self.scrollback = scrollback;
         let rows = usize::from(self.screen.size().get().1);
+        let evicted = match pushed {
+            Pushed::Rows(rows_pushed) => {
+                resized || scrollback_before.checked_add(rows_pushed) != Some(scrollback)
+            }
+            Pushed::Lost => true,
+        };
         for watcher in &mut self.watchers {
             let back_before = watcher.back;
             let back_after = pushed.moved(back_before, scrollback);
             assert!(back_after <= scrollback);
             watcher.back = back_after;
+            if evicted {
+                watcher.clear_back_anchor();
+            }
             if back_before == 0 {
                 assert_eq!(back_after, 0, "a watcher at the bottom stays there");
                 continue;
             }
-            let pinned = match pushed {
-                Pushed::Rows(_) if resized => false,
-                Pushed::Rows(_) if back_before < rows => false,
-                Pushed::Rows(rows_pushed) => {
-                    back_before.checked_add(rows_pushed) == Some(back_after)
-                }
-                Pushed::Lost => false,
-            };
+            let pinned = !evicted
+                && match pushed {
+                    Pushed::Rows(_) if back_before < rows => false,
+                    Pushed::Rows(rows_pushed) => {
+                        back_before.checked_add(rows_pushed) == Some(back_after)
+                    }
+                    Pushed::Lost => false,
+                };
             if pinned {
                 assert!(
                     back_after >= rows,
@@ -2111,9 +2147,29 @@ impl Watcher {
     fn fresh_back(&self) -> Option<(&Arc<View>, Flags)> {
         match &self.shown {
             Some(Shown {
-                at: At::Back { view, fresh: true },
+                at: At::Back {
+                    view, fresh: true, ..
+                },
                 flags,
             }) => Some((view, *flags)),
+            _ => None,
+        }
+    }
+
+    fn back_cache(&self) -> Option<ScrolledCache<'_>> {
+        match &self.shown {
+            Some(Shown {
+                at:
+                    At::Back {
+                        view,
+                        anchor: Some(anchor),
+                        ..
+                    },
+                ..
+            }) => Some(ScrolledCache {
+                view,
+                anchor: *anchor,
+            }),
             _ => None,
         }
     }
@@ -2128,14 +2184,26 @@ impl Watcher {
         }
     }
 
-    fn freshen_back(&mut self) {
+    fn clear_back_anchor(&mut self) {
+        if let Some(Shown {
+            at: At::Back { anchor, fresh, .. },
+            ..
+        }) = &mut self.shown
+        {
+            *anchor = None;
+            *fresh = false;
+        }
+    }
+
+    fn freshen_back(&mut self, next_anchor: ScrolledAnchor) {
         let Some(Shown {
-            at: At::Back { fresh, .. },
+            at: At::Back { anchor, fresh, .. },
             ..
         }) = &mut self.shown
         else {
             unreachable!("a look back that needs no frame was shown from back");
         };
+        *anchor = Some(next_anchor);
         *fresh = true;
     }
 }
@@ -2164,6 +2232,7 @@ impl SinceGroup {
 
 struct ScrolledBatch {
     view: Arc<View>,
+    anchor: ScrolledAnchor,
     flags: Flags,
     groups: Vec<SinceGroup>,
 }
@@ -2849,6 +2918,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             woken,
             screen: Screen::new(size, scrollback_bytes).unwrap(),
+            scrollback: 0,
             program: Program::Gone,
             buffer: vec![0; READ_BYTES].into_boxed_slice(),
             watchers: Vec::new(),
@@ -3117,6 +3187,157 @@ mod tests {
 
         thread.advance_watchers(Pushed::Lost, false);
         assert!(!fresh(&thread.watchers[0]));
+    }
+
+    fn cached_anchor(watcher: &Watcher) -> Option<ScrolledAnchor> {
+        match watcher.shown.as_ref() {
+            Some(Shown {
+                at: At::Back { anchor, .. },
+                ..
+            }) => *anchor,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn scrollback_anchor_persists_across_offsets_and_partial_overlap_and_clears_on_eviction() {
+        let size = Size::new(20, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..12 {
+            thread
+                .screen
+                .write(format!("seed-{index:02}\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let client = ClientId::next(&mut clients);
+        let mut scrolled_rx = add_watcher(&mut thread, client, 2);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        let initial_scrollback = thread.screen.scrollback();
+        assert_eq!(
+            cached_anchor(&thread.watchers[0]),
+            Some(ScrolledAnchor {
+                top: initial_scrollback - 2,
+                scrollback_rows: 2,
+            })
+        );
+
+        let written = thread.screen.write(b"\x1b[1;1HEDIT").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        assert!(!fresh(&thread.watchers[0]));
+        assert_eq!(
+            cached_anchor(&thread.watchers[0]),
+            Some(ScrolledAnchor {
+                top: initial_scrollback - 2,
+                scrollback_rows: 2,
+            })
+        );
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert_eq!(
+            *cached_back(&thread.watchers[0]),
+            thread.screen.scrolled(2).unwrap()
+        );
+
+        let written = thread.screen.write(b"\x1b[4;1H\r\nstream-1").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        assert!(!fresh(&thread.watchers[0]));
+        assert!(cached_anchor(&thread.watchers[0]).is_some());
+        let back_after_push = thread.watchers[0].back;
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert_eq!(
+            *cached_back(&thread.watchers[0]),
+            thread.screen.scrolled(back_after_push).unwrap()
+        );
+        assert_eq!(
+            cached_anchor(&thread.watchers[0]),
+            Some(ScrolledAnchor {
+                top: thread.screen.scrollback() - back_after_push,
+                scrollback_rows: back_after_push.min(4),
+            })
+        );
+
+        thread.back(client, Some(1));
+        assert!(!fresh(&thread.watchers[0]));
+        assert!(cached_anchor(&thread.watchers[0]).is_some());
+        let back_after_scroll = thread.watchers[0].back;
+        thread.framed = past;
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert_eq!(
+            *cached_back(&thread.watchers[0]),
+            thread.screen.scrolled(back_after_scroll).unwrap()
+        );
+
+        thread.advance_watchers(Pushed::Lost, false);
+        assert!(!fresh(&thread.watchers[0]));
+        assert_eq!(cached_anchor(&thread.watchers[0]), None);
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert!(cached_anchor(&thread.watchers[0]).is_some());
+
+        thread.resized(Size::new(24, 4).unwrap()).unwrap();
+        assert!(!fresh(&thread.watchers[0]));
+        assert_eq!(cached_anchor(&thread.watchers[0]), None);
+
+        let mut capped = test_thread(Size::new(200, 4).unwrap(), 1);
+        let mut cap_clients = None;
+        let cap_client = ClientId::next(&mut cap_clients);
+        for index in 0..8 {
+            capped
+                .screen
+                .write(format!("warm-{index:02}\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut cap_rx = add_watcher(&mut capped, cap_client, 3);
+        capped.frame().unwrap();
+        let _ = take_frame(&mut cap_rx);
+        assert!(cached_anchor(&capped.watchers[0]).is_some());
+
+        let mut saw_eviction = false;
+        for chunk in 0..200 {
+            use std::fmt::Write as _;
+            let mut batch = String::new();
+            for line in 0..32 {
+                let index = chunk * 32 + line;
+                let _ = write!(batch, "evict-{index:04}\r\n");
+            }
+            let before = capped.scrollback;
+            let written = capped.screen.write(batch.as_bytes()).unwrap();
+            let after = capped.screen.scrollback();
+            capped.advance_watchers(written.pushed, written.resized);
+            if let Pushed::Rows(pushed) = written.pushed
+                && before + pushed != after
+            {
+                saw_eviction = true;
+                assert_eq!(cached_anchor(&capped.watchers[0]), None);
+                assert!(!fresh(&capped.watchers[0]));
+                break;
+            }
+        }
+        assert!(saw_eviction, "expected real scrollback-cap eviction");
+        let back_after_eviction = capped.watchers[0].back;
+        capped.dirty = true;
+        capped.framed = past;
+        capped.frame().unwrap();
+        let _ = take_frame(&mut cap_rx);
+        assert_eq!(
+            *cached_back(&capped.watchers[0]),
+            capped.screen.scrolled(back_after_eviction).unwrap()
+        );
+        assert!(cached_anchor(&capped.watchers[0]).is_some());
     }
 
     #[test]
