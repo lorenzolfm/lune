@@ -710,6 +710,15 @@ struct ActiveTurn {
     harness: Harness,
     turn_key: Option<u64>,
     read_once_written: bool,
+    said: Option<Excerpt>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Readable {
+    #[default]
+    Nothing,
+    Unread(Excerpt),
+    Read,
 }
 
 #[derive(Debug)]
@@ -782,7 +791,7 @@ pub struct Ask {
     turn: Option<ActiveTurn>,
     talk: Talk,
     typed: Typed,
-    read_reply_version: Option<u64>,
+    readable: Readable,
     confirm_discard: bool,
     layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
@@ -811,7 +820,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::default(),
-            read_reply_version: None,
+            readable: Readable::Nothing,
             confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -843,7 +852,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::default(),
-            read_reply_version: None,
+            readable: Readable::Nothing,
             confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -908,7 +917,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::new(initial),
-            read_reply_version: None,
+            readable: Readable::Nothing,
             confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -954,16 +963,19 @@ impl Ask {
     }
 
     pub fn offers_read_aloud(&self) -> bool {
-        match &self.turn {
-            Some(turn) => !turn.read_once_written,
-            None => {
-                self.talk.latest_reply().is_some()
-                    && self.read_reply_version != Some(self.talk.version())
-            }
+        match (&self.turn, &self.readable) {
+            (Some(turn), _) => !turn.read_once_written,
+            (None, Readable::Unread(_)) => true,
+            (None, Readable::Nothing | Readable::Read) => false,
         }
     }
 
+    pub fn clear_confirm_discard(&mut self) -> bool {
+        std::mem::take(&mut self.confirm_discard)
+    }
+
     pub fn read_aloud(&mut self) -> ReadAloud {
+        self.confirm_discard = false;
         if let Some(turn) = &mut self.turn {
             if turn.read_once_written {
                 return ReadAloud::AskedBefore;
@@ -971,15 +983,20 @@ impl Ask {
             turn.read_once_written = true;
             return ReadAloud::OnceWritten;
         }
-        let Some(reply) = self.talk.latest_reply() else {
-            return ReadAloud::Nothing;
-        };
-        let version = self.talk.version();
-        if self.read_reply_version == Some(version) {
-            return ReadAloud::AskedBefore;
+        match std::mem::replace(&mut self.readable, Readable::Read) {
+            Readable::Unread(reply) => ReadAloud::Now((*reply).to_owned()),
+            Readable::Read => ReadAloud::AskedBefore,
+            Readable::Nothing => {
+                self.readable = Readable::Nothing;
+                ReadAloud::Nothing
+            }
         }
-        self.read_reply_version = Some(version);
-        ReadAloud::Now(reply.to_owned())
+    }
+
+    fn set_unread(&mut self, text: String) {
+        if let Some(excerpt) = Excerpt::of(text) {
+            self.readable = Readable::Unread(excerpt);
+        }
     }
 
     fn edit_key(&mut self, key: &PressedKey) -> Edited {
@@ -1164,7 +1181,9 @@ impl Ask {
                         Ok(harness) => harness,
                         Err(why) => {
                             self.typed.restore(words);
-                            self.talk.push(Said::Wrong(format!("ask: {why}")));
+                            let wrong = format!("ask: {why}");
+                            self.talk.push(Said::Wrong(wrong.clone()));
+                            self.set_unread(wrong);
                             return None;
                         }
                     },
@@ -1196,7 +1215,9 @@ impl Ask {
         let asked = match asked {
             Ok(asked) => asked,
             Err(why) => {
-                self.talk.push(Said::Wrong(format!("ask: {why}")));
+                let wrong = format!("ask: {why}");
+                self.talk.push(Said::Wrong(wrong.clone()));
+                self.set_unread(wrong);
                 return None;
             }
         };
@@ -1207,6 +1228,7 @@ impl Ask {
             harness: runner,
             turn_key: next_turn,
             read_once_written: false,
+            said: None,
         });
         assert!(self.turning(), "preparing a turn marks the ask as turning");
         Some(Pending {
@@ -1264,31 +1286,39 @@ impl Ask {
                 None
             }
             Heard::Step(Step::Said(said)) => {
+                if let Some(excerpt) = Excerpt::of(said.clone())
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.said = Some(excerpt);
+                }
                 self.talk.push(Said::Agent(said));
                 None
             }
             Heard::Ended(outcome) => {
                 let turn = self.turn.take()?;
-                match outcome {
+                let reply = match outcome {
                     Ok(()) => {
                         if let (AskMode::General { turned, .. }, Some(key)) =
                             (&mut self.mode, turn.turn_key)
                         {
                             *turned = Some(key);
                         }
+                        turn.said
                     }
                     Err(why) => {
-                        self.talk.push(Said::Wrong(why));
+                        self.talk.push(Said::Wrong(why.clone()));
                         if let AskMode::General { turned, .. } = &mut self.mode {
                             *turned = None;
                         }
+                        Excerpt::of(why).or(turn.said)
                     }
-                }
-                if turn.read_once_written
-                    && let Some(reply) = self.talk.latest_reply()
-                {
-                    self.read_reply_version = Some(self.talk.version());
-                    return Some(reply.to_owned());
+                };
+                if let Some(reply) = reply {
+                    if turn.read_once_written {
+                        self.readable = Readable::Read;
+                        return Some((*reply).to_owned());
+                    }
+                    self.readable = Readable::Unread(reply);
                 }
                 None
             }
@@ -1312,6 +1342,7 @@ impl Ask {
             harness,
             turn_key,
             read_once_written: false,
+            said: None,
         });
         id
     }
@@ -1345,7 +1376,11 @@ impl Ask {
             }
             if chord == aloud::KEY {
                 self.clear_selection();
-                return Mouse::ReadAloud;
+                return if self.offers_read_aloud() {
+                    Mouse::ReadAloud
+                } else {
+                    Mouse::Ignored
+                };
             }
         }
         let DrawnAsk::Shown {
@@ -3910,7 +3945,37 @@ mod tests {
         assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
         ask.stop(AskId::of(2));
         assert!(!ask.turning());
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
         assert_eq!(ask.heard(third, Heard::Ended(Ok(()))), None);
+
+        let silent = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            ask.heard(
+                silent,
+                Heard::Step(Step::Ran {
+                    id: "tool_1".to_owned(),
+                    command: "ls".to_owned(),
+                }),
+            ),
+            None
+        );
+        assert_eq!(ask.heard(silent, Heard::Ended(Ok(()))), None);
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
+
+        let failing_after_reply = ask.in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            ask.heard(
+                failing_after_reply,
+                Heard::Ended(Err("ask: timed out".to_owned())),
+            ),
+            Some("ask: timed out".to_owned())
+        );
+        assert!(!ask.offers_read_aloud());
+        assert_eq!(ask.read_aloud(), ReadAloud::AskedBefore);
 
         let mut failed = Ask::new(AskId::of(3), &view_row(), Path::new("/w"));
         let failing = failed.in_a_turn(Harness::ClaudeCode, None);
@@ -3989,6 +4054,15 @@ mod tests {
         );
 
         assert_eq!(ask.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(
+            ask.mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: read_x,
+                row: read_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Mouse::Ignored
+        );
         let queued_rows = footer(&mut ask, true);
         assert!(
             queued_rows

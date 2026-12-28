@@ -539,6 +539,11 @@ pub enum Event {
         from: u64,
         brief: String,
     },
+    ReadAsk {
+        voiced: Voiced,
+        from: u64,
+        answer: String,
+    },
     ControlAloud {
         voiced: Voiced,
         from: u64,
@@ -9692,6 +9697,11 @@ impl App {
                 from,
                 brief,
             } => self.read_for(voiced, from, |aloud| aloud.brief(&brief)),
+            Event::ReadAsk {
+                voiced,
+                from,
+                answer,
+            } => self.read_for(voiced, from, |aloud| aloud.ask(&answer)),
             Event::ControlAloud {
                 voiced,
                 from,
@@ -10924,7 +10934,11 @@ impl App {
                 if press_kind == PressKind::Repeat {
                     return false;
                 }
-                return self.read_aloud();
+                let cleared = match &mut self.over {
+                    Some(Over::Ask(ask)) => ask.clear_confirm_discard(),
+                    _ => false,
+                };
+                return cleared | self.read_aloud();
             }
             match &mut self.over {
                 Some(Over::Ask(ask)) => {
@@ -13162,7 +13176,7 @@ impl App {
                 match ask.mouse(mouse) {
                     ask::Mouse::Copied(excerpt) => self.copy_excerpt(excerpt),
                     ask::Mouse::ReadAloud => {
-                        let _ = self.read_aloud();
+                        let _ = self.read_over_ask();
                     }
                     ask::Mouse::Ignored | ask::Mouse::Started | ask::Mouse::Active => {}
                 }
@@ -13471,7 +13485,7 @@ impl App {
                 true
             }
             ask::Mouse::ReadAloud => {
-                let _ = self.read_aloud();
+                let _ = self.read_home_ask();
                 true
             }
         }
@@ -16752,33 +16766,23 @@ impl App {
     fn read_aloud(&mut self) -> bool {
         if self.desktop.reads() {
             let home_focused = self.home_focus() != home::Focus::Unfocused;
-            match &mut self.over {
+            let asked = match &mut self.over {
                 Some(Over::Brief(briefing)) => match briefing.read_aloud() {
                     ReadAloud::Now(brief) => return self.read_brief(&brief),
                     ReadAloud::OnceWritten => return true,
-                    ReadAloud::AskedBefore => {}
+                    ReadAloud::AskedBefore => None,
                 },
-                Some(Over::Ask(ask)) => match ask.read_aloud() {
-                    ask::ReadAloud::Now(answer) => {
-                        let _ = self.read_ask(&answer);
-                        return true;
-                    }
-                    ask::ReadAloud::OnceWritten => return true,
-                    ask::ReadAloud::AskedBefore | ask::ReadAloud::Nothing => {}
-                },
-                None if home_focused => {
-                    if let Some(Right::Home(shown)) = self.pane.right() {
-                        match self.homes.shown_mut(shown).read_aloud() {
-                            ask::ReadAloud::Now(answer) => {
-                                let _ = self.read_ask(&answer);
-                                return true;
-                            }
-                            ask::ReadAloud::OnceWritten => return true,
-                            ask::ReadAloud::AskedBefore | ask::ReadAloud::Nothing => {}
-                        }
-                    }
-                }
-                _ => {}
+                Some(Over::Ask(ask)) => Some(ask.read_aloud()),
+                None if home_focused => self.pane.right().and_then(|right| match right {
+                    Right::Home(shown) => Some(self.homes.shown_mut(shown).read_aloud()),
+                    Right::Worktree(_) | Right::Making(_) => None,
+                }),
+                _ => None,
+            };
+            if let Some(asked) = asked
+                && self.finish_read_ask(asked)
+            {
+                return true;
             }
         }
         let mut dirty = false;
@@ -16864,6 +16868,44 @@ impl App {
     }
 
     #[must_use]
+    fn read_over_ask(&mut self) -> bool {
+        if let Reader::Nobody(nobody) = self.desktop.reader() {
+            self.say_nobody(nobody);
+            return true;
+        }
+        let Some(Over::Ask(ask)) = &mut self.over else {
+            return false;
+        };
+        let asked = ask.read_aloud();
+        self.finish_read_ask(asked)
+    }
+
+    #[must_use]
+    fn read_home_ask(&mut self) -> bool {
+        if let Reader::Nobody(nobody) = self.desktop.reader() {
+            self.say_nobody(nobody);
+            return true;
+        }
+        let Some(Right::Home(shown)) = self.pane.right() else {
+            return false;
+        };
+        let asked = self.homes.shown_mut(shown).read_aloud();
+        self.finish_read_ask(asked)
+    }
+
+    #[must_use]
+    fn finish_read_ask(&mut self, asked: ask::ReadAloud) -> bool {
+        match asked {
+            ask::ReadAloud::Now(answer) => {
+                let _ = self.read_ask(&answer);
+                true
+            }
+            ask::ReadAloud::OnceWritten => true,
+            ask::ReadAloud::AskedBefore | ask::ReadAloud::Nothing => false,
+        }
+    }
+
+    #[must_use]
     fn read_ask(&mut self, answer: &str) -> bool {
         let mut dirty = false;
         match self.desktop.reader() {
@@ -16878,7 +16920,7 @@ impl App {
                     dirty = true;
                 }
             },
-            Reader::Another(holder) => holder.brief(answer),
+            Reader::Another(holder) => holder.ask(answer),
             Reader::Nobody(nobody) => {
                 self.say_nobody(nobody);
                 dirty = true;
@@ -18867,7 +18909,6 @@ impl App {
         };
         let (drawn, over_cursor, floating_cursor) = match &mut self.over {
             Some(Over::Brief(briefing)) => {
-                let reads = self.desktop.reads();
                 let (brief_cadence, cursor) = briefing.draw(buffer, right, now.system, reads);
                 cadence.merge(brief_cadence);
                 (Drawn::Nothing, cursor, None)
@@ -42070,8 +42111,8 @@ diff --git a/src/lib.rs b/src/lib.rs
         let mut received = Vec::new();
         lune_waits::eventually("voice holder hears queued ask answer", || {
             while let Ok(event) = holder_heard.try_recv() {
-                if let Event::ReadBrief { brief, .. } = event {
-                    received.push(brief);
+                if let Event::ReadAsk { answer, .. } = event {
+                    received.push(answer);
                 }
             }
             (received.len() == 1).then_some(())
@@ -42113,8 +42154,8 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(app.read_aloud());
         lune_waits::eventually("voice holder hears immediate ask answer", || {
             while let Ok(event) = holder_heard.try_recv() {
-                if let Event::ReadBrief { brief, .. } = event {
-                    received.push(brief);
+                if let Event::ReadAsk { answer, .. } = event {
+                    received.push(answer);
                 }
             }
             (received.len() == 2).then_some(())
@@ -42126,5 +42167,56 @@ diff --git a/src/lib.rs b/src/lib.rs
                 "Immediate ask answer.".to_owned(),
             ]
         );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn alt_u_in_ask_clears_confirm_discard_and_stale_footer_click_does_not_fall_through() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+
+        let number = ask::AskId::of(1);
+        let mut ask = Ask::new(number, &app.context(), Path::new("/w"));
+        let turn = ask.in_a_turn(agents::Harness::ClaudeCode, None);
+        let _ = ask.heard(
+            turn,
+            ask::Heard::Step(luned::asks::Step::Said("Answer.".to_owned())),
+        );
+        let _ = ask.heard(turn, ask::Heard::Ended(Ok(())));
+        ask.paste("draft");
+        app.give(app.pane.side(), Some(Over::Ask(ask)), now.system);
+
+        let esc = KeyEvent::from(KeyCode::Esc);
+        assert!(app.key(&esc, now));
+        assert!(matches!(app.over, Some(Over::Ask(_))));
+        let alt_u = KeyEvent::new(aloud::KEY.0, aloud::KEY.1);
+        assert!(app.key(&alt_u, now));
+        assert!(app.key(&esc, now));
+        assert!(
+            matches!(app.over, Some(Over::Ask(_))),
+            "Alt u clears confirm_discard so a single Esc afterwards asks to confirm again"
+        );
+
+        assert!(!app.read_over_ask());
+        let mut received = Vec::new();
+        lune_waits::eventually("voice holder hears only the single ask answer", || {
+            while let Ok(event) = holder_heard.try_recv() {
+                if let Event::ReadAsk { answer, .. } = event {
+                    received.push(answer);
+                } else if matches!(event, Event::ReadAloud { .. }) {
+                    panic!("read_over_ask must never fall through to selection");
+                }
+            }
+            (received.len() == 1).then_some(())
+        });
+        assert_eq!(received, vec!["Answer.".to_owned()]);
     }
 }
