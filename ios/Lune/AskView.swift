@@ -23,6 +23,7 @@ struct AskView: View {
     @State private var pendingEdit: String?
     @State private var confirmation: AskConfirmation?
     @State private var listener = AskListener()
+    @State private var surface = UUID()
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -40,9 +41,12 @@ struct AskView: View {
                 LabeledProgressView("Waiting for Claude")
             }
         }
-        .announce(briefStatus.failure.map(Spoken.error))
+        .announce(
+            place.isTalk && activeMachineIsReached ? briefStatus.settledSpoken : nil,
+            surface: surface
+        )
         .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
-        .announceReachability(of: activeMachineReach)
+        .announceReachability(of: activeMachineReach, surface: surface)
         .announceNews(of: turns.last)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)

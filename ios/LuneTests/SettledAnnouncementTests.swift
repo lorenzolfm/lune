@@ -193,6 +193,118 @@ struct SettledAnnouncementTests {
         #expect(
             posted.last == Spoken("Error: Couldn’t load overnight queue on nixos: refused", .high))
     }
+
+    @Test func briefStatusSettledSpokenCoversAllCases() throws {
+        let brief = try #require(
+            LoadedBrief(
+                TalkBrief(
+                    session: "s1", briefedAt: nil, brief: "All quiet", preparing: false, error: nil)
+            ))
+
+        #expect(BriefStatus.empty.settledSpoken == nil)
+        #expect(
+            BriefStatus.loading(existing: nil, request: .fetch, machine: "mac").settledSpoken
+                == SettledSpoken(
+                    Spoken("Loading brief…", .low), settles: AnnouncementBus.busySettle))
+        #expect(
+            BriefStatus.preparing(existing: brief).settledSpoken
+                == SettledSpoken(
+                    Spoken("Preparing brief…", .low), settles: AnnouncementBus.busySettle))
+        #expect(BriefStatus.ready(brief).settledSpoken == SettledSpoken(Spoken("Brief ready")))
+        #expect(
+            BriefStatus.failed(existing: brief, message: "connection lost").settledSpoken
+                == SettledSpoken(Spoken.error("connection lost")))
+    }
+
+    @Test func fastBriefLoadCancelsPendingLoadingAnnouncement() async throws {
+        let brief = try #require(
+            LoadedBrief(
+                TalkBrief(
+                    session: "s1", briefedAt: nil, brief: "All quiet", preparing: false, error: nil)
+            ))
+        var posted: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let surface = UUID()
+        let tracker = SettledAnnouncementTracker()
+        let loading =
+            BriefStatus.loading(existing: nil, request: .fetch, machine: "mac").settledSpoken
+        let ready = BriefStatus.ready(brief).settledSpoken
+
+        bus.uncover(surface)
+        tracker.sync(loading, isActive: true, surface: surface, in: bus)
+        await Task.yield()
+        #expect(posted.isEmpty)
+
+        tracker.cancelIfChanged(ready, in: bus)
+        tracker.sync(ready, isActive: true, surface: surface, in: bus)
+        #expect(posted == [Spoken("Brief ready")])
+
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted == [Spoken("Brief ready")])
+    }
+
+    @Test func preparingBriefSettlesThenAnnouncesReady() async throws {
+        let brief = try #require(
+            LoadedBrief(
+                TalkBrief(
+                    session: "s1", briefedAt: nil, brief: "All quiet", preparing: false, error: nil)
+            ))
+        var posted: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let surface = UUID()
+        let tracker = SettledAnnouncementTracker()
+        let preparing = BriefStatus.preparing(existing: nil).settledSpoken
+        let ready = BriefStatus.ready(brief).settledSpoken
+
+        bus.uncover(surface)
+        tracker.sync(preparing, isActive: true, surface: surface, in: bus)
+        await Task.yield()
+        #expect(posted.isEmpty)
+
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted == [Spoken("Preparing brief…", .low)])
+
+        tracker.sync(ready, isActive: true, surface: surface, in: bus)
+        #expect(posted == [Spoken("Preparing brief…", .low), Spoken("Brief ready")])
+    }
+
+    @Test func coveredTalkSurfaceSuppressesBriefStatusAnnouncements() async throws {
+        let brief = try #require(
+            LoadedBrief(
+                TalkBrief(
+                    session: "s1", briefedAt: nil, brief: "All quiet", preparing: false, error: nil)
+            ))
+        var posted: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let talk = UUID()
+        let sheet = UUID()
+        let tracker = SettledAnnouncementTracker()
+        let preparing = BriefStatus.preparing(existing: nil).settledSpoken
+        let ready = BriefStatus.ready(brief).settledSpoken
+        let failed = BriefStatus.failed(existing: brief, message: "timeout").settledSpoken
+
+        bus.uncover(talk)
+        bus.uncover(sheet)
+        tracker.sync(preparing, isActive: true, surface: talk, in: bus)
+        await Task.yield()
+        sleeps.resumeAll()
+        await Task.yield()
+        tracker.sync(ready, isActive: true, surface: talk, in: bus)
+        tracker.sync(failed, isActive: true, surface: talk, in: bus)
+        #expect(posted.isEmpty)
+
+        bus.close(sheet)
+        tracker.sync(ready, isActive: true, surface: talk, in: bus)
+        #expect(posted == [Spoken("Brief ready")])
+    }
 }
 
 @MainActor

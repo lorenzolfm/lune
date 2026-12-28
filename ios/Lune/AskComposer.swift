@@ -110,6 +110,21 @@ enum BriefStatus: Equatable {
         if case .failed(_, let message, _) = self { message } else { nil }
     }
 
+    var settledSpoken: SettledSpoken? {
+        switch self {
+        case .empty:
+            nil
+        case .loading:
+            SettledSpoken(Spoken("Loading brief…", .low), settles: AnnouncementBus.busySettle)
+        case .preparing:
+            SettledSpoken(Spoken("Preparing brief…", .low), settles: AnnouncementBus.busySettle)
+        case .ready:
+            SettledSpoken(Spoken("Brief ready"))
+        case .failed(_, let message, _):
+            SettledSpoken(Spoken.error(message))
+        }
+    }
+
     var isEmpty: Bool {
         self == .empty
     }
