@@ -74,4 +74,18 @@ struct DynamicTypeTests {
             }
         }
     }
+
+    @Test func terminalRetryButtonMeetsMinimumTouchTarget() {
+        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let sizes: [DynamicTypeSize] = [.xSmall, .large, .accessibility5]
+
+        for typeSize in sizes {
+            let host = UIHostingController(
+                rootView: TerminalRetryButton(retry: {})
+                    .dynamicTypeSize(typeSize))
+            let fitted = host.sizeThatFits(in: bounds)
+            #expect(fitted.width >= Palette.Spacing.touchTarget)
+            #expect(fitted.height >= Palette.Spacing.touchTarget)
+        }
+    }
 }
