@@ -195,4 +195,55 @@ struct InboxTerminalRoutingTests {
         #expect(
             InboxTerminalDestination.forNeed(need, title: "Main orchestrator", in: nil) == nil)
     }
+
+    @Test func pushRouterOpensInboxTerminalAndGuardsDuplicatePushes() {
+        let router = PushRouter()
+        let first = InboxTerminalDestination.session(
+            FakeTerminalKey(machine: "mac", visitKey: "9-900"))
+        let second = InboxTerminalDestination.terminal(
+            TerminalPlace(
+                terminal: FakeTerminalKey(machine: "mac", visitKey: "10-1000"),
+                title: "codex"))
+
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.openInboxTerminal(first))
+        #expect(router.inboxPath.count == 1)
+        #expect(router.routeSequence == 0)
+
+        #expect(!router.openInboxTerminal(first))
+        #expect(!router.openInboxTerminal(second))
+        #expect(router.inboxPath.count == 1)
+
+        router.inboxPath.removeLast()
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.openInboxTerminal(second))
+        #expect(router.inboxPath.count == 1)
+    }
+
+    @Test func pushDeepLinkAfterInboxTerminalPushResetsPathToNotifiedTerminal() throws {
+        let router = PushRouter()
+        let first = InboxTerminalDestination.session(
+            FakeTerminalKey(machine: "mac", visitKey: "11-1100"))
+        let second = InboxTerminalDestination.terminal(
+            TerminalPlace(
+                terminal: FakeTerminalKey(machine: "mac", visitKey: "12-1200"),
+                title: "claude"))
+
+        #expect(router.openInboxTerminal(first))
+        #expect(router.inboxPath.count == 1)
+
+        let deepLink = try #require(
+            PushDeepLink(machine: "mac", terminalId: 13, terminalMade: 1300))
+        router.route(deepLink, hasModel: true)
+        #expect(router.selectedTab == .inbox)
+        #expect(router.inboxPath.count == 1)
+        let opened = try #require(router.lastOpenedTerminal)
+        #expect(opened.machine() == "mac")
+        #expect(opened.visitKey() == "13-1300")
+        #expect(router.routeSequence == 1)
+
+        router.inboxPath.removeLast()
+        #expect(router.openInboxTerminal(second))
+        #expect(router.inboxPath.count == 1)
+    }
 }

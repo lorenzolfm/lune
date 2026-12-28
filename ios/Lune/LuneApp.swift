@@ -89,10 +89,8 @@ private struct MainTabs: View {
         .onChange(of: pushRouter.pendingDeepLink) { _, _ in
             _ = pushRouter.consumePendingIfReady(hasModel: luned.hasModel)
         }
-        .onChange(of: pushRouter.routeSequence) { _, _ in
-            asking = false
-            machines = false
-        }
+        .dismissOnPushRoute($asking)
+        .dismissOnPushRoute($machines)
         .sheet(isPresented: $asking) {
             AskSheet(asking: $asking, chats: $chats)
         }

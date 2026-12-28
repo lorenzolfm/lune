@@ -150,4 +150,32 @@ struct PushDeepLinkTests {
         #expect(opened.visitKey() == "4-555")
         #expect(router.routeSequence == 1)
     }
+
+    @Test func pushDeepLinkResetsExistingInboxTerminalPathAndAllowsSubsequentPush() throws {
+        let router = PushRouter()
+        let first = InboxTerminalDestination.session(
+            FakeTerminalKey(machine: "mac-mini", visitKey: "1-100"))
+        let second = InboxTerminalDestination.session(
+            FakeTerminalKey(machine: "mac-mini", visitKey: "2-200"))
+
+        #expect(router.openInboxTerminal(first))
+        #expect(router.inboxPath.count == 1)
+        #expect(router.routeSequence == 0)
+
+        let deepLink = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 9, terminalMade: 900))
+        router.route(deepLink, hasModel: true)
+        #expect(router.selectedTab == .inbox)
+        #expect(router.inboxPath.count == 1)
+        let opened = try #require(router.lastOpenedTerminal)
+        #expect(opened.machine() == "mac-mini")
+        #expect(opened.visitKey() == "9-900")
+        #expect(router.routeSequence == 1)
+
+        router.inboxPath.removeLast()
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.openInboxTerminal(second))
+        #expect(router.inboxPath.count == 1)
+        #expect(router.routeSequence == 1)
+    }
 }

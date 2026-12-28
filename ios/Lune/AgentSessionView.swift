@@ -90,6 +90,7 @@ struct AgentSessionView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
+        .dismissOnPushRoute($asking)
         .onAppear { luned.saw(terminal) }
         .onDisappear { luned.saw(terminal) }
         .onChange(of: mode) { luned.saw(terminal) }

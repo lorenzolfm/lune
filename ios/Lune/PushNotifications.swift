@@ -219,6 +219,15 @@ final class PushRouter {
         routeSequence &+= 1
         return terminal
     }
+
+    @discardableResult
+    func openInboxTerminal(_ destination: InboxTerminalDestination) -> Bool {
+        guard inboxPath.isEmpty else {
+            return false
+        }
+        inboxPath.append(destination)
+        return true
+    }
 }
 
 @MainActor
@@ -302,6 +311,35 @@ final class LuneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
             pushRouter.route(deepLink, hasModel: luned?.hasModel ?? false)
         } else {
             pendingDeepLink = deepLink
+        }
+    }
+}
+
+private struct DismissOnPushRouteModifier: ViewModifier {
+    @Environment(PushRouter.self) private var pushRouter
+    let dismiss: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: pushRouter.routeSequence) { _, _ in
+            dismiss()
+        }
+    }
+}
+
+extension View {
+    func dismissOnPushRoute(perform dismiss: @escaping () -> Void) -> some View {
+        modifier(DismissOnPushRouteModifier(dismiss: dismiss))
+    }
+
+    func dismissOnPushRoute(_ isPresented: Binding<Bool>) -> some View {
+        dismissOnPushRoute {
+            isPresented.wrappedValue = false
+        }
+    }
+
+    func dismissOnPushRoute<Item>(_ item: Binding<Item?>) -> some View {
+        dismissOnPushRoute {
+            item.wrappedValue = nil
         }
     }
 }

@@ -61,7 +61,7 @@ struct InboxMachineFilter: Equatable {
 
 struct InboxView: View {
     let model: Model
-    @State private var openedTerminal: InboxTerminalDestination?
+    @Environment(PushRouter.self) private var pushRouter
     @State private var machineFilter = InboxMachineFilter()
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
@@ -91,7 +91,6 @@ struct InboxView: View {
             warningDismissals.reconcile(model: model)
         }
         .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
-        .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
             if InboxMachineFilter.canFilter(availableMachines: names) {
                 machineFilterMenu
@@ -100,6 +99,7 @@ struct InboxView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
+        .dismissOnPushRoute($asking)
         .actionFailureAlert($failed)
         .onChange(of: names) { _, updatedNames in
             machineFilter.reconcile(availableMachines: updatedNames)
@@ -152,9 +152,8 @@ struct InboxView: View {
     }
 
     private func openTerminal(_ destination: InboxTerminalDestination) {
-        guard openedTerminal == nil else { return }
+        guard pushRouter.openInboxTerminal(destination) else { return }
         sensory.fire(.impact(weight: .light))
-        openedTerminal = destination
     }
 
     private func openAsk(_ place: AskPlace) {

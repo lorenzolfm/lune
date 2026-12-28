@@ -185,6 +185,9 @@ private struct FlowHoldEditModifier: ViewModifier {
                     onCancel: { coordinator.dismissHoldEdit() }
                 )
             }
+            .dismissOnPushRoute {
+                coordinator.dismissHoldEdit()
+            }
     }
 }
 
