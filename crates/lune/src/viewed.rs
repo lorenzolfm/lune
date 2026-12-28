@@ -11465,8 +11465,15 @@ diff --git a/src/lib.rs b/src/lib.rs
             SingleKeyShortcuts::Enabled,
         );
         assert!(viewed.layout.boards[&view_id].is_capturing_keys());
-        let _ = viewed.key(&d, 6, false, SingleKeyShortcuts::Enabled);
-        let _ = viewed.key(&d, 7, false, SingleKeyShortcuts::Enabled);
+        assert!(matches!(
+            viewed.key(&d, 6, false, SingleKeyShortcuts::Enabled),
+            (Heeded::Changed, ReviewAction::None)
+        ));
+        assert!(!viewed.layout.boards[&view_id].is_capturing_keys());
+        assert!(matches!(
+            viewed.key(&d, 7, false, SingleKeyShortcuts::Enabled),
+            (Heeded::Quiet, ReviewAction::None)
+        ));
         assert!(viewed.showing_board());
         assert_eq!(viewed.layout.focused_kind(), FocusedKind::Board);
 

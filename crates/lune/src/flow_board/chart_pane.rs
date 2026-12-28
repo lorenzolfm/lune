@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use super::Reveals;
 use super::chart::{Held, NodeKey, Path};
 use super::model::{At, Board, Card};
-use super::render::{self, Lit, put};
+use super::render::{self, Lit, MoreBanners, put};
 use super::view::{self, Asked, Layouts, Placed, Spot, View};
 use crate::cursor::{self, CursorPlacement};
 use crate::moonlight;
@@ -34,7 +34,7 @@ struct Laid {
     window: Range<usize>,
     layers: usize,
     hidden: [Option<Rect>; 2],
-    more: [Option<Rect>; 2],
+    more: MoreBanners,
 }
 
 impl Laid {
@@ -365,15 +365,12 @@ impl ChartPane {
         if !self.laid.body.contains(at) {
             return Pressed::Nothing;
         }
-        let step = usize::from(self.laid.body.height.saturating_sub(2).max(1)).cast_signed();
-        for (more, by) in self.laid.more.into_iter().zip([-step, step]) {
-            if more.is_some_and(|more| more.contains(at)) {
-                return if self.scroll(by) {
-                    Pressed::Scrolled
-                } else {
-                    Pressed::Nothing
-                };
-            }
+        if let Some(by) = self.laid.more.scroll_step_at(at, self.laid.body.height) {
+            return if self.scroll(by) {
+                Pressed::Scrolled
+            } else {
+                Pressed::Nothing
+            };
         }
         let row = self.top + usize::from(at.y - self.laid.body.y);
         let x = at.x - self.laid.body.x;
@@ -457,7 +454,7 @@ impl ChartPane {
             window: view.window.clone(),
             layers: layers.unwrap_or(0),
             hidden: hidden.unwrap_or_default().map(|at| at.map(local)),
-            more: more.map(|at| at.map(local)),
+            more: more.translated(area),
             placed: view.placed,
         };
         let row = rows?
@@ -582,7 +579,7 @@ fn draw_body(
     view: &View,
     top: usize,
     drawn: &Drawn<'_>,
-) -> [Option<Rect>; 2] {
+) -> MoreBanners {
     let shown = top..top + usize::from(body.height);
     let y_of = |row: usize| {
         let row = row.checked_sub(top).filter(|_| shown.contains(&row))?;

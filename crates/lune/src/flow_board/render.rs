@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -781,16 +781,49 @@ impl LaneLook<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoreBanners {
+    above: Option<Rect>,
+    below: Option<Rect>,
+}
+
+impl MoreBanners {
+    #[must_use]
+    pub fn translated(self, origin: Rect) -> MoreBanners {
+        let local = |at: Rect| Rect {
+            x: at.x - origin.x,
+            y: at.y - origin.y,
+            ..at
+        };
+        MoreBanners {
+            above: self.above.map(local),
+            below: self.below.map(local),
+        }
+    }
+
+    #[must_use]
+    pub fn scroll_step_at(self, at: Position, body_height: u16) -> Option<isize> {
+        let step = usize::from(body_height.saturating_sub(2).max(1)).cast_signed();
+        if self.above.is_some_and(|banner| banner.contains(at)) {
+            Some(-step)
+        } else if self.below.is_some_and(|banner| banner.contains(at)) {
+            Some(step)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn draw_lane(
     buffer: &mut Buffer,
     body: Rect,
     held: &LaneRows,
     top: usize,
     look: &LaneLook<'_>,
-) -> [Option<Rect>; 2] {
+) -> MoreBanners {
     let room = usize::from(body.height);
     if body.is_empty() {
-        return [None; 2];
+        return MoreBanners::default();
     }
     let shown = top..(top + room).min(held.rows.len());
     let dropped = Line::styled(
@@ -842,9 +875,9 @@ pub fn draw_lane(
     draw_more(buffer, body, above, below)
 }
 
-pub fn draw_more(buffer: &mut Buffer, body: Rect, above: usize, below: usize) -> [Option<Rect>; 2] {
+pub fn draw_more(buffer: &mut Buffer, body: Rect, above: usize, below: usize) -> MoreBanners {
     if body.is_empty() {
-        return [None; 2];
+        return MoreBanners::default();
     }
     let mut hinted = |y: u16, count: usize, mark: &str| {
         let said = format!("{mark} {count} more");
@@ -865,7 +898,10 @@ pub fn draw_more(buffer: &mut Buffer, body: Rect, above: usize, below: usize) ->
     };
     let top = (above > 0).then(|| hinted(body.y, above, "↑"));
     let bottom = (below > 0 && body.height > 1).then(|| hinted(body.bottom() - 1, below, "↓"));
-    [top, bottom]
+    MoreBanners {
+        above: top,
+        below: bottom,
+    }
 }
 
 fn draw_card_row(
