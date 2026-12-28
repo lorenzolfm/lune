@@ -28,8 +28,8 @@ let
   runner =
     import
       (builtins.fetchurl {
-        url = "https://raw.githubusercontent.com/lorenzolfm/garimpo/88584c119a18244bf9de45ad6240f6522ed6a849/nix/runner-entrypoint.nix";
-        sha256 = "8d1eee22cd14b60f0bae8c5b60828dacae5495170dae5082eefc3b93c16739fa";
+        url = "https://raw.githubusercontent.com/lorenzolfm/garimpo/731b7c8955ed3842620431d48701220cb714591a/nix/runner-entrypoint.nix";
+        sha256 = "84a2400da77ab907bc03d73b658af08e0f76bf08c826fb5b3d81ce7370f51c15";
       })
       {
         inherit pkgs;
@@ -244,6 +244,17 @@ assert pkgs.stdenv.hostPlatform.isLinux;
         -e HOME=/tmp -e TMPDIR=/tmp -e GARIMPO_PROJECT=${manifest.project.slug}
         -e GARIMPO_COMMIT_REF=${lune.rev or "0000000"} -e GARIMPO_RUN_ID=smoke
       )
+      docker run "''${options[@]}" --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+        -e GARIMPO_TARGET=acl -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=10 \
+        -e GARIMPO_WORKER_UID=65531 -e MOCK_MODE=panic \
+        --mount type=bind,src=${runner.package.mockFuzz},dst=/mock-fuzz,readonly \
+        --entrypoint /bin/sh ${fuzzName}:local -ec '
+          status=0
+          garimpo-job-run /mock-fuzz > /dev/null || status=$?
+          test "$status" -eq 77
+          crashes="/data/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID"
+          ${lib.getExe' pkgs.acl "getfacl"} -cnp "$crashes"/acl-*-panic-*
+        ' | grep -Fx 'user:65531:r--'
       ${lib.concatMapStrings (target: ''
         docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
           -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=2 \
