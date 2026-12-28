@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use lune_diff::{ExcerptBody, SelectionExcerpt};
 use lune_domain::projects::Dir;
 use luned::Destination;
-use luned::asks::{self, Asked, Marked, Step, Turn};
+use luned::asks::{self, Asked, CommandHarness, Marked, Step, Turn};
 use luned::headless::{self, Harness};
 use luned::transcripts::SessionId;
 use ratatui::buffer::Buffer;
@@ -121,7 +121,7 @@ enum Works {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GeneralSession {
     session: SessionId,
-    harness: Harness,
+    harness: CommandHarness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +277,14 @@ impl Typed {
             self.bump();
         }
         taken
+    }
+
+    fn restore(&mut self, text: String) {
+        let changed = self.as_str() != text;
+        self.field = Field::new(text);
+        if changed {
+            self.bump();
+        }
     }
 }
 
@@ -1169,7 +1177,16 @@ impl Ask {
             } => {
                 let harness = match pinned.as_ref() {
                     Some(pinned) => pinned.harness,
-                    None => picked,
+                    None => match CommandHarness::from_picked(picked) {
+                        Ok(harness) => harness,
+                        Err(why) => {
+                            self.typed.restore(words);
+                            let wrong = format!("ask: {why}");
+                            self.talk.push(Said::Wrong(wrong.clone()));
+                            self.set_unread(wrong);
+                            return None;
+                        }
+                    },
                 };
                 let turn = Turn::after(*turned);
                 let asked = Asked::general(
@@ -1181,7 +1198,7 @@ impl Ask {
                     harness,
                     marked,
                 );
-                (asked, harness, Some(turn.key()))
+                (asked, harness.harness(), Some(turn.key()))
             }
             AskMode::Review(ReviewSession::Unstarted { context }) => (
                 Asked::review_start(cwd, context, &words, picked),
@@ -1231,10 +1248,19 @@ impl Ask {
                 let turn = self.turn.as_mut()?;
                 match &mut self.mode {
                     AskMode::General { pinned, .. } => {
-                        turn.harness = runner;
+                        let harness = match CommandHarness::from_picked(runner) {
+                            Ok(harness) => harness,
+                            Err(why) => {
+                                self.talk.push(Said::Wrong(format!(
+                                    "ask: this session is not kept: {why}"
+                                )));
+                                return None;
+                            }
+                        };
+                        turn.harness = harness.harness();
                         *pinned = Some(GeneralSession {
                             session: id,
-                            harness: runner,
+                            harness,
                         });
                     }
                     AskMode::Review(review) => {
@@ -1490,11 +1516,17 @@ impl Ask {
         };
         let (inner, room) = (box_room.inner(), box_room.room());
         let switches = self.switches_agent();
+        let unsupported = switches
+            .then(|| CommandHarness::from_picked(picked).err())
+            .flatten();
         let mut footer = vec![Line::default()];
         let mut keys = if self.turning() {
             vec![(Hint::Esc, "Close")]
         } else if self.confirm_discard {
             vec![(Hint::Esc, "Press again to discard")]
+        } else if let Some(why) = &unsupported {
+            footer.extend(menu::says_lines(menu::Says::Wrong(why), inner));
+            vec![(Hint::Tab, "Switch"), (Hint::Esc, "Close")]
         } else {
             vec![
                 (Hint::Enter, "Send"),
@@ -1508,7 +1540,7 @@ impl Ask {
         if reads && self.offers_read_aloud() && !self.confirm_discard {
             keys.insert(keys.len() - 1, (Hint::Alt(READ_KEY), "Read aloud"));
         }
-        if switches && room >= AGENT_ROOM_MIN {
+        if switches && (unsupported.is_some() || room >= AGENT_ROOM_MIN) {
             footer.push(menu::agent_line(agents::Picked::ByYou(picked), inner));
         }
         let (keys_line, spots) = menu::keyed(inner, &keys);
@@ -2560,7 +2592,7 @@ mod tests {
             Some((
                 &GeneralSession {
                     session,
-                    harness: Harness::ClaudeCode,
+                    harness: CommandHarness::ClaudeCode,
                 },
                 Some(2),
             ))
@@ -3150,12 +3182,18 @@ mod tests {
     }
 
     #[test]
-    fn general_ask_box_accepts_codex_and_antigravity_and_switches_on_tab() {
-        for harness in [Harness::Codex, Harness::Antigravity] {
+    fn general_ask_box_warns_upfront_for_unsupported_harnesses_and_switches_on_tab() {
+        for unsupported in [Harness::Codex, Harness::Antigravity] {
             let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
             let area = Rect::new(0, 0, 72, 12);
             let mut buffer = Buffer::empty(area);
-            ask.draw(&mut buffer, area, harness, SystemTime::UNIX_EPOCH, false);
+            ask.draw(
+                &mut buffer,
+                area,
+                unsupported,
+                SystemTime::UNIX_EPOCH,
+                false,
+            );
             let text = (0..area.height)
                 .map(|y| {
                     (0..area.width)
@@ -3165,26 +3203,41 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(
-                text.contains(harness.program()),
-                "active harness is shown:\n{text}"
+                text.contains("claude") && text.contains("pi"),
+                "upfront notice names supported harnesses:\n{text}"
+            );
+            assert!(
+                text.contains(unsupported.program()),
+                "upfront notice names active unsupported harness:\n{text}"
             );
             assert!(
                 text.contains("<TAB>"),
-                "Tab harness switcher shown:\n{text}"
+                "upfront notice shows Tab harness switcher:\n{text}"
             );
 
             typed(&mut ask, "status?");
+            let mut turns = None;
+            assert!(
+                ask.prepare_turn(&mut turns, Marked::default(), unsupported)
+                    .is_none(),
+                "prepare_turn refuses unsupported harness instead of spawning claude"
+            );
+            assert_eq!(
+                ask.typed.as_str(),
+                "status?",
+                "typed input is preserved on refusal"
+            );
             assert_eq!(
                 ask.key(&key(KeyCode::Tab)),
                 Keyed::SwitchAgent,
                 "Tab requests switching agent in unpinned general ask"
             );
             assert_eq!(ask.typed.as_str(), "status?", "Tab preserves typed input");
-            let mut turns = None;
-            let pending = ask
-                .prepare_turn(&mut turns, Marked::default(), harness)
-                .expect("prepare_turn accepts all built-in harnesses");
-            assert_eq!(pending.asked.runner(), harness);
+            assert!(
+                ask.prepare_turn(&mut turns, Marked::default(), Harness::Pi)
+                    .is_some(),
+                "sending succeeds after switching to a supported harness"
+            );
         }
     }
 
@@ -3229,24 +3282,25 @@ mod tests {
     }
 
     #[test]
-    fn a_session_run_by_codex_or_antigravity_is_pinned_for_general_ask() {
-        for harness in [Harness::Codex, Harness::Antigravity] {
-            let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
-            let turn = ask.in_a_turn(harness, Some(1));
-            let id = SessionId::parse("7c221111-2222-4333-8444-555555555555").unwrap();
-            ask.heard(
-                turn,
-                Heard::Step(Step::Session {
-                    id: id.clone(),
-                    runner: harness,
-                }),
-            );
-            let expected = GeneralSession {
-                session: id,
-                harness,
-            };
-            assert_eq!(general_pinned(&ask), Some((&expected, None)));
-        }
+    fn a_session_run_by_an_agent_a_general_ask_cannot_resume_is_said() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        let id = SessionId::parse("7c221111-2222-4333-8444-555555555555").unwrap();
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id,
+                runner: Harness::Codex,
+            }),
+        );
+        assert_eq!(general_pinned(&ask), None);
+        assert!(
+            ask.talk
+                .latest_reply()
+                .is_some_and(|said| said.contains("not kept") && said.contains("codex")),
+            "{:?}",
+            ask.talk
+        );
     }
 
     #[test]
@@ -3664,7 +3718,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_turn_trims_input_and_starts_codex_turn() {
+    fn prepare_turn_refusal_updates_cached_prompt_when_input_is_trimmed() {
         let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         typed(&mut ask, "  status?  ");
         let area = Rect::new(0, 0, 72, 12);
@@ -3673,11 +3727,15 @@ mod tests {
         ask.draw(&mut before, area, Harness::Codex, t0, false);
 
         let mut turns = None;
-        let pending = ask
-            .prepare_turn(&mut turns, Marked::default(), Harness::Codex)
-            .expect("codex starts a general ask turn");
-        assert_eq!(pending.asked.runner(), Harness::Codex);
-        assert_eq!(ask.typed.as_str(), "");
+        assert!(
+            ask.prepare_turn(&mut turns, Marked::default(), Harness::Codex)
+                .is_none()
+        );
+        let lines = shown(&mut ask, 72, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("› status? ")),
+            "trimmed prompt renders after refusal: {lines:#?}"
+        );
     }
 
     #[test]

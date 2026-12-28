@@ -58,8 +58,8 @@ enum Asked {
 pub enum Runs {
     Claude { transcript: Option<PathBuf> },
     Codex { transcript: Option<PathBuf> },
-    Pi { transcript: Option<PathBuf> },
-    Antigravity { transcript: Option<PathBuf> },
+    Pi,
+    Antigravity,
     Unread(String),
 }
 
@@ -145,11 +145,11 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
             let asks = seen_asks(&screen, PromptStyle::Codex);
             (asks, transcript.as_deref().and_then(codex_said_in))
         }
-        Runs::Pi { transcript: _ } => {
+        Runs::Pi => {
             let asks = seen_asks(&screen, PromptStyle::Pi);
             (asks, None)
         }
-        Runs::Antigravity { transcript: _ } => {
+        Runs::Antigravity => {
             let asks = seen_asks(&screen, PromptStyle::Antigravity);
             (asks, None)
         }
@@ -166,8 +166,8 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
     let style = match runs {
         Runs::Claude { .. } => PromptStyle::Claude,
         Runs::Codex { .. } => PromptStyle::Codex,
-        Runs::Pi { .. } => PromptStyle::Pi,
-        Runs::Antigravity { .. } => PromptStyle::Antigravity,
+        Runs::Pi => PromptStyle::Pi,
+        Runs::Antigravity => PromptStyle::Antigravity,
         Runs::Unread(why) => return Err(Unanswered::Refused(why.clone())),
     };
     let Answer { shown, asked } = answer;
@@ -791,7 +791,7 @@ mod tests {
         let pi_words = seen_asks("❯ waiting for input\n", PromptStyle::Pi);
         assert_eq!(pi_words, Asks::Words(()));
 
-        let pi_menu = seen_asks(" Confirm?\n → Yes\n   No\n", PromptStyle::Pi);
+        let pi_menu = seen_asks(" Confirm?\n → 1. Yes\n   2. No\n", PromptStyle::Pi);
         assert_eq!(
             pi_menu,
             Asks::Menu(waiting_response::Menu {

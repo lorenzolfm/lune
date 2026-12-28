@@ -183,6 +183,37 @@ fn scan_siblings<'a>(
     (found, span)
 }
 
+fn numbered_menu_at<'a>(
+    tail: &[&'a str],
+    at: usize,
+    sibling: usize,
+    chosen: &'a str,
+) -> Option<(Vec<&'a str>, usize, &'a str, Vec<&'a str>)> {
+    let (chosen_number, chosen_label) = numbered_choice(chosen)?;
+    let mut expected_above = NonZeroUsize::new(chosen_number.get() - 1);
+    let (above, span) = scan_siblings(tail[..at].iter().copied().rev(), sibling, |text| {
+        let expected = expected_above?;
+        let (number, label) = numbered_choice(text)?;
+        (number == expected).then(|| {
+            expected_above = NonZeroUsize::new(expected.get() - 1);
+            label
+        })
+    });
+    if expected_above.is_some() {
+        return None;
+    }
+    let mut expected_below = chosen_number.checked_add(1);
+    let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, |text| {
+        let expected = expected_below?;
+        let (number, label) = numbered_choice(text)?;
+        (number == expected).then(|| {
+            expected_below = expected.checked_add(1);
+            label
+        })
+    });
+    Some((above, at - span, chosen_label, below))
+}
+
 fn menu_at(
     tail: &[&str],
     at: usize,
@@ -198,61 +229,8 @@ fn menu_at(
             let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, Some);
             (above, at - span, chosen, below)
         }
-        PromptStyle::Codex => {
-            let (chosen_number, chosen_label) = numbered_choice(chosen)?;
-            let mut expected_above = NonZeroUsize::new(chosen_number.get() - 1);
-            let (above, span) = scan_siblings(tail[..at].iter().copied().rev(), sibling, |text| {
-                let expected = expected_above?;
-                let (number, label) = numbered_choice(text)?;
-                (number == expected).then(|| {
-                    expected_above = NonZeroUsize::new(expected.get() - 1);
-                    label
-                })
-            });
-            if expected_above.is_some() {
-                return None;
-            }
-            let mut expected_below = chosen_number.checked_add(1);
-            let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, |text| {
-                let expected = expected_below?;
-                let (number, label) = numbered_choice(text)?;
-                (number == expected).then(|| {
-                    expected_below = expected.checked_add(1);
-                    label
-                })
-            });
-            (above, at - span, chosen_label, below)
-        }
-        PromptStyle::Pi | PromptStyle::Antigravity => {
-            if let Some((chosen_number, chosen_label)) = numbered_choice(chosen) {
-                let mut expected_above = NonZeroUsize::new(chosen_number.get() - 1);
-                let (above, span) =
-                    scan_siblings(tail[..at].iter().copied().rev(), sibling, |text| {
-                        let expected = expected_above?;
-                        let (number, label) = numbered_choice(text)?;
-                        (number == expected).then(|| {
-                            expected_above = NonZeroUsize::new(expected.get() - 1);
-                            label
-                        })
-                    });
-                if expected_above.is_some() {
-                    return None;
-                }
-                let mut expected_below = chosen_number.checked_add(1);
-                let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, |text| {
-                    let expected = expected_below?;
-                    let (number, label) = numbered_choice(text)?;
-                    (number == expected).then(|| {
-                        expected_below = expected.checked_add(1);
-                        label
-                    })
-                });
-                (above, at - span, chosen_label, below)
-            } else {
-                let (above, span) = scan_siblings(tail[..at].iter().copied().rev(), sibling, Some);
-                let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, Some);
-                (above, at - span, chosen, below)
-            }
+        PromptStyle::Codex | PromptStyle::Pi | PromptStyle::Antigravity => {
+            numbered_menu_at(tail, at, sibling, chosen)?
         }
     };
     if above.is_empty() && below.is_empty() {
@@ -269,10 +247,8 @@ fn menu_at(
     let labels: Vec<String> = shown
         .enumerate()
         .map(|(index, label)| match style {
-            PromptStyle::Claude | PromptStyle::Pi | PromptStyle::Antigravity => {
-                unnumbered(index, label)
-            }
-            PromptStyle::Codex => (*label).to_owned(),
+            PromptStyle::Claude => unnumbered(index, label),
+            PromptStyle::Codex | PromptStyle::Pi | PromptStyle::Antigravity => (*label).to_owned(),
         })
         .collect();
     assert_eq!(labels.len(), above.len() + 1 + below.len());
@@ -795,8 +771,15 @@ mod tests {
 
     #[test]
     fn the_cursor_is_as_wide_as_its_characters() {
-        for cursor in [CLAUDE_CURSOR, CODEX_CURSOR] {
-            assert_eq!(cursor.chars().count(), CURSOR_WIDTH);
+        for style in [
+            PromptStyle::Claude,
+            PromptStyle::Codex,
+            PromptStyle::Pi,
+            PromptStyle::Antigravity,
+        ] {
+            for cursor in style.cursors() {
+                assert_eq!(cursor.chars().count(), CURSOR_WIDTH, "{cursor:?}");
+            }
         }
     }
 
@@ -974,7 +957,7 @@ mod tests {
 
     #[test]
     fn pi_and_antigravity_menus_and_text_inputs_are_read() {
-        let pi_menu = " Select an option\n → Approve once\n   Deny\n";
+        let pi_menu = " Select an option\n → 1. Approve once\n   2. Deny\n";
         let Seen::Menu(pi_choices) = Seen::of_style(pi_menu, PromptStyle::Pi) else {
             panic!("expected Pi menu");
         };
@@ -1001,5 +984,31 @@ mod tests {
             Seen::of_style("> ask anything\n", PromptStyle::Antigravity),
             Seen::Words
         );
+
+        let double_numbered = " Pick step\n ● 1. 1. First step\n   2. 2. Second step\n";
+        let Seen::Menu(preserved) = Seen::of_style(double_numbered, PromptStyle::Antigravity)
+        else {
+            panic!("expected numbered menu with literal number prefix in label");
+        };
+        assert_eq!(preserved.labels(), &["1. First step", "2. Second step"]);
+
+        for ordinary in [
+            "> quoted line\n  continued text\n",
+            "● Done.\n  details here\n",
+            "❯ fix the failing\n  socket test\n",
+            "› Ask anything\n  ? for shortcuts\n",
+            "→ step one\n  indented note\n",
+        ] {
+            assert_eq!(
+                Seen::of_style(ordinary, PromptStyle::Pi),
+                Seen::Words,
+                "pi must not misread ordinary text as a menu: {ordinary:?}"
+            );
+            assert_eq!(
+                Seen::of_style(ordinary, PromptStyle::Antigravity),
+                Seen::Words,
+                "antigravity must not misread ordinary text as a menu: {ordinary:?}"
+            );
+        }
     }
 }

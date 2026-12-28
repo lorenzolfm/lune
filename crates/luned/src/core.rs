@@ -2190,14 +2190,25 @@ impl Known {
             let agent = agents
                 .iter()
                 .find(|agent| agent.terminal.as_ref() == Some(&api_key));
-            let status = agent.map(AgentStatus::of_api);
-            let harness = agent.and_then(|agent| Harness::said(Some(agent.runs_in().into())).ok());
+            let view_agent = match agent {
+                None => crate::talk::TalkViewAgent::None,
+                Some(agent) => match AgentStatus::of_api(agent) {
+                    AgentStatus::Shell => crate::talk::TalkViewAgent::Shell,
+                    status => match Harness::said(Some(agent.runs_in().into())) {
+                        Ok(harness) => crate::talk::TalkViewAgent::Known { status, harness },
+                        Err(_) => crate::talk::TalkViewAgent::Unknown { status },
+                    },
+                },
+            };
             let fact = crate::talk::TalkViewFact {
                 key,
-                status,
-                harness,
+                agent: view_agent,
             };
-            if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
+            if matches!(
+                fact.agent,
+                crate::talk::TalkViewAgent::Known { .. }
+                    | crate::talk::TalkViewAgent::Unknown { .. }
+            ) {
                 return Some(fact);
             }
             if fallback.is_none() {
