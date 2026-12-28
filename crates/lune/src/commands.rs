@@ -27,6 +27,7 @@ use crate::agreed::{self, Agreed};
 use crate::automations_cli;
 use crate::bridge;
 use crate::daemon::{self, Unreached};
+use crate::devices_cli;
 use crate::doctor;
 use crate::flow;
 use crate::forward_cli;
@@ -970,6 +971,11 @@ pub enum Command {
         )]
         on: Option<Destination>,
     },
+    #[command(
+        about = "Pair a phone over Tailscale with a one-time QR code or link, list paired \
+                 devices, or revoke a device. Exits 5 where no luned runs"
+    )]
+    Devices(devices_cli::DevicesArgs),
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -995,6 +1001,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ask(folder, current, |daemon| watch(daemon, *after, output))
         }
         Command::Bridge => bridge::run(folder),
+        Command::Devices(args) => devices_cli::run(args, folder),
         Command::Mcp { action } => mcp_cli::run(action, folder),
         Command::Tray => crate::tray::run(folder),
         Command::Ssh { destination } => ssh(destination, folder),

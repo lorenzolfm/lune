@@ -1711,6 +1711,39 @@ impl Shared {
         .await
     }
 
+    pub async fn start_pairing(
+        &self,
+        answer: Answer,
+        request: api::StartPairingRequest,
+    ) -> Result<Held<Streaming<api::StartPairingResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.start_pairing(request).await
+        })
+        .await
+    }
+
+    pub async fn list_devices(
+        &self,
+        answer: Answer,
+        request: api::ListDevicesRequest,
+    ) -> Result<api::ListDevicesResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_devices(request).await
+        })
+        .await
+    }
+
+    pub async fn revoke_device(
+        &self,
+        answer: Answer,
+        request: api::RevokeDeviceRequest,
+    ) -> Result<api::RevokeDeviceResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.revoke_device(request).await
+        })
+        .await
+    }
+
     pub async fn read_diff(
         &self,
         answer: Answer,
@@ -3276,6 +3309,37 @@ mod tests {
             &self,
             _: GrpcRequest<api::UnregisterPushDeviceRequest>,
         ) -> Result<GrpcResponse<api::UnregisterPushDeviceResponse>, Status> {
+            Err(unserved())
+        }
+
+        type StartPairingStream =
+            tokio_stream::wrappers::ReceiverStream<Result<api::StartPairingResponse, Status>>;
+
+        async fn start_pairing(
+            &self,
+            _: GrpcRequest<api::StartPairingRequest>,
+        ) -> Result<GrpcResponse<Self::StartPairingStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_devices(
+            &self,
+            _: GrpcRequest<api::ListDevicesRequest>,
+        ) -> Result<GrpcResponse<api::ListDevicesResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn revoke_device(
+            &self,
+            _: GrpcRequest<api::RevokeDeviceRequest>,
+        ) -> Result<GrpcResponse<api::RevokeDeviceResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn claim_pairing(
+            &self,
+            _: GrpcRequest<api::ClaimPairingRequest>,
+        ) -> Result<GrpcResponse<api::ClaimPairingResponse>, Status> {
             Err(unserved())
         }
 

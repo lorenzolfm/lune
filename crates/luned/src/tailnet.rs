@@ -6,14 +6,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -22,6 +22,7 @@ use tonic::transport::server::Connected;
 
 use crate::devices::{self, Allowed, DeviceId};
 use crate::log;
+use crate::pairing::PairingManager;
 
 pub const PORT: u16 = lune_protocol::TAILNET_PORT;
 
@@ -42,6 +43,10 @@ const ADMITTING_MAX: usize = 16;
 const ADMITTED_MAX: usize = 16;
 
 const CONNECTED_MAX: usize = 16;
+
+const PAIRING_CONNECTED_MAX: usize = 4;
+
+const PAIRING_CONNECTION_MAX: Duration = Duration::from_secs(30);
 
 const PINGED_EVERY: Duration = Duration::from_secs(20);
 
@@ -100,9 +105,35 @@ pub struct Machine {
 }
 
 enum Seen {
-    Owned(Machine),
+    Owned { machine: Machine, host: String },
     Unowned(String),
     Unseen(String),
+}
+
+#[derive(Default)]
+pub struct TailnetState {
+    host: Mutex<Option<String>>,
+}
+
+impl TailnetState {
+    #[must_use]
+    pub fn host(&self) -> Option<String> {
+        self.host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_host(&self, host: Option<String>) {
+        *self.host.lock().unwrap_or_else(PoisonError::into_inner) = host;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_host(host: &str) -> Self {
+        Self {
+            host: Mutex::new(Some(host.to_owned())),
+        }
+    }
 }
 
 enum Listening {
@@ -143,6 +174,10 @@ struct Node {
     addresses: BTreeSet<TailnetAddress>,
     #[serde(rename = "Tags", default)]
     tags: Vec<String>,
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(rename = "HostName", default)]
+    host_name: String,
 }
 
 #[derive(Deserialize)]
@@ -186,9 +221,23 @@ impl Device {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailnetMode {
+    Allowed,
+    PairingOnly,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AdmittedPeer {
+    device: Device,
+    mode: TailnetMode,
+}
+
 #[derive(Clone, Debug)]
 pub struct TailnetConnectInfo {
     device: DeviceId,
+    name: String,
+    mode: TailnetMode,
 }
 
 impl TailnetConnectInfo {
@@ -197,15 +246,45 @@ impl TailnetConnectInfo {
         &self.device
     }
 
+    #[must_use]
+    pub fn peer_name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> TailnetMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn is_pairing_only(&self) -> bool {
+        matches!(self.mode, TailnetMode::PairingOnly)
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(device: DeviceId) -> Self {
-        Self { device }
+        Self {
+            device,
+            name: String::new(),
+            mode: TailnetMode::Allowed,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_pairing_test(device: DeviceId, name: String) -> Self {
+        Self {
+            device,
+            name,
+            mode: TailnetMode::PairingOnly,
+        }
     }
 }
 
 pub struct Admitted {
     stream: TcpStream,
     device: DeviceId,
+    name: String,
+    mode: TailnetMode,
     listened: Listened,
     _connection: OwnedSemaphorePermit,
 }
@@ -231,8 +310,10 @@ struct Admission {
     tailscaled: &'static Path,
     devices_file: Arc<Path>,
     machine: Arc<Machine>,
+    pairing: Arc<PairingManager>,
     admitting: Arc<Semaphore>,
     connected: Arc<Semaphore>,
+    pairing_connected: Arc<Semaphore>,
     admitted: mpsc::Sender<io::Result<Admitted>>,
     epoch: watch::Receiver<()>,
 }
@@ -260,7 +341,13 @@ pub fn server() -> Server {
         .http2_keepalive_timeout(Some(PONGED_WITHIN))
 }
 
-pub fn incoming(sweep: Duration, devices_file: PathBuf) -> ReceiverStream<io::Result<Admitted>> {
+pub fn incoming(
+    sweep: Duration,
+    devices_file: PathBuf,
+    pairing: Arc<PairingManager>,
+    state: Arc<TailnetState>,
+    wake: Arc<Notify>,
+) -> ReceiverStream<io::Result<Admitted>> {
     assert!(
         !sweep.is_zero(),
         "luned asks tailscaled again some time later, not at once"
@@ -274,20 +361,33 @@ pub fn incoming(sweep: Duration, devices_file: PathBuf) -> ReceiverStream<io::Re
     tokio::spawn(admit_all(
         Path::new(TAILSCALED),
         devices_file.into(),
+        pairing,
+        state,
+        wake,
         admitted,
         sweep,
     ));
     ReceiverStream::new(coming)
 }
 
+pub async fn current_host() -> Result<String, String> {
+    let body = ask(Path::new(TAILSCALED), "/localapi/v0/status?peers=false").await?;
+    let (_, host) = machine_and_host_of(&body)?;
+    Ok(host)
+}
+
 async fn admit_all(
     tailscaled: &'static Path,
     devices_file: Arc<Path>,
+    pairing: Arc<PairingManager>,
+    state: Arc<TailnetState>,
+    wake: Arc<Notify>,
     admitted: mpsc::Sender<io::Result<Admitted>>,
     sweep: Duration,
 ) {
     let admitting = Arc::new(Semaphore::new(ADMITTING_MAX));
     let connected = Arc::new(Semaphore::new(CONNECTED_MAX));
+    let pairing_connected = Arc::new(Semaphore::new(PAIRING_CONNECTED_MAX));
     let mut listening = Listening::Not;
     let mut followed = Followed::default();
     let mut said: Option<String> = None;
@@ -301,19 +401,25 @@ async fn admit_all(
             listening.stop().await;
         }
         let unlistened = match see_machine(tailscaled).await {
-            Seen::Owned(machine) if listening.is_for(&machine) => None,
-            Seen::Owned(machine) => {
+            Seen::Owned { machine, host } if listening.is_for(&machine) => {
+                state.set_host(Some(host));
+                None
+            }
+            Seen::Owned { machine, host } => {
                 listening.stop().await;
                 match listen(&machine).await {
                     Ok(listeners) => {
+                        state.set_host(Some(host));
                         say_listening(&machine, &devices_file);
                         let (epoch, admitted_in) = watch::channel(());
                         let admission = Admission {
                             tailscaled,
                             devices_file: Arc::clone(&devices_file),
                             machine: Arc::new(machine.clone()),
+                            pairing: Arc::clone(&pairing),
                             admitting: Arc::clone(&admitting),
                             connected: Arc::clone(&connected),
+                            pairing_connected: Arc::clone(&pairing_connected),
                             admitted: admitted.clone(),
                             epoch: admitted_in,
                         };
@@ -328,10 +434,14 @@ async fn admit_all(
                         };
                         None
                     }
-                    Err(why) => Some(why),
+                    Err(why) => {
+                        state.set_host(None);
+                        Some(why)
+                    }
                 }
             }
             Seen::Unowned(why) => {
+                state.set_host(None);
                 listening.stop().await;
                 Some(why)
             }
@@ -353,6 +463,7 @@ async fn admit_all(
         }
         tokio::select! {
             () = admitted.closed() => return,
+            () = wake.notified() => {},
             () = tokio::time::sleep(sweep) => {},
         }
     }
@@ -377,8 +488,8 @@ fn say_listening(machine: &Machine, devices_file: &Path) {
 async fn see_machine(tailscaled: &Path) -> Seen {
     match ask(tailscaled, "/localapi/v0/status?peers=false").await {
         Err(why) => Seen::Unseen(why),
-        Ok(body) => match machine_of(&body) {
-            Ok(machine) => Seen::Owned(machine),
+        Ok(body) => match machine_and_host_of(&body) {
+            Ok((machine, host)) => Seen::Owned { machine, host },
             Err(why) => Seen::Unowned(why),
         },
     }
@@ -409,12 +520,6 @@ async fn accept(listener: TcpListener, admission: Admission) {
                 continue;
             }
         };
-        let Ok(connection) = Arc::clone(&admission.connected).try_acquire_owned() else {
-            log::say(&format!(
-                "{peer} is turned away: {CONNECTED_MAX} devices are connected"
-            ));
-            continue;
-        };
         let Ok(lookup) = Arc::clone(&admission.admitting).try_acquire_owned() else {
             log::say(&format!(
                 "{peer} is turned away: {ADMITTING_MAX} are being looked up"
@@ -429,11 +534,59 @@ async fn accept(listener: TcpListener, admission: Admission) {
         let admission = admission.clone();
         tokio::spawn(async move {
             let (tailscaled, devices_file) = (admission.tailscaled, &*admission.devices_file);
-            match admits(tailscaled, devices_file, &admission.machine, peer).await {
-                Ok(device) => {
-                    log::say(&format!("{peer} is admitted as {}", device.line()));
-                    let admitted =
-                        Admitted::new(stream, device.id, admission.epoch.clone(), connection);
+            match admits(
+                tailscaled,
+                devices_file,
+                &admission.machine,
+                &admission.pairing,
+                peer,
+            )
+            .await
+            {
+                Ok(admitted_peer) => {
+                    let connection = match admitted_peer.mode {
+                        TailnetMode::Allowed => {
+                            let Ok(permit) = Arc::clone(&admission.connected).try_acquire_owned()
+                            else {
+                                log::say(&format!(
+                                    "{peer} is turned away: {CONNECTED_MAX} devices are connected"
+                                ));
+                                drop(lookup);
+                                return;
+                            };
+                            permit
+                        }
+                        TailnetMode::PairingOnly => {
+                            let Ok(permit) =
+                                Arc::clone(&admission.pairing_connected).try_acquire_owned()
+                            else {
+                                log::say(&format!(
+                                    "{peer} is turned away: {PAIRING_CONNECTED_MAX} pairing \
+                                     devices are connected"
+                                ));
+                                drop(lookup);
+                                return;
+                            };
+                            permit
+                        }
+                    };
+                    let mode_label = match admitted_peer.mode {
+                        TailnetMode::Allowed => "admitted",
+                        TailnetMode::PairingOnly => "admitted for pairing",
+                    };
+                    log::say(&format!(
+                        "{peer} is {mode_label} as {}",
+                        admitted_peer.device.line()
+                    ));
+                    let name = devices::sanitize_label(&admitted_peer.device.name);
+                    let admitted = Admitted::new(
+                        stream,
+                        admitted_peer.device.id,
+                        name,
+                        admitted_peer.mode,
+                        admission.epoch.clone(),
+                        connection,
+                    );
                     let _ = admission.admitted.send(Ok(admitted)).await;
                 }
                 Err(why) => log::say(&format!("{peer} is turned away: {why}")),
@@ -453,8 +606,9 @@ async fn admits(
     tailscaled: &Path,
     devices_file: &Path,
     machine: &Machine,
+    pairing: &PairingManager,
     peer: SocketAddr,
-) -> Result<Device, String> {
+) -> Result<AdmittedPeer, String> {
     let Ok(address) = TailnetAddress::try_from(peer.ip()) else {
         return Err("it is not on the tailnet".to_owned());
     };
@@ -471,7 +625,16 @@ async fn admits(
         ));
     }
     if allowed_in(devices_file).await?.lets_in(&device.id) {
-        return Ok(device);
+        return Ok(AdmittedPeer {
+            device,
+            mode: TailnetMode::Allowed,
+        });
+    }
+    if pairing.has_active() {
+        return Ok(AdmittedPeer {
+            device,
+            mode: TailnetMode::PairingOnly,
+        });
     }
     let (devices_file, line) = (devices_file.display(), device.line());
     Err(format!(
@@ -547,7 +710,7 @@ fn body_of(answer: &[u8]) -> Result<&[u8], String> {
     Err(format!("tailscaled answered {status}: {}", said.trim()))
 }
 
-fn machine_of(body: &[u8]) -> Result<Machine, String> {
+fn machine_and_host_of(body: &[u8]) -> Result<(Machine, String), String> {
     let status: Status = serde_json::from_slice(body)
         .map_err(|error| format!("tailscaled's status does not read: {error}"))?;
     if status.state != "Running" {
@@ -557,6 +720,8 @@ fn machine_of(body: &[u8]) -> Result<Machine, String> {
         user,
         addresses,
         tags,
+        dns_name,
+        host_name,
     }) = status.machine
     else {
         return Err("tailscaled names no node of this machine".to_owned());
@@ -567,10 +732,39 @@ fn machine_of(body: &[u8]) -> Result<Machine, String> {
             tags.join(", ")
         ));
     }
-    if addresses.is_empty() {
+    let Some(first_address) = addresses.iter().next() else {
         return Err("this machine has no tailnet address".to_owned());
+    };
+    let trimmed_dns = dns_name.trim().trim_end_matches('.');
+    let trimmed_host = host_name.trim().trim_end_matches('.');
+    let host = if is_valid_tailnet_hostname(trimmed_dns) {
+        trimmed_dns.to_owned()
+    } else if is_valid_tailnet_hostname(trimmed_host) {
+        trimmed_host.to_owned()
+    } else {
+        first_address.0.to_string()
+    };
+    Ok((Machine { user, addresses }, host))
+}
+
+fn is_valid_tailnet_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
     }
-    Ok(Machine { user, addresses })
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+#[cfg(test)]
+fn machine_of(body: &[u8]) -> Result<Machine, String> {
+    machine_and_host_of(body).map(|(machine, _)| machine)
 }
 
 fn device_of(body: &[u8]) -> Result<Device, String> {
@@ -595,13 +789,44 @@ impl Admitted {
     fn new(
         stream: TcpStream,
         device: DeviceId,
-        mut epoch: watch::Receiver<()>,
+        name: String,
+        mode: TailnetMode,
+        epoch: watch::Receiver<()>,
         connection: OwnedSemaphorePermit,
     ) -> Admitted {
-        let unlistened = async move { while epoch.changed().await.is_ok() {} };
+        let lifetime = match mode {
+            TailnetMode::Allowed => None,
+            TailnetMode::PairingOnly => Some(PAIRING_CONNECTION_MAX),
+        };
+        Self::with_lifetime(stream, device, name, mode, epoch, lifetime, connection)
+    }
+
+    fn with_lifetime(
+        stream: TcpStream,
+        device: DeviceId,
+        name: String,
+        mode: TailnetMode,
+        mut epoch: watch::Receiver<()>,
+        lifetime: Option<Duration>,
+        connection: OwnedSemaphorePermit,
+    ) -> Admitted {
+        let unlistened = async move {
+            let ended = async { while epoch.changed().await.is_ok() {} };
+            match lifetime {
+                Some(max) => {
+                    tokio::select! {
+                        () = ended => {}
+                        () = tokio::time::sleep(max) => {}
+                    }
+                }
+                None => ended.await,
+            }
+        };
         Admitted {
             stream,
             device,
+            name,
+            mode,
             listened: Listened::On(Box::pin(unlistened)),
             _connection: connection,
         }
@@ -681,6 +906,8 @@ impl Connected for Admitted {
     fn connect_info(&self) -> TailnetConnectInfo {
         TailnetConnectInfo {
             device: self.device.clone(),
+            name: self.name.clone(),
+            mode: self.mode,
         }
     }
 }
@@ -802,7 +1029,7 @@ mod tests {
             let owned = tailscaled(owned.path(), OWNED);
             let missing = missing.path().join("tailscaled.sock");
             assert!(
-                matches!(see_machine(&owned).await, Seen::Owned(machine) if machine.user == user(7))
+                matches!(see_machine(&owned).await, Seen::Owned { machine, .. } if machine.user == user(7))
             );
             let Seen::Unowned(why) = see_machine(&tagged).await else {
                 panic!("a tagged machine is owned")
@@ -826,7 +1053,14 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let connection = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             let (epoch, admitted_in) = watch::channel(());
-            let mut admitted = Admitted::new(stream, id("nPhone1CNTRL"), admitted_in, connection);
+            let mut admitted = Admitted::new(
+                stream,
+                id("nPhone1CNTRL"),
+                "phone".to_owned(),
+                TailnetMode::Allowed,
+                admitted_in,
+                connection,
+            );
             device.write_all(b"ping").await.unwrap();
             let mut read = [0; 4];
             admitted.read_exact(&mut read).await.unwrap();
@@ -857,7 +1091,14 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let connection = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             let (epoch, admitted_in) = watch::channel(());
-            let mut admitted = Admitted::new(stream, id("nPhone1CNTRL"), admitted_in, connection);
+            let mut admitted = Admitted::new(
+                stream,
+                id("nPhone1CNTRL"),
+                "phone".to_owned(),
+                TailnetMode::Allowed,
+                admitted_in,
+                connection,
+            );
             let reading = tokio::spawn(async move { admitted.read(&mut [0; 4]).await });
             tokio::task::yield_now().await;
             assert!(
@@ -1008,12 +1249,13 @@ mod tests {
             let file = folder.path().join(devices::FILE);
             let at = |address: &str| address.parse::<SocketAddr>().unwrap();
             let machine = machine_of(STATUS.as_bytes()).unwrap();
-            let admits = |peer: &str| admits(&socket, &file, &machine, at(peer));
+            let pairing = PairingManager::new();
+            let admits = |peer: &str| admits(&socket, &file, &machine, &pairing, at(peer));
             let unlisted = |line: &str| format!("it is not in {}; the line \"{line}\" there lets it in", file.display());
             assert_eq!(admits("100.101.2.4:51000").await, Err(unlisted("nPhone4CNTRL phone.tail1.ts.net")));
             std::fs::write(&file, "nPhone4CNTRL my phone\nnTheirs5CNTRL\nnServer7CNTRL\n").unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let admitted = admits("100.101.2.4:51000").await.map(|device| device.line());
+            let admitted = admits("100.101.2.4:51000").await.map(|peer| peer.device.line());
             assert_eq!(admitted, Ok("nPhone4CNTRL phone.tail1.ts.net".to_owned()));
             let theirs = admits("100.101.2.5:51000").await.unwrap_err();
             assert_eq!(theirs, "it is user 8's, and luned answers only user 7");
@@ -1053,8 +1295,11 @@ mod tests {
             let file = folder.path().join(devices::FILE);
             let lan: SocketAddr = "192.168.1.5:51000".parse().unwrap();
             let machine = machine_of(STATUS.as_bytes()).unwrap();
+            let pairing = PairingManager::new();
             assert_eq!(
-                admits(&missing, &file, &machine, lan).await.unwrap_err(),
+                admits(&missing, &file, &machine, &pairing, lan)
+                    .await
+                    .unwrap_err(),
                 "it is not on the tailnet"
             );
         });
@@ -1067,11 +1312,14 @@ mod tests {
             let missing = folder.path().join("tailscaled.sock");
             let file = folder.path().join(devices::FILE);
             let machine = machine_of(STATUS.as_bytes()).unwrap();
+            let pairing = PairingManager::new();
             let refusal = "it is this machine, where any of its users may connect";
             for own in ["100.101.2.3:51000", "[fd7a:115c:a1e0::1]:51000"] {
                 let own: SocketAddr = own.parse().unwrap();
                 assert_eq!(
-                    admits(&missing, &file, &machine, own).await.unwrap_err(),
+                    admits(&missing, &file, &machine, &pairing, own)
+                        .await
+                        .unwrap_err(),
                     refusal,
                     "{own}"
                 );
@@ -1086,6 +1334,109 @@ mod tests {
             let missing = folder.path().join("tailscaled.sock");
             let unasked = ask(&missing, "/localapi/v0/status").await.unwrap_err();
             assert!(unasked.contains("is not asked"), "{unasked}");
+        });
+    }
+
+    #[test]
+    fn unlisted_same_user_peer_is_admitted_in_pairing_only_mode_while_token_is_active() {
+        const ANSWERS: &[(&str, &str)] = &[
+            (
+                "/localapi/v0/whois?addr=100.101.2.4%3A51000",
+                r#"{"Node":{"User":7,"StableID":"nPhone4CNTRL","Name":"phone.tail1.ts.net."}}"#,
+            ),
+            (
+                "/localapi/v0/whois?addr=100.101.2.5%3A51000",
+                r#"{"Node":{"User":8,"StableID":"nTheirs5CNTRL","Name":"theirs.tail1.ts.net."}}"#,
+            ),
+            (
+                "/localapi/v0/whois?addr=100.101.2.7%3A51000",
+                r#"{"Node":{"User":7,"StableID":"nServer7CNTRL","Name":"server","Tags":["tag:ci"]}}"#,
+            ),
+        ];
+        runtime().block_on(async {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = tailscaled(folder.path(), ANSWERS);
+            let file = folder.path().join(devices::FILE);
+            let at = |address: &str| address.parse::<SocketAddr>().unwrap();
+            let machine = machine_of(STATUS.as_bytes()).unwrap();
+            let pairing = PairingManager::new();
+
+            assert!(
+                admits(&socket, &file, &machine, &pairing, at("100.101.2.4:51000"))
+                    .await
+                    .is_err()
+            );
+
+            let session = pairing.start().unwrap();
+            let admitted = admits(&socket, &file, &machine, &pairing, at("100.101.2.4:51000"))
+                .await
+                .unwrap();
+            assert_eq!(admitted.mode, TailnetMode::PairingOnly);
+            assert_eq!(admitted.device.id, id("nPhone4CNTRL"));
+
+            assert!(
+                admits(&socket, &file, &machine, &pairing, at("100.101.2.5:51000"))
+                    .await
+                    .is_err(),
+                "different Tailscale user must still be rejected during pairing"
+            );
+            assert!(
+                admits(&socket, &file, &machine, &pairing, at("100.101.2.7:51000"))
+                    .await
+                    .is_err(),
+                "tagged node must still be rejected during pairing"
+            );
+
+            pairing.cancel(session.id);
+            assert!(
+                admits(&socket, &file, &machine, &pairing, at("100.101.2.4:51000"))
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn machine_and_host_prefers_dns_name_then_host_name_then_ip() {
+        let with_dns = r#"{"BackendState":"Running","Self":{"UserID":7,"DNSName":"mac.tail1.ts.net.","HostName":"mac","TailscaleIPs":["100.101.2.3"]}}"#;
+        let (_, host) = machine_and_host_of(with_dns.as_bytes()).unwrap();
+        assert_eq!(host, "mac.tail1.ts.net");
+
+        let (_, host) = machine_and_host_of(STATUS.as_bytes()).unwrap();
+        assert_eq!(host, "nixos");
+
+        let ip_only =
+            r#"{"BackendState":"Running","Self":{"UserID":7,"TailscaleIPs":["100.101.2.3"]}}"#;
+        let (_, host) = machine_and_host_of(ip_only.as_bytes()).unwrap();
+        assert_eq!(host, "100.101.2.3");
+
+        let spaces_in_host = r#"{"BackendState":"Running","Self":{"UserID":7,"HostName":"Lorenzo's MacBook Pro","TailscaleIPs":["100.101.2.3"]}}"#;
+        let (_, host) = machine_and_host_of(spaces_in_host.as_bytes()).unwrap();
+        assert_eq!(host, "100.101.2.3");
+    }
+
+    #[test]
+    fn pairing_only_connection_ends_when_its_lifetime_elapses() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _device = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let connection = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let (_epoch, admitted_in) = watch::channel(());
+            let mut admitted = Admitted::with_lifetime(
+                stream,
+                id("nPhone1CNTRL"),
+                "phone".to_owned(),
+                TailnetMode::PairingOnly,
+                admitted_in,
+                Some(Duration::ZERO),
+                connection,
+            );
+            let mut buf = [0; 4];
+            let err = admitted.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         });
     }
 }
