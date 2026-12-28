@@ -850,6 +850,80 @@ function validateReflow(blocks, document) {
   }
 }
 
+const SPACING_PROPERTIES = new Set([
+  "line-height",
+  "letter-spacing",
+  "word-spacing",
+  "margin",
+  "margin-top",
+  "margin-bottom",
+  "margin-block",
+  "margin-block-start",
+  "margin-block-end",
+  "font"
+]);
+
+function validateTextSpacing(blocks, document, elements) {
+  for (const { prelude, declarations } of blocks) {
+    for (const { property, value } of declarations) {
+      if (SPACING_PROPERTIES.has(property)) {
+        assert(!/!important\b/i.test(value), "styles.css locks " + property + " with !important in " + prelude);
+      }
+    }
+  }
+  const headings = elements.filter((element) => /^H[1-6]$/.test(element.tagName) && !isHiddenFromReaders(element));
+  assert(headings.length > 0, "expected headings for text spacing check");
+  for (const heading of headings) {
+    assert(!/(?:&nbsp;|&#160;|&#x0*a0;|\u00a0)/i.test(heading.textContent),
+      "heading must not contain non-breaking spaces: " + heading.textContent.trim());
+  }
+  const root = document.documentElement;
+  const stages = document.querySelectorAll(".stage");
+  const steps = document.querySelector("#steps");
+  const caps = document.querySelector("#caps");
+  const crop = document.querySelector(".crop");
+  assert(stages.length > 0, "missing .stage elements for text spacing check");
+  assert(steps && caps && crop, "missing #steps, #caps, or .crop element for text spacing check");
+
+  try {
+    for (const viewport of ALL_VIEWPORTS) {
+      const read = createCascade(blocks, viewport, "");
+      for (const live of [false, true]) {
+        root.classList.toggle("live", live);
+        const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
+        for (const heading of headings) {
+          const whiteSpace = (read(heading, ["white-space"]) ?? "normal").trim().split(/\s+/);
+          const overflowWrap = read(heading, ["overflow-wrap", "word-wrap"]) ?? "normal";
+          assert(!whiteSpace.includes("nowrap") && !whiteSpace.includes("pre"),
+            "heading must allow wrapping at " + mode + ": " + heading.textContent.trim());
+          assert(["break-word", "anywhere"].includes(overflowWrap),
+            "heading must allow word breaking at " + mode + ": " + heading.textContent.trim());
+        }
+        if (live) {
+          for (const stage of stages) {
+            const height = read(stage, ["height"]);
+            const overflowY = read(stage, ["overflow-y"]) ?? read(stage, ["overflow"]) ?? "visible";
+            assert(height === null || height === "auto",
+              ".live .stage must not use a fixed height at " + mode + ": " + height);
+            assert(!["hidden", "clip"].includes(overflowY),
+              ".live .stage must not clip vertical overflow at " + mode + ": " + overflowY);
+          }
+          for (const [label, list] of [["#steps", steps], ["#caps", caps]]) {
+            const height = read(list, ["height"]);
+            assert(height === null || height === "auto",
+              ".live " + label + " must not use a fixed height at " + mode + ": " + height);
+          }
+          const cropPosition = read(crop, ["position"]) ?? "static";
+          assert(!["absolute", "fixed"].includes(cropPosition),
+            ".live .crop must not be positioned out of flow at " + mode + ": " + cropPosition);
+        }
+      }
+    }
+  } finally {
+    root.classList.remove("live");
+  }
+}
+
 function validateFonts(root, blocks, preloads) {
   const faces = blocks.filter(({ prelude }) => prelude === "@font-face");
   const styles = blocks.filter(({ prelude }) => prelude !== "@font-face");
@@ -953,6 +1027,7 @@ function validateCss(root, document, elements) {
   validateForcedColors(blocks, document);
   validateStaticVisibility(blocks, elements);
   validateReflow(blocks, document);
+  validateTextSpacing(blocks, document, elements);
   return blocks;
 }
 

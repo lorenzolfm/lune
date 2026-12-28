@@ -70,13 +70,14 @@
     const sections = $$("[data-from]").map((el) => ({ el, from: +el.dataset.from, to: +el.dataset.to }));
     const [tree, term, crop, pan] = ["#tree", "#term", "#rows b", "#pan"].map($);
     const panImage = pan.querySelector("img"), typed = $("#typed"), command = typed.textContent;
-    const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install");
+    const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install"), header = $("header");
     const evening = clock.textContent;
     const session = new AbortController(), { signal } = session;
     let points = [], floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, width = 0, termWidth = 0, panImageWidth = 0, panImageHeight = 0, panWidth = 0, panHeight = 0, narrow = false, home = null, frame = 0, tint = -1;
 
     const measure = () => {
       view = innerHeight; width = innerWidth; narrow = width <= 800;
+      root.style.setProperty("--header-h", `${header.offsetHeight}px`);
       points = [];
       for (const s of sections) {
         s.top = s.el.getBoundingClientRect().top + scrollY;
@@ -179,7 +180,7 @@
       session.abort();
       cancelAnimationFrame(frame);
       root.classList.remove("live", "lightsky", "dark");
-      for (const el of [...skies, scene, stars, sun, moon, tree, term, leave, crop, panImage]) el.removeAttribute("style");
+      for (const el of [root, ...skies, scene, stars, sun, moon, tree, term, leave, crop, panImage]) el.removeAttribute("style");
       for (const el of [...steps, ...caps]) el.classList.remove("on");
       clock.textContent = evening; typed.textContent = command;
       rest();
