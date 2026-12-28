@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -306,6 +307,32 @@ impl InboxEntry {
         }
     }
 
+    fn display_preview(&self) -> Cow<'_, str> {
+        match self.kind {
+            InboxKind::Waiting {
+                severity: WaitingSeverity::Error,
+                ..
+            } => {
+                if self
+                    .preview
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("error"))
+                {
+                    Cow::Borrowed(self.preview.as_str())
+                } else {
+                    Cow::Owned(format!("Error: {}", self.preview))
+                }
+            }
+            InboxKind::Need { .. }
+            | InboxKind::Waiting {
+                severity: WaitingSeverity::Blocked,
+                ..
+            }
+            | InboxKind::FinishedView { .. }
+            | InboxKind::FinishedEnded { .. } => Cow::Borrowed(self.preview.as_str()),
+        }
+    }
+
     fn preview_style(&self) -> Style {
         match self.kind {
             InboxKind::Waiting {
@@ -385,7 +412,8 @@ impl Entry for InboxEntry {
             0
         };
         let preview_room = available.saturating_sub(age_reserve).max(1);
-        let preview = sidebar::cut(&self.preview, preview_room);
+        let display_preview = self.display_preview();
+        let preview = sidebar::cut(&display_preview, preview_room);
         let mut detail_pieces = Vec::new();
         if let Some(agent) = self.agent().filter(|agent| !agent.is_empty()) {
             let needed = cells(agent) + dot_cells + cells(&preview) + age_reserve;
@@ -1145,5 +1173,121 @@ mod tests {
     fn blocked_preview_falls_back_when_other_reason_strips_to_empty() {
         let control_only = BlockedReason::Other(Said::new("\x07".to_owned()).unwrap());
         assert_eq!(blocked_phrase(&control_only), "waits for input");
+    }
+
+    #[test]
+    fn error_rows_render_non_color_prefix_without_duplicating_or_mutating_preview() {
+        let wall = ts(10_000);
+        let custom_error = make_agent(
+            41,
+            &AgentStatus::Error {
+                message: Message::parse("message", "rate limited").ok(),
+            },
+            9_900,
+        );
+        let custom_blocked = make_agent(
+            42,
+            &AgentStatus::Blocked {
+                reason: BlockedReason::Other(Said::new("rate limited".to_owned()).unwrap()),
+                message: Message::parse("message", "rate limited").ok(),
+            },
+            9_900,
+        );
+        let prefixed_error = make_agent(
+            43,
+            &AgentStatus::Error {
+                message: Message::parse("message", "ERROR: timeout").ok(),
+            },
+            9_800,
+        );
+        let default_error = make_agent(44, &AgentStatus::Error { message: None }, 9_700);
+        let entries = assemble(
+            Vec::new(),
+            vec![
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &custom_error,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("err".to_owned()),
+                    place: None,
+                },
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &custom_blocked,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("blk".to_owned()),
+                    place: None,
+                },
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &prefixed_error,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("pre".to_owned()),
+                    place: None,
+                },
+                AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &default_error,
+                    project: Some("lune".to_owned()),
+                    worktree: Some("def".to_owned()),
+                    place: None,
+                },
+            ],
+            Vec::new(),
+            wall,
+        );
+        let by_wt = |wt: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.worktree() == Some(wt))
+                .unwrap()
+        };
+        let err_entry = by_wt("err");
+        let blk_entry = by_wt("blk");
+        let pre_entry = by_wt("pre");
+        let def_entry = by_wt("def");
+
+        assert_eq!(err_entry.preview, "rate limited");
+        assert_eq!(blk_entry.preview, "rate limited");
+
+        let plain = |entry: &InboxEntry, width: usize| {
+            entry
+                .lines(width, wall)
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let err_wide = plain(err_entry, 60);
+        let blk_wide = plain(blk_entry, 60);
+        assert!(err_wide.contains("Error: rate limited"), "{err_wide}");
+        assert!(!blk_wide.contains("Error:"), "{blk_wide}");
+        assert!(blk_wide.contains("rate limited"), "{blk_wide}");
+
+        let err_narrow = plain(err_entry, 16);
+        assert!(err_narrow.contains("Error"), "{err_narrow}");
+        for line in err_entry.lines(16, wall) {
+            let text = line.to_string();
+            assert!(cells(&text) <= 16, "overflowed narrow width: {text:?}");
+        }
+        let err_compact = plain(err_entry, 22);
+        assert!(err_compact.contains("Error:"), "{err_compact}");
+        for line in err_entry.lines(22, wall) {
+            let text = line.to_string();
+            assert!(cells(&text) <= 22, "overflowed compact width: {text:?}");
+        }
+
+        let pre_wide = plain(pre_entry, 60);
+        assert!(pre_wide.contains("ERROR: timeout"), "{pre_wide}");
+        assert!(!pre_wide.contains("Error: ERROR:"), "{pre_wide}");
+
+        let def_wide = plain(def_entry, 60);
+        assert!(def_wide.contains("errored"), "{def_wide}");
+        assert!(!def_wide.contains("Error: errored"), "{def_wide}");
     }
 }
