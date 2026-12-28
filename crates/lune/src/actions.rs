@@ -542,6 +542,8 @@ actions! {
     ReviewsSection,
     OrchestratorsSection,
     InboxSection,
+    InboxResolveNeed,
+    InboxRefresh,
     ToggleMotion,
     TalkOpen,
     TalkNew,
@@ -1792,6 +1794,18 @@ impl Action {
                 'i',
                 "Inbox section",
                 &["sidebar", "tab", "waiting", "needs", "finished", "feed"],
+            ),
+            Action::InboxResolveNeed => sub(
+                Domain::Layout,
+                'x',
+                "Resolve inbox need",
+                &["mark", "done", "ask", "clear", "open"],
+            ),
+            Action::InboxRefresh => sub(
+                Domain::Layout,
+                'I',
+                "Refresh inbox",
+                &["feed", "reload", "sync", "ended"],
             ),
             Action::ToggleMotion => sub(
                 Domain::Layout,

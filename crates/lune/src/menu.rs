@@ -2432,6 +2432,8 @@ impl Chain {
             | Offer::DashboardResolveNeed
             | Offer::DashboardToggleAutomationPause
             | Offer::DashboardRunAutomationNow
+            | Offer::InboxResolveNeed(_)
+            | Offer::InboxRefresh
             | Offer::FileCommand(_)
             | Offer::ClearOvernightOrders
             | Offer::ScrollbackCommand(_)
@@ -2632,6 +2634,9 @@ pub enum ActivePane {
     DashboardAutomation,
     File(FilePaneContext),
     WaitingOrders,
+    Inbox {
+        need: Option<NonZeroU32>,
+    },
     Scrollback(ScrollbackContext),
 }
 
@@ -2879,6 +2884,8 @@ enum Offer<'t> {
     DashboardResolveNeed,
     DashboardToggleAutomationPause,
     DashboardRunAutomationNow,
+    InboxResolveNeed(NonZeroU32),
+    InboxRefresh,
     FileCommand(FileCommand),
     ClearOvernightOrders,
     ScrollbackCommand(ScrollbackCommand),
@@ -3358,6 +3365,7 @@ impl Context {
             | ActivePane::DashboardAutomation
             | ActivePane::File(_)
             | ActivePane::WaitingOrders
+            | ActivePane::Inbox { .. }
             | ActivePane::Scrollback(_) => ReviewFindingsContext::None,
         }
     }
@@ -4149,6 +4157,22 @@ impl Context {
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
             Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
             Action::InboxSection => Offer::Section(Showing::Inbox),
+            Action::InboxResolveNeed => match self.pane {
+                ActivePane::Inbox { need: Some(id) } => Offer::InboxResolveNeed(id),
+                ActivePane::Plain
+                | ActivePane::Review { .. }
+                | ActivePane::Findings(_)
+                | ActivePane::DiffPanel(_)
+                | ActivePane::DashboardNeed
+                | ActivePane::DashboardAutomation
+                | ActivePane::File(_)
+                | ActivePane::WaitingOrders
+                | ActivePane::Inbox { need: None }
+                | ActivePane::Scrollback(_) => return None,
+            },
+            Action::InboxRefresh => {
+                matches!(self.pane, ActivePane::Inbox { .. }).then_some(Offer::InboxRefresh)?
+            }
             Action::ToggleMotion => Offer::ToggleMotion,
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
@@ -4817,6 +4841,8 @@ pub enum Done {
     DashboardResolveNeed,
     DashboardToggleAutomationPause,
     DashboardRunAutomationNow,
+    ResolveNeed(crate::dashboard::NeedTarget),
+    RefreshInbox,
     FileCommand(FileCommand),
     ScrollbackCommand(ScrollbackCommand),
     Board {
@@ -6027,6 +6053,13 @@ impl InteractiveMenu {
             Offer::DashboardRunAutomationNow => {
                 InteractiveDid::Closed(Done::DashboardRunAutomationNow)
             }
+            Offer::InboxResolveNeed(id) => {
+                InteractiveDid::Closed(Done::ResolveNeed(crate::dashboard::NeedTarget {
+                    on: context.machine().clone(),
+                    id,
+                }))
+            }
+            Offer::InboxRefresh => InteractiveDid::Closed(Done::RefreshInbox),
             Offer::FileCommand(command) => InteractiveDid::Closed(Done::FileCommand(command)),
             Offer::ClearOvernightOrders => InteractiveDid::ClearOvernightOrders,
             Offer::ScrollbackCommand(command) => {
@@ -8699,7 +8732,13 @@ fn normal_key_has_menu_fallback(label: Label) -> bool {
     matches!(
         label,
         Label::Key(
-            KeyCode::Char(CLEAR_LEFT_ORDERS | HIDE_REVIEW | TOGGLE_HIDDEN_REVIEWS),
+            KeyCode::Char(
+                CLEAR_LEFT_ORDERS
+                    | HIDE_REVIEW
+                    | TOGGLE_HIDDEN_REVIEWS
+                    | crate::inbox::RESOLVE_NEED
+                    | crate::inbox::REFRESH
+            ),
             KeyModifiers::NONE
         )
     )
@@ -10290,7 +10329,7 @@ mod tests {
             hidden: false,
         }))
         .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden);
-        let contexts = [
+        let contexts = vec![
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
             own_view().with_foreign_size(Some(ForeignSize::CanTake { can_type: true })),
@@ -10310,6 +10349,9 @@ mod tests {
             })),
             Context::of_machine(Machine::Local, Origin::Sidebar)
                 .with_pane(ActivePane::WaitingOrders),
+            Context::of_machine(Machine::Local, Origin::Sidebar).with_pane(ActivePane::Inbox {
+                need: Some(NonZeroU32::new(7).unwrap()),
+            }),
             own_view().with_pane(ActivePane::Scrollback(ScrollbackContext {
                 selecting: true,
                 has_search: true,
@@ -15232,6 +15274,9 @@ mod tests {
                     hidden: false,
                 }))
                 .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden),
+            Context::of_machine(Machine::Local, Origin::Sidebar).with_pane(ActivePane::Inbox {
+                need: Some(NonZeroU32::new(7).unwrap()),
+            }),
         ];
 
         for context in &contexts {
@@ -16950,7 +16995,12 @@ mod tests {
             &SCROLLBACK_ACTIONS[..],
             &DASHBOARD_AUTOMATION_ACTIONS[..],
             &FILE_ACTIONS[..],
-            &[Action::DashboardResolveNeed, Action::ClearOvernightOrders],
+            &[
+                Action::DashboardResolveNeed,
+                Action::ClearOvernightOrders,
+                Action::InboxResolveNeed,
+                Action::InboxRefresh,
+            ],
         ]
         .concat();
         let full_scrollback = ActivePane::Scrollback(ScrollbackContext {
@@ -16989,6 +17039,16 @@ mod tests {
             (
                 ActivePane::WaitingOrders,
                 &[Action::ClearOvernightOrders][..],
+            ),
+            (
+                ActivePane::Inbox { need: None },
+                &[Action::InboxRefresh][..],
+            ),
+            (
+                ActivePane::Inbox {
+                    need: Some(NonZeroU32::new(7).unwrap()),
+                },
+                &[Action::InboxResolveNeed, Action::InboxRefresh][..],
             ),
         ] {
             assert_eq!(fitting(pane, &every), owned, "{pane:?}");
@@ -17060,6 +17120,8 @@ mod tests {
         for (group_name, expected_desc) in [
             ("Overnight queue", "Clear orders that need you"),
             ("Reviews", "Show or hide hidden reviews"),
+            ("Inbox", "Mark need done"),
+            ("Inbox", "Refresh feed"),
             ("Visual", "Search scrollback"),
             ("Review", "Explain selected lines"),
             ("Dashboard", "Resolve open need"),
@@ -17281,5 +17343,52 @@ mod tests {
             InteractiveDid::ClearOvernightOrders
         ));
         let _ = Enabled;
+    }
+
+    #[test]
+    fn inbox_actions_gate_and_dispatch_from_inbox_context() {
+        let id = NonZeroU32::new(9).unwrap();
+        let remote = Machine::Remote("me@vps".parse().unwrap());
+        let plain = Context::of_machine(remote.clone(), Origin::Sidebar);
+        assert!(!plain.fits(Action::InboxResolveNeed));
+        assert!(!plain.fits(Action::InboxRefresh));
+
+        let inbox_without_need = plain.clone().with_pane(ActivePane::Inbox { need: None });
+        assert!(!inbox_without_need.fits(Action::InboxResolveNeed));
+        assert!(inbox_without_need.fits(Action::InboxRefresh));
+        assert_eq!(
+            closed(Menu::acting(
+                MenuId::first(),
+                &inbox_without_need,
+                Action::InboxRefresh,
+                PICKED,
+                Begun::Menu,
+            )),
+            Done::RefreshInbox
+        );
+
+        let inbox_with_need = plain.with_pane(ActivePane::Inbox { need: Some(id) });
+        assert!(inbox_with_need.fits(Action::InboxResolveNeed));
+        assert!(inbox_with_need.fits(Action::InboxRefresh));
+        assert_eq!(
+            closed(Menu::acting(
+                MenuId::first(),
+                &inbox_with_need,
+                Action::InboxResolveNeed,
+                PICKED,
+                Begun::Menu,
+            )),
+            Done::ResolveNeed(crate::dashboard::NeedTarget { on: remote, id })
+        );
+        assert_eq!(
+            closed(Menu::acting(
+                MenuId::first(),
+                &inbox_with_need,
+                Action::InboxRefresh,
+                PICKED,
+                Begun::Menu,
+            )),
+            Done::RefreshInbox
+        );
     }
 }

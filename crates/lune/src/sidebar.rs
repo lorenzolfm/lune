@@ -216,6 +216,7 @@ const NO_ORCHESTRATORS: &str = "Run lune orchestrate --main";
 const NO_FLOWS: &str = "no flow runs";
 const NO_REVIEWS: &str = "no reviews yet";
 const NO_INBOX: &str = "inbox clear";
+const INBOX_NO_VIEW: &str = "this inbox item has no openable view";
 const ALL_REVIEWS_HIDDEN: &str = "all reviews hidden";
 const NO_FILTERED_ORCHESTRATORS: &str = "no orchestrators in filtered project";
 const NO_FILTERED_FLOWS: &str = "no flow runs in filtered project";
@@ -8750,13 +8751,17 @@ impl SidebarState {
                 None => Asked::Nothing,
             },
             Showing::Inbox => match self.inbox.lit() {
-                Some(entry) => match entry.place() {
-                    Some(place) => Asked::Go {
-                        on: entry.on().clone(),
-                        place: place.clone(),
-                    },
-                    None => Asked::Nothing,
-                },
+                Some(entry) => {
+                    if let Some(place) = entry.place() {
+                        Asked::Go {
+                            on: entry.on().clone(),
+                            place: place.clone(),
+                        }
+                    } else {
+                        self.notify(Level::Info, INBOX_NO_VIEW.to_owned());
+                        Asked::Nothing
+                    }
+                }
                 None => Asked::Nothing,
             },
         }
@@ -8897,16 +8902,20 @@ impl SidebarState {
                             })
                         })
                         .unwrap_or(Asked::Take),
-                    Showing::Inbox => self
-                        .inbox
-                        .pick(shown, width)
-                        .and_then(|entry| {
-                            Some(Asked::Show {
-                                on: entry.on().clone(),
-                                place: entry.place()?.clone(),
-                            })
-                        })
-                        .unwrap_or(Asked::Take),
+                    Showing::Inbox => match self.inbox.pick(shown, width) {
+                        Some(entry) => {
+                            if let Some(place) = entry.place() {
+                                Asked::Show {
+                                    on: entry.on().clone(),
+                                    place: place.clone(),
+                                }
+                            } else {
+                                self.notify(Level::Info, INBOX_NO_VIEW.to_owned());
+                                Asked::Take
+                            }
+                        }
+                        None => Asked::Take,
+                    },
                 }
             }
             MouseEventKind::Down(_) => Asked::Take,
@@ -11527,7 +11536,18 @@ impl SidebarState {
         let mut context = context.unwrap_or_else(|| {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
         });
-        if self.has_waiting_overnight_orders() {
+        if self.showing == Showing::Inbox {
+            let need = self.inbox.lit().and_then(|entry| {
+                let target = entry.need_target()?;
+                assert_eq!(
+                    &target.on,
+                    context.machine(),
+                    "inbox need target stays on the context machine"
+                );
+                Some(target.id)
+            });
+            context = context.with_pane(ActivePane::Inbox { need });
+        } else if self.has_waiting_overnight_orders() {
             context = context.with_pane(ActivePane::WaitingOrders);
         }
         assert_eq!(
@@ -12620,6 +12640,8 @@ impl SidebarState {
             Done::DashboardResolveNeed => Asked::DashboardResolveNeed,
             Done::DashboardToggleAutomationPause => Asked::DashboardToggleAutomationPause,
             Done::DashboardRunAutomationNow => Asked::DashboardRunAutomationNow,
+            Done::ResolveNeed(target) => Asked::ResolveNeed(target),
+            Done::RefreshInbox => Asked::RefreshInbox,
             Done::FileCommand(command) => Asked::FileCommand(command),
             Done::ScrollbackCommand(command) => Asked::ScrollbackCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
@@ -37062,5 +37084,118 @@ mod tests {
             ),
             "a ship log can still reorder within its own worktree"
         );
+    }
+
+    #[test]
+    fn disabled_mode_inbox_actions_gate_dispatch_and_notify_on_unplaced_rows() {
+        let mut sidebar = two_sessions();
+        let mut host = sidebar.state().host.clone().expect("two_sessions has host");
+        host.needs.push(api::Need {
+            id: 7,
+            project: "older".to_owned(),
+            what: "approve deploy".to_owned(),
+            action: "run deploy".to_owned(),
+            since: Some(prost_types::Timestamp::from(test_wall())),
+        });
+        sidebar.hear(host.clone());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        for section in [
+            Showing::Work,
+            Showing::Flows,
+            Showing::Reviews,
+            Showing::Orchestrators,
+        ] {
+            sidebar.show_section(section, test_wall());
+            let ctx = sidebar.row_context();
+            assert!(!ctx.fits(Action::InboxResolveNeed), "{section:?}");
+            assert!(!ctx.fits(Action::InboxRefresh), "{section:?}");
+        }
+
+        sidebar.show_section(Showing::Inbox, test_wall());
+        let expected_target = crate::dashboard::NeedTarget {
+            on: Machine::Local,
+            id: std::num::NonZeroU32::new(7).unwrap(),
+        };
+
+        let need_ctx = sidebar.row_context();
+        assert!(need_ctx.fits(Action::InboxResolveNeed));
+        assert!(need_ctx.fits(Action::InboxRefresh));
+
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::RESOLVE_NEED)),
+            Asked::Nothing
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::REFRESH)),
+            Asked::Nothing
+        );
+
+        let agent = agents::Picked::ByYou(lune_domain::agent::Harness::ClaudeCode);
+        assert_eq!(
+            sidebar.act_in_menu(&need_ctx, Action::InboxResolveNeed, agent, test_wall()),
+            Asked::ResolveNeed(expected_target.clone())
+        );
+        assert_eq!(
+            sidebar.act_in_menu(&need_ctx, Action::InboxRefresh, agent, test_wall()),
+            Asked::RefreshInbox
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('x')),
+            Asked::ResolveNeed(expected_target)
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('I')),
+            Asked::RefreshInbox
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), Some(INBOX_NO_VIEW));
+        sidebar.dismiss_notice();
+        assert_eq!(sidebar.notices.newest(), None);
+
+        let area = Rect::new(0, 0, 60, 24);
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        let need_y = u16::try_from(
+            lines
+                .iter()
+                .position(|line| line.contains("approve deploy"))
+                .unwrap_or_else(|| panic!("missing need row in:\n{}", lines.join("\n"))),
+        )
+        .unwrap();
+        framed(&mut sidebar, area);
+        assert_eq!(
+            sidebar.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 4,
+                    row: need_y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                test_wall(),
+            ),
+            Asked::Take
+        );
+        assert_eq!(sidebar.notices.newest(), Some(INBOX_NO_VIEW));
+
+        let _ = pressed(&mut sidebar, KeyCode::Down);
+        let waiting_ctx = sidebar.row_context();
+        assert!(!waiting_ctx.fits(Action::InboxResolveNeed));
+        assert!(waiting_ctx.fits(Action::InboxRefresh));
+
+        let mut empty = fresh();
+        empty.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        empty.focus(Keys::Sidebar, test_wall());
+        empty.show_section(Showing::Inbox, test_wall());
+        let empty_ctx = empty.row_context();
+        assert!(!empty_ctx.fits(Action::InboxResolveNeed));
+        assert!(empty_ctx.fits(Action::InboxRefresh));
     }
 }
