@@ -2187,11 +2187,16 @@ impl Known {
                 _ => continue,
             };
             let api_key = api::TerminalKey::from(key);
-            let status = agents
+            let agent = agents
                 .iter()
-                .find(|agent| agent.terminal.as_ref() == Some(&api_key))
-                .map(AgentStatus::of_api);
-            let fact = crate::talk::TalkViewFact { key, status };
+                .find(|agent| agent.terminal.as_ref() == Some(&api_key));
+            let status = agent.map(AgentStatus::of_api);
+            let harness = agent.and_then(|agent| Harness::said(Some(agent.runs_in().into())).ok());
+            let fact = crate::talk::TalkViewFact {
+                key,
+                status,
+                harness,
+            };
             if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
                 return Some(fact);
             }

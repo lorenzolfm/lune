@@ -9,6 +9,10 @@ const CLAUDE_CURSOR: &str = "❯ ";
 
 const CODEX_CURSOR: &str = "› ";
 
+const PI_CURSORS: [&str; 4] = ["→ ", CLAUDE_CURSOR, CODEX_CURSOR, "> "];
+
+const AGY_CURSORS: [&str; 4] = ["● ", CLAUDE_CURSOR, CODEX_CURSOR, "> "];
+
 const CURSOR_WIDTH: usize = 2;
 
 const CLAUDE_INPUT: char = '❯';
@@ -19,13 +23,17 @@ const RULE: char = '─';
 pub enum PromptStyle {
     Claude,
     Codex,
+    Pi,
+    Antigravity,
 }
 
 impl PromptStyle {
-    const fn cursor(self) -> &'static str {
+    const fn cursors(self) -> &'static [&'static str] {
         match self {
-            PromptStyle::Claude => CLAUDE_CURSOR,
-            PromptStyle::Codex => CODEX_CURSOR,
+            PromptStyle::Claude => &[CLAUDE_CURSOR],
+            PromptStyle::Codex => &[CODEX_CURSOR],
+            PromptStyle::Pi => &PI_CURSORS,
+            PromptStyle::Antigravity => &AGY_CURSORS,
         }
     }
 }
@@ -75,15 +83,17 @@ impl Seen {
         );
         let live = match style {
             PromptStyle::Claude => past_input(tail),
-            PromptStyle::Codex => 0,
+            PromptStyle::Codex | PromptStyle::Pi | PromptStyle::Antigravity => 0,
         };
         assert!(
             live <= tail.len(),
             "the lines past the input are of the screen"
         );
-        let cursor = style.cursor();
         for (at, line) in tail.iter().enumerate().skip(live).rev() {
-            if let Some((indent, chosen)) = cursor_on(line, cursor)
+            if let Some((indent, chosen)) = style
+                .cursors()
+                .iter()
+                .find_map(|cursor| cursor_on(line, cursor))
                 && let Some(seen) = menu_at(tail, at, indent, chosen, style)
             {
                 return seen;
@@ -213,11 +223,42 @@ fn menu_at(
             });
             (above, at - span, chosen_label, below)
         }
+        PromptStyle::Pi | PromptStyle::Antigravity => {
+            if let Some((chosen_number, chosen_label)) = numbered_choice(chosen) {
+                let mut expected_above = NonZeroUsize::new(chosen_number.get() - 1);
+                let (above, span) =
+                    scan_siblings(tail[..at].iter().copied().rev(), sibling, |text| {
+                        let expected = expected_above?;
+                        let (number, label) = numbered_choice(text)?;
+                        (number == expected).then(|| {
+                            expected_above = NonZeroUsize::new(expected.get() - 1);
+                            label
+                        })
+                    });
+                if expected_above.is_some() {
+                    return None;
+                }
+                let mut expected_below = chosen_number.checked_add(1);
+                let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, |text| {
+                    let expected = expected_below?;
+                    let (number, label) = numbered_choice(text)?;
+                    (number == expected).then(|| {
+                        expected_below = expected.checked_add(1);
+                        label
+                    })
+                });
+                (above, at - span, chosen_label, below)
+            } else {
+                let (above, span) = scan_siblings(tail[..at].iter().copied().rev(), sibling, Some);
+                let (below, _) = scan_siblings(tail[at + 1..].iter().copied(), sibling, Some);
+                (above, at - span, chosen, below)
+            }
+        }
     };
     if above.is_empty() && below.is_empty() {
         return match style {
             PromptStyle::Claude => Some(Seen::Alone(chosen.to_owned())),
-            PromptStyle::Codex => None,
+            PromptStyle::Codex | PromptStyle::Pi | PromptStyle::Antigravity => None,
         };
     }
     let shown = above
@@ -228,7 +269,9 @@ fn menu_at(
     let labels: Vec<String> = shown
         .enumerate()
         .map(|(index, label)| match style {
-            PromptStyle::Claude => unnumbered(index, label),
+            PromptStyle::Claude | PromptStyle::Pi | PromptStyle::Antigravity => {
+                unnumbered(index, label)
+            }
             PromptStyle::Codex => (*label).to_owned(),
         })
         .collect();
@@ -926,6 +969,37 @@ mod tests {
                 at: 0,
                 asked: vec![" Pick one".to_owned()],
             })
+        );
+    }
+
+    #[test]
+    fn pi_and_antigravity_menus_and_text_inputs_are_read() {
+        let pi_menu = " Select an option\n → Approve once\n   Deny\n";
+        let Seen::Menu(pi_choices) = Seen::of_style(pi_menu, PromptStyle::Pi) else {
+            panic!("expected Pi menu");
+        };
+        assert_eq!(pi_choices.labels(), &["Approve once", "Deny"]);
+        assert_eq!(pi_choices.at(), 0);
+        assert_eq!(pi_choices.moves_to(1, "Deny"), Ok(Moves::Down(1)));
+        assert_eq!(
+            Seen::of_style("→ type a reply\n", PromptStyle::Pi),
+            Seen::Words
+        );
+        assert_eq!(Seen::of_style("❯ \n", PromptStyle::Pi), Seen::Words);
+
+        let agy_menu = " Run shell command?\n ● 1. Allow once\n   2. Allow always\n   3. Cancel\n";
+        let Seen::Menu(agy_choices) = Seen::of_style(agy_menu, PromptStyle::Antigravity) else {
+            panic!("expected Antigravity menu");
+        };
+        assert_eq!(
+            agy_choices.labels(),
+            &["Allow once", "Allow always", "Cancel"]
+        );
+        assert_eq!(agy_choices.at(), 0);
+        assert_eq!(agy_choices.moves_to(2, "Cancel"), Ok(Moves::Down(2)));
+        assert_eq!(
+            Seen::of_style("> ask anything\n", PromptStyle::Antigravity),
+            Seen::Words
         );
     }
 }

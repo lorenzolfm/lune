@@ -237,9 +237,41 @@ const GATE: &str = include_str!("pi/gate.ts");
 
 const GATE_ALLOWED: &str = "\"LUNE_ALLOWED\"";
 
+const GATE_EXACT: &str = "\"LUNE_EXACT\"";
+
 const GATE_DENIED: &str = "\"LUNE_DENIED\"";
 
 const GATE_ENTRY: &str = "\"LUNE_ENTRY\"";
+
+const COMMAND_BYTES_MAX: usize = 16 * 1024;
+
+const TALK_EXACT_COMMANDS: [&str; 5] = [
+    "lune talk queue",
+    "lune talk",
+    "lune talk --briefed",
+    "lune needs",
+    "lune needs --json",
+];
+
+const CODEX_SCOPED_BASE: [&str; 17] = [
+    "--skip-git-repo-check",
+    "--color",
+    "never",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--disable",
+    "apply_patch_freeform",
+    "--disable",
+    "hooks",
+    "--disable",
+    "plugins",
+    "--disable",
+    "apps",
+    "--config",
+    "web_search=\"disabled\"",
+    "--config",
+    "mcp_servers={}",
+];
 
 pub const DENIED: &str = "lune: its ask box runs none but lune's own commands, one in each call";
 
@@ -412,7 +444,12 @@ const _: () = assert!(
     !PI_SESSIONS_FOLDER.is_empty(),
     "pi session folder name is not empty"
 );
+const _: () = assert!(
+    all_commands_valid(&TALK_EXACT_COMMANDS),
+    "each exact talk command is non-empty, trimmed, and holds no shell or control character"
+);
 const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_ALLOWED.as_bytes()) == 1);
+const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_EXACT.as_bytes()) == 1);
 const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_DENIED.as_bytes()) == 1);
 const _: () = assert!(count_occurrences(GATE.as_bytes(), GATE_ENTRY.as_bytes()) == 1);
 
@@ -470,30 +507,79 @@ impl Step {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandHarness {
-    ClaudeCode,
-    Pi,
+struct CommandAllowlist {
+    prefixes: &'static [&'static str],
+    exact: &'static [&'static str],
 }
 
-impl CommandHarness {
-    pub fn from_picked(harness: Harness) -> Result<Self, String> {
-        match harness {
-            Harness::ClaudeCode => Ok(Self::ClaudeCode),
-            Harness::Pi => Ok(Self::Pi),
-            Harness::Antigravity | Harness::Codex => Err(format!(
-                "general ask supports claude and pi only, not {}; switch to claude or pi",
-                harness.program()
-            )),
+impl CommandAllowlist {
+    const fn for_general(scope: AskScope) -> Self {
+        Self {
+            prefixes: scope.allowed_commands(),
+            exact: &[],
         }
     }
 
-    #[must_use]
-    pub const fn harness(self) -> Harness {
-        match self {
-            Self::ClaudeCode => Harness::ClaudeCode,
-            Self::Pi => Harness::Pi,
+    const fn for_talk(tools_mode: TalkTools) -> Self {
+        let prefixes: &'static [&'static str] = match tools_mode {
+            TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
+            TalkTools::Interactive(AskScope::Local) => &TALK_ALLOWED_COMMANDS,
+            TalkTools::Interactive(AskScope::Tailnet) => &TAILNET_TALK_ALLOWED_COMMANDS,
+        };
+        Self {
+            prefixes,
+            exact: &TALK_EXACT_COMMANDS,
         }
     }
+
+    fn permits(self, raw: &str) -> bool {
+        if raw.len() > COMMAND_BYTES_MAX {
+            return false;
+        }
+        let command = unwrap_shell_command(raw.trim());
+        if command.is_empty() || command.len() > COMMAND_BYTES_MAX {
+            return false;
+        }
+        if command.bytes().any(is_shell_or_control) {
+            return false;
+        }
+        self.exact.contains(&command)
+            || self.prefixes.iter().any(|prefix| {
+                command == *prefix
+                    || command
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with(' '))
+            })
+    }
+}
+
+fn unwrap_shell_command(command: &str) -> &str {
+    let Some((first, rest)) = command.split_once(char::is_whitespace) else {
+        return command;
+    };
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    if !matches!(bin, "sh" | "bash" | "zsh" | "dash" | "ash") {
+        return command;
+    }
+    let rest = rest.trim_start();
+    let Some((flag, after_flag)) = rest.split_once(char::is_whitespace) else {
+        return command;
+    };
+    if !matches!(flag, "-c" | "-lc" | "-cl") {
+        return command;
+    }
+    let inner = after_flag.trim();
+    if inner.len() >= 2
+        && ((inner.starts_with('\'') && inner.ends_with('\''))
+            || (inner.starts_with('"') && inner.ends_with('"')))
+    {
+        let quote = inner.as_bytes()[0] as char;
+        let body = &inner[1..inner.len() - 1];
+        if !body.contains(quote) {
+            return body.trim();
+        }
+    }
+    inner
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -886,13 +972,14 @@ enum AskKind {
         resumed: Option<SessionId>,
         highlighted: Option<PromptText>,
         turn: Turn,
-        harness: CommandHarness,
+        harness: Harness,
         marked: Marked,
     },
     Talk {
         scope: AskScope,
         words: Said,
         turn: Turn,
+        harness: Harness,
     },
     Review {
         turn: ReviewTurn,
@@ -1180,7 +1267,7 @@ impl Asked {
             resumed,
             highlighted,
             turn,
-            CommandHarness::ClaudeCode,
+            Harness::ClaudeCode,
             Marked::default(),
         )
     }
@@ -1191,7 +1278,7 @@ impl Asked {
         resumed: Option<SessionId>,
         highlighted: String,
         turn: Turn,
-        harness: CommandHarness,
+        harness: Harness,
         marked: Marked,
     ) -> Result<Asked, String> {
         Asked::general_scoped(
@@ -1213,7 +1300,7 @@ impl Asked {
         resumed: Option<SessionId>,
         highlighted: String,
         turn: Turn,
-        harness: CommandHarness,
+        harness: Harness,
         marked: Marked,
     ) -> Result<Asked, String> {
         let cwd = parse_cwd(cwd)?;
@@ -1256,10 +1343,24 @@ impl Asked {
     }
 
     pub fn talk_turn(scope: AskScope, words: &str, turn: Turn) -> Result<Asked, String> {
+        Asked::talk_turn_with(scope, words, turn, Harness::ClaudeCode)
+    }
+
+    pub fn talk_turn_with(
+        scope: AskScope,
+        words: &str,
+        turn: Turn,
+        harness: Harness,
+    ) -> Result<Asked, String> {
         let words = parse_trimmed_said("words", words, "nothing asked")?;
         Ok(Asked {
             cwd: None,
-            kind: AskKind::Talk { scope, words, turn },
+            kind: AskKind::Talk {
+                scope,
+                words,
+                turn,
+                harness,
+            },
             launch_options: LaunchOptions::default(),
         })
     }
@@ -1289,9 +1390,10 @@ impl Asked {
     #[must_use]
     pub const fn runner(&self) -> Harness {
         match &self.kind {
-            AskKind::General { harness, .. } => harness.harness(),
-            AskKind::Talk { .. } => Harness::ClaudeCode,
-            AskKind::Chat { harness, .. } | AskKind::Review { harness, .. } => *harness,
+            AskKind::General { harness, .. }
+            | AskKind::Talk { harness, .. }
+            | AskKind::Chat { harness, .. }
+            | AskKind::Review { harness, .. } => *harness,
         }
     }
 
@@ -1313,11 +1415,7 @@ impl Asked {
 
     #[must_use]
     pub const fn harness(&self) -> Harness {
-        match &self.kind {
-            AskKind::General { harness, .. } => harness.harness(),
-            AskKind::Chat { harness, .. } | AskKind::Review { harness, .. } => *harness,
-            AskKind::Talk { .. } => Harness::ClaudeCode,
-        }
+        self.runner()
     }
 
     pub fn with_defaults(&mut self, defaults: &LaunchOptions) -> Result<(), String> {
@@ -1401,17 +1499,11 @@ impl Asked {
                 return Err("talk: highlighted text is not allowed".to_owned());
             }
             let parsed_harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
-            if parsed_harness != Harness::ClaudeCode {
-                return Err(format!(
-                    "talk: only Claude Code runs Talk, not {}",
-                    parsed_harness.program()
-                ));
-            }
             let turn = Turn::new(turn, before)?;
             launch_options
-                .validate(Harness::ClaudeCode)
+                .validate(parsed_harness)
                 .map_err(|why| format!("launch_options: {why}"))?;
-            let mut asked = Asked::talk_turn(scope, &words, turn)?;
+            let mut asked = Asked::talk_turn_with(scope, &words, turn, parsed_harness)?;
             asked.launch_options = launch_options;
             return Ok((on, asked));
         }
@@ -1444,7 +1536,6 @@ impl Asked {
         let cwd = cwd.map(PathBuf::from);
         let turn = Turn::new(turn, before)?;
         let marked = Marked::read(marked_issues, marked_pulls)?;
-        let harness = CommandHarness::from_picked(harness)?;
         let mut asked = Asked::general_scoped(
             scope,
             cwd,
@@ -1486,7 +1577,7 @@ impl Asked {
                 before: turn.before(),
                 marked_issues: marked.issues().map(|number| number.get().get()).collect(),
                 marked_pulls: marked.pulls().map(|number| number.get().get()).collect(),
-                harness: Some(harness.harness().to_api().into()),
+                harness: Some(harness.to_api().into()),
                 talk: false,
                 chat_words: None,
                 launch_options: self.launch_options.to_api(),
@@ -1508,6 +1599,7 @@ impl Asked {
                 scope: _,
                 words,
                 turn,
+                harness,
             } => AskWire::General(AskRequest {
                 on,
                 cwd: None,
@@ -1518,7 +1610,7 @@ impl Asked {
                 before: turn.before(),
                 marked_issues: Vec::new(),
                 marked_pulls: Vec::new(),
-                harness: Some(Harness::ClaudeCode.to_api().into()),
+                harness: Some(harness.to_api().into()),
                 talk: true,
                 chat_words: None,
                 launch_options: self.launch_options.to_api(),
@@ -1556,11 +1648,22 @@ impl Asked {
     pub(crate) fn trust_target(&self) -> Option<AskTrustTarget> {
         match &self.kind {
             AskKind::General {
-                harness: CommandHarness::ClaudeCode,
+                harness: Harness::ClaudeCode,
                 ..
             } => self.cwd.clone().map(AskTrustTarget::ClaudeWorktreeCwd),
-            AskKind::Talk { .. } => Some(AskTrustTarget::TalkFolder),
-            AskKind::Chat {
+            AskKind::Talk {
+                harness: Harness::ClaudeCode,
+                ..
+            } => Some(AskTrustTarget::TalkFolder),
+            AskKind::General {
+                harness: Harness::Antigravity,
+                ..
+            }
+            | AskKind::Talk {
+                harness: Harness::Antigravity,
+                ..
+            }
+            | AskKind::Chat {
                 harness: Harness::Antigravity,
                 ..
             }
@@ -1569,7 +1672,11 @@ impl Asked {
                 ..
             } => Some(AskTrustTarget::AgyBareFolder),
             AskKind::General {
-                harness: CommandHarness::Pi,
+                harness: Harness::Pi | Harness::Codex,
+                ..
+            }
+            | AskKind::Talk {
+                harness: Harness::Pi | Harness::Codex,
                 ..
             }
             | AskKind::Chat {
@@ -1626,7 +1733,7 @@ impl Asked {
                 resumed,
                 highlighted,
                 turn,
-                harness: CommandHarness::ClaudeCode,
+                harness: Harness::ClaudeCode,
                 marked,
             } => Ok(Run {
                 command: self.claude_commands(
@@ -1645,7 +1752,7 @@ impl Asked {
                 resumed,
                 highlighted,
                 turn,
-                harness: CommandHarness::Pi,
+                harness: Harness::Pi,
                 marked,
             } => {
                 let gate = gate(*scope).map_err(|error| ungated(&error))?;
@@ -1665,7 +1772,56 @@ impl Asked {
                     gate: Some(gate),
                 })
             }
-            AskKind::Talk { scope, words, turn } => {
+            AskKind::General {
+                scope,
+                words,
+                resumed,
+                highlighted,
+                turn,
+                harness: Harness::Antigravity,
+                marked,
+            } => {
+                let command = self.agy_commands(resumed.as_ref(), *turn);
+                let prompt = format!(
+                    "{}\n\n{}",
+                    system(*scope, highlighted.as_ref()),
+                    told(marked, words.as_str())
+                );
+                Ok(Run {
+                    command,
+                    reader: Reader::agy_scoped(CommandAllowlist::for_general(*scope)),
+                    stdin: headless::agy_message(&prompt),
+                    gate: None,
+                })
+            }
+            AskKind::General {
+                scope,
+                words,
+                resumed,
+                highlighted,
+                turn,
+                harness: Harness::Codex,
+                marked,
+            } => {
+                let command = self.codex_commands(*scope, resumed.as_ref(), *turn);
+                let prompt = format!(
+                    "{}\n\n{}",
+                    system(*scope, highlighted.as_ref()),
+                    told(marked, words.as_str())
+                );
+                Ok(Run {
+                    command,
+                    reader: Reader::codex_scoped(CommandAllowlist::for_general(*scope)),
+                    stdin: prompt,
+                    gate: None,
+                })
+            }
+            AskKind::Talk {
+                scope,
+                words,
+                turn,
+                harness,
+            } => {
                 let root = talk::folder()?;
                 let folder = talk::Folder::at(root);
                 let failed = |error: io::Error| {
@@ -1675,19 +1831,15 @@ impl Asked {
                 let session = folder
                     .resolve_headless_session(talk::transcript)
                     .map_err(failed)?;
-                let command = claude_talk(
+                talk_run(
+                    *harness,
                     folder.root(),
                     &session,
                     Some(*turn),
                     TalkTools::Interactive(*scope),
                     &self.launch_options,
-                );
-                Ok(Run {
-                    command,
-                    reader: Reader::Claude,
-                    stdin: words.as_str().to_owned(),
-                    gate: None,
-                })
+                    words.as_str(),
+                )
             }
             AskKind::Chat {
                 words,
@@ -1910,6 +2062,46 @@ impl Asked {
         pi
     }
 
+    fn agy_commands(&self, resumed: Option<&SessionId>, turn: Turn) -> Command {
+        let mut agy = headless::agy_strict();
+        if let Some(model) = &self.launch_options.model {
+            agy.args(["--model", model.as_str()]);
+        }
+        if let Some(effort) = self.launch_options.effort {
+            agy.args(effort.args_for_harness(Harness::Antigravity));
+        }
+        if let Some(session) = resumed {
+            agy.args(["--conversation", session.as_str()]);
+        }
+        turn.name_in(&mut agy);
+        self.placed(&mut agy);
+        agy
+    }
+
+    fn codex_commands(&self, scope: AskScope, resumed: Option<&SessionId>, turn: Turn) -> Command {
+        let sandbox = match scope {
+            AskScope::Local => "workspace-write",
+            AskScope::Tailnet => "read-only",
+        };
+        let mut codex = Command::new(Harness::Codex.program());
+        codex
+            .args(["exec", "--json", "--sandbox", sandbox])
+            .args(CODEX_SCOPED_BASE);
+        if let Some(model) = &self.launch_options.model {
+            codex.args(["--model", model.as_str()]);
+        }
+        if let Some(effort) = self.launch_options.effort {
+            codex.args(effort.args_for_harness(Harness::Codex));
+        }
+        if let Some(session) = resumed {
+            codex.args([Harness::Codex.resumes(), session.as_str()]);
+        }
+        codex.arg(headless::CODEX_TOLD_ON_STDIN);
+        turn.name_in(&mut codex);
+        self.placed(&mut codex);
+        codex
+    }
+
     fn agy_review(&self, resumed: Option<&SessionId>, bare: &Path) -> Command {
         let mut agy = headless::agy_strict();
         if let Some(model) = &self.launch_options.model {
@@ -1991,18 +2183,20 @@ enum TalkTools {
 }
 
 fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
-    let prefixes: &[&str] = match tools_mode {
-        TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
-        TalkTools::Interactive(AskScope::Local) => &TALK_ALLOWED_COMMANDS,
-        TalkTools::Interactive(AskScope::Tailnet) => &TAILNET_TALK_ALLOWED_COMMANDS,
-    };
-    let mut tools = Vec::with_capacity(prefixes.len() + 5);
-    tools.push("Bash(lune talk queue)".to_owned());
-    tools.push("Bash(lune talk)".to_owned());
-    tools.push("Bash(lune talk --briefed)".to_owned());
-    tools.push("Bash(lune needs)".to_owned());
-    tools.push("Bash(lune needs --json)".to_owned());
-    tools.extend(prefixes.iter().map(|command| format!("Bash({command}:*)")));
+    let allowlist = CommandAllowlist::for_talk(tools_mode);
+    let mut tools = Vec::with_capacity(allowlist.prefixes.len() + allowlist.exact.len());
+    tools.extend(
+        allowlist
+            .exact
+            .iter()
+            .map(|command| format!("Bash({command})")),
+    );
+    tools.extend(
+        allowlist
+            .prefixes
+            .iter()
+            .map(|command| format!("Bash({command}:*)")),
+    );
     tools
 }
 
@@ -2051,20 +2245,166 @@ fn claude_talk(
     claude
 }
 
-pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, String), String> {
+fn pi_talk(
+    folder: &Path,
+    gate_path: &Path,
+    session_dir: &Path,
+    session: &HeadlessSession,
+    turn: Option<Turn>,
+    tools_mode: TalkTools,
+    options: &LaunchOptions,
+) -> Command {
+    let mut pi = Command::new(Harness::Pi.program());
+    pi.args(["-p", "--mode", "json"])
+        .args(headless::PI_BARE)
+        .arg("--session-dir")
+        .arg(session_dir);
+    if let Some(model) = &options.model {
+        pi.args(["--model", model.as_str()]);
+    }
+    if let Some(effort) = options.effort {
+        pi.args(effort.args_for_harness(Harness::Pi));
+    }
+    pi.args(["--tools", "bash", "--extension"]).arg(gate_path);
+    pi.arg("--append-system-prompt")
+        .arg(talk_system(tools_mode));
+    if let HeadlessSession::Resumed(id) = session {
+        pi.args(["--session-id", id.as_str()]);
+    }
+    if let Some(turn) = turn {
+        turn.name_in(&mut pi);
+    }
+    Asked::placed_env(&mut pi);
+    pi.current_dir(folder);
+    pi
+}
+
+fn agy_talk(folder: &Path, turn: Option<Turn>, options: &LaunchOptions) -> Command {
+    let mut agy = headless::agy_strict();
+    if let Some(model) = &options.model {
+        agy.args(["--model", model.as_str()]);
+    }
+    if let Some(effort) = options.effort {
+        agy.args(effort.args_for_harness(Harness::Antigravity));
+    }
+    if let Some(turn) = turn {
+        turn.name_in(&mut agy);
+    }
+    Asked::placed_env(&mut agy);
+    agy.current_dir(folder);
+    agy
+}
+
+fn codex_talk(
+    folder: &Path,
+    turn: Option<Turn>,
+    tools_mode: TalkTools,
+    options: &LaunchOptions,
+) -> Command {
+    let sandbox = match tools_mode {
+        TalkTools::Interactive(AskScope::Local) => "workspace-write",
+        TalkTools::BriefOnly | TalkTools::Interactive(AskScope::Tailnet) => "read-only",
+    };
+    let mut codex = Command::new(Harness::Codex.program());
+    codex
+        .args(["exec", "--json", "--sandbox", sandbox])
+        .args(CODEX_SCOPED_BASE);
+    if let Some(model) = &options.model {
+        codex.args(["--model", model.as_str()]);
+    }
+    if let Some(effort) = options.effort {
+        codex.args(effort.args_for_harness(Harness::Codex));
+    }
+    codex.arg(headless::CODEX_TOLD_ON_STDIN);
+    if let Some(turn) = turn {
+        turn.name_in(&mut codex);
+    }
+    Asked::placed_env(&mut codex);
+    codex.current_dir(folder);
+    codex
+}
+
+fn talk_run(
+    harness: Harness,
+    folder: &Path,
+    session: &HeadlessSession,
+    turn: Option<Turn>,
+    tools_mode: TalkTools,
+    options: &LaunchOptions,
+    words: &str,
+) -> Result<Run, String> {
+    let allowlist = CommandAllowlist::for_talk(tools_mode);
+    match harness {
+        Harness::ClaudeCode => Ok(Run {
+            command: claude_talk(folder, session, turn, tools_mode, options),
+            reader: Reader::Claude,
+            stdin: words.to_owned(),
+            gate: None,
+        }),
+        Harness::Pi => {
+            let gate = gate_for(allowlist).map_err(|error| ungated(&error))?;
+            let session_dir = pi_sessions_folder()?;
+            let command = pi_talk(
+                folder,
+                gate.path(),
+                &session_dir,
+                session,
+                turn,
+                tools_mode,
+                options,
+            );
+            Ok(Run {
+                command,
+                reader: Reader::pi_gated(),
+                stdin: words.to_owned(),
+                gate: Some(gate),
+            })
+        }
+        Harness::Antigravity => {
+            let prompt = format!("{}\n\n{words}", talk_system(tools_mode));
+            Ok(Run {
+                command: agy_talk(folder, turn, options),
+                reader: Reader::agy_scoped(allowlist),
+                stdin: headless::agy_message(&prompt),
+                gate: None,
+            })
+        }
+        Harness::Codex => {
+            let prompt = format!("{}\n\n{words}", talk_system(tools_mode));
+            Ok(Run {
+                command: codex_talk(folder, turn, tools_mode, options),
+                reader: Reader::codex_scoped(allowlist),
+                stdin: prompt,
+                gate: None,
+            })
+        }
+    }
+}
+
+pub(crate) fn run_talk_brief_with(
+    folder: &talk::Folder,
+    harness: Harness,
+) -> Result<(talk::Session, String), String> {
     let failed = |error: io::Error| format!("Talk's folder {}: {error}", folder.root().display());
     folder.prepare().map_err(failed)?;
     let resolved = folder
         .resolve_headless_session(talk::transcript)
         .map_err(failed)?;
     let session = resolved.session().clone();
-    let command = claude_talk(
+    let Run {
+        command,
+        reader,
+        stdin,
+        gate: _held,
+    } = talk_run(
+        harness,
         folder.root(),
         &resolved,
         None,
         TalkTools::BriefOnly,
         &LaunchOptions::default(),
-    );
+        talk::BRIEF,
+    )?;
     let wanted = Wanted::always();
     let said = Mutex::new(String::new());
     let hear = |step: Step| {
@@ -2096,8 +2436,8 @@ pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, St
     };
     let outcome = talk(
         command,
-        Reader::Claude,
-        talk::BRIEF,
+        reader,
+        &stdin,
         TURN,
         LINES_PER_TURN_MAX,
         &wanted,
@@ -2114,17 +2454,27 @@ pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, St
 }
 
 fn gate(scope: AskScope) -> io::Result<NamedTempFile> {
-    let allowed_json = json!(json!(scope.allowed_commands()).to_string()).to_string();
+    gate_for(CommandAllowlist::for_general(scope))
+}
+
+fn gate_for(allowlist: CommandAllowlist) -> io::Result<NamedTempFile> {
+    let allowed_json = json!(json!(allowlist.prefixes).to_string()).to_string();
+    let exact_json = json!(json!(allowlist.exact).to_string()).to_string();
     let denied_json = json!(DENIED).to_string();
     let entry_json = json!(ENTRY).to_string();
+    assert!(!allowed_json.contains(GATE_EXACT));
     assert!(!allowed_json.contains(GATE_DENIED));
     assert!(!allowed_json.contains(GATE_ENTRY));
+    assert!(!exact_json.contains(GATE_DENIED));
+    assert!(!exact_json.contains(GATE_ENTRY));
     assert!(!denied_json.contains(GATE_ENTRY));
     let script = GATE
         .replacen(GATE_ALLOWED, &allowed_json, 1)
+        .replacen(GATE_EXACT, &exact_json, 1)
         .replacen(GATE_DENIED, &denied_json, 1)
         .replacen(GATE_ENTRY, &entry_json, 1);
     assert!(!script.contains(GATE_ALLOWED));
+    assert!(!script.contains(GATE_EXACT));
     assert!(!script.contains(GATE_DENIED));
     assert!(!script.contains(GATE_ENTRY));
     assert!(!script.contains("LUNE_"));
@@ -2201,12 +2551,28 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandPolicy {
+    Forbidden,
+    Scoped(CommandAllowlist),
+}
+
 #[derive(Debug)]
 enum Reader {
     Claude,
-    Pi { tools: PiTools, outcome: Outcome },
-    Agy { said: String, tools: BTreeSet<u64> },
-    Codex { outcome: Outcome },
+    Pi {
+        tools: PiTools,
+        outcome: Outcome,
+    },
+    Agy {
+        said: String,
+        tools: BTreeSet<u64>,
+        policy: CommandPolicy,
+    },
+    Codex {
+        outcome: Outcome,
+        policy: CommandPolicy,
+    },
 }
 
 impl Reader {
@@ -2228,12 +2594,29 @@ impl Reader {
         Reader::Agy {
             said: String::new(),
             tools: BTreeSet::new(),
+            policy: CommandPolicy::Forbidden,
+        }
+    }
+
+    const fn agy_scoped(allowlist: CommandAllowlist) -> Reader {
+        Reader::Agy {
+            said: String::new(),
+            tools: BTreeSet::new(),
+            policy: CommandPolicy::Scoped(allowlist),
         }
     }
 
     const fn codex() -> Reader {
         Reader::Codex {
             outcome: Outcome::unsaid(),
+            policy: CommandPolicy::Forbidden,
+        }
+    }
+
+    const fn codex_scoped(allowlist: CommandAllowlist) -> Reader {
+        Reader::Codex {
+            outcome: Outcome::unsaid(),
+            policy: CommandPolicy::Scoped(allowlist),
         }
     }
 
@@ -2251,8 +2634,12 @@ impl Reader {
         Ok(match self {
             Reader::Claude => read_claude(&record),
             Reader::Pi { tools, outcome } => read_pi(tools, outcome, &record),
-            Reader::Agy { said, tools } => read_agy(said, tools, &record),
-            Reader::Codex { outcome } => read_codex(outcome, &record),
+            Reader::Agy {
+                said,
+                tools,
+                policy,
+            } => read_agy(said, tools, *policy, &record),
+            Reader::Codex { outcome, policy } => read_codex(outcome, *policy, &record),
         })
     }
 }
@@ -2361,15 +2748,40 @@ fn read_pi(tools: &mut PiTools, outcome: &mut Outcome, record: &Value) -> Vec<Re
 
 const CODEX_SAYS: [&str; 4] = ["agent_message", "reasoning", "todo_list", "error"];
 
-fn read_codex(outcome: &mut Outcome, record: &Value) -> Vec<Read> {
+fn read_codex(outcome: &mut Outcome, policy: CommandPolicy, record: &Value) -> Vec<Read> {
     let item = &record["item"];
     match (record["type"].as_str(), item["type"].as_str()) {
         (Some("thread.started"), _) => session(&record["thread_id"], Harness::Codex),
-        (Some("item.started" | "item.updated" | "item.completed"), Some(tool))
+        (Some(event @ ("item.started" | "item.updated" | "item.completed")), Some(tool))
             if !CODEX_SAYS.contains(&tool) =>
         {
-            let unheld = format!("codex ran {tool} where it has no tools");
-            vec![Read::Unsafe(unheld)]
+            match policy {
+                CommandPolicy::Forbidden => {
+                    let unheld = format!("codex ran {tool} where it has no tools");
+                    vec![Read::Unsafe(unheld)]
+                }
+                CommandPolicy::Scoped(allowlist) => {
+                    if tool != "command_execution" {
+                        let unheld =
+                            format!("codex ran {tool} where only allowed commands may run");
+                        return vec![Read::Unsafe(unheld)];
+                    }
+                    let command = item["command"].as_str().unwrap_or_default();
+                    if !allowlist.permits(command) {
+                        let unheld = format!("codex ran disallowed command: {command}");
+                        return vec![Read::Unsafe(unheld)];
+                    }
+                    if event == "item.started" {
+                        let id = item["id"].as_str().unwrap_or_default().to_owned();
+                        vec![Read::Step(Step::Ran {
+                            id,
+                            command: command.to_owned(),
+                        })]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
         }
         (Some("item.completed"), Some("agent_message")) => {
             let text = item["text"].as_str().unwrap_or_default().trim();
@@ -2392,7 +2804,12 @@ fn read_codex(outcome: &mut Outcome, record: &Value) -> Vec<Read> {
     }
 }
 
-fn read_agy(said: &mut String, tools: &mut BTreeSet<u64>, record: &Value) -> Vec<Read> {
+fn read_agy(
+    said: &mut String,
+    tools: &mut BTreeSet<u64>,
+    policy: CommandPolicy,
+    record: &Value,
+) -> Vec<Read> {
     match record["event"].as_str() {
         Some("init") => session(&record["conversation_id"], Harness::Antigravity),
         Some("step_update") => {
@@ -2428,11 +2845,26 @@ fn read_agy(said: &mut String, tools: &mut BTreeSet<u64>, record: &Value) -> Vec
                         tools.len() <= AGY_TOOLS_MAX,
                         "tracked agy tools stay within turn line bound"
                     );
+                    let name = update["tool_name"].as_str().unwrap_or("a tool");
+                    let command = update["tool_info"]["parameters"]["CommandLine"].as_str();
+                    if let CommandPolicy::Scoped(allowlist) = policy {
+                        match command {
+                            Some(cmd) if allowlist.permits(cmd) => {}
+                            Some(cmd) => {
+                                return vec![Read::Unsafe(format!(
+                                    "agy ran disallowed command: {cmd}"
+                                ))];
+                            }
+                            None => {
+                                return vec![Read::Unsafe(format!(
+                                    "agy ran disallowed tool: {name}"
+                                ))];
+                            }
+                        }
+                    }
                     if !tools.insert(step_index) {
                         return Vec::new();
                     }
-                    let name = update["tool_name"].as_str().unwrap_or("a tool");
-                    let command = update["tool_info"]["parameters"]["CommandLine"].as_str();
                     let ran = Step::Ran {
                         id: step_index.to_string(),
                         command: command.unwrap_or(name).to_owned(),
@@ -3315,7 +3747,7 @@ mod tests {
 
     #[test]
     fn another_harness_runs_the_turn_under_the_same_limits() {
-        let general = |resumed: Option<&str>, harness: CommandHarness| {
+        let general = |resumed: Option<&str>, harness: Harness| {
             let cwd = Some(PathBuf::from("/w/lune"));
             let row = "The row highlighted is terminal 4 of lune.".to_owned();
             Asked::general(
@@ -3329,7 +3761,7 @@ mod tests {
             )
             .unwrap()
         };
-        let pi = general(None, CommandHarness::Pi);
+        let pi = general(None, Harness::Pi);
         assert_eq!(Asked::of(pi.asked(None).unwrap()), Ok((None, pi.clone())));
         let highlighted =
             PromptText::parse("The row highlighted is terminal 4 of lune.".to_owned()).unwrap();
@@ -3444,16 +3876,25 @@ mod tests {
                 .any(|arg| arg == "--tools" || arg == "--extension")
         );
 
-        let legacy_agy_commands = AskRequest {
+        let agy_commands = AskRequest {
             harness: Some(Harness::Antigravity.to_api().into()),
-            ..general(Some("7c22"), CommandHarness::ClaudeCode)
+            ..general(Some("7c22"), Harness::ClaudeCode)
                 .asked(None)
                 .unwrap()
         };
-        let agy_err = Asked::of(legacy_agy_commands).unwrap_err();
+        let (_, agy_asked) = Asked::of(agy_commands).unwrap();
+        assert_eq!(agy_asked.runner(), Harness::Antigravity);
+        let agy_run = agy_asked.run().unwrap();
+        assert!(matches!(agy_run.reader, Reader::Agy { .. }));
+        assert_eq!(agy_run.command.get_program(), "agy");
+        assert_eq!(
+            agy_run.command.get_current_dir(),
+            Some(Path::new("/w/lune"))
+        );
         assert!(
-            agy_err.contains("claude") && agy_err.contains("pi") && agy_err.contains("agy"),
-            "general ask rejects agy instead of silently running claude: {agy_err}"
+            args(&agy_run.command)
+                .windows(2)
+                .any(|pair| pair == ["--conversation", "7c22"])
         );
 
         let reviewed = ReviewAsk::follow_up(
@@ -3520,16 +3961,25 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains(&long_ctx) && text.ends_with("\n\nExplain."))
         );
-        let legacy_codex_commands = AskRequest {
+        let codex_commands = AskRequest {
             harness: Some(Harness::Codex.to_api().into()),
-            ..general(Some("7c22"), CommandHarness::ClaudeCode)
+            ..general(Some("7c22"), Harness::ClaudeCode)
                 .asked(None)
                 .unwrap()
         };
-        let codex_err = Asked::of(legacy_codex_commands).unwrap_err();
+        let (_, codex_asked) = Asked::of(codex_commands).unwrap();
+        assert_eq!(codex_asked.runner(), Harness::Codex);
+        let codex_run = codex_asked.run().unwrap();
+        assert!(matches!(codex_run.reader, Reader::Codex { .. }));
+        assert_eq!(codex_run.command.get_program(), "codex");
+        assert_eq!(
+            codex_run.command.get_current_dir(),
+            Some(Path::new("/w/lune"))
+        );
         assert!(
-            codex_err.contains("claude") && codex_err.contains("pi") && codex_err.contains("codex"),
-            "general ask rejects codex instead of silently running claude: {codex_err}"
+            args(&codex_run.command)
+                .windows(2)
+                .any(|pair| pair == ["resume", "7c22"])
         );
         let begun = Asked::review_start(
             Some(PathBuf::from("/w/lune")),
@@ -3568,16 +4018,12 @@ mod tests {
         );
         let unknown = AskRequest {
             harness: Some(99),
-            ..general(None, CommandHarness::ClaudeCode)
-                .asked(None)
-                .unwrap()
+            ..general(None, Harness::ClaudeCode).asked(None).unwrap()
         };
         assert!(Asked::of(unknown).is_err());
         let unsaid = AskRequest {
             harness: None,
-            ..general(None, CommandHarness::ClaudeCode)
-                .asked(None)
-                .unwrap()
+            ..general(None, Harness::ClaudeCode).asked(None).unwrap()
         };
         assert_eq!(Asked::of(unsaid).unwrap().1.runner(), Harness::ClaudeCode);
         #[expect(
@@ -3586,9 +4032,7 @@ mod tests {
         )]
         let legacy_review = AskRequest {
             review_only: true,
-            ..general(None, CommandHarness::ClaudeCode)
-                .asked(None)
-                .unwrap()
+            ..general(None, Harness::ClaudeCode).asked(None).unwrap()
         };
         assert_eq!(
             Asked::of(legacy_review).unwrap_err(),
@@ -3601,9 +4045,7 @@ mod tests {
         let marked_review = AskRequest {
             review_only: true,
             marked_issues: vec![12],
-            ..general(None, CommandHarness::ClaudeCode)
-                .asked(None)
-                .unwrap()
+            ..general(None, Harness::ClaudeCode).asked(None).unwrap()
         };
         assert_eq!(
             Asked::of(marked_review).unwrap_err(),
@@ -4392,7 +4834,7 @@ console.log(JSON.stringify(results));
                 resumed,
                 "row".to_owned(),
                 turn(),
-                CommandHarness::ClaudeCode,
+                Harness::ClaudeCode,
                 marked(&[12, 14], &[20]),
             )
             .unwrap();
@@ -4473,48 +4915,85 @@ console.log(JSON.stringify(results));
     }
 
     #[test]
-    fn general_ask_rejects_codex_and_antigravity_without_coercing_to_claude() {
-        assert_eq!(
-            CommandHarness::from_picked(Harness::ClaudeCode),
-            Ok(CommandHarness::ClaudeCode)
-        );
-        assert_eq!(
-            CommandHarness::from_picked(Harness::Pi),
-            Ok(CommandHarness::Pi)
-        );
-        for unsupported in [Harness::Antigravity, Harness::Codex] {
-            let err = CommandHarness::from_picked(unsupported).unwrap_err();
-            assert!(err.contains("claude") && err.contains("pi"), "{err}");
-            assert!(err.contains(unsupported.program()), "{err}");
-
-            let request = AskRequest {
-                harness: Some(unsupported.to_api().into()),
-                ..Asked::new(
-                    None,
-                    "what runs here",
-                    None,
-                    String::new(),
-                    Turn::after(None),
-                )
-                .unwrap()
-                .asked(None)
-                .unwrap()
-            };
-            let asked_err = Asked::of(request).unwrap_err();
-            assert!(
-                asked_err.contains("claude") && asked_err.contains("pi"),
-                "{asked_err}"
-            );
-
-            let review = Asked::review_start(
-                Some(PathBuf::from("/w/lune")),
-                "diff context",
-                "explain this",
-                unsupported,
-            )
-            .unwrap();
-            assert!(review.run().is_ok());
+    fn general_ask_accepts_all_built_in_harnesses_with_scoped_guardrails() {
+        for harness in [
+            Harness::ClaudeCode,
+            Harness::Pi,
+            Harness::Antigravity,
+            Harness::Codex,
+        ] {
+            for scope in [AskScope::Local, AskScope::Tailnet] {
+                let request = AskRequest {
+                    harness: Some(harness.to_api().into()),
+                    ..Asked::new(
+                        Some(PathBuf::from("/w/lune")),
+                        "what runs here",
+                        None,
+                        String::new(),
+                        Turn::after(None),
+                    )
+                    .unwrap()
+                    .asked(None)
+                    .unwrap()
+                };
+                let (_, asked) = Asked::of_scoped(request, scope).unwrap();
+                assert_eq!(asked.runner(), harness);
+                let run = asked.run().unwrap();
+                assert_eq!(run.command.get_program(), harness.program());
+            }
         }
+
+        let local_allow = CommandAllowlist::for_general(AskScope::Local);
+        let tailnet_allow = CommandAllowlist::for_general(AskScope::Tailnet);
+        assert!(local_allow.permits("lune start foo"));
+        assert!(!tailnet_allow.permits("lune start foo"));
+        assert!(tailnet_allow.permits("lune agents"));
+        assert!(!local_allow.permits("rm -rf /"));
+        assert!(local_allow.permits("/bin/zsh -lc 'lune agents'"));
+        assert!(!tailnet_allow.permits("/bin/zsh -lc 'lune start foo'"));
+        assert!(!local_allow.permits("lune agents && rm -rf /"));
+
+        let mut codex_local = Reader::codex_scoped(local_allow);
+        let allowed = r#"{"type":"item.started","item":{"id":"cmd_1","type":"command_execution","command":"/bin/zsh -lc 'lune agents'"}}"#;
+        assert_eq!(
+            codex_local.read(allowed).unwrap(),
+            vec![Read::Step(Step::Ran {
+                id: "cmd_1".to_owned(),
+                command: "/bin/zsh -lc 'lune agents'".to_owned(),
+            })]
+        );
+        let blocked = r#"{"type":"item.started","item":{"id":"cmd_2","type":"command_execution","command":"/bin/zsh -lc 'rm -rf /tmp/x'"}}"#;
+        assert!(matches!(
+            codex_local.read(blocked).unwrap().as_slice(),
+            [Read::Unsafe(_)]
+        ));
+
+        let mut codex_tailnet = Reader::codex_scoped(tailnet_allow);
+        let start_cmd = r#"{"type":"item.started","item":{"id":"cmd_3","type":"command_execution","command":"lune start foo"}}"#;
+        assert!(matches!(
+            codex_tailnet.read(start_cmd).unwrap().as_slice(),
+            [Read::Unsafe(_)]
+        ));
+
+        let mut agy_tailnet = Reader::agy_scoped(tailnet_allow);
+        let agy_allowed = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":1,"tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"lune agents"}}}}"#;
+        assert_eq!(
+            agy_tailnet.read(agy_allowed).unwrap(),
+            vec![Read::Step(Step::Ran {
+                id: "1".to_owned(),
+                command: "lune agents".to_owned(),
+            })]
+        );
+        let agy_blocked = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":2,"tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"lune start foo"}}}}"#;
+        assert!(matches!(
+            agy_tailnet.read(agy_blocked).unwrap().as_slice(),
+            [Read::Unsafe(_)]
+        ));
+        let agy_non_bash = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"tool_name":"read_file","tool_info":{"parameters":{"Path":"/etc/passwd"}}}}"#;
+        assert!(matches!(
+            agy_tailnet.read(agy_non_bash).unwrap().as_slice(),
+            [Read::Unsafe(_)]
+        ));
     }
 
     #[test]
@@ -5013,7 +5492,7 @@ console.log(JSON.stringify(results));
                 ..base.clone()
             },
             AskRequest {
-                harness: Some(Harness::Pi.to_api().into()),
+                harness: Some(99),
                 ..base.clone()
             },
         ] {
@@ -5022,6 +5501,42 @@ console.log(JSON.stringify(results));
 
         let dir = Path::new("/state/lune/Talk");
         let id = talk::Session::of_bytes([0xcd; 16]);
+        for harness in [
+            Harness::ClaudeCode,
+            Harness::Pi,
+            Harness::Antigravity,
+            Harness::Codex,
+        ] {
+            let req = AskRequest {
+                harness: Some(harness.to_api().into()),
+                ..base.clone()
+            };
+            let (_, parsed_talk) = Asked::of(req).unwrap();
+            assert_eq!(parsed_talk.runner(), harness);
+            assert!(parsed_talk.is_talk());
+            assert_eq!(
+                Asked::of(parsed_talk.asked(None).unwrap()).unwrap().1,
+                parsed_talk
+            );
+            for tools in [
+                TalkTools::Interactive(AskScope::Local),
+                TalkTools::Interactive(AskScope::Tailnet),
+                TalkTools::BriefOnly,
+            ] {
+                let run = talk_run(
+                    harness,
+                    dir,
+                    &HeadlessSession::Fresh(id.clone()),
+                    None,
+                    tools,
+                    &LaunchOptions::default(),
+                    "brief me",
+                )
+                .unwrap();
+                assert_eq!(run.command.get_program(), harness.program());
+                assert_eq!(run.command.get_current_dir(), Some(dir));
+            }
+        }
         let fresh = claude_talk(
             dir,
             &HeadlessSession::Fresh(id.clone()),

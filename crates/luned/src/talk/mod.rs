@@ -522,6 +522,7 @@ pub fn transcript_in(projects: &Path, session: &Session) -> Option<PathBuf> {
 pub struct TalkViewFact {
     pub key: TerminalKey,
     pub status: Option<AgentStatus>,
+    pub harness: Option<Harness>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1168,6 +1169,31 @@ fn prepare_brief(
     ask_sessions: &SessionModes,
     root_override: Option<&Path>,
 ) -> Result<BriefOutcome, String> {
+    let brief_harness = crate::agent_defaults::prompt_runner().unwrap_or(Harness::ClaudeCode);
+    prepare_brief_with(
+        core,
+        turn_gate,
+        ask_sessions,
+        root_override,
+        brief_harness,
+        answers::deliver_prompt,
+        asks::run_talk_brief_with,
+    )
+}
+
+fn prepare_brief_with<D, R>(
+    core: &SyncSender<core::Command>,
+    turn_gate: &Arc<TurnGate>,
+    ask_sessions: &SessionModes,
+    root_override: Option<&Path>,
+    brief_harness: Harness,
+    deliver: D,
+    run_brief: R,
+) -> Result<BriefOutcome, String>
+where
+    D: FnOnce(TerminalKey, Harness, &str) -> Result<(), answers::Unanswered>,
+    R: FnOnce(&Folder, Harness) -> Result<(Session, String), String>,
+{
     let _guard = turn_gate.lock();
     let talk_dir = match root_override {
         Some(root) => {
@@ -1193,7 +1219,8 @@ fn prepare_brief(
         match view.status {
             Some(AgentStatus::Shell) => {}
             Some(AgentStatus::Done { .. } | AgentStatus::Idle | AgentStatus::Stopped) => {
-                answers::deliver_prompt(view.key, Harness::ClaudeCode, BRIEF)
+                let live_harness = view.harness.unwrap_or(Harness::ClaudeCode);
+                deliver(view.key, live_harness, BRIEF)
                     .map_err(|why| format!("live Talk view did not accept brief: {why}"))?;
                 return Ok(BriefOutcome::DeliveredToLiveView);
             }
@@ -1208,7 +1235,7 @@ fn prepare_brief(
         }
     }
 
-    let (session, text) = asks::run_talk_brief(&talk_folder)?;
+    let (session, text) = run_brief(&talk_folder, brief_harness)?;
     if let Some(session_id) = SessionId::parse(session.as_str()) {
         ask_sessions.record(session_id, AskMode::Talk);
     }
@@ -1618,5 +1645,78 @@ mod tests {
         let final_meta = fs::metadata(&proactive_path).unwrap();
         assert_eq!(final_meta.ino(), initial_meta.ino());
         assert_eq!(actor.deduper.notified().len(), push::CAUSES_MAX);
+    }
+
+    #[test]
+    fn prepare_brief_passes_active_view_harness_to_deliver_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core_tx, core_rx) = mpsc::sync_channel::<core::Command>(4);
+        let key = TerminalKey {
+            id: std::num::NonZeroU32::new(7).unwrap(),
+            made: lune_domain::mux::OwnMade::from_nanos(10),
+        };
+        let responder = std::thread::spawn(move || {
+            if let Ok(core::Command::TalkView { answer, .. }) = core_rx.recv() {
+                let _ = answer.send(Some(TalkViewFact {
+                    key,
+                    status: Some(AgentStatus::Idle),
+                    harness: Some(Harness::Codex),
+                }));
+            }
+        });
+        let turn_gate = Arc::new(TurnGate::default());
+        let ask_sessions = SessionModes::in_memory();
+        let mut delivered = None;
+        let outcome = prepare_brief_with(
+            &core_tx,
+            &turn_gate,
+            &ask_sessions,
+            Some(dir.path()),
+            Harness::Pi,
+            |seen_key, seen_harness, seen_text| {
+                delivered = Some((seen_key, seen_harness, seen_text.to_owned()));
+                Ok(())
+            },
+            |_folder, _harness| panic!("live view should not run headless brief"),
+        )
+        .unwrap();
+        responder.join().unwrap();
+        assert_eq!(outcome, BriefOutcome::DeliveredToLiveView);
+        assert_eq!(delivered, Some((key, Harness::Codex, BRIEF.to_owned())));
+    }
+
+    #[test]
+    fn prepare_brief_runs_headless_brief_with_configured_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core_tx, core_rx) = mpsc::sync_channel::<core::Command>(4);
+        let responder = std::thread::spawn(move || {
+            if let Ok(core::Command::TalkView { answer, .. }) = core_rx.recv() {
+                let _ = answer.send(None);
+            }
+        });
+        let turn_gate = Arc::new(TurnGate::default());
+        let ask_sessions = SessionModes::in_memory();
+        let mut ran_with = None;
+        let session = Session::of_bytes([0xab; 16]);
+        let expected_session = session.clone();
+        let outcome = prepare_brief_with(
+            &core_tx,
+            &turn_gate,
+            &ask_sessions,
+            Some(dir.path()),
+            Harness::Antigravity,
+            |_key, _harness, _text| panic!("no live view should not deliver"),
+            |_folder, harness| {
+                ran_with = Some(harness);
+                Ok((session, "Morning brief ready.".to_owned()))
+            },
+        )
+        .unwrap();
+        responder.join().unwrap();
+        assert_eq!(outcome, BriefOutcome::Prepared);
+        assert_eq!(ran_with, Some(Harness::Antigravity));
+        let saved = load_brief(dir.path()).unwrap().unwrap();
+        assert_eq!(saved.session, expected_session);
+        assert_eq!(saved.text, "Morning brief ready.");
     }
 }
