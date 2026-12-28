@@ -959,7 +959,7 @@ pub fn moon() -> Vec<u8> {
 #[cfg(any(not(target_os = "macos"), test))]
 mod pixmap {
     use std::num::{NonZeroU32, NonZeroUsize};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     use lune_protocol::moonlight::{self, Rgb};
 
@@ -1140,8 +1140,8 @@ mod pixmap {
     }
 
     fn cached_moon_mask() -> &'static [u8] {
-        static MASK: OnceLock<Vec<u8>> = OnceLock::new();
-        let mask = MASK.get_or_init(|| moon_mask(HEIGHT));
+        static MASK: LazyLock<Vec<u8>> = LazyLock::new(|| moon_mask(HEIGHT));
+        let mask = MASK.as_slice();
         assert_eq!(mask.len(), HEIGHT as usize * HEIGHT as usize);
         mask
     }
