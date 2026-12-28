@@ -148,8 +148,9 @@ impl FileChange {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn new_path(&self) -> Option<&FilePath> {
+    fn new_path(&self) -> Option<&FilePath> {
         match self {
             FileChange::Deleted(_) => None,
             FileChange::Added(path)
@@ -387,8 +388,9 @@ pub enum FileBody {
 }
 
 impl FileBody {
+    #[cfg(test)]
     #[must_use]
-    pub const fn is_binary(&self) -> bool {
+    const fn is_binary(&self) -> bool {
         matches!(self, FileBody::Binary)
     }
 
@@ -421,8 +423,9 @@ impl FilePatch {
         self.change.status()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn is_binary(&self) -> bool {
+    const fn is_binary(&self) -> bool {
         self.body.is_binary()
     }
 
