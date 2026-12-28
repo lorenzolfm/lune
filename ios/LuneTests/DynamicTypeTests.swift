@@ -88,4 +88,17 @@ struct DynamicTypeTests {
             #expect(fitted.height >= Palette.Spacing.touchTarget)
         }
     }
+
+    @Test func agentScreenWrapToggleDistinguishesStatesWithoutColorOnly() {
+        let unwrapped = AgentScreenWrapToggle.Presentation(isWrapped: false)
+        let wrapped = AgentScreenWrapToggle.Presentation(isWrapped: true)
+
+        #expect(unwrapped != wrapped)
+        #expect(unwrapped.symbolName == nil)
+        #expect(!unwrapped.isFilled)
+        #expect(!unwrapped.hasSelectedBorder)
+        #expect(wrapped.symbolName == "checkmark")
+        #expect(wrapped.isFilled)
+        #expect(wrapped.hasSelectedBorder)
+    }
 }

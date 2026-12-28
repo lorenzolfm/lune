@@ -105,12 +105,45 @@ enum ScreenDisclosure {
 }
 
 struct AgentScreenWrapToggle: View {
+    struct Presentation: Equatable {
+        let symbolName: String?
+        let isFilled: Bool
+        let hasSelectedBorder: Bool
+
+        init(isWrapped: Bool) {
+            self.symbolName = isWrapped ? "checkmark" : nil
+            self.isFilled = isWrapped
+            self.hasSelectedBorder = isWrapped
+        }
+    }
+
     @Binding var isWrapped: Bool
 
     var body: some View {
+        let presentation = Presentation(isWrapped: isWrapped)
         Toggle(isOn: $isWrapped) {
-            Text("Wrap")
-                .touchTarget()
+            HStack(spacing: Palette.Spacing.inline) {
+                if let symbolName = presentation.symbolName {
+                    Image(systemName: symbolName)
+                        .fontWeight(.semibold)
+                        .accessibilityHidden(true)
+                }
+                Text("Wrap")
+                    .fontWeight(presentation.isFilled ? .semibold : .regular)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundStyle(presentation.isFilled ? Palette.ink : Palette.accent)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                presentation.isFilled ? Palette.accent : .clear,
+                in: RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
+            )
+            .controlBorder(
+                cornerRadius: Palette.Spacing.chipCornerRadius,
+                selected: presentation.hasSelectedBorder
+            )
+            .touchTarget()
         }
         .toggleStyle(.button)
         .buttonStyle(.borderless)
