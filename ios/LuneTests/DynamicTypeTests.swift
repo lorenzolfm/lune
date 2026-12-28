@@ -74,4 +74,37 @@ struct DynamicTypeTests {
             }
         }
     }
+
+    @Test func terminalRetryButtonMeetsMinimumTouchTarget() {
+        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let sizes: [DynamicTypeSize] = [.xSmall, .large, .accessibility5]
+
+        for typeSize in sizes {
+            let host = UIHostingController(
+                rootView: TerminalRetryButton(retry: {})
+                    .dynamicTypeSize(typeSize))
+            let fitted = host.sizeThatFits(in: bounds)
+            #expect(fitted.width >= Palette.Spacing.touchTarget)
+            #expect(fitted.height >= Palette.Spacing.touchTarget)
+        }
+    }
+
+    @Test func agentScreenWrapToggleDistinguishesStatesWithoutColorOnly() {
+        let unwrapped = AgentScreenWrapToggle.Presentation(isWrapped: false)
+        let wrapped = AgentScreenWrapToggle.Presentation(isWrapped: true)
+
+        #expect(unwrapped == .unwrapped)
+        #expect(wrapped == .wrapped)
+        #expect(unwrapped != wrapped)
+        #expect(unwrapped.symbolName == nil)
+        #expect(unwrapped.fontWeight == .regular)
+        #expect(unwrapped.foregroundStyle == Palette.accent)
+        #expect(unwrapped.backgroundStyle == .clear)
+        #expect(!unwrapped.hasSelectedBorder)
+        #expect(wrapped.symbolName == "checkmark")
+        #expect(wrapped.fontWeight == .semibold)
+        #expect(wrapped.foregroundStyle == Palette.ink)
+        #expect(wrapped.backgroundStyle == Palette.accent)
+        #expect(wrapped.hasSelectedBorder)
+    }
 }

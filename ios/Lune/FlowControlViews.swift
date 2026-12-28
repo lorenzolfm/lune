@@ -131,6 +131,11 @@ private struct FlowAbortConfirmationModifier: ViewModifier {
             }
             .modifier(FlowReleaseHoldModifier(coordinator: coordinator, feedback: feedback))
             .modifier(FlowHoldEditModifier(coordinator: coordinator, feedback: feedback))
+            .dismissOnPushRoute {
+                coordinator.dismissAbort()
+                coordinator.dismissReleaseHold()
+                coordinator.dismissHoldEdit()
+            }
     }
 }
 
@@ -184,9 +189,6 @@ private struct FlowHoldEditModifier: ViewModifier {
                     },
                     onCancel: { coordinator.dismissHoldEdit() }
                 )
-            }
-            .dismissOnPushRoute {
-                coordinator.dismissHoldEdit()
             }
     }
 }

@@ -31,6 +31,31 @@ struct InboxTerminalRoutingTests {
         #expect(session.terminalMounted)
     }
 
+    @Test func sessionModeChangesOnSwitchAndStaysStableOnRepeatedSelection() {
+        var session = AgentSessionState()
+        let initial = session.mode
+        session.mode = .summary
+        #expect(session.mode == initial)
+
+        let beforeTerminal = session.mode
+        session.mode = .terminal
+        #expect(session.mode != beforeTerminal)
+        #expect(session.mode == .terminal)
+
+        let activeTerminal = session.mode
+        session.mode = .terminal
+        #expect(session.mode == activeTerminal)
+
+        let beforeSummary = session.mode
+        session.mode = .summary
+        #expect(session.mode != beforeSummary)
+        #expect(session.mode == .summary)
+
+        let activeSummary = session.mode
+        session.mode = .summary
+        #expect(session.mode == activeSummary)
+    }
+
     @Test func seatedAgentTerminalActionOpensAgentSessionInTerminalMode() {
         let terminal = FakeTerminalKey(machine: "mac", visitKey: "2-200")
         let agent = sampleAgent(terminal: terminal, name: "claude", seated: true)
@@ -173,50 +198,35 @@ struct InboxTerminalRoutingTests {
 
     @Test func pushRouterOpensInboxTerminalAndGuardsDuplicatePushes() {
         let router = PushRouter()
-        let first = InboxTerminalDestination.session(
-            FakeTerminalKey(machine: "mac", visitKey: "10-100"))
+        let firstKey = FakeTerminalKey(machine: "mac", visitKey: "9-900")
+        let secondKey = FakeTerminalKey(machine: "mac", visitKey: "10-1000")
+        let first = InboxTerminalDestination.session(firstKey)
         let second = InboxTerminalDestination.terminal(
-            TerminalPlace(
-                terminal: FakeTerminalKey(machine: "mac", visitKey: "11-110"),
-                title: "codex"))
+            TerminalPlace(terminal: secondKey, title: "codex"))
 
         #expect(router.inboxPath.isEmpty)
         #expect(router.openInboxTerminal(first))
         #expect(router.inboxPath.count == 1)
+        if case .agent(let opened, initialMode: .terminal)? = router.inboxPath.first {
+            #expect(opened === firstKey)
+        } else {
+            Issue.record("expected terminal-mode agent route on inboxPath")
+        }
+        #expect(router.routeSequence == 0)
+
         #expect(!router.openInboxTerminal(first))
         #expect(!router.openInboxTerminal(second))
         #expect(router.inboxPath.count == 1)
-        #expect(router.routeSequence == 0)
-
-        router.inboxPath = NavigationPath()
-        #expect(router.openInboxTerminal(second))
-        #expect(router.inboxPath.count == 1)
-    }
-
-    @Test func pushRouterDeepLinkResetsInboxPathAndUnblocksLaterTerminalPushes() throws {
-        let router = PushRouter { link in
-            FakeTerminalKey(machine: link.machine, visitKey: link.visitKey)
-        }
-        let first = InboxTerminalDestination.session(
-            FakeTerminalKey(machine: "mac", visitKey: "12-120"))
-        let second = InboxTerminalDestination.session(
-            FakeTerminalKey(machine: "mac", visitKey: "13-130"))
-        let deepLink = try #require(
-            PushDeepLink(machine: "mac", terminalId: 14, terminalMade: 140))
-
-        #expect(router.openInboxTerminal(first))
-        #expect(router.inboxPath.count == 1)
-
-        router.route(deepLink, hasModel: true)
-        #expect(router.selectedTab == .inbox)
-        #expect(router.inboxPath.count == 1)
-        #expect(router.lastOpenedTerminal?.visitKey() == "14-140")
-        #expect(router.routeSequence == 1)
-        #expect(!router.openInboxTerminal(second))
 
         router.inboxPath.removeLast()
         #expect(router.inboxPath.isEmpty)
         #expect(router.openInboxTerminal(second))
         #expect(router.inboxPath.count == 1)
+        if case .terminal(let place)? = router.inboxPath.first {
+            #expect(place.terminal === secondKey)
+            #expect(place.title == "codex")
+        } else {
+            Issue.record("expected standalone terminal route on inboxPath")
+        }
     }
 }

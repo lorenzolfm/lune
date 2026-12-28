@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
@@ -548,6 +551,43 @@ fn say(events: &ToLoop, said: &mut bool, why: &str) {
     }
 }
 
+fn warn_audio(events: &ToLoop, message: String) {
+    let notice = Said::new(message).expect("a notification sound warning says why");
+    if let Err(error) = events.send(Event::Notice(Level::Warn, notice)) {
+        let Event::Notice(_, notice) = error.0 else {
+            unreachable!("warn_audio only sends Event::Notice");
+        };
+        luned::log::say(notice.as_str());
+    }
+}
+
+#[derive(Clone)]
+struct AudioWarn {
+    said: Arc<AtomicBool>,
+}
+
+impl AudioWarn {
+    fn new() -> Self {
+        Self {
+            said: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn say(&self, events: &ToLoop, why: &str) {
+        if !self.said.swap(true, Ordering::AcqRel) {
+            warn_audio(events, format!("no notification sound: {why}"));
+        }
+    }
+
+    fn say_exit(&self, events: &ToLoop, program: &'static str, waited: io::Result<ExitStatus>) {
+        match waited {
+            Ok(status) if status.success() => {}
+            Ok(status) => self.say(events, &format!("{program} {status}")),
+            Err(error) => self.say(events, &format!("{program}: {error}")),
+        }
+    }
+}
+
 struct SoundTheme {
     question: &'static str,
     bell: &'static str,
@@ -596,13 +636,22 @@ impl Sounds {
             CustomSound::File(path) => path.clone(),
             CustomSound::InHome(rest) => self.home.as_ref()?.join(rest),
             CustomSound::Named(name) => {
+                let mut components = Path::new(name.as_str()).components();
+                if !matches!(
+                    (components.next(), components.next()),
+                    (Some(Component::Normal(_)), None)
+                ) {
+                    return None;
+                }
                 return self
                     .dirs
                     .iter()
                     .flat_map(|dir| {
-                        self.extensions
-                            .iter()
-                            .map(move |extension| dir.join(format!("{name}.{extension}")))
+                        std::iter::once(dir.join(name.as_str())).chain(
+                            self.extensions
+                                .iter()
+                                .map(move |extension| dir.join(format!("{name}.{extension}"))),
+                        )
                     })
                     .find(|file| file.is_file());
             }
@@ -610,16 +659,16 @@ impl Sounds {
         file.is_file().then_some(file)
     }
 
-    fn file(&mut self, sound: Sound) -> Option<PathBuf> {
+    fn file(&mut self, sound: Sound, events: &ToLoop) -> Option<PathBuf> {
         if self.volume.is_zero() {
             return None;
         }
         let found = self.find(sound);
         if found.is_none() && self.said_missing.insert(sound) {
-            luned::log::say(&format!(
-                "a notification's sound was not found: {}",
-                self.chosen(sound)
-            ));
+            warn_audio(
+                events,
+                format!("notification sound not found: {}", self.chosen(sound)),
+            );
         }
         found
     }
@@ -660,7 +709,7 @@ mod freedesktop {
 
     use luned::notifications::{NotificationVolume, NotificationsConfig};
 
-    use super::{Came, Order, SoundTheme, Sounds, Told, home_dir, say};
+    use super::{AudioWarn, Came, Order, SoundTheme, Sounds, Told, home_dir, say};
     use crate::alerts::{Alert, Key, Kind, Sound};
     use crate::host::{Event, ToLoop};
 
@@ -695,6 +744,7 @@ mod freedesktop {
         notifications: &NotificationsConfig,
     ) {
         let mut said = false;
+        let audio_warn = AudioWarn::new();
         let theme = sound_theme(std::env::var_os("XDG_DATA_DIRS").as_deref());
         let mut sounds = Sounds::new(notifications, theme, home_dir());
         let (proxy, signals) = match connect().await {
@@ -717,7 +767,7 @@ mod freedesktop {
                             up.retain(|_, was| was.by == posted.by);
                             up.insert(alert.key.clone(), posted);
                             if let Some(sound) = alert.sound {
-                                play(sound, &mut sounds);
+                                play(sound, &mut sounds, events, &audio_warn);
                             }
                         }
                         Err(error) => say(events, &mut said, &why(&error)),
@@ -727,7 +777,7 @@ mod freedesktop {
                     Ok(posted) => {
                         told.retain(|(was, _)| was.by == posted.by);
                         if let Some(sound) = telling.came.sound() {
-                            play(sound, &mut sounds);
+                            play(sound, &mut sounds, events, &audio_warn);
                         }
                         told.push((posted, telling.came));
                     }
@@ -916,8 +966,19 @@ mod freedesktop {
         ]
     }
 
-    fn play(sound: Sound, sounds: &mut Sounds) {
-        let Some(file) = sounds.file(sound) else {
+    pub(super) fn watch_player(
+        program: &'static str,
+        mut child: tokio::process::Child,
+        events: ToLoop,
+        audio_warn: AudioWarn,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            audio_warn.say_exit(&events, program, child.wait().await);
+        })
+    }
+
+    fn play(sound: Sound, sounds: &mut Sounds, events: &ToLoop, audio_warn: &AudioWarn) {
+        let Some(file) = sounds.file(sound, events) else {
             return;
         };
         let mut pw = tokio::process::Command::new("pw-play");
@@ -925,15 +986,37 @@ mod freedesktop {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Err(error) = luned::program::spawn_tokio(&mut pw)
-            && error.kind() == io::ErrorKind::NotFound
-        {
-            let mut pa = tokio::process::Command::new("paplay");
-            pa.args(paplay_args(&file, sounds.volume))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = luned::program::spawn_tokio(&mut pa);
+        match luned::program::spawn_tokio(&mut pw) {
+            Ok(child) => {
+                drop(watch_player(
+                    "pw-play",
+                    child,
+                    events.clone(),
+                    audio_warn.clone(),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut pa = tokio::process::Command::new("paplay");
+                pa.args(paplay_args(&file, sounds.volume))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match luned::program::spawn_tokio(&mut pa) {
+                    Ok(child) => {
+                        drop(watch_player(
+                            "paplay",
+                            child,
+                            events.clone(),
+                            audio_warn.clone(),
+                        ));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        audio_warn.say(events, "neither pw-play nor paplay is on the PATH");
+                    }
+                    Err(error) => audio_warn.say(events, &format!("paplay: {error}")),
+                }
+            }
+            Err(error) => audio_warn.say(events, &format!("pw-play: {error}")),
         }
     }
 
@@ -1895,17 +1978,16 @@ mod notifier {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     #[cfg(target_os = "macos")]
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
 
     use luned::notifications::{CustomSound, NotificationVolume, NotificationsConfig};
 
     #[cfg(target_os = "macos")]
-    use super::home_dir;
+    use super::{AudioWarn, home_dir};
     use super::{Came, SoundTheme, Sounds, Told};
     #[cfg(target_os = "macos")]
     use crate::alerts::Key;
     use crate::alerts::{Alert, Sound};
-    #[cfg(target_os = "macos")]
     use crate::host::ToLoop;
     #[cfg(target_os = "macos")]
     use crate::peers::group;
@@ -1921,7 +2003,7 @@ mod notifier {
     }
 
     impl Sounding {
-        fn of(sound: Option<Sound>, sounds: &mut Sounds) -> Sounding {
+        fn of(sound: Option<Sound>, sounds: &mut Sounds, events: &ToLoop) -> Sounding {
             let Some(sound) = sound else {
                 return Sounding::Silent;
             };
@@ -1931,7 +2013,7 @@ mod notifier {
                 return Sounding::Notifier(name.to_string());
             }
             sounds
-                .file(sound)
+                .file(sound, events)
                 .map_or(Sounding::Silent, Sounding::Afplay)
         }
 
@@ -2066,16 +2148,29 @@ mod notifier {
         args: &[String],
         sounding: &Sounding,
         volume: NotificationVolume,
+        events: &ToLoop,
+        audio_warn: &AudioWarn,
     ) -> Result<(), String> {
         run(args)?;
         if let Sounding::Afplay(file) = sounding {
-            afplay(file, volume);
+            afplay(file, volume, events, audio_warn);
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn afplay(file: &Path, volume: NotificationVolume) {
+    pub(super) fn watch_player(
+        mut playing: Child,
+        events: ToLoop,
+        audio_warn: AudioWarn,
+    ) -> tokio::task::JoinHandle<()> {
+        luned::tasks::shared().spawn_blocking(move || {
+            audio_warn.say_exit(&events, "afplay", playing.wait());
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn afplay(file: &Path, volume: NotificationVolume, events: &ToLoop, audio_warn: &AudioWarn) {
         let mut command = Command::new("afplay");
         command
             .args(afplay_args(file, volume))
@@ -2083,12 +2178,10 @@ mod notifier {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         match luned::program::spawn(&mut command) {
-            Ok(mut playing) => {
-                std::thread::spawn(move || {
-                    let _ = playing.wait();
-                });
+            Ok(playing) => {
+                drop(watch_player(playing, events.clone(), audio_warn.clone()));
             }
-            Err(error) => luned::log::say(&format!("afplay: {error}")),
+            Err(error) => audio_warn.say(events, &format!("afplay: {error}")),
         }
     }
 
@@ -2101,6 +2194,7 @@ mod notifier {
         use super::{Order, say};
 
         let mut said = false;
+        let audio_warn = AudioWarn::new();
         let mut sounds = sounds(notifications, home_dir());
         let mut held: Option<Option<PathBuf>> = None;
         let mut posted: HashSet<Key> = HashSet::new();
@@ -2119,18 +2213,18 @@ mod notifier {
                     };
                     posted.insert(alert.key.clone());
                     let bundle = crate::terminal::macos_bundle_id();
-                    let sounding = Sounding::of(alert.sound, &mut sounds);
+                    let sounding = Sounding::of(alert.sound, &mut sounds, events);
                     let clicked = clicked.as_deref();
                     let args = posting(&alert, &group, clicked, &bundle, sounding.notifier());
-                    if let Err(why) = put_up(&args, &sounding, sounds.volume) {
+                    if let Err(why) = put_up(&args, &sounding, sounds.volume, events, &audio_warn) {
                         say(events, &mut said, &why);
                     }
                 }
                 Order::Tell(told) => {
                     let bundle = crate::terminal::macos_bundle_id();
-                    let sounding = Sounding::of(told.came.sound(), &mut sounds);
+                    let sounding = Sounding::of(told.came.sound(), &mut sounds, events);
                     let args = telling(&told, &bundle, sounding.notifier());
-                    if let Err(why) = put_up(&args, &sounding, sounds.volume) {
+                    if let Err(why) = put_up(&args, &sounding, sounds.volume, events, &audio_warn) {
                         say(events, &mut said, &why);
                     }
                 }
@@ -2181,8 +2275,12 @@ mod notifier {
             let said = format!("'/nix/x/bin/lune' clicked --socket {socket} 'lune-41'");
             assert_eq!(clicked, said);
             let rm = alert(Kind::Permission, "-rf: rm", Some(Sound::Bell));
-            let sounding =
-                Sounding::of(rm.sound, &mut sounds(&NotificationsConfig::default(), None));
+            let (events, _heard) = crate::host::events();
+            let sounding = Sounding::of(
+                rm.sound,
+                &mut sounds(&NotificationsConfig::default(), None),
+                &events.to_loop(),
+            );
             let args = posting(
                 &rm,
                 "lune-41",
@@ -2298,9 +2396,11 @@ mod notifier {
             };
             let named = || CustomSound::Named(Said::new("Chime".to_owned()).expect("a name"));
             let in_home = |rest: &str| CustomSound::InHome(rest.into());
+            let (events, _heard) = crate::host::events();
+            let to_loop = events.to_loop();
             let sounding = |config: &NotificationsConfig, sound| {
                 let mut sounds = sounds(config, Some(home.path().to_owned()));
-                Sounding::of(sound, &mut sounds)
+                Sounding::of(sound, &mut sounds, &to_loop)
             };
             let by_name = |name: &str| Sounding::Notifier(name.to_owned());
 
@@ -2947,9 +3047,11 @@ mod tests {
         let _ = sound(&second, "window-question.oga");
         let ding = sound(&second, "ding.wav");
         let dirs = std::env::join_paths([Path::new("relative"), &first, &second]).expect("join");
+        let (events, _heard) = crate::host::events();
+        let to_loop = events.to_loop();
         let found = |config: &NotificationsConfig, sound| {
             let theme = freedesktop::sound_theme(Some(&dirs));
-            Sounds::new(config, theme, Some(second.clone())).file(sound)
+            Sounds::new(config, theme, Some(second.clone())).file(sound, &to_loop)
         };
         let custom = |bell_sound| NotificationsConfig {
             bell_sound: Some(bell_sound),
@@ -2961,6 +3063,10 @@ mod tests {
         for (bell, wanted) in [
             (
                 CustomSound::Named(Said::new("ding".to_owned()).expect("a name")),
+                Some(ding.clone()),
+            ),
+            (
+                CustomSound::Named(Said::new("ding.wav".to_owned()).expect("a name")),
                 Some(ding.clone()),
             ),
             (CustomSound::File(ding.clone()), Some(ding.clone())),
@@ -2987,5 +3093,195 @@ mod tests {
             freedesktop::paplay_args(Path::new("/a.oga"), half),
             ["--volume=32768", "/a.oga"]
         );
+    }
+
+    #[test]
+    fn missing_notification_sound_warns_once_and_zero_volume_stays_silent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme = SoundTheme {
+            question: "missing-question",
+            bell: "missing-bell",
+            extensions: &["oga", "wav"],
+            dirs: vec![dir.path().to_owned()],
+        };
+        let config = NotificationsConfig {
+            bell_sound: Some(CustomSound::File(PathBuf::from("/no/such/bell.wav"))),
+            ..NotificationsConfig::default()
+        };
+        let (events, heard) = crate::host::events();
+        let to_loop = events.to_loop();
+        let mut sounds = Sounds::new(&config, theme, None);
+
+        assert_eq!(sounds.file(Sound::Bell, &to_loop), None);
+        assert_eq!(sounds.file(Sound::Bell, &to_loop), None);
+        let first = heard.try_recv().expect("a missing bell warning");
+        let Event::Notice(Level::Warn, note) = first else {
+            panic!("expected a warning notice for missing bell");
+        };
+        assert!(note.as_str().contains("/no/such/bell.wav"), "{note}");
+        assert!(heard.try_recv().is_err());
+
+        assert_eq!(sounds.file(Sound::Question, &to_loop), None);
+        assert_eq!(sounds.file(Sound::Question, &to_loop), None);
+        let second = heard.try_recv().expect("a missing question warning");
+        let Event::Notice(Level::Warn, note) = second else {
+            panic!("expected a warning notice for missing question");
+        };
+        assert!(note.as_str().contains("missing-question"), "{note}");
+        assert!(heard.try_recv().is_err());
+
+        let silent_theme = SoundTheme {
+            question: "missing-question",
+            bell: "missing-bell",
+            extensions: &["oga", "wav"],
+            dirs: vec![dir.path().to_owned()],
+        };
+        let silent_config = NotificationsConfig {
+            volume: NotificationVolume::ZERO,
+            bell_sound: Some(CustomSound::File(PathBuf::from("/no/such/bell.wav"))),
+            ..NotificationsConfig::default()
+        };
+        let mut silent = Sounds::new(&silent_config, silent_theme, None);
+        assert_eq!(silent.file(Sound::Bell, &to_loop), None);
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[test]
+    fn named_sound_with_extension_resolves_before_appending_theme_extensions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme_dir = dir.path().join("theme");
+        fs::create_dir_all(&theme_dir).expect("mkdir");
+        let wav = theme_dir.join("chime.wav");
+        fs::write(&wav, b"wav").expect("write");
+        let outside = dir.path().join("escape.wav");
+        fs::write(&outside, b"wav").expect("write");
+        let theme = SoundTheme {
+            question: "chime",
+            bell: "chime.wav",
+            extensions: &["oga", "wav"],
+            dirs: vec![theme_dir.clone()],
+        };
+        let (events, heard) = crate::host::events();
+        let to_loop = events.to_loop();
+        let mut sounds = Sounds::new(&NotificationsConfig::default(), theme, None);
+
+        assert_eq!(sounds.file(Sound::Bell, &to_loop), Some(wav.clone()));
+        assert_eq!(sounds.file(Sound::Question, &to_loop), Some(wav));
+        assert!(heard.try_recv().is_err());
+
+        for escaped in [
+            outside.to_string_lossy().into_owned(),
+            "../escape.wav".to_owned(),
+        ] {
+            let escaped_theme = SoundTheme {
+                question: "chime",
+                bell: "chime",
+                extensions: &["oga", "wav"],
+                dirs: vec![theme_dir.clone()],
+            };
+            let escaped_config = NotificationsConfig {
+                bell_sound: Some(CustomSound::Named(Said::new(escaped).expect("a name"))),
+                ..NotificationsConfig::default()
+            };
+            let mut escaped_sounds = Sounds::new(&escaped_config, escaped_theme, None);
+            assert_eq!(escaped_sounds.file(Sound::Bell, &to_loop), None);
+            let _ = heard
+                .try_recv()
+                .expect("a missing warning for rejected name");
+        }
+    }
+
+    #[test]
+    fn audio_playback_failure_warns_once_and_handles_closed_channel() {
+        let (events, heard) = crate::host::events();
+        let to_loop = events.to_loop();
+        let audio_warn = AudioWarn::new();
+
+        audio_warn.say(&to_loop, "pw-play: permission denied");
+        audio_warn.say(&to_loop, "paplay: not found");
+        let notice = heard.try_recv().expect("a playback warning");
+        let Event::Notice(Level::Warn, note) = notice else {
+            panic!("expected a playback warning notice");
+        };
+        assert!(
+            note.as_str().contains("pw-play: permission denied"),
+            "{note}"
+        );
+        assert!(heard.try_recv().is_err());
+
+        drop(heard);
+        let fresh = AudioWarn::new();
+        fresh.say(&to_loop, "closed channel");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn freedesktop_player_exit_failure_warns_once() {
+        use std::process::Stdio;
+
+        let (events, heard) = crate::host::events();
+        let to_loop = events.to_loop();
+        let audio_warn = AudioWarn::new();
+        luned::tasks::shared().block_on(async {
+            let mut watchers = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.args(["-c", "exit 1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let child = luned::program::spawn_tokio(&mut cmd).expect("spawn sh");
+                watchers.push(freedesktop::watch_player(
+                    "pw-play",
+                    child,
+                    to_loop.clone(),
+                    audio_warn.clone(),
+                ));
+            }
+            for watcher in watchers {
+                watcher.await.expect("player watcher completed");
+            }
+        });
+        let notice = heard.try_recv().expect("a player failure warning");
+        let Event::Notice(Level::Warn, note) = notice else {
+            panic!("expected a player failure warning notice");
+        };
+        assert!(note.as_str().contains("pw-play"), "{note}");
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_player_exit_failure_warns_once() {
+        use std::process::{Command, Stdio};
+
+        let (events, heard) = crate::host::events();
+        let to_loop = events.to_loop();
+        let audio_warn = AudioWarn::new();
+        let mut watchers = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exit 1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = luned::program::spawn(&mut cmd).expect("spawn sh");
+            watchers.push(notifier::watch_player(
+                child,
+                to_loop.clone(),
+                audio_warn.clone(),
+            ));
+        }
+        luned::tasks::shared().block_on(async {
+            for watcher in watchers {
+                watcher.await.expect("player watcher completed");
+            }
+        });
+        let notice = heard.try_recv().expect("a player failure warning");
+        let Event::Notice(Level::Warn, note) = notice else {
+            panic!("expected a player failure warning notice");
+        };
+        assert!(note.as_str().contains("afplay"), "{note}");
+        assert!(heard.try_recv().is_err());
     }
 }

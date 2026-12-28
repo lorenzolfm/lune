@@ -36,7 +36,9 @@ use chart::{Held, NodeKey};
 use chart_pane::{ChartPane, Go, PAGE_NODES, Pressed};
 use model::{At, Column};
 use points::{Aim, Pointed, Pointing, Waiter};
-use render::{Does, Edge, Fitted, Footer, Frame, HeaderTabs, LaneLook, LaneRows, Lit, Row, Tone};
+use render::{
+    Does, Edge, Fitted, Footer, Frame, HeaderTabs, LaneLook, LaneRows, Lit, MoreBanners, Row, Tone,
+};
 
 pub const TAB: &str = "Board";
 
@@ -144,6 +146,7 @@ struct LaidLane {
     body: Rect,
     top: usize,
     rows: Vec<Row>,
+    more: MoreBanners,
 }
 
 impl LaidLane {
@@ -234,6 +237,12 @@ enum Asking {
     Clears(CardKey),
 }
 
+enum AskedKey {
+    Handled(BoardAction),
+    Dismissed,
+    Pass,
+}
+
 impl Asking {
     const fn source(&self) -> Option<&CardKey> {
         match self {
@@ -266,6 +275,7 @@ impl BoardPane {
         self.tab = tab;
         self.dragging = None;
         self.clicked = None;
+        let _ = self.dismiss_clear();
         let Some(board) = self.board.clone() else {
             return;
         };
@@ -372,6 +382,11 @@ impl BoardPane {
     #[must_use]
     pub fn is_dragging(&self) -> bool {
         self.dragging.is_some()
+    }
+
+    #[must_use]
+    pub fn is_capturing_keys(&self) -> bool {
+        self.asks != Asking::Nothing
     }
 
     #[must_use]
@@ -608,28 +623,28 @@ impl BoardPane {
         card.map_or(BoardAction::Redraw, |card| clears(card, waits))
     }
 
-    fn asked_key(&mut self, key: PaneKey) -> Option<BoardAction> {
+    fn asked_key(&mut self, key: PaneKey) -> AskedKey {
         if key == PaneKey::Bare(KeyCode::Esc) && self.asks != Asking::Nothing {
             self.stop_asking();
-            return Some(BoardAction::Redraw);
+            return AskedKey::Handled(BoardAction::Redraw);
         }
         match &self.asks {
-            Asking::Nothing => None,
+            Asking::Nothing => AskedKey::Pass,
             Asking::Points(pointing) => match key {
                 PaneKey::Bare(KeyCode::Enter) => {
                     let pointing = pointing.clone();
-                    Some(self.set_wait(&pointing))
+                    AskedKey::Handled(self.set_wait(&pointing))
                 }
-                PaneKey::Shortcut('x' | 'J' | 'K') => Some(BoardAction::None),
-                _ => None,
+                PaneKey::Shortcut('x' | 'J' | 'K') => AskedKey::Handled(BoardAction::None),
+                _ => AskedKey::Pass,
             },
             Asking::Clears(_) => match key {
-                PaneKey::Shortcut('a') => Some(self.clear_one(Waits::ToStart)),
-                PaneKey::Shortcut('A') => Some(self.clear_one(Waits::ToLand)),
-                PaneKey::Other => None,
+                PaneKey::Shortcut('a') => AskedKey::Handled(self.clear_one(Waits::ToStart)),
+                PaneKey::Shortcut('A') => AskedKey::Handled(self.clear_one(Waits::ToLand)),
+                PaneKey::Other => AskedKey::Pass,
                 _ => {
                     self.asks = Asking::Nothing;
-                    None
+                    AskedKey::Dismissed
                 }
             },
         }
@@ -663,15 +678,23 @@ impl BoardPane {
         if key.kind == KeyEventKind::Release {
             return BoardAction::None;
         }
+        self.clicked = None;
         let is_press = key.kind == KeyEventKind::Press;
         let pane_key = PaneKey::of(key, shortcuts);
         let opens_or_ends = matches!(pane_key, PaneKey::Bare(KeyCode::Enter | KeyCode::Esc));
         if opens_or_ends && !is_press {
             return BoardAction::None;
         }
-        if let Some(action) = self.asked_key(pane_key) {
-            return action;
-        }
+        let dismissed = match self.asked_key(pane_key) {
+            AskedKey::Handled(action) => return action,
+            AskedKey::Dismissed => true,
+            AskedKey::Pass => false,
+        };
+        let action = self.plain_key(key, pane_key, is_press);
+        or_redraw(action, dismissed)
+    }
+
+    fn plain_key(&mut self, key: &KeyEvent, pane_key: PaneKey, is_press: bool) -> BoardAction {
         match pane_key {
             PaneKey::Bare(KeyCode::Tab | KeyCode::BackTab) if is_press => {
                 return self.turn_other();
@@ -743,7 +766,23 @@ impl BoardPane {
         }
     }
 
+    fn dismiss_clear(&mut self) -> bool {
+        if matches!(self.asks, Asking::Clears(_)) {
+            self.asks = Asking::Nothing;
+            true
+        } else {
+            false
+        }
+    }
+
     fn press_chart(&mut self, at: Position, now: Instant) -> BoardAction {
+        let prior = self.clicked.take();
+        let dismissed = self.dismiss_clear();
+        let action = self.press_chart_at(at, now, prior);
+        or_redraw(action, dismissed)
+    }
+
+    fn press_chart_at(&mut self, at: Position, now: Instant, prior: Option<Click>) -> BoardAction {
         if let Some(turned) = self.press_tab(at) {
             return turned;
         }
@@ -759,7 +798,7 @@ impl BoardPane {
         if self.chart.key() != Some(&key) {
             return BoardAction::None;
         }
-        self.click(Clicked::Node(key), now)
+        self.click(prior, Clicked::Node(key), now)
             .unwrap_or(BoardAction::Redraw)
     }
 
@@ -787,8 +826,8 @@ impl BoardPane {
         }
     }
 
-    fn click(&mut self, key: Clicked, now: Instant) -> Option<BoardAction> {
-        let twice = self.clicked.take().is_some_and(|before| {
+    fn click(&mut self, prior: Option<Click>, key: Clicked, now: Instant) -> Option<BoardAction> {
+        let twice = prior.is_some_and(|before| {
             before.key == key && now.saturating_duration_since(before.at) < DOUBLE_CLICK
         });
         if !twice {
@@ -823,6 +862,13 @@ impl BoardPane {
     }
 
     fn press(&mut self, at: Position, now: Instant) -> BoardAction {
+        let prior = self.clicked.take();
+        let dismissed = self.dismiss_clear();
+        let action = self.press_at(at, now, prior);
+        or_redraw(action, dismissed)
+    }
+
+    fn press_at(&mut self, at: Position, now: Instant, prior: Option<Click>) -> BoardAction {
         self.dragging = None;
         if let Some(turned) = self.press_tab(at) {
             return turned;
@@ -838,6 +884,9 @@ impl BoardPane {
             let column = lane.column;
             return self.enter(column);
         }
+        if let Some(by) = lane.more.scroll_step_at(at, lane.body.height) {
+            return self.scroll(at, by);
+        }
         let Some(Row::Card { at: card_at, .. }) = lane.row_at(at) else {
             return BoardAction::None;
         };
@@ -845,7 +894,7 @@ impl BoardPane {
         let Some(key) = self.selected.as_ref().map(|it| it.key.clone()) else {
             return BoardAction::None;
         };
-        if let Some(action) = self.click(Clicked::Card(key.clone()), now) {
+        if let Some(action) = self.click(prior, Clicked::Card(key.clone()), now) {
             return action;
         }
         if self.asks == Asking::Nothing {
@@ -1096,7 +1145,7 @@ impl BoardPane {
                 drop: self.drop_shown(board),
                 source: self.asks.source().and_then(|key| board.find(key)),
             };
-            render::draw_lane(buffer, body, &lane, top, &look);
+            let more = render::draw_lane(buffer, body, &lane, top, &look);
             if let Some(span) = selected.and_then(|at| lane.span_of(at))
                 && let Some(row) = span.start.checked_sub(top)
                 && row < usize::from(body.height)
@@ -1110,6 +1159,7 @@ impl BoardPane {
                 body: local(body),
                 top,
                 rows: lane.rows,
+                more: more.translated(area),
             });
         }
         cursor
@@ -1140,6 +1190,13 @@ const fn redrawn(changed: bool) -> BoardAction {
         BoardAction::Redraw
     } else {
         BoardAction::None
+    }
+}
+
+fn or_redraw(action: BoardAction, dismissed: bool) -> BoardAction {
+    match action {
+        BoardAction::None if dismissed => BoardAction::Redraw,
+        action => action,
     }
 }
 

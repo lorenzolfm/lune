@@ -105,12 +105,76 @@ enum ScreenDisclosure {
 }
 
 struct AgentScreenWrapToggle: View {
+    enum Presentation: Equatable {
+        case unwrapped
+        case wrapped
+
+        init(isWrapped: Bool) {
+            self = isWrapped ? .wrapped : .unwrapped
+        }
+
+        var symbolName: String? {
+            switch self {
+            case .unwrapped: nil
+            case .wrapped: "checkmark"
+            }
+        }
+
+        var fontWeight: Font.Weight {
+            switch self {
+            case .unwrapped: .regular
+            case .wrapped: .semibold
+            }
+        }
+
+        var foregroundStyle: Color {
+            switch self {
+            case .unwrapped: Palette.accent
+            case .wrapped: Palette.ink
+            }
+        }
+
+        var backgroundStyle: Color {
+            switch self {
+            case .unwrapped: .clear
+            case .wrapped: Palette.accent
+            }
+        }
+
+        var hasSelectedBorder: Bool {
+            switch self {
+            case .unwrapped: false
+            case .wrapped: true
+            }
+        }
+    }
+
     @Binding var isWrapped: Bool
 
     var body: some View {
+        let presentation = Presentation(isWrapped: isWrapped)
         Toggle(isOn: $isWrapped) {
-            Text("Wrap")
-                .touchTarget()
+            HStack(spacing: Palette.Spacing.inline) {
+                if let symbolName = presentation.symbolName {
+                    Image(systemName: symbolName)
+                        .accessibilityHidden(true)
+                }
+                Text("Wrap")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .fontWeight(presentation.fontWeight)
+            .foregroundStyle(presentation.foregroundStyle)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                presentation.backgroundStyle,
+                in: RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
+            )
+            .controlBorder(
+                cornerRadius: Palette.Spacing.chipCornerRadius,
+                selected: presentation.hasSelectedBorder
+            )
+            .touchTarget()
         }
         .toggleStyle(.button)
         .buttonStyle(.borderless)
