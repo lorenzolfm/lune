@@ -4,9 +4,18 @@ use lune_domain::mux::TerminalKey;
 pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::{Grapheme, GraphemeError};
+use lune_protocol::packed_frame::{
+    DecodedCell, PACKED_STYLES_MAX, PackedColour, PackedEnding, StyleSpec, decode_line,
+    decode_styles_with,
+};
 pub use lune_protocol::row_shift::RowShift;
 
 use super::api;
+
+const _: () = assert!(
+    (SIDE_MAX as usize) * (SIDE_MAX as usize) <= PACKED_STYLES_MAX,
+    "every cell of a maximum-size frame can hold a distinct packed style"
+);
 
 pub(super) fn size_heard(what: &str, size: Option<api::Size>) -> Result<Size, String> {
     let size = size.ok_or_else(|| format!("{what} has no size"))?;
@@ -193,6 +202,62 @@ impl Line {
         let parsed = Line::new(glyphs, ending, columns)?;
         assert_eq!(parsed.columns(), columns);
         Ok(parsed)
+    }
+
+    pub fn heard_packed(
+        line: Option<api::PackedLine>,
+        columns: Side,
+        styles: &[Style],
+    ) -> Result<Line, String> {
+        let line = line.ok_or("a row of a frame has no line")?;
+        let mut glyphs = Vec::with_capacity(usize::from(columns.get()));
+        let ending = decode_line(
+            &line,
+            columns.cells(),
+            styles,
+            &Style::PLAIN,
+            |cell, style| {
+                let shows = match cell {
+                    DecodedCell::Blank => Shows::Blank,
+                    DecodedCell::Narrow(grapheme) => Shows::Narrow(grapheme),
+                    DecodedCell::Wide(grapheme) => Shows::Wide(grapheme),
+                };
+                glyphs.push(Glyph {
+                    shows,
+                    style: *style,
+                });
+            },
+        )?;
+        let ending = match ending {
+            PackedEnding::Here => Ending::Here,
+            PackedEnding::Wraps => Ending::Wraps,
+            PackedEnding::WrapsWide => Ending::WrapsWide,
+        };
+        let parsed = Line::new(glyphs, ending, columns)?;
+        assert_eq!(parsed.columns(), columns);
+        Ok(parsed)
+    }
+}
+
+fn style_from_spec(spec: StyleSpec) -> Style {
+    let colour = |colour: Option<PackedColour>| {
+        colour.map(|colour| match colour {
+            PackedColour::Palette(index) => Colour::Palette(index),
+            PackedColour::Rgb(rgb) => Colour::Rgb(rgb),
+        })
+    };
+    Style {
+        foreground: colour(spec.foreground),
+        background: colour(spec.background),
+        underline_colour: colour(spec.underline_colour),
+        bold: spec.bold,
+        faint: spec.faint,
+        italic: spec.italic,
+        underlined: spec.underline.is_underlined(),
+        blink: spec.blink,
+        inverse: spec.inverse,
+        invisible: spec.invisible,
+        strikethrough: spec.strikethrough,
     }
 }
 
@@ -706,6 +771,92 @@ impl Frame {
             scrollback,
         })
     }
+
+    pub(super) fn heard_packed(frame: api::PackedFrame) -> Result<Frame, String> {
+        let terminal = TerminalKey::read(frame.terminal)?;
+        let size = size_heard("a frame", frame.size)?;
+        if frame.scrolled_back > frame.scrollback {
+            return Err(format!(
+                "a frame is {} lines back of the {} it keeps",
+                frame.scrolled_back, frame.scrollback
+            ));
+        }
+        let Some(scrollback) = Scrollback::new(frame.scrollback, frame.scrolled_back) else {
+            return Err(format!(
+                "a frame's {} scrollback lines exceed {}",
+                frame.scrollback,
+                lune_protocol::MUX_SCROLLBACK_ROWS_MAX
+            ));
+        };
+        let raw_rows = frame.rows.ok_or("a frame has no rows")?;
+        let max_styles = usize::from(size.columns.get()) * usize::from(size.rows.get());
+        let styles = decode_styles_with(&frame.styles, max_styles, style_from_spec)?;
+        let rows = match raw_rows {
+            api::packed_frame::Rows::Whole(api::PackedWhole { lines }) => {
+                if lines.len() != usize::from(size.rows.get()) {
+                    return Err(format!("a frame of {} rows has {}", size.rows, lines.len()));
+                }
+                let lines = lines
+                    .into_iter()
+                    .map(|line| Line::heard_packed(Some(line), size.columns, &styles));
+                Rows::Whole(lines.collect::<Result<_, _>>()?)
+            }
+            api::packed_frame::Rows::Changed(api::PackedChanged { rows }) => {
+                Rows::Changed(changed_packed_rows_heard(rows, size, &styles)?)
+            }
+            api::packed_frame::Rows::Scrolled(api::PackedScrolled { by, rows }) => {
+                let by = shift_within(by, size)?;
+                let rows = changed_packed_rows_heard(rows, size, &styles)?;
+                validate_revealed_rows(by, &rows, size)?;
+                Rows::Scrolled { by, rows }
+            }
+        };
+        let cursor = frame
+            .cursor
+            .map(|cursor| cursor_heard(&cursor))
+            .transpose()?;
+        let cursor = cursor_in_bounds(cursor, size)?;
+        Ok(Frame {
+            terminal,
+            size,
+            rows,
+            cursor,
+            tracks_mouse: frame.mouse_tracking,
+            scrollback,
+        })
+    }
+}
+
+fn changed_packed_rows_heard(
+    rows: Vec<api::PackedRow>,
+    size: Size,
+    styles: &[Style],
+) -> Result<Vec<(u16, Line)>, String> {
+    let rows_max = usize::from(size.rows.get());
+    if rows.len() > rows_max {
+        return Err(format!(
+            "a frame of {} rows changes {}",
+            size.rows,
+            rows.len()
+        ));
+    }
+    let expected_count = rows.len();
+    assert!(expected_count <= rows_max);
+    let mut seen = vec![false; rows_max];
+    let mut changed = Vec::with_capacity(expected_count);
+    for row in rows {
+        let index = u16::try_from(row.index)
+            .ok()
+            .filter(|it| *it < size.rows.get())
+            .ok_or_else(|| format!("a frame has no row {}", row.index))?;
+        if std::mem::replace(&mut seen[usize::from(index)], true) {
+            return Err(format!("a frame changes row {index} twice"));
+        }
+        changed.push((index, Line::heard_packed(row.line, size.columns, styles)?));
+    }
+    assert_eq!(changed.len(), expected_count);
+    assert!(changed.len() <= rows_max);
+    Ok(changed)
 }
 
 fn merge_changed_rows(previous: Vec<(u16, Line)>, incoming: Vec<(u16, Line)>) -> Vec<(u16, Line)> {
@@ -1640,5 +1791,356 @@ mod tests {
             apply_frame(&mut combined, &coalesced);
             assert_eq!(combined, sequential);
         }
+    }
+
+    #[test]
+    fn packed_frame_round_trip_matches_legacy_cell_for_cell() {
+        use lune_protocol::packed_frame::{
+            CellRef, PackedColour, PackedEnding, PackedUnderline, StyleSpec, StyleTable,
+            encode_line,
+        };
+
+        enum TestCell {
+            Blank,
+            Narrow(Grapheme),
+            Wide(Grapheme),
+        }
+
+        impl TestCell {
+            fn narrow(text: &str) -> Self {
+                Self::Narrow(Grapheme::from_str(text).unwrap())
+            }
+
+            fn wide(text: &str) -> Self {
+                Self::Wide(Grapheme::from_str(text).unwrap())
+            }
+
+            fn as_ref(&self) -> CellRef<'_> {
+                match self {
+                    Self::Blank => CellRef::Blank,
+                    Self::Narrow(grapheme) => CellRef::Narrow(grapheme),
+                    Self::Wide(grapheme) => CellRef::Wide(grapheme),
+                }
+            }
+        }
+
+        fn api_colour(colour: Option<PackedColour>) -> Option<api::Colour> {
+            match colour? {
+                PackedColour::Palette(index) => Some(api::Colour {
+                    is: Some(api::colour::Is::Palette(u32::from(index))),
+                }),
+                PackedColour::Rgb([red, green, blue]) => Some(api::Colour {
+                    is: Some(api::colour::Is::Rgb(api::Rgb {
+                        red: u32::from(red),
+                        green: u32::from(green),
+                        blue: u32::from(blue),
+                    })),
+                }),
+            }
+        }
+
+        fn api_underline(underline: PackedUnderline) -> i32 {
+            match underline {
+                PackedUnderline::None => api::Underline::None.into(),
+                PackedUnderline::Single => api::Underline::Single.into(),
+                PackedUnderline::Double => api::Underline::Double.into(),
+                PackedUnderline::Curly => api::Underline::Curly.into(),
+                PackedUnderline::Dotted => api::Underline::Dotted.into(),
+                PackedUnderline::Dashed => api::Underline::Dashed.into(),
+            }
+        }
+
+        fn api_style(spec: StyleSpec) -> Option<api::Style> {
+            if spec == StyleSpec::PLAIN {
+                return None;
+            }
+            Some(api::Style {
+                foreground: api_colour(spec.foreground),
+                background: api_colour(spec.background),
+                underline_colour: api_colour(spec.underline_colour),
+                bold: spec.bold,
+                italic: spec.italic,
+                faint: spec.faint,
+                blink: spec.blink,
+                inverse: spec.inverse,
+                invisible: spec.invisible,
+                strikethrough: spec.strikethrough,
+                overline: spec.overline,
+                underline: api_underline(spec.underline),
+            })
+        }
+
+        fn build_pair(
+            rows: &[(PackedEnding, Vec<(TestCell, StyleSpec)>)],
+            table: &mut StyleTable,
+        ) -> (Vec<api::Line>, Vec<api::PackedLine>) {
+            let mut legacy = Vec::with_capacity(rows.len());
+            let mut packed = Vec::with_capacity(rows.len());
+            for (ending, cells) in rows {
+                let glyphs = cells
+                    .iter()
+                    .map(|(cell, style)| {
+                        let shows = match cell {
+                            TestCell::Blank => api::glyph::Shows::Blank(api::Blank {}),
+                            TestCell::Narrow(grapheme) => api::glyph::Shows::Narrow(api::Narrow {
+                                grapheme: grapheme.as_str().to_owned(),
+                            }),
+                            TestCell::Wide(grapheme) => api::glyph::Shows::Wide(api::Wide {
+                                grapheme: grapheme.as_str().to_owned(),
+                            }),
+                        };
+                        api::Glyph {
+                            shows: Some(shows),
+                            style: api_style(*style),
+                        }
+                    })
+                    .collect();
+                legacy.push(api::Line {
+                    glyphs,
+                    ending: ending.to_api().into(),
+                });
+
+                packed.push(encode_line(*ending, cells, table, |(cell, style)| {
+                    (cell.as_ref(), *style)
+                }));
+            }
+            (legacy, packed)
+        }
+
+        let rgb_style = StyleSpec {
+            foreground: Some(PackedColour::Rgb([12, 34, 56])),
+            background: Some(PackedColour::Rgb([200, 210, 220])),
+            underline_colour: Some(PackedColour::Rgb([255, 0, 128])),
+            bold: true,
+            italic: true,
+            faint: false,
+            blink: true,
+            inverse: false,
+            invisible: false,
+            strikethrough: true,
+            overline: true,
+            underline: PackedUnderline::Curly,
+        };
+        let palette_style = StyleSpec {
+            foreground: Some(PackedColour::Palette(7)),
+            background: Some(PackedColour::Palette(255)),
+            underline_colour: Some(PackedColour::Palette(0)),
+            bold: false,
+            italic: false,
+            faint: true,
+            blink: false,
+            inverse: true,
+            invisible: true,
+            strikethrough: false,
+            overline: false,
+            underline: PackedUnderline::Dashed,
+        };
+        let underlines = [
+            PackedUnderline::None,
+            PackedUnderline::Single,
+            PackedUnderline::Double,
+            PackedUnderline::Curly,
+            PackedUnderline::Dotted,
+            PackedUnderline::Dashed,
+        ];
+
+        let plain = StyleSpec::PLAIN;
+        let row0 = vec![
+            (TestCell::narrow("H"), plain),
+            (TestCell::narrow("i"), plain),
+            (TestCell::Blank, plain),
+            (TestCell::Blank, rgb_style),
+            (TestCell::narrow("R"), rgb_style),
+            (TestCell::narrow("G"), palette_style),
+            (TestCell::Blank, plain),
+            (TestCell::Blank, plain),
+        ];
+        let row1 = vec![
+            (TestCell::wide("日"), rgb_style),
+            (TestCell::wide("👨‍👩‍👧‍👦"), plain),
+            (TestCell::narrow("a\u{0301}"), palette_style),
+            (TestCell::narrow("x"), plain),
+            (TestCell::Blank, plain),
+            (TestCell::Blank, plain),
+        ];
+        let row2_wraps_wide = vec![
+            (
+                TestCell::narrow("a"),
+                StyleSpec {
+                    underline: underlines[0],
+                    ..plain
+                },
+            ),
+            (
+                TestCell::narrow("b"),
+                StyleSpec {
+                    underline: underlines[1],
+                    ..plain
+                },
+            ),
+            (
+                TestCell::narrow("c"),
+                StyleSpec {
+                    underline: underlines[2],
+                    ..plain
+                },
+            ),
+            (
+                TestCell::narrow("d"),
+                StyleSpec {
+                    underline: underlines[3],
+                    ..plain
+                },
+            ),
+            (
+                TestCell::narrow("e"),
+                StyleSpec {
+                    underline: underlines[4],
+                    ..plain
+                },
+            ),
+            (
+                TestCell::narrow("f"),
+                StyleSpec {
+                    underline: underlines[5],
+                    ..plain
+                },
+            ),
+            (TestCell::Blank, plain),
+        ];
+
+        let raw_rows = vec![
+            (PackedEnding::Here, row0),
+            (PackedEnding::Wraps, row1),
+            (PackedEnding::WrapsWide, row2_wraps_wide),
+        ];
+
+        let cursor = Some(api::Cursor {
+            row: 1,
+            column: 4,
+            shape: api::CursorShape::Bar.into(),
+            blinking: true,
+        });
+        let size = Some(api::Size {
+            columns: 8,
+            rows: 3,
+        });
+
+        let mut table = StyleTable::new();
+        let (legacy_lines, packed_lines) = build_pair(&raw_rows, &mut table);
+        let styles = table.into_styles();
+
+        let whole_legacy = Frame::heard(api::Frame {
+            terminal: Some(key().said()),
+            size,
+            rows: Some(api::frame::Rows::Whole(api::Whole {
+                lines: legacy_lines.clone(),
+            })),
+            cursor,
+            clusters: true,
+            mouse_tracking: true,
+            scrolled_back: 2,
+            scrollback: 50,
+        })
+        .unwrap();
+        let whole_packed = Frame::heard_packed(api::PackedFrame {
+            terminal: Some(key().said()),
+            size,
+            styles: styles.clone(),
+            rows: Some(api::packed_frame::Rows::Whole(api::PackedWhole {
+                lines: packed_lines.clone(),
+            })),
+            cursor,
+            clusters: true,
+            mouse_tracking: true,
+            scrolled_back: 2,
+            scrollback: 50,
+        })
+        .unwrap();
+        assert_eq!(whole_packed, whole_legacy);
+
+        let changed_legacy = Frame::heard(api::Frame {
+            terminal: Some(key().said()),
+            size,
+            rows: Some(api::frame::Rows::Changed(api::Changed {
+                rows: vec![
+                    api::Row {
+                        index: 0,
+                        line: Some(legacy_lines[0].clone()),
+                    },
+                    api::Row {
+                        index: 2,
+                        line: Some(legacy_lines[2].clone()),
+                    },
+                ],
+            })),
+            cursor,
+            clusters: false,
+            mouse_tracking: false,
+            scrolled_back: 0,
+            scrollback: 10,
+        })
+        .unwrap();
+        let changed_packed = Frame::heard_packed(api::PackedFrame {
+            terminal: Some(key().said()),
+            size,
+            styles: styles.clone(),
+            rows: Some(api::packed_frame::Rows::Changed(api::PackedChanged {
+                rows: vec![
+                    api::PackedRow {
+                        index: 0,
+                        line: Some(packed_lines[0].clone()),
+                    },
+                    api::PackedRow {
+                        index: 2,
+                        line: Some(packed_lines[2].clone()),
+                    },
+                ],
+            })),
+            cursor,
+            clusters: false,
+            mouse_tracking: false,
+            scrolled_back: 0,
+            scrollback: 10,
+        })
+        .unwrap();
+        assert_eq!(changed_packed, changed_legacy);
+
+        let scrolled_legacy = Frame::heard(api::Frame {
+            terminal: Some(key().said()),
+            size,
+            rows: Some(api::frame::Rows::Scrolled(api::Scrolled {
+                by: -1,
+                rows: vec![api::Row {
+                    index: 0,
+                    line: Some(legacy_lines[2].clone()),
+                }],
+            })),
+            cursor: None,
+            clusters: true,
+            mouse_tracking: true,
+            scrolled_back: 1,
+            scrollback: 25,
+        })
+        .unwrap();
+        let scrolled_packed = Frame::heard_packed(api::PackedFrame {
+            terminal: Some(key().said()),
+            size,
+            styles,
+            rows: Some(api::packed_frame::Rows::Scrolled(api::PackedScrolled {
+                by: -1,
+                rows: vec![api::PackedRow {
+                    index: 0,
+                    line: Some(packed_lines[2].clone()),
+                }],
+            })),
+            cursor: None,
+            clusters: true,
+            mouse_tracking: true,
+            scrolled_back: 1,
+            scrollback: 25,
+        })
+        .unwrap();
+        assert_eq!(scrolled_packed, scrolled_legacy);
     }
 }

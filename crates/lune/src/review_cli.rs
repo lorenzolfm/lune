@@ -1,8 +1,11 @@
 use std::io::{self, BufRead, Read as _, Write};
+use std::num::NonZeroUsize;
+use std::path::Path;
 use std::process::ExitCode;
 
+use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
-use lune_protocol::github::PullPage;
+use lune_protocol::github::{GitHubPullPage, PullPage};
 use luned::ack::{
     self, AckKind, AckNote, InspectedAck, NOTE_BYTES_MAX, ReviewLink, Submission, Unposted,
     WorktreeHead, short_sha,
@@ -10,12 +13,13 @@ use luned::ack::{
 
 use crate::agreed;
 
-const PROMPT_ATTEMPTS_MAX: usize = 8;
+pub(crate) const PROMPT_ATTEMPTS_MAX: usize = 8;
 
-const INPUT_LINE_BYTES_MAX: usize = NOTE_BYTES_MAX + 2;
+const INPUT_LINE_BYTES_MAX: NonZeroUsize =
+    NonZeroUsize::new(NOTE_BYTES_MAX + 2).expect("note line bound is non-zero");
 
 const _: () = assert!(PROMPT_ATTEMPTS_MAX > 0);
-const _: () = assert!(INPUT_LINE_BYTES_MAX > NOTE_BYTES_MAX);
+const _: () = assert!(INPUT_LINE_BYTES_MAX.get() > NOTE_BYTES_MAX);
 
 enum CliError {
     Message(String),
@@ -44,36 +48,58 @@ pub fn run(page: &PullPage) -> ExitCode {
         &mut posted_watch,
     );
     if let Some((gh_page, head)) = posted_watch {
-        let matching_dir = luned::ack::cwd_matches_repo(&cwd, page)
+        record_posted_watch(gh_page, head, Some(&cwd), None, &mut err);
+    }
+    code
+}
+
+pub(crate) fn record_posted_watch(
+    page: GitHubPullPage,
+    head: GitOid,
+    cwd: Option<&Dir>,
+    state_dir: Option<&Path>,
+    err: &mut impl Write,
+) {
+    let matching_dir = cwd
+        .filter(|dir| {
+            luned::ack::cwd_matches_repo(dir, page.as_pull_page()).is_ok_and(|matched| matched)
+        })
+        .cloned();
+    let notified_daemon = luned::folder::find()
+        .ok()
+        .and_then(|path| luned::folder::open(&path).ok().flatten())
+        .filter(|folder| folder.socket().exists())
+        .and_then(|folder| {
+            crate::reach::Luned::at(
+                folder.path(),
+                &crate::machines::Machine::Local,
+                crate::daemon::ASKING,
+            )
             .ok()
-            .filter(|&matched| matched)
-            .map(|_| cwd.clone());
-        let notified_daemon = luned::folder::find()
-            .ok()
-            .and_then(|path| luned::folder::open(&path).ok().flatten())
-            .filter(|folder| folder.socket().exists())
-            .and_then(|folder| {
-                crate::reach::Luned::at(
-                    folder.path(),
-                    &crate::machines::Machine::Local,
-                    crate::daemon::ASKING,
-                )
-                .ok()
-            })
-            .is_some_and(|mut daemon| {
-                daemon
-                    .watch_review(&gh_page, &head, matching_dir.as_ref())
-                    .is_ok()
-            });
-        if !notified_daemon
-            && let Ok(state_dir) = luned::state::folder()
-            && let Err(why) =
-                luned::review_watch::record_user_posted_at(&state_dir, gh_page, head, matching_dir)
-        {
+        })
+        .is_some_and(|mut daemon| {
+            daemon
+                .watch_review(&page, &head, matching_dir.as_ref())
+                .is_ok()
+        });
+    if !notified_daemon {
+        let resolved_dir;
+        let state_dir = match state_dir {
+            Some(dir) => Ok(dir),
+            None => match luned::state::folder() {
+                Ok(dir) => {
+                    resolved_dir = dir;
+                    Ok(resolved_dir.as_path())
+                }
+                Err(why) => Err(why.to_string()),
+            },
+        };
+        if let Err(why) = state_dir.and_then(|dir| {
+            luned::review_watch::record_user_posted_at(dir, page, head, matching_dir)
+        }) {
             let _ = writeln!(err, "warning: could not record watched PR: {why}");
         }
     }
-    code
 }
 
 fn run_ack_with_posted(
@@ -82,10 +108,7 @@ fn run_ack_with_posted(
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
-    posted_watch: &mut Option<(
-        lune_protocol::github::GitHubPullPage,
-        lune_domain::flows::GitOid,
-    )>,
+    posted_watch: &mut Option<(GitHubPullPage, GitOid)>,
 ) -> ExitCode {
     let inspected = match ack::inspect_for_cli(page, cwd) {
         Ok(inspected) => inspected,
@@ -94,7 +117,7 @@ fn run_ack_with_posted(
     run_ack_inspected(page, &inspected, input, prompt, out, |submission| {
         let link = submission.post()?;
         ack::record_draft_ack_posted(submission.page(), submission.head(), &link);
-        if let Ok(gh_page) = lune_protocol::github::GitHubPullPage::of(submission.page().clone()) {
+        if let Ok(gh_page) = GitHubPullPage::of(submission.page().clone()) {
             *posted_watch = Some((gh_page, submission.head().clone()));
         }
         Ok(link)
@@ -198,23 +221,35 @@ fn write_prompt_line(prompt: &mut impl Write, text: &str) -> Result<(), CliError
     writeln!(prompt, "{text}").map_err(|_| CliError::PromptIo)
 }
 
-fn read_line(input: &mut impl BufRead) -> Result<Option<String>, CliError> {
-    let mut line = String::new();
-    let limit = u64::try_from(INPUT_LINE_BYTES_MAX + 1).expect("input line bound fits in u64");
+pub(crate) fn read_bounded_line(
+    input: &mut impl BufRead,
+    max_bytes: NonZeroUsize,
+) -> Result<Option<String>, String> {
+    let max_bytes = max_bytes.get();
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .expect("input line bound fits in u64")
+        .saturating_add(1);
     let read = input
         .by_ref()
         .take(limit)
-        .read_line(&mut line)
-        .map_err(|error| CliError::Message(format!("stdin does not read: {error}")))?;
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| format!("stdin does not read: {error}"))?;
+    assert_eq!(read, bytes.len());
     if read == 0 {
         return Ok(None);
     }
-    if line.len() > INPUT_LINE_BYTES_MAX {
-        return Err(CliError::Message(format!(
-            "input line exceeds {INPUT_LINE_BYTES_MAX} bytes"
-        )));
+    if bytes.len() > max_bytes {
+        return Err(format!("input line exceeds {max_bytes} bytes"));
     }
+    assert!(bytes.len() <= max_bytes);
+    let line =
+        String::from_utf8(bytes).map_err(|error| format!("stdin is not valid UTF-8: {error}"))?;
     Ok(Some(line))
+}
+
+fn read_line(input: &mut impl BufRead) -> Result<Option<String>, CliError> {
+    read_bounded_line(input, INPUT_LINE_BYTES_MAX).map_err(CliError::Message)
 }
 
 fn ask_yes_no(
@@ -413,7 +448,7 @@ mod tests {
             Some(format!("{max_note}\n\nACK {SHA_A}").as_str())
         );
 
-        let huge = format!("a\n{}", "x".repeat(INPUT_LINE_BYTES_MAX + 64));
+        let huge = format!("a\n{}", "x".repeat(INPUT_LINE_BYTES_MAX.get() + 64));
         let mut input = Cursor::new(huge);
         let mut prompt = Vec::new();
         let mut out = Vec::new();
@@ -466,5 +501,42 @@ mod tests {
         assert_eq!(code, ExitCode::FAILURE);
         let shown = String::from_utf8(prompt).unwrap();
         assert!(shown.contains("stdout does not write"), "{shown}");
+    }
+
+    #[test]
+    fn read_bounded_line_handles_eof_exact_limit_overflow_and_invalid_utf8() {
+        let max_bytes = NonZeroUsize::new(8).unwrap();
+
+        let mut eof = Cursor::new(b"".as_slice());
+        assert_eq!(read_bounded_line(&mut eof, max_bytes), Ok(None));
+
+        let mut sequential = Cursor::new(b"1234567\nabcdefgh".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut sequential, max_bytes),
+            Ok(Some("1234567\n".to_owned()))
+        );
+        assert_eq!(
+            read_bounded_line(&mut sequential, max_bytes),
+            Ok(Some("abcdefgh".to_owned()))
+        );
+        assert_eq!(read_bounded_line(&mut sequential, max_bytes), Ok(None));
+
+        let mut overflow = Cursor::new(b"123456789\n".as_slice());
+        let overflow_err = read_bounded_line(&mut overflow, max_bytes).unwrap_err();
+        assert_eq!(overflow_err, "input line exceeds 8 bytes");
+
+        let mut oversized_bad_utf8 = Cursor::new([0xffu8; 9].as_slice());
+        let oversized_err = read_bounded_line(&mut oversized_bad_utf8, max_bytes).unwrap_err();
+        assert_eq!(oversized_err, "input line exceeds 8 bytes");
+
+        let mut bad_utf8 = Cursor::new([0xffu8, b'\n'].as_slice());
+        let utf8_err = read_bounded_line(&mut bad_utf8, max_bytes).unwrap_err();
+        assert!(utf8_err.contains("not valid UTF-8"), "{utf8_err}");
+
+        let mut max_bound = Cursor::new(b"ok\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut max_bound, NonZeroUsize::MAX),
+            Ok(Some("ok\n".to_owned()))
+        );
     }
 }

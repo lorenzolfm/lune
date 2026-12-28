@@ -123,6 +123,10 @@ service Daemon {
   rpc UnregisterPushDevice(UnregisterPushDeviceRequest) returns (UnregisterPushDeviceResponse);
 }
 
+service DaemonFrames {
+  rpc PackedFrames(stream FramesRequest) returns (stream lune.mux.v1.PackedToViewer);
+}
+
 message On {
   string destination = 1;
 }

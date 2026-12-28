@@ -15,7 +15,7 @@ use lune_domain::flows::{
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
-    self, Argv, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId,
+    self, Argv, Dir, Opens, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId,
 };
 use lune_domain::rows::Unopened;
 use lune_protocol::diff::RelativePath;
@@ -38,7 +38,8 @@ use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::program::{self, Cancel, Wanted};
 use luned::prunes;
 use luned::quick_commands::{
-    CheckoutConfig, LoadedQuickCommands, QuickCommand, QuickCommandMode, QuickCommandTrustStore,
+    CheckoutConfig, CheckoutFile, LoadedQuickCommands, QuickCommand, QuickCommandKind,
+    QuickCommandMode, QuickCommandTrustStore,
 };
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
@@ -379,6 +380,12 @@ impl BrowseKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileTarget {
+    on: Machine,
+    worktree: WorktreeId,
+}
+
 #[derive(Debug)]
 enum Browse {
     Worktrees {
@@ -391,10 +398,7 @@ enum Browse {
         scope: SessionScope,
         harness: Option<agents::Harness>,
     },
-    Files {
-        on: Machine,
-        worktree: Option<WorktreeId>,
-    },
+    Files(Option<FileTarget>),
 }
 
 impl Browse {
@@ -404,21 +408,15 @@ impl Browse {
             BrowseKind::Agents => Browse::Agents,
             BrowseKind::Projects => Browse::Projects,
             BrowseKind::History => Browse::history(listing, aim),
-            BrowseKind::Files => Browse::files(listing, aim),
+            BrowseKind::Files => Browse::files(listing),
         }
     }
 
-    fn files(listing: &Listing, aim: &Machine) -> Browse {
-        match &listing.shown {
-            Some((on, place)) => Browse::Files {
-                on: on.clone(),
-                worktree: Some(place.worktree),
-            },
-            None => Browse::Files {
-                on: aim.clone(),
-                worktree: None,
-            },
-        }
+    fn files(listing: &Listing) -> Browse {
+        Browse::Files(listing.shown.as_ref().map(|(on, place)| FileTarget {
+            on: on.clone(),
+            worktree: place.worktree,
+        }))
     }
 
     fn history(listing: &Listing, aim: &Machine) -> Browse {
@@ -439,7 +437,7 @@ impl Browse {
             Browse::Agents => BrowseKind::Agents,
             Browse::Projects => BrowseKind::Projects,
             Browse::History { .. } => BrowseKind::History,
-            Browse::Files { .. } => BrowseKind::Files,
+            Browse::Files(_) => BrowseKind::Files,
         }
     }
 }
@@ -480,7 +478,7 @@ impl Mode {
                 stage: BrowseStage::search(),
             },
             List::Files => Mode::Browse {
-                browse: Browse::files(listing, aim),
+                browse: Browse::files(listing),
                 stage: BrowseStage::search(),
             },
         }
@@ -517,7 +515,7 @@ impl Mode {
                 ..
             } => List::History,
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => List::Files,
         }
@@ -539,6 +537,60 @@ impl QuickCommandAction {
             KeyCode::Char('e') => Some(QuickCommandAction::Run(QuickCommandMode::Insert)),
             KeyCode::Char('y') => Some(QuickCommandAction::Copy),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum QuickCommandCall {
+    Open(luned::api::OpenTerminalRequest),
+    Insert(luned::api::SendInputRequest),
+}
+
+#[derive(Debug)]
+pub struct QuickCommandPlan {
+    pub call: QuickCommandCall,
+    pub action: run_cli::TrustAction,
+}
+
+pub fn plan_quick_command(
+    context: &Context,
+    agent: agents::Picked,
+    command: &QuickCommand,
+    mode: QuickCommandMode,
+) -> Result<QuickCommandPlan, String> {
+    let view = context.view_row().map(|view| view.key);
+    match mode {
+        QuickCommandMode::Insert => {
+            let view = view.ok_or("focus a terminal to insert a quick command")?;
+            let request = run_cli::insert_request(command, view)?;
+            Ok(QuickCommandPlan {
+                call: QuickCommandCall::Insert(request),
+                action: run_cli::TrustAction::Insert,
+            })
+        }
+        QuickCommandMode::Open(place) => {
+            let worktree = context
+                .worktree_id()
+                .ok_or("focus a worktree to run a quick command")?;
+            let (opens, action) = match &command.kind {
+                QuickCommandKind::Shell(shell) => (
+                    Opens::Command(shell.argv().clone()),
+                    run_cli::TrustAction::RunShell,
+                ),
+                QuickCommandKind::Prompt(prompt) => {
+                    let harness = prompt.harness.unwrap_or(agent.harness());
+                    (
+                        prompt.opens_in(harness)?,
+                        run_cli::TrustAction::AskAgent(harness),
+                    )
+                }
+            };
+            let request = run_cli::open_request(command, &opens, place, worktree, view);
+            Ok(QuickCommandPlan {
+                call: QuickCommandCall::Open(request),
+                action,
+            })
         }
     }
 }
@@ -1754,6 +1806,7 @@ enum CommandStage {
     TrustQuickCommand {
         command: Arc<QuickCommand>,
         mode: QuickCommandMode,
+        action: run_cli::TrustAction,
         config: CheckoutConfig,
     },
 }
@@ -2214,6 +2267,7 @@ enum DrawStage<'a> {
     },
     TrustQuickCommand {
         command: &'a QuickCommand,
+        action: run_cli::TrustAction,
         config: &'a CheckoutConfig,
     },
     Swept {
@@ -2406,15 +2460,16 @@ enum FilesLookup {
     Idle,
     Asking {
         number: u64,
-        on: Machine,
-        worktree: WorktreeId,
+        target: FileTarget,
     },
     Listed {
-        on: Machine,
-        worktree: WorktreeId,
+        target: FileTarget,
         files: ListedWorktreeFiles,
     },
-    Failed(String),
+    Failed {
+        target: FileTarget,
+        why: String,
+    },
 }
 
 #[derive(Debug)]
@@ -2955,43 +3010,49 @@ impl Picker {
 
     fn ask_worktree_files(&mut self) {
         let Mode::Browse {
-            browse:
-                Browse::Files {
-                    on,
-                    worktree: Some(worktree),
-                },
+            browse: Browse::Files(target),
             ..
         } = &self.mode
         else {
             return;
         };
-        match &self.files_lookup {
-            FilesLookup::Asking {
-                on: asked_on,
-                worktree: asked_wt,
-                ..
+        let Some(target) = target.clone() else {
+            if !matches!(self.files_lookup, FilesLookup::Idle) {
+                self.files_lookup = FilesLookup::Idle;
+                self.dirty.mark_files(true);
             }
-            | FilesLookup::Listed {
-                on: asked_on,
-                worktree: asked_wt,
-                ..
-            } if asked_on == on && *asked_wt == *worktree => return,
+            return;
+        };
+        match &self.files_lookup {
+            FilesLookup::Asking { target: asked, .. }
+            | FilesLookup::Listed { target: asked, .. }
+                if *asked == target =>
+            {
+                return;
+            }
             FilesLookup::Asking { .. }
             | FilesLookup::Listed { .. }
-            | FilesLookup::Failed(_)
+            | FilesLookup::Failed { .. }
             | FilesLookup::Idle => {}
         }
-        let on = on.clone();
-        let worktree = *worktree;
         self.files_asks_sent += 1;
         let ask = self.files_asks_sent;
         self.files_lookup = FilesLookup::Asking {
             number: ask,
-            on: on.clone(),
-            worktree,
+            target: target.clone(),
         };
         self.dirty.mark_files(true);
-        self.asking.push(Ask::WorktreeFiles { on, worktree, ask });
+        self.asking.push(Ask::WorktreeFiles {
+            on: target.on,
+            worktree: target.worktree,
+            ask,
+        });
+    }
+
+    fn retry_files(&mut self) {
+        self.ask_worktree_files();
+        self.rebuild_active_if_dirty();
+        self.follow();
     }
 
     fn heard_worktree_files(
@@ -3001,24 +3062,20 @@ impl Picker {
         ask: u64,
         found: Result<ListedWorktreeFiles, String>,
     ) {
+        let target = FileTarget { on, worktree };
         let matches_ask = matches!(
             &self.files_lookup,
             FilesLookup::Asking {
                 number,
-                on: asked_on,
-                worktree: asked_wt,
-            } if *number == ask && *asked_on == on && *asked_wt == worktree
+                target: asked,
+            } if *number == ask && *asked == target
         );
         if !matches_ask {
             return;
         }
         self.files_lookup = match found {
-            Ok(files) => FilesLookup::Listed {
-                on,
-                worktree,
-                files,
-            },
-            Err(why) => FilesLookup::Failed(why),
+            Ok(files) => FilesLookup::Listed { target, files },
+            Err(why) => FilesLookup::Failed { target, why },
         };
         self.dirty.mark_files(true);
         self.rebuild_active_if_dirty();
@@ -3192,10 +3249,20 @@ impl Picker {
             && let Some(config) = command.source.checkout()
             && self.untrusted_configs.contains(config)
         {
+            let plan =
+                match plan_quick_command(&self.palette.context, self.palette.agent, &command, mode)
+                {
+                    Ok(plan) => plan,
+                    Err(why) => {
+                        self.set_command_stage(CommandStage::Search { error: Some(why) });
+                        return Picked::Nothing;
+                    }
+                };
             let config = config.clone();
             self.set_command_stage(CommandStage::TrustQuickCommand {
                 command,
                 mode,
+                action: plan.action,
                 config,
             });
             return Picked::Nothing;
@@ -3223,6 +3290,7 @@ impl Picker {
         key: &KeyEvent,
         command: Arc<QuickCommand>,
         mode: QuickCommandMode,
+        action: run_cli::TrustAction,
         config: CheckoutConfig,
         shortcuts: SingleKeyShortcuts,
     ) -> Picked {
@@ -3245,6 +3313,7 @@ impl Picker {
         self.set_command_stage(CommandStage::TrustQuickCommand {
             command,
             mode,
+            action,
             config,
         });
         Picked::Nothing
@@ -3410,8 +3479,9 @@ impl Picker {
             CommandStage::TrustQuickCommand {
                 command,
                 mode,
+                action,
                 config,
-            } => self.trust_quick_command_key(key, command, mode, config, shortcuts),
+            } => self.trust_quick_command_key(key, command, mode, action, config, shortcuts),
             CommandStage::Swept(swept) => {
                 let (stage, picked) = Picker::swept_key(key, swept, shortcuts);
                 self.set_command_stage(stage);
@@ -4025,7 +4095,7 @@ impl Picker {
                                 self.history.at = Some(at);
                                 self.history_preview_scroll.set(0);
                             }
-                            (Browse::Files { .. }, Pick::FileRow(row)) => {
+                            (Browse::Files(_), Pick::FileRow(row)) => {
                                 let Some(at) =
                                     self.files.rows.iter().position(|it| it.key.same(&row))
                                 else {
@@ -4812,16 +4882,24 @@ impl Picker {
                     cursor,
                 );
             }
-            DrawStage::TrustQuickCommand { command, config } => {
+            DrawStage::TrustQuickCommand {
+                command,
+                action,
+                config,
+            } => {
                 let aimed = self.aimed_at();
+                let title = match config.file {
+                    CheckoutFile::Repository => "Trust repository commands",
+                    CheckoutFile::Local => "Trust local commands",
+                };
                 let spots = self.draw_panel(
                     buffer,
                     inner_area,
                     layout.help,
-                    "Trust repository command",
+                    title,
                     &aimed,
                     shortcuts,
-                    |size| trust_lines(command, config, size),
+                    |size| trust_lines(command, config, action, size),
                 );
                 let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
                 return (
@@ -4964,8 +5042,15 @@ impl Picker {
                     asks,
                 },
                 CommandStage::TrustQuickCommand {
-                    command, config, ..
-                } => DrawStage::TrustQuickCommand { command, config },
+                    command,
+                    action,
+                    config,
+                    ..
+                } => DrawStage::TrustQuickCommand {
+                    command,
+                    action: *action,
+                    config,
+                },
                 CommandStage::Swept(swept) => DrawStage::Swept { swept },
                 CommandStage::Waiting { wait, .. } => DrawStage::Waiting { wait },
                 CommandStage::PickProject {
@@ -5041,7 +5126,7 @@ impl Picker {
                 term,
             },
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => ActiveList::Files(term),
         }
@@ -5076,7 +5161,7 @@ impl Picker {
             Mode::Commands { .. }
             | Mode::Browse {
                 browse:
-                    Browse::Agents | Browse::Projects | Browse::History { .. } | Browse::Files { .. },
+                    Browse::Agents | Browse::Projects | Browse::History { .. } | Browse::Files(_),
                 ..
             } => None,
         }
@@ -5386,7 +5471,7 @@ impl Picker {
                 self.history_preview_scroll.set(0);
             }
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => self.files.step(by),
         }
@@ -5412,7 +5497,7 @@ impl Picker {
             if matches!(
                 self.mode,
                 Mode::Browse {
-                    browse: Browse::Files { .. },
+                    browse: Browse::Files(_),
                     ..
                 }
             ) {
@@ -5484,6 +5569,10 @@ impl Picker {
             }
             KeyCode::Char('r') if control && self.history_failed() => {
                 self.search_now();
+                Picked::Nothing
+            }
+            KeyCode::Char('r') if control && self.files_failed() => {
+                self.retry_files();
                 Picked::Nothing
             }
             KeyCode::Char('r') if control => {
@@ -5603,7 +5692,7 @@ impl Picker {
                 matches!(key, ProjectKey::Housed { on: at, goes, .. } if *at == on && goes.project().id() == project)
             }),
             Mode::Browse {
-                browse: Browse::History { .. } | Browse::Files { .. },
+                browse: Browse::History { .. } | Browse::Files(_),
                 ..
             } => {}
         }
@@ -5710,6 +5799,19 @@ impl Picker {
         self.mode.list() == List::History && matches!(self.history_lookup, HistoryLookup::Failed(_))
     }
 
+    fn files_failed(&self) -> bool {
+        matches!(
+            (&self.mode, &self.files_lookup),
+            (
+                Mode::Browse {
+                    browse: Browse::Files(Some(target)),
+                    ..
+                },
+                FilesLookup::Failed { target: failed, .. },
+            ) if failed == target
+        )
+    }
+
     fn live_session(&self, HistoryKey { on, session }: &HistoryKey) -> Option<&Seated> {
         let agents = &self.runs(on)?.agents;
         agents
@@ -5792,7 +5894,7 @@ impl Picker {
                 ..
             } => return self.enter_history(),
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => return self.enter_file(),
         };
@@ -6239,7 +6341,7 @@ impl Picker {
                 ..
             } => &self.agents,
             Mode::Browse {
-                browse: Browse::Projects | Browse::History { .. } | Browse::Files { .. },
+                browse: Browse::Projects | Browse::History { .. } | Browse::Files(_),
                 ..
             } => return Picked::Nothing,
         };
@@ -6339,7 +6441,7 @@ impl Picker {
             },
             Mode::Commands { .. }
             | Mode::Browse {
-                browse: Browse::Agents | Browse::History { .. } | Browse::Files { .. },
+                browse: Browse::Agents | Browse::History { .. } | Browse::Files(_),
                 ..
             } => None,
         }
@@ -6445,7 +6547,7 @@ impl Picker {
                 }
             }
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => {
                 if let Some(snap) = self.dirty.files.take() {
@@ -6455,7 +6557,15 @@ impl Picker {
         }
     }
 
-    fn enter_file(&self) -> Picked {
+    fn enter_file(&mut self) -> Picked {
+        match self.files_lookup {
+            FilesLookup::Idle | FilesLookup::Asking { .. } => return Picked::Nothing,
+            FilesLookup::Failed { .. } => {
+                self.retry_files();
+                return Picked::Nothing;
+            }
+            FilesLookup::Listed { .. } => {}
+        }
         let Some(row) = self.files.selected() else {
             return Picked::Nothing;
         };
@@ -6472,11 +6582,7 @@ impl Picker {
             self.rebuild_counts.files += 1;
         }
         let rows = match &self.files_lookup {
-            FilesLookup::Listed {
-                on,
-                worktree,
-                files,
-            } => {
+            FilesLookup::Listed { target, files } => {
                 let term = self.term.as_str();
                 if term.is_empty() {
                     files
@@ -6484,8 +6590,8 @@ impl Picker {
                         .iter()
                         .map(|entry| {
                             let key = FileKey {
-                                on: on.clone(),
-                                worktree: *worktree,
+                                on: target.on.clone(),
+                                worktree: target.worktree,
                                 path: entry.path.clone(),
                                 status: entry.status,
                             };
@@ -6513,8 +6619,8 @@ impl Picker {
                         .into_iter()
                         .map(|(_, entry, hits)| {
                             let key = FileKey {
-                                on: on.clone(),
-                                worktree: *worktree,
+                                on: target.on.clone(),
+                                worktree: target.worktree,
                                 path: entry.path.clone(),
                                 status: entry.status,
                             };
@@ -6523,7 +6629,9 @@ impl Picker {
                         .collect()
                 }
             }
-            FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Failed(_) => Vec::new(),
+            FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Failed { .. } => {
+                Vec::new()
+            }
         };
         let held = self
             .files
@@ -7092,7 +7200,7 @@ impl Picker {
                 _ => None,
             },
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => self.files.selected().map(|row| {
                 Preview::File((row.key.on.clone(), row.key.worktree, row.key.path.clone()))
@@ -7213,8 +7321,9 @@ impl Picker {
                 | HistoryLookup::Listed(_) => {}
             },
             ActiveList::Files(_) => match &self.files_lookup {
-                FilesLookup::Failed(why) => {
-                    notes.extend(menu::wrap(why, width, error));
+                FilesLookup::Failed { why, .. } => {
+                    let note = format!("{why} (Ctrl+r or Enter to retry)");
+                    notes.extend(menu::wrap(&note, width, error));
                 }
                 FilesLookup::Listed { files, .. } if files.truncated => {
                     let note = format!(
@@ -7935,7 +8044,7 @@ impl Picker {
         if matches!(active, ActiveList::Files(_)) {
             match self.files_lookup {
                 FilesLookup::Asking { .. } => return "listing worktree files…".to_owned(),
-                FilesLookup::Failed(_) => return "could not list files".to_owned(),
+                FilesLookup::Failed { .. } => return "could not list files".to_owned(),
                 FilesLookup::Idle | FilesLookup::Listed { .. } => {}
             }
         }
@@ -7985,7 +8094,7 @@ impl Picker {
                 if matches!(
                     self.mode,
                     Mode::Browse {
-                        browse: Browse::Files { worktree: None, .. },
+                        browse: Browse::Files(None),
                         ..
                     }
                 ) {
@@ -8088,7 +8197,7 @@ impl Picker {
                 return cadence;
             }
             Mode::Browse {
-                browse: Browse::Files { .. },
+                browse: Browse::Files(_),
                 ..
             } => {
                 self.draw_file_preview(buffer, area);
@@ -8329,14 +8438,26 @@ impl Picker {
             grey,
         ));
         let mut lines = vec![Line::from(caption), Line::default()];
-        let mut right = match row.key.status {
-            Some(FileState::Untracked) => "untracked".to_owned(),
-            Some(FileState::Staged) => "staged".to_owned(),
-            Some(FileState::Unstaged) => "modified".to_owned(),
-            Some(FileState::PartlyStaged) => "staged + modified".to_owned(),
-            None => String::new(),
+        let status = match row.key.status {
+            Some(FileState::Untracked) => Some("untracked"),
+            Some(FileState::Staged) => Some("staged"),
+            Some(FileState::Unstaged) => Some("modified"),
+            Some(FileState::PartlyStaged) => Some("staged + modified"),
+            None => None,
         };
-        match self.file_previews.get(&key) {
+        let preview = self.file_previews.get(&key);
+        let right = match preview {
+            Some(FilePreview::Binary { total_bytes } | FilePreview::Text { total_bytes, .. }) => {
+                match status {
+                    Some(label) => format!("{label} · {total_bytes} B"),
+                    None => format!("{total_bytes} B"),
+                }
+            }
+            None | Some(FilePreview::Reading | FilePreview::Failed(_)) => {
+                status.unwrap_or_default().to_owned()
+            }
+        };
+        match preview {
             None | Some(FilePreview::Reading) => {
                 lines.push(Line::styled(" reading…", grey));
             }
@@ -8344,7 +8465,6 @@ impl Picker {
                 lines.extend(menu::wrap(why, inner, Style::new().fg(ERROR)));
             }
             Some(FilePreview::Binary { total_bytes }) => {
-                right = format!("{total_bytes} B");
                 lines.push(Line::styled(
                     format!(" binary file ({total_bytes} bytes)"),
                     grey,
@@ -8353,17 +8473,17 @@ impl Picker {
             Some(FilePreview::Text {
                 lines: preview_lines,
                 truncated,
-                total_bytes,
+                ..
             }) => {
-                right = format!("{total_bytes} B");
-                let max_body = usize::from(area.height.saturating_sub(4));
-                if preview_lines.is_empty() {
+                let avail_body = usize::from(area.height.saturating_sub(4));
+                if preview_lines.is_empty() && !*truncated {
                     lines.push(Line::styled(" empty file", grey));
                 } else {
+                    let max_body = avail_body.saturating_sub(usize::from(*truncated));
                     for line in preview_lines.iter().take(max_body) {
                         lines.push(line.clone());
                     }
-                    if *truncated {
+                    if *truncated && avail_body > 0 {
                         lines.push(Line::styled(" … (preview truncated)", grey));
                     }
                 }
@@ -8486,9 +8606,15 @@ impl Picker {
                     Resumes::Refused(_) => PromptRight::None,
                 },
             },
-            ActiveList::Files(_) => match self.files.selected() {
-                Some(row) => PromptRight::Enter(Cow::Owned(there("Open", &row.key.on))),
-                None => PromptRight::None,
+            ActiveList::Files(_) => match (&self.files_lookup, self.files.selected()) {
+                (FilesLookup::Failed { .. }, _) => PromptRight::Enter(Cow::Borrowed("Retry")),
+                (FilesLookup::Listed { .. }, Some(row)) => {
+                    PromptRight::Enter(Cow::Owned(there("Open", &row.key.on)))
+                }
+                (
+                    FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Listed { .. },
+                    _,
+                ) => PromptRight::None,
             },
         };
         typed(sidebar::query(self.term.as_str(), width), action, width)
@@ -8727,11 +8853,17 @@ impl Picker {
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
-                    Browse::Files { .. } => vec![
-                        (Hint::Moves, "Move"),
-                        (Hint::Enter, "Open"),
-                        (Hint::Esc, "Close"),
-                    ],
+                    Browse::Files(_) => {
+                        let mut hints = vec![(Hint::Moves, "Move")];
+                        if self.files_failed() {
+                            hints.push((Hint::Enter, "Retry"));
+                            hints.push((Hint::Ctrl('r'), "Retry"));
+                        } else {
+                            hints.push((Hint::Enter, "Open"));
+                        }
+                        hints.push((Hint::Esc, "Close"));
+                        hints
+                    }
                 },
             },
         }
@@ -8950,11 +9082,12 @@ fn found_quick_command(
 fn trust_lines(
     command: &QuickCommand,
     config: &CheckoutConfig,
+    action: run_cli::TrustAction,
     size: PanelSize,
 ) -> Vec<Line<'static>> {
     let asking = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     let mut lines = menu::wrap(
-        &run_cli::trust_question(command, config),
+        &run_cli::trust_question(command, config, action),
         size.columns,
         asking,
     );
@@ -16669,7 +16802,10 @@ mod tests {
 
     #[test]
     fn a_command_of_either_checkout_file_runs_only_after_its_file_is_trusted() {
-        for file in [CheckoutFile::Repository, CheckoutFile::Local] {
+        for (file, title) in [
+            (CheckoutFile::Repository, "Trust repository commands"),
+            (CheckoutFile::Local, "Trust local commands"),
+        ] {
             let config = checkout(file);
             let source = QuickCommandSource::Checkout(config.clone());
             let command = quick_command(source, QuickCommandMode::TAB, "npm run dev");
@@ -16681,13 +16817,13 @@ mod tests {
             for back in [KeyCode::Esc, KeyCode::Backspace, KeyCode::Char('n')] {
                 assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
                 let shown = said(&picker);
-                assert!(shown.contains("Trust repository command"), "{shown}");
+                assert!(shown.contains(title), "{shown}");
                 assert!(shown.contains(file.name()), "{shown}");
                 assert!(shown.contains("npm run dev"), "{shown}");
                 assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-                assert!(said(&picker).contains("Trust repository command"));
+                assert!(said(&picker).contains(title));
                 assert_eq!(press(&mut picker, back), Picked::Nothing);
-                assert!(!said(&picker).contains("Trust repository command"));
+                assert!(!said(&picker).contains(title));
             }
             let copied = control(&mut picker, 'y');
             assert_eq!(
@@ -16783,7 +16919,7 @@ mod tests {
         let command = quick_command(source, QuickCommandMode::TAB, "one\n\n  two\nthree");
         let lines = |rows| {
             let size = PanelSize { columns: 200, rows };
-            let lines = trust_lines(&command, &config, size);
+            let lines = trust_lines(&command, &config, run_cli::TrustAction::RunShell, size);
             assert!(lines.len() <= rows);
             lines.iter().map(ToString::to_string).collect::<Vec<_>>()
         };
@@ -16794,6 +16930,139 @@ mod tests {
             lines(5)[2..],
             [" one", "", " … 2 more lines: read the file first"]
         );
+    }
+
+    #[test]
+    fn untrusted_quick_command_without_focus_stays_in_search_with_inline_error() {
+        let config = checkout(CheckoutFile::Local);
+        let source = QuickCommandSource::Checkout(config.clone());
+        let open_cmd = quick_command(source.clone(), QuickCommandMode::TAB, "npm run dev");
+        let insert_cmd = quick_command(source, QuickCommandMode::Insert, "npm run dev");
+
+        let mut worktree_only = at_fix(Origin::Views);
+        worktree_only.context = Context::of_worktree(
+            Machine::Local,
+            directory("/home/you"),
+            fix_worktree_row(),
+            Origin::Views,
+        );
+        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, worktree_only);
+        let (_, ask) = quick_commands_asked(&mut picker);
+        picker.heard(Heard::QuickCommands {
+            ask,
+            found: Ok(listing_of(vec![insert_cmd], vec![config.clone()])),
+        });
+        typed(&mut picker, "cargo-test");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let shown = said(&picker);
+        assert!(
+            shown.contains("focus a terminal to insert a quick command"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Trust local commands"), "{shown}");
+        assert!(matches!(
+            picker.mode,
+            Mode::Commands {
+                stage: CommandStage::Search { error: Some(_) },
+                ..
+            }
+        ));
+
+        let mut machine_only = at_fix(Origin::Views);
+        machine_only.context = Context::of_machine(Machine::Local, Origin::Views);
+        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, machine_only);
+        let (_, ask) = quick_commands_asked(&mut picker);
+        picker.heard(Heard::QuickCommands {
+            ask,
+            found: Ok(listing_of(vec![open_cmd], vec![config])),
+        });
+        typed(&mut picker, "cargo-test");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let shown = said(&picker);
+        assert!(
+            shown.contains("focus a worktree to run a quick command"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Trust local commands"), "{shown}");
+        assert!(matches!(
+            picker.mode,
+            Mode::Commands {
+                stage: CommandStage::Search { error: Some(_) },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn trust_modal_shows_effective_mode_resolved_agent_and_source_title() {
+        use luned::quick_commands::{PromptCommand, PromptText};
+
+        let local = checkout(CheckoutFile::Local);
+        let unpinned = QuickCommand {
+            id: QuickCommandId::parse("quick-branch-check").unwrap(),
+            label: Name::parse("Branch Check").unwrap(),
+            source: QuickCommandSource::Checkout(local.clone()),
+            mode: QuickCommandMode::TAB,
+            scope_tag: None,
+            kind: QuickCommandKind::Prompt(PromptCommand {
+                prompt: PromptText::parse("Review this branch").unwrap(),
+                harness: None,
+            }),
+        };
+        let mut palette = at_fix(Origin::Views);
+        palette.agent = agents::Picked::ByYou(agents::Harness::Codex);
+        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, palette);
+        let (_, ask) = quick_commands_asked(&mut picker);
+        picker.heard(Heard::QuickCommands {
+            ask,
+            found: Ok(listing_of(vec![unpinned], vec![local])),
+        });
+        typed(&mut picker, "quick-branch-check");
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let open_shown = said(&picker);
+        assert!(open_shown.contains("Trust local commands"), "{open_shown}");
+        assert!(open_shown.contains("ask codex"), "{open_shown}");
+
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert_eq!(control(&mut picker, 'e'), Picked::Nothing);
+        let insert_shown = said(&picker);
+        assert!(
+            insert_shown.contains("Trust local commands"),
+            "{insert_shown}"
+        );
+        assert!(insert_shown.contains("insert"), "{insert_shown}");
+        assert!(!insert_shown.contains("ask codex"), "{insert_shown}");
+
+        let repo = checkout(CheckoutFile::Repository);
+        let pinned = QuickCommand {
+            id: QuickCommandId::parse("ask-pi").unwrap(),
+            label: Name::parse("Ask Pi").unwrap(),
+            source: QuickCommandSource::Checkout(repo.clone()),
+            mode: QuickCommandMode::TAB,
+            scope_tag: None,
+            kind: QuickCommandKind::Prompt(PromptCommand {
+                prompt: PromptText::parse("Summarize changes").unwrap(),
+                harness: Some(agents::Harness::Pi),
+            }),
+        };
+        let mut palette = at_fix(Origin::Views);
+        palette.agent = agents::Picked::ByYou(agents::Harness::Codex);
+        let mut picker = Picker::open(1, List::Actions, works(), Machine::Local, palette);
+        let (_, ask) = quick_commands_asked(&mut picker);
+        picker.heard(Heard::QuickCommands {
+            ask,
+            found: Ok(listing_of(vec![pinned], vec![repo])),
+        });
+        typed(&mut picker, "ask-pi");
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let repo_shown = said(&picker);
+        assert!(
+            repo_shown.contains("Trust repository commands"),
+            "{repo_shown}"
+        );
+        assert!(repo_shown.contains("ask pi"), "{repo_shown}");
     }
 
     fn relative(path: &str) -> RelativePath {
@@ -16921,6 +17190,324 @@ mod tests {
     }
 
     #[test]
+    fn quick_open_failed_lookup_retries_with_ctrl_r_and_enter() {
+        use luned::files::{ListedWorktreeFiles, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let first_asks = picker.asks();
+        assert!(
+            first_asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 1,
+            }),
+            "first asks were {first_asks:?}"
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        control(&mut picker, 'r');
+        assert!(
+            picker.asks().is_empty(),
+            "Enter and Ctrl+r must not issue duplicate asks while asking"
+        );
+
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Err("worktree unreachable".to_owned()),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("worktree unreachable"), "{shown}");
+        assert!(shown.contains("Ctrl+r or Enter to retry"), "{shown}");
+        assert!(shown.contains("<Ctrl r>"), "{shown}");
+        assert!(shown.contains("Retry"), "{shown}");
+
+        control(&mut picker, 'r');
+        let second_asks = picker.asks();
+        assert!(
+            second_asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 2,
+            }),
+            "Ctrl+r should retry failed file lookup, asks were {second_asks:?}"
+        );
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 2,
+            found: Err("still unreachable".to_owned()),
+        });
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let third_asks = picker.asks();
+        assert!(
+            third_asks.contains(&Ask::WorktreeFiles {
+                on: Machine::Local,
+                worktree: expected_wt,
+                ask: 3,
+            }),
+            "Enter should retry failed file lookup, asks were {third_asks:?}"
+        );
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 3,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![WorktreeFileEntry {
+                    path: relative("src/lib.rs"),
+                    status: None,
+                }],
+                truncated: false,
+            }),
+        });
+        let recovered = said(&picker);
+        assert!(recovered.contains("src/lib.rs"), "{recovered}");
+        assert!(
+            !recovered.contains("Ctrl+r or Enter to retry"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn quick_open_preview_keeps_git_status_and_byte_size_in_header() {
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![
+                    WorktreeFileEntry {
+                        path: relative("src/main.rs"),
+                        status: Some(FileState::Unstaged),
+                    },
+                    WorktreeFileEntry {
+                        path: relative("assets/icon.png"),
+                        status: Some(FileState::Untracked),
+                    },
+                    WorktreeFileEntry {
+                        path: relative("README.md"),
+                        status: None,
+                    },
+                ],
+                truncated: false,
+            }),
+        });
+
+        let due = picker.due().expect("first file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("src/main.rs"),
+            read: Ok(ReadFileContent {
+                total_bytes: 128,
+                body: FileBody::Text {
+                    content: "fn main() {}\n".to_owned(),
+                    truncated: false,
+                },
+            }),
+        });
+        let text_rendered = said(&picker);
+        assert!(
+            text_rendered.contains("modified · 128 B"),
+            "{text_rendered}"
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let due = picker.due().expect("second file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("assets/icon.png"),
+            read: Ok(ReadFileContent {
+                total_bytes: 512,
+                body: FileBody::Binary,
+            }),
+        });
+        let binary_rendered = said(&picker);
+        assert!(
+            binary_rendered.contains("untracked · 512 B"),
+            "{binary_rendered}"
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let due = picker.due().expect("third file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("README.md"),
+            read: Ok(ReadFileContent {
+                total_bytes: 64,
+                body: FileBody::Text {
+                    content: "# hello\n".to_owned(),
+                    truncated: false,
+                },
+            }),
+        });
+        let plain_rendered = said(&picker);
+        assert!(plain_rendered.contains("64 B"), "{plain_rendered}");
+        assert!(!plain_rendered.contains("· 64 B"), "{plain_rendered}");
+    }
+
+    #[test]
+    fn quick_open_truncated_preview_keeps_notice_visible_inside_frame() {
+        use luned::files::{FileBody, ListedWorktreeFiles, ReadFileContent, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![WorktreeFileEntry {
+                    path: relative("src/big.rs"),
+                    status: Some(FileState::Staged),
+                }],
+                truncated: false,
+            }),
+        });
+        let due = picker.due().expect("selected file schedules preview");
+        picker.ticked(due);
+        let _ = picker.asks();
+        let content = (1..=60)
+            .map(|n| format!("let line_{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        picker.heard(Heard::FilePreview {
+            on: Machine::Local,
+            worktree: expected_wt,
+            path: relative("src/big.rs"),
+            read: Ok(ReadFileContent {
+                total_bytes: 4096,
+                body: FileBody::Text {
+                    content,
+                    truncated: true,
+                },
+            }),
+        });
+
+        let rendered = said(&picker);
+        assert!(rendered.contains("staged · 4096 B"), "{rendered}");
+        assert!(rendered.contains("let line_19 = 19;"), "{rendered}");
+        assert!(!rendered.contains("let line_20 = 20;"), "{rendered}");
+        assert!(rendered.contains("… (preview truncated)"), "{rendered}");
+
+        let one_body_row = Rect::new(0, 0, 120, 19);
+        let mut buffer = Buffer::empty(one_body_row);
+        picker.draw(
+            &mut buffer,
+            one_body_row,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let compact = text(&buffer, one_body_row).join(" ");
+        assert!(compact.contains("… (preview truncated)"), "{compact}");
+        assert!(!compact.contains("let line_1 = 1;"), "{compact}");
+
+        let zero_body_rows = Rect::new(0, 0, 120, 17);
+        let mut buffer = Buffer::empty(zero_body_rows);
+        picker.draw(
+            &mut buffer,
+            zero_body_rows,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let cramped = text(&buffer, zero_body_rows).join(" ");
+        assert!(!cramped.contains("… (preview truncated)"), "{cramped}");
+    }
+
+    #[test]
+    fn quick_open_clears_stale_lookup_when_no_active_worktree() {
+        use luned::files::{ListedWorktreeFiles, WorktreeFileEntry};
+
+        let listing = works();
+        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
+        let mut picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Err("worktree unreachable".to_owned()),
+        });
+        assert!(said(&picker).contains("Ctrl+r or Enter to retry"));
+
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let mut no_shown = works();
+        no_shown.shown = None;
+        picker.listed(no_shown);
+        picker.key(
+            &KeyEvent::new(actions::QUICK_OPEN.0, actions::QUICK_OPEN.1),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let _ = picker.asks();
+
+        let rendered = said(&picker);
+        assert!(rendered.contains("no active worktree"), "{rendered}");
+        assert!(!rendered.contains("worktree unreachable"), "{rendered}");
+        assert!(!rendered.contains("Ctrl+r or Enter to retry"), "{rendered}");
+        assert!(!rendered.contains("Retry"), "{rendered}");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        control(&mut picker, 'r');
+        assert_eq!(picker.asks(), Vec::<Ask>::new());
+
+        let mut picker = Picker::open(1, List::Files, works(), Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.heard(Heard::WorktreeFiles {
+            on: Machine::Local,
+            worktree: expected_wt,
+            ask: 1,
+            found: Ok(ListedWorktreeFiles {
+                files: vec![WorktreeFileEntry {
+                    path: relative("src/lib.rs"),
+                    status: None,
+                }],
+                truncated: false,
+            }),
+        });
+        assert!(said(&picker).contains("src/lib.rs"));
+
+        picker.key(
+            &KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let mut no_shown = works();
+        no_shown.shown = None;
+        picker.listed(no_shown);
+        picker.key(
+            &KeyEvent::new(actions::QUICK_OPEN.0, actions::QUICK_OPEN.1),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let _ = picker.asks();
+
+        let rendered = said(&picker);
+        assert!(rendered.contains("no active worktree"), "{rendered}");
+        assert!(!rendered.contains("src/lib.rs"), "{rendered}");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+    }
+
+    #[test]
     fn picker_confirmation_stages_respect_single_key_shortcuts_modes() {
         use luned::keys::SingleKeyShortcuts::{Alt, Disabled};
 
@@ -16935,6 +17522,7 @@ mod tests {
                     "cargo test",
                 )),
                 mode: QuickCommandMode::TAB,
+                action: run_cli::TrustAction::RunShell,
                 config,
             },
         };

@@ -13,7 +13,7 @@ pub const FILE: &str = "push-devices.json";
 
 pub const DEFAULT_BUNDLE_ID: &str = "com.lorenzolfm.lune";
 
-const PUSH_DEVICES_MAX: usize = 16;
+pub(crate) const PUSH_DEVICES_MAX: usize = 16;
 
 const TOKEN_HEX_MIN: usize = 64;
 

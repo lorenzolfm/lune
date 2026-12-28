@@ -22,6 +22,10 @@ service Mux {
   rpc Info(InfoRequest) returns (InfoResponse);
 }
 
+service MuxFrames {
+  rpc ShowPacked(stream FromViewer) returns (stream PackedToViewer);
+}
+
 message TerminalKey {
   uint32 id = 1;
   google.protobuf.Timestamp made_at = 2;
@@ -651,4 +655,60 @@ enum CursorShape {
   CURSOR_SHAPE_BAR = 2;
   CURSOR_SHAPE_UNDERLINE = 3;
   CURSOR_SHAPE_BLOCK_HOLLOW = 4;
+}
+
+message PackedToViewer {
+  oneof event {
+    PackedFrame frame = 1;
+    Refused refused = 2;
+    Closed closed = 3;
+    Copied copied = 4;
+  }
+}
+
+message PackedFrame {
+  TerminalKey terminal = 1;
+  Size size = 2;
+  oneof rows {
+    PackedWhole whole = 3;
+    PackedChanged changed = 4;
+    PackedScrolled scrolled = 10;
+  }
+  Cursor cursor = 5;
+  bool clusters = 6;
+  bool mouse_tracking = 7;
+  uint32 scrolled_back = 8;
+  uint32 scrollback = 9;
+  repeated PackedStyle styles = 11;
+}
+
+message PackedWhole {
+  repeated PackedLine lines = 1;
+}
+
+message PackedChanged {
+  repeated PackedRow rows = 1;
+}
+
+message PackedScrolled {
+  sint32 by = 1;
+  repeated PackedRow rows = 2;
+}
+
+message PackedRow {
+  uint32 index = 1;
+  PackedLine line = 2;
+}
+
+message PackedLine {
+  Ending ending = 1;
+  bytes text = 2;
+  bytes ops = 3;
+}
+
+message PackedStyle {
+  fixed32 foreground = 1;
+  fixed32 background = 2;
+  fixed32 underline_colour = 3;
+  uint32 flags = 4;
 }

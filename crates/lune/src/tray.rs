@@ -16,6 +16,7 @@ use ratatui::layout::Rect;
 
 use crate::agents::Kept;
 use crate::clock::Moment;
+use crate::folder_watch::System;
 use crate::folds::Folds;
 use crate::host::Event;
 use crate::machines::{self, Machine};
@@ -762,7 +763,7 @@ fn watch(
     thread::spawn(move || {
         let _watch = watch_guard;
         let news = News::within(&folder);
-        let news_watched = news::watch(&news, events.to_loop());
+        let news_watched = news::watch(&System::native(), &news, events.to_loop());
         if let Err(why) = &news_watched {
             log::say(&format!("the tray watches no news: {why}"));
         }

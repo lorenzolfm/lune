@@ -1,4 +1,5 @@
-use std::io::{self, BufRead, Read as _, Write};
+use std::io::{self, BufRead, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -11,14 +12,10 @@ use luned::review_post::{
     short_sha,
 };
 
-use crate::agreed;
+use crate::{agreed, review_cli};
 
-const INPUT_LINE_BYTES_MAX: usize = 1024;
-
-const PROMPT_ATTEMPTS_MAX: usize = 8;
-
-const _: () = assert!(INPUT_LINE_BYTES_MAX > 0);
-const _: () = assert!(PROMPT_ATTEMPTS_MAX > 0);
+const INPUT_LINE_BYTES_MAX: NonZeroUsize =
+    NonZeroUsize::new(1024).expect("input line bound is non-zero");
 
 pub fn run(link: &str) -> ExitCode {
     let state_dir = match luned::state::folder() {
@@ -56,39 +53,9 @@ pub fn run(link: &str) -> ExitCode {
         &mut posted_watch,
     );
     if let Some((page, head)) = posted_watch {
-        let pull_page = page.clone().into_pull_page();
-        let matching_dir = cwd
-            .as_ref()
-            .filter(|dir| {
-                luned::ack::cwd_matches_repo(dir, &pull_page)
-                    .ok()
-                    .unwrap_or(false)
-            })
-            .cloned();
-        if !notify_daemon_watch(&page, &head, matching_dir.as_ref())
-            && let Err(why) =
-                luned::review_watch::record_user_posted_at(&state_dir, page, head, matching_dir)
-        {
-            let _ = writeln!(err, "warning: could not record watched PR: {why}");
-        }
+        review_cli::record_posted_watch(page, head, cwd.as_ref(), Some(&state_dir), &mut err);
     }
     code
-}
-
-fn notify_daemon_watch(page: &GitHubPullPage, head: &GitOid, dir: Option<&Dir>) -> bool {
-    luned::folder::find()
-        .ok()
-        .and_then(|path| luned::folder::open(&path).ok().flatten())
-        .filter(|folder| folder.socket().exists())
-        .and_then(|folder| {
-            crate::reach::Luned::at(
-                folder.path(),
-                &crate::machines::Machine::Local,
-                crate::daemon::ASKING,
-            )
-            .ok()
-        })
-        .is_some_and(|mut daemon| daemon.watch_review(page, head, dir).is_ok())
 }
 
 fn run_with_posted(
@@ -406,37 +373,17 @@ fn write_summary(prompt: &mut impl Write, ready: &ReadyToPost, target: &str) -> 
     Ok(())
 }
 
-fn read_line(input: &mut impl BufRead) -> Result<Option<String>, String> {
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(INPUT_LINE_BYTES_MAX + 1).expect("usize fits u64");
-    let read = input
-        .take(limit)
-        .read_until(b'\n', &mut bytes)
-        .map_err(|error| format!("stdin does not read: {error}"))?;
-    assert_eq!(read, bytes.len());
-    if read == 0 {
-        return Ok(None);
-    }
-    if bytes.len() > INPUT_LINE_BYTES_MAX {
-        return Err(format!("input line exceeds {INPUT_LINE_BYTES_MAX} bytes"));
-    }
-    assert!(bytes.len() <= INPUT_LINE_BYTES_MAX);
-    let line =
-        String::from_utf8(bytes).map_err(|error| format!("stdin is not valid UTF-8: {error}"))?;
-    Ok(Some(line))
-}
-
 fn ask_yes_no(
     prompt: &mut impl Write,
     input: &mut impl BufRead,
     question: &str,
 ) -> Result<bool, String> {
-    for _ in 0..PROMPT_ATTEMPTS_MAX {
+    for _ in 0..review_cli::PROMPT_ATTEMPTS_MAX {
         prompt
             .write_all(question.as_bytes())
             .and_then(|()| prompt.flush())
             .map_err(|error| format!("output does not write: {error}"))?;
-        let Some(line) = read_line(input)? else {
+        let Some(line) = review_cli::read_bounded_line(input, INPUT_LINE_BYTES_MAX)? else {
             return Ok(false);
         };
         match line.trim().to_ascii_lowercase().as_str() {
@@ -667,16 +614,20 @@ mod tests {
     #[test]
     fn read_line_and_ask_yes_no_enforce_bounds_and_errors() {
         let mut eof = Cursor::new(b"".as_slice());
-        assert_eq!(read_line(&mut eof), Ok(None));
+        assert_eq!(
+            review_cli::read_bounded_line(&mut eof, INPUT_LINE_BYTES_MAX),
+            Ok(None)
+        );
 
-        let too_long = vec![b'a'; INPUT_LINE_BYTES_MAX + 1];
+        let too_long = vec![b'a'; INPUT_LINE_BYTES_MAX.get() + 1];
         let mut long_cursor = Cursor::new(too_long.as_slice());
-        assert!(read_line(&mut long_cursor).is_err());
+        assert!(review_cli::read_bounded_line(&mut long_cursor, INPUT_LINE_BYTES_MAX).is_err());
 
         let mut bad_utf8 = Cursor::new([0xffu8, b'\n'].as_slice());
-        assert!(read_line(&mut bad_utf8).is_err());
+        assert!(review_cli::read_bounded_line(&mut bad_utf8, INPUT_LINE_BYTES_MAX).is_err());
 
-        let mut invalid_answers = Cursor::new("maybe\n".repeat(PROMPT_ATTEMPTS_MAX + 2));
+        let mut invalid_answers =
+            Cursor::new("maybe\n".repeat(review_cli::PROMPT_ATTEMPTS_MAX + 2));
         let mut prompt = Vec::new();
         assert_eq!(
             ask_yes_no(&mut prompt, &mut invalid_answers, "Post? "),

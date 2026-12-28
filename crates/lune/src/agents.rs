@@ -10,7 +10,7 @@ use luned::agent_defaults::AgentDefaults;
 use luned::api;
 use luned::skills::NameRef;
 
-use crate::folder_watch::Watch;
+use crate::folder_watch::{System, Watch};
 use crate::host::{Event, ToLoop};
 use crate::state;
 
@@ -363,8 +363,8 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
 }
 
-pub fn watch(file: &Path, events: ToLoop) -> notify::Result<Watch> {
-    state::watch_file(file, events, || Event::Agent)
+pub fn watch(system: &System, file: &Path, events: ToLoop) -> notify::Result<Watch> {
+    state::watch_file(system, file, events, || Event::Agent)
 }
 
 #[cfg(test)]

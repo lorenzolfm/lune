@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
@@ -11,9 +12,10 @@ use lune_domain::flows::{self, GitOid};
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_domain::rows::{FlowRow, Project};
 use lune_protocol::github::GitHubPullPage;
+use lune_protocol::launch_warnings::{self, ValidLaunchWarning};
 use luned::api::{
-    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, ListFlowsRequest,
-    ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
+    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, LaunchWarning,
+    ListFlowsRequest, ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
 };
 
 use crate::agents;
@@ -971,6 +973,7 @@ fn start(
         start_args.effort,
         &terms,
     );
+    let baseline = snapshot_launch_warning_baseline(tasks, daemon);
     let response = tasks
         .block_on(daemon.start_flow(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
@@ -978,6 +981,7 @@ fn start(
         Some(flow) => print_summary_detail(&flow, &folders),
         None => println!("flow started on {}", folders.named(worktree)),
     }
+    report_new_launch_warnings(tasks, daemon, &baseline);
     Ok(())
 }
 
@@ -1367,6 +1371,91 @@ fn worktree_of(
         }
     }
     Ok((real, best.map(|(_, id)| id)))
+}
+
+pub(crate) const LAUNCH_WARNING_ANSWER: luned::Answer = luned::Answer::of(Duration::from_secs(2));
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchWarningBaseline {
+    Unavailable,
+    Observed(BTreeMap<NonZeroU32, NonZeroU64>),
+}
+
+impl LaunchWarningBaseline {
+    #[must_use]
+    pub(crate) fn empty() -> Self {
+        Self::Observed(BTreeMap::new())
+    }
+
+    #[must_use]
+    pub(crate) fn from_snapshot(warnings: &[LaunchWarning]) -> Self {
+        let mut seen: BTreeMap<NonZeroU32, NonZeroU64> = BTreeMap::new();
+        for warning in launch_warnings::parse_all(warnings) {
+            let key = warning.key();
+            seen.entry(key.pid())
+                .and_modify(|max| *max = (*max).max(key.number()))
+                .or_insert(key.number());
+        }
+        Self::Observed(seen)
+    }
+
+    #[must_use]
+    pub(crate) fn is_observed(&self) -> bool {
+        matches!(self, Self::Observed(_))
+    }
+
+    #[must_use]
+    pub(crate) fn fresh(&self, warnings: &[LaunchWarning]) -> Vec<ValidLaunchWarning> {
+        let Self::Observed(seen) = self else {
+            return Vec::new();
+        };
+        launch_warnings::parse_all(warnings)
+            .into_iter()
+            .filter(|warning| {
+                let key = warning.key();
+                seen.get(&key.pid()).is_none_or(|&base| key.number() > base)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn print_launch_warnings(warnings: &[ValidLaunchWarning]) {
+    for warning in warnings {
+        eprintln!("warning: {}", warning.text());
+    }
+}
+
+fn snapshot_launch_warnings(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+) -> Option<Vec<LaunchWarning>> {
+    tasks
+        .block_on(daemon.snapshot(LAUNCH_WARNING_ANSWER, luned::LocalWatch::Client))
+        .ok()
+        .map(|host| host.into_host().launch_warnings)
+}
+
+fn snapshot_launch_warning_baseline(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+) -> LaunchWarningBaseline {
+    snapshot_launch_warnings(tasks, daemon).map_or(LaunchWarningBaseline::Unavailable, |warnings| {
+        LaunchWarningBaseline::from_snapshot(&warnings)
+    })
+}
+
+fn report_new_launch_warnings(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    baseline: &LaunchWarningBaseline,
+) {
+    if !baseline.is_observed() {
+        return;
+    }
+    if let Some(warnings) = snapshot_launch_warnings(tasks, daemon) {
+        let fresh = baseline.fresh(&warnings);
+        print_launch_warnings(&fresh);
+    }
 }
 
 fn print_warnings(warnings: &[String]) {
@@ -2449,5 +2538,58 @@ mod tests {
         }
         let why = terms(start_after("")).unwrap_err();
         assert!(why.starts_with("--start-after"), "{why}");
+    }
+
+    #[test]
+    fn launch_warnings_filter_invalid_deduplicate_escape_and_track_per_pid_baselines() {
+        let warning = |pid, number, text: &str| LaunchWarning {
+            pid,
+            number,
+            text: text.to_owned(),
+        };
+        let texts = |warnings: Vec<ValidLaunchWarning>| -> Vec<String> {
+            warnings
+                .into_iter()
+                .map(ValidLaunchWarning::into_text)
+                .collect()
+        };
+        let before = vec![
+            warning(0, 99, "ignored zero pid"),
+            warning(10, 0, "ignored zero number"),
+            warning(10, 5, "   "),
+            warning(10, 2, "old warning"),
+            warning(10, 3, "latest baseline"),
+            warning(20, 1, "other pid baseline"),
+        ];
+        let baseline = LaunchWarningBaseline::from_snapshot(&before);
+        assert!(baseline.is_observed());
+
+        let after = vec![
+            warning(10, 2, "old warning"),
+            warning(10, 3, "latest baseline"),
+            warning(20, 1, "other pid baseline"),
+            warning(0, 4, "zero pid"),
+            warning(10, 0, "zero number"),
+            warning(10, 4, "   "),
+            warning(10, 5, "  mcp server failed\x1b[31m  "),
+            warning(10, 5, "duplicate number"),
+            warning(7, 1, "restarted daemon warning"),
+        ];
+        assert_eq!(
+            texts(baseline.fresh(&after)),
+            vec!["mcp server failed\\x1b[31m", "restarted daemon warning"]
+        );
+        assert_eq!(
+            texts(LaunchWarningBaseline::empty().fresh(&[warning(10, 1, "first warning")])),
+            vec!["first warning"]
+        );
+        assert_eq!(
+            texts(LaunchWarningBaseline::Unavailable.fresh(&[warning(
+                10,
+                1,
+                "pre-existing warning"
+            )])),
+            Vec::<String>::new()
+        );
     }
 }

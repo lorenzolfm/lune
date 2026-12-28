@@ -89,6 +89,20 @@ impl Grapheme {
         Ok(Self(Storage::from_valid_string(grapheme)))
     }
 
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "inherent constructor mirrors Grapheme::new without requiring FromStr in scope"
+    )]
+    pub fn from_str(grapheme: &str) -> Result<Self, GraphemeError> {
+        if grapheme.is_empty() {
+            return Err(GraphemeError::Empty);
+        }
+        if grapheme.chars().any(char::is_control) {
+            return Err(GraphemeError::ControlCharacter(grapheme.to_owned()));
+        }
+        Ok(Self(Storage::from_valid_str(grapheme)))
+    }
+
     #[must_use]
     pub fn sanitized(mut grapheme: String) -> Option<Self> {
         grapheme.retain(|character| !character.is_control());
@@ -209,6 +223,14 @@ impl From<Grapheme> for String {
     }
 }
 
+impl std::str::FromStr for Grapheme {
+    type Err = GraphemeError;
+
+    fn from_str(grapheme: &str) -> Result<Self, Self::Err> {
+        Self::from_str(grapheme)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::hash_map::DefaultHasher;
@@ -225,6 +247,7 @@ mod tests {
     #[test]
     fn grapheme_rejects_empty_and_control_characters_and_keeps_valid_text() {
         assert_eq!(Grapheme::new(String::new()), Err(GraphemeError::Empty));
+        assert_eq!(Grapheme::from_str(""), Err(GraphemeError::Empty));
         assert_eq!(GraphemeError::Empty.to_string(), "a glyph has no grapheme");
 
         let control = Grapheme::new("\u{1b}[2J".to_owned()).unwrap_err();
@@ -232,14 +255,29 @@ mod tests {
             control,
             GraphemeError::ControlCharacter("\u{1b}[2J".to_owned())
         );
+        assert_eq!(Grapheme::from_str("\u{1b}[2J"), Err(control.clone()));
         assert!(control.to_string().contains("control character"));
 
         let del = Grapheme::new("a\x7f".to_owned()).unwrap_err();
         assert_eq!(del, GraphemeError::ControlCharacter("a\x7f".to_owned()));
+        assert_eq!(Grapheme::from_str("a\x7f"), Err(del));
 
         let kept = Grapheme::new("👍🏽".to_owned()).unwrap();
+        let kept_from_str = Grapheme::from_str("👍🏽").unwrap();
+        assert_eq!(kept, kept_from_str);
+        assert!(matches!(kept_from_str.0, Storage::Inline { .. }));
         assert_eq!(kept.as_str(), "👍🏽");
         assert_eq!(kept.into_string(), "👍🏽");
+
+        let exact_inline = "z".repeat(INLINE_MAX);
+        let inline = Grapheme::from_str(&exact_inline).unwrap();
+        assert!(matches!(inline.0, Storage::Inline { .. }));
+        assert_eq!(inline.as_str(), exact_inline);
+
+        let heap_str = "z".repeat(INLINE_MAX + 1);
+        let heap = Grapheme::from_str(&heap_str).unwrap();
+        assert!(matches!(heap.0, Storage::Heap(_)));
+        assert_eq!(heap.as_str(), heap_str);
     }
 
     #[test]

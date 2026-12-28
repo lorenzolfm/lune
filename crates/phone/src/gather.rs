@@ -7,7 +7,9 @@ use lune_protocol::telemetry::AgentUsage;
 
 use crate::core::tailnet_name;
 use crate::marks::{self, Tally, Visited, Visits};
-use crate::model::{Agent, At, Harness, Held, Machine, Model, Need, Reached, Seated, Telling};
+use crate::model::{
+    Agent, At, Harness, Held, LaunchWarning, Machine, Model, Need, Reached, Seated, Telling,
+};
 use crate::unanswered::Unanswered;
 
 pub const MACHINES_MAX: usize = 16;
@@ -25,6 +27,7 @@ struct Route<'a> {
     machine: Machine,
     agents: &'a [Agent],
     needs: &'a [Need],
+    launch_warnings: &'a [LaunchWarning],
     usage: &'a [(Harness, AgentUsage)],
 }
 
@@ -44,6 +47,7 @@ impl<'a> Route<'a> {
                 },
                 agents: &[],
                 needs: &[],
+                launch_warnings: &[],
                 usage: &[],
             };
         };
@@ -60,6 +64,7 @@ impl<'a> Route<'a> {
             },
             agents: &own.agents,
             needs: &own.needs,
+            launch_warnings: &own.launch_warnings,
             usage: &own.usage,
         }
     }
@@ -77,6 +82,7 @@ impl<'a> Route<'a> {
             },
             agents: &far.agents,
             needs: &far.needs,
+            launch_warnings: &far.launch_warnings,
             usage: &far.usage,
         }
     }
@@ -296,6 +302,7 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
     let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
     let mut needs = Vec::new();
+    let mut launch_warnings = Vec::new();
     let mut usage = Vec::new();
     for (name, route) in names.iter().zip(shown) {
         let machine = route.machine.clone().shown_as(name);
@@ -303,6 +310,12 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
         let agents = route.agents.iter().map(|agent| agent.on_machine(name));
         inbox.extend(agents.map(|agent| marks::read_agent(agent, &visited)));
         needs.extend(route.needs.iter().map(|need| need.on_machine(name)));
+        launch_warnings.extend(
+            route
+                .launch_warnings
+                .iter()
+                .map(|warning| warning.on_machine(name)),
+        );
         usage.extend(
             route
                 .usage
@@ -310,7 +323,7 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
                 .map(|(harness, reading)| (*harness, reading)),
         );
     }
-    Model::assemble(machines, inbox, needs, &usage)
+    Model::assemble(machines, inbox, needs, launch_warnings, &usage)
 }
 
 #[cfg(test)]
@@ -353,6 +366,7 @@ mod tests {
                 .map(|&(agent_name, since)| agent(&name, agent_name, since))
                 .collect(),
             needs: Vec::new(),
+            launch_warnings: Vec::new(),
             usage: Vec::new(),
             machine: Machine {
                 name,
@@ -822,5 +836,67 @@ mod tests {
         assert_eq!(watchable.len(), MACHINES_MAX);
         assert_eq!(watchable[0], "nixos");
         assert_eq!(watchable[1..], full[..MACHINES_MAX - 1]);
+    }
+
+    #[test]
+    fn gathered_merges_and_renames_launch_warnings_from_watched_and_bridged_machines() {
+        let mut own = seated(&At::luned("nixos"), 1, Reached::Reached, &[]);
+        own.launch_warnings = vec![LaunchWarning {
+            machine: "nixos".to_owned(),
+            pid: 10,
+            number: 1,
+            text: "local mcp warning".to_owned(),
+        }];
+        let mut far = seated(&bridged("nixos", "lorenzo@mac"), 2, Reached::Reached, &[]);
+        far.launch_warnings = vec![LaunchWarning {
+            machine: "lorenzo@mac".to_owned(),
+            pid: 20,
+            number: 3,
+            text: "remote mcp warning".to_owned(),
+        }];
+        let mut fallback = seated(&bridged("nixos", "lorenzo@vps"), 3, Reached::Reached, &[]);
+        fallback.launch_warnings = vec![LaunchWarning {
+            machine: "lorenzo@vps".to_owned(),
+            pid: 30,
+            number: 2,
+            text: "bridged fallback warning".to_owned(),
+        }];
+        let nixos = heard(
+            "nixos",
+            Arc::new(Telling {
+                own,
+                bridged: vec![far, fallback],
+            }),
+        );
+        let vps = Watched {
+            luned: "vps".to_owned(),
+            reached: unreached(),
+            known: Some(3),
+            telling: None,
+        };
+        let model = gathered(&[nixos, vps], &Visits::default());
+        assert_eq!(
+            model.launch_warnings,
+            vec![
+                LaunchWarning {
+                    machine: "nixos".to_owned(),
+                    pid: 10,
+                    number: 1,
+                    text: "local mcp warning".to_owned(),
+                },
+                LaunchWarning {
+                    machine: "vps".to_owned(),
+                    pid: 30,
+                    number: 2,
+                    text: "bridged fallback warning".to_owned(),
+                },
+                LaunchWarning {
+                    machine: "lorenzo@mac".to_owned(),
+                    pid: 20,
+                    number: 3,
+                    text: "remote mcp warning".to_owned(),
+                },
+            ]
+        );
     }
 }

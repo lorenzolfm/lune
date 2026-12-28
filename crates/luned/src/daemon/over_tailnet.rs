@@ -8,6 +8,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::Host;
 use super::status::{BridgeError, InvalidRequest, RequestField, TailnetOpensError, UnservedCall};
 use crate::api::change_projects_request::Change;
+use crate::api::daemon_frames_server::DaemonFrames;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
@@ -1027,6 +1028,26 @@ impl Daemon for OverTailnet {
         _: Request<api::ListSavedReviewsRequest>,
     ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
         Err(unserved("ListSavedReviews").into())
+    }
+}
+
+#[tonic::async_trait]
+impl DaemonFrames for OverTailnet {
+    type PackedFramesStream = <Host as DaemonFrames>::PackedFramesStream;
+
+    async fn packed_frames(
+        &self,
+        request: Request<Streaming<FramesRequest>>,
+    ) -> Result<Response<Self::PackedFramesStream>, Status> {
+        self.0
+            .packed_frames_served(
+                request,
+                super::FramesPolicy {
+                    said: served_said,
+                    copies: super::Copies::Drop,
+                },
+            )
+            .await
     }
 }
 
@@ -2598,7 +2619,6 @@ mod tests {
 
         use crate::api::On;
         use crate::api::frames_request::{Event as RequestEvent, Hello};
-        use crate::client::{Older, Within};
         use crate::mux::own::api::{self as mux, to_viewer};
         use crate::remote::{Bridges, Destination, TestBridge};
 
@@ -2623,17 +2643,15 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let upstream = DaemonClient::new(Older::new(
-                Within::new(upstream_channel, Duration::from_secs(5), |_| {
-                    Status::deadline_exceeded("upstream timed out")
-                }),
-                "luned",
-            ));
+            let (upstream, upstream_frames) = crate::client::unwatched_pair(
+                upstream_channel,
+                crate::client::Answer::of(Duration::from_secs(5)),
+            );
 
             let bridges = Arc::new(Bridges::default());
             let far: Destination = "far".parse().unwrap();
             let bridge = TestBridge::new(Arc::clone(&bridges), far);
-            bridge.connected(upstream);
+            bridge.connected(upstream, upstream_frames);
 
             let make_host = || {
                 let (core, _questions) = mpsc::sync_channel(1);
@@ -3385,7 +3403,6 @@ mod tests {
         use crate::api::{
             IssueRepositoriesRequest, On, PruneRequest, PrunesRequest, RebaseRequest,
         };
-        use crate::client::{Older, Within};
         use crate::core::{self, Command, Wakes};
         use crate::remote::{Bridges, Destination, Line, Named, Reached, TestBridge};
 
@@ -3413,17 +3430,15 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let upstream = DaemonClient::new(Older::new(
-                Within::new(upstream_channel, Duration::from_secs(5), |_| {
-                    Status::deadline_exceeded("upstream timed out")
-                }),
-                "luned",
-            ));
+            let (upstream, upstream_frames) = crate::client::unwatched_pair(
+                upstream_channel,
+                crate::client::Answer::of(Duration::from_secs(5)),
+            );
 
             let bridges = Arc::new(Bridges::default());
             let far: Destination = "far".parse().unwrap();
             let bridge = TestBridge::new(Arc::clone(&bridges), far.clone());
-            bridge.connected(upstream);
+            bridge.connected(upstream, upstream_frames);
 
             let wake = || mpsc::sync_channel(1).0;
             let core = core::start(Wakes {
@@ -3666,7 +3681,6 @@ mod tests {
         use std::time::Duration;
 
         use crate::api::On;
-        use crate::client::{Older, Within};
         use crate::core::{self, Command, Wakes};
         use crate::remote::{Bridges, Destination, Line, Named, TestBridge};
 
@@ -3694,17 +3708,15 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let upstream = DaemonClient::new(Older::new(
-                Within::new(upstream_channel, Duration::from_secs(5), |_| {
-                    Status::deadline_exceeded("upstream timed out")
-                }),
-                "luned",
-            ));
+            let (upstream, upstream_frames) = crate::client::unwatched_pair(
+                upstream_channel,
+                crate::client::Answer::of(Duration::from_secs(5)),
+            );
 
             let bridges = Arc::new(Bridges::default());
             let far: Destination = "far".parse().unwrap();
             let bridge = TestBridge::new(Arc::clone(&bridges), far.clone());
-            bridge.connected(upstream);
+            bridge.connected(upstream, upstream_frames);
 
             let wake = || mpsc::sync_channel(1).0;
             let core = core::start(Wakes {

@@ -188,6 +188,7 @@ nonisolated func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
             && sameNeeds(left.needs, right.needs)
             && sameMachines(left.machines, right.machines)
             && left.subscriptions == right.subscriptions
+            && left.launchWarnings == right.launchWarnings
     case (nil, _), (_, nil):
         return false
     }

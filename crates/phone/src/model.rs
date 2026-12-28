@@ -9,6 +9,7 @@ use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::{ParsedPullRequests, PullPage};
+use lune_protocol::launch_warnings;
 use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
 use lune_protocol::project_colour;
@@ -160,6 +161,24 @@ impl Need {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct LaunchWarning {
+    pub machine: String,
+    pub pid: u32,
+    pub number: u64,
+    pub text: String,
+}
+
+impl LaunchWarning {
+    pub(crate) fn on_machine(&self, machine: &str) -> LaunchWarning {
+        assert!(!machine.is_empty(), "a machine has a name");
+        LaunchWarning {
+            machine: machine.to_owned(),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Model {
     pub machines: Vec<Machine>,
@@ -167,6 +186,7 @@ pub struct Model {
     pub flows: Vec<FlowEntry>,
     pub needs: Vec<Need>,
     pub subscriptions: Vec<Subscription>,
+    pub launch_warnings: Vec<LaunchWarning>,
 }
 
 #[derive(Debug, PartialEq, Eq, uniffi::Object)]
@@ -189,6 +209,7 @@ pub(crate) struct Seated {
     pub(crate) machine: Machine,
     pub(crate) agents: Vec<Agent>,
     pub(crate) needs: Vec<Need>,
+    pub(crate) launch_warnings: Vec<LaunchWarning>,
     pub(crate) usage: Vec<(Harness, AgentUsage)>,
 }
 
@@ -785,6 +806,7 @@ struct Seat<'a> {
     pull_requests: &'a [api::PullRequest],
     projects: Option<&'a api::Projects>,
     needs: &'a [api::Need],
+    launch_warnings: &'a [api::LaunchWarning],
 }
 
 impl Telling {
@@ -799,6 +821,7 @@ impl Telling {
             pull_requests: &host.pull_requests,
             projects: host.projects.as_ref(),
             needs: &host.needs,
+            launch_warnings: &host.launch_warnings,
         };
         let own = seated(&here, Reached::Reached);
         let mut bridged: Vec<Seated> = Vec::with_capacity(host.remotes.len());
@@ -808,16 +831,18 @@ impl Telling {
             if on.is_empty() || on.contains(char::is_whitespace) || !named.insert(on) {
                 continue;
             }
-            let seat = |id, agents, git_statuses, pull_requests, projects, needs| Seat {
-                name: on,
-                id,
-                at: At::bridged(luned, on),
-                agents,
-                git_statuses,
-                pull_requests,
-                projects,
-                needs,
-            };
+            let seat =
+                |id, agents, git_statuses, pull_requests, projects, needs, launch_warnings| Seat {
+                    name: on,
+                    id,
+                    at: At::bridged(luned, on),
+                    agents,
+                    git_statuses,
+                    pull_requests,
+                    projects,
+                    needs,
+                    launch_warnings,
+                };
             match &remote.reached {
                 Some(remote::Reached::Here(())) => {}
                 Some(remote::Reached::Host(far)) => {
@@ -828,6 +853,7 @@ impl Telling {
                         &far.pull_requests,
                         far.projects.as_ref(),
                         &far.needs,
+                        &far.launch_warnings,
                     );
                     bridged.push(seated(&seat, Reached::Reached));
                 }
@@ -836,11 +862,11 @@ impl Telling {
                         .since
                         .and_then(|since| SystemTime::try_from(since).ok());
                     let why = Explained::plain(unreached.why.clone());
-                    let seat = seat(None, &[], &[], &[], unreached.projects.as_ref(), &[]);
+                    let seat = seat(None, &[], &[], &[], unreached.projects.as_ref(), &[], &[]);
                     bridged.push(seated(&seat, Reached::Unreached { why, since }));
                 }
                 Some(remote::Reached::Reaching(())) | None => {
-                    let seat = seat(None, &[], &[], &[], None, &[]);
+                    let seat = seat(None, &[], &[], &[], None, &[], &[]);
                     bridged.push(seated(&seat, Reached::Reaching));
                 }
             }
@@ -970,14 +996,31 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     };
     marks::tallied(&mut machine);
     let needs = needs_of(&machine, seat.needs);
+    let launch_warnings = launch_warnings_of(&machine.name, seat.launch_warnings);
     assert_eq!(agents.len(), seat.agents.len());
     Seated {
         id: seat.id,
         machine,
         agents,
         needs,
+        launch_warnings,
         usage,
     }
+}
+
+fn launch_warnings_of(machine: &str, warnings: &[api::LaunchWarning]) -> Vec<LaunchWarning> {
+    assert!(!machine.is_empty(), "a machine has a name");
+    let kept: Vec<LaunchWarning> = launch_warnings::parse_all(warnings)
+        .into_iter()
+        .map(|warning| LaunchWarning {
+            machine: machine.to_owned(),
+            pid: warning.key().pid().get(),
+            number: warning.key().number().get(),
+            text: warning.into_text(),
+        })
+        .collect();
+    assert!(kept.len() <= launch_warnings::MAX);
+    kept
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1024,6 +1067,7 @@ impl Model {
         machines: Vec<Machine>,
         mut inbox: Vec<Agent>,
         mut needs: Vec<Need>,
+        launch_warnings: Vec<LaunchWarning>,
         usage: &[(Harness, &AgentUsage)],
     ) -> Model {
         inbox.sort_by_key(|agent| Reverse(agent.since));
@@ -1045,6 +1089,7 @@ impl Model {
             flows,
             needs,
             subscriptions: subscriptions(usage),
+            launch_warnings,
         }
     }
 }
@@ -5158,5 +5203,66 @@ mod tests {
         assert_eq!(built.made, Made::from_nanos(123_456));
         assert!(terminal_key_from_parts("   ", 7, 123_456).is_none());
         assert!(terminal_key_from_parts("devbox", 0, 123_456).is_none());
+    }
+
+    #[test]
+    fn launch_warnings_project_local_and_remote_while_filtering_invalid_and_duplicates() {
+        let warning = |pid, number, text: &str| api::LaunchWarning {
+            pid,
+            number,
+            text: text.to_owned(),
+        };
+        let host = api::Host {
+            launch_warnings: vec![
+                warning(0, 1, "zero pid"),
+                warning(42, 0, "zero number"),
+                warning(42, 1, "   "),
+                warning(42, 2, "  local mcp failed  "),
+                warning(42, 2, "duplicate local"),
+                warning(42, 3, &"x".repeat(launch_warnings::TEXT_BYTES_MAX + 1)),
+            ],
+            remotes: vec![api::Remote {
+                destination: "lorenzo@mac".to_owned(),
+                reached: Some(remote::Reached::Host(remote::Host {
+                    launch_warnings: vec![
+                        warning(0, 5, "bad remote"),
+                        warning(99, 1, "remote mcp \x1b[31mfailed\u{202e}"),
+                        warning(99, 1, "duplicate remote"),
+                    ],
+                    ..remote::Host::default()
+                })),
+            }],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        assert_eq!(
+            model.launch_warnings,
+            vec![
+                LaunchWarning {
+                    machine: "nixos".to_owned(),
+                    pid: 42,
+                    number: 2,
+                    text: "local mcp failed".to_owned(),
+                },
+                LaunchWarning {
+                    machine: "lorenzo@mac".to_owned(),
+                    pid: 99,
+                    number: 1,
+                    text: "remote mcp \\x1b[31mfailed\\u{202e}".to_owned(),
+                },
+            ]
+        );
+
+        let flood: Vec<api::LaunchWarning> = (1..=u64::try_from(launch_warnings::MAX + 8).unwrap())
+            .map(|n| warning(55, n, &format!("warning {n}")))
+            .collect();
+        let flooded = told(
+            "nixos",
+            &api::Host {
+                launch_warnings: flood,
+                ..api::Host::default()
+            },
+        );
+        assert_eq!(flooded.launch_warnings.len(), launch_warnings::MAX);
     }
 }
