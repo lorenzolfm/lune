@@ -61,33 +61,41 @@ fn day_start_with(wall: SystemTime, offset_at: impl Fn(i64) -> i64) -> SystemTim
     UNIX_EPOCH + Duration::from_secs(start)
 }
 
+#[derive(Clone, Copy)]
+enum LocalOffsets {
+    Resolved { target: i64, wall: Option<i64> },
+    Unresolved,
+}
+
 #[must_use]
 pub(crate) fn format_local_clock(unix_secs: u64, wall_secs: Option<u64>) -> String {
-    let target_offset = i64::try_from(unix_secs)
+    let offsets = match i64::try_from(unix_secs)
         .ok()
-        .and_then(luned::tz::try_local_offset_secs);
-    let wall_offset = match target_offset {
-        Some(_) => wall_secs
-            .and_then(|secs| i64::try_from(secs).ok())
-            .and_then(luned::tz::try_local_offset_secs),
-        None => None,
+        .and_then(luned::tz::try_local_offset_secs)
+    {
+        Some(target) => LocalOffsets::Resolved {
+            target,
+            wall: wall_secs
+                .and_then(|secs| i64::try_from(secs).ok())
+                .and_then(luned::tz::try_local_offset_secs),
+        },
+        None => LocalOffsets::Unresolved,
     };
-    format_clock_with_offsets(unix_secs, wall_secs, target_offset, wall_offset)
+    format_clock_with_offsets(unix_secs, wall_secs, offsets)
 }
 
 #[must_use]
 fn format_clock_with_offsets(
     unix_secs: u64,
     wall_secs: Option<u64>,
-    target_offset_secs: Option<i64>,
-    wall_offset_secs: Option<i64>,
+    offsets: LocalOffsets,
 ) -> String {
     let Ok(unix_i64) = i64::try_from(unix_secs) else {
         return format!("{} UTC", lune_domain::flows::utc_day_clock(unix_secs));
     };
-    let (target_offset, wall_offset, suffix) = match target_offset_secs {
-        Some(offset) => (offset, wall_offset_secs.unwrap_or(offset), ""),
-        None => (0, 0, " UTC"),
+    let (target_offset, wall_offset, suffix) = match offsets {
+        LocalOffsets::Resolved { target, wall } => (target, wall.unwrap_or(target), ""),
+        LocalOffsets::Unresolved => (0, 0, " UTC"),
     };
     let Some(local_secs) = unix_i64.checked_add(target_offset) else {
         return format!("{} UTC", lune_domain::flows::utc_day_clock(unix_secs));
@@ -147,20 +155,31 @@ mod tests {
         let wall = 1_700_000_000_u64;
         let same_day = wall + 3600;
         let next_day = wall + 30 * 3600;
+        let minus_8 = LocalOffsets::Resolved {
+            target: -8 * 3600,
+            wall: Some(-8 * 3600),
+        };
         assert_eq!(
-            format_clock_with_offsets(same_day, Some(wall), Some(-8 * 3600), Some(-8 * 3600)),
+            format_clock_with_offsets(same_day, Some(wall), minus_8),
             "15:13"
         );
         assert_eq!(
-            format_clock_with_offsets(next_day, Some(wall), Some(-8 * 3600), Some(-8 * 3600)),
+            format_clock_with_offsets(next_day, Some(wall), minus_8),
             "Wed 20:13"
         );
         assert_eq!(
-            format_clock_with_offsets(same_day, Some(wall), Some(0), Some(0)),
+            format_clock_with_offsets(
+                same_day,
+                Some(wall),
+                LocalOffsets::Resolved {
+                    target: 0,
+                    wall: Some(0),
+                },
+            ),
             "23:13"
         );
         assert_eq!(
-            format_clock_with_offsets(same_day, Some(wall), None, None),
+            format_clock_with_offsets(same_day, Some(wall), LocalOffsets::Unresolved),
             "23:13 UTC"
         );
     }
@@ -176,8 +195,10 @@ mod tests {
             format_clock_with_offsets(
                 u64::try_from(target_sun_0330_pdt).unwrap(),
                 Some(u64::try_from(wall_sat_2330_pst).unwrap()),
-                Some(-7 * 3600),
-                Some(-8 * 3600),
+                LocalOffsets::Resolved {
+                    target: -7 * 3600,
+                    wall: Some(-8 * 3600),
+                },
             ),
             "Sun 03:30"
         );
