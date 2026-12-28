@@ -6,11 +6,12 @@ use luned::repositories::Repository;
 use luned::repositories::scratch::ScratchFolder;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::cursor::CursorPlacement;
 use crate::machines::Machine;
+use crate::moonlight::{self, SelectionState};
 use crate::picker::{Housed, Listing};
 use crate::sidebar::Place;
 use crate::worktrees::Folder;
@@ -21,6 +22,7 @@ const PROMPT_CHARS_MAX: usize = 4096;
 
 const _: () = assert!(MAX_VISIBLE_ITEMS > 0);
 const _: () = assert!(PROMPT_CHARS_MAX > 0);
+const _: () = assert!(moonlight::SELECTION_GUTTER <= u16::MAX as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WelcomeAction {
@@ -417,10 +419,12 @@ impl Launcher {
         listing: &Listing,
         focused: bool,
     ) -> Option<CursorPlacement> {
+        let base_style = Style::new().fg(moonlight::TEXT).bg(moonlight::INK);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
                 if let Some(cell) = buffer.cell_mut((x, y)) {
                     cell.reset();
+                    cell.set_style(base_style);
                 }
             }
         }
@@ -440,17 +444,18 @@ impl Launcher {
         let left = area.x + area.width.saturating_sub(content_width) / 2;
         let max_y = area.bottom();
 
-        let title_style = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
-        let prompt_border_style = if focused && self.selection.is_none() {
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else if self.selection.is_none() {
-            Style::new().fg(Color::Cyan)
-        } else {
-            dim
+        let title_style = base_style.add_modifier(Modifier::BOLD);
+        let muted_style = Style::new().fg(moonlight::MUTE).bg(moonlight::INK);
+        let prompt_state = selection_state(self.selection.is_none(), focused);
+        let prompt_border_style = match prompt_state {
+            SelectionState::Focused => Style::new()
+                .fg(moonlight::ACCENT)
+                .bg(moonlight::INK)
+                .add_modifier(Modifier::BOLD),
+            SelectionState::Resting => Style::new().fg(moonlight::ACCENT).bg(moonlight::INK),
+            SelectionState::None => muted_style,
         };
-        let selected_style = Style::new().add_modifier(Modifier::REVERSED);
-        let section_style = Style::new().add_modifier(Modifier::BOLD | Modifier::DIM);
+        let section_style = muted_style.add_modifier(Modifier::BOLD);
 
         let mut y = area.y + 1;
         if y < max_y {
@@ -469,19 +474,19 @@ impl Launcher {
                 y,
                 "Type a prompt and press Enter to start a scratch run, or pick below.",
                 usize::from(content_width),
-                dim,
+                muted_style,
             );
             y += 2;
         }
 
-        let mut prompt_cursor = None;
+        let mut cursor = None;
         if y < max_y {
             let prompt_prefix = "> ";
             let placeholder = "Start a scratch run or filter projects…";
             let text_style = if self.prompt.is_empty() {
-                dim
+                muted_style
             } else {
-                Style::new()
+                base_style
             };
             buffer.set_stringn(
                 left,
@@ -499,14 +504,14 @@ impl Launcher {
                     visible_tail(&self.prompt, usize::from(rest_width))
                 };
                 buffer.set_stringn(after_prefix, y, shown, usize::from(rest_width), text_style);
-                if focused && self.selection.is_none() {
+                if prompt_state == SelectionState::Focused {
                     let typed_width = if self.prompt.is_empty() {
                         0
                     } else {
                         u16::try_from(shown.width()).unwrap_or(rest_width)
                     };
                     let cursor_x = after_prefix.saturating_add(typed_width.min(rest_width));
-                    prompt_cursor = CursorPlacement::text_input(Position::new(cursor_x, y), area);
+                    cursor = CursorPlacement::text_input(Position::new(cursor_x, y), area);
                 }
             }
             self.hit_rows.push(HitRow {
@@ -570,17 +575,11 @@ impl Launcher {
                         break;
                     }
                     let item = &items[idx];
-                    let is_selected = self.selection == Some(idx);
-                    draw_item_row(
-                        buffer,
-                        left,
-                        y,
-                        content_width,
-                        item,
-                        is_selected,
-                        selected_style,
-                        dim,
-                    );
+                    let state = selection_state(self.selection == Some(idx), focused);
+                    draw_item_row(buffer, left, y, content_width, item, state);
+                    if state == SelectionState::Focused {
+                        cursor = crate::cursor::navigation_on_row(buffer, area, y);
+                    }
                     self.hit_rows.push(HitRow {
                         y,
                         x_start: left,
@@ -595,7 +594,7 @@ impl Launcher {
                 } else {
                     "  No matching projects or repositories."
                 };
-                buffer.set_stringn(left, y, empty_msg, usize::from(content_width), dim);
+                buffer.set_stringn(left, y, empty_msg, usize::from(content_width), muted_style);
                 y += 1;
             }
         }
@@ -603,7 +602,7 @@ impl Launcher {
         if !scratch_indices.is_empty() && y < max_y {
             if !project_indices.is_empty() || !has_non_scratch {
                 if y + 1 >= max_y {
-                    return prompt_cursor;
+                    return cursor;
                 }
                 y += 1;
             }
@@ -620,17 +619,11 @@ impl Launcher {
                     break;
                 }
                 let item = &items[idx];
-                let is_selected = self.selection == Some(idx);
-                draw_item_row(
-                    buffer,
-                    left,
-                    y,
-                    content_width,
-                    item,
-                    is_selected,
-                    selected_style,
-                    dim,
-                );
+                let state = selection_state(self.selection == Some(idx), focused);
+                draw_item_row(buffer, left, y, content_width, item, state);
+                if state == SelectionState::Focused {
+                    cursor = crate::cursor::navigation_on_row(buffer, area, y);
+                }
                 self.hit_rows.push(HitRow {
                     y,
                     x_start: left,
@@ -641,7 +634,7 @@ impl Launcher {
             }
         }
 
-        prompt_cursor
+        cursor
     }
 }
 
@@ -662,34 +655,53 @@ fn visible_tail(text: &str, max_width: usize) -> &str {
     &text[start..]
 }
 
-#[expect(clippy::too_many_arguments, reason = "flat row drawing helper")]
+const fn selection_state(selected: bool, focused: bool) -> SelectionState {
+    match (selected, focused) {
+        (true, true) => SelectionState::Focused,
+        (true, false) => SelectionState::Resting,
+        (false, _) => SelectionState::None,
+    }
+}
+
 fn draw_item_row(
     buffer: &mut Buffer,
     left: u16,
     y: u16,
     width: u16,
     item: &ItemKind,
-    selected: bool,
-    selected_style: Style,
-    dim: Style,
+    state: SelectionState,
 ) {
-    let prefix = if selected { "▸ " } else { "  " };
-    let width_usize = usize::from(width);
-    if selected {
-        let line = format!("{prefix}{}  {}", item.name(), item.detail());
-        let pad = width_usize.saturating_sub(line.width());
-        let padded = format!("{line}{}", " ".repeat(pad));
-        buffer.set_stringn(left, y, &padded, width_usize, selected_style);
-    } else {
-        let head = format!("{prefix}{}", item.name());
-        buffer.set_stringn(left, y, &head, width_usize, Style::new());
-        let head_width = u16::try_from(head.width()).unwrap_or(width);
-        let detail_x = left.saturating_add(head_width).saturating_add(2);
-        let detail_width = width.saturating_sub(head_width.saturating_add(2));
+    let gutter = u16::try_from(moonlight::SELECTION_GUTTER).expect("selection gutter fits u16");
+    let text_x = left.saturating_add(gutter);
+    let text_width = width.saturating_sub(gutter);
+    if text_width > 0 {
+        buffer.set_stringn(
+            text_x,
+            y,
+            item.name(),
+            usize::from(text_width),
+            Style::new().fg(moonlight::TEXT).bg(moonlight::INK),
+        );
+        let name_width = u16::try_from(item.name().width()).unwrap_or(text_width);
+        let gap = name_width.saturating_add(2);
+        let detail_width = text_width.saturating_sub(gap);
         if detail_width > 0 {
-            buffer.set_stringn(detail_x, y, item.detail(), usize::from(detail_width), dim);
+            let detail_x = text_x.saturating_add(gap);
+            buffer.set_stringn(
+                detail_x,
+                y,
+                item.detail(),
+                usize::from(detail_width),
+                Style::new().fg(moonlight::MUTE).bg(moonlight::INK),
+            );
         }
     }
+    moonlight::paint_selection_row(
+        buffer,
+        Rect::new(left, y, width, 1),
+        state,
+        state.pane_ground(),
+    );
 }
 
 fn is_persistent_housed(housed: &Housed) -> bool {
@@ -725,6 +737,11 @@ fn machine_detail(on: &Machine, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
+
+    use crate::cursor::CursorRole;
+    use crate::moonlight::Look;
+
     use super::*;
 
     fn empty_listing() -> Listing {
@@ -822,7 +839,10 @@ mod tests {
         let mut buffer = Buffer::empty(area);
 
         let cursor = launcher.draw(&mut buffer, area, &listing, true);
-        assert!(cursor.is_some());
+        assert_eq!(
+            cursor.map(|placed| placed.role),
+            Some(CursorRole::TextInput)
+        );
 
         for _ in 0..22 {
             assert_eq!(
@@ -831,9 +851,14 @@ mod tests {
             );
         }
         let cursor_selected = launcher.draw(&mut buffer, area, &listing, true);
-        assert!(cursor_selected.is_none());
+        let placed = cursor_selected.expect("selected list row places navigation cursor");
+        assert_eq!(placed.role, CursorRole::NavigationRow);
         let text = buffer_text(&buffer);
-        assert!(text.contains("▸ item-21"), "{text}");
+        let selected_row_text = text
+            .lines()
+            .nth(usize::from(placed.position.y))
+            .expect("selected row exists");
+        assert!(selected_row_text.contains("▸ item-21"), "{text}");
     }
 
     #[test]
@@ -888,6 +913,176 @@ mod tests {
                 on: Machine::Local,
                 dir,
             }
+        );
+    }
+
+    #[test]
+    fn draw_meets_moonlight_contrast_across_states_and_themes() {
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 20);
+
+        let mut empty_launcher = Launcher::new();
+        for (focused, label) in [
+            (true, "welcome empty focused"),
+            (false, "welcome empty unfocused"),
+        ] {
+            let mut buffer = Buffer::empty(area);
+            let cursor = empty_launcher.draw(&mut buffer, area, &listing, focused);
+            if focused {
+                assert_eq!(
+                    cursor.map(|placed| placed.role),
+                    Some(CursorRole::TextInput)
+                );
+            } else {
+                assert!(cursor.is_none());
+            }
+            moonlight::assert_buffer_contrast(&buffer, label);
+        }
+
+        let mut launcher = Launcher::new();
+        launcher.set_repositories(
+            &Machine::Local,
+            vec![
+                Repository::at(
+                    Dir::parse("/tmp/projects/alpha-very-long-repository-name").unwrap(),
+                )
+                .unwrap(),
+            ],
+        );
+        launcher.set_scratch(
+            &Machine::Local,
+            vec![ScratchFolder {
+                path: Dir::parse("/tmp/lune/.scratch/2026-12-26-notes").unwrap(),
+                name: "notes".to_owned(),
+                modified_at: None,
+            }],
+        );
+
+        for (focused, label) in [
+            (true, "welcome sections focused"),
+            (false, "welcome sections unfocused"),
+        ] {
+            let mut buffer = Buffer::empty(area);
+            let _ = launcher.draw(&mut buffer, area, &listing, focused);
+            moonlight::assert_buffer_contrast(&buffer, label);
+        }
+
+        for ch in "al".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        for (focused, label) in [
+            (true, "welcome prompt focused"),
+            (false, "welcome prompt unfocused"),
+        ] {
+            let mut buffer = Buffer::empty(area);
+            let _ = launcher.draw(&mut buffer, area, &listing, focused);
+            moonlight::assert_buffer_contrast(&buffer, label);
+        }
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Down), &listing),
+            WelcomeAction::Changed
+        );
+        for (focused, label) in [
+            (true, "welcome selected focused"),
+            (false, "welcome selected unfocused"),
+        ] {
+            let mut buffer = Buffer::empty(area);
+            let cursor = launcher.draw(&mut buffer, area, &listing, focused);
+            if focused {
+                assert_eq!(
+                    cursor.map(|placed| placed.role),
+                    Some(CursorRole::NavigationRow)
+                );
+            } else {
+                assert!(cursor.is_none());
+            }
+            moonlight::assert_buffer_contrast(&buffer, label);
+        }
+
+        let tiny = Rect::new(0, 0, 5, 3);
+        let mut tiny_buf = Buffer::empty(tiny);
+        assert!(launcher.draw(&mut tiny_buf, tiny, &listing, true).is_none());
+        for pos in tiny.positions() {
+            assert_eq!(tiny_buf[pos].bg, moonlight::INK);
+            assert_eq!(tiny_buf[pos].fg, moonlight::TEXT);
+        }
+    }
+
+    #[test]
+    fn draw_colourless_resets_every_cell_and_distinguishes_focused_from_resting_selection() {
+        let mut launcher = Launcher::new();
+        launcher.set_scratch(
+            &Machine::Local,
+            vec![ScratchFolder {
+                path: Dir::parse("/tmp/lune/.scratch/2026-12-26-notes").unwrap(),
+                name: "notes".to_owned(),
+                modified_at: None,
+            }],
+        );
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 20);
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Down), &listing),
+            WelcomeAction::Changed
+        );
+
+        let mut focused_buf = Buffer::empty(area);
+        let focused_cursor = launcher
+            .draw(&mut focused_buf, area, &listing, true)
+            .expect("focused selection places navigation cursor");
+        assert_eq!(focused_cursor.role, CursorRole::NavigationRow);
+        Look::Colourless.recolour(&mut focused_buf);
+        for pos in area.positions() {
+            assert_eq!(focused_buf[pos].fg, Color::Reset, "pos={pos:?}");
+            assert_eq!(focused_buf[pos].bg, Color::Reset, "pos={pos:?}");
+            assert_eq!(
+                focused_buf[pos].underline_color,
+                Color::Reset,
+                "pos={pos:?}"
+            );
+        }
+        let focused_text = buffer_text(&focused_buf);
+        let focused_row = focused_text
+            .lines()
+            .nth(usize::from(focused_cursor.position.y))
+            .expect("focused row exists");
+        assert!(focused_row.contains("▸ notes"), "{focused_text}");
+        assert!(
+            focused_buf[focused_cursor.position]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        let mut resting_buf = Buffer::empty(area);
+        assert!(
+            launcher
+                .draw(&mut resting_buf, area, &listing, false)
+                .is_none()
+        );
+        Look::Colourless.recolour(&mut resting_buf);
+        for pos in area.positions() {
+            assert_eq!(resting_buf[pos].fg, Color::Reset, "pos={pos:?}");
+            assert_eq!(resting_buf[pos].bg, Color::Reset, "pos={pos:?}");
+            assert_eq!(
+                resting_buf[pos].underline_color,
+                Color::Reset,
+                "pos={pos:?}"
+            );
+        }
+        let resting_text = buffer_text(&resting_buf);
+        let resting_row = resting_text
+            .lines()
+            .nth(usize::from(focused_cursor.position.y))
+            .expect("resting row exists");
+        assert!(resting_row.contains("▹ notes"), "{resting_text}");
+        assert!(
+            !resting_buf[focused_cursor.position]
+                .modifier
+                .contains(Modifier::REVERSED)
         );
     }
 }
