@@ -1,6 +1,7 @@
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::mem;
@@ -13,11 +14,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind};
+#[cfg(test)]
+use notify::{RecursiveMode, Watcher as _};
 use tokio::sync::watch as tokio_watch;
 
 use crate::statuses::SOURCE_AGENTS_MAX;
 use crate::{log, process};
+
+mod folders;
+
+pub use folders::{Missed, Placed, Placing, Started, shared, start};
 
 pub const SETTLE: Duration = Duration::from_millis(25);
 
@@ -29,15 +36,12 @@ pub const RECONCILE: Duration = if cfg!(target_os = "macos") {
     Duration::from_mins(1)
 };
 
-const ANCHOR_TRIES_MAX: usize = 8;
-
 const _: () = assert!(SETTLE.as_millis() < SETTLE_MAX.as_millis());
 const _: () = assert!(!RECONCILE.is_zero());
 const _: () = assert!(
     !cfg!(target_os = "macos") || 2 * RECONCILE.as_millis() < crate::ALONE.as_millis(),
     "a change macOS told nobody of is read before a luned left alone ends"
 );
-const _: () = assert!(ANCHOR_TRIES_MAX > 0);
 
 #[derive(Clone, Copy)]
 pub struct Rests {
@@ -138,15 +142,16 @@ pub fn watch_ending<T: 'static>(
     Ok(())
 }
 
-struct TargetWatch {
+pub struct TargetWatch {
     target: Target,
     attached: Option<Attachment>,
+    refused: Option<String>,
     troubles: Troubles,
 }
 
 struct Attachment {
     anchor: Anchor,
-    _watcher: RecommendedWatcher,
+    placing: Placing,
     invalid: Arc<AtomicBool>,
 }
 
@@ -202,7 +207,7 @@ impl Target {
 }
 
 impl TargetWatch {
-    fn new(target: Target) -> Self {
+    pub fn new(target: Target) -> Self {
         if let Target::Files { names, .. } = &target {
             assert_ne!(names.len(), 0);
             assert!(names.iter().all(|name| is_entry_name(name)));
@@ -210,109 +215,104 @@ impl TargetWatch {
         Self {
             target,
             attached: None,
+            refused: None,
             troubles: Troubles::default(),
         }
     }
 
-    fn sync(&mut self, changed: &SyncSender<()>) -> bool {
-        let result = self.attach(changed);
+    pub fn sync(&mut self, changed: &SyncSender<()>) -> bool {
+        let covered = self.attach(changed);
+        if let Some(why) = &self.refused {
+            self.troubles.say(why.clone());
+        }
         self.troubles.done();
-        result
+        covered
     }
 
     fn attach(&mut self, changed: &SyncSender<()>) -> bool {
-        let mut previous = self.attached.take();
-        for attempt in 0..=ANCHOR_TRIES_MAX {
-            let anchor = match self.target.anchor() {
-                Ok(Some(anchor)) => anchor,
-                Ok(None) => return false,
-                Err(error) => {
-                    self.troubles
-                        .say(format!("finding a directory to watch: {error}"));
-                    return false;
-                }
-            };
-            if let Some(attached) = previous.take()
-                && attached.anchor == anchor
-                && !attached.invalid.load(Ordering::Acquire)
-            {
-                self.attached = Some(attached);
-                return self.target.covered(&anchor);
-            }
-            if attempt == ANCHOR_TRIES_MAX {
+        let anchor = match self.target.anchor() {
+            Ok(Some(anchor)) => anchor,
+            Ok(None) => {
+                self.attached = None;
+                self.refused = None;
                 return false;
             }
-            let names = match self.target {
-                Target::Files { names, .. } => Some(names),
-                Target::Directory(_) => None,
-            };
-            let child = anchor.child.clone();
-            let wanted = move |path: &Path| match &child {
-                Some(name) => path.file_name() == Some(name.as_os_str()),
-                None => names.is_none_or(|names| {
-                    path.file_name()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(|name| names.contains(&name))
-                }),
-            };
-            let invalid = Arc::new(AtomicBool::new(false));
-            match watcher(
-                &anchor.dir,
-                RecursiveMode::NonRecursive,
-                wanted,
-                changed.clone(),
-                Arc::clone(&invalid),
-            ) {
-                Ok(watcher) => {
-                    previous = Some(Attachment {
-                        anchor,
-                        _watcher: watcher,
-                        invalid,
-                    });
+            Err(error) => {
+                self.attached = None;
+                self.refused = Some(format!("finding a directory to watch: {error}"));
+                return false;
+            }
+        };
+        if let Some(attached) = &self.attached
+            && attached.anchor == anchor
+            && !attached.invalid.load(Ordering::Acquire)
+        {
+            match attached.placing.placed() {
+                Placed::NotYet => return false,
+                Placed::Stands(_) => {
+                    self.refused = None;
+                    return self.target.covered(&anchor);
                 }
-                Err(error) if missing(&error) => {}
-                Err(error) => {
-                    self.troubles.say(format!(
-                        "{} is read on the sweep alone: {error}",
-                        anchor.dir.display()
-                    ));
-                    return false;
-                }
+                Placed::Refused(error) if missing(error) => {}
+                Placed::Refused(error) => self.refused = Some(swept_alone(&anchor.dir, error)),
             }
         }
+        self.attached = match self.place(&anchor, changed) {
+            Ok((placing, invalid)) => Some(Attachment {
+                anchor,
+                placing,
+                invalid,
+            }),
+            Err(error) => {
+                self.refused = Some(swept_alone(&anchor.dir, &error));
+                None
+            }
+        };
         false
     }
-}
 
-pub fn watching(
-    dir: &Path,
-    mode: RecursiveMode,
-    wanted: fn(&Path) -> bool,
-    changed: &SyncSender<()>,
-    troubles: &mut Troubles,
-) -> Option<RecommendedWatcher> {
-    match watcher(dir, mode, wanted, changed.clone(), Arc::default()) {
-        Ok(watcher) => Some(watcher),
-        Err(error) if missing(&error) => None,
-        Err(error) => {
-            troubles.say(format!(
-                "{} is read on the sweep alone: {error}",
-                dir.display()
-            ));
-            None
-        }
+    fn place(
+        &self,
+        anchor: &Anchor,
+        changed: &SyncSender<()>,
+    ) -> io::Result<(Placing, Arc<AtomicBool>)> {
+        let names = match self.target {
+            Target::Files { names, .. } => Some(names),
+            Target::Directory(_) => None,
+        };
+        let child = anchor.child.clone();
+        let wanted = move |path: &Path| match &child {
+            Some(name) => path.file_name() == Some(name.as_os_str()),
+            None => names.is_none_or(|names| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| names.contains(&name))
+            }),
+        };
+        let invalid = Arc::new(AtomicBool::new(false));
+        let root = anchor.dir.clone();
+        let hears = heard_by(root.clone(), wanted, changed.clone(), Arc::clone(&invalid));
+        let changed = changed.clone();
+        let placing = shared()?.watch(BTreeSet::from([root]), hears, move |placed| {
+            if let Placed::Stands(_) = placed {
+                wake(&changed);
+            }
+        })?;
+        Ok((placing, invalid))
     }
 }
 
-fn watcher(
-    dir: &Path,
-    mode: RecursiveMode,
-    wanted: impl Fn(&Path) -> bool + Send + 'static,
+fn swept_alone(dir: &Path, error: &dyn fmt::Display) -> String {
+    format!("{} is read on the sweep alone: {error}", dir.display())
+}
+
+fn heard_by(
+    root: PathBuf,
+    wanted: impl Fn(&Path) -> bool + Send + Sync + 'static,
     changed: SyncSender<()>,
     invalid: Arc<AtomicBool>,
-) -> notify::Result<RecommendedWatcher> {
-    let root = dir.to_owned();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+) -> impl Fn(&notify::Result<Event>) + Send + Sync + 'static {
+    move |event| {
         match event {
             Ok(event) if event.need_rescan() => invalid.store(true, Ordering::Release),
             Ok(event) if event.kind.is_access() => return,
@@ -325,9 +325,7 @@ fn watcher(
             }
         }
         wake(&changed);
-    })?;
-    watcher.watch(dir, mode)?;
-    Ok(watcher)
+    }
 }
 
 fn wake(changed: &SyncSender<()>) {
@@ -516,7 +514,7 @@ const fn same_bytes(left: &[u8], right: &[u8]) -> bool {
 }
 
 pub struct FolderWatch {
-    _watcher: RecommendedWatcher,
+    placing: Option<Placing>,
     _sender: tokio_watch::Sender<u64>,
     events: tokio_watch::Receiver<u64>,
 }
@@ -525,48 +523,44 @@ pub struct FolderMark<'a>(&'a mut tokio_watch::Receiver<u64>);
 
 impl FolderWatch {
     #[must_use]
-    pub fn on(folder: &Path, names: FolderNames) -> Option<FolderWatch> {
+    pub fn on(folder: &Path, names: FolderNames) -> FolderWatch {
         let (changed, events) = tokio_watch::channel(0_u64);
-        let notify = changed.clone();
-        let handler = move |event: notify::Result<Event>| {
-            if folder_event(&event, names) {
-                notify.send_modify(|generation| {
+        let generations = changed.clone();
+        let hears = move |event: &notify::Result<Event>| {
+            if folder_event(event, names) {
+                generations.send_modify(|generation| {
                     *generation = generation.wrapping_add(1);
                 });
             }
         };
-        let config = notify::Config::default().with_follow_symlinks(false);
-        let watcher = match RecommendedWatcher::new(handler, config) {
-            Ok(mut watcher) => match watcher.watch(folder, RecursiveMode::NonRecursive) {
-                Ok(()) => watcher,
-                Err(error) => {
-                    log::say(&format!(
-                        "{} is polled on fallback alone: {error}",
-                        folder.display()
-                    ));
-                    return None;
-                }
-            },
-            Err(error) => {
-                log::say(&format!(
-                    "{} is polled on fallback alone: {error}",
-                    folder.display()
-                ));
-                return None;
-            }
-        };
-        Some(FolderWatch {
-            _watcher: watcher,
+        let at = folder.to_owned();
+        let placing = shared()
+            .and_then(|shared| {
+                shared.watch(BTreeSet::from([folder.to_owned()]), hears, move |placed| {
+                    if let Placed::Refused(error) = placed {
+                        log::say(&polled_alone(&at, error));
+                    }
+                })
+            })
+            .inspect_err(|error| log::say(&polled_alone(folder, error)))
+            .ok();
+        FolderWatch {
+            placing,
             _sender: changed,
             events,
-        })
+        }
     }
 
     #[must_use]
-    pub fn mark(&mut self) -> FolderMark<'_> {
+    pub fn mark(&mut self) -> Option<FolderMark<'_>> {
         self.events.mark_unchanged();
-        FolderMark(&mut self.events)
+        let placing = self.placing.as_ref()?;
+        matches!(placing.placed(), Placed::Stands(_)).then_some(FolderMark(&mut self.events))
     }
+}
+
+fn polled_alone(folder: &Path, error: &dyn fmt::Display) -> String {
+    format!("{} is polled on fallback alone: {error}", folder.display())
 }
 
 impl FolderMark<'_> {
@@ -627,6 +621,12 @@ pub(crate) fn told_folder(within: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn told_so_far(within: &Path) {
+    let marker = told_folder(within);
+    fs::remove_dir(marker).unwrap();
+}
+
+#[cfg(test)]
 pub(crate) fn make_again(folder: &Path) {
     fs::remove_dir(folder).unwrap();
     fs::create_dir(folder).unwrap();
@@ -655,6 +655,10 @@ mod tests {
         assert!(!repairs.defer(now + crate::SWEEP));
     }
 
+    fn stands(watch: &mut TargetWatch, changed: &SyncSender<()>) {
+        eventually("the watch stands", || watch.sync(changed).then_some(()));
+    }
+
     #[test]
     fn a_linked_settings_file_needs_sweeps_until_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -665,10 +669,18 @@ mod tests {
             dir: dir.path().to_owned(),
             names: &["settings.json"],
         });
+        eventually(
+            "the watch is placed, though a link is covered by none",
+            || {
+                assert!(!watch.sync(&changed));
+                let attached = watch.attached.as_ref()?;
+                matches!(attached.placing.placed(), Placed::Stands(_)).then_some(())
+            },
+        );
         assert!(!watch.sync(&changed));
         fs::remove_file(&file).unwrap();
         fs::write(&file, "{}").unwrap();
-        assert!(watch.sync(&changed));
+        stands(&mut watch, &changed);
     }
 
     #[test]
@@ -702,7 +714,6 @@ mod tests {
         let path = dir.path().to_owned();
         let read = move || fs::read_dir(&path).unwrap().count();
         let made = dir.path().join("made");
-        let written = made.clone();
         let (found, heard) = mpsc::sync_channel(4);
         let tell = move |count| {
             if count == 0 {
@@ -721,12 +732,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lune_waits::heard("the first read", &heard), 0);
-        let count = eventually_told(
-            "the read before the sweep",
-            || fs::write(&written, "").unwrap(),
-            || heard.try_recv().ok(),
-        );
-        assert_eq!(count, 1);
+        assert_eq!(lune_waits::heard("the read as the watch stands", &heard), 1);
     }
 
     #[test]
@@ -798,8 +804,10 @@ mod tests {
     fn a_folder_watch_wakes_on_a_marked_socket_creation() {
         let scratch = tempfile::tempdir().unwrap();
         let names = FolderNames::try_new("luned.sock", "luned.lock").unwrap();
-        let mut watch = FolderWatch::on(scratch.path(), names).expect("scratch folder is watched");
-        let mut changed = std::pin::pin!(watch.mark().changed());
+        let mut watch = FolderWatch::on(scratch.path(), names);
+        eventually("the scratch folder is watched", || watch.mark().map(drop));
+        let mark = watch.mark().expect("a folder watched stays so");
+        let mut changed = std::pin::pin!(mark.changed());
         let socket = scratch.path().join("luned.sock");
         fs::write(&socket, "").unwrap();
         let mut waiting = Context::from_waker(Waker::noop());
@@ -811,7 +819,12 @@ mod tests {
             },
             || changed.as_mut().poll(&mut waiting).is_ready().then_some(()),
         );
-        assert!(FolderWatch::on(&scratch.path().join("missing"), names).is_none());
+        let mut missing = FolderWatch::on(&scratch.path().join("missing"), names);
+        eventually("a missing folder is refused", || {
+            let placing = missing.placing.as_ref().unwrap();
+            matches!(placing.placed(), Placed::Refused(_)).then_some(())
+        });
+        assert!(missing.mark().is_none());
     }
 
     #[test]
@@ -864,10 +877,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(lune_waits::heard("initial read", &heard), (0, Some(pid)));
+        goes_quiet("the watch stands", || heard.try_recv().ok());
+        let read_as_it_stood = reads.load(Ordering::SeqCst);
         never("active watcher stays idle across sweep intervals", || {
             heard.try_recv().ok()
         });
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), read_as_it_stood);
 
         let write = || fs::write(dir.join("written"), "").unwrap();
         write();
@@ -893,16 +908,16 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let (changed, heard) = mpsc::sync_channel(1);
         let mut watch = TargetWatch::new(Target::Directory(dir.clone()));
-        assert!(watch.sync(&changed));
+        stands(&mut watch, &changed);
         fs::rename(&dir, root.path().join("old")).unwrap();
         assert!(!watch.sync(&changed));
         assert!(watch.attached.is_none());
 
         fs::create_dir(&dir).unwrap();
-        assert!(watch.sync(&changed));
+        stands(&mut watch, &changed);
         fs::rename(&dir, root.path().join("second")).unwrap();
         fs::create_dir(&dir).unwrap();
-        assert!(watch.sync(&changed));
+        stands(&mut watch, &changed);
         let anchor = &watch.attached.as_ref().unwrap().anchor;
         assert_eq!(anchor.inode, dir.metadata().unwrap().ino());
         settle(&heard);
@@ -990,19 +1005,23 @@ mod tests {
     fn pending_work_sweeps_until_it_clears() {
         use std::sync::atomic::AtomicUsize;
 
+        const SWEPT: usize = 10;
+
         let root = tempfile::tempdir().unwrap();
         let dir = told_folder(root.path());
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reads_in = Arc::clone(&reads);
+        let pending = Arc::new(AtomicBool::new(false));
+        let pending_in = Arc::clone(&pending);
+        let reads = AtomicUsize::new(0);
         let read = move || {
-            let count = reads_in.fetch_add(1, Ordering::SeqCst) + 1;
-            (count, count < 3)
+            let pending = pending_in.load(Ordering::SeqCst);
+            let count = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            ((count, pending), pending)
         };
         let (found, heard) = mpsc::sync_channel(4);
-        let tell = move |count| found.send(count).is_ok();
+        let tell = move |read| found.send(read).is_ok();
         watch_ending(
             "test-retry",
-            Target::Directory(dir),
+            Target::Directory(dir.clone()),
             None,
             WATCHED_ALONE,
             read,
@@ -1010,13 +1029,29 @@ mod tests {
             tell,
         )
         .unwrap();
+        goes_quiet(
+            "with nothing pending it rests once its watch stands",
+            || heard.try_recv().ok(),
+        );
 
-        assert_eq!(lune_waits::heard("initial pending read", &heard), 1);
-        assert_eq!(lune_waits::heard("first retry sweep", &heard), 2);
-        assert_eq!(lune_waits::heard("final retry sweep", &heard), 3);
+        pending.store(true, Ordering::SeqCst);
+        let change = || fs::write(dir.join("change"), "made").unwrap();
+        change();
+        let first = eventually_told("a change is read with work pending", change, || {
+            heard
+                .try_iter()
+                .find_map(|(count, pending)| pending.then_some(count))
+        });
+        let () = lune_waits::Patience::begun().heard_first(
+            "pending work is read again on every sweep",
+            &heard,
+            |(count, pending)| (pending && count >= first + SWEPT).then_some(()),
+        );
 
-        never("stops sweeping once retry clears", || heard.try_recv().ok());
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        pending.store(false, Ordering::SeqCst);
+        goes_quiet("it stops sweeping once nothing is pending", || {
+            heard.try_recv().ok()
+        });
     }
 
     #[test]

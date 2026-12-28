@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -5,13 +6,13 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::projects::{Ask, Change, CloneTarget, Dir, ShipAt};
 use lune_protocol::github::{IssuePage, IssueState};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::Event;
 use tokio::sync::watch as tokio_watch;
 
 use super::super::config::{self, CachedConfig};
@@ -20,14 +21,17 @@ use super::{
     night, open, origin, read, tz,
 };
 use crate::stamp::FileStamp;
+use crate::watch::{Placed, Placing};
 use crate::{core, flows, git, github, journal, layouts, links, log, projects};
 
 const POLL: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_mins(1);
 const MIN_WAIT: Duration = Duration::from_secs(1);
 const WINDOW_WAIT_MAX: Duration = Duration::from_mins(15);
+const PLACED_WITHIN: Duration = Duration::from_secs(1);
 
 const _: () = assert!(MIN_WAIT.as_secs() > 0);
+const _: () = assert!(PLACED_WITHIN.as_millis() < crate::watch::RECONCILE.as_millis());
 const _: () = assert!(POLL.as_secs() >= MIN_WAIT.as_secs());
 const _: () = assert!(RETRY.as_secs() >= POLL.as_secs());
 const _: () = assert!(WINDOW_WAIT_MAX.as_secs() >= RETRY.as_secs());
@@ -146,7 +150,8 @@ struct DirWatch {
     target: OsString,
     identity: DirIdentity,
     invalid: Arc<AtomicBool>,
-    _watcher: RecommendedWatcher,
+    placing: Placing,
+    told: Receiver<()>,
 }
 
 enum SlotState {
@@ -202,21 +207,36 @@ impl WatchSlot {
         }
         let invalid = Arc::new(AtomicBool::new(false));
         match attach_dir_watch(dir, target, self.changed.clone(), Arc::clone(&invalid)) {
-            Ok(watcher) => {
+            Ok((placing, told)) => {
                 self.state = SlotState::Watching(DirWatch {
                     dir: dir.to_path_buf(),
                     target: target.to_os_string(),
                     identity,
                     invalid,
-                    _watcher: watcher,
+                    placing,
+                    told,
                 });
-            }
-            Err(error) if crate::watch::missing(&error) => {
-                self.state = SlotState::Absent;
             }
             Err(error) => {
                 self.record_failure(dir, error.to_string());
             }
+        }
+    }
+
+    fn wait_until_placed(&mut self, deadline: Instant) {
+        let SlotState::Watching(watch) = &self.state else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = watch.told.recv_timeout(left);
+        let Placed::Refused(error) = watch.placing.placed() else {
+            return;
+        };
+        if crate::watch::missing(error) {
+            self.state = SlotState::Absent;
+        } else {
+            let (dir, message) = (watch.dir.clone(), error.to_string());
+            self.record_failure(&dir, message);
         }
     }
 
@@ -255,10 +275,18 @@ impl QueueWatches {
         }
     }
 
-    fn sync(&mut self, queue_dir: Option<&Path>, config_path: Option<&Path>) {
+    fn sync(
+        &mut self,
+        queue_dir: Option<&Path>,
+        config_path: Option<&Path>,
+        placed_within: Duration,
+    ) {
         self.queue
             .sync(queue_dir.map(|dir| (dir, OsStr::new(FILE))));
         self.config.sync(config_path.and_then(watch_target));
+        let deadline = Instant::now() + placed_within;
+        self.queue.wait_until_placed(deadline);
+        self.config.wait_until_placed(deadline);
     }
 
     fn mark_unchanged(&mut self) {
@@ -364,14 +392,15 @@ fn attach_dir_watch(
     target: &OsStr,
     changed: tokio_watch::Sender<u64>,
     invalid: Arc<AtomicBool>,
-) -> notify::Result<RecommendedWatcher> {
+) -> io::Result<(Placing, Receiver<()>)> {
     assert!(!dir.as_os_str().is_empty());
     assert!(!target.is_empty());
     let root = dir.to_path_buf();
     let canonical = fs::canonicalize(dir).unwrap_or_else(|_| root.clone());
     let target_name = target.to_os_string();
-    let handler = move |event: notify::Result<Event>| match classify_event(
-        &event,
+    let read_again = changed.clone();
+    let hears = move |event: &notify::Result<Event>| match classify_event(
+        event,
         &root,
         &canonical,
         &target_name,
@@ -383,7 +412,7 @@ fn attach_dir_watch(
             });
         }
         EventAction::Invalidate => {
-            if let Err(error) = &event {
+            if let Err(error) = event {
                 log::say(&format!("Talk queue watch on {}: {error}", root.display()));
             }
             invalid.store(true, Ordering::Release);
@@ -392,10 +421,16 @@ fn attach_dir_watch(
             });
         }
     };
-    let config = notify::Config::default().with_follow_symlinks(false);
-    let mut watcher = RecommendedWatcher::new(handler, config)?;
-    watcher.watch(dir, RecursiveMode::NonRecursive)?;
-    Ok(watcher)
+    let (tell, told) = sync_channel(1);
+    let placed = move |_: Placed<'_>| {
+        read_again.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+        let _ = tell.try_send(());
+    };
+    let folders = BTreeSet::from([dir.to_path_buf()]);
+    let placing = crate::watch::shared()?.watch(folders, hears, placed)?;
+    Ok((placing, told))
 }
 
 #[must_use]
@@ -436,6 +471,7 @@ struct FollowHooks {
     now: NowFn,
     read_orders: ReadOrdersFn,
     fallback: Duration,
+    placed_within: Duration,
 }
 
 impl FollowHooks {
@@ -446,6 +482,7 @@ impl FollowHooks {
             now: Arc::new(now),
             read_orders: Arc::new(read),
             fallback: crate::watch::RECONCILE,
+            placed_within: PLACED_WITHIN,
         }
     }
 }
@@ -494,7 +531,7 @@ async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHook
             let queue_root = (hooks_step.queue_root)();
             let config_path = (hooks_step.config_path)();
             let queue_dir = queue_root.as_ref().ok().map(PathBuf::as_path);
-            watches.sync(queue_dir, config_path.as_deref());
+            watches.sync(queue_dir, config_path.as_deref(), hooks_step.placed_within);
             watches.mark_unchanged();
             let outcome = follow_step(
                 &worker,
@@ -1170,6 +1207,18 @@ mod tests {
         "a queue is read again well before a wait runs out, or not at all in a test"
     );
 
+    async fn told_so_far(within: &Path) {
+        let within = within.to_path_buf();
+        let (told, heard) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            crate::watch::told_so_far(&within);
+            told.send(()).unwrap();
+        });
+        let () = lune_waits::awaited("the writes so far are told of", heard)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn queue_cache_skips_redundant_reads_and_recovers_after_errors() {
         let root = tempfile::tempdir().unwrap();
@@ -1276,6 +1325,7 @@ mod tests {
                 read(dir)
             }),
             fallback: UNTOLD,
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1320,6 +1370,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_queue_is_read_before_its_watch_stands_and_again_once_it_does() {
+        let root = tempfile::tempdir().unwrap();
+        let queue_dir = root.path().to_path_buf();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let steps_hook = Arc::clone(&steps);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || {
+                steps_hook.fetch_add(1, Ordering::AcqRel);
+                Ok(queue_dir.clone())
+            }),
+            config_path: Arc::new(|| None),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(|dir| {
+                let orders = read(dir)?;
+                if orders.is_empty() {
+                    edit(dir, |orders| {
+                        orders.push(order(1, State::Queued));
+                        Ok(())
+                    })?;
+                }
+                Ok(orders)
+            }),
+            fallback: UNTOLD,
+            placed_within: Duration::ZERO,
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("the order added after the read is seen", async || {
+            pending.load(Ordering::Acquire).then_some(())
+        })
+        .await;
+        assert!(steps.load(Ordering::Acquire) >= 2);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn daytime_wait_caches_orders_and_wakes_on_config_update() {
         let root = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
@@ -1338,6 +1425,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
+        told_so_far(root.path()).await;
 
         let queue_dir = root.path().to_path_buf();
         let config_path_hook = config_file.clone();
@@ -1358,6 +1447,7 @@ mod tests {
                 read(dir)
             }),
             fallback: UNTOLD,
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1419,6 +1509,7 @@ mod tests {
                 read(dir)
             }),
             fallback: UNTOLD,
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1517,6 +1608,8 @@ mod tests {
         })
         .unwrap();
 
+        told_so_far(root.path()).await;
+
         let queue_dir = root.path().to_path_buf();
         let config_hook = config_file.clone();
         let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1536,6 +1629,7 @@ mod tests {
                 read(dir)
             }),
             fallback: UNTOLD,
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1605,6 +1699,7 @@ mod tests {
                 read(dir)
             }),
             fallback: Duration::from_millis(50),
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1674,6 +1769,7 @@ mod tests {
             now: Arc::new(|| local_at(12, 0, 0)),
             read_orders: Arc::new(read),
             fallback: Duration::from_millis(50),
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1701,6 +1797,8 @@ mod tests {
         .unwrap();
         fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).unwrap();
 
+        told_so_far(root.path()).await;
+
         let queue_dir = root.path().to_path_buf();
         let config_hook = config_file.clone();
         let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1715,6 +1813,7 @@ mod tests {
             now: Arc::new(|| local_at(12, 0, 0)),
             read_orders: Arc::new(read),
             fallback: UNTOLD,
+            placed_within: lune_waits::PATIENCE,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 

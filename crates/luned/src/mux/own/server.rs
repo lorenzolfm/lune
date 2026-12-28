@@ -772,7 +772,7 @@ async fn stop(incompatible: &Incompatible) -> Result<(), Failure> {
     let folder_watch = || {
         socket
             .parent()
-            .and_then(|folder| FolderWatch::on(folder, FOLDER_NAMES))
+            .map(|folder| FolderWatch::on(folder, FOLDER_NAMES))
     };
     let mut wait = match watch_exit(pid) {
         WatchedExit::Watching(exit) => match exit.signal(Signal::TERM) {
@@ -808,7 +808,7 @@ async fn stop(incompatible: &Incompatible) -> Result<(), Failure> {
             other => other,
         };
         let mark = match &mut wait {
-            StopWait::Folder(folder_watch) => Some(folder_watch.mark()),
+            StopWait::Folder(folder_watch) => folder_watch.mark(),
             StopWait::Exit(_) | StopWait::Poll => None,
         };
         let check_until = deadline.max(Instant::now() + CONNECT);
@@ -2011,7 +2011,7 @@ fn started(deadline: Instant) -> Result<Server, Failure> {
     tasks::shared().block_on(async move {
         for _ in 0..START_SPAWNS_MAX {
             let (mut started, child_watch) = Started::spawned(&folder)?;
-            match listened(&mut started, child_watch, &folder, watch.as_mut(), deadline).await {
+            match listened(&mut started, child_watch, &folder, &mut watch, deadline).await {
                 Ok(Some(server)) => {
                     started.reaped();
                     return Ok(server);
@@ -2021,7 +2021,7 @@ fn started(deadline: Instant) -> Result<Server, Failure> {
             }
             let again = (Instant::now() + AGAIN).min(deadline);
             for _ in 0..START_WAITS_MAX {
-                let mark = watch.as_mut().map(FolderWatch::mark);
+                let mark = watch.mark();
                 if let Some(server) = Server::matched_or_stopped().await? {
                     return Ok(server);
                 }
@@ -2072,7 +2072,7 @@ async fn listened(
     started: &mut Started,
     child_watch: ChildWatch,
     folder: &Path,
-    mut watch: Option<&mut FolderWatch>,
+    watch: &mut FolderWatch,
     deadline: Instant,
 ) -> Result<Option<Server>, Failure> {
     let socket = folder.join(SOCKET);
@@ -2087,7 +2087,7 @@ async fn listened(
     };
     let mut bind_retries = 0_u8;
     for _ in 0..LISTEN_CHECKS_MAX {
-        let mark = watch.as_deref_mut().map(FolderWatch::mark);
+        let mark = watch.mark();
         match reached_here().await? {
             Reached::Matched(matched) => return Ok(Some(Server::matched(matched))),
             Reached::Unreached => {}

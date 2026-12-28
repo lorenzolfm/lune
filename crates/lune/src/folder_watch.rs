@@ -3,7 +3,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -132,7 +132,7 @@ fn rest_after(took: Duration) -> Duration {
 }
 
 pub struct Watch {
-    _held: Option<Box<dyn Send>>,
+    _held: Option<SyncSender<Infallible>>,
 }
 
 impl Watch {
@@ -159,32 +159,31 @@ impl Watch {
     ) -> notify::Result<Watch> {
         assert_ne!(dirs.len(), 0, "a watch is on some folder");
         assert!(watched_poll.is_none_or(|rest| !rest.is_zero()));
+        for dir in dirs {
+            fs::read_dir(dir)
+                .map_err(|error| notify::Error::io(error).add_path(dir.to_path_buf()))?;
+        }
         let dirs: Vec<PathBuf> = dirs.iter().map(|&dir| dir.to_owned()).collect();
         let named = dirs
             .iter()
             .map(|dir| dir.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let mut watcher = match arm(&dirs) {
-            Ok(watcher) if watched_poll.is_none() => {
-                return Ok(Watch {
-                    _held: Some(Box::new(watcher)),
-                });
-            }
-            Ok(watcher) => Some(watcher),
-            Err(refused) if dirs.iter().any(|dir| fs::read_dir(dir).is_err()) => {
-                return Err(refused);
-            }
-            Err(refused) => {
-                log::say(&format!("{named}: polled, as no watch starts: {refused}"));
-                None
-            }
-        };
         let mut poll = Poll::begun(paths(&dirs), &wanted);
         let (held, dropped) = mpsc::sync_channel::<Infallible>(0);
         thread::Builder::new()
             .name("folder-poll".to_owned())
             .spawn(move || {
+                let mut watcher = match arm(&dirs) {
+                    Ok(armed) => Some(armed),
+                    Err(refused) => {
+                        log::say(&format!("{named}: polled, as no watch starts: {refused}"));
+                        None
+                    }
+                };
+                if poll.changed(Instant::now(), paths(&dirs), &wanted) {
+                    changed();
+                }
                 loop {
                     let rest = match (&watcher, watched_poll) {
                         (None, _) => poll.rest(),
@@ -211,9 +210,7 @@ impl Watch {
                 }
             })
             .map_err(notify::Error::io)?;
-        Ok(Watch {
-            _held: Some(Box::new(held)),
-        })
+        Ok(Watch { _held: Some(held) })
     }
 }
 
@@ -324,6 +321,26 @@ mod tests {
         eventually("a dropped watch lets its thread go", || {
             (Arc::strong_count(&held) == 1).then_some(())
         });
+    }
+
+    #[test]
+    fn a_watch_that_takes_its_time_holds_up_nobody_and_misses_no_change() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let (place, placed) = mpsc::channel::<()>();
+        let arm = move |dirs: &[PathBuf]| {
+            let () = heard("the system places the watch", &placed);
+            native(dirs, drop)
+        };
+        let (told, polled) = mpsc::channel();
+        let changed = move || {
+            let _ = told.send(());
+        };
+        let _watch = Watch::armed_by(arm, &[dir], None, all, changed).unwrap();
+        fs::write(dir.join("file"), "").unwrap();
+        assert!(polled.try_recv().is_err());
+        place.send(()).unwrap();
+        let () = heard("a file made before the watch stood", &polled);
     }
 
     #[test]

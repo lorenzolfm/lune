@@ -427,7 +427,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
     let mut watch = FolderWatch::on(folder.path(), FOLDER_NAMES);
     let mut initial = Some(first);
     for _ in 0..REACH_ATTEMPTS_MAX {
-        let mark = watch.as_mut().map(FolderWatch::mark);
+        let mark = watch.mark();
         let (why, recheck, from_initial) = match initial.take() {
             Some((why, recheck)) => (why, recheck, true),
             None => match probe(&folder, &socket, &mut stopped, &mut doubted, &starting).await {
