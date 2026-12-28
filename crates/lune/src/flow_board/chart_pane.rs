@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use super::Reveals;
 use super::chart::{Held, NodeKey, Path};
 use super::model::{At, Board, Card};
-use super::render::{self, Lit, put};
+use super::render::{self, Lit, MoreBanners, put};
 use super::view::{self, Asked, Layouts, Placed, Spot, View};
 use crate::cursor::{self, CursorPlacement};
 use crate::moonlight;
@@ -34,6 +34,7 @@ struct Laid {
     window: Range<usize>,
     layers: usize,
     hidden: [Option<Rect>; 2],
+    more: MoreBanners,
 }
 
 impl Laid {
@@ -364,6 +365,13 @@ impl ChartPane {
         if !self.laid.body.contains(at) {
             return Pressed::Nothing;
         }
+        if let Some(by) = self.laid.more.scroll_step_at(at, self.laid.body.height) {
+            return if self.scroll(by) {
+                Pressed::Scrolled
+            } else {
+                Pressed::Nothing
+            };
+        }
         let row = self.top + usize::from(at.y - self.laid.body.y);
         let x = at.x - self.laid.body.x;
         let on = self.laid.placed.iter().find(|it| {
@@ -419,7 +427,7 @@ impl ChartPane {
                 self.top = revealing(rows, self.top, room, view.rows);
             }
         }
-        draw_body(
+        let more = draw_body(
             buffer,
             body,
             &view,
@@ -446,6 +454,7 @@ impl ChartPane {
             window: view.window.clone(),
             layers: layers.unwrap_or(0),
             hidden: hidden.unwrap_or_default().map(|at| at.map(local)),
+            more: more.translated(area),
             placed: view.placed,
         };
         let row = rows?
@@ -564,7 +573,13 @@ impl Drawn<'_> {
     }
 }
 
-fn draw_body(buffer: &mut Buffer, body: Rect, view: &View, top: usize, drawn: &Drawn<'_>) {
+fn draw_body(
+    buffer: &mut Buffer,
+    body: Rect,
+    view: &View,
+    top: usize,
+    drawn: &Drawn<'_>,
+) -> MoreBanners {
     let shown = top..top + usize::from(body.height);
     let y_of = |row: usize| {
         let row = row.checked_sub(top).filter(|_| shown.contains(&row))?;
@@ -637,7 +652,7 @@ fn draw_body(buffer: &mut Buffer, body: Rect, view: &View, top: usize, drawn: &D
     } else {
         0
     };
-    render::draw_more(buffer, body, above, below);
+    render::draw_more(buffer, body, above, below)
 }
 
 pub const OWN: &str = "On their own";

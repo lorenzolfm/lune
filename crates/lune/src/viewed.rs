@@ -4925,7 +4925,14 @@ impl Viewed {
             };
         }
         if self.layout.showing_board() {
-            if let Some(view) = self.layout.closes(key, input, shortcuts) {
+            let capturing = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.boards.get(&view))
+                .is_some_and(BoardPane::is_capturing_keys);
+            if capturing {
+                self.layout.disarm_close();
+            } else if let Some(view) = self.layout.closes(key, input, shortcuts) {
                 self.ask_focus(FocusAsked::Close(view));
                 return (plain, ReviewAction::None);
             }
@@ -11306,5 +11313,179 @@ diff --git a/src/lib.rs b/src/lib.rs
             VisualKeyed::Changed
         ));
         assert!(viewed.scrollback_context().is_none());
+    }
+
+    #[test]
+    fn d_twice_does_not_close_board_pane_while_capturing_keys() {
+        use lune_domain::agent::Harness;
+        use lune_domain::flows::{
+            DependencySummary, FlowLabel, FlowPlace, FlowStageKind, FlowStatus, FlowTitle,
+        };
+        use lune_domain::projects::Dir;
+        use show_response::laid::Shown as Said;
+        use std::num::NonZeroU32;
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let served = dir.path().join("served");
+        luned::folder::make(&served).unwrap();
+        let (events, _inbox) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(80).unwrap(), NonZeroU16::new(24).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let (mut viewed, shown) = Viewed::start(
+            1,
+            RuntimeFolder::new(served),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            &events,
+        );
+        shown.unwrap();
+
+        let mut board_view = view(11, (0, 0, 80, 24), None);
+        board_view.found = Some(show_response::view::Found::Board(()));
+        let laid = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 80,
+                rows: 24,
+            }),
+            views: vec![board_view],
+            shown: Some(Said::Tiled(11)),
+            version: None,
+            owns_size: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(viewed.layout.laid_out(laid), LaidOut::Shown);
+
+        let dep = |id: u64| DependencySummary {
+            target: format!("#{id}"),
+            worktree: Some(worktree(id)),
+            pull: None,
+        };
+        let flow = |id: u64, title: &str, status: FlowStatus, place: Option<FlowPlace>| {
+            let at = crate::sidebar::WorktreePlace {
+                project: crate::sidebar::ProjectRow::new("lune", 1),
+                worktree: worktree(id),
+            };
+            crate::sections::FlowEntry {
+                harness: Some(Harness::ClaudeCode),
+                harness_next: None,
+                on: Machine::Local,
+                machine: None,
+                go: crate::sidebar::Place::Worktree(at.clone()),
+                at,
+                project: "lune".to_owned(),
+                name: format!("issue-{id}"),
+                title: Some(FlowTitle::folded(title).unwrap()),
+                step: "1/4".to_owned(),
+                stage: "implement".to_owned(),
+                badge: "1/4 implement".to_owned(),
+                detail: None,
+                limit_resets_at: None,
+                status,
+                landing: false,
+                since: None,
+                up_next: place.as_ref().and_then(|p| match p {
+                    FlowPlace::Start(n) => Some(*n),
+                    FlowPlace::Landing(_) => None,
+                }),
+                order_of: None,
+                start_after: None,
+                land_after: None,
+                waited_on_by: 0,
+                folder: Dir::parse(&format!("/w/issue-{id}")).unwrap(),
+                stage_kind: Some(FlowStageKind::Implement),
+                reviews: false,
+                place,
+                label: Some(FlowLabel::parse("label", &format!("#{id}")).unwrap()),
+                land_hold: crate::sections::LandHoldEdit::Free,
+                pull_request: None,
+                verdict: "1/4 implement".to_owned(),
+                notes: Vec::new(),
+            }
+        };
+        let waiter = crate::sections::FlowEntry {
+            start_after: Some(dep(2)),
+            land_after: Some(dep(3)),
+            ..flow(
+                1,
+                "dual waiter",
+                FlowStatus::Queued,
+                Some(FlowPlace::Start(NonZeroU32::new(1).unwrap())),
+            )
+        };
+        let flows = [
+            waiter,
+            flow(2, "first target", FlowStatus::Running, None),
+            flow(3, "second target", FlowStatus::Running, None),
+        ];
+        let board = flow_board::Board::of(&flow_board::Source {
+            flows: flows.iter().collect(),
+            orders: Vec::new(),
+            landed: Vec::new(),
+            project: None,
+            this: "desk",
+            many_machines: false,
+            day_from: SystemTime::UNIX_EPOCH,
+            wall: SystemTime::UNIX_EPOCH,
+        });
+        viewed.show_flow_board(&Arc::new(board), None, SpinnerFrame::REST);
+
+        let view_id = ViewId::of(11).unwrap();
+        let typed = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let d = typed(KeyCode::Char(CLOSE));
+
+        assert!(viewed.showing_board());
+        let _ = viewed.key(
+            &typed(KeyCode::Char('a')),
+            1,
+            false,
+            SingleKeyShortcuts::Enabled,
+        );
+        assert!(viewed.layout.boards[&view_id].is_capturing_keys());
+        let _ = viewed.key(&d, 2, false, SingleKeyShortcuts::Enabled);
+        let _ = viewed.key(&d, 3, false, SingleKeyShortcuts::Enabled);
+        assert!(viewed.showing_board());
+        assert_eq!(viewed.layout.focused_kind(), FocusedKind::Board);
+
+        let _ = viewed.key(&typed(KeyCode::Esc), 4, false, SingleKeyShortcuts::Enabled);
+        assert!(!viewed.layout.boards[&view_id].is_capturing_keys());
+
+        let _ = viewed.key(
+            &typed(KeyCode::Char('x')),
+            5,
+            false,
+            SingleKeyShortcuts::Enabled,
+        );
+        assert!(viewed.layout.boards[&view_id].is_capturing_keys());
+        assert!(matches!(
+            viewed.key(&d, 6, false, SingleKeyShortcuts::Enabled),
+            (Heeded::Changed, ReviewAction::None)
+        ));
+        assert!(!viewed.layout.boards[&view_id].is_capturing_keys());
+        assert!(matches!(
+            viewed.key(&d, 7, false, SingleKeyShortcuts::Enabled),
+            (Heeded::Quiet, ReviewAction::None)
+        ));
+        assert!(viewed.showing_board());
+        assert_eq!(viewed.layout.focused_kind(), FocusedKind::Board);
+
+        let _ = viewed.key(
+            &typed(KeyCode::Char('j')),
+            8,
+            false,
+            SingleKeyShortcuts::Enabled,
+        );
+        let _ = viewed.key(&d, 9, false, SingleKeyShortcuts::Enabled);
+        let _ = viewed.key(&d, 10, false, SingleKeyShortcuts::Enabled);
+        assert!(!viewed.showing_board());
+        assert_eq!(viewed.layout.focused_kind(), FocusedKind::AwaitingTerminal);
     }
 }

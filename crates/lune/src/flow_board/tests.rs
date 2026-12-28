@@ -1584,3 +1584,298 @@ fn a_short_pane_keeps_wait_prompt_action_and_exit_hints() {
     assert!(three_rows.contains("A lands after"), "{three_rows}");
     assert!(three_rows.contains("Esc keep both"), "{three_rows}");
 }
+
+#[test]
+fn clicking_lane_overflow_banners_scrolls_without_selecting_dragging_or_opening() {
+    let now = moment();
+    let mut pane = pane_of(board(&many_building(12)));
+    let buffer = drawn(&mut pane, 200, 14);
+    assert_eq!(selected(&pane), "card 01");
+    assert_eq!(pane.tops[Column::Building.index()], 0);
+
+    let down = spot_of(&buffer, "↓ ");
+    assert_eq!(mouse(&mut pane, DOWN, down, now), BoardAction::Redraw);
+    let after_down = pane.tops[Column::Building.index()];
+    assert!(after_down > 0);
+    assert_eq!(selected(&pane), "card 01");
+    assert!(!pane.is_dragging());
+
+    let buffer = drawn(&mut pane, 200, 14);
+    let down_again = spot_of(&buffer, "↓ ");
+    let second = mouse(&mut pane, DOWN, down_again, soon_after(now));
+    assert_eq!(second, BoardAction::Redraw);
+    assert!(pane.tops[Column::Building.index()] > after_down);
+    assert_eq!(selected(&pane), "card 01");
+    assert!(!pane.is_dragging());
+
+    let buffer = drawn(&mut pane, 200, 14);
+    let up = spot_of(&buffer, "↑ ");
+    let before_up = pane.tops[Column::Building.index()];
+    assert_eq!(mouse(&mut pane, DOWN, up, now), BoardAction::Redraw);
+    assert!(pane.tops[Column::Building.index()] < before_up);
+    assert_eq!(selected(&pane), "card 01");
+    assert!(!pane.is_dragging());
+
+    let short = drawn(&mut pane, 200, 6);
+    if text(&short).contains("↑ ") {
+        let top_before = pane.tops[Column::Building.index()];
+        let top_banner = spot_of(&short, "↑ ");
+        assert_eq!(mouse(&mut pane, DOWN, top_banner, now), BoardAction::Redraw);
+        assert!(pane.tops[Column::Building.index()] < top_before);
+        assert_eq!(selected(&pane), "card 01");
+        assert!(!pane.is_dragging());
+    }
+}
+
+#[test]
+fn clicking_chart_overflow_banners_scrolls_without_selecting_or_opening() {
+    let now = moment();
+    let mut pane = pane_of(board(&many_building(12)));
+    pane.turn_to(super::BoardTab::Dependencies);
+    let buffer = drawn(&mut pane, 60, 10);
+    let picked = selected(&pane).to_owned();
+    let before = text(&buffer);
+
+    let down = spot_of(&buffer, "↓ ");
+    assert_eq!(mouse(&mut pane, DOWN, down, now), BoardAction::Redraw);
+    assert_eq!(selected(&pane), picked);
+
+    let after_first = drawn(&mut pane, 60, 10);
+    assert_ne!(text(&after_first), before);
+    let down_again = spot_of(&after_first, "↓ ");
+    let second = mouse(&mut pane, DOWN, down_again, soon_after(now));
+    assert!(matches!(second, BoardAction::Redraw | BoardAction::None));
+    assert_eq!(selected(&pane), picked);
+
+    let scrolled = drawn(&mut pane, 60, 10);
+    let scrolled_text = text(&scrolled);
+    let up = spot_of(&scrolled, "↑ ");
+    assert_eq!(mouse(&mut pane, DOWN, up, now), BoardAction::Redraw);
+    assert_eq!(selected(&pane), picked);
+    assert_ne!(text(&drawn(&mut pane, 60, 10)), scrolled_text);
+
+    let mut at_top = pane_of(board(&many_building(12)));
+    at_top.turn_to(super::BoardTab::Dependencies);
+    let top_buf = drawn(&mut at_top, 60, 10);
+    let down_pos = spot_of(&top_buf, "↓ ");
+    while mouse(&mut at_top, DOWN, down_pos, now) == BoardAction::Redraw {}
+    assert_eq!(
+        mouse(&mut at_top, DOWN, down_pos, soon_after(now)),
+        BoardAction::None
+    );
+    assert_eq!(selected(&at_top), picked);
+}
+
+#[test]
+fn clicking_dismisses_clear_wait_prompt_without_mutating_previous_flow() {
+    let now = moment();
+    let dep = |id: u64| DependencySummary {
+        target: format!("#{id}"),
+        worktree: Some(wt(id)),
+        pull: None,
+    };
+    let mut flows = many_building(12);
+    flows.push(FlowEntry {
+        start_after: Some(dep(1)),
+        land_after: Some(dep(2)),
+        ..queued(20, "dual waiter", 1)
+    });
+
+    let open_clear = |pane: &mut BoardPane| {
+        let buffer = drawn(pane, 200, 40);
+        let at = spot_of(&buffer, "dual waiter");
+        mouse(pane, DOWN, at, now);
+        mouse(pane, UP, at, now);
+        assert_eq!(selected(pane), "dual waiter");
+        assert_eq!(press(pane, KeyCode::Char('x')), BoardAction::Redraw);
+        assert!(pane.is_capturing_keys());
+    };
+
+    let mut pane = pane_of(board(&flows));
+    open_clear(&mut pane);
+    let other = spot_of(&drawn(&mut pane, 200, 40), "card 01");
+    assert_eq!(mouse(&mut pane, DOWN, other, now), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+    assert_eq!(selected(&pane), "card 01");
+    let follow_up = press(&mut pane, KeyCode::Char('a'));
+    assert!(!matches!(follow_up, BoardAction::Wait(_)), "{follow_up:?}");
+
+    open_clear(&mut pane);
+    let empty = Position::new(195, 35);
+    assert_eq!(mouse(&mut pane, DOWN, empty, now), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+
+    open_clear(&mut pane);
+    let same_tab = spot_of(&drawn(&mut pane, 200, 40), "Board");
+    assert_eq!(mouse(&mut pane, DOWN, same_tab, now), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+
+    open_clear(&mut pane);
+    let other_tab = spot_of(&drawn(&mut pane, 200, 40), "Dependencies");
+    assert_eq!(mouse(&mut pane, DOWN, other_tab, now), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+
+    pane.turn_to(super::BoardTab::Board);
+    open_clear(&mut pane);
+    let banner = spot_of(&drawn(&mut pane, 200, 14), "↓ ");
+    assert_eq!(mouse(&mut pane, DOWN, banner, now), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+
+    let mut chart = pane_of(board(&flows));
+    chart.turn_to(super::BoardTab::Dependencies);
+    open_clear(&mut chart);
+    let other_node = spot_of(&drawn(&mut chart, 200, 40), "card 01");
+    assert_eq!(
+        mouse(&mut chart, DOWN, other_node, now),
+        BoardAction::Redraw
+    );
+    assert!(!chart.is_capturing_keys());
+    assert_eq!(selected(&chart), "card 01");
+    let follow_up = press(&mut chart, KeyCode::Char('A'));
+    assert_eq!(follow_up, BoardAction::Redraw);
+    assert_eq!(press(&mut chart, KeyCode::Esc), BoardAction::Redraw);
+
+    open_clear(&mut chart);
+    assert_eq!(mouse(&mut chart, DOWN, empty, now), BoardAction::Redraw);
+    assert!(!chart.is_capturing_keys());
+
+    open_clear(&mut chart);
+    let chart_banner = spot_of(&drawn(&mut chart, 60, 10), "↓ ");
+    assert_eq!(
+        mouse(&mut chart, DOWN, chart_banner, now),
+        BoardAction::Redraw
+    );
+    assert!(!chart.is_capturing_keys());
+}
+
+#[test]
+fn clicking_and_double_clicking_target_still_work_while_pointing() {
+    let now = moment();
+    let flows = [queued(1, "waits on target", 1), building(2, "goes first")];
+    for tab in [super::BoardTab::Board, super::BoardTab::Dependencies] {
+        let mut pane = pane_of(board(&flows));
+        pane.turn_to(tab);
+        let buffer = drawn(&mut pane, 200, 40);
+        let source = spot_of(&buffer, "waits on target");
+        mouse(&mut pane, DOWN, source, now);
+        mouse(&mut pane, UP, source, now);
+        assert_eq!(press(&mut pane, KeyCode::Char('a')), BoardAction::Redraw);
+        assert!(pane.is_capturing_keys());
+
+        let target = spot_of(&drawn(&mut pane, 200, 40), "goes first");
+        assert_eq!(mouse(&mut pane, DOWN, target, now), BoardAction::Redraw);
+        assert!(pane.is_capturing_keys());
+        assert!(!pane.is_dragging());
+
+        let action = mouse(&mut pane, DOWN, target, soon_after(now));
+        assert!(matches!(action, BoardAction::Wait(_)), "{action:?}");
+        assert!(!pane.is_capturing_keys());
+    }
+}
+
+#[test]
+fn dismissing_clear_wait_prompt_with_noop_key_or_turn_to_redraws_and_clears_capture() {
+    let dep = |id: u64| DependencySummary {
+        target: format!("#{id}"),
+        worktree: Some(wt(id)),
+        pull: None,
+    };
+    let flows = [
+        FlowEntry {
+            start_after: Some(dep(2)),
+            land_after: Some(dep(3)),
+            ..queued(1, "dual waiter", 1)
+        },
+        building(2, "first target"),
+        building(3, "second target"),
+    ];
+    let mut pane = pane_of(board(&flows));
+    assert_eq!(selected(&pane), "dual waiter");
+
+    assert_eq!(press(&mut pane, KeyCode::Char('x')), BoardAction::Redraw);
+    assert!(pane.is_capturing_keys());
+    assert_eq!(press(&mut pane, KeyCode::Char('d')), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+
+    assert_eq!(press(&mut pane, KeyCode::Char('x')), BoardAction::Redraw);
+    assert!(pane.is_capturing_keys());
+    assert_eq!(press(&mut pane, KeyCode::Char('h')), BoardAction::Redraw);
+    assert!(!pane.is_capturing_keys());
+
+    assert_eq!(press(&mut pane, KeyCode::Char('x')), BoardAction::Redraw);
+    assert!(pane.is_capturing_keys());
+    pane.turn_to(super::BoardTab::Dependencies);
+    assert!(!pane.is_capturing_keys());
+
+    pane.turn_to(super::BoardTab::Board);
+    assert_eq!(press(&mut pane, KeyCode::Char('a')), BoardAction::Redraw);
+    assert!(pane.is_capturing_keys());
+    pane.turn_to(super::BoardTab::Dependencies);
+    assert!(pane.is_capturing_keys());
+}
+
+#[test]
+fn intervening_banner_click_or_prompt_key_cancels_double_click() {
+    let now = moment();
+    let second = soon_after(now);
+    let third = soon_after(second);
+
+    let dep = |id: u64| DependencySummary {
+        target: format!("#{id}"),
+        worktree: Some(wt(id)),
+        pull: None,
+    };
+    let mut flows = many_building(12);
+    flows.push(FlowEntry {
+        start_after: Some(dep(1)),
+        land_after: Some(dep(2)),
+        ..queued(20, "dual waiter", 1)
+    });
+
+    for tab in [super::BoardTab::Board, super::BoardTab::Dependencies] {
+        let mut pane = pane_of(board(&flows));
+        pane.turn_to(tab);
+        let buffer = drawn(&mut pane, 200, 40);
+        let waiter = spot_of(&buffer, "dual waiter");
+        assert_eq!(mouse(&mut pane, DOWN, waiter, now), BoardAction::Redraw);
+        let _ = mouse(&mut pane, UP, waiter, now);
+        assert_eq!(press(&mut pane, KeyCode::Char('x')), BoardAction::Redraw);
+        assert!(pane.is_capturing_keys());
+        assert_eq!(mouse(&mut pane, DOWN, waiter, second), BoardAction::Redraw);
+        assert!(!pane.is_capturing_keys());
+    }
+
+    let mut lane = pane_of(board(&many_building(12)));
+    let buffer = drawn(&mut lane, 200, 14);
+    let card = spot_of(&buffer, "card 01");
+    let down = spot_of(&buffer, "↓ ");
+    assert_eq!(mouse(&mut lane, DOWN, card, now), BoardAction::Redraw);
+    let _ = mouse(&mut lane, UP, card, now);
+    assert_eq!(mouse(&mut lane, DOWN, down, second), BoardAction::Redraw);
+    let after_down = drawn(&mut lane, 200, 14);
+    let up = spot_of(&after_down, "↑ ");
+    assert_eq!(mouse(&mut lane, DOWN, up, second), BoardAction::Redraw);
+    let back = drawn(&mut lane, 200, 14);
+    let card_again = spot_of(&back, "card 01");
+    assert_eq!(
+        mouse(&mut lane, DOWN, card_again, third),
+        BoardAction::Redraw
+    );
+
+    let mut chart = pane_of(board(&many_building(12)));
+    chart.turn_to(super::BoardTab::Dependencies);
+    let buffer = drawn(&mut chart, 60, 10);
+    let node = spot_of(&buffer, "card 01");
+    let down = spot_of(&buffer, "↓ ");
+    assert_eq!(mouse(&mut chart, DOWN, node, now), BoardAction::Redraw);
+    assert_eq!(mouse(&mut chart, DOWN, down, second), BoardAction::Redraw);
+    let after_down = drawn(&mut chart, 60, 10);
+    let up = spot_of(&after_down, "↑ ");
+    assert_eq!(mouse(&mut chart, DOWN, up, second), BoardAction::Redraw);
+    let back = drawn(&mut chart, 60, 10);
+    let node_again = spot_of(&back, "card 01");
+    assert_eq!(
+        mouse(&mut chart, DOWN, node_again, third),
+        BoardAction::Redraw
+    );
+}
