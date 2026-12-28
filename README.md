@@ -313,28 +313,35 @@ account and no telemetry.
 
 - **Local processes and sockets**: `lune`, `luned` and `lune-mux` talk over
   local Unix sockets (`luned.sock`, `mux.sock`, `alerts.sock` and `voice.sock`)
-  under `$XDG_RUNTIME_DIR/lune` (or `/tmp/lune-<uid>` / your macOS temp folder).
+  under `$XDG_RUNTIME_DIR/lune` (or `/tmp/lune-<uid>` / your macOS temp folder),
+  which also holds `luned.log`.
 - **Your own SSH bridges**: remote machines added with `lune ssh <destination>`
   connect directly over your own `ssh` (`ssh -T <destination> lune bridge`),
   including remote port forwarding.
-- **Optional Tailscale access for the iPhone app**: `luned` listens on your
-  tailnet address on port `7473` only when running from your home directory,
-  admits only devices that Tailscale identifies as the same user and that you
-  explicitly allowlist in your local `devices` file, and serves only a narrowed
-  subset of RPCs.
-- **Local state and worktrees**: projects, hosts, device allowlists, logs,
-  journal entries (`journal.jsonl`), saved reviews and open needs stay on disk
-  under `$XDG_STATE_HOME/lune` (`~/.local/state/lune` by default), and managed
-  `git clone` worktrees live under `$XDG_DATA_HOME/lune/worktrees`
-  (`~/.local/share/lune/worktrees` by default).
+- **Optional Tailscale access for the iPhone app**: when `tailscaled` is
+  running and `HOME` is your account's own home directory (so isolated runs
+  with an alternate `HOME` stay off the tailnet), `luned` listens on your
+  tailnet address on port `7473`, admits only devices that Tailscale identifies
+  as the same user and that you explicitly allowlist in your local `devices`
+  file, and serves only a narrowed subset of RPCs.
+- **Local state, worktrees and models**: projects, hosts, device allowlists,
+  `lune.log`, journal entries (`journal.jsonl`), saved reviews and open needs
+  stay on disk under `$XDG_STATE_HOME/lune` (`~/.local/state/lune` by default).
+  Managed `git clone` worktrees live under `$XDG_DATA_HOME/lune/worktrees`
+  (`~/.local/share/lune/worktrees` by default), and fetched voice models live
+  under `$XDG_DATA_HOME/lune/models`.
 - **On-device voice**: dictation (`Alt r`) and read-aloud (`Alt u`, `lune say`)
-  run locally through `lune-voice` using speech and TTS models fetched on
-  demand; audio is never sent to a cloud speech API.
+  run locally through `lune-voice` using SHA-256-pinned speech and TTS models
+  downloaded on demand from Hugging Face; audio is never sent to a cloud speech
+  API.
 - **What leaves your machine**: code, diffs and agent transcripts leave your
   machine only when the agent CLIs you choose (`claude`, `pi`, `agy`, `codex`)
   talk directly to their configured AI providers, or when `git`, `gh` (and
   optional `LINEAR_API_KEY` lookups for Linear issue titles) talk directly to
-  your configured hosts.
+  your configured hosts. If you opt in to iPhone push alerts via
+  `[notifications.apns]` in `config.toml`, `luned` sends alert title/body and
+  machine/terminal metadata directly to Apple Push Notification service
+  (`api.push.apple.com`).
 
 See [`docs/architecture.md`](docs/architecture.md) for the full process, socket
 and state-file layout.

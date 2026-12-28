@@ -19,9 +19,10 @@ cd ~/code/my-repo
 lune
 ```
 
-`lune` starts `luned` (the daemon) and `lune-mux` (the multiplexer) in the
-background if they are not already running. You start in **Insert** mode inside
-a terminal of the current worktree, with the sidebar on the left.
+`lune` starts `luned` (the daemon) in the background if it is not already
+running, and `luned` starts `lune-mux` (the multiplexer) to host your
+terminals. You start in **Insert** mode inside a terminal of the current
+worktree, with the sidebar on the left.
 
 Start parallel agents in separate worktrees so they never edit each other's
 files — either from another shell or from inside `lune`:
@@ -43,8 +44,8 @@ Move around without touching the mouse:
   mode.
 - `s` opens flash labels across the sidebar and panes; type a label to focus a
   worktree or pane (hold `Shift` on the label to jump straight into **Insert**).
-- `1`–`5` switch sidebar tabs (**Work**, **Flows**, **Reviews**, **Dashboard**
-  and **Orchestrators**).
+- `1`–`6` switch sidebar tabs (**Work**, **Flows**, **Reviews**, **Dashboard**,
+  **Orchestrators** and **Inbox**).
 - `Esc Esc` (pressed quickly) sends a single `Esc` to the focused agent or
   editor and keeps you in **Insert** mode.
 - `Alt l` locks the current terminal view so every key — including `Esc` — goes
@@ -77,10 +78,11 @@ Useful flags when queueing several ships at once:
   stage of that run.
 - `--hold "wait for design sign-off"` stops the flow before land in a `held`
   state until you release it with `Space s n` (`lune flow advance`).
-- `--land-after '#41'` (or a PR URL / worktree dir) holds land until `#41`
-  merges.
-- `--start-after '#41'` keeps the flow queued with no agent running until `#41`
-  merges, then starts on the updated base branch.
+- `--land-after '#41'` (pull request number, PR URL, or worktree dir) holds
+  land until pull request `#41` merges.
+- `--start-after '#41'` (pull request number, PR URL, or worktree dir) keeps
+  the flow queued with no agent running until pull request `#41` merges, then
+  starts on the updated base branch.
 
 Track and steer running ships:
 
@@ -148,7 +150,7 @@ Common bindings map cleanly:
 | Move between panes and sidebar | `Ctrl w h/j/k/l` or `Ctrl h/j/k/l` |
 | Zoom / unzoom focused pane | `Ctrl w z` (or `Space l z`) |
 | Swap or resize panes | `Ctrl w H/J/K/L`, `Ctrl w >/<`, `Ctrl w +/-` |
-| Scrollback and copy | `Esc` then `h/j/k/l`, `Ctrl u`/`Ctrl d`, `/`, `v`/`V` + `y` |
+| Scrollback and copy | `Esc` then `Ctrl l` (or `Ctrl w l`) to focus the terminal in Normal, then `h/j/k/l`, `Ctrl u`/`Ctrl d`, `/`, `v`/`V` + `y` |
 | Close view, worktree or project | `d d` in the sidebar |
 
 If you prefer no single-key Normal-mode shortcuts, set `single_key_shortcuts =
