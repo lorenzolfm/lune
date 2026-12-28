@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Args as ClapArgs, ValueEnum};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Opens, WorktreeId};
+use lune_domain::projects::{Name, Opens, WorktreeId};
 use lune_domain::rows::{Project, Worktree};
 use lune_protocol::program_resume::escape_for_display;
 use luned::api::{ListQuickCommandsRequest, OpenTerminalRequest, SendInputRequest};
@@ -424,20 +424,17 @@ fn ensure_trusted(
     store.trust(on, config)
 }
 
-pub fn insert_request(
-    command: &QuickCommand,
-    terminal: TerminalKey,
-) -> Result<SendInputRequest, String> {
+pub fn insert_request(text: &str, terminal: TerminalKey) -> Result<SendInputRequest, String> {
     Ok(SendInputRequest {
         on: None,
         terminal: Some(terminal.into()),
-        pressed: term_cli::build_pressed(Some(&command.insert_text()), &[], false)?,
+        pressed: term_cli::build_pressed(Some(text), &[], false)?,
     })
 }
 
 #[must_use]
 pub fn open_request(
-    command: &QuickCommand,
+    label: &Name,
     opens: &Opens,
     place: QuickCommandPlace,
     worktree: WorktreeId,
@@ -452,7 +449,7 @@ pub fn open_request(
             QuickCommandPlace::SplitRight | QuickCommandPlace::SplitDown => beside.map(Into::into),
         },
         opens: Some(opens.to_api()),
-        name: Some(command.label.as_str().to_owned()),
+        name: Some(label.as_str().to_owned()),
         ask: None,
     }
 }
@@ -498,7 +495,7 @@ fn plan_insert_in(
     on: Option<&Destination>,
 ) -> Result<PlannedRun, String> {
     let resolved = term_cli::resolve_terminal(projects, named)?;
-    let mut request = insert_request(command, resolved.key)?;
+    let mut request = insert_request(&command.insert_text(), resolved.key)?;
     request.on = term_cli::on_api(on);
     Ok(PlannedRun::Insert(request))
 }
@@ -529,7 +526,7 @@ fn plan_open_in(
     {
         return Err("the worktree has no view to split".to_owned());
     }
-    let mut request = open_request(command, opened.opens(), place, worktree, beside);
+    let mut request = open_request(&command.label, opened.opens(), place, worktree, beside);
     request.on = term_cli::on_api(on);
     Ok(match opened {
         OpenedCommand::Shell(_) => PlannedRun::OpenShell(request),
@@ -867,7 +864,15 @@ mod tests {
         let opened = opens(&command, None, || Ok(Harness::Pi)).unwrap();
         let worktree = WorktreeId::of(7).unwrap();
         let beside = terminal_key();
-        let request = |place| open_request(&command, opened.opens(), place, worktree, Some(beside));
+        let request = |place| {
+            open_request(
+                &command.label,
+                opened.opens(),
+                place,
+                worktree,
+                Some(beside),
+            )
+        };
         assert_eq!(request(QuickCommandPlace::Tab).beside_terminal, None);
         assert_eq!(
             request(QuickCommandPlace::SplitDown).beside_terminal,

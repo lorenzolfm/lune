@@ -407,14 +407,17 @@ pub struct PromptCommand {
 }
 
 impl PromptCommand {
-    pub fn opens_in(&self, harness: Harness) -> Result<Opens, String> {
+    pub fn prompted_in(&self, harness: Harness) -> Result<Prompted, String> {
         Prompted::of_api(api::Prompted {
             harness: harness.to_api().into(),
             words: self.prompt.as_str().to_owned(),
             launch_options: None,
         })
-        .map(Opens::Agent)
         .map_err(|why| format!("`prompt` cannot start {}: {why}", harness.program()))
+    }
+
+    pub fn opens_in(&self, harness: Harness) -> Result<Opens, String> {
+        self.prompted_in(harness).map(Opens::Agent)
     }
 
     fn opens_everywhere(&self) -> Result<(), String> {
