@@ -87,6 +87,11 @@ impl Mutes {
     }
 
     #[must_use]
+    pub fn is_muted(&self, on: &Machine, within: Within) -> bool {
+        self.scopes.contains(within.scope(on))
+    }
+
+    #[must_use]
     pub fn silencing(&self, on: &Machine, within: Within) -> Option<Within> {
         if self.scopes.is_empty() {
             return None;

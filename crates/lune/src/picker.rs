@@ -15551,6 +15551,54 @@ mod tests {
     }
 
     #[test]
+    fn stateful_toggle_labels_still_match_canonical_queries() {
+        use crate::alerts::MuteState;
+        use crate::notices::Fading;
+
+        let context = Context::of_machine(Machine::Local, Origin::Views)
+            .with_mute_state(MuteState::MutedAndSilenced)
+            .with_reduced_motion(true)
+            .with_toasts_fading(Fading::Never)
+            .with_talk_speaks(true)
+            .with_talk_interrupt(true);
+
+        let cases = [
+            (
+                Action::ToggleMute,
+                "mute notifications",
+                "Unmute machine (silenced)",
+            ),
+            (
+                Action::ToggleMotion,
+                "reduced motion",
+                "Reduced motion (on)",
+            ),
+            (
+                Action::PauseToasts,
+                "pause toasts",
+                "Pause toasts (off in config)",
+            ),
+            (Action::TalkSpeaks, "speak answers", "Speak answers (on)"),
+            (
+                Action::TalkInterrupt,
+                "interrupt reading",
+                "Interrupt reading (on)",
+            ),
+        ];
+
+        for (action, term, expected_title) in cases {
+            assert_eq!(titled(action, &context), expected_title);
+            let finder = Finder::of(term, Typos::None).expect("non-empty search term");
+            let (_, _, hit) = best_action_match(&finder, action, &context)
+                .unwrap_or_else(|| panic!("expected {action:?} to match canonical query {term:?}"));
+            let title = match hit {
+                ActionHit::Name { title, .. } | ActionHit::Keyword { title, .. } => title,
+            };
+            assert_eq!(title, expected_title);
+        }
+    }
+
+    #[test]
     fn typing_rebuilds_only_the_active_list_and_skips_hidden_lists() {
         let make_listing = || {
             let mut listing = works();

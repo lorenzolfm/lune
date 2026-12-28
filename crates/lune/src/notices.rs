@@ -230,6 +230,12 @@ pub enum Fading {
     Paused(ToastScale),
 }
 
+impl Default for Fading {
+    fn default() -> Self {
+        Self::from(ToastTiming::DEFAULT)
+    }
+}
+
 impl From<ToastTiming> for Fading {
     fn from(timing: ToastTiming) -> Self {
         match timing {
@@ -262,6 +268,11 @@ impl Notices {
 
     pub fn set_timing(&mut self, timing: ToastTiming) {
         self.fading = Fading::from(timing);
+    }
+
+    #[must_use]
+    pub fn fading(&self) -> Fading {
+        self.fading
     }
 
     #[must_use]
