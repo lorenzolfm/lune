@@ -79,6 +79,12 @@ function createStyle() {
   return new Proxy({}, {
     get(_, name) {
       if (name === "setProperty") return write;
+      if (name === "removeProperty") return (prop) => {
+        const previous = values.get(prop) ?? "";
+        values.delete(prop);
+        return previous;
+      };
+      if (name === "length") return values.size;
       if (name === "written") return values;
       return values.get(name) ?? "";
     },
@@ -867,23 +873,26 @@ function validateTextSpacing(blocks, document, elements) {
   for (const { prelude, declarations } of blocks) {
     for (const { property, value } of declarations) {
       if (SPACING_PROPERTIES.has(property)) {
-        assert(!/!important\b/i.test(value), "styles.css locks " + property + " with !important in " + prelude);
+        assert(!/!\s*important\b/i.test(value), "styles.css locks " + property + " with !important in " + prelude);
       }
     }
   }
   const headings = elements.filter((element) => /^H[1-6]$/.test(element.tagName) && !isHiddenFromReaders(element));
   assert(headings.length > 0, "expected headings for text spacing check");
   for (const heading of headings) {
-    assert(!/(?:&nbsp;|&#160;|&#x0*a0;|\u00a0)/i.test(heading.textContent),
+    assert(!/(?:&nbsp;|&#0*160;|&#x0*a0;|\u00a0)/i.test(heading.textContent),
       "heading must not contain non-breaking spaces: " + heading.textContent.trim());
   }
   const root = document.documentElement;
+  const header = document.querySelector("header");
   const stages = document.querySelectorAll(".stage");
   const steps = document.querySelector("#steps");
   const caps = document.querySelector("#caps");
   const crop = document.querySelector(".crop");
+  const windowShot = document.querySelector(".window .shot");
+  assert(header, "missing header element for text spacing check");
   assert(stages.length > 0, "missing .stage elements for text spacing check");
-  assert(steps && caps && crop, "missing #steps, #caps, or .crop element for text spacing check");
+  assert(steps && caps && crop && windowShot, "missing #steps, #caps, .crop, or .window .shot element for text spacing check");
 
   try {
     for (const viewport of ALL_VIEWPORTS) {
@@ -893,29 +902,45 @@ function validateTextSpacing(blocks, document, elements) {
         const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
         for (const heading of headings) {
           const whiteSpace = (read(heading, ["white-space"]) ?? "normal").trim().split(/\s+/);
+          const textWrap = (read(heading, ["text-wrap", "text-wrap-mode"]) ?? "wrap").trim().split(/\s+/);
           const overflowWrap = read(heading, ["overflow-wrap", "word-wrap"]) ?? "normal";
-          assert(!whiteSpace.includes("nowrap") && !whiteSpace.includes("pre"),
+          assert(!whiteSpace.includes("nowrap") && !whiteSpace.includes("pre") && !textWrap.includes("nowrap"),
             "heading must allow wrapping at " + mode + ": " + heading.textContent.trim());
           assert(["break-word", "anywhere"].includes(overflowWrap),
             "heading must allow word breaking at " + mode + ": " + heading.textContent.trim());
         }
+        if (!live) {
+          const headerPosition = read(header, ["position"]) ?? "static";
+          assert(!["absolute", "fixed"].includes(headerPosition),
+            "static header must stay in flow at " + mode + ": " + headerPosition);
+        }
         if (live) {
           for (const stage of stages) {
             const height = read(stage, ["height"]);
-            const overflowY = read(stage, ["overflow-y"]) ?? read(stage, ["overflow"]) ?? "visible";
+            const maxHeight = read(stage, ["max-height"]);
+            const rawOverflow = read(stage, ["overflow-y", "overflow-block", "overflow"]) ?? "visible";
+            const overflowY = rawOverflow.trim().split(/\s+/).at(-1);
             assert(height === null || height === "auto",
               ".live .stage must not use a fixed height at " + mode + ": " + height);
+            assert(maxHeight === null || maxHeight === "none",
+              ".live .stage must not cap max-height at " + mode + ": " + maxHeight);
             assert(!["hidden", "clip"].includes(overflowY),
               ".live .stage must not clip vertical overflow at " + mode + ": " + overflowY);
           }
           for (const [label, list] of [["#steps", steps], ["#caps", caps]]) {
             const height = read(list, ["height"]);
+            const maxHeight = read(list, ["max-height"]);
             assert(height === null || height === "auto",
               ".live " + label + " must not use a fixed height at " + mode + ": " + height);
+            assert(maxHeight === null || maxHeight === "none",
+              ".live " + label + " must not cap max-height at " + mode + ": " + maxHeight);
           }
           const cropPosition = read(crop, ["position"]) ?? "static";
           assert(!["absolute", "fixed"].includes(cropPosition),
             ".live .crop must not be positioned out of flow at " + mode + ": " + cropPosition);
+          const shotTop = read(windowShot, ["top"]) ?? "auto";
+          assert(!shotTop.endsWith("%"),
+            ".live .window .shot top must not depend on fluid stage height at " + mode + ": " + shotTop);
         }
       }
     }
@@ -1098,17 +1123,37 @@ function startApp({ html, appSource }, { viewport = VIEWPORTS[0], reducedMotion 
   const { document, elements, page } = parseHtmlDocument(html);
   const listeners = createListeners();
   const mediaQueries = [];
+  const resizeObservers = new Set();
   const frames = new Map();
   let nextFrameId = 1;
   const timers = new Map();
   let currentViewport = { ...viewport };
   let currentReducedMotion = reducedMotion;
+  let headerHeightOverride = null;
   let reloads = 0;
   let layoutReads = 0;
   const sections = elements.filter((element) => element.getAttribute("data-from") !== null);
+  class MockResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.targets = new Set();
+      resizeObservers.add(this);
+    }
+    observe(target) {
+      this.targets.add(target);
+    }
+    unobserve(target) {
+      this.targets.delete(target);
+    }
+    disconnect() {
+      this.targets.clear();
+      resizeObservers.delete(this);
+    }
+  }
   const window = {
     document,
     navigator: {},
+    ResizeObserver: MockResizeObserver,
     get innerWidth() {
       return page.readLayout(currentViewport.width);
     },
@@ -1156,8 +1201,11 @@ function startApp({ html, appSource }, { viewport = VIEWPORTS[0], reducedMotion 
     const isSection = sections.includes(element);
     const top = Math.max(0, index) * SECTION_HEIGHT - window.scrollY;
     const width = currentViewport.width;
+    const height = element.tagName === "HEADER" && headerHeightOverride !== null
+      ? headerHeightOverride
+      : isSection ? SECTION_HEIGHT : 200;
     return page.readLayout({
-      left: 0, top, width: isSection ? width : index < 0 ? width / 10 : width / 2, height: isSection ? SECTION_HEIGHT : 200
+      left: 0, top, width: isSection ? width : index < 0 ? width / 10 : width / 2, height
     });
   };
   const context = vm.createContext(window);
@@ -1188,6 +1236,15 @@ function startApp({ html, appSource }, { viewport = VIEWPORTS[0], reducedMotion 
     timers,
     dispatch,
     updateMedia,
+    resizeHeader(nextHeight) {
+      const header = document.querySelector("header");
+      headerHeightOverride = nextHeight;
+      for (const observer of [...resizeObservers]) {
+        if (observer.targets.has(header)) observer.callback([{ target: header }]);
+      }
+      flushFrames();
+    },
+    resizeObserverCount: () => resizeObservers.size,
     pageHeight: sections.length * SECTION_HEIGHT,
     reloads: () => reloads,
     layoutReads: () => layoutReads,
@@ -1233,12 +1290,14 @@ async function validateModeSwitch(source) {
   const assertStill = (change) => {
     assert.equal(app.reloads(), 0, change + " must not reload the page");
     assert.equal(app.pendingFrames(), 0, change + " must cancel the pending frame");
+    assert.equal(app.resizeObserverCount(), 0, change + " must disconnect ResizeObserver");
     assert(!root.classList.contains("live"), change + " must leave live mode");
     for (const eventType of ["scroll", "resize", "load"]) {
       assert.equal(app.listenerCount(eventType), 0, change + " must unbind the " + eventType + " listener");
     }
     const reads = readsDuring(() => {
       image.dispatchEvent("load");
+      app.resizeHeader(140);
       app.scrollTo(4000);
     });
     assert.equal(reads, 0, change + " must stop layout reads");
@@ -1248,6 +1307,7 @@ async function validateModeSwitch(source) {
   const assertLive = (change) => {
     assert.equal(app.reloads(), 0, change + " must not reload the page");
     assert(root.classList.contains("live"), change + " must enter live mode");
+    assert.equal(app.resizeObserverCount(), 1, change + " must attach ResizeObserver");
     for (const eventType of ["scroll", "resize", "load"]) {
       assert.equal(app.listenerCount(eventType), 1, change + " must bind one " + eventType + " listener");
     }
@@ -1260,6 +1320,12 @@ async function validateModeSwitch(source) {
     ]) {
       assert(readsDuring(action) > 0, "after " + change + ", " + what + " must measure the layout again");
     }
+    app.resizeHeader(132);
+    assert.equal(root.style.written.get("--header-h"), "132px",
+      "after " + change + ", header resize must update --header-h");
+    app.resizeHeader(200);
+    assert.equal(root.style.written.get("--header-h"), "200px",
+      "after " + change + ", header resize must restore --header-h");
   };
 
   const readsBeforeFonts = app.layoutReads();
@@ -1284,7 +1350,13 @@ async function validateModeSwitch(source) {
   assertLive("disabling reduced motion");
 
   const interrupted = startApp(source, { viewport: portrait });
+  interrupted.document.documentElement.style.setProperty("font-size", "125%");
   interrupted.updateMedia({ viewport: landscape });
+  assert.equal(interrupted.document.documentElement.style.written.get("font-size"), "125%",
+    "leaving live mode must preserve unrelated inline styles on html");
+  assert(!interrupted.document.documentElement.style.written.has("--header-h"),
+    "leaving live mode must remove --header-h from html");
+  interrupted.document.documentElement.style.removeProperty("font-size");
   const readsBeforeLateFonts = interrupted.layoutReads();
   await settle();
   assert.equal(interrupted.layoutReads(), readsBeforeLateFonts, "fonts that load after live mode ends must not read layout");
