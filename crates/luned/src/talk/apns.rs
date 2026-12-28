@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
-use super::push::{PushNotice, PushOutcome, PushTransport};
+use super::push::{CauseKey, PushNotice, PushOutcome, PushTransport};
 use crate::devices;
 use crate::log;
 use crate::notifications::{self, ApnsConfig, AppleId, NotificationsConfig};
@@ -372,6 +372,8 @@ struct ApsAlert<'a> {
 #[derive(Serialize)]
 struct LuneUserInfo<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     machine_id: Option<String>,
@@ -379,6 +381,10 @@ struct LuneUserInfo<'a> {
     terminal_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     terminal_made: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -497,6 +503,10 @@ impl ApnsTransport {
         machine_id: Option<MachineId>,
         sound_enabled: bool,
     ) -> Result<Vec<u8>, String> {
+        let kind = match notice.cause {
+            CauseKey::Auth { .. } | CauseKey::Worktree { .. } => Some("flow_paused"),
+            CauseKey::Agent { .. } => Some("agent_waiting"),
+        };
         let (terminal_id, terminal_made) = match notice.terminal {
             Some(terminal) => (
                 Some(terminal.id.get()),
@@ -513,10 +523,13 @@ impl ApnsTransport {
                 sound: sound_enabled.then_some("default"),
             },
             lune: LuneUserInfo {
+                kind,
                 machine: machine_name,
                 machine_id: machine_id.map(|id| id.to_string()),
                 terminal_id,
                 terminal_made,
+                project: notice.project.as_deref(),
+                worktree: notice.worktree.as_deref(),
             },
         };
         serde_json::to_vec(&payload)
@@ -933,7 +946,6 @@ mod tests {
     use crate::journal::NotedTerminal;
     use crate::notifications::{CategoryMode, NotificationCategory};
     use crate::push_devices::{PushEnvironment, PushToken};
-    use crate::talk::push::CauseKey;
 
     fn generated_pem() -> (String, VerifyingKey) {
         let secret = p256::SecretKey::from_slice(&[7_u8; 32]).unwrap();
@@ -1191,10 +1203,13 @@ mod tests {
                 assert_eq!(json["aps"]["alert"]["title"], "lune: claude");
                 assert_eq!(json["aps"]["alert"]["body"], "Waiting on an answer");
                 assert_eq!(json["aps"]["sound"], "default");
+                assert_eq!(json["lune"]["kind"], "agent_waiting");
                 assert_eq!(json["lune"]["machine"], "mac-mini");
                 assert_eq!(json["lune"]["machine_id"], "00abcdef01234567");
                 assert_eq!(json["lune"]["terminal_id"], 7);
                 assert_eq!(json["lune"]["terminal_made"], "123456789");
+                assert_eq!(json["lune"]["project"], "lune");
+                assert!(json["lune"].get("worktree").is_none());
             }
 
             lune_waits::eventually_async("stale token is evicted from store", || {
@@ -1230,6 +1245,92 @@ mod tests {
         config.muted_machines.here = true;
         assert!(!config.allows_push(NotificationCategory::Asked, None));
         assert!(!config.allows_push(NotificationCategory::Asked, Some("local")));
+    }
+
+    #[test]
+    fn build_payload_serializes_flow_paused_metadata_for_worktree_and_auth() {
+        let machine_id = MachineId::of(0x00ab_cdef_0123_4567).unwrap();
+        let worktree_notice = PushNotice {
+            title: "lune: step failed".to_owned(),
+            body: "cargo test failed".to_owned(),
+            cause: CauseKey::Worktree {
+                worktree: "/work/lune-fix".to_owned(),
+                reason: "step failed".to_owned(),
+            },
+            category: NotificationCategory::Error,
+            terminal: None,
+            project: Some("lune".to_owned()),
+            worktree: Some("/work/lune-fix".to_owned()),
+            pr: None,
+        };
+        let raw = ApnsTransport::build_payload(
+            &worktree_notice,
+            Some("mac-mini"),
+            Some(machine_id),
+            true,
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["lune"]["kind"], "flow_paused");
+        assert_eq!(json["lune"]["machine"], "mac-mini");
+        assert_eq!(json["lune"]["machine_id"], "00abcdef01234567");
+        assert_eq!(json["lune"]["project"], "lune");
+        assert_eq!(json["lune"]["worktree"], "/work/lune-fix");
+        assert!(json["lune"].get("terminal_id").is_none());
+        assert!(json["lune"].get("terminal_made").is_none());
+
+        let auth_notice = PushNotice {
+            title: "flow: auth failed".to_owned(),
+            body: "sign in again".to_owned(),
+            cause: CauseKey::Auth {
+                detail: "oauth expired".to_owned(),
+            },
+            category: NotificationCategory::Auth,
+            terminal: None,
+            project: None,
+            worktree: None,
+            pr: None,
+        };
+        let raw_auth =
+            ApnsTransport::build_payload(&auth_notice, Some("mac-mini"), None, false).unwrap();
+        let auth_json: serde_json::Value = serde_json::from_slice(&raw_auth).unwrap();
+        assert_eq!(auth_json["lune"]["kind"], "flow_paused");
+        assert_eq!(auth_json["lune"]["machine"], "mac-mini");
+        assert!(auth_json["aps"].get("sound").is_none());
+        assert!(auth_json["lune"].get("project").is_none());
+        assert!(auth_json["lune"].get("worktree").is_none());
+        assert!(auth_json["lune"].get("terminal_id").is_none());
+        assert!(auth_json["lune"].get("terminal_made").is_none());
+    }
+
+    #[test]
+    fn build_payload_preserves_terminal_fields_and_kind_for_agent_notice() {
+        let machine_id = MachineId::of(0x00ab_cdef_0123_4567).unwrap();
+        let notice = PushNotice {
+            title: "lune: claude".to_owned(),
+            body: "Waiting on an answer".to_owned(),
+            cause: CauseKey::Agent {
+                terminal: "7-123456789".to_owned(),
+            },
+            category: NotificationCategory::Asked,
+            terminal: Some(NotedTerminal {
+                id: NonZeroU32::new(7).unwrap(),
+                made: Made::from_nanos(123_456_789),
+            }),
+            project: Some("lune".to_owned()),
+            worktree: Some("/work/lune".to_owned()),
+            pr: None,
+        };
+        let raw = ApnsTransport::build_payload(&notice, Some("mac-mini"), Some(machine_id), true)
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["lune"]["kind"], "agent_waiting");
+        assert_eq!(json["lune"]["machine"], "mac-mini");
+        assert_eq!(json["lune"]["machine_id"], "00abcdef01234567");
+        assert_eq!(json["lune"]["terminal_id"], 7);
+        assert_eq!(json["lune"]["terminal_made"], "123456789");
+        assert_eq!(json["lune"]["project"], "lune");
+        assert_eq!(json["lune"]["worktree"], "/work/lune");
     }
 
     fn sample_notice(body: &str) -> PushNotice {

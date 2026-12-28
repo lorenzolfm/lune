@@ -177,6 +177,94 @@ struct PushDeepLinkTests {
         #expect(router.routeSequence == 1)
     }
 
+    @Test func parsesFlowPausedApnsUserInfoWithAndWithoutMetadata() throws {
+        let fullUserInfo: [AnyHashable: Any] = [
+            "lune": [
+                "kind": "flow_paused",
+                "machine": "mac-mini",
+                "machine_id": "00abcdef01234567",
+                "project": "lune",
+                "worktree": "/work/lune-fix",
+            ]
+        ]
+        let full = try #require(PushDeepLink.parse(userInfo: fullUserInfo))
+        #expect(full.machine == "mac-mini")
+        #expect(full.machineId == 0x00ab_cdef_0123_4567)
+        #expect(full.target == .flowPaused(project: "lune", worktree: "/work/lune-fix"))
+        #expect(full.project == "lune")
+        #expect(full.worktree == "/work/lune-fix")
+        #expect(full.terminalId == nil)
+        #expect(full.terminalMade == nil)
+        #expect(full.terminalKey() == nil)
+
+        let minimalUserInfo: [AnyHashable: Any] = [
+            "lune": [
+                "kind": "flow_paused",
+                "project": "   ",
+            ]
+        ]
+        let minimal = try #require(PushDeepLink.parse(userInfo: minimalUserInfo))
+        #expect(minimal.machine.isEmpty)
+        #expect(minimal.target == .flowPaused(project: nil, worktree: nil))
+        #expect(minimal.project == nil)
+        #expect(minimal.worktree == nil)
+    }
+
+    @Test func parsesAgentWaitingKindIntoTerminalDeepLink() throws {
+        let userInfo: [AnyHashable: Any] = [
+            "lune": [
+                "kind": "agent_waiting",
+                "machine": "mac-mini",
+                "terminal_id": 9,
+                "terminal_made": "424242",
+                "project": "lune",
+            ]
+        ]
+        let deepLink = try #require(PushDeepLink.parse(userInfo: userInfo))
+        #expect(deepLink.target == .terminal(id: 9, made: 424_242))
+        #expect(deepLink.terminalId == 9)
+        #expect(deepLink.terminalMade == 424_242)
+    }
+}
+
+extension PushDeepLinkTests {
+    @Test func foregroundFlowPausedTapSwitchesToFlowsAndClearsInboxPath() throws {
+        let terminalLink = try #require(
+            PushDeepLink(machine: "mac-mini", terminalId: 4, terminalMade: 555))
+        let flowLink = PushDeepLink.flowPaused(
+            machine: "mac-mini", project: "lune", worktree: "/work/lune-fix")
+        let router = PushRouter()
+        router.route(terminalLink, hasModel: true)
+        #expect(router.selectedTab == .inbox)
+        #expect(router.inboxPath.count == 1)
+        #expect(router.routeSequence == 1)
+
+        router.route(flowLink, hasModel: true)
+        #expect(router.pendingDeepLink == nil)
+        #expect(router.selectedTab == .flows)
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.routeSequence == 2)
+    }
+
+    @Test func coldLaunchFlowPausedDeepLinkQueuesUntilModelReady() {
+        let flowLink = PushDeepLink.flowPaused(
+            machine: "mac-mini", project: "lune", worktree: "/work/lune-fix")
+        let router = PushRouter()
+        router.selectedTab = .inbox
+
+        router.route(flowLink, hasModel: false)
+        #expect(router.pendingDeepLink == flowLink)
+        #expect(router.selectedTab == .inbox)
+        #expect(router.routeSequence == 0)
+
+        let opened = router.consumePendingIfReady(hasModel: true)
+        #expect(opened == nil)
+        #expect(router.pendingDeepLink == nil)
+        #expect(router.selectedTab == .flows)
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.routeSequence == 1)
+    }
+
     @Test func pushDeepLinkResetsExistingInboxTerminalPathAndAllowsSubsequentPush() throws {
         let router = PushRouter()
         let firstKey = FakeTerminalKey(machine: "mac-mini", visitKey: "1-100")

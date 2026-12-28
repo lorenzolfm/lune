@@ -41,9 +41,13 @@ struct LuneApp: App {
                     luned.resolveTerminal(for: deepLink)
                 }
                 appDelegate.attach(luned: luned, pushRouter: pushRouter)
+                if luned.hasModel {
+                    appDelegate.requestAuthorizationIfNeeded()
+                }
             }
             .onChange(of: luned.hasModel) { _, ready in
                 if ready {
+                    appDelegate.requestAuthorizationIfNeeded()
                     _ = pushRouter.consumePendingIfReady(hasModel: true)
                 } else {
                     pushRouter.resetNavigation()

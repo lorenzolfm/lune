@@ -7,10 +7,7 @@ import UIKit
 import UserNotifications
 
 enum MainTab: Hashable {
-    case inbox
-    case work
-    case flows
-    case usage
+    case inbox, work, flows, usage
 }
 
 struct PushDeviceRegistration: Equatable, Sendable {
@@ -20,10 +17,20 @@ struct PushDeviceRegistration: Equatable, Sendable {
 }
 
 struct PushDeepLink: Equatable, Sendable {
+    enum Target: Equatable, Sendable {
+        case terminal(id: UInt32, made: UInt64)
+        case flowPaused(project: String?, worktree: String?)
+    }
+
     let machine: String
     let machineId: UInt64?
-    let terminalId: UInt32
-    let terminalMade: UInt64
+    let target: Target
+
+    private nonisolated init(machine: String, machineId: UInt64?, target: Target) {
+        self.machine = machine
+        self.machineId = machineId
+        self.target = target
+    }
 
     nonisolated init?(
         machine: String,
@@ -32,33 +39,65 @@ struct PushDeepLink: Equatable, Sendable {
         terminalMade: UInt64
     ) {
         let trimmed = machine.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, terminalId > 0 else {
-            return nil
-        }
+        guard !trimmed.isEmpty, terminalId > 0 else { return nil }
         self.machine = trimmed
         self.machineId = machineId
-        self.terminalId = terminalId
-        self.terminalMade = terminalMade
+        self.target = .terminal(id: terminalId, made: terminalMade)
+    }
+
+    nonisolated static func flowPaused(
+        machine: String = "",
+        machineId: UInt64? = nil,
+        project: String? = nil,
+        worktree: String? = nil
+    ) -> PushDeepLink {
+        PushDeepLink(
+            machine: machine.trimmingCharacters(in: .whitespacesAndNewlines),
+            machineId: machineId,
+            target: .flowPaused(
+                project: trimmedNonEmpty(project),
+                worktree: trimmedNonEmpty(worktree)))
+    }
+
+    nonisolated var terminalId: UInt32? {
+        guard case .terminal(let id, _) = target else { return nil }
+        return id
+    }
+
+    nonisolated var terminalMade: UInt64? {
+        guard case .terminal(_, let made) = target else { return nil }
+        return made
+    }
+
+    nonisolated var project: String? {
+        guard case .flowPaused(let project, _) = target else { return nil }
+        return project
+    }
+
+    nonisolated var worktree: String? {
+        guard case .flowPaused(_, let worktree) = target else { return nil }
+        return worktree
     }
 
     nonisolated var visitKey: String {
-        "\(terminalId)-\(terminalMade)"
+        guard case .terminal(let id, let made) = target else { return "" }
+        return "\(id)-\(made)"
     }
 
     nonisolated static func parse(userInfo: [AnyHashable: Any]) -> PushDeepLink? {
-        guard let lune = userInfo["lune"] as? [AnyHashable: Any] else {
-            return nil
-        }
-        guard let rawMachine = lune["machine"] as? String else {
-            return nil
-        }
-        guard let terminalId = parseUInt32(lune["terminal_id"]), terminalId > 0 else {
-            return nil
-        }
-        guard let terminalMade = parseUInt64(lune["terminal_made"]) else {
-            return nil
-        }
+        guard let lune = userInfo["lune"] as? [AnyHashable: Any] else { return nil }
         let machineId = parseMachineId(lune["machine_id"])
+        if trimmedNonEmpty(lune["kind"] as? String) == "flow_paused" {
+            return .flowPaused(
+                machine: lune["machine"] as? String ?? "",
+                machineId: machineId,
+                project: lune["project"] as? String,
+                worktree: lune["worktree"] as? String)
+        }
+        guard let rawMachine = lune["machine"] as? String,
+            let terminalId = parseUInt32(lune["terminal_id"]), terminalId > 0,
+            let terminalMade = parseUInt64(lune["terminal_made"])
+        else { return nil }
         return PushDeepLink(
             machine: rawMachine,
             machineId: machineId,
@@ -82,10 +121,20 @@ struct PushDeepLink: Equatable, Sendable {
     }
 
     func terminalKey(on machineOverride: String? = nil) -> TerminalKey? {
-        terminalKeyFromParts(
+        guard case .terminal(let id, let made) = target else { return nil }
+        return terminalKeyFromParts(
             machine: machineOverride ?? machine,
-            id: terminalId,
-            madeNanos: terminalMade)
+            id: id,
+            madeNanos: made)
+    }
+
+    private nonisolated static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
     }
 
     private nonisolated static func parseProvisioningApsEnvironment(_ data: Data)
@@ -106,12 +155,9 @@ struct PushDeepLink: Equatable, Sendable {
             return nil
         }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "development":
-            return .sandbox
-        case "production":
-            return .production
-        default:
-            return nil
+        case "development": return .sandbox
+        case "production": return .production
+        default: return nil
         }
     }
 
@@ -119,34 +165,20 @@ struct PushDeepLink: Equatable, Sendable {
         if let text = value as? String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            if trimmed.count == 16, let hex = UInt64(trimmed, radix: 16), hex != 0 {
-                return hex
-            }
-            if let decimal = UInt64(trimmed), decimal != 0 {
-                return decimal
-            }
+            if trimmed.count == 16, let hex = UInt64(trimmed, radix: 16), hex != 0 { return hex }
+            if let decimal = UInt64(trimmed), decimal != 0 { return decimal }
             return nil
         }
-        if let parsed = parseUInt64(value), parsed != 0 {
-            return parsed
-        }
+        if let parsed = parseUInt64(value), parsed != 0 { return parsed }
         return nil
     }
 
     private nonisolated static func parseUInt32(_ value: Any?) -> UInt32? {
-        if value is Bool {
-            return nil
-        }
-        if let number = value as? UInt32 {
-            return number
-        }
-        if let number = value as? Int {
-            return UInt32(exactly: number)
-        }
+        if value is Bool { return nil }
+        if let number = value as? UInt32 { return number }
+        if let number = value as? Int { return UInt32(exactly: number) }
         if let number = value as? NSNumber {
-            guard CFGetTypeID(number) != CFBooleanGetTypeID() else {
-                return nil
-            }
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
             return UInt32(exactly: number)
         }
         if let text = value as? String {
@@ -156,22 +188,14 @@ struct PushDeepLink: Equatable, Sendable {
     }
 
     private nonisolated static func parseUInt64(_ value: Any?) -> UInt64? {
-        if value is Bool {
-            return nil
-        }
+        if value is Bool { return nil }
         if let text = value as? String {
             return UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        if let number = value as? UInt64 {
-            return number
-        }
-        if let number = value as? Int {
-            return UInt64(exactly: number)
-        }
+        if let number = value as? UInt64 { return number }
+        if let number = value as? Int { return UInt64(exactly: number) }
         if let number = value as? NSNumber {
-            guard CFGetTypeID(number) != CFBooleanGetTypeID() else {
-                return nil
-            }
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
             return UInt64(exactly: number)
         }
         return nil
@@ -204,24 +228,26 @@ final class PushRouter {
 
     @discardableResult
     func consumePendingIfReady(hasModel: Bool) -> TerminalKey? {
-        guard hasModel, let deepLink = pendingDeepLink else {
-            return nil
-        }
+        guard hasModel, let deepLink = pendingDeepLink else { return nil }
         pendingDeepLink = nil
-        guard let terminal = resolveTerminal(deepLink) else {
+        switch deepLink.target {
+        case .terminal:
+            guard let terminal = resolveTerminal(deepLink) else { return nil }
+            selectedTab = .inbox
+            inboxPath = [.agent(terminal, initialMode: .summary)]
+            routeSequence &+= 1
+            return terminal
+        case .flowPaused:
+            selectedTab = .flows
+            inboxPath.removeAll()
+            routeSequence &+= 1
             return nil
         }
-        selectedTab = .inbox
-        inboxPath = [.agent(terminal, initialMode: .summary)]
-        routeSequence &+= 1
-        return terminal
     }
 
     @discardableResult
     func openInboxTerminal(_ destination: InboxTerminalDestination) -> Bool {
-        guard inboxPath.isEmpty else {
-            return false
-        }
+        guard inboxPath.isEmpty else { return false }
         inboxPath.append(destination.inboxRoute)
         return true
     }
@@ -238,6 +264,7 @@ final class LuneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     private weak var pushRouter: PushRouter?
     private var pendingToken: String?
     private var pendingDeepLink: PushDeepLink?
+    private var hasRequestedAuthorization = false
 
     private static var pushEnvironment: PushEnvironment {
         let data = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
@@ -262,8 +289,14 @@ final class LuneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func requestAuthorizationIfNeeded() {
+        guard !hasRequestedAuthorization else { return }
+        hasRequestedAuthorization = true
         let center = UNUserNotificationCenter.current()
-        center.delegate = self
         Task {
             let granted =
                 (try? await center.requestAuthorization(options: [.alert, .sound, .badge]))
@@ -272,7 +305,6 @@ final class LuneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
                 UIApplication.shared.registerForRemoteNotifications()
             }
         }
-        return true
     }
 
     func application(
@@ -336,14 +368,10 @@ extension View {
     }
 
     func dismissOnPushRoute(_ isPresented: Binding<Bool>) -> some View {
-        dismissOnPushRoute {
-            isPresented.wrappedValue = false
-        }
+        dismissOnPushRoute { isPresented.wrappedValue = false }
     }
 
     func dismissOnPushRoute<Item>(_ item: Binding<Item?>) -> some View {
-        dismissOnPushRoute {
-            item.wrappedValue = nil
-        }
+        dismissOnPushRoute { item.wrappedValue = nil }
     }
 }
