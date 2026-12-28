@@ -1,3 +1,4 @@
+import Accessibility
 import Foundation
 import LunePhone
 import Observation
@@ -176,6 +177,33 @@ struct NewAgentStateTests {
         }
         #expect(!readyWhileOffline.showsProgress)
         #expect(readyWhileOffline.statusMessage == nil)
+    }
+
+    @Test func handoffStatusSpeaksWaitingRefreshAndReadyWithoutDuplicatingReachability() {
+        let key = FakeTerminalKey(machine: "vps", visitKey: "1-200")
+        let agent = NewAgentHandoffStatus.ready(.agent(key))
+        let terminal = NewAgentHandoffStatus.ready(
+            .terminal(TerminalPlace(terminal: key, title: "shell")))
+        let waiting = NewAgentHandoffStatus.waiting
+        let reaching = NewAgentHandoffStatus.reaching(machine: "vps")
+        let offline = NewAgentHandoffStatus.offline(machine: "vps")
+        let refreshing = SettledSpoken(
+            Spoken("Refreshing…", .low), settles: AnnouncementBus.busySettle)
+
+        #expect(
+            waiting.settledSpoken(isRefreshing: false)
+                == SettledSpoken(
+                    Spoken("Waiting for the terminal to appear…", .low),
+                    settles: AnnouncementBus.busySettle))
+        #expect(waiting.settledSpoken(isRefreshing: true) == refreshing)
+        #expect(reaching.settledSpoken(isRefreshing: false) == nil)
+        #expect(reaching.settledSpoken(isRefreshing: true) == refreshing)
+        #expect(offline.settledSpoken(isRefreshing: false) == nil)
+        #expect(offline.settledSpoken(isRefreshing: true) == refreshing)
+        #expect(agent.settledSpoken(isRefreshing: false) == SettledSpoken(Spoken("Agent ready")))
+        #expect(agent.settledSpoken(isRefreshing: true) == SettledSpoken(Spoken("Agent ready")))
+        #expect(
+            terminal.settledSpoken(isRefreshing: false) == SettledSpoken(Spoken("Terminal ready")))
     }
 }
 

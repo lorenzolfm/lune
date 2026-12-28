@@ -21,23 +21,25 @@ struct NewAgentView: View {
     @State private var landed: Landed?
     @State private var confirmation: DestructiveConfirmation?
     @State private var refreshTask: Task<Void, Never>?
+    @State private var surface = UUID()
     @FocusState private var focusedField: Field?
 
     var body: some View {
         let targetReach = self.targetReach
         let reach = NewAgentReach(targetReach)
         let launchState = self.launchState(for: reach)
+        let handoff = landed.map { handoffStatus(for: $0, reach: reach) }
         MoonList {
             if let targetReach {
                 OfflineMachinesSection(reaches: [targetReach])
             }
-            if let landed {
+            if let landed, let handoff {
                 NewAgentConfirmationSections(
                     landed: landed,
                     branch: trimmedBranch,
                     harnessTitle: launchChoices.harness.title,
                     sentPrompt: sentPrompt,
-                    handoff: handoffStatus(for: landed, reach: reach),
+                    handoff: handoff,
                     isRefreshing: refreshTask != nil,
                     onRefresh: refreshHandoff
                 )
@@ -47,7 +49,8 @@ struct NewAgentView: View {
         }
         .refreshable { await luned.refresh() }
         .announce(landed.map { Spoken($0.words) })
-        .announceReachability(of: targetReach)
+        .announce(handoff?.settledSpoken(isRefreshing: refreshTask != nil), surface: surface)
+        .announceReachability(of: targetReach, surface: surface)
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)
@@ -59,7 +62,7 @@ struct NewAgentView: View {
         .interactiveDismissDisabled(dismissGuard(for: launchState).blocksInteractiveDismiss)
         .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
-            bottomBar(launchState: launchState, reach: reach)
+            bottomBar(launchState: launchState, handoff: handoff)
         }
         .onDisappear {
             focusedField = nil
@@ -160,11 +163,13 @@ struct NewAgentView: View {
 
 extension NewAgentView {
     @ViewBuilder
-    private func bottomBar(launchState: NewAgentLaunchState, reach: NewAgentReach) -> some View {
+    private func bottomBar(launchState: NewAgentLaunchState, handoff: NewAgentHandoffStatus?)
+        -> some View
+    {
         VStack(alignment: .leading, spacing: 8) {
-            if let landed {
+            if let handoff {
                 NewAgentConfirmationBottomBar(
-                    destination: handoffStatus(for: landed, reach: reach).destination,
+                    destination: handoff.destination,
                     onOpen: onOpen,
                     onDone: { dismiss() }
                 )

@@ -85,6 +85,49 @@ extension OvernightQueueEntry {
     }
 }
 
+struct MachineProjectError: Equatable {
+    let name: String
+    let error: String?
+
+    init(name: String, error: String?) {
+        precondition(!name.isEmpty, "machine name must not be empty")
+        self.name = name
+        self.error = error
+    }
+
+    init(_ machine: Machine) {
+        if case .unkept(let why) = machine.held {
+            self.init(name: machine.name, error: why)
+        } else {
+            self.init(name: machine.name, error: nil)
+        }
+    }
+}
+
+struct MachineProjectErrors: Equatable {
+    private var errors: [String: String] = [:]
+
+    init(_ machines: [MachineProjectError]) {
+        _ = heard(machines)
+    }
+
+    mutating func heard(_ machines: [MachineProjectError]) -> [Spoken] {
+        var next: [String: String] = [:]
+        var seen: Set<String> = []
+        var news: [Spoken] = []
+        for machine in machines where seen.insert(machine.name).inserted {
+            guard let raw = machine.error else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            next[machine.name] = trimmed
+            if errors[machine.name] != trimmed {
+                news.append(Spoken.projectListError(on: machine.name, reason: trimmed))
+            }
+        }
+        errors = next
+        return news
+    }
+}
+
 private struct StatusAnnouncement: ViewModifier {
     let status: Spoken?
     let settles: Duration
@@ -165,28 +208,22 @@ extension AnnouncementBus {
 
 private struct ReachabilityAnnouncement: ViewModifier {
     let machine: MachineReach?
-    let isActive: Bool
+    var isActive = true
+    var surface: UUID?
     @Environment(AnnouncementBus.self) private var announcements
-    @State private var surface = UUID()
+    @State private var fallbackSurface = UUID()
 
-    init(machine: MachineReach?, isActive: Bool = true) {
-        self.machine = machine
-        self.isActive = isActive
-    }
+    private var activeSurface: UUID { surface ?? fallbackSurface }
 
     func body(content: Content) -> some View {
         content
-            .onAppear {
-                if isActive {
-                    announcements.uncover(surface)
-                }
-            }
-            .onDisappear { announcements.close(surface) }
+            .onAppear { if isActive { announcements.uncover(activeSurface) } }
+            .onDisappear { announcements.close(activeSurface) }
             .onChange(of: isActive) { _, active in
-                announcements.setActive(active, surface: surface)
+                announcements.setActive(active, surface: activeSurface)
             }
             .onChange(of: machine) { before, now in
-                guard isActive, announcements.isFrontmost(surface) else { return }
+                guard isActive, announcements.isFrontmost(activeSurface) else { return }
                 AwayMachine.transition(
                     from: before?.away, to: now?.away, activeHost: now?.name)?.post()
             }
@@ -196,22 +233,93 @@ private struct ReachabilityAnnouncement: ViewModifier {
 private struct OfflineMachinesAnnouncement: ViewModifier {
     let reaches: [MachineReach]
     let only: String?
+    let surface: UUID?
     @Environment(AnnouncementBus.self) private var announcements
-    @State private var surface = UUID()
+    @State private var fallbackSurface = UUID()
     @State private var outages = MachineOutages([])
+
+    private var activeSurface: UUID { surface ?? fallbackSurface }
 
     func body(content: Content) -> some View {
         content
             .onAppear {
                 outages = MachineOutages(reaches)
-                announcements.uncover(surface)
+                announcements.uncover(activeSurface)
             }
-            .onDisappear { announcements.close(surface) }
+            .onDisappear { announcements.close(activeSurface) }
             .onChange(of: reaches) { _, now in
                 let news = outages.heard(now, only: only)
-                guard announcements.isFrontmost(surface) else { return }
+                guard announcements.isFrontmost(activeSurface) else { return }
                 for spoken in news {
                     spoken.post()
+                }
+            }
+    }
+}
+
+private struct SettledStatusTrigger: Equatable {
+    let status: SettledSpoken?
+    let isActive: Bool
+}
+
+private struct SettledStatusAnnouncement: ViewModifier {
+    let status: SettledSpoken?
+    let isActive: Bool
+    let surface: UUID?
+    @Environment(AnnouncementBus.self) private var announcements
+    @State private var fallbackSurface = UUID()
+    @State private var tracker = SettledAnnouncementTracker()
+
+    private var activeSurface: UUID { surface ?? fallbackSurface }
+
+    func body(content: Content) -> some View {
+        let trigger = SettledStatusTrigger(status: status, isActive: isActive)
+        content
+            .onAppear {
+                if isActive { announcements.uncover(activeSurface) }
+            }
+            .onDisappear {
+                tracker.reset(in: announcements)
+                announcements.close(activeSurface)
+            }
+            .onChange(of: isActive) { _, active in
+                announcements.setActive(active, surface: activeSurface)
+                if !active {
+                    tracker.reset(in: announcements)
+                }
+            }
+            .onChange(of: status) { _, now in
+                tracker.cancelIfChanged(now, in: announcements)
+            }
+            .task(id: trigger) {
+                guard !Task.isCancelled else { return }
+                tracker.sync(
+                    status, isActive: isActive, surface: activeSurface, in: announcements)
+            }
+    }
+}
+
+private struct ProjectErrorsAnnouncement: ViewModifier {
+    let machines: [MachineProjectError]
+    let surface: UUID?
+    @Environment(AnnouncementBus.self) private var announcements
+    @State private var fallbackSurface = UUID()
+    @State private var tracker = MachineProjectErrors([])
+
+    private var activeSurface: UUID { surface ?? fallbackSurface }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                tracker = MachineProjectErrors(machines)
+                announcements.uncover(activeSurface)
+            }
+            .onDisappear { announcements.close(activeSurface) }
+            .onChange(of: machines) { _, now in
+                let news = tracker.heard(now)
+                guard announcements.isFrontmost(activeSurface) else { return }
+                for spoken in news {
+                    announcements.post(spoken, on: activeSurface)
                 }
             }
     }
@@ -222,6 +330,12 @@ extension View {
         modifier(StatusAnnouncement(status: status, settles: settles))
     }
 
+    func announce(
+        _ status: SettledSpoken?, isActive: Bool = true, surface: UUID? = nil
+    ) -> some View {
+        modifier(SettledStatusAnnouncement(status: status, isActive: isActive, surface: surface))
+    }
+
     func announceScrollback(_ scrollback: Scrollback?) -> some View {
         modifier(ScrollbackAnnouncement(scrollback: scrollback))
     }
@@ -230,15 +344,31 @@ extension View {
         modifier(TurnAnnouncement(turn: turn))
     }
 
-    func announceReachability(of machine: MachineReach?, isActive: Bool = true) -> some View {
-        modifier(ReachabilityAnnouncement(machine: machine, isActive: isActive))
+    func announceReachability(
+        of machine: MachineReach?, isActive: Bool = true, surface: UUID? = nil
+    ) -> some View {
+        modifier(ReachabilityAnnouncement(machine: machine, isActive: isActive, surface: surface))
     }
 
-    func announceOfflineMachines(_ machines: [Machine], only: String? = nil) -> some View {
-        announceOfflineMachines(machines.map(MachineReach.init), only: only)
+    func announceOfflineMachines(
+        _ machines: [Machine], only: String? = nil, surface: UUID? = nil
+    ) -> some View {
+        announceOfflineMachines(machines.map(MachineReach.init), only: only, surface: surface)
     }
 
-    func announceOfflineMachines(_ reaches: [MachineReach], only: String? = nil) -> some View {
-        modifier(OfflineMachinesAnnouncement(reaches: reaches, only: only))
+    func announceOfflineMachines(
+        _ reaches: [MachineReach], only: String? = nil, surface: UUID? = nil
+    ) -> some View {
+        modifier(OfflineMachinesAnnouncement(reaches: reaches, only: only, surface: surface))
+    }
+
+    func announceProjectErrors(of machines: [Machine], surface: UUID? = nil) -> some View {
+        announceProjectErrors(of: machines.map(MachineProjectError.init), surface: surface)
+    }
+
+    func announceProjectErrors(
+        of machines: [MachineProjectError], surface: UUID? = nil
+    ) -> some View {
+        modifier(ProjectErrorsAnnouncement(machines: machines, surface: surface))
     }
 }

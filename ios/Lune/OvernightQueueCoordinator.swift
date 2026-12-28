@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Observation
 import SwiftUI
@@ -6,18 +7,38 @@ protocol OvernightQueueFetching: Sendable {
     func overnightQueue(on machine: String) async throws -> OvernightQueue?
 }
 
+extension OvernightQueueFailure {
+    var spoken: Spoken {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Spoken.error("Couldn’t load overnight queue on \(machine)")
+        }
+        return Spoken.error("Couldn’t load overnight queue on \(machine): \(trimmed)")
+    }
+}
+
 @Observable
 final class OvernightQueueCoordinator {
     private static let reloadPassesMax = 4
 
+    private struct LoadError {
+        let message: String
+        let normalized: String
+        var announced: Bool
+    }
+
     private(set) var queues: [String: OvernightQueue] = [:]
-    private(set) var errors: [String: String] = [:]
+    private var loadErrors: [String: LoadError] = [:]
     private(set) var loading: Set<String> = []
     private(set) var busyOrders: Set<OvernightOrderKey> = []
     private(set) var pruningMachines: Set<String> = []
     private var reloading: Set<String> = []
     private var changes: [String: Int] = [:]
     var isVisible = false
+    @ObservationIgnored var surface: UUID?
+
+    var errors: [String: String] { loadErrors.mapValues(\.message) }
 
     func entries(for machines: [Machine]) -> [OvernightQueueEntry] {
         machines.compactMap { machine in
@@ -27,14 +48,16 @@ final class OvernightQueueCoordinator {
 
     func failures(for machines: [Machine]) -> [OvernightQueueFailure] {
         machines.filter(\.reached.isReached).compactMap { machine in
-            errors[machine.name].map { OvernightQueueFailure(machine: machine.name, message: $0) }
+            loadErrors[machine.name].map {
+                OvernightQueueFailure(machine: machine.name, message: $0.message)
+            }
         }
     }
 
     func pruneRemoved(keeping machines: [String]) {
         let kept = Set(machines)
         queues = queues.filter { kept.contains($0.key) }
-        errors = errors.filter { kept.contains($0.key) }
+        loadErrors = loadErrors.filter { kept.contains($0.key) }
         changes = changes.filter { kept.contains($0.key) }
         reloading = reloading.intersection(kept)
     }
@@ -74,7 +97,7 @@ final class OvernightQueueCoordinator {
                 let queue = try await luned.overnightQueue(on: machine)
                 guard !Task.isCancelled else { return }
                 if changes[machine] == version {
-                    errors.removeValue(forKey: machine)
+                    loadErrors.removeValue(forKey: machine)
                     if let queue {
                         let previous = queues[machine]
                         queues[machine] = queue
@@ -87,7 +110,8 @@ final class OvernightQueueCoordinator {
             } catch {
                 guard !Task.isCancelled else { return }
                 if changes[machine] == version {
-                    errors[machine] = reason(error)
+                    recordLoadFailure(
+                        on: machine, reason: reason(error), announcements: announcements)
                 }
             }
             guard reloading.contains(machine) else { return }
@@ -159,7 +183,7 @@ final class OvernightQueueCoordinator {
             let queue = try await luned.changeOvernightQueue(on: machine, mutation.change)
             let previous = queues[machine]
             changes[machine, default: 0] += 1
-            errors.removeValue(forKey: machine)
+            loadErrors.removeValue(forKey: machine)
             queues[machine] = queue
             feedback.announcements.post(mutation.completed(on: machine))
             announceChanges(
@@ -174,15 +198,35 @@ final class OvernightQueueCoordinator {
         }
     }
 
+    private func canAnnounce(in announcements: AnnouncementBus) -> Bool {
+        isVisible && surface.map(announcements.isFrontmost) ?? true
+    }
+
     private func announceChanges(
         on machine: String, from previous: OvernightQueue?, to current: OvernightQueue,
         announcements: AnnouncementBus
     ) {
-        guard isVisible else { return }
+        guard canAnnounce(in: announcements) else { return }
         let before = previous.map { OvernightQueueEntry(machine: machine, queue: $0) }
         let after = OvernightQueueEntry(machine: machine, queue: current)
         for spoken in after.spoken(since: before) {
             announcements.post(spoken)
         }
+    }
+
+    private func recordLoadFailure(
+        on machine: String, reason message: String, announcements: AnnouncementBus
+    ) {
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alreadyAnnounced =
+            loadErrors[machine].map { $0.normalized == normalized && $0.announced } ?? false
+        guard canAnnounce(in: announcements), !alreadyAnnounced else {
+            loadErrors[machine] = LoadError(
+                message: message, normalized: normalized, announced: alreadyAnnounced)
+            return
+        }
+        loadErrors[machine] = LoadError(
+            message: message, normalized: normalized, announced: true)
+        announcements.post(OvernightQueueFailure(machine: machine, message: message).spoken)
     }
 }
