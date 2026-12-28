@@ -1,23 +1,52 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::fs_atomic::{self, FileLock};
+
 pub const FILE: &str = "devices";
 
-const DEVICES_MAX: usize = 16;
+pub(crate) const DEVICES_MAX: usize = 16;
 
 const READ_MAX: u64 = 4096;
 
 const ID_BYTES_MAX: usize = 64;
 
+const LABEL_BYTES_MAX: usize = 128;
+
 const WRITABLE_BY_OTHERS: u32 = 0o022;
 
 const ACCESSIBLE_TO_OTHERS: u32 = 0o077;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceEntry {
+    pub id: DeviceId,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevicesWriteError {
+    Full { max: usize },
+    TooLarge { max: u64 },
+    Io(String),
+}
+
+impl fmt::Display for DevicesWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full { max } => write!(f, "devices allowlist already holds {max} devices"),
+            Self::TooLarge { max } => {
+                write!(f, "devices allowlist would exceed {max} bytes")
+            }
+            Self::Io(why) => f.write_str(why),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
 #[serde(try_from = "String", into = "String")]
@@ -90,22 +119,197 @@ pub fn allowed_of(text: &str) -> Result<Allowed, String> {
 
 pub fn allowed(path: &Path) -> Result<Allowed, String> {
     let said = |why: &dyn fmt::Display| format!("{}: {why}", path.display());
+    let Some(text) = read_devices_text(path).map_err(|why| said(&why))? else {
+        return Ok(Allowed::default());
+    };
+    allowed_of(&text).map_err(|why| said(&why))
+}
+
+pub fn entries_of(text: &str) -> Result<Vec<DeviceEntry>, String> {
+    let bytes = u64::try_from(text.len()).expect("a length fits in 64 bits");
+    assert!(
+        bytes <= READ_MAX,
+        "luned reads {READ_MAX} bytes of the devices file at the most"
+    );
+    let mut seen: BTreeMap<DeviceId, usize> = BTreeMap::new();
+    let mut entries: Vec<DeviceEntry> = Vec::new();
+    for (number, line) in (1_usize..).zip(text.lines()) {
+        let trimmed = line.trim();
+        let Some(id_str) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        let id =
+            DeviceId::try_from(id_str.to_owned()).map_err(|why| format!("line {number}: {why}"))?;
+        let label = trimmed[id_str.len()..].trim().to_owned();
+        if let Some(&index) = seen.get(&id) {
+            if !label.is_empty() {
+                entries[index].label = label;
+            }
+            continue;
+        }
+        seen.insert(id.clone(), entries.len());
+        entries.push(DeviceEntry { id, label });
+        if entries.len() > DEVICES_MAX {
+            return Err(format!("it names more than {DEVICES_MAX} devices"));
+        }
+    }
+    assert!(entries.len() <= DEVICES_MAX);
+    Ok(entries)
+}
+
+pub fn list(path: &Path) -> Result<Vec<DeviceEntry>, String> {
+    let said = |why: &dyn fmt::Display| format!("{}: {why}", path.display());
+    let Some(text) = read_devices_text(path).map_err(|why| said(&why))? else {
+        return Ok(Vec::new());
+    };
+    entries_of(&text).map_err(|why| said(&why))
+}
+
+pub fn sanitize_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim_end_matches('.')
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= LABEL_BYTES_MAX {
+        return collapsed;
+    }
+    let mut end = LABEL_BYTES_MAX;
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    collapsed[..end].trim_end().to_owned()
+}
+
+pub fn add(path: &Path, id: &DeviceId, label: &str) -> Result<DeviceEntry, DevicesWriteError> {
+    ensure_parent_dir(path)?;
+    let _lock = acquire_devices_lock(path)?;
+    let mut entries = match read_devices_text(path) {
+        Ok(Some(text)) => entries_of(&text)
+            .map_err(|why| DevicesWriteError::Io(format!("{}: {why}", path.display())))?,
+        Ok(None) => Vec::new(),
+        Err(why) => return Err(DevicesWriteError::Io(format!("{}: {why}", path.display()))),
+    };
+    let clean_label = sanitize_label(label);
+    let entry = DeviceEntry {
+        id: id.clone(),
+        label: clean_label.clone(),
+    };
+    if let Some(existing) = entries.iter_mut().find(|item| item.id == *id) {
+        if !clean_label.is_empty() {
+            existing.label = clean_label;
+        }
+    } else {
+        if entries.len() >= DEVICES_MAX {
+            return Err(DevicesWriteError::Full { max: DEVICES_MAX });
+        }
+        entries.push(entry.clone());
+    }
+    write_entries(path, &entries)?;
+    Ok(entry)
+}
+
+pub fn revoke(path: &Path, id: &DeviceId) -> Result<bool, DevicesWriteError> {
+    let Some(parent) = path.parent() else {
+        return Err(DevicesWriteError::Io(format!(
+            "{}: devices file has no parent directory",
+            path.display()
+        )));
+    };
+    if !parent.exists() {
+        return Ok(false);
+    }
+    let _lock = acquire_devices_lock(path)?;
+    let Some(text) = read_devices_text(path)
+        .map_err(|why| DevicesWriteError::Io(format!("{}: {why}", path.display())))?
+    else {
+        return Ok(false);
+    };
+    let mut entries = entries_of(&text)
+        .map_err(|why| DevicesWriteError::Io(format!("{}: {why}", path.display())))?;
+    let before = entries.len();
+    entries.retain(|entry| entry.id != *id);
+    if entries.len() == before {
+        return Ok(false);
+    }
+    write_entries(path, &entries)?;
+    Ok(true)
+}
+
+fn read_devices_text(path: &Path) -> Result<Option<String>, String> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Allowed::default()),
-        Err(error) => return Err(said(&error)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
     };
-    owned_by_me(&file).map_err(|why| said(&why))?;
+    owned_by_me(&file)?;
     let mut text = Vec::new();
     file.take(READ_MAX + 1)
         .read_to_end(&mut text)
-        .map_err(|error| said(&error))?;
+        .map_err(|error| error.to_string())?;
     let bytes = u64::try_from(text.len()).expect("a length fits in 64 bits");
     if bytes > READ_MAX {
-        return Err(said(&format!("it is longer than {READ_MAX} bytes")));
+        return Err(format!("it is longer than {READ_MAX} bytes"));
     }
-    let text = String::from_utf8(text).map_err(|_| said(&"it is not UTF-8"))?;
-    allowed_of(&text).map_err(|why| said(&why))
+    String::from_utf8(text)
+        .map(Some)
+        .map_err(|_| "it is not UTF-8".to_owned())
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), DevicesWriteError> {
+    let parent = path.parent().ok_or_else(|| {
+        DevicesWriteError::Io(format!(
+            "{}: devices file has no parent directory",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|error| DevicesWriteError::Io(format!("{}: {error}", parent.display())))
+}
+
+fn acquire_devices_lock(path: &Path) -> Result<FileLock, DevicesWriteError> {
+    let lock_path = lock_path_for(path)?;
+    FileLock::acquire(&lock_path)
+        .map_err(|error| DevicesWriteError::Io(format!("{}: {error}", lock_path.display())))
+}
+
+fn lock_path_for(path: &Path) -> Result<PathBuf, DevicesWriteError> {
+    let parent = path.parent().ok_or_else(|| {
+        DevicesWriteError::Io(format!(
+            "{}: devices file has no parent directory",
+            path.display()
+        ))
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            DevicesWriteError::Io(format!(
+                "{}: devices file has no UTF-8 name",
+                path.display()
+            ))
+        })?;
+    Ok(parent.join(format!(".{name}.lock")))
+}
+
+fn write_entries(path: &Path, entries: &[DeviceEntry]) -> Result<(), DevicesWriteError> {
+    let mut rendered = String::new();
+    for entry in entries {
+        rendered.push_str(&entry.id.0);
+        if !entry.label.is_empty() {
+            rendered.push(' ');
+            rendered.push_str(&entry.label);
+        }
+        rendered.push('\n');
+    }
+    let bytes = u64::try_from(rendered.len()).expect("a length fits in 64 bits");
+    if bytes > READ_MAX {
+        return Err(DevicesWriteError::TooLarge { max: READ_MAX });
+    }
+    fs_atomic::atomic_write(path, rendered.as_bytes(), 0o600)
+        .map_err(|error| DevicesWriteError::Io(format!("{}: {error}", path.display())))?;
+    Ok(())
 }
 
 pub(crate) fn owned_by_me(file: &File) -> Result<(), String> {
@@ -247,5 +451,44 @@ mod tests {
             );
             assert_eq!(refused, why);
         }
+    }
+
+    #[test]
+    fn add_writes_0600_enforces_max_16_and_revoke_removes_entry() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("nested").join(FILE);
+
+        let added = add(&path, &id("nPhone1CNTRL"), "phone.tail1.ts.net.\nspoof").unwrap();
+        assert_eq!(added.id, id("nPhone1CNTRL"));
+        assert_eq!(added.label, "phone.tail1.ts.net. spoof");
+
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let listed = list(&path).unwrap();
+        assert_eq!(listed, vec![added]);
+        assert!(allowed(&path).unwrap().lets_in(&id("nPhone1CNTRL")));
+
+        add(&path, &id("nPhone1CNTRL"), "renamed").unwrap();
+        let listed = list(&path).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].label, "renamed");
+
+        for idx in 2..=DEVICES_MAX {
+            add(&path, &id(&format!("nPhone{idx}CNTRL")), "extra").unwrap();
+        }
+        assert_eq!(
+            add(&path, &id("nOverflowCNTRL"), "overflow").unwrap_err(),
+            DevicesWriteError::Full { max: DEVICES_MAX }
+        );
+
+        assert!(revoke(&path, &id("nPhone1CNTRL")).unwrap());
+        assert!(!revoke(&path, &id("nPhone1CNTRL")).unwrap());
+        assert!(!allowed(&path).unwrap().lets_in(&id("nPhone1CNTRL")));
+        assert_eq!(list(&path).unwrap().len(), DEVICES_MAX - 1);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -121,9 +121,9 @@ use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agent_defaults, agy, builds, checks, claude, claude_status, client, codex,
     custom_agents, devices, discovery, eza, fetches, flows, git, github, journal, keeps, log,
-    machine, needs, orchestrators, owns, pi, ports, printed, program, projects, push_devices,
-    release, remote, repositories, review_watch, sessions, skills, state, tailnet, talk, terminate,
-    topics, watch, work,
+    machine, needs, orchestrators, owns, pairing, pi, ports, printed, program, projects,
+    push_devices, release, remote, repositories, review_watch, sessions, skills, state, tailnet,
+    talk, terminate, topics, watch, work,
 };
 
 mod flow_terms;
@@ -450,6 +450,9 @@ pub async fn serve(
         log::say(&format!("what goes wrong is kept in no log: {why}"));
     }
     let listings = Arc::new(work::Listings::default());
+    let pairing = Arc::new(pairing::PairingManager::new());
+    let tailnet_state = Arc::new(tailnet::TailnetState::default());
+    let tailnet_wake = Arc::new(tokio::sync::Notify::new());
     let host = Arc::new(Host {
         started,
         machine,
@@ -474,6 +477,9 @@ pub async fn serve(
         sessions: Arc::default(),
         push_devices,
         devices_file: devices_file.clone(),
+        pairing: Arc::clone(&pairing),
+        tailnet_state: Arc::clone(&tailnet_state),
+        tailnet_wake: Arc::clone(&tailnet_wake),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -503,7 +509,13 @@ pub async fn serve(
                 Ok(_) | Err(_) => {}
             }
         };
-        let incoming = tailnet::incoming(SWEEP, devices_file);
+        let incoming = tailnet::incoming(
+            SWEEP,
+            devices_file,
+            Arc::clone(&pairing),
+            Arc::clone(&tailnet_state),
+            Arc::clone(&tailnet_wake),
+        );
         let served = router(tailnet::server())
             .add_service(DaemonServer::new(OverTailnet(Arc::clone(&host))))
             .add_service(DaemonFramesServer::new(OverTailnet(Arc::clone(&host))))
@@ -891,6 +903,9 @@ struct Host {
     sessions: Arc<sessions::SessionIndex>,
     push_devices: Arc<push_devices::PushDeviceStore>,
     devices_file: Option<PathBuf>,
+    pairing: Arc<pairing::PairingManager>,
+    tailnet_state: Arc<tailnet::TailnetState>,
+    tailnet_wake: Arc<tokio::sync::Notify>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -2140,6 +2155,175 @@ impl Daemon for Host {
             .await?
             .map_err(push_store_status)?;
         Ok(Response::new(api::UnregisterPushDeviceResponse {}))
+    }
+
+    type StartPairingStream = Counted<Result<api::StartPairingResponse, Status>>;
+
+    async fn start_pairing(
+        &self,
+        _request: Request<api::StartPairingRequest>,
+    ) -> Result<Response<Self::StartPairingStream>, Status> {
+        if self.devices_file.is_none() {
+            return Err(Status::failed_precondition(
+                "tailnet device pairing is unavailable because luned is off the tailnet",
+            ));
+        }
+        let host = match self.tailnet_state.host() {
+            Some(host) => host,
+            None => match tailnet::current_host().await {
+                Ok(host) => {
+                    self.tailnet_state.set_host(Some(host.clone()));
+                    host
+                }
+                Err(why) => {
+                    return Err(Status::failed_precondition(format!(
+                        "Tailscale is not ready for pairing: {why}"
+                    )));
+                }
+            },
+        };
+        let session = self.pairing.start().map_err(|error| match error {
+            pairing::PairingError::TooManyActive { .. } => {
+                Status::resource_exhausted(error.to_string())
+            }
+            pairing::PairingError::Entropy(_) => Status::internal(error.to_string()),
+            pairing::PairingError::InvalidToken => Status::permission_denied(error.to_string()),
+        })?;
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let started = api::StartPairingResponse {
+            event: Some(api::start_pairing_response::Event::Started(
+                api::start_pairing_response::Started {
+                    token: session.token.as_str().to_owned(),
+                    host,
+                    ttl_seconds: pairing::TTL_SECONDS,
+                },
+            )),
+        };
+        let _ = tx.send(Ok(started)).await;
+        let pairing = Arc::clone(&self.pairing);
+        let session_id = session.id;
+        let expires_at = tokio::time::Instant::from_std(session.expires_at);
+        let mut claimed = session.claimed;
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                () = tx.closed() => {
+                    pairing.cancel(session_id);
+                    return;
+                }
+                claimed = &mut claimed => {
+                    match claimed {
+                        Ok(device) => Some(api::StartPairingResponse {
+                            event: Some(api::start_pairing_response::Event::Claimed(
+                                api::PairedDevice {
+                                    id: device.id.to_string(),
+                                    label: device.label,
+                                },
+                            )),
+                        }),
+                        Err(_) => None,
+                    }
+                }
+                () = tokio::time::sleep_until(expires_at) => {
+                    pairing.cancel(session_id);
+                    Some(api::StartPairingResponse {
+                        event: Some(api::start_pairing_response::Event::Expired(())),
+                    })
+                }
+            };
+            if let Some(response) = outcome {
+                let _ = tx.send(Ok(response)).await;
+            }
+        });
+        Ok(Response::new(self.counted(ReceiverStream::new(rx))))
+    }
+
+    async fn list_devices(
+        &self,
+        _request: Request<api::ListDevicesRequest>,
+    ) -> Result<Response<api::ListDevicesResponse>, Status> {
+        let Some(devices_file) = self.devices_file.clone() else {
+            return Err(Status::failed_precondition(
+                "tailnet device allowlist is unavailable",
+            ));
+        };
+        let entries = blocking(move || devices::list(&devices_file))
+            .await?
+            .map_err(Status::failed_precondition)?;
+        let devices = entries
+            .into_iter()
+            .map(|entry| api::PairedDevice {
+                id: entry.id.to_string(),
+                label: entry.label,
+            })
+            .collect();
+        Ok(Response::new(api::ListDevicesResponse { devices }))
+    }
+
+    async fn revoke_device(
+        &self,
+        request: Request<api::RevokeDeviceRequest>,
+    ) -> Result<Response<api::RevokeDeviceResponse>, Status> {
+        let Some(devices_file) = self.devices_file.clone() else {
+            return Err(Status::failed_precondition(
+                "tailnet device allowlist is unavailable",
+            ));
+        };
+        let raw_id = request.into_inner().id;
+        let device_id = devices::DeviceId::try_from(raw_id.trim().to_owned())
+            .map_err(Status::invalid_argument)?;
+        let revoke_id = device_id.clone();
+        let removed = blocking(move || devices::revoke(&devices_file, &revoke_id))
+            .await?
+            .map_err(devices_write_status)?;
+        let store = Arc::clone(&self.push_devices);
+        let push_id = device_id.clone();
+        blocking(move || store.unregister(&push_id, None))
+            .await?
+            .map_err(push_store_status)?;
+        if removed {
+            log::say(&format!("revoked tailnet device {device_id}"));
+            self.tailnet_wake.notify_one();
+        }
+        Ok(Response::new(api::RevokeDeviceResponse { removed }))
+    }
+
+    async fn claim_pairing(
+        &self,
+        request: Request<api::ClaimPairingRequest>,
+    ) -> Result<Response<api::ClaimPairingResponse>, Status> {
+        let Some(info) = request.extensions().get::<tailnet::TailnetConnectInfo>() else {
+            return Err(Status::permission_denied(
+                "pairing claim requires a verified Tailscale peer",
+            ));
+        };
+        let device_id = info.device().clone();
+        let peer_name = info.peer_name().to_owned();
+        let Some(devices_file) = self.devices_file.clone() else {
+            return Err(Status::failed_precondition(
+                "tailnet device allowlist is unavailable",
+            ));
+        };
+        let token = request.into_inner().token;
+        let claimed = self
+            .pairing
+            .claim(&token)
+            .map_err(|error| Status::permission_denied(error.to_string()))?;
+        let add_id = device_id.clone();
+        let add_name = peer_name.clone();
+        let entry = blocking(move || devices::add(&devices_file, &add_id, &add_name))
+            .await?
+            .map_err(devices_write_status)?;
+        log::say(&format!("paired tailnet device {}", entry.id));
+        claimed.notify(pairing::ClaimedDevice {
+            id: entry.id,
+            label: entry.label,
+        });
+        let host = self.tailnet_state.host().unwrap_or_default();
+        let machine_id = self.machine.map(|id| id.to_string()).unwrap_or_default();
+        Ok(Response::new(api::ClaimPairingResponse {
+            host,
+            machine_id,
+        }))
     }
 
     async fn issue_repositories(
@@ -5187,6 +5371,18 @@ fn push_store_status(error: push_devices::PushStoreError) -> Status {
     }
 }
 
+fn devices_write_status(error: devices::DevicesWriteError) -> Status {
+    match error {
+        devices::DevicesWriteError::Full { .. } | devices::DevicesWriteError::TooLarge { .. } => {
+            Status::resource_exhausted(error.to_string())
+        }
+        devices::DevicesWriteError::Io(why) => {
+            log::say(&format!("tailnet devices allowlist write failed: {why}"));
+            Status::internal("tailnet devices allowlist could not be updated")
+        }
+    }
+}
+
 impl Host {
     async fn verified_tailnet_device<T>(
         &self,
@@ -5197,6 +5393,11 @@ impl Host {
                 "push device registration requires an allowlisted Tailscale peer",
             ));
         };
+        if info.is_pairing_only() {
+            return Err(Status::permission_denied(
+                "device must complete pairing before calling this RPC",
+            ));
+        }
         let Some(devices_file) = self.devices_file.clone() else {
             return Err(Status::permission_denied(
                 "tailnet device allowlist is unavailable",
@@ -5946,6 +6147,7 @@ mod tests {
     use crate::asks::{AskMode, SessionModes, Step};
     use crate::core::{self, Wakes};
     use crate::devices;
+    use crate::pairing;
     use crate::push_devices;
     use crate::remote::Standing;
     use crate::tailnet;
@@ -6110,6 +6312,9 @@ mod tests {
             sessions: Arc::default(),
             push_devices: Arc::new(push_devices::PushDeviceStore::in_memory()),
             devices_file: None,
+            pairing: Arc::new(pairing::PairingManager::new()),
+            tailnet_state: Arc::new(tailnet::TailnetState::default()),
+            tailnet_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -7203,6 +7408,139 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), Code::PermissionDenied);
+        });
+    }
+
+    #[test]
+    fn pairing_flow_claims_once_writes_0600_lists_and_revokes_with_push_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio_stream::StreamExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let devices_path = dir.path().join(devices::FILE);
+        let push_path = dir.path().join(push_devices::FILE);
+        let store = Arc::new(push_devices::PushDeviceStore::open_at(push_path));
+        let wake = Arc::new(tokio::sync::Notify::new());
+
+        let (core, _core_rx) = mpsc::sync_channel(1);
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let host = Host {
+            machine: Some(lune_protocol::machine::MachineId::of(0x0123_4567_89ab_cdef).unwrap()),
+            push_devices: Arc::clone(&store),
+            devices_file: Some(devices_path.clone()),
+            tailnet_state: Arc::new(tailnet::TailnetState::with_host("desktop.tail1.ts.net")),
+            tailnet_wake: Arc::clone(&wake),
+            ..host_with(core, layouts)
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut stream = host
+                .start_pairing(Request::new(api::StartPairingRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let first = stream.next().await.unwrap().unwrap();
+            let Some(api::start_pairing_response::Event::Started(started)) = first.event else {
+                panic!("expected Started event");
+            };
+            assert_eq!(started.host, "desktop.tail1.ts.net");
+            assert_eq!(started.ttl_seconds, pairing::TTL_SECONDS);
+
+            let mut wrong = Request::new(api::ClaimPairingRequest {
+                token: "wrong-token".to_owned(),
+            });
+            wrong
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_pairing_test(
+                    devices::DeviceId::try_from("nPhone9CNTRL".to_owned()).unwrap(),
+                    "iphone.tail1.ts.net".to_owned(),
+                ));
+            let err = host.claim_pairing(wrong).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+            assert!(!devices_path.exists());
+
+            let no_peer = Request::new(api::ClaimPairingRequest {
+                token: started.token.clone(),
+            });
+            let err = host.claim_pairing(no_peer).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+
+            let mut claim = Request::new(api::ClaimPairingRequest {
+                token: started.token.clone(),
+            });
+            claim
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_pairing_test(
+                    devices::DeviceId::try_from("nPhone9CNTRL".to_owned()).unwrap(),
+                    "iphone.tail1.ts.net".to_owned(),
+                ));
+            let response = host.claim_pairing(claim).await.unwrap().into_inner();
+            assert_eq!(response.host, "desktop.tail1.ts.net");
+            assert_eq!(response.machine_id, "0123456789abcdef");
+
+            let mode = fs::metadata(&devices_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let second = stream.next().await.unwrap().unwrap();
+            let Some(api::start_pairing_response::Event::Claimed(claimed)) = second.event else {
+                panic!("expected Claimed event");
+            };
+            assert_eq!(claimed.id, "nPhone9CNTRL");
+            assert_eq!(claimed.label, "iphone.tail1.ts.net");
+
+            let mut replay = Request::new(api::ClaimPairingRequest {
+                token: started.token,
+            });
+            replay
+                .extensions_mut()
+                .insert(tailnet::TailnetConnectInfo::for_pairing_test(
+                    devices::DeviceId::try_from("nOther2CNTRL".to_owned()).unwrap(),
+                    "other.tail1.ts.net".to_owned(),
+                ));
+            let err = host.claim_pairing(replay).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+
+            let listed = host
+                .list_devices(Request::new(api::ListDevicesRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(listed.devices.len(), 1);
+            assert_eq!(listed.devices[0].id, "nPhone9CNTRL");
+            assert_eq!(listed.devices[0].label, "iphone.tail1.ts.net");
+
+            store
+                .register(
+                    devices::DeviceId::try_from("nPhone9CNTRL".to_owned()).unwrap(),
+                    push_devices::PushToken::parse(&"b".repeat(64)).unwrap(),
+                    push_devices::PushEnvironment::Production,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(store.snapshot().len(), 1);
+
+            let notified = wake.notified();
+            let revoked = host
+                .revoke_device(Request::new(api::RevokeDeviceRequest {
+                    id: "nPhone9CNTRL".to_owned(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(revoked.removed);
+            notified.await;
+
+            assert_eq!(store.snapshot().len(), 0);
+            let listed = host
+                .list_devices(Request::new(api::ListDevicesRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(listed.devices, Vec::new());
         });
     }
 }

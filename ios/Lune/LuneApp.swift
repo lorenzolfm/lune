@@ -7,6 +7,7 @@ struct LuneApp: App {
     @UIApplicationDelegateAdaptor(LuneAppDelegate.self) private var appDelegate
     @State private var luned = Luned()
     @State private var pushRouter = PushRouter()
+    @State private var pairing = PairingCoordinator()
     @State private var sensory = SensoryBus()
     @State private var announcements = AnnouncementBus()
     @Environment(\.scenePhase) private var phase
@@ -30,6 +31,7 @@ struct LuneApp: App {
             }
             .environment(luned)
             .environment(pushRouter)
+            .environment(pairing)
             .environment(sensory)
             .environment(announcements)
             .background(SensoryBusHost(bus: sensory))
@@ -45,6 +47,37 @@ struct LuneApp: App {
                     appDelegate.requestAuthorizationIfNeeded()
                 }
             }
+            .onOpenURL { url in
+                guard let link = PairingLink(url: url) else { return }
+                Task {
+                    _ = await pairing.pair(
+                        link,
+                        luned: luned,
+                        sensory: sensory,
+                        announcements: announcements,
+                        presentAlertOnError: true
+                    )
+                }
+            }
+            .alert(
+                "Couldn't pair machine",
+                isPresented: Binding(
+                    get: { pairing.alertMessage != nil },
+                    set: { shown in
+                        if !shown {
+                            pairing.alertMessage = nil
+                        }
+                    }
+                ),
+                actions: {
+                    Button("OK", role: .cancel) {
+                        pairing.alertMessage = nil
+                    }
+                },
+                message: {
+                    Text(pairing.alertMessage ?? "")
+                }
+            )
             .onChange(of: luned.hasModel) { _, ready in
                 if ready {
                     if phase == .active {

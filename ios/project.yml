@@ -37,6 +37,13 @@ targets:
       path: build/Lune.entitlements
       properties:
         aps-environment: development
+    info:
+      path: build/Lune-Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: com.lorenzolfm.lune
+            CFBundleURLSchemes:
+              - lune
     dependencies:
       - target: LunePhone
       - framework: build/LunePhone.xcframework
@@ -53,6 +60,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: true
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSCameraUsageDescription: Scan a pairing QR code shown by lune on your desktop.
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate prompts and replies from your phone.
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Transcribe your voice into prompts and replies on device.
   LuneTests:

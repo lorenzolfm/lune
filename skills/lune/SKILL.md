@@ -106,6 +106,9 @@ lune mcp remove <name>
 lune mcp toggle <name> [--project <name>] [--enable|--disable]
 lune mcp import [--from <claude|codex|all>] [--dry-run] [--overwrite]
 lune mcp check [--project <name>] [--json]
+lune devices pair
+lune devices list
+lune devices revoke <id>
 lune terminate [--yes <plan>]
 lune info
 lune doctor

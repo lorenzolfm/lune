@@ -1027,6 +1027,37 @@ impl Daemon for StandIn {
         ))
     }
 
+    type StartPairingStream =
+        tokio_stream::wrappers::ReceiverStream<Result<api::StartPairingResponse, Status>>;
+
+    async fn start_pairing(
+        &self,
+        _: Request<api::StartPairingRequest>,
+    ) -> Result<Response<Self::StartPairingStream>, Status> {
+        Err(Status::unimplemented("StandIn does not start pairing"))
+    }
+
+    async fn list_devices(
+        &self,
+        _: Request<api::ListDevicesRequest>,
+    ) -> Result<Response<api::ListDevicesResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not list devices"))
+    }
+
+    async fn revoke_device(
+        &self,
+        _: Request<api::RevokeDeviceRequest>,
+    ) -> Result<Response<api::RevokeDeviceResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not revoke devices"))
+    }
+
+    async fn claim_pairing(
+        &self,
+        _: Request<api::ClaimPairingRequest>,
+    ) -> Result<Response<api::ClaimPairingResponse>, Status> {
+        Err(Status::unimplemented("StandIn does not claim pairing"))
+    }
+
     async fn list_worktree_files(
         &self,
         _: Request<api::ListWorktreeFilesRequest>,

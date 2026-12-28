@@ -44,6 +44,19 @@ fn unserved(call: &str) -> UnservedCall {
     UnservedCall::new(call)
 }
 
+fn require_allowed<T>(request: &Request<T>) -> Result<(), Status> {
+    if request
+        .extensions()
+        .get::<crate::tailnet::TailnetConnectInfo>()
+        .is_some_and(crate::tailnet::TailnetConnectInfo::is_pairing_only)
+    {
+        return Err(Status::permission_denied(
+            "device must complete pairing before calling this RPC",
+        ));
+    }
+    Ok(())
+}
+
 fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
     let unserved_change = |change: &str| Err(unserved(&format!("ChangeProjects {change}")));
     match change {
@@ -228,9 +241,11 @@ impl Daemon for OverTailnet {
     type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
     type RebaseStream = <Host as Daemon>::RebaseStream;
     type ShowStream = <Host as Daemon>::ShowStream;
+    type StartPairingStream = <Host as Daemon>::StartPairingStream;
     type TunnelStream = <Host as Daemon>::TunnelStream;
 
     async fn answer(&self, request: Request<AnswerRequest>) -> Result<Response<()>, Status> {
+        require_allowed(&request)?;
         Daemon::answer(&*self.0, request).await
     }
 
@@ -238,6 +253,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<AskRequest>,
     ) -> Result<Response<Self::AskStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         #[expect(
             deprecated,
@@ -266,6 +282,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<ChangeProjectsRequest>,
     ) -> Result<Response<ChangeProjectsResponse>, Status> {
+        require_allowed(&request)?;
         served_change(request.get_ref().change.as_ref())?;
         Daemon::change_projects(&*self.0, request).await
     }
@@ -274,6 +291,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
+        require_allowed(&request)?;
         Daemon::file_issue(&*self.0, request).await
     }
 
@@ -295,6 +313,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<IssueRepositoriesRequest>,
     ) -> Result<Response<IssueRepositoriesResponse>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("IssueRepositories", req.on.as_ref(), &req.dir)
@@ -388,6 +407,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::need_done(&*self.0, request).await
     }
 
@@ -402,6 +422,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<TalkBriefRequest>,
     ) -> Result<Response<TalkBriefResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::talk_brief(&*self.0, request).await
     }
 
@@ -409,6 +430,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::ListOvernightQueueRequest>,
     ) -> Result<Response<api::ListOvernightQueueResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::list_overnight_queue(&*self.0, request).await
     }
 
@@ -416,6 +438,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::AddOvernightQueueRequest>,
     ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::add_overnight_queue(&*self.0, request).await
     }
 
@@ -423,6 +446,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::RemoveOvernightQueueRequest>,
     ) -> Result<Response<api::RemoveOvernightQueueResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::remove_overnight_queue(&*self.0, request).await
     }
 
@@ -430,6 +454,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::PruneOvernightQueueRequest>,
     ) -> Result<Response<api::PruneOvernightQueueResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::prune_overnight_queue(&*self.0, request).await
     }
 
@@ -519,6 +544,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<ListWorkRequest>,
     ) -> Result<Response<Self::ListWorkStream>, Status> {
+        require_allowed(&request)?;
         Daemon::list_work(&*self.0, request).await
     }
 
@@ -533,6 +559,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<MakeWorktreeRequest>,
     ) -> Result<Response<Self::MakeWorktreeStream>, Status> {
+        require_allowed(&request)?;
         served_make_target(request.get_ref().folder.as_deref())?;
         served_opens(request.get_ref().opens.as_ref())?;
         Daemon::make_worktree(&*self.0, request).await
@@ -542,6 +569,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<PruneRequest>,
     ) -> Result<Response<Self::PruneStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("Prune", req.on.as_ref(), &req.dir)
@@ -554,6 +582,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<PrunesRequest>,
     ) -> Result<Response<Self::PrunesStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("Prunes", req.on.as_ref(), &req.dir)
@@ -566,6 +595,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<RebaseRequest>,
     ) -> Result<Response<Self::RebaseStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("Rebase", req.on.as_ref(), &req.dir)
@@ -578,6 +608,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<api::GitStatusRequest>,
     ) -> Result<Response<api::GitStatusResponse>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("GitStatus", req.on.as_ref(), &req.dir)
@@ -590,6 +621,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<api::GitStageRequest>,
     ) -> Result<Response<api::GitStageResponse>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("GitStage", req.on.as_ref(), &req.dir)
@@ -602,6 +634,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<api::GitCommitRequest>,
     ) -> Result<Response<Self::GitCommitStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("GitCommit", req.on.as_ref(), &req.dir)
@@ -614,6 +647,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<api::GitPushRequest>,
     ) -> Result<Response<Self::GitPushStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("GitPush", req.on.as_ref(), &req.dir)
@@ -626,6 +660,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<api::CreatePullRequestRequest>,
     ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("CreatePullRequest", req.on.as_ref(), &req.dir)
@@ -638,6 +673,7 @@ impl Daemon for OverTailnet {
         &self,
         mut request: Request<api::DraftSourceControlRequest>,
     ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        require_allowed(&request)?;
         let req = request.get_mut();
         req.dir = self
             .served_dir("DraftSourceControl", req.on.as_ref(), &req.dir)
@@ -650,6 +686,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::RegisterPushDeviceRequest>,
     ) -> Result<Response<api::RegisterPushDeviceResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::register_push_device(&*self.0, request).await
     }
 
@@ -657,13 +694,43 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::UnregisterPushDeviceRequest>,
     ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::unregister_push_device(&*self.0, request).await
+    }
+
+    async fn start_pairing(
+        &self,
+        _: Request<api::StartPairingRequest>,
+    ) -> Result<Response<Self::StartPairingStream>, Status> {
+        Err(unserved("StartPairing").into())
+    }
+
+    async fn list_devices(
+        &self,
+        _: Request<api::ListDevicesRequest>,
+    ) -> Result<Response<api::ListDevicesResponse>, Status> {
+        Err(unserved("ListDevices").into())
+    }
+
+    async fn revoke_device(
+        &self,
+        _: Request<api::RevokeDeviceRequest>,
+    ) -> Result<Response<api::RevokeDeviceResponse>, Status> {
+        Err(unserved("RevokeDevice").into())
+    }
+
+    async fn claim_pairing(
+        &self,
+        request: Request<api::ClaimPairingRequest>,
+    ) -> Result<Response<api::ClaimPairingResponse>, Status> {
+        Daemon::claim_pairing(&*self.0, request).await
     }
 
     async fn waiting(
         &self,
         request: Request<WaitingRequest>,
     ) -> Result<Response<WaitingResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::waiting(&*self.0, request).await
     }
 
@@ -671,6 +738,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::WatchRequest>,
     ) -> Result<Response<api::Host>, Status> {
+        require_allowed(&request)?;
         Daemon::watch(&*self.0, request).await
     }
 
@@ -678,6 +746,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::WatchChangesRequest>,
     ) -> Result<Response<api::WatchResponse>, Status> {
+        require_allowed(&request)?;
         if request.get_ref().after.is_none() {
             self.0.talk.phone_opened(SystemTime::now());
         }
@@ -844,6 +913,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<Streaming<FramesRequest>>,
     ) -> Result<Response<Self::FramesStream>, Status> {
+        require_allowed(&request)?;
         self.0
             .frames_served(
                 request,
@@ -859,6 +929,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<Streaming<HoldSizeRequest>>,
     ) -> Result<Response<Self::HoldSizeStream>, Status> {
+        require_allowed(&request)?;
         Daemon::hold_size(&*self.0, request).await
     }
 
@@ -880,6 +951,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::start_flow(&*self.0, request).await
     }
 
@@ -887,6 +959,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<StartReviewFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::start_review_flow(&*self.0, request).await
     }
 
@@ -894,6 +967,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<StartReviewFixFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::start_review_fix_flow(&*self.0, request).await
     }
 
@@ -901,6 +975,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<ControlFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::control_flow(&*self.0, request).await
     }
 
@@ -908,6 +983,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<SetFlowLimitsRequest>,
     ) -> Result<Response<SetFlowLimitsResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::set_flow_limits(&*self.0, request).await
     }
 
@@ -915,6 +991,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<SetFlowHoldRequest>,
     ) -> Result<Response<SetFlowHoldResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::set_flow_hold(&*self.0, request).await
     }
 
@@ -922,6 +999,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::MoveFlowRequest>,
     ) -> Result<Response<api::MoveFlowResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::move_flow(&*self.0, request).await
     }
 
@@ -936,6 +1014,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<ListFlowsRequest>,
     ) -> Result<Response<ListFlowsResponse>, Status> {
+        require_allowed(&request)?;
         Daemon::list_flows(&*self.0, request).await
     }
 
@@ -1039,6 +1118,7 @@ impl DaemonFrames for OverTailnet {
         &self,
         request: Request<Streaming<FramesRequest>>,
     ) -> Result<Response<Self::PackedFramesStream>, Status> {
+        require_allowed(&request)?;
         self.0
             .packed_frames_served(
                 request,
@@ -1312,6 +1392,9 @@ mod tests {
                 sessions: Arc::default(),
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
+                pairing: Arc::new(crate::pairing::PairingManager::new()),
+                tailnet_state: Arc::new(crate::tailnet::TailnetState::default()),
+                tailnet_wake: Arc::new(tokio::sync::Notify::new()),
                 cloning: Arc::default(),
                 promoting: Arc::default(),
                 ack_posts: Arc::default(),
@@ -2332,6 +2415,32 @@ mod tests {
             ) -> Result<Response<api::UnregisterPushDeviceResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            type StartPairingStream =
+                tokio_stream::wrappers::ReceiverStream<Result<api::StartPairingResponse, Status>>;
+            async fn start_pairing(
+                &self,
+                _: Request<api::StartPairingRequest>,
+            ) -> Result<Response<Self::StartPairingStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_devices(
+                &self,
+                _: Request<api::ListDevicesRequest>,
+            ) -> Result<Response<api::ListDevicesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn revoke_device(
+                &self,
+                _: Request<api::RevokeDeviceRequest>,
+            ) -> Result<Response<api::RevokeDeviceResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn claim_pairing(
+                &self,
+                _: Request<api::ClaimPairingRequest>,
+            ) -> Result<Response<api::ClaimPairingResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn waiting(
                 &self,
                 _: Request<WaitingRequest>,
@@ -2684,6 +2793,9 @@ mod tests {
                     sessions: Arc::default(),
                     push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                     devices_file: None,
+                    pairing: Arc::new(crate::pairing::PairingManager::new()),
+                    tailnet_state: Arc::new(crate::tailnet::TailnetState::default()),
+                    tailnet_wake: Arc::new(tokio::sync::Notify::new()),
                     cloning: Arc::default(),
                     promoting: Arc::default(),
                     ack_posts: Arc::default(),
@@ -2866,6 +2978,9 @@ mod tests {
                 sessions: Arc::default(),
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
+                pairing: Arc::new(crate::pairing::PairingManager::new()),
+                tailnet_state: Arc::new(crate::tailnet::TailnetState::default()),
+                tailnet_wake: Arc::new(tokio::sync::Notify::new()),
                 cloning: Arc::default(),
                 promoting: Arc::default(),
                 ack_posts: Arc::default(),
@@ -3149,6 +3264,9 @@ mod tests {
                     sessions: Arc::default(),
                     push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                     devices_file: None,
+                    pairing: Arc::new(crate::pairing::PairingManager::new()),
+                    tailnet_state: Arc::new(crate::tailnet::TailnetState::default()),
+                    tailnet_wake: Arc::new(tokio::sync::Notify::new()),
                     cloning: Arc::default(),
                     promoting: Arc::default(),
                     ack_posts: Arc::default(),
@@ -3512,6 +3630,9 @@ mod tests {
                 sessions: Arc::default(),
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
+                pairing: Arc::new(crate::pairing::PairingManager::new()),
+                tailnet_state: Arc::new(crate::tailnet::TailnetState::default()),
+                tailnet_wake: Arc::new(tokio::sync::Notify::new()),
                 cloning: Arc::default(),
                 promoting: Arc::default(),
                 ack_posts: Arc::default(),
@@ -3759,6 +3880,9 @@ mod tests {
                 sessions: Arc::default(),
                 push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
                 devices_file: None,
+                pairing: Arc::new(crate::pairing::PairingManager::new()),
+                tailnet_state: Arc::new(crate::tailnet::TailnetState::default()),
+                tailnet_wake: Arc::new(tokio::sync::Notify::new()),
                 cloning: Arc::default(),
                 promoting: Arc::default(),
                 ack_posts: Arc::default(),
@@ -3818,6 +3942,154 @@ mod tests {
             assert_eq!(local_err.code(), Code::InvalidArgument);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             drop(bridge);
+        });
+    }
+
+    #[test]
+    fn over_tailnet_rejects_device_management_and_restricts_pairing_only_peers_to_claim() {
+        use crate::api::daemon_server::Daemon as _;
+
+        fn pairing_req<T>(body: T) -> tonic::Request<T> {
+            let mut request = tonic::Request::new(body);
+            request
+                .extensions_mut()
+                .insert(crate::tailnet::TailnetConnectInfo::for_pairing_test(
+                    crate::devices::DeviceId::try_from("nPhone7CNTRL".to_owned()).unwrap(),
+                    "phone.tail1.ts.net".to_owned(),
+                ));
+            request
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let devices_path = dir.path().join(crate::devices::FILE);
+        let pairing = Arc::new(crate::pairing::PairingManager::new());
+        let session = pairing.start().unwrap();
+        let token = session.token.as_str().to_owned();
+
+        let (core, _core_rx) = mpsc::sync_channel(1);
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let (review_watch, _rw_rx) = mpsc::sync_channel(1);
+        let (orchestrators, _orch_rx) = mpsc::sync_channel(1);
+        let bridges = Arc::new(crate::remote::Bridges::default());
+        let forwards = Arc::new(crate::forwards::Forwards::new(
+            Arc::clone(&bridges),
+            core.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        let host = Arc::new(Host {
+            started: SystemTime::now(),
+            machine: None,
+            folders: crate::transcripts::Folders::default(),
+            core,
+            watchers: Arc::default(),
+            bridges,
+            layouts,
+            flows,
+            review_watch,
+            orchestrators,
+            automations: mpsc::sync_channel(1).0,
+            talk: crate::talk::TalkHandle::disconnected(),
+            listings: Arc::default(),
+            git_refresher: crate::git::Refresher::disconnected(),
+            ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
+            hardware: Arc::default(),
+            sessions: Arc::default(),
+            push_devices: Arc::new(crate::push_devices::PushDeviceStore::in_memory()),
+            devices_file: Some(devices_path),
+            pairing,
+            tailnet_state: Arc::new(crate::tailnet::TailnetState::with_host(
+                "desktop.tail1.ts.net",
+            )),
+            tailnet_wake: Arc::new(tokio::sync::Notify::new()),
+            cloning: Arc::default(),
+            promoting: Arc::default(),
+            ack_posts: Arc::default(),
+            forwards,
+        });
+        let service = OverTailnet(host);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let start_err = service
+                .start_pairing(tonic::Request::new(api::StartPairingRequest {}))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(start_err.code(), Code::PermissionDenied);
+
+            let list_err = service
+                .list_devices(tonic::Request::new(api::ListDevicesRequest {}))
+                .await
+                .unwrap_err();
+            assert_eq!(list_err.code(), Code::PermissionDenied);
+
+            let revoke_err = service
+                .revoke_device(tonic::Request::new(api::RevokeDeviceRequest {
+                    id: "nPhone7CNTRL".to_owned(),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(revoke_err.code(), Code::PermissionDenied);
+
+            assert_eq!(
+                service
+                    .watch_changes(pairing_req(api::WatchChangesRequest::default()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                service
+                    .waiting(pairing_req(api::WaitingRequest::default()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                service
+                    .answer(pairing_req(api::AnswerRequest::default()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                service
+                    .list_flows(pairing_req(api::ListFlowsRequest::default()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                service
+                    .talk_brief(pairing_req(api::TalkBriefRequest::default()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                service
+                    .register_push_device(pairing_req(api::RegisterPushDeviceRequest::default()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+
+            let claimed = service
+                .claim_pairing(pairing_req(api::ClaimPairingRequest { token }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(claimed.host, "desktop.tail1.ts.net");
         });
     }
 }

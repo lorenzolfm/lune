@@ -53,6 +53,7 @@ pub mod notifications;
 pub mod orchestrators;
 mod osc_7501;
 mod owns;
+mod pairing;
 pub mod panics;
 mod pi;
 pub mod ports;

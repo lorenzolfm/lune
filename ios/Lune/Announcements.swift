@@ -89,6 +89,10 @@ struct Spoken: Equatable {
         Spoken("Added \(host)")
     }
 
+    static func pairedMachine(_ host: String) -> Spoken {
+        Spoken("Paired \(host)")
+    }
+
     static func removedMachines(_ removal: MachineRemoval) -> Spoken {
         switch removal.targets {
         case .single(let host):

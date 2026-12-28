@@ -365,6 +365,81 @@ pub fn tailnet_name(named: &str) -> Result<String, Unanswered> {
     tailnet_uri(named).map(|(host, _)| host)
 }
 
+fn validate_pairing_token(token: &str) -> Result<String, Unanswered> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(Unanswered::refused("Pairing token is empty."));
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn pair_with_channel(
+    fallback_host: String,
+    token: String,
+    handle: Handle,
+    channel: impl FnOnce() -> Channel + Send + 'static,
+) -> Result<String, Unanswered> {
+    match handle
+        .spawn(async move {
+            let daemon = DaemonClient::new(channel())
+                .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
+            let rpc = Rpc::new(daemon, positive::ANSWER_WAIT);
+            let request = api::ClaimPairingRequest { token };
+            let response = rpc
+                .unary_within(
+                    positive::ANSWER_WAIT,
+                    Refusals::Others,
+                    |mut daemon| async move { daemon.claim_pairing(request).await },
+                )
+                .await?;
+            let host = response.host.trim();
+            if host.is_empty() {
+                Ok(fallback_host)
+            } else {
+                tailnet_name(host).or(Ok(fallback_host))
+            }
+        })
+        .await
+    {
+        Ok(done) => done,
+        Err(ended) if ended.is_panic() => panic::resume_unwind(ended.into_panic()),
+        Err(_) => Err(Unanswered::InDoubt {
+            why: Explained::service(ServiceState::ConnectionLost),
+        }),
+    }
+}
+
+#[uniffi::export]
+pub async fn pair(host: String, token: String) -> Result<String, Unanswered> {
+    let fallback_host = tailnet_name(&host)?;
+    let token = validate_pairing_token(&token)?;
+    let endpoint = tailnet(&host)?;
+    let handle = Core::shared_handle()?;
+    pair_with_channel(fallback_host, token, handle, move || {
+        endpoint.connect_lazy()
+    })
+    .await
+}
+
+pub async fn pair_over_socket(
+    host: &str,
+    socket: PathBuf,
+    token: String,
+) -> Result<String, Unanswered> {
+    let fallback_host = tailnet_name(host)?;
+    let token = validate_pairing_token(&token)?;
+    let handle = Core::shared_handle()?;
+    pair_with_channel(fallback_host, token, handle, move || {
+        Endpoint::from_static("http://luned").connect_with_connector_lazy(service_fn(
+            move |_: Uri| {
+                let socket = socket.clone();
+                async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+            },
+        ))
+    })
+    .await
+}
+
 fn tailnet_uri(named: &str) -> Result<(String, Uri), Unanswered> {
     let host = named.trim();
     if host.is_empty() {
@@ -2420,5 +2495,23 @@ mod tests {
 
         let cleared = set_flow_hold_request(None, 7, LandHold::Unheld).unwrap();
         assert_eq!(cleared.hold, Some(Hold::Clear(())));
+    }
+
+    #[test]
+    fn pair_rejects_empty_host_or_token() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(matches!(
+                pair(String::new(), "token".to_owned()).await,
+                Err(Unanswered::Refused { .. })
+            ));
+            assert!(matches!(
+                pair("desktop.tail1.ts.net".to_owned(), "   ".to_owned()).await,
+                Err(Unanswered::Refused { .. })
+            ));
+        });
     }
 }

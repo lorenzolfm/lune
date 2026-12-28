@@ -121,6 +121,10 @@ service Daemon {
   rpc DraftSourceControl(DraftSourceControlRequest) returns (stream DraftSourceControlResponse);
   rpc RegisterPushDevice(RegisterPushDeviceRequest) returns (RegisterPushDeviceResponse);
   rpc UnregisterPushDevice(UnregisterPushDeviceRequest) returns (UnregisterPushDeviceResponse);
+  rpc StartPairing(StartPairingRequest) returns (stream StartPairingResponse);
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+  rpc ClaimPairing(ClaimPairingRequest) returns (ClaimPairingResponse);
 }
 
 service DaemonFrames {
@@ -3554,3 +3558,47 @@ message UnregisterPushDeviceRequest {
 }
 
 message UnregisterPushDeviceResponse {}
+
+message PairedDevice {
+  string id = 1;
+  string label = 2;
+}
+
+message StartPairingRequest {}
+
+message StartPairingResponse {
+  oneof event {
+    Started started = 1;
+    PairedDevice claimed = 2;
+    google.protobuf.Empty expired = 3;
+  }
+
+  message Started {
+    string token = 1;
+    string host = 2;
+    uint32 ttl_seconds = 3;
+  }
+}
+
+message ListDevicesRequest {}
+
+message ListDevicesResponse {
+  repeated PairedDevice devices = 1;
+}
+
+message RevokeDeviceRequest {
+  string id = 1;
+}
+
+message RevokeDeviceResponse {
+  bool removed = 1;
+}
+
+message ClaimPairingRequest {
+  string token = 1;
+}
+
+message ClaimPairingResponse {
+  string host = 1;
+  string machine_id = 2;
+}

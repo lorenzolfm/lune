@@ -4,11 +4,13 @@ import SwiftUI
 
 struct MachineView: View {
     @Environment(Luned.self) private var luned
+    @Environment(PairingCoordinator.self) private var pairing
     @Environment(SensoryBus.self) private var sensory
     @Environment(AnnouncementBus.self) private var announcements
     @State private var typed = ""
     @State private var refused: String?
     @State private var confirmation: DestructiveConfirmation?
+    @State private var scanning = false
 
     var body: some View {
         MoonList {
@@ -78,6 +80,21 @@ struct MachineView: View {
                 }
             }
             Section {
+                Button("Scan QR code", systemImage: "qrcode.viewfinder") {
+                    refused = nil
+                    scanning = true
+                }
+                .disabled(pairing.isPairing)
+                if pairing.isPairing {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
+                        Text("Pairing…")
+                            .foregroundStyle(Palette.mute)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
                 PromptedTextField("Machine name", text: $typed, prompt: "desktop")
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -91,7 +108,7 @@ struct MachineView: View {
                 Text("Add a machine")
             } footer: {
                 Text(
-                    "Enter your machine's Tailscale name or IP address (for example, desktop or 100.101.2.3). Leave out http:// and port numbers."
+                    "Scan the QR code from `lune devices pair`, or enter your machine's Tailscale name or IP address (for example, desktop or 100.101.2.3). Leave out http:// and port numbers."
                 )
             }
         }
@@ -110,6 +127,11 @@ struct MachineView: View {
             }
         }
         .destructiveConfirmation($confirmation)
+        .sheet(isPresented: $scanning) {
+            QRScannerSheet { payload in
+                pairScanned(payload)
+            }
+        }
     }
 
     private func confirmRemove(_ hosts: [String]) {
@@ -152,6 +174,28 @@ struct MachineView: View {
             refused = why
             announcements.post(Spoken.error(why))
             sensory.fire(.error)
+        }
+    }
+
+    private func pairScanned(_ payload: String) {
+        guard let link = PairingLink(code: payload) else {
+            let why = "That QR code is not a valid Lune pairing link."
+            refused = why
+            announcements.post(Spoken.error(why))
+            sensory.fire(.error)
+            return
+        }
+        refused = nil
+        Task {
+            let result = await pairing.pair(
+                link,
+                luned: luned,
+                sensory: sensory,
+                announcements: announcements
+            )
+            if case .failure(let failure) = result {
+                refused = failure.message
+            }
         }
     }
 }
