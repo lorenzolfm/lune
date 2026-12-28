@@ -71,63 +71,31 @@ const FAILED: u8 = 4;
 const _: () = assert!(MAKING.as_secs() < CLONE_PATIENCE.as_secs());
 
 pub(crate) fn new_project(folder: &NewFolder) -> Result<Dir, Unmade> {
-    let mut helper = Command::new(program::luned().map_err(Unmade::Failed)?);
-    helper.args(["new-project", "--", folder.as_str()]);
-    let uncertain = |why: String| {
-        Unmade::InDoubt(format!(
-            "wt new {}: {why}, check the folder before retrying",
-            folder.target()
-        ))
-    };
-    let ran =
-        program::run_alone(&mut helper, MAKING).map_err(|error| uncertain(error.to_string()))?;
-    let Ran::Ended {
-        status,
-        stdout,
-        stderr,
-    } = ran
-    else {
-        return Err(uncertain(format!("timed out after {MAKING:?}")));
-    };
-    if !status.success() {
-        let why =
-            links::failure(&String::from_utf8_lossy(&stderr)).unwrap_or_else(|| status.to_string());
-        return Err(match status.code() {
-            Some(code) if code == i32::from(PRESENT) => Unmade::Present(why),
-            Some(code) if code == i32::from(FAILED) => Unmade::Failed(why),
-            _ => uncertain(why),
-        });
-    }
-    let path = std::str::from_utf8(&stdout).map_err(|error| uncertain(error.to_string()))?;
-    let path = path
-        .strip_suffix('\n')
-        .ok_or_else(|| uncertain("missing worktree".to_owned()))?;
-    Dir::parse(path).map_err(uncertain)
+    run_helper(&["new-project", "--", folder.as_str()], "wt new", folder)
 }
 
 pub(crate) fn make_project(folder: &NewFolder) -> ExitCode {
-    match make(folder) {
-        Ok(worktree) => {
-            println!("{worktree}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("{}{error}", links::WHY);
-            match error {
-                Unmade::Present(_) => ExitCode::from(PRESENT),
-                Unmade::Failed(_) => ExitCode::from(FAILED),
-                Unmade::InDoubt(_) => ExitCode::FAILURE,
-            }
-        }
-    }
+    report_make(make(folder))
 }
 
 pub(crate) fn promote_scratch(scratch: &Dir, folder: &NewFolder) -> Result<Dir, Unmade> {
+    run_helper(
+        &["promote-scratch", "--", scratch.as_str(), folder.as_str()],
+        "promote scratch to",
+        folder,
+    )
+}
+
+pub(crate) fn make_promoted_scratch(scratch: &Dir, folder: &NewFolder) -> ExitCode {
+    report_make(promote(scratch, folder))
+}
+
+fn run_helper(args: &[&str], action: &str, folder: &NewFolder) -> Result<Dir, Unmade> {
     let mut helper = Command::new(program::luned().map_err(Unmade::Failed)?);
-    helper.args(["promote-scratch", "--", scratch.as_str(), folder.as_str()]);
+    helper.args(args);
     let uncertain = |why: String| {
         Unmade::InDoubt(format!(
-            "promote scratch to {}: {why}, check the folder before retrying",
+            "{action} {}: {why}, check the folder before retrying",
             folder.target()
         ))
     };
@@ -157,8 +125,8 @@ pub(crate) fn promote_scratch(scratch: &Dir, folder: &NewFolder) -> Result<Dir, 
     Dir::parse(path).map_err(uncertain)
 }
 
-pub(crate) fn make_promoted_scratch(scratch: &Dir, folder: &NewFolder) -> ExitCode {
-    match promote(scratch, folder) {
+fn report_make(result: Result<Dir, Unmade>) -> ExitCode {
+    match result {
         Ok(worktree) => {
             println!("{worktree}");
             ExitCode::SUCCESS
@@ -267,5 +235,23 @@ mod tests {
         ] {
             assert!(NewFolder::parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn report_make_maps_outcomes_to_helper_exit_codes() {
+        let worktree = Dir::parse("/tmp/project").unwrap();
+        assert_eq!(report_make(Ok(worktree)), ExitCode::SUCCESS);
+        assert_eq!(
+            report_make(Err(Unmade::Present("already present".to_owned()))),
+            ExitCode::from(PRESENT)
+        );
+        assert_eq!(
+            report_make(Err(Unmade::Failed("failed".to_owned()))),
+            ExitCode::from(FAILED)
+        );
+        assert_eq!(
+            report_make(Err(Unmade::InDoubt("uncertain".to_owned()))),
+            ExitCode::FAILURE
+        );
     }
 }
