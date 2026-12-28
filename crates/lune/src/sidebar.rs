@@ -99,11 +99,11 @@ use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
     self, ActivePane, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
-    HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
-    MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
-    PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
-    SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext,
-    WorktreeRow,
+    HiddenReviewsToggle, Hint, InboxPaneContext, InteractiveDid, InteractiveMenu, InteractiveWants,
+    Label, MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid,
+    ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal,
+    SidebarChord, SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants, Watched,
+    WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
 use crate::mutes::Within;
@@ -4569,7 +4569,6 @@ pub struct SidebarState {
     inbox: Sheet<crate::inbox::InboxEntry>,
     inbox_ended: BTreeMap<Machine, InboxEnded>,
     inbox_mode: crate::inbox::InboxMode,
-    activity_filter: crate::inbox::ActivityFilter,
     inbox_badge: usize,
     single_key_shortcuts: SingleKeyShortcuts,
 }
@@ -6132,7 +6131,6 @@ impl SidebarState {
             inbox: Sheet::default(),
             inbox_ended: BTreeMap::new(),
             inbox_mode: crate::inbox::InboxMode::default(),
-            activity_filter: crate::inbox::ActivityFilter::default(),
             inbox_badge: 0,
             single_key_shortcuts: SingleKeyShortcuts::Enabled,
         };
@@ -7909,9 +7907,7 @@ impl SidebarState {
             self.flows
                 .set(sections::sorted_flow_items(Vec::new(), overnight, wall));
             self.orchestrators.set(Vec::new());
-            self.inbox.set(Vec::new());
-            self.inbox.set_header(Vec::new());
-            self.inbox_badge = 0;
+            self.clear_inbox();
             return;
         };
         for (machine, seen) in machines(host, &self.shelves).each() {
@@ -8052,11 +8048,29 @@ impl SidebarState {
         changed
     }
 
+    fn clear_inbox(&mut self) {
+        self.inbox.set(Vec::new());
+        self.inbox.set_header(Vec::new());
+        self.inbox_badge = 0;
+    }
+
+    fn toggle_inbox_activity(&mut self, wall: SystemTime) {
+        self.inbox_mode = self.inbox_mode.toggle();
+        self.inbox.reset();
+        self.rebuild_inbox(wall);
+    }
+
+    fn cycle_inbox_activity_filter(&mut self, wall: SystemTime) {
+        if let Some(next) = self.inbox_mode.cycle_filter() {
+            self.inbox_mode = next;
+            self.inbox.reset();
+            self.rebuild_inbox(wall);
+        }
+    }
+
     fn rebuild_inbox(&mut self, wall: SystemTime) {
         let Some(host) = self.host.as_ref() else {
-            self.inbox.set(Vec::new());
-            self.inbox.set_header(Vec::new());
-            self.inbox_badge = 0;
+            self.clear_inbox();
             return;
         };
         let many_machines = self.shelves.len() > 1 || !host.remotes.is_empty();
@@ -8273,20 +8287,24 @@ impl SidebarState {
             }
         }
 
+        self.inbox_badge = crate::inbox::badge_count(&needs_in, &agents_in);
         match self.inbox_mode {
             crate::inbox::InboxMode::Inbox => {
                 let entries = crate::inbox::assemble(needs_in, agents_in, ended_in, wall);
-                self.inbox_badge = entries.iter().filter(|it| it.counts_in_badge()).count();
+                assert_eq!(
+                    self.inbox_badge,
+                    entries.iter().filter(|it| it.counts_in_badge()).count(),
+                    "inbox badge count matches assembled entries"
+                );
                 self.inbox.set(entries);
                 self.inbox
                     .set_header(crate::inbox::offline_headers(&offline, &journal_errors));
             }
-            crate::inbox::InboxMode::Activity => {
-                self.inbox_badge = crate::inbox::badge_count(&needs_in, &agents_in);
-                let entries = crate::inbox::assemble_activity(ended_in, self.activity_filter, wall);
+            crate::inbox::InboxMode::Activity(filter) => {
+                let entries = crate::inbox::assemble_activity(ended_in, filter, wall);
                 self.inbox.set(entries);
                 self.inbox.set_header(crate::inbox::activity_headers(
-                    self.activity_filter,
+                    filter,
                     &offline,
                     &journal_errors,
                 ));
@@ -8894,7 +8912,7 @@ impl SidebarState {
                             NO_INBOX
                         }
                     }
-                    crate::inbox::InboxMode::Activity => {
+                    crate::inbox::InboxMode::Activity(_) => {
                         if filtered {
                             NO_FILTERED_ACTIVITY
                         } else {
@@ -10750,17 +10768,13 @@ impl SidebarState {
             KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)
                 if self.showing == Showing::Inbox && !key.is_repeat() =>
             {
-                self.inbox_mode = self.inbox_mode.toggle();
-                self.rebuild_inbox(wall);
+                self.toggle_inbox_activity(wall);
                 Asked::Nothing
             }
             KeyCode::Char(crate::inbox::CYCLE_FILTER)
                 if self.showing == Showing::Inbox && !key.is_repeat() =>
             {
-                if self.inbox_mode == crate::inbox::InboxMode::Activity {
-                    self.activity_filter = self.activity_filter.next();
-                    self.rebuild_inbox(wall);
-                }
+                self.cycle_inbox_activity_filter(wall);
                 Asked::Nothing
             }
             KeyCode::Char(c) => match Top::of(c) {
@@ -11613,16 +11627,31 @@ impl SidebarState {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
         });
         if self.showing == Showing::Inbox {
-            let need = self.inbox.lit().and_then(|entry| {
-                let target = entry.need_target()?;
-                assert_eq!(
-                    &target.on,
-                    context.machine(),
-                    "inbox need target stays on the context machine"
-                );
-                Some(target.id)
-            });
-            context = context.with_pane(ActivePane::Inbox { need });
+            let pane = match self.inbox_mode {
+                crate::inbox::InboxMode::Inbox => {
+                    let need = self.inbox.lit().and_then(|entry| {
+                        let target = entry.need_target()?;
+                        assert_eq!(
+                            &target.on,
+                            context.machine(),
+                            "inbox need target stays on the context machine"
+                        );
+                        Some(target.id)
+                    });
+                    InboxPaneContext::Inbox { need }
+                }
+                crate::inbox::InboxMode::Activity(_) => {
+                    assert!(
+                        self.inbox
+                            .lit()
+                            .and_then(crate::inbox::InboxEntry::need_target)
+                            .is_none(),
+                        "activity entries do not carry open need targets"
+                    );
+                    InboxPaneContext::Activity
+                }
+            };
+            context = context.with_pane(ActivePane::Inbox(pane));
         } else if self.has_waiting_overnight_orders() {
             context = context.with_pane(ActivePane::WaitingOrders);
         }
@@ -12649,6 +12678,14 @@ impl SidebarState {
             }
             InteractiveDid::ToggleHiddenReviews => {
                 self.toggle_hidden_reviews();
+                Asked::Nothing
+            }
+            InteractiveDid::ToggleInboxActivity => {
+                self.toggle_inbox_activity(wall);
+                Asked::Nothing
+            }
+            InteractiveDid::CycleInboxActivityFilter => {
+                self.cycle_inbox_activity_filter(wall);
                 Asked::Nothing
             }
             InteractiveDid::ClearOvernightOrders => self.clear_left_orders(),
@@ -36777,14 +36814,10 @@ mod tests {
 
         let ended = vec![crate::inbox::EndedEvent {
             at: test_wall(),
-            kind: crate::inbox::ENDED_KIND.to_owned(),
+            kind: crate::inbox::EventKind::Known(luned::journal::Kind::AgentEnded),
             project: Some("older".to_owned()),
             worktree: Some("Tab #2".to_owned()),
-            flow: None,
-            step: None,
             agent: Some("claude".to_owned()),
-            pr: None,
-            issue: None,
             preview: "All unit tests pass".to_owned(),
         }];
         assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(ended), test_wall()));
@@ -36870,40 +36903,28 @@ mod tests {
         let local_ended = vec![
             crate::inbox::EndedEvent {
                 at: test_wall(),
-                kind: crate::inbox::ENDED_KIND.to_owned(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::AgentEnded),
                 project: Some("older".to_owned()),
                 worktree: Some(format!("{older_dir}/src")),
-                flow: None,
-                step: None,
                 agent: Some("claude".to_owned()),
-                pr: None,
-                issue: None,
                 preview: "Finished in subdir".to_owned(),
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(10),
-                kind: crate::inbox::ENDED_KIND.to_owned(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::AgentEnded),
                 project: Some("older".to_owned()),
                 worktree: Some("/tmp/removed/deleted-wt".to_owned()),
-                flow: None,
-                step: None,
                 agent: Some("codex".to_owned()),
-                pr: None,
-                issue: None,
                 preview: "Cleaned up".to_owned(),
             },
         ];
         assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(local_ended), test_wall()));
         let remote_ended = vec![crate::inbox::EndedEvent {
             at: test_wall(),
-            kind: crate::inbox::ENDED_KIND.to_owned(),
+            kind: crate::inbox::EventKind::Known(luned::journal::Kind::AgentEnded),
             project: None,
             worktree: Some("/tmp/unplaced/scratch".to_owned()),
-            flow: None,
-            step: None,
             agent: Some("claude".to_owned()),
-            pr: None,
-            issue: None,
             preview: "Remote unplaced run".to_owned(),
         }];
         assert!(sidebar.inbox_ended_listed(remote_machine.clone(), Ok(remote_ended), test_wall()));
@@ -36964,15 +36985,15 @@ mod tests {
         );
         assert_eq!(
             sidebar.state().inbox_mode,
-            crate::inbox::InboxMode::Activity
+            crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All)
         );
         assert_eq!(
             sidebar.key(&alt_key(crate::inbox::CYCLE_FILTER), now),
             Asked::Nothing
         );
         assert_eq!(
-            sidebar.state().activity_filter,
-            crate::inbox::ActivityFilter::Agents
+            sidebar.state().inbox_mode,
+            crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::Agents)
         );
     }
 
@@ -37008,50 +37029,34 @@ mod tests {
         let events = vec![
             crate::inbox::EndedEvent {
                 at: test_wall(),
-                kind: "pr_opened".to_owned(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::PrOpened),
                 project: Some("older".to_owned()),
                 worktree: Some("Tab #2".to_owned()),
-                flow: None,
-                step: None,
                 agent: None,
-                pr: Some("#42".to_owned()),
-                issue: None,
                 preview: "#42 Add activity feed".to_owned(),
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(10),
-                kind: "flow_started".to_owned(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::FlowStarted),
                 project: Some("older".to_owned()),
                 worktree: Some("/tmp/pruned/gone-wt".to_owned()),
-                flow: Some("ship".to_owned()),
-                step: None,
                 agent: None,
-                pr: None,
-                issue: None,
                 preview: "flow ship".to_owned(),
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(20),
-                kind: "review_posted".to_owned(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::ReviewPosted),
                 project: Some("newer".to_owned()),
                 worktree: None,
-                flow: None,
-                step: None,
                 agent: None,
-                pr: Some("#99".to_owned()),
-                issue: None,
                 preview: "#99 — LGTM".to_owned(),
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(30),
-                kind: crate::inbox::ENDED_KIND.to_owned(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::AgentEnded),
                 project: Some("older".to_owned()),
                 worktree: Some("Tab #2".to_owned()),
-                flow: None,
-                step: None,
                 agent: Some("claude".to_owned()),
-                pr: None,
-                issue: None,
                 preview: "Finished turn".to_owned(),
             },
         ];
@@ -37082,12 +37087,14 @@ mod tests {
         assert!(matches!(place, Place::Worktree(_)), "{place:?}");
 
         let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(sidebar.state().inbox.lit_index(), Some(1));
         assert_eq!(pressed(&mut sidebar, KeyCode::Enter), Asked::Nothing);
 
         assert_eq!(
             pressed(&mut sidebar, KeyCode::Char(crate::inbox::CYCLE_FILTER)),
             Asked::Nothing
         );
+        assert_eq!(sidebar.state().inbox.lit_index(), Some(0));
         let activity_agents = drawn_whole(&mut sidebar, 60, 24);
         assert!(
             activity_agents.contains("Activity · Agents"),
@@ -37130,6 +37137,7 @@ mod tests {
         let back_to_inbox = drawn_whole(&mut sidebar, 60, 24);
         assert!(back_to_inbox.contains("Needs you 1"), "{back_to_inbox}");
         assert!(!back_to_inbox.contains("Activity · All"), "{back_to_inbox}");
+        assert_eq!(sidebar.state().inbox.lit_index(), Some(0));
     }
 
     #[test]
@@ -37383,6 +37391,8 @@ mod tests {
             let ctx = sidebar.row_context();
             assert!(!ctx.fits(Action::InboxResolveNeed), "{section:?}");
             assert!(!ctx.fits(Action::InboxRefresh), "{section:?}");
+            assert!(!ctx.fits(Action::InboxToggleActivity), "{section:?}");
+            assert!(!ctx.fits(Action::InboxCycleActivityFilter), "{section:?}");
         }
 
         sidebar.show_section(Showing::Inbox, test_wall());
@@ -37394,6 +37404,8 @@ mod tests {
         let need_ctx = sidebar.row_context();
         assert!(need_ctx.fits(Action::InboxResolveNeed));
         assert!(need_ctx.fits(Action::InboxRefresh));
+        assert!(need_ctx.fits(Action::InboxToggleActivity));
+        assert!(!need_ctx.fits(Action::InboxCycleActivityFilter));
 
         assert_eq!(
             pressed(&mut sidebar, KeyCode::Char(crate::inbox::RESOLVE_NEED)),
@@ -37403,6 +37415,11 @@ mod tests {
             pressed(&mut sidebar, KeyCode::Char(crate::inbox::REFRESH)),
             Asked::Nothing
         );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.state().inbox_mode, crate::inbox::InboxMode::Inbox);
 
         let agent = agents::Picked::ByYou(lune_domain::agent::Harness::ClaudeCode);
         assert_eq!(
@@ -37427,6 +37444,38 @@ mod tests {
             pressed(&mut sidebar, KeyCode::Char('I')),
             Asked::RefreshInbox
         );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('T')), Asked::Nothing);
+        assert_eq!(
+            sidebar.state().inbox_mode,
+            crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All)
+        );
+        let activity_ctx = sidebar.row_context();
+        assert!(!activity_ctx.fits(Action::InboxResolveNeed));
+        assert!(activity_ctx.fits(Action::InboxRefresh));
+        assert!(activity_ctx.fits(Action::InboxToggleActivity));
+        assert!(activity_ctx.fits(Action::InboxCycleActivityFilter));
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('C')), Asked::Nothing);
+        assert_eq!(
+            sidebar.state().inbox_mode,
+            crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::Agents)
+        );
+
+        assert_eq!(
+            sidebar.act_in_menu(
+                &activity_ctx,
+                Action::InboxToggleActivity,
+                agent,
+                test_wall()
+            ),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.state().inbox_mode, crate::inbox::InboxMode::Inbox);
 
         assert_eq!(pressed(&mut sidebar, KeyCode::Enter), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), Some(INBOX_NO_VIEW));

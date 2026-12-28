@@ -2449,6 +2449,8 @@ impl Chain {
             | Offer::DashboardRunAutomationNow
             | Offer::InboxResolveNeed(_)
             | Offer::InboxRefresh
+            | Offer::InboxToggleActivity
+            | Offer::InboxCycleActivityFilter
             | Offer::FileCommand(_)
             | Offer::ClearOvernightOrders
             | Offer::ScrollbackCommand(_)
@@ -2635,6 +2637,12 @@ pub enum HiddenReviewsToggle {
     Shown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxPaneContext {
+    Inbox { need: Option<NonZeroU32> },
+    Activity,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActivePane {
     #[default]
@@ -2649,9 +2657,7 @@ pub enum ActivePane {
     DashboardAutomation,
     File(FilePaneContext),
     WaitingOrders,
-    Inbox {
-        need: Option<NonZeroU32>,
-    },
+    Inbox(InboxPaneContext),
     Scrollback(ScrollbackContext),
 }
 
@@ -2901,6 +2907,8 @@ enum Offer<'t> {
     DashboardRunAutomationNow,
     InboxResolveNeed(NonZeroU32),
     InboxRefresh,
+    InboxToggleActivity,
+    InboxCycleActivityFilter,
     FileCommand(FileCommand),
     ClearOvernightOrders,
     ScrollbackCommand(ScrollbackCommand),
@@ -3327,6 +3335,11 @@ impl Context {
             {
                 "Hide hidden reviews"
             }
+            Action::InboxToggleActivity
+                if self.pane == ActivePane::Inbox(InboxPaneContext::Activity) =>
+            {
+                "Show inbox"
+            }
             Action::ToggleMute => match (self.within(), self.mute_state) {
                 (Within::Machine, MuteState::Unmuted) => "Mute machine",
                 (Within::Machine, MuteState::Muted) => "Unmute machine",
@@ -3380,7 +3393,7 @@ impl Context {
             | ActivePane::DashboardAutomation
             | ActivePane::File(_)
             | ActivePane::WaitingOrders
-            | ActivePane::Inbox { .. }
+            | ActivePane::Inbox(_)
             | ActivePane::Scrollback(_) => ReviewFindingsContext::None,
         }
     }
@@ -4174,7 +4187,9 @@ impl Context {
             Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
             Action::InboxSection => Offer::Section(Showing::Inbox),
             Action::InboxResolveNeed => match self.pane {
-                ActivePane::Inbox { need: Some(id) } => Offer::InboxResolveNeed(id),
+                ActivePane::Inbox(InboxPaneContext::Inbox { need: Some(id) }) => {
+                    Offer::InboxResolveNeed(id)
+                }
                 ActivePane::Plain
                 | ActivePane::Review { .. }
                 | ActivePane::Findings(_)
@@ -4183,12 +4198,20 @@ impl Context {
                 | ActivePane::DashboardAutomation
                 | ActivePane::File(_)
                 | ActivePane::WaitingOrders
-                | ActivePane::Inbox { need: None }
+                | ActivePane::Inbox(
+                    InboxPaneContext::Inbox { need: None } | InboxPaneContext::Activity,
+                )
                 | ActivePane::Scrollback(_) => return None,
             },
             Action::InboxRefresh => {
-                matches!(self.pane, ActivePane::Inbox { .. }).then_some(Offer::InboxRefresh)?
+                matches!(self.pane, ActivePane::Inbox(_)).then_some(Offer::InboxRefresh)?
             }
+            Action::InboxToggleActivity => {
+                matches!(self.pane, ActivePane::Inbox(_)).then_some(Offer::InboxToggleActivity)?
+            }
+            Action::InboxCycleActivityFilter => (self.pane
+                == ActivePane::Inbox(InboxPaneContext::Activity))
+            .then_some(Offer::InboxCycleActivityFilter)?,
             Action::ToggleMotion => Offer::ToggleMotion,
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
@@ -4641,6 +4664,8 @@ pub enum InteractiveDid {
     Unread(Machine, ProjectId, ViewId),
     Section(Showing),
     ToggleHiddenReviews,
+    ToggleInboxActivity,
+    CycleInboxActivityFilter,
     ClearOvernightOrders,
     Closed(Done),
 }
@@ -6076,6 +6101,8 @@ impl InteractiveMenu {
                 }))
             }
             Offer::InboxRefresh => InteractiveDid::Closed(Done::RefreshInbox),
+            Offer::InboxToggleActivity => InteractiveDid::ToggleInboxActivity,
+            Offer::InboxCycleActivityFilter => InteractiveDid::CycleInboxActivityFilter,
             Offer::FileCommand(command) => InteractiveDid::Closed(Done::FileCommand(command)),
             Offer::ClearOvernightOrders => InteractiveDid::ClearOvernightOrders,
             Offer::ScrollbackCommand(command) => {
@@ -8754,6 +8781,8 @@ fn normal_key_has_menu_fallback(label: Label) -> bool {
                     | TOGGLE_HIDDEN_REVIEWS
                     | crate::inbox::RESOLVE_NEED
                     | crate::inbox::REFRESH
+                    | crate::inbox::TOGGLE_ACTIVITY
+                    | crate::inbox::CYCLE_FILTER
             ),
             KeyModifiers::NONE
         )
@@ -9630,6 +9659,12 @@ mod tests {
             InteractiveDid::ToggleHiddenReviews => {
                 panic!("the menu toggled hidden reviews")
             }
+            InteractiveDid::ToggleInboxActivity => {
+                panic!("the menu toggled inbox activity")
+            }
+            InteractiveDid::CycleInboxActivityFilter => {
+                panic!("the menu cycled inbox activity filter")
+            }
             InteractiveDid::ClearOvernightOrders => {
                 panic!("the menu cleared overnight orders")
             }
@@ -9682,6 +9717,8 @@ mod tests {
             InteractiveDid::Unread(..) => "Unread",
             InteractiveDid::Section(_) => "Section",
             InteractiveDid::ToggleHiddenReviews => "ToggleHiddenReviews",
+            InteractiveDid::ToggleInboxActivity => "ToggleInboxActivity",
+            InteractiveDid::CycleInboxActivityFilter => "CycleInboxActivityFilter",
             InteractiveDid::ClearOvernightOrders => "ClearOvernightOrders",
             InteractiveDid::Closed(_) => "Closed",
         }
@@ -10365,9 +10402,13 @@ mod tests {
             })),
             Context::of_machine(Machine::Local, Origin::Sidebar)
                 .with_pane(ActivePane::WaitingOrders),
-            Context::of_machine(Machine::Local, Origin::Sidebar).with_pane(ActivePane::Inbox {
-                need: Some(NonZeroU32::new(7).unwrap()),
-            }),
+            Context::of_machine(Machine::Local, Origin::Sidebar).with_pane(ActivePane::Inbox(
+                InboxPaneContext::Inbox {
+                    need: Some(NonZeroU32::new(7).unwrap()),
+                },
+            )),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_pane(ActivePane::Inbox(InboxPaneContext::Activity)),
             own_view().with_pane(ActivePane::Scrollback(ScrollbackContext {
                 selecting: true,
                 has_search: true,
@@ -15291,9 +15332,13 @@ mod tests {
                     hidden: false,
                 }))
                 .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden),
-            Context::of_machine(Machine::Local, Origin::Sidebar).with_pane(ActivePane::Inbox {
-                need: Some(NonZeroU32::new(7).unwrap()),
-            }),
+            Context::of_machine(Machine::Local, Origin::Sidebar).with_pane(ActivePane::Inbox(
+                InboxPaneContext::Inbox {
+                    need: Some(NonZeroU32::new(7).unwrap()),
+                },
+            )),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_pane(ActivePane::Inbox(InboxPaneContext::Activity)),
         ];
 
         for context in &contexts {
@@ -15325,6 +15370,8 @@ mod tests {
                             | InteractiveDid::Unread(..)
                             | InteractiveDid::Section(_)
                             | InteractiveDid::ToggleHiddenReviews
+                            | InteractiveDid::ToggleInboxActivity
+                            | InteractiveDid::CycleInboxActivityFilter
                             | InteractiveDid::ClearOvernightOrders
                     ),
                     "palette action {action:?} in {:?} escaped into a menu box",
@@ -17017,6 +17064,8 @@ mod tests {
                 Action::ClearOvernightOrders,
                 Action::InboxResolveNeed,
                 Action::InboxRefresh,
+                Action::InboxToggleActivity,
+                Action::InboxCycleActivityFilter,
             ],
         ]
         .concat();
@@ -17058,14 +17107,26 @@ mod tests {
                 &[Action::ClearOvernightOrders][..],
             ),
             (
-                ActivePane::Inbox { need: None },
-                &[Action::InboxRefresh][..],
+                ActivePane::Inbox(InboxPaneContext::Inbox { need: None }),
+                &[Action::InboxRefresh, Action::InboxToggleActivity][..],
             ),
             (
-                ActivePane::Inbox {
+                ActivePane::Inbox(InboxPaneContext::Inbox {
                     need: Some(NonZeroU32::new(7).unwrap()),
-                },
-                &[Action::InboxResolveNeed, Action::InboxRefresh][..],
+                }),
+                &[
+                    Action::InboxResolveNeed,
+                    Action::InboxRefresh,
+                    Action::InboxToggleActivity,
+                ][..],
+            ),
+            (
+                ActivePane::Inbox(InboxPaneContext::Activity),
+                &[
+                    Action::InboxRefresh,
+                    Action::InboxToggleActivity,
+                    Action::InboxCycleActivityFilter,
+                ][..],
             ),
         ] {
             assert_eq!(fitting(pane, &every), owned, "{pane:?}");
@@ -17139,6 +17200,8 @@ mod tests {
             ("Reviews", "Show or hide hidden reviews"),
             ("Inbox", "Mark need done"),
             ("Inbox", "Refresh feed"),
+            ("Inbox", "Toggle Activity feed"),
+            ("Inbox", "Cycle Activity filter"),
             ("Visual", "Search scrollback"),
             ("Review", "Explain selected lines"),
             ("Dashboard", "Resolve open need"),
@@ -17369,10 +17432,20 @@ mod tests {
         let plain = Context::of_machine(remote.clone(), Origin::Sidebar);
         assert!(!plain.fits(Action::InboxResolveNeed));
         assert!(!plain.fits(Action::InboxRefresh));
+        assert!(!plain.fits(Action::InboxToggleActivity));
+        assert!(!plain.fits(Action::InboxCycleActivityFilter));
 
-        let inbox_without_need = plain.clone().with_pane(ActivePane::Inbox { need: None });
+        let inbox_without_need = plain
+            .clone()
+            .with_pane(ActivePane::Inbox(InboxPaneContext::Inbox { need: None }));
         assert!(!inbox_without_need.fits(Action::InboxResolveNeed));
         assert!(inbox_without_need.fits(Action::InboxRefresh));
+        assert!(inbox_without_need.fits(Action::InboxToggleActivity));
+        assert!(!inbox_without_need.fits(Action::InboxCycleActivityFilter));
+        assert_eq!(
+            inbox_without_need.action_label(Action::InboxToggleActivity),
+            "Toggle activity feed"
+        );
         assert_eq!(
             closed(Menu::acting(
                 MenuId::first(),
@@ -17383,10 +17456,26 @@ mod tests {
             )),
             Done::RefreshInbox
         );
+        assert!(matches!(
+            Menu::acting(
+                MenuId::first(),
+                &inbox_without_need,
+                Action::InboxToggleActivity,
+                PICKED,
+                Begun::Menu,
+            ),
+            InteractiveDid::ToggleInboxActivity
+        ));
 
-        let inbox_with_need = plain.with_pane(ActivePane::Inbox { need: Some(id) });
+        let inbox_with_need = plain
+            .clone()
+            .with_pane(ActivePane::Inbox(InboxPaneContext::Inbox {
+                need: Some(id),
+            }));
         assert!(inbox_with_need.fits(Action::InboxResolveNeed));
         assert!(inbox_with_need.fits(Action::InboxRefresh));
+        assert!(inbox_with_need.fits(Action::InboxToggleActivity));
+        assert!(!inbox_with_need.fits(Action::InboxCycleActivityFilter));
         assert_eq!(
             closed(Menu::acting(
                 MenuId::first(),
@@ -17407,5 +17496,25 @@ mod tests {
             )),
             Done::RefreshInbox
         );
+
+        let activity = plain.with_pane(ActivePane::Inbox(InboxPaneContext::Activity));
+        assert!(!activity.fits(Action::InboxResolveNeed));
+        assert!(activity.fits(Action::InboxRefresh));
+        assert!(activity.fits(Action::InboxToggleActivity));
+        assert!(activity.fits(Action::InboxCycleActivityFilter));
+        assert_eq!(
+            activity.action_label(Action::InboxToggleActivity),
+            "Show inbox"
+        );
+        assert!(matches!(
+            Menu::acting(
+                MenuId::first(),
+                &activity,
+                Action::InboxCycleActivityFilter,
+                PICKED,
+                Begun::Menu,
+            ),
+            InteractiveDid::CycleInboxActivityFilter
+        ));
     }
 }
