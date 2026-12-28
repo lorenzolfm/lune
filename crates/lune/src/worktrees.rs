@@ -37,7 +37,7 @@ use luned::projects::Opened;
 use luned::repositories::{CLONE_PATIENCE, NewFolder, OWNED_FOLDER};
 use luned::work::{self, Listed};
 use luned::{AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
-use tonic::{Code, Status};
+use tonic::{Code, Status, Streaming};
 
 use crate::daemon;
 use crate::machines::Machine;
@@ -159,6 +159,80 @@ async fn answered_within<T, E>(
 ) -> Result<T, E> {
     let answered = tokio::time::timeout(within, answer).await;
     answered.map_err(|_| late(luned::unanswered(within)))?
+}
+
+fn said_unready(unready: Unready, refused: &str) -> String {
+    match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => format!("{refused}: {why}"),
+        Unready::InDoubt(why) => why,
+    }
+}
+
+fn in_doubt(why: &str, maybe: &str) -> Unready {
+    Unready::InDoubt(format!("{why}, so {maybe}"))
+}
+
+fn run_unready<T>(
+    path: &Path,
+    refused: &str,
+    asking: impl AsyncFnOnce(&Shared) -> Result<T, Unready>,
+) -> Result<T, String> {
+    on_current(path, asking)
+        .unwrap_or_else(|unasked| Err(Unready::Failed(unasked)))
+        .map_err(|unready| said_unready(unready, refused))
+}
+
+fn made_worktree(id: u64, maybe: &str) -> Result<Landing, Unready> {
+    WorktreeId::of(id)
+        .ok_or_else(|| in_doubt(&zero("worktree"), maybe))
+        .map(Landed::Made)
+        .map(Landing::Worktree)
+}
+
+fn streamed_read<M>(
+    path: &Path,
+    missing_log: &str,
+    ask: impl AsyncFnOnce(&Shared) -> Result<luned::Held<Streaming<M>>, Unasked>,
+) -> Result<M, String> {
+    let asking = async |daemon: &Shared| {
+        let mut answer = ask(daemon).await.map_err(|unasked| unasked.said(None))?;
+        let answered = answered_within(
+            WORK_PATIENCE,
+            async {
+                answer
+                    .message()
+                    .await
+                    .map_err(|status| status.message().to_owned())
+            },
+            |late| late,
+        )
+        .await?;
+        answered.ok_or_else(|| {
+            luned::log::say(missing_log);
+            copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render()
+        })
+    };
+    on_current(path, asking).unwrap_or_else(Err)
+}
+
+async fn streamed_unready<M, P>(
+    answer: Result<luned::Held<Streaming<M>>, Unasked>,
+    patience: Duration,
+    missing_log: &str,
+    maybe: &str,
+    payload: impl FnOnce(M) -> Option<P>,
+) -> Result<P, Unready> {
+    let mut answer = answer.map_err(|unasked| unbranched_asked(&unasked))?;
+    let answered = answered_within(
+        patience,
+        async { answer.message().await.map_err(|status| unbranched(&status)) },
+        |why| in_doubt(&why, maybe),
+    )
+    .await?;
+    answered.and_then(payload).ok_or_else(|| {
+        luned::log::say(missing_log);
+        in_doubt(&plain(WorktreeOp::MissingResult), maybe)
+    })
 }
 
 pub fn kept(path: &Path) -> Result<Vec<Project>, String> {
@@ -294,35 +368,22 @@ fn branched_target(
         opens: None,
         folder,
     };
-    let late = |late: String| Unready::InDoubt(format!("{late}, so the worktree may be made"));
-    let asking = async |daemon: &Shared| {
-        let mut answer = daemon
-            .make_worktree(daemon::ASKING, request)
-            .await
-            .map_err(|unasked| unbranched_asked(&unasked))?;
-        let answered = answered_within(
+    let maybe = "the worktree may be made";
+    run_unready(path, "no worktree made", async |daemon| {
+        let answer = daemon.make_worktree(daemon::ASKING, request).await;
+        let landed = streamed_unready(
+            answer,
             links::WORKTREE_PATIENCE,
-            async { answer.message().await.map_err(|status| unbranched(&status)) },
-            late,
+            "make_worktree RPC ended with no worktree",
+            maybe,
+            |answered| answered.landed,
         )
         .await?;
-        let unsaid = || {
-            luned::log::say("make_worktree RPC ended with no worktree");
-            late(plain(WorktreeOp::MissingResult))
-        };
-        let id = |id| WorktreeId::of(id).ok_or_else(|| late(zero("worktree")));
-        match answered
-            .and_then(|answered| answered.landed)
-            .ok_or_else(unsaid)?
-        {
+        let id = |id| WorktreeId::of(id).ok_or_else(|| in_doubt(&zero("worktree"), maybe));
+        match landed {
             Answered::Made(made) | Answered::Started(made) => id(made).map(Landed::Made),
             Answered::Found(found) => id(found).map(Landed::Found),
         }
-    };
-    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
-    made.map_err(|unready| match unready {
-        Unready::Nowhere(why) | Unready::Failed(why) => format!("no worktree made: {why}"),
-        Unready::InDoubt(why) => why,
     })
 }
 
@@ -349,29 +410,10 @@ pub fn work(path: &Path, machine: &Machine, project: ProjectId) -> Result<Listed
         on: on(machine),
         project: project.get(),
     };
-    let asking = async |daemon: &Shared| {
-        let mut answer = daemon
-            .list_work(daemon::ASKING, request)
-            .await
-            .map_err(|unasked| unasked.said(None))?;
-        let listed = answered_within(
-            WORK_PATIENCE,
-            async {
-                answer
-                    .message()
-                    .await
-                    .map_err(|status| status.message().to_owned())
-            },
-            |late| late,
-        )
-        .await?;
-        let listed = listed.ok_or_else(|| {
-            luned::log::say("list_work RPC ended with no list");
-            copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render()
-        })?;
-        Listed::of(listed)
-    };
-    on_current(path, asking).unwrap_or_else(Err)
+    streamed_read(path, "list_work RPC ended with no list", async |daemon| {
+        daemon.list_work(daemon::ASKING, request).await
+    })
+    .and_then(Listed::of)
 }
 
 fn unbranched_asked(unasked: &Unasked) -> Unready {
@@ -390,29 +432,10 @@ pub fn read_diff(
         on: on(machine),
         worktree: worktree.get(),
     };
-    let asking = async |daemon: &Shared| {
-        let mut answer = daemon
-            .read_diff(daemon::ASKING, request)
-            .await
-            .map_err(|unasked| unasked.said(None))?;
-        let read = answered_within(
-            WORK_PATIENCE,
-            async {
-                answer
-                    .message()
-                    .await
-                    .map_err(|status| status.message().to_owned())
-            },
-            |late| late,
-        )
-        .await?;
-        let read = read.ok_or_else(|| {
-            luned::log::say("read_diff RPC ended with no patch");
-            copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render()
-        })?;
-        LoadedDiff::of_wire(read).map(Arc::new)
-    };
-    on_current(path, asking).unwrap_or_else(Err)
+    streamed_read(path, "read_diff RPC ended with no patch", async |daemon| {
+        daemon.read_diff(daemon::ASKING, request).await
+    })
+    .and_then(|read| LoadedDiff::of_wire(read).map(Arc::new))
 }
 
 fn unbranched(status: &Status) -> Unready {
@@ -803,41 +826,24 @@ pub fn cloned(
         name: repository.name().to_owned(),
         opens: Some(opens.to_api()),
     };
-    let late = |late: String| Unready::InDoubt(format!("{late}, so {repository} may be cloned"));
-    let asking = async |daemon: &Shared| {
-        let mut answer = daemon
-            .clone_repository(daemon::ASKING, request)
-            .await
-            .map_err(|unasked| unbranched_asked(&unasked))?;
-        let answered = answered_within(
+    let refused = format!("nothing cloned for {repository}");
+    let maybe = format!("{repository} may be cloned");
+    run_unready(path, &refused, async |daemon| {
+        let answer = daemon.clone_repository(daemon::ASKING, request).await;
+        let landed = streamed_unready(
+            answer,
             CLONE_PATIENCE,
-            async { answer.message().await.map_err(|status| unbranched(&status)) },
-            late,
+            "clone_repository RPC ended with no cloned project",
+            &maybe,
+            |answered| answered.landed,
         )
         .await?;
-        let unsaid = || {
-            luned::log::say("clone_repository RPC ended with no cloned project");
-            late(plain(WorktreeOp::MissingResult))
-        };
-        match answered
-            .and_then(|answered| answered.landed)
-            .ok_or_else(unsaid)?
-        {
-            ClonedAnswered::Worktree(id) => WorktreeId::of(id)
-                .ok_or_else(|| late(zero("worktree")))
-                .map(Landed::Made)
-                .map(Landing::Worktree),
+        match landed {
+            ClonedAnswered::Worktree(id) => made_worktree(id, &maybe),
             ClonedAnswered::Project(id) => ProjectId::of(id)
-                .ok_or_else(|| late(zero("project")))
+                .ok_or_else(|| in_doubt(&zero("project"), &maybe))
                 .map(Landing::Unopened),
         }
-    };
-    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
-    made.map_err(|unready| match unready {
-        Unready::Nowhere(why) | Unready::Failed(why) => {
-            format!("nothing cloned for {repository}: {why}")
-        }
-        Unready::InDoubt(why) => why,
     })
 }
 
@@ -853,34 +859,19 @@ pub fn made_new(
         opens: Some(opens.to_api()),
     };
     let named = folder.target();
-    let late = |late: String| Unready::InDoubt(format!("{late}, so {named} may be made"));
-    let asking = async |daemon: &Shared| {
-        let mut answer = daemon
-            .new_project(daemon::ASKING, request)
-            .await
-            .map_err(|unasked| unbranched_asked(&unasked))?;
-        let answered = answered_within(
+    let refused = format!("no project made at {named}");
+    let maybe = format!("{named} may be made");
+    run_unready(path, &refused, async |daemon| {
+        let answer = daemon.new_project(daemon::ASKING, request).await;
+        let worktree = streamed_unready(
+            answer,
             CLONE_PATIENCE,
-            async { answer.message().await.map_err(|status| unbranched(&status)) },
-            late,
+            "new_project RPC ended with no new project",
+            &maybe,
+            |answered| Some(answered.worktree),
         )
         .await?;
-        let unsaid = || {
-            luned::log::say("new_project RPC ended with no new project");
-            late(plain(WorktreeOp::MissingResult))
-        };
-        let worktree = answered.ok_or_else(unsaid)?.worktree;
-        WorktreeId::of(worktree)
-            .ok_or_else(|| late(zero("worktree")))
-            .map(Landed::Made)
-            .map(Landing::Worktree)
-    };
-    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
-    made.map_err(|unready| match unready {
-        Unready::Nowhere(why) | Unready::Failed(why) => {
-            format!("no project made at {named}: {why}")
-        }
-        Unready::InDoubt(why) => why,
+        made_worktree(worktree, &maybe)
     })
 }
 
@@ -895,8 +886,8 @@ pub fn start_scratch(
         prompt: prompt.to_owned(),
         opens: Some(opens.to_api()),
     };
-    let late = |late: String| Unready::InDoubt(format!("{late}, so scratch run may have started"));
-    let asking = async |daemon: &Shared| {
+    let maybe = "scratch run may have started";
+    run_unready(path, "no scratch run started", async |daemon| {
         let answered = answered_within(
             daemon::ASKING.waits(),
             async {
@@ -905,20 +896,10 @@ pub fn start_scratch(
                     .await
                     .map_err(|unasked| unbranched_asked(&unasked))
             },
-            late,
+            |why| in_doubt(&why, maybe),
         )
         .await?;
-        WorktreeId::of(answered.worktree)
-            .ok_or_else(|| late(zero("worktree")))
-            .map(Landed::Made)
-            .map(Landing::Worktree)
-    };
-    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
-    made.map_err(|unready| match unready {
-        Unready::Nowhere(why) | Unready::Failed(why) => {
-            format!("no scratch run started: {why}")
-        }
-        Unready::InDoubt(why) => why,
+        made_worktree(answered.worktree, maybe)
     })
 }
 
@@ -936,34 +917,19 @@ pub fn promote_scratch(
         opens: Some(opens.to_api()),
     };
     let named = folder.target();
-    let late = |late: String| Unready::InDoubt(format!("{late}, so {named} may be made"));
-    let asking = async |daemon: &Shared| {
-        let mut answer = daemon
-            .promote_scratch(daemon::ASKING, request)
-            .await
-            .map_err(|unasked| unbranched_asked(&unasked))?;
-        let answered = answered_within(
+    let refused = format!("no project promoted to {named}");
+    let maybe = format!("{named} may be made");
+    run_unready(path, &refused, async |daemon| {
+        let answer = daemon.promote_scratch(daemon::ASKING, request).await;
+        let worktree = streamed_unready(
+            answer,
             CLONE_PATIENCE,
-            async { answer.message().await.map_err(|status| unbranched(&status)) },
-            late,
+            "promote_scratch RPC ended with no promoted project",
+            &maybe,
+            |answered| Some(answered.worktree),
         )
         .await?;
-        let unsaid = || {
-            luned::log::say("promote_scratch RPC ended with no promoted project");
-            late(plain(WorktreeOp::MissingResult))
-        };
-        let worktree = answered.ok_or_else(unsaid)?.worktree;
-        WorktreeId::of(worktree)
-            .ok_or_else(|| late(zero("worktree")))
-            .map(Landed::Made)
-            .map(Landing::Worktree)
-    };
-    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
-    made.map_err(|unready| match unready {
-        Unready::Nowhere(why) | Unready::Failed(why) => {
-            format!("no project promoted to {named}: {why}")
-        }
-        Unready::InDoubt(why) => why,
+        made_worktree(worktree, &maybe)
     })
 }
 
@@ -1447,5 +1413,38 @@ mod tests {
             let error = unmade(answer(None, Some(opened))).unwrap_err();
             assert_eq!(error, Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)));
         }
+    }
+
+    #[test]
+    fn unready_formats_refusals_and_keeps_doubt_verbatim() {
+        assert_eq!(
+            said_unready(Unready::Nowhere("gone".to_owned()), "no worktree made"),
+            "no worktree made: gone"
+        );
+        assert_eq!(
+            said_unready(Unready::Failed("refused".to_owned()), "no worktree made"),
+            "no worktree made: refused"
+        );
+        assert_eq!(
+            said_unready(
+                Unready::InDoubt("dropped, so it may be made".to_owned()),
+                "no worktree made",
+            ),
+            "dropped, so it may be made"
+        );
+    }
+
+    #[test]
+    fn made_worktree_rejects_zero_and_wraps_nonzero_ids() {
+        let maybe = "the worktree may be made";
+        assert_eq!(
+            made_worktree(7, maybe),
+            Ok(Landing::Worktree(Landed::Made(WorktreeId::of(7).unwrap())))
+        );
+        let invalid = plain(WorktreeOp::InvalidId);
+        assert_eq!(
+            made_worktree(0, maybe),
+            Err(Unready::InDoubt(format!("{invalid}, so {maybe}")))
+        );
     }
 }
