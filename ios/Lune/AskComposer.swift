@@ -87,7 +87,7 @@ enum BriefRequest: Equatable {
 
 enum BriefStatus: Equatable {
     case empty
-    case loading(existing: LoadedBrief?, request: BriefRequest, machine: String?)
+    case loading(existing: LoadedBrief?, request: BriefRequest, machine: String)
     case preparing(existing: LoadedBrief?)
     case ready(LoadedBrief)
     case failed(existing: LoadedBrief?, message: String, retry: BriefRequest = .fetch)
@@ -116,6 +116,41 @@ enum BriefStatus: Equatable {
 
     var disconnected: BriefStatus {
         loaded.map(BriefStatus.ready) ?? .empty
+    }
+
+    static func initial(for key: TalkPollKey) -> BriefStatus {
+        switch key {
+        case .inactive:
+            .empty
+        case .active(let machine, _, _):
+            BriefStatus.empty.startingFetch(for: machine)
+        }
+    }
+
+    func startingFetch(for machine: String) -> BriefStatus {
+        precondition(!machine.isEmpty, "brief machine must not be empty")
+        switch self {
+        case .empty:
+            return .loading(existing: nil, request: .fetch, machine: machine)
+        case .loading(_, _, let current) where current != machine:
+            return .loading(existing: nil, request: .fetch, machine: machine)
+        case .loading, .preparing, .ready, .failed:
+            return self
+        }
+    }
+
+    func startingPoll(for machine: String) -> (status: BriefStatus, request: BriefRequest) {
+        precondition(!machine.isEmpty, "brief machine must not be empty")
+        if case .loading(let existing, .retryFailed, let current) = self, current == machine {
+            return (.preparing(existing: existing), .retryFailed)
+        }
+        return (startingFetch(for: machine), .fetch)
+    }
+
+    func retrying(for machine: String) -> BriefStatus? {
+        precondition(!machine.isEmpty, "brief machine must not be empty")
+        guard case .failed(let existing, _, let retry) = self else { return nil }
+        return .loading(existing: existing, request: retry, machine: machine)
     }
 
     static func loaded(from brief: TalkBrief, existing: LoadedBrief?) -> BriefStatus {

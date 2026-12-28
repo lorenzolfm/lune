@@ -119,8 +119,8 @@ struct AskView: View {
             }
         }
         .task(id: talkPollKey) {
-            guard case .active = talkPollKey else { return }
-            await loadBriefUntilReady()
+            guard case .active(let machine, let epoch, _) = talkPollKey else { return }
+            await loadBriefUntilReady(for: machine, epoch: epoch)
         }
         .task { tackle() }
     }
@@ -175,8 +175,10 @@ extension AskView {
 
     private func retryBrief() {
         precondition(place.isTalk, "brief retry only applies to talk")
-        guard case .failed(let existing, _, let retry) = briefStatus else { return }
-        briefStatus = .loading(existing: existing, request: retry, machine: activeMachine)
+        guard case .active(let machine, _, _) = talkPollKey,
+            let next = briefStatus.retrying(for: machine)
+        else { return }
+        briefStatus = next
         briefRetryCount &+= 1
     }
 
@@ -195,7 +197,7 @@ extension AskView {
         let nextOutbox = Outbox()
         nextOutbox.typed = draft
         outbox = nextOutbox
-        briefStatus = .empty
+        briefStatus = BriefStatus.initial(for: talkPollKey)
         conversation = nil
         turns = []
         assert(turns.isEmpty, "turns must be cleared on host change")
@@ -273,19 +275,15 @@ extension AskView {
         }
     }
 
-    private func loadBriefUntilReady() async {
+    private func loadBriefUntilReady(for target: String, epoch: UInt64) async {
         precondition(place.isTalk, "brief polling only applies to talk")
+        precondition(!target.isEmpty, "brief target machine must not be empty")
         let briefPollInterval = Duration.seconds(2)
         let briefPollAttemptsMax = 180
-        let target = activeMachine
-        let epoch = hostEpoch
         guard !Task.isCancelled else { return }
-        if case .loading(let existing, .retryFailed, let machine) = briefStatus, machine == target {
-            briefStatus = .preparing(existing: existing)
-            await loadBrief(.retryFailed)
-        } else {
-            await loadBrief()
-        }
+        let (next, request) = briefStatus.startingPoll(for: target)
+        briefStatus = next
+        await loadBrief(request)
         for _ in 0..<briefPollAttemptsMax {
             guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
                 briefStatus.isPreparing
