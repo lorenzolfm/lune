@@ -15,6 +15,13 @@ const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: i64 = 24 * SECONDS_PER_HOUR;
 const EPOCH_THURSDAY: i64 = 4;
 
+const LOCALTIME_PATH: &str = "/etc/localtime";
+const ZONEINFO_DIRS: [&str; 3] = [
+    "/usr/share/zoneinfo",
+    "/etc/zoneinfo",
+    "/var/db/timezone/zoneinfo",
+];
+
 const TZIF_BYTES_MAX: usize = 512 * 1024;
 const TZIF_HEADER_BYTES: usize = 44;
 const TZIF_MAX_TRANSITIONS: usize = 65_536;
@@ -106,6 +113,29 @@ impl LocalDate {
     #[must_use]
     pub const fn day(self) -> u8 {
         self.day
+    }
+
+    #[must_use]
+    fn try_from_days_since_epoch(days: i64) -> Option<LocalDate> {
+        let shifted = days.checked_add(719_468)?;
+        let era = shifted.div_euclid(146_097);
+        let day_of_era = shifted.rem_euclid(146_097);
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let year = era.checked_mul(400)?.checked_add(year_of_era)?;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_prime = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+        let month = if month_prime < 10 {
+            month_prime + 3
+        } else {
+            month_prime - 9
+        };
+        let year = year.checked_add(i64::from(month <= 2))?;
+        let year = i32::try_from(year).ok()?;
+        let month = u8::try_from(month).ok()?;
+        let day = u8::try_from(day).ok()?;
+        LocalDate::new(year, month, day)
     }
 
     #[must_use]
@@ -258,18 +288,106 @@ pub fn unix_secs_to_system_time(unix_secs: i64) -> SystemTime {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RelativeZone<'a>(&'a str);
+
+impl<'a> RelativeZone<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        if raw.is_empty()
+            || raw.len() > POSIX_TZ_BYTES_MAX
+            || raw.starts_with('/')
+            || raw.starts_with(':')
+            || raw.contains('\\')
+            || raw.contains("..")
+            || raw.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+enum TzEnvSpec<'a> {
+    Utc,
+    Localtime,
+    AbsoluteFile(&'a Path),
+    ZoneinfoFile(RelativeZone<'a>),
+    PosixOrZoneinfo(&'a str),
+    Invalid,
+}
+
+impl<'a> TzEnvSpec<'a> {
+    fn parse(tz_env: Option<&'a str>) -> Self {
+        let Some(raw) = tz_env else {
+            return Self::Localtime;
+        };
+        let tz = raw.trim();
+        if tz.is_empty()
+            || tz.eq_ignore_ascii_case("UTC")
+            || tz.eq_ignore_ascii_case("GMT")
+            || tz.eq_ignore_ascii_case("Z")
+        {
+            return Self::Utc;
+        }
+        if tz.chars().any(char::is_control) {
+            return Self::Invalid;
+        }
+        if let Some(path_spec) = tz.strip_prefix(':') {
+            if path_spec.is_empty() {
+                return Self::Localtime;
+            }
+            if path_spec.starts_with('/') {
+                return Self::AbsoluteFile(Path::new(path_spec));
+            }
+            return match RelativeZone::parse(path_spec) {
+                Some(zone) => Self::ZoneinfoFile(zone),
+                None => Self::Invalid,
+            };
+        }
+        if tz.starts_with('/') {
+            return Self::AbsoluteFile(Path::new(tz));
+        }
+        Self::PosixOrZoneinfo(tz)
+    }
+}
+
+#[must_use]
+pub fn try_local_offset_secs(unix_secs: i64) -> Option<i64> {
+    try_local_offset_secs_with(
+        env::var("TZ").ok().as_deref(),
+        Path::new(LOCALTIME_PATH),
+        unix_secs,
+    )
+}
+
+fn try_local_offset_secs_with(
+    tz_env: Option<&str>,
+    localtime: &Path,
+    unix_secs: i64,
+) -> Option<i64> {
+    match TzEnvSpec::parse(tz_env) {
+        TzEnvSpec::Utc => Some(0),
+        TzEnvSpec::Localtime => offset_from_tzif_file(localtime, unix_secs),
+        TzEnvSpec::AbsoluteFile(path) => offset_from_tzif_file(path, unix_secs),
+        TzEnvSpec::ZoneinfoFile(zone) => offset_from_zoneinfo_dirs(zone, unix_secs),
+        TzEnvSpec::PosixOrZoneinfo(spec) => {
+            if let Some(offset) = parse_posix_tz_offset(spec, unix_secs) {
+                return Some(offset);
+            }
+            let zone = RelativeZone::parse(spec)?;
+            offset_from_zoneinfo_dirs(zone, unix_secs)
+        }
+        TzEnvSpec::Invalid => None,
+    }
+}
+
 #[must_use]
 pub fn local_offset_secs(unix_secs: i64) -> i64 {
-    if let Ok(tz) = env::var("TZ") {
-        let trimmed = tz.trim();
-        if !trimmed.is_empty() {
-            if let Some(offset) = offset_from_tz_env(trimmed, unix_secs) {
-                return offset;
-            }
-            return 0;
-        }
-    }
-    offset_from_tzif_file(Path::new("/etc/localtime"), unix_secs).unwrap_or(0)
+    try_local_offset_secs(unix_secs).unwrap_or(0)
 }
 
 #[must_use]
@@ -278,10 +396,8 @@ pub fn offset_secs_for_zone(zone: &str, unix_secs: i64) -> Option<i64> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
         return Some(local_offset_secs(unix_secs));
     }
-    if !is_safe_zone_name(trimmed) {
-        return None;
-    }
-    offset_from_zone_name(trimmed, unix_secs)
+    let safe = RelativeZone::parse(trimmed)?;
+    offset_from_zone_name(safe, unix_secs)
 }
 
 #[must_use]
@@ -338,13 +454,7 @@ pub fn validate_zone(zone: &str) -> Result<(), String> {
 }
 
 fn is_safe_zone_name(trimmed: &str) -> bool {
-    !trimmed.is_empty()
-        && trimmed.len() <= POSIX_TZ_BYTES_MAX
-        && !trimmed.starts_with('/')
-        && !trimmed.starts_with(':')
-        && !trimmed.contains('\\')
-        && !trimmed.contains("..")
-        && !trimmed.chars().any(char::is_control)
+    RelativeZone::parse(trimmed).is_some()
 }
 
 #[must_use]
@@ -376,53 +486,42 @@ pub fn local_to_unix_secs_in_zone(zone: &str, date: LocalDate, time: TimeOfDay) 
     best
 }
 
-fn offset_from_zone_name(tz: &str, unix_secs: i64) -> Option<i64> {
-    assert!(is_safe_zone_name(tz));
-    if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
-        return Some(0);
-    }
-    if let Some(offset) = parse_posix_tz_offset(tz, unix_secs) {
+fn offset_from_zoneinfo_dirs(zone: RelativeZone<'_>, unix_secs: i64) -> Option<i64> {
+    let tzdir = env::var_os("TZDIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    offset_from_zoneinfo_dirs_in(zone, tzdir.as_deref(), &ZONEINFO_DIRS, unix_secs)
+}
+
+fn offset_from_zoneinfo_dirs_in(
+    zone: RelativeZone<'_>,
+    tzdir: Option<&Path>,
+    dirs: &[&str],
+    unix_secs: i64,
+) -> Option<i64> {
+    let rel = zone.as_str();
+    if let Some(dir) = tzdir
+        && let Some(offset) = offset_from_tzif_file(&dir.join(rel), unix_secs)
+    {
         return Some(offset);
     }
-    let candidates = [
-        env::var_os("TZDIR").map(|dir| PathBuf::from(dir).join(tz)),
-        Some(PathBuf::from("/usr/share/zoneinfo").join(tz)),
-        Some(PathBuf::from("/etc/zoneinfo").join(tz)),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        if let Some(offset) = offset_from_tzif_file(&candidate, unix_secs) {
+    for dir in dirs {
+        if let Some(offset) = offset_from_tzif_file(&Path::new(dir).join(rel), unix_secs) {
             return Some(offset);
         }
     }
     None
 }
 
-fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
+fn offset_from_zone_name(zone: RelativeZone<'_>, unix_secs: i64) -> Option<i64> {
+    let tz = zone.as_str();
     if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
         return Some(0);
     }
-    let path_spec = tz.strip_prefix(':').unwrap_or(tz);
-    if path_spec.starts_with('/') {
-        return offset_from_tzif_file(Path::new(path_spec), unix_secs);
-    }
-    if !tz.starts_with(':')
-        && let Some(offset) = parse_posix_tz_offset(tz, unix_secs)
-    {
+    if let Some(offset) = parse_posix_tz_offset(tz, unix_secs) {
         return Some(offset);
     }
-    if !path_spec.contains("..") {
-        let candidates = [
-            env::var_os("TZDIR").map(|dir| PathBuf::from(dir).join(path_spec)),
-            Some(PathBuf::from("/usr/share/zoneinfo").join(path_spec)),
-            Some(PathBuf::from("/etc/zoneinfo").join(path_spec)),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if let Some(offset) = offset_from_tzif_file(&candidate, unix_secs) {
-                return Some(offset);
-            }
-        }
-    }
-    None
+    offset_from_zoneinfo_dirs(zone, unix_secs)
 }
 
 struct CachedTzif {
@@ -514,25 +613,41 @@ fn offset_from_tzif_file_with_cache(
     (offset, true)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TzifVersion {
+    V1,
+    V2Plus(u8),
+}
+
+impl TzifVersion {
+    const fn parse(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::V1),
+            b'2' | b'3' | b'4' => Some(Self::V2Plus(byte)),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn parse_tzif_offset(bytes: &[u8], unix_secs: i64) -> Option<i64> {
     if bytes.len() < TZIF_HEADER_BYTES || &bytes[0..4] != b"TZif" {
         return None;
     }
-    let version = bytes[4];
+    let version = TzifVersion::parse(bytes[4])?;
     let v1 = read_header(bytes, 0)?;
-    let v1_data_len = v1.data_len(4)?;
-    let v2_offset = TZIF_HEADER_BYTES.checked_add(v1_data_len)?;
-    if matches!(version, b'2' | b'3' | b'4')
-        && v2_offset
-            .checked_add(TZIF_HEADER_BYTES)
-            .is_some_and(|end| end <= bytes.len())
-        && &bytes[v2_offset..v2_offset + 4] == b"TZif"
-    {
-        let v2 = read_header(bytes, v2_offset)?;
-        let data_start = v2_offset + TZIF_HEADER_BYTES;
-        return resolve_block(bytes, data_start, v2, 8, unix_secs);
+    match version {
+        TzifVersion::V1 => resolve_block(bytes, TZIF_HEADER_BYTES, v1, 4, unix_secs),
+        TzifVersion::V2Plus(expected) => {
+            let v1_data_len = v1.data_len(4)?;
+            let v2_offset = TZIF_HEADER_BYTES.checked_add(v1_data_len)?;
+            if v2_offset.checked_add(4).and_then(|i| bytes.get(i)) != Some(&expected) {
+                return None;
+            }
+            let v2 = read_header(bytes, v2_offset)?;
+            let data_start = v2_offset.checked_add(TZIF_HEADER_BYTES)?;
+            resolve_block(bytes, data_start, v2, 8, unix_secs)
+        }
     }
-    resolve_block(bytes, TZIF_HEADER_BYTES, v1, 4, unix_secs)
 }
 
 #[derive(Clone, Copy)]
@@ -693,8 +808,14 @@ struct TransitionRule {
     time_secs: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TransitionKind {
+    End,
+    Start,
+}
+
 impl TransitionRule {
-    fn unix_secs_for_year(self, year: i32, offset_before_secs: i64) -> i64 {
+    fn unix_secs_for_year(self, year: i32, offset_before_secs: i64) -> Option<i64> {
         let days = match self.date {
             RuleDate::JulianNoLeap(n) => {
                 assert!((1..=365).contains(&n));
@@ -706,14 +827,14 @@ impl TransitionRule {
                 } else {
                     i64::from(n - 1)
                 };
-                jan1 + zero_based
+                jan1.checked_add(zero_based)?
             }
             RuleDate::JulianZeroBased(n) => {
                 assert!(n <= 365);
                 let jan1 = LocalDate::new(year, 1, 1)
                     .expect("Jan 1 is valid")
                     .days_since_epoch();
-                jan1 + i64::from(n)
+                jan1.checked_add(i64::from(n))?
             }
             RuleDate::MonthWeekDay { month, week, day } => {
                 assert!((1..=12).contains(&month));
@@ -730,12 +851,12 @@ impl TransitionRule {
                     dom -= 7;
                 }
                 assert!((1..=max_day).contains(&dom));
-                first + (dom - 1)
+                first.checked_add(dom - 1)?
             }
         };
-        days.saturating_mul(SECONDS_PER_DAY)
-            .saturating_add(self.time_secs)
-            .saturating_sub(offset_before_secs)
+        days.checked_mul(SECONDS_PER_DAY)?
+            .checked_add(self.time_secs)?
+            .checked_sub(offset_before_secs)
     }
 }
 
@@ -771,34 +892,47 @@ pub(crate) fn parse_posix_tz_offset(spec: &str, unix_secs: i64) -> Option<i64> {
         return None;
     }
 
-    let year = LocalDateTime::from_unix_with_offset(unix_secs, 0)
-        .date
-        .year();
-    let prev_year = year.saturating_sub(1);
-    let next_year = year.saturating_add(1);
+    let year = LocalDate::try_from_days_since_epoch(unix_secs.div_euclid(SECONDS_PER_DAY))?.year();
+    let prev_year = year.checked_sub(1)?;
+    let next_year = year.checked_add(1)?;
     let mut transitions = [
         (
-            start_rule.unix_secs_for_year(prev_year, std_offset),
+            start_rule.unix_secs_for_year(prev_year, std_offset)?,
+            TransitionKind::Start,
             dst_offset,
         ),
         (
-            end_rule.unix_secs_for_year(prev_year, dst_offset),
+            end_rule.unix_secs_for_year(prev_year, dst_offset)?,
+            TransitionKind::End,
             std_offset,
         ),
-        (start_rule.unix_secs_for_year(year, std_offset), dst_offset),
-        (end_rule.unix_secs_for_year(year, dst_offset), std_offset),
         (
-            start_rule.unix_secs_for_year(next_year, std_offset),
+            start_rule.unix_secs_for_year(year, std_offset)?,
+            TransitionKind::Start,
             dst_offset,
         ),
         (
-            end_rule.unix_secs_for_year(next_year, dst_offset),
+            end_rule.unix_secs_for_year(year, dst_offset)?,
+            TransitionKind::End,
+            std_offset,
+        ),
+        (
+            start_rule.unix_secs_for_year(next_year, std_offset)?,
+            TransitionKind::Start,
+            dst_offset,
+        ),
+        (
+            end_rule.unix_secs_for_year(next_year, dst_offset)?,
+            TransitionKind::End,
             std_offset,
         ),
     ];
-    transitions.sort_unstable_by_key(|&(at, _)| at);
-    let mut active = std_offset;
-    for &(at, offset) in &transitions {
+    transitions.sort_unstable_by_key(|&(at, kind, _)| (at, kind));
+    let mut active = match transitions[0].1 {
+        TransitionKind::Start => std_offset,
+        TransitionKind::End => dst_offset,
+    };
+    for &(at, _, offset) in &transitions {
         if at <= unix_secs {
             active = offset;
         } else {
@@ -1311,6 +1445,223 @@ mod tests {
         assert_eq!(
             format_in_zone(winter, "Invalid/Zone"),
             "2026-01-15T14:00:00+00:00"
+        );
+    }
+
+    fn build_fixed_tzif(offset_secs: i32, footer: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32| {
+            out.extend_from_slice(b"TZif2");
+            out.extend_from_slice(&[0u8; 15]);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&timecnt.to_be_bytes());
+            out.extend_from_slice(&typecnt.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+        };
+        push_header(&mut buf, 0, 1);
+        buf.extend_from_slice(&offset_secs.to_be_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        push_header(&mut buf, 0, 1);
+        buf.extend_from_slice(&offset_secs.to_be_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(footer);
+        buf
+    }
+
+    #[test]
+    fn try_local_offset_secs_handles_z_colon_and_unresolved_zones() {
+        let dir = tempfile::tempdir().unwrap();
+        let localtime = dir.path().join("localtime");
+        let missing = dir.path().join("missing");
+        let ts = utc(2026, 7, 15, 12, 0, 0);
+        fs::write(&localtime, build_fixed_tzif(-18_000, b"\nEST5\n")).unwrap();
+
+        assert_eq!(try_local_offset_secs_with(Some("Z"), &missing, ts), Some(0));
+        assert_eq!(try_local_offset_secs_with(Some("z"), &missing, ts), Some(0));
+        assert_eq!(
+            try_local_offset_secs_with(Some("UTC"), &missing, ts),
+            Some(0)
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some("UTC0"), &missing, ts),
+            Some(0)
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some(":"), &localtime, ts),
+            Some(-5 * 3600)
+        );
+        assert_eq!(try_local_offset_secs_with(Some(":"), &missing, ts), None);
+        assert_eq!(
+            try_local_offset_secs_with(None, &localtime, ts),
+            Some(-5 * 3600)
+        );
+        assert_eq!(try_local_offset_secs_with(None, &missing, ts), None);
+        assert_eq!(
+            try_local_offset_secs_with(Some(""), &localtime, ts),
+            Some(0)
+        );
+        assert_eq!(try_local_offset_secs_with(Some(""), &missing, ts), Some(0));
+        assert_eq!(
+            try_local_offset_secs_with(Some("   "), &localtime, ts),
+            Some(0)
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some(":../localtime"), &localtime, ts),
+            None
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some("UT\nC"), &localtime, ts),
+            None
+        );
+        assert_eq!(
+            try_local_offset_secs_with(Some("Invalid/Zone"), &localtime, ts),
+            None
+        );
+        assert_eq!(
+            local_offset_secs(ts),
+            try_local_offset_secs(ts).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn zoneinfo_search_includes_macos_dir_and_respects_order() {
+        assert_eq!(
+            ZONEINFO_DIRS,
+            [
+                "/usr/share/zoneinfo",
+                "/etc/zoneinfo",
+                "/var/db/timezone/zoneinfo",
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tzdir = dir.path().join("tzdir");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let third = dir.path().join("third");
+        fs::create_dir_all(third.join("Test")).unwrap();
+        let ts = utc(2026, 7, 15, 12, 0, 0);
+        fs::write(
+            third.join("Test/Zone"),
+            build_fixed_tzif(32_400, b"\nJST-9\n"),
+        )
+        .unwrap();
+
+        let search = [
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            third.to_str().unwrap(),
+        ];
+        let zone = RelativeZone::parse("Test/Zone").unwrap();
+        assert_eq!(
+            offset_from_zoneinfo_dirs_in(zone, Some(&tzdir), &search, ts),
+            Some(9 * 3600)
+        );
+
+        fs::create_dir_all(tzdir.join("Test")).unwrap();
+        fs::write(
+            tzdir.join("Test/Zone"),
+            build_fixed_tzif(-10_800, b"\n<-03>3\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            offset_from_zoneinfo_dirs_in(zone, Some(&tzdir), &search, ts),
+            Some(-3 * 3600)
+        );
+    }
+
+    #[test]
+    fn parse_tzif_rejects_unknown_versions_and_truncated_v2_blocks() {
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"TZif\0");
+        v1.extend_from_slice(&[0u8; 15]);
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&1u32.to_be_bytes());
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&(-18_000i32).to_be_bytes());
+        v1.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            parse_tzif_offset(&v1, utc(2026, 1, 15, 12, 0, 0)),
+            Some(-18_000)
+        );
+
+        let mut bad_version = v1.clone();
+        bad_version[4] = b'9';
+        assert_eq!(
+            parse_tzif_offset(&bad_version, utc(2026, 1, 15, 12, 0, 0)),
+            None
+        );
+
+        let mut truncated_v2 = v1.clone();
+        truncated_v2[4] = b'2';
+        assert_eq!(
+            parse_tzif_offset(&truncated_v2, utc(2026, 1, 15, 12, 0, 0)),
+            None
+        );
+
+        let mut mismatched_v2 = build_fixed_tzif(-18_000, b"\nEST5\n");
+        let v2_start = TZIF_HEADER_BYTES + 6;
+        mismatched_v2[v2_start + 4] = b'3';
+        assert_eq!(
+            parse_tzif_offset(&mismatched_v2, utc(2026, 1, 15, 12, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_posix_tz_handles_permanent_dst_julian_leap_and_extreme_timestamps() {
+        let permanent_dst = "EST5EDT,0/0,J365/25";
+        assert_eq!(
+            parse_posix_tz_offset(permanent_dst, utc(2026, 1, 1, 4, 59, 59)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(permanent_dst, utc(2026, 1, 1, 5, 0, 0)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(permanent_dst, utc(2026, 7, 15, 12, 0, 0)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(permanent_dst, utc(2024, 1, 1, 5, 0, 0)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(permanent_dst, utc(2024, 2, 29, 12, 0, 0)),
+            Some(-4 * 3600)
+        );
+
+        let julian_noleap = "FOO0BAR-1,J60/2,J300/2";
+        assert_eq!(
+            parse_posix_tz_offset(julian_noleap, utc(2024, 2, 28, 12, 0, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(julian_noleap, utc(2024, 2, 29, 12, 0, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(julian_noleap, utc(2024, 3, 1, 3, 0, 0)),
+            Some(3600)
+        );
+
+        assert_eq!(
+            parse_posix_tz_offset("CET-1CEST,M3.5.0,M10.5.0/3", i64::MAX),
+            None
+        );
+        assert_eq!(
+            parse_posix_tz_offset("PST8PDT,M3.2.0,M11.1.0", i64::MAX),
+            None
+        );
+        assert_eq!(
+            parse_posix_tz_offset("PST8PDT,M3.2.0,M11.1.0", i64::MIN),
+            None
         );
     }
 }
