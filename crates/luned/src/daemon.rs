@@ -1080,9 +1080,7 @@ impl Daemon for Host {
         }
         let harness = Harness::said(harness)
             .map_err(|why| InvalidRequest::field(RequestField::Harness, why))?;
-        let skills = blocking(move || skills::found_in(&dir, harness))
-            .await?
-            .map_err(PreconditionFailed::new)?;
+        let skills = blocking(move || skills::found_in(&dir, harness)).await?;
         let skill = |skills::Skill {
                          name,
                          description,

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -12,51 +12,28 @@ use serde::Deserialize;
 
 use crate::{log, program};
 
-const FIND: &str = r#"dir=$(cd "$1" 2>/dev/null && pwd -P) || exit 0
-config=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-found() {
-    printf '%s\0%s\0' "$1" "${3#"$2"/}"
-    case $3 in
-    *.js) awk '{ print } /^}/ || NR >= 64 { exit }' "$3" 2>/dev/null ;;
-    *) awk 'NR == 1 { if ($0 !~ /^---[[:space:]]*$/) exit; next }
-        /^---[[:space:]]*$/ || NR > 65 { exit }
-        { print }' "$3" 2>/dev/null ;;
-    esac | tr -d '\000'
-    printf '\0'
-}
-under() {
-    for f in "$2"/skills/*/SKILL.md "$2"/commands/*.md "$2"/workflows/*.js; do
-        if [ -f "$f" ]; then found "$1" "$2" "$f"; fi
-    done
-}
-plugins=$(cd "$dir" && claude plugin list --json 2>/dev/null)
-printf '%s\0' "$plugins"
-top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || top=/
-while :; do
-    under '' "${dir%/}/.claude"
-    case $dir in "$top" | /) break ;; esac
-    dir=${dir%/*}
-    dir=${dir:-/}
-done
-under '' "$config"
-printf '%s\n' "$plugins" |
-    sed -n 's/^ *"installPath": *"\(.*\)",\{0,1\} *$/\1/p' |
-    sort -u |
-    while IFS= read -r path; do
-        if [ -f "$path/.claude-plugin/plugin.json" ]; then
-            printf '%s\0%s\0' "$path" .claude-plugin/plugin.json
-            head -c 65536 "$path/.claude-plugin/plugin.json" | tr -d '\000'
-            printf '\0'
-        fi
-        find -L "$path" -maxdepth 6 \( -name node_modules -o -name .git \) -prune \
-            -o -name SKILL.md -type f -print 2>/dev/null |
-            while IFS= read -r f; do found "$path" "$path" "$f"; done
-        for f in "$path"/commands/*.md; do
-            if [ -f "$f" ]; then found "$path" "$path" "$f"; fi
-        done
-    done"#;
-
 const LIMIT: Duration = Duration::from_secs(15);
+
+const CLAUDE_PLUGIN_DEPTH: usize = 6;
+
+const CLAUDE_PLUGINS_MAX: usize = 256;
+
+const CLAUDE_PLUGIN_KEEPS_MAX: usize = 64;
+
+const CLAUDE_PLUGIN_DIRS_MAX: usize = 512;
+
+const CLAUDE_DIR_ENTRIES_MAX: usize = 4096;
+
+const CLAUDE_SKILL_FILES_MAX: usize = 2048;
+
+const WORKFLOW_LINES: usize = 64;
+
+const _: () = assert!(CLAUDE_PLUGIN_DEPTH > 0);
+const _: () = assert!(CLAUDE_PLUGINS_MAX > 0);
+const _: () = assert!(CLAUDE_PLUGIN_KEEPS_MAX > 0);
+const _: () = assert!(CLAUDE_PLUGIN_DIRS_MAX > 0);
+const _: () = assert!(CLAUDE_DIR_ENTRIES_MAX > 0);
+const _: () = assert!(CLAUDE_SKILL_FILES_MAX > 0);
 
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 
@@ -157,66 +134,266 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-pub(crate) fn found_in(cwd: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {
+pub(crate) fn found_in(cwd: &Dir, harness: Harness) -> Vec<Skill> {
     match harness {
-        Harness::ClaudeCode => claude_found_in(cwd),
+        Harness::ClaudeCode => claude_found_at(cwd.as_path()),
         Harness::Pi => {
             let home = env_dir("HOME");
             let agent =
                 env_dir("PI_CODING_AGENT_DIR").or_else(|| Some(home.as_ref()?.join(PI_AGENT)));
-            Ok(pi_found(
-                Path::new(cwd.as_str()),
-                home.as_deref(),
-                agent.as_deref(),
-            ))
+            pi_found(cwd.as_path(), home.as_deref(), agent.as_deref())
         }
         Harness::Antigravity => {
             let home = env_dir("HOME");
-            Ok(agy_found(Path::new(cwd.as_str()), home.as_deref()))
+            agy_found(cwd.as_path(), home.as_deref())
         }
         Harness::Codex => {
             let home = env_dir("HOME");
             let codex = crate::codex::folder();
-            Ok(codex_found(
-                Path::new(cwd.as_str()),
-                home.as_deref(),
-                codex.as_deref(),
-            ))
+            codex_found(cwd.as_path(), home.as_deref(), codex.as_deref())
         }
     }
 }
 
-fn claude_found_in(cwd: &Dir) -> Result<Vec<Skill>, String> {
-    let mut finder = Command::new("sh");
-    finder.args(["-c", FIND, "sh", cwd.as_str()]);
-    program::run(&mut finder, LIMIT)
-        .map_err(|error| format!("skills: the finder could not be run: {error}"))
-        .and_then(|ran| ran.answer().map_err(|why| format!("skills: {why}")))
-        .map(|said| found(&said))
+fn claude_config_dir(config: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    config.or_else(|| home.map(|home| home.join(".claude")))
 }
 
-fn found(stdout: &[u8]) -> Vec<Skill> {
-    let printed = String::from_utf8_lossy(stdout);
-    let whole = printed.rfind('\0').map_or("", |end| &printed[..=end]);
-    let mut fields = whole.split_terminator('\0');
-    let mut plugins = plugins_on(fields.next().unwrap_or(""));
-    let mut files = Vec::new();
-    while let (Some(at), Some(path), Some(text)) = (fields.next(), fields.next(), fields.next()) {
-        files.push((at, path, text));
-    }
-    for (at, path, text) in &files {
-        if let (Some(plugin), MANIFEST) = (plugins.get_mut(*at), *path) {
-            plugin.keeps(text);
+fn claude_plugins(dir: &Path) -> String {
+    claude_plugins_with("claude", dir)
+}
+
+fn claude_plugins_with(program: &str, dir: &Path) -> String {
+    let mut command = Command::new(program);
+    command.args(["plugin", "list", "--json"]).current_dir(dir);
+    let Ok(ran) = program::run_alone(&mut command, LIMIT) else {
+        return String::new();
+    };
+    let Ok(stdout) = ran.answer() else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&stdout).into_owned()
+}
+
+fn canonical_dir(path: &Path) -> Option<PathBuf> {
+    let dir = fs::canonicalize(path).ok()?;
+    dir.is_dir().then_some(dir)
+}
+
+fn claude_found_at(cwd: &Path) -> Vec<Skill> {
+    let Some(dir) = canonical_dir(cwd) else {
+        return Vec::new();
+    };
+    let config = claude_config_dir(env_dir("CLAUDE_CONFIG_DIR"), env_dir("HOME"));
+    let plugins = claude_plugins(&dir);
+    claude_found_in_dir(&dir, config.as_deref(), &plugins)
+}
+
+fn claude_found_in_dir(dir: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Skill> {
+    let mut found = Vec::new();
+    let mut bases = Vec::new();
+    let mut seen_bases = HashSet::new();
+    let top = dir
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists());
+    for ancestor in dir.ancestors() {
+        push_unique_path(&mut bases, &mut seen_bases, ancestor.join(".claude"));
+        if Some(ancestor) == top {
+            break;
         }
     }
-    let found = files
+    if let Some(config) = config {
+        let config_key = fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
+        if seen_bases.insert(config_key) {
+            bases.push(config.to_path_buf());
+        }
+    }
+    for base in &bases {
+        claude_under(base, &mut found);
+    }
+    for (root, mut plugin) in plugins_on(plugins_json)
         .into_iter()
-        .filter_map(|(at, path, text)| match (at, plugins.get(at)) {
-            ("", _) => own(path, text),
-            (_, Some(plugin)) => plugin.name(path).map(|name| (name, Front::read(text))),
-            (_, None) => None,
-        });
-    listed(found.filter(|(_, front)| front.invocable))
+        .take(CLAUDE_PLUGINS_MAX)
+    {
+        let manifest_path = root.join(MANIFEST);
+        if manifest_path.is_file()
+            && let Ok(manifest) = read_bounded_lossy(&manifest_path)
+        {
+            plugin.keeps(&manifest);
+        }
+        let mut skill_paths = Vec::new();
+        if root.is_dir()
+            && let Ok(real_root) = fs::canonicalize(&root)
+        {
+            let mut walk = PluginWalk {
+                plugin: &plugin,
+                visited: HashSet::from([real_root]),
+                dirs_visited: 0,
+                files: &mut skill_paths,
+            };
+            claude_plugin_skills(&root, "", 0, &mut walk);
+        }
+        for file in skill_paths {
+            let Ok(rel) = file.strip_prefix(&root) else {
+                continue;
+            };
+            let Some(rel) = rel.to_str() else {
+                continue;
+            };
+            if let Some(name) = plugin.skill_name(rel)
+                && let Some(front) = claude_front(&file)
+            {
+                found.push((name, front));
+            }
+        }
+        for (name, path) in sorted_non_dot_entries(&root.join("commands")) {
+            if let Some(stem) = name.strip_suffix(".md")
+                && path.is_file()
+                && let Some(front) = claude_front(&path)
+            {
+                found.push((plugin.command_name(stem), front));
+            }
+        }
+    }
+    listed(found.into_iter().filter(|(_, front)| front.invocable))
+}
+
+fn claude_under(base: &Path, found: &mut Vec<(String, Front)>) {
+    for (name, path) in sorted_non_dot_entries(&base.join("skills")) {
+        let skill = path.join("SKILL.md");
+        if skill.is_file()
+            && let Some(front) = claude_front(&skill)
+        {
+            found.push((name, front));
+        }
+    }
+    for (name, path) in sorted_non_dot_entries(&base.join("commands")) {
+        if let Some(stem) = name.strip_suffix(".md")
+            && path.is_file()
+            && let Some(front) = claude_front(&path)
+        {
+            found.push((stem.to_owned(), front));
+        }
+    }
+    for (name, path) in sorted_non_dot_entries(&base.join("workflows")) {
+        if let Some(stem) = name.strip_suffix(".js")
+            && path.is_file()
+            && let Some(entry) = claude_workflow(stem, &path)
+        {
+            found.push(entry);
+        }
+    }
+}
+
+fn sorted_non_dot_entries(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(listed) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, PathBuf)> = listed
+        .take(CLAUDE_DIR_ENTRIES_MAX)
+        .filter_map(Result::ok)
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .filter(|(name, _)| !name.starts_with('.'))
+        .collect();
+    entries.sort();
+    entries
+}
+
+struct PluginWalk<'a> {
+    plugin: &'a Plugin,
+    visited: HashSet<PathBuf>,
+    dirs_visited: usize,
+    files: &'a mut Vec<PathBuf>,
+}
+
+fn claude_plugin_skills(dir: &Path, rel: &str, depth: usize, walk: &mut PluginWalk<'_>) {
+    if depth >= CLAUDE_PLUGIN_DEPTH || walk.files.len() >= CLAUDE_SKILL_FILES_MAX {
+        return;
+    }
+    let Ok(listed) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = listed
+        .take(CLAUDE_DIR_ENTRIES_MAX)
+        .filter_map(Result::ok)
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect();
+    entries.sort();
+    for (name, path) in entries {
+        if walk.files.len() >= CLAUDE_SKILL_FILES_MAX {
+            break;
+        }
+        if name == "node_modules" || name == ".git" {
+            continue;
+        }
+        if name == "SKILL.md" && depth > 0 && path.is_file() {
+            walk.files.push(path);
+        } else if depth + 1 < CLAUDE_PLUGIN_DEPTH && walk.dirs_visited < CLAUDE_PLUGIN_DIRS_MAX {
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if walk.plugin.may_contain_kept(rel, &child_rel)
+                && path.is_dir()
+                && let Ok(real) = fs::canonicalize(&path)
+                && walk.visited.insert(real.clone())
+            {
+                walk.dirs_visited += 1;
+                claude_plugin_skills(&path, &child_rel, depth + 1, walk);
+                walk.visited.remove(&real);
+            }
+        }
+    }
+}
+
+fn read_bounded_bytes(file: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(file)?
+        .take(FRONT_BYTES)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_bounded_lossy(file: &Path) -> io::Result<String> {
+    let bytes = read_bounded_bytes(file)?;
+    let truncated = u64::try_from(bytes.len()).is_ok_and(|len| len == FRONT_BYTES);
+    let valid = match std::str::from_utf8(&bytes) {
+        Err(error) if truncated && error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        Ok(_) | Err(_) => &bytes[..],
+    };
+    Ok(String::from_utf8_lossy(valid).into_owned())
+}
+
+fn claude_front(file: &Path) -> Option<Front> {
+    let text = read_bounded_lossy(file).ok()?;
+    Some(match frontmatter_lines(&text) {
+        Some(front) => Front::read(&front),
+        None => Front::default(),
+    })
+}
+
+fn claude_workflow(stem: &str, file: &Path) -> Option<(String, Front)> {
+    let text = read_bounded_lossy(file).ok()?;
+    let mut lines = Vec::new();
+    for line in text.lines().take(WORKFLOW_LINES) {
+        lines.push(line);
+        if line.starts_with('}') {
+            break;
+        }
+    }
+    let head = lines.join("\n");
+    let name = meta(&head, "name").unwrap_or_else(|| stem.to_owned());
+    let description = meta(&head, "description").unwrap_or_default();
+    Some((
+        name,
+        Front {
+            name: None,
+            description,
+            invocable: true,
+            runs: Runs::ForAnyone,
+        },
+    ))
 }
 
 fn listed(found: impl Iterator<Item = (String, Front)>) -> Vec<Skill> {
@@ -507,10 +684,7 @@ fn skill_files(dir: &Path, root: &Path, kept: Kept, depth: usize, files: &mut Ve
 }
 
 fn frontmatter(file: &Path) -> io::Result<Option<String>> {
-    let mut bytes = Vec::new();
-    File::open(file)?
-        .take(FRONT_BYTES)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_bounded_bytes(file)?;
     let truncated = u64::try_from(bytes.len()).is_ok_and(|len| len == FRONT_BYTES);
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
@@ -520,49 +694,19 @@ fn frontmatter(file: &Path) -> io::Result<Option<String>> {
         }
         Err(error) => return Err(io::Error::new(ErrorKind::InvalidData, error)),
     };
+    Ok(frontmatter_lines(text))
+}
+
+fn frontmatter_lines(text: &str) -> Option<String> {
     let mut lines = text.lines();
     if lines.next().is_none_or(|line| line.trim_end() != "---") {
-        return Ok(None);
+        return None;
     }
     let front: Vec<&str> = lines
         .take(64)
         .take_while(|line| line.trim_end() != "---")
         .collect();
-    Ok(Some(front.join("\n")))
-}
-
-fn own(path: &str, text: &str) -> Option<(String, Front)> {
-    let workflow = path
-        .strip_prefix("workflows/")
-        .and_then(|path| path.strip_suffix(".js"));
-    if let Some(file) = workflow.filter(|file| one_name(file)) {
-        let name = meta(text, "name").unwrap_or_else(|| file.to_owned());
-        let description = meta(text, "description").unwrap_or_default();
-        let front = Front {
-            name: None,
-            description,
-            invocable: true,
-            runs: Runs::ForAnyone,
-        };
-        return Some((name, front));
-    }
-    let skill = path
-        .strip_prefix("skills/")
-        .and_then(|path| path.strip_suffix("/SKILL.md"));
-    let name = skill
-        .filter(|name| one_name(name))
-        .or_else(|| command(path))?;
-    Some((name.to_owned(), Front::read(text)))
-}
-
-fn command(path: &str) -> Option<&str> {
-    path.strip_prefix("commands/")?
-        .strip_suffix(".md")
-        .filter(|name| one_name(name))
-}
-
-fn one_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('/')
+    Some(front.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -578,22 +722,26 @@ struct Plugin {
     keeps: Vec<String>,
 }
 
-fn plugins_on(listed: &str) -> HashMap<String, Plugin> {
+fn plugins_on(listed: &str) -> BTreeMap<PathBuf, Plugin> {
     let Ok(installed) = serde_json::from_str::<Vec<Installed>>(listed) else {
-        return HashMap::new();
+        return BTreeMap::new();
     };
     installed
         .into_iter()
-        .filter(|plugin| plugin.enabled && !plugin.install_path.is_empty())
-        .map(|plugin| {
+        .filter(|plugin| plugin.enabled)
+        .filter_map(|plugin| {
+            let install_path = PathBuf::from(plugin.install_path);
             let name = plugin.id.split('@').next().unwrap_or_default().to_owned();
-            (
-                plugin.install_path,
+            if !install_path.is_absolute() || name.is_empty() {
+                return None;
+            }
+            Some((
+                install_path,
                 Plugin {
                     name,
                     keeps: vec!["skills".to_owned()],
                 },
-            )
+            ))
         })
         .collect()
 }
@@ -610,18 +758,36 @@ impl Plugin {
             }
             _ => Vec::new(),
         };
-        self.keeps
-            .extend(paths.into_iter().map(|path| bare(path).to_owned()));
+        for path in paths {
+            if self.keeps.len() >= CLAUDE_PLUGIN_KEEPS_MAX {
+                break;
+            }
+            let kept = bare(path);
+            if !self.keeps.iter().any(|existing| existing == kept) {
+                self.keeps.push(kept.to_owned());
+            }
+        }
     }
 
-    fn name(&self, path: &str) -> Option<String> {
-        if let Some(command) = command(path) {
-            return Some(format!("{}:{command}", self.name));
-        }
+    fn may_contain_kept(&self, parent_rel: &str, child_rel: &str) -> bool {
+        self.keeps.iter().any(|kept| {
+            kept == parent_rel
+                || kept == child_rel
+                || kept
+                    .strip_prefix(child_rel)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    fn skill_name(&self, path: &str) -> Option<String> {
         let dir = path.strip_suffix("/SKILL.md")?;
         let (holder, skill) = dir.rsplit_once('/').unwrap_or(("", dir));
         let kept = self.keeps.iter().any(|kept| kept == dir || kept == holder);
         kept.then(|| format!("{}:{skill}", self.name))
+    }
+
+    fn command_name(&self, stem: &str) -> String {
+        format!("{}:{stem}", self.name)
     }
 }
 
@@ -743,6 +909,13 @@ fn unquote(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn claude_found(cwd: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Skill> {
+        let Some(dir) = canonical_dir(cwd) else {
+            return Vec::new();
+        };
+        claude_found_in_dir(&dir, config, plugins_json)
+    }
+
     fn skill(name: &str, description: &str) -> Skill {
         let name = Name::new(name.to_owned()).expect("a name");
         Skill {
@@ -752,60 +925,75 @@ mod tests {
         }
     }
 
-    fn printed(plugins: &str, skills: &[(&str, &str, &str)]) -> Vec<u8> {
-        let mut printed = format!("{plugins}\0");
-        for (at, path, front) in skills {
-            printed.extend([*at, "\0", path, "\0", front, "\0"]);
-        }
-        printed.into_bytes()
+    fn plugins_json(entries: &[(&str, bool, &Path)]) -> String {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(id, enabled, path)| {
+                serde_json::json!({
+                    "id": id,
+                    "scope": "user",
+                    "enabled": enabled,
+                    "installPath": path.to_str().expect("utf8 path"),
+                })
+            })
+            .collect();
+        serde_json::to_string(&items).expect("plugins json")
     }
 
-    const PLUGINS: &str = r#"[
-  {
-    "id": "review@market",
-    "scope": "user",
-    "enabled": true,
-    "installPath": "/c/plugins/review/1.0.0"
-  },
-  {
-    "id": "off@market",
-    "scope": "user",
-    "enabled": false,
-    "installPath": "/c/plugins/off/1.0.0"
-  }
-]"#;
-
-    const REVIEW: &str = "/c/plugins/review/1.0.0";
+    fn md_front(body: &str) -> String {
+        if body.is_empty() {
+            String::new()
+        } else {
+            format!("---\n{body}\n---\n")
+        }
+    }
 
     #[test]
     fn the_finder_names_each_skill_as_a_slash_command_runs_it() {
-        let stdout = printed(
-            PLUGINS,
-            &[
-                (
-                    "",
-                    "skills/tigerstyle/SKILL.md",
-                    "name: tiger\ndescription: Apply TigerStyle.",
-                ),
-                ("", "skills/handoff/SKILL.md", "description: here"),
-                ("", "commands/handoff.md", "description: yours"),
-                ("", "skills/background/SKILL.md", "user-invocable: false"),
-                ("", "commands/investigate.md", ""),
-                (
-                    REVIEW,
-                    "skills/deep/SKILL.md",
-                    "description: Review deeply.",
-                ),
-                (REVIEW, "commands/quick.md", "description: Review quickly."),
-                (
-                    "/c/plugins/off/1.0.0",
-                    "skills/gone/SKILL.md",
-                    "description: Off.",
-                ),
-            ],
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        put(
+            &cwd,
+            ".claude/skills/tigerstyle/SKILL.md",
+            &md_front("name: tiger\ndescription: Apply TigerStyle."),
         );
+        put(
+            &cwd,
+            ".claude/skills/handoff/SKILL.md",
+            &md_front("description: here"),
+        );
+        put(
+            &cwd,
+            ".claude/commands/handoff.md",
+            &md_front("description: yours"),
+        );
+        put(
+            &cwd,
+            ".claude/skills/background/SKILL.md",
+            &md_front("user-invocable: false"),
+        );
+        put(&cwd, ".claude/commands/investigate.md", "");
+        let review = root.join("plugins/review/1.0.0");
+        put(
+            &review,
+            "skills/deep/SKILL.md",
+            &md_front("description: Review deeply."),
+        );
+        put(
+            &review,
+            "commands/quick.md",
+            &md_front("description: Review quickly."),
+        );
+        let off = root.join("plugins/off/1.0.0");
+        put(&off, "skills/gone/SKILL.md", &md_front("description: Off."));
+        let plugins = plugins_json(&[
+            ("review@market", true, &review),
+            ("off@market", false, &off),
+        ]);
         assert_eq!(
-            found(&stdout),
+            claude_found(&cwd, None, &plugins),
             [
                 skill("handoff", "here"),
                 skill("investigate", ""),
@@ -814,75 +1002,71 @@ mod tests {
                 skill("tigerstyle", "Apply TigerStyle."),
             ]
         );
-        let stdout = printed(
-            "",
-            &[
-                (REVIEW, "skills/deep/SKILL.md", ""),
-                ("", "skills/tdd/SKILL.md", ""),
-            ],
-        );
-        assert_eq!(found(&stdout), [skill("tdd", "")]);
+
+        let local = root.join("local");
+        put(&local, ".git/HEAD", "");
+        put(&local, ".claude/skills/tdd/SKILL.md", "");
+        assert_eq!(claude_found(&local, None, ""), [skill("tdd", "")]);
     }
 
     #[test]
     fn a_skill_no_slash_command_runs_is_left_out() {
-        let stdout = printed(
-            "[]",
-            &[
-                (
-                    "",
-                    "workflows/empty.js",
-                    "export const meta = {\n  name: '',\n}",
-                ),
-                (
-                    "",
-                    "workflows/spaced.js",
-                    "export const meta = {\n  name: 'review pr',\n}",
-                ),
-                (
-                    "",
-                    "workflows/tabbed.js",
-                    "export const meta = {\n  name: 'a\tb',\n}",
-                ),
-                ("", "skills/two words/SKILL.md", ""),
-                ("", "commands/one-word.md", ""),
-            ],
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let cwd = scratch.path().join("repo");
+        put(&cwd, ".git/HEAD", "");
+        put(
+            &cwd,
+            ".claude/workflows/empty.js",
+            "export const meta = {\n  name: '',\n}",
         );
-        assert_eq!(found(&stdout), [skill("one-word", "")]);
+        put(
+            &cwd,
+            ".claude/workflows/spaced.js",
+            "export const meta = {\n  name: 'review pr',\n}",
+        );
+        put(
+            &cwd,
+            ".claude/workflows/tabbed.js",
+            "export const meta = {\n  name: 'a\tb',\n}",
+        );
+        put(&cwd, ".claude/skills/two words/SKILL.md", "");
+        put(&cwd, ".claude/commands/one-word.md", "");
+        assert_eq!(claude_found(&cwd, None, "[]"), [skill("one-word", "")]);
     }
 
     #[test]
     fn a_plugin_s_skills_are_where_its_manifest_says() {
-        let stdout = printed(
-            PLUGINS,
-            &[
-                (
-                    REVIEW,
-                    MANIFEST,
-                    r#"{"name": "review", "skills": ["./extra/own", "./many/"]}"#,
-                ),
-                (REVIEW, "skills/deep/SKILL.md", ""),
-                (REVIEW, "extra/own/SKILL.md", ""),
-                (REVIEW, "many/one/SKILL.md", ""),
-                (REVIEW, "extra/other/SKILL.md", ""),
-                (REVIEW, "docs/skills/example/SKILL.md", ""),
-                (REVIEW, "SKILL.md", ""),
-            ],
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        let review = root.join("plugins/review/1.0.0");
+        put(
+            &review,
+            MANIFEST,
+            r#"{"name": "review", "skills": ["./extra/own", "./many/"]}"#,
         );
-        let names: Vec<String> = found(&stdout)
+        put(&review, "skills/deep/SKILL.md", "");
+        put(&review, "extra/own/SKILL.md", "");
+        put(&review, "many/one/SKILL.md", "");
+        put(&review, "extra/other/SKILL.md", "");
+        put(&review, "docs/skills/example/SKILL.md", "");
+        put(&review, "SKILL.md", "");
+        let plugins = plugins_json(&[("review@market", true, &review)]);
+        let names: Vec<String> = claude_found(&cwd, None, &plugins)
             .iter()
             .map(|skill| skill.name.to_string())
             .collect();
         assert_eq!(names, ["review:deep", "review:one", "review:own"]);
 
-        let stdout = printed(
-            PLUGINS,
-            &[
-                (REVIEW, "extra/own/SKILL.md", ""),
-                (REVIEW, MANIFEST, r#"{"skills": "extra"}"#),
-            ],
+        let review_str = root.join("plugins/review-str/1.0.0");
+        put(&review_str, "extra/own/SKILL.md", "");
+        put(&review_str, MANIFEST, r#"{"skills": "extra"}"#);
+        let plugins = plugins_json(&[("review@market", true, &review_str)]);
+        assert_eq!(
+            claude_found(&cwd, None, &plugins),
+            [skill("review:own", "")]
         );
-        assert_eq!(found(&stdout), [skill("review:own", "")]);
     }
 
     #[test]
@@ -917,44 +1101,50 @@ mod tests {
         for front in ["disable-model-invocation: false", "name: x"] {
             assert_eq!(Front::read(front).runs, Runs::ForAnyone, "{front:?}");
         }
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let long_cwd = scratch.path().join("long");
+        put(&long_cwd, ".git/HEAD", "");
         let long = format!("description: {}", "é".repeat(DESCRIPTION_CHARS * 2));
-        let skills = found(&printed("[]", &[("", "skills/long/SKILL.md", &long)]));
+        put(&long_cwd, ".claude/skills/long/SKILL.md", &md_front(&long));
+        let skills = claude_found(&long_cwd, None, "[]");
         let description = skills
             .first()
             .map(|skill| skill.description.chars().count());
         assert_eq!(description, Some(DESCRIPTION_CHARS));
-        let tabbed = found(&printed(
-            "[]",
-            &[("", "skills/t/SKILL.md", "description: a\tb")],
-        ));
+        let tab_cwd = scratch.path().join("tab");
+        put(&tab_cwd, ".git/HEAD", "");
+        put(
+            &tab_cwd,
+            ".claude/skills/t/SKILL.md",
+            &md_front("description: a\tb"),
+        );
+        let tabbed = claude_found(&tab_cwd, None, "[]");
         assert_eq!(tabbed, [skill("t", "a b")]);
     }
 
     #[test]
     fn a_workflow_goes_by_the_name_its_meta_gives_it() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let cwd = scratch.path().join("repo");
+        put(&cwd, ".git/HEAD", "");
         let meta = r#"export const meta = {
   name: 'from-meta',
   description: "Builds \"it\",\nthen ships",
   phases: [{ title: 'Plan' }],
 }"#;
-        let stdout = printed(
-            "[]",
-            &[
-                ("", "workflows/from-file.js", meta),
-                (
-                    "",
-                    "workflows/nameless.js",
-                    "export const meta = {\n  description: `Tests`,\n}",
-                ),
-                (
-                    "",
-                    "workflows/broken.js",
-                    "export const meta = {\n  name: 'unclosed,\n}",
-                ),
-            ],
+        put(&cwd, ".claude/workflows/from-file.js", meta);
+        put(
+            &cwd,
+            ".claude/workflows/nameless.js",
+            "export const meta = {\n  description: `Tests`,\n}",
+        );
+        put(
+            &cwd,
+            ".claude/workflows/broken.js",
+            "export const meta = {\n  name: 'unclosed,\n}",
         );
         assert_eq!(
-            found(&stdout),
+            claude_found(&cwd, None, "[]"),
             [
                 skill("broken", ""),
                 skill("from-meta", "Builds \"it\", then ships"),
@@ -1315,21 +1505,277 @@ mod tests {
         assert!(made.iter().all(Result::is_ok));
         let wrote = std::fs::write(skill_dir.join("SKILL.md"), "---\ndescription: Near.\n---\n");
         assert!(wrote.is_ok());
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let unclaude = std::env::split_paths(&path).filter(|dir| !dir.join("claude").exists());
-        let Ok(path) = std::env::join_paths(unclaude) else {
-            panic!("a PATH");
-        };
-        let said = Command::new("/bin/sh")
-            .args(["-c", FIND, "sh"])
-            .arg(&inner)
-            .env("CLAUDE_CONFIG_DIR", root.join("none"))
-            .env("PATH", path)
-            .output();
-        let Ok(said) = said else {
-            panic!("sh");
-        };
-        assert_eq!(found(&said.stdout), [skill("near", "Near.")]);
+        let missing = root.join("none");
+        assert_eq!(
+            claude_found(&inner, Some(&missing), ""),
+            [skill("near", "Near.")]
+        );
+    }
+
+    #[test]
+    fn claude_discovery_honors_ancestor_precedence_git_root_and_config_fallback() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let config = root.join("config");
+        put(
+            root,
+            "outside/.claude/skills/far/SKILL.md",
+            &md_front("description: Above git root."),
+        );
+        put(root, "outside/repo/.git/HEAD", "");
+        put(
+            root,
+            "outside/repo/.claude/skills/shared/SKILL.md",
+            &md_front("description: From repo root."),
+        );
+        put(
+            root,
+            "outside/repo/.claude/skills/repo-only/SKILL.md",
+            &md_front("description: Repo only."),
+        );
+        put(
+            root,
+            "outside/repo/inner/.claude/skills/shared/SKILL.md",
+            &md_front("description: From inner."),
+        );
+        put(
+            root,
+            "outside/repo/inner/.claude/skills/.hidden/SKILL.md",
+            &md_front("description: Hidden."),
+        );
+        put(
+            root,
+            "outside/repo/inner/.claude/commands/shared.md",
+            &md_front("description: Command loses to skill."),
+        );
+        put(
+            root,
+            "outside/repo/inner/.claude/workflows/shared.js",
+            "export const meta = {\n  name: 'shared',\n  description: 'Workflow loses.',\n}\n",
+        );
+        put(
+            root,
+            "outside/repo/inner/.claude/skills/mine/SKILL.md",
+            &md_front("description: Only you.\ndisable-model-invocation: true"),
+        );
+        put(
+            root,
+            "outside/repo/inner/.claude/skills/muted/SKILL.md",
+            &md_front("description: Muted.\ndisable-slash-command: true"),
+        );
+        put(
+            &config,
+            "skills/shared/SKILL.md",
+            &md_front("description: From config."),
+        );
+        put(
+            &config,
+            "skills/global/SKILL.md",
+            &md_front("description: Global."),
+        );
+        let inner = root.join("outside/repo/inner");
+        assert_eq!(
+            claude_found(&inner, Some(&config), "[]"),
+            [
+                skill("global", "Global."),
+                only_you("mine", "Only you."),
+                skill("repo-only", "Repo only."),
+                skill("shared", "From inner."),
+            ]
+        );
+        assert_eq!(
+            claude_config_dir(
+                Some(PathBuf::from("/custom/claude")),
+                Some(PathBuf::from("/home/user"))
+            ),
+            Some(PathBuf::from("/custom/claude"))
+        );
+        assert_eq!(
+            claude_config_dir(None, Some(PathBuf::from("/home/user"))),
+            Some(PathBuf::from("/home/user/.claude"))
+        );
+        assert_eq!(claude_config_dir(None, None), None);
+        assert_eq!(claude_found(&root.join("does-not-exist"), None, "[]"), []);
+        let file = root.join("not-a-dir");
+        fs::write(&file, "hello").unwrap();
+        assert_eq!(claude_found(&file, None, "[]"), []);
+    }
+
+    #[test]
+    fn claude_plugin_walk_handles_symlink_cycles_pruning_and_depth_limit() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        let plugin = root.join("plugins/cyclic");
+        put(
+            &plugin,
+            MANIFEST,
+            r#"{"skills": ["./skills", "./linked", "./a/b/c/d", "./a/b/c/d/e/f"]}"#,
+        );
+        put(
+            &plugin,
+            "skills/good/SKILL.md",
+            &md_front("description: Good."),
+        );
+        put(
+            &plugin,
+            "node_modules/skills/dep/SKILL.md",
+            &md_front("description: Pruned dep."),
+        );
+        put(
+            &plugin,
+            ".git/skills/internal/SKILL.md",
+            &md_front("description: Pruned git."),
+        );
+        put(
+            &plugin,
+            "a/b/c/d/at-six/SKILL.md",
+            &md_front("description: At maxdepth 6."),
+        );
+        put(
+            &plugin,
+            "a/b/c/d/e/f/too-deep/SKILL.md",
+            &md_front("description: Beyond maxdepth 6."),
+        );
+        let target = root.join("external-skill");
+        put(&target, "SKILL.md", &md_front("description: Linked."));
+        std::os::unix::fs::symlink(&target, plugin.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&plugin, plugin.join("skills/loop")).unwrap();
+        std::os::unix::fs::symlink(root, plugin.join("unkept-escape")).unwrap();
+        let plugins = plugins_json(&[("cyclic@market", true, &plugin)]);
+        assert_eq!(
+            claude_found(&cwd, None, &plugins),
+            [
+                skill("cyclic:at-six", "At maxdepth 6."),
+                skill("cyclic:good", "Good."),
+                skill("cyclic:linked", "Linked."),
+            ]
+        );
+        let rejected = serde_json::json!([
+            {
+                "id": "rel@market",
+                "scope": "user",
+                "enabled": true,
+                "installPath": "relative/plugin"
+            },
+            {
+                "id": "@market",
+                "scope": "user",
+                "enabled": true,
+                "installPath": plugin.to_str().expect("utf8 path")
+            },
+            {
+                "id": "",
+                "scope": "user",
+                "enabled": true,
+                "installPath": plugin.to_str().expect("utf8 path")
+            }
+        ])
+        .to_string();
+        assert_eq!(claude_found(&cwd, None, &rejected), []);
+    }
+
+    #[test]
+    fn claude_discovery_handles_workflow_bounds_invalid_utf8_and_missing_claude() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        put(
+            &cwd,
+            ".claude/workflows/capped.js",
+            "export const meta = {\n  name: 'early',\n}\nexport const later = {\n  description: 'Ignored after brace.',\n}\n",
+        );
+        let padding = "  ignored: true,\n".repeat(70);
+        put(
+            &cwd,
+            ".claude/workflows/long.js",
+            &format!("export const meta = {{\n{padding}  name: 'past-64',\n}}\n"),
+        );
+        let corrupt_dir = cwd.join(".claude/skills/corrupt");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(
+            corrupt_dir.join("SKILL.md"),
+            [b'-', b'-', b'-', b'\n', 0xff, 0xfe, b'\n', b'-', b'-', b'-'],
+        )
+        .unwrap();
+        put(
+            &cwd,
+            ".claude/skills/valid/SKILL.md",
+            &md_front("description: Valid."),
+        );
+        let missing_plugins = claude_plugins_with("lune-no-such-claude-binary", &cwd);
+        assert_eq!(missing_plugins, "");
+        let failed_plugins = claude_plugins_with("false", &cwd);
+        assert_eq!(failed_plugins, "");
+        assert_eq!(
+            claude_found(&cwd, None, &missing_plugins),
+            [
+                skill("corrupt", ""),
+                skill("early", ""),
+                skill("long", ""),
+                skill("valid", "Valid."),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_discovery_handles_fifty_files_across_five_plugins() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        for i in 0..5 {
+            put(
+                &cwd,
+                &format!(".claude/skills/local-{i}/SKILL.md"),
+                &md_front(&format!("description: Local skill {i}.")),
+            );
+        }
+        for i in 0..3 {
+            put(
+                &cwd,
+                &format!(".claude/commands/cmd-{i}.md"),
+                &md_front(&format!("description: Cmd {i}.")),
+            );
+        }
+        for i in 0..2 {
+            put(
+                &cwd,
+                &format!(".claude/workflows/wf-{i}.js"),
+                &format!(
+                    "export const meta = {{\n  name: 'wf-{i}',\n  description: 'Workflow {i}.',\n}}\n"
+                ),
+            );
+        }
+        let mut plugin_dirs = Vec::new();
+        for p in 0..5 {
+            let pdir = root.join(format!("plugins/plug-{p}"));
+            put(&pdir, MANIFEST, r#"{"skills": ["./skills"]}"#);
+            for s in 0..6 {
+                put(
+                    &pdir,
+                    &format!("skills/sk-{s}/SKILL.md"),
+                    &md_front(&format!("description: Plugin {p} skill {s}.")),
+                );
+            }
+            for c in 0..2 {
+                put(
+                    &pdir,
+                    &format!("commands/pc-{c}.md"),
+                    &md_front(&format!("description: Plugin {p} cmd {c}.")),
+                );
+            }
+            plugin_dirs.push((format!("plug-{p}@market"), pdir));
+        }
+        let entries: Vec<(&str, bool, &Path)> = plugin_dirs
+            .iter()
+            .map(|(id, path)| (id.as_str(), true, path.as_path()))
+            .collect();
+        let plugins = plugins_json(&entries);
+        let found = claude_found(&cwd, None, &plugins);
+        assert_eq!(found.len(), 50);
     }
 
     #[test]
@@ -1368,11 +1814,7 @@ mod tests {
         }
 
         let dir = std::env::var("LUNE_SKILLS_DIR").unwrap_or_else(|_| ".".to_owned());
-        let finder = Command::new("sh")
-            .args(["-c", FIND, "sh", &dir])
-            .output()
-            .expect("sh");
-        let lune: BTreeSet<String> = found(&finder.stdout)
+        let lune: BTreeSet<String> = claude_found_at(Path::new(&dir))
             .iter()
             .map(|skill| skill.name.to_string())
             .collect();
