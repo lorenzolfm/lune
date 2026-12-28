@@ -131,11 +131,11 @@ enum BriefStatus: Equatable {
         precondition(!machine.isEmpty, "brief machine must not be empty")
         switch self {
         case .empty:
-            .loading(existing: nil, request: .fetch, machine: machine)
+            return .loading(existing: nil, request: .fetch, machine: machine)
         case .loading(_, _, let current) where current != machine:
-            .loading(existing: nil, request: .fetch, machine: machine)
+            return .loading(existing: nil, request: .fetch, machine: machine)
         case .loading, .preparing, .ready, .failed:
-            self
+            return self
         }
     }
 
