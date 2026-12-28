@@ -178,6 +178,23 @@ enum NoticeKind {
 mod address {
     use lune_diff::patch::{Block, ChangedLine, ContextLine, FilePatch};
 
+    #[derive(Clone, Copy)]
+    enum RowKind {
+        Context,
+        Deleted,
+        Added,
+    }
+
+    impl RowKind {
+        const fn label(self) -> &'static str {
+            match self {
+                RowKind::Context => "context",
+                RowKind::Deleted => "deleted",
+                RowKind::Added => "added",
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct BlockLineAddress {
         file: usize,
@@ -200,7 +217,13 @@ mod address {
             self.file
         }
 
-        fn block<'a>(self, file: &'a FilePatch, row_kind: &'static str) -> &'a Block {
+        fn resolve<'a, T>(
+            self,
+            file: &'a FilePatch,
+            kind: RowKind,
+            extract: impl FnOnce(&'a Block) -> &'a [T],
+        ) -> &'a T {
+            let row_kind = kind.label();
             let hunks = file.hunks();
             assert!(
                 self.hunk < hunks.len(),
@@ -211,10 +234,7 @@ mod address {
                 self.block < hunk.blocks.len(),
                 "{row_kind} row references an existing block"
             );
-            &hunk.blocks[self.block]
-        }
-
-        fn line<'a, T>(self, lines: &'a [T], row_kind: &'static str) -> &'a T {
+            let lines = extract(&hunk.blocks[self.block]);
             assert!(
                 self.line < lines.len(),
                 "{row_kind} row references an existing line"
@@ -236,10 +256,12 @@ mod address {
         }
 
         pub(super) fn get(self, file: &FilePatch) -> &ContextLine {
-            let Block::Context(lines) = self.0.block(file, "context") else {
-                unreachable!("ContextAddress is only constructed for Context blocks");
-            };
-            self.0.line(lines, "context")
+            self.0.resolve(file, RowKind::Context, |block| match block {
+                Block::Context(lines) => lines,
+                Block::Changed(_) => {
+                    unreachable!("ContextAddress is only constructed for Context blocks")
+                }
+            })
         }
     }
 
@@ -256,10 +278,12 @@ mod address {
         }
 
         pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
-            let Block::Changed(changed) = self.0.block(file, "deleted") else {
-                unreachable!("DeletedAddress is only constructed for Changed blocks");
-            };
-            self.0.line(changed.deleted(), "deleted")
+            self.0.resolve(file, RowKind::Deleted, |block| match block {
+                Block::Changed(changed) => changed.deleted(),
+                Block::Context(_) => {
+                    unreachable!("DeletedAddress is only constructed for Changed blocks")
+                }
+            })
         }
     }
 
@@ -276,10 +300,12 @@ mod address {
         }
 
         pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
-            let Block::Changed(changed) = self.0.block(file, "added") else {
-                unreachable!("AddedAddress is only constructed for Changed blocks");
-            };
-            self.0.line(changed.added(), "added")
+            self.0.resolve(file, RowKind::Added, |block| match block {
+                Block::Changed(changed) => changed.added(),
+                Block::Context(_) => {
+                    unreachable!("AddedAddress is only constructed for Changed blocks")
+                }
+            })
         }
     }
 }
