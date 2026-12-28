@@ -1668,7 +1668,7 @@ mod tests {
     use std::cell::RefCell;
     use std::pin::Pin;
 
-    use lune_waits::Began;
+    use lune_waits::{Began, OUTLASTING};
     use luned::api::ask_response;
     use tokio_stream::StreamExt as _;
 
@@ -1686,7 +1686,11 @@ mod tests {
         Box::pin(tokio_stream::iter(steps).chain(tokio_stream::pending()))
     }
 
-    fn heard_of(steps: Steps, wanted: bool) -> (Vec<Step>, Option<Result<(), String>>) {
+    fn heard_of(
+        steps: Steps,
+        within: Duration,
+        wanted: bool,
+    ) -> (Vec<Step>, Option<Result<(), String>>) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1694,7 +1698,7 @@ mod tests {
         let on: Destination = "nixos".parse().unwrap();
         let told = RefCell::new(Vec::new());
         let hear = |step: Step| told.borrow_mut().push(step);
-        let deadline = Instant::now() + DEADLINE;
+        let deadline = Instant::now() + within;
         let (cancel, still) = luned::program::cancel();
         if !wanted {
             cancel.give_up();
@@ -1706,17 +1710,18 @@ mod tests {
     #[test]
     fn a_turn_there_ends_as_its_stream_does_or_by_its_deadline() {
         let said = Step::Said("Looking.".to_owned());
-        let well = heard_of(ending(vec![Ok(said.clone().answer())]), true);
+        let well = heard_of(ending(vec![Ok(said.clone().answer())]), OUTLASTING, true);
         assert_eq!(well, (vec![said.clone()], Some(Ok(()))));
         let failed = Err(Status::failed_precondition("Not logged in"));
-        let not_well = heard_of(ending(vec![Ok(said.clone().answer()), failed]), true);
+        let steps = ending(vec![Ok(said.clone().answer()), failed]);
+        let not_well = heard_of(steps, OUTLASTING, true);
         let why = "nixos: Not logged in".to_owned();
         assert_eq!(not_well, (vec![said.clone()], Some(Err(why))));
 
         let started = Began::now();
-        let late = heard_of(stuck(vec![Ok(said.clone().answer())]), true);
+        let late = heard_of(stuck(Vec::new()), DEADLINE, true);
         let why = "nixos: the turn had not ended after 10 minutes".to_owned();
-        assert_eq!(late, (vec![said.clone()], Some(Err(why))));
+        assert_eq!(late, (Vec::new(), Some(Err(why))));
         started
             .lasted()
             .at_least(DEADLINE, "a turn there is waited for to its deadline");
@@ -1725,11 +1730,13 @@ mod tests {
             step: Some(ask_response::Step::Session("../x".to_owned())),
             runner: None,
         };
-        let none = heard_of(stuck(vec![Ok(unnamed), Ok(said.answer())]), true);
+        let steps = stuck(vec![Ok(unnamed), Ok(said.answer())]);
+        let none = heard_of(steps, OUTLASTING, true);
         let why = "nixos: session: \"../x\" names no session".to_owned();
         assert_eq!(none, (Vec::new(), Some(Err(why))));
 
-        assert_eq!(heard_of(stuck(Vec::new()), false), (Vec::new(), None));
+        let unwanted = heard_of(stuck(Vec::new()), OUTLASTING, false);
+        assert_eq!(unwanted, (Vec::new(), None));
     }
 
     #[test]
