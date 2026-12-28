@@ -110,8 +110,16 @@ struct DynamicTypeTests {
 
     @Test func worktreeHeaderReflowsAtAccessibilityDynamicType() {
         let worktree = sampleWorktree(id: 1, name: "feature-adaptive-header")
-        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
-        let header = WorktreeHeader(
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let idleHeader = WorktreeHeader(
+            worktree: worktree,
+            ask: {},
+            busy: nil,
+            reached: true,
+            performFlow: { _ in },
+            close: {})
+        let busyHeader = WorktreeHeader(
             worktree: worktree,
             ask: {},
             busy: .updatingFlow,
@@ -119,16 +127,30 @@ struct DynamicTypeTests {
             performFlow: { _ in },
             close: {})
 
-        let standardHost = UIHostingController(rootView: header.dynamicTypeSize(.large))
+        let standardHost = UIHostingController(rootView: busyHeader.dynamicTypeSize(.large))
         let accessibilityHost = UIHostingController(
-            rootView: header.dynamicTypeSize(.accessibility5))
+            rootView: busyHeader.dynamicTypeSize(.accessibility5))
+        let wideStandardIdleHost = UIHostingController(
+            rootView: idleHeader.dynamicTypeSize(.large))
+        let wideStandardBusyHost = UIHostingController(
+            rootView: busyHeader.dynamicTypeSize(.large))
+        let wideAccessibilityIdleHost = UIHostingController(
+            rootView: idleHeader.dynamicTypeSize(.accessibility5))
+        let wideAccessibilityBusyHost = UIHostingController(
+            rootView: busyHeader.dynamicTypeSize(.accessibility5))
 
-        let standardSize = standardHost.sizeThatFits(in: bounds)
-        let accessibilitySize = accessibilityHost.sizeThatFits(in: bounds)
+        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
+        let wideStandardIdleSize = wideStandardIdleHost.sizeThatFits(in: wideBounds)
+        let wideStandardBusySize = wideStandardBusyHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilityIdleSize = wideAccessibilityIdleHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilityBusySize = wideAccessibilityBusyHost.sizeThatFits(in: wideBounds)
 
-        #expect(standardSize.width <= bounds.width)
+        #expect(standardSize.width <= narrowBounds.width)
         #expect(standardSize.height > 0)
-        #expect(accessibilitySize.width <= bounds.width)
+        #expect(accessibilitySize.width <= narrowBounds.width)
         #expect(accessibilitySize.height > standardSize.height)
+        #expect(wideStandardBusySize.height == wideStandardIdleSize.height)
+        #expect(wideAccessibilityBusySize.height > wideAccessibilityIdleSize.height)
     }
 }
