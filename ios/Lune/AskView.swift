@@ -12,6 +12,7 @@ struct AskView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [AskTurn] = []
     @State private var briefStatus: BriefStatus = .empty
+    @State private var briefAnnouncement = BriefAnnouncementGate.live
     @State private var briefRetryCount: UInt64 = 0
     @State private var selectedHost: String?
     @State private var hostEpoch: UInt64 = 0
@@ -23,6 +24,7 @@ struct AskView: View {
     @State private var pendingEdit: String?
     @State private var confirmation: AskConfirmation?
     @State private var listener = AskListener()
+    @State private var surface = UUID()
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -40,9 +42,12 @@ struct AskView: View {
                 LabeledProgressView("Waiting for Claude")
             }
         }
-        .announce(briefStatus.failure.map(Spoken.error))
+        .announceTalkBrief(
+            briefStatus, gate: briefAnnouncement, isTalk: place.isTalk,
+            isReached: activeMachineIsReached, surface: surface
+        )
         .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
-        .announceReachability(of: activeMachineReach)
+        .announceReachability(of: activeMachineReach, surface: surface)
         .announceNews(of: turns.last)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)
@@ -100,16 +105,12 @@ struct AskView: View {
             }
         }
         .onChange(of: busy) { _, active in
-            if active {
-                dictation.stop()
-            } else {
-                confirmation = nil
-            }
+            if active { dictation.stop() } else { confirmation = nil }
         }
         .onChange(of: machines, initial: true) { _, _ in latchTalkHost() }
         .onChange(of: activeMachine) { _, _ in resetForHostChange() }
         .onChange(of: activeMachineIsReached) { _, reached in
-            if !reached { briefStatus = briefStatus.disconnected }
+            if !reached { briefStatus = briefAnnouncement.disconnect(from: briefStatus) }
         }
         .refreshable {
             if !activeMachineIsReached { await luned.refresh() }
@@ -193,6 +194,7 @@ extension AskView {
         resending = false
         pendingEdit = nil
         confirmation = nil
+        briefAnnouncement = .live
         let draft = outbox.typed
         let nextOutbox = Outbox()
         nextOutbox.typed = draft
@@ -267,11 +269,13 @@ extension AskView {
         do {
             let loaded = try await luned.talkBrief(on: activeMachine, request: request)
             guard !Task.isCancelled, talkPollKey == asked else { return }
-            briefStatus = BriefStatus.loaded(from: loaded, existing: briefStatus.loaded)
+            briefStatus = briefAnnouncement.applyLoaded(
+                BriefStatus.loaded(from: loaded, existing: briefStatus.loaded))
         } catch {
             guard !Task.isCancelled, !(error is CancellationError), talkPollKey == asked
             else { return }
-            briefStatus = .failed(existing: briefStatus.loaded, message: reason(error))
+            briefStatus = briefAnnouncement.applyLoaded(
+                .failed(existing: briefStatus.loaded, message: reason(error)))
         }
     }
 
@@ -301,13 +305,7 @@ extension AskView {
 
     private func conversed() throws -> Conversation {
         if let conversation { return conversation }
-        let started: Conversation =
-            switch place.target {
-            case .talk:
-                try luned.talk(on: activeMachine)
-            case .folder(let cwd):
-                try luned.converse(on: place.machine, in: cwd)
-            }
+        let started = try place.openConversation(in: luned, activeMachine: activeMachine)
         self.conversation = started
         return started
     }

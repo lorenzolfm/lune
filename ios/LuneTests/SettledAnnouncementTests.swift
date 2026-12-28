@@ -205,7 +205,7 @@ private final class ImmediateOvernightFetcher: OvernightQueueFetching {
 }
 
 @MainActor
-private final class TestSleeps {
+final class TestSleeps {
     private typealias Waiter = CheckedContinuation<Void, Error>
 
     private struct Entry {
