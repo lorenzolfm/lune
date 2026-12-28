@@ -70,64 +70,55 @@ const PRESENT: u8 = 3;
 const FAILED: u8 = 4;
 const _: () = assert!(MAKING.as_secs() < CLONE_PATIENCE.as_secs());
 
-pub(crate) fn new_project(folder: &NewFolder) -> Result<Dir, Unmade> {
-    let mut helper = Command::new(program::luned().map_err(Unmade::Failed)?);
-    helper.args(["new-project", "--", folder.as_str()]);
-    let uncertain = |why: String| {
-        Unmade::InDoubt(format!(
-            "wt new {}: {why}, check the folder before retrying",
-            folder.target()
-        ))
-    };
-    let ran =
-        program::run_alone(&mut helper, MAKING).map_err(|error| uncertain(error.to_string()))?;
-    let Ran::Ended {
-        status,
-        stdout,
-        stderr,
-    } = ran
-    else {
-        return Err(uncertain(format!("timed out after {MAKING:?}")));
-    };
-    if !status.success() {
-        let why =
-            links::failure(&String::from_utf8_lossy(&stderr)).unwrap_or_else(|| status.to_string());
-        return Err(match status.code() {
-            Some(code) if code == i32::from(PRESENT) => Unmade::Present(why),
-            Some(code) if code == i32::from(FAILED) => Unmade::Failed(why),
-            _ => uncertain(why),
-        });
-    }
-    let path = std::str::from_utf8(&stdout).map_err(|error| uncertain(error.to_string()))?;
-    let path = path
-        .strip_suffix('\n')
-        .ok_or_else(|| uncertain("missing worktree".to_owned()))?;
-    Dir::parse(path).map_err(uncertain)
+#[derive(Clone, Copy)]
+enum MakeHelper<'a> {
+    NewProject,
+    PromoteScratch(&'a Dir),
 }
 
-pub(crate) fn make_project(folder: &NewFolder) -> ExitCode {
-    match make(folder) {
-        Ok(worktree) => {
-            println!("{worktree}");
-            ExitCode::SUCCESS
+impl MakeHelper<'_> {
+    fn action(self) -> &'static str {
+        match self {
+            MakeHelper::NewProject => "wt new",
+            MakeHelper::PromoteScratch(_) => "promote scratch to",
         }
-        Err(error) => {
-            eprintln!("{}{error}", links::WHY);
-            match error {
-                Unmade::Present(_) => ExitCode::from(PRESENT),
-                Unmade::Failed(_) => ExitCode::from(FAILED),
-                Unmade::InDoubt(_) => ExitCode::FAILURE,
+    }
+
+    fn apply_args(self, command: &mut Command, folder: &NewFolder) {
+        match self {
+            MakeHelper::NewProject => {
+                command.args(["new-project", "--", folder.as_str()]);
+            }
+            MakeHelper::PromoteScratch(scratch) => {
+                command.args(["promote-scratch", "--", scratch.as_str(), folder.as_str()]);
             }
         }
     }
 }
 
+pub(crate) fn new_project(folder: &NewFolder) -> Result<Dir, Unmade> {
+    run_helper(MakeHelper::NewProject, folder)
+}
+
+pub(crate) fn make_project(folder: &NewFolder) -> ExitCode {
+    report_make(make(folder))
+}
+
 pub(crate) fn promote_scratch(scratch: &Dir, folder: &NewFolder) -> Result<Dir, Unmade> {
+    run_helper(MakeHelper::PromoteScratch(scratch), folder)
+}
+
+pub(crate) fn make_promoted_scratch(scratch: &Dir, folder: &NewFolder) -> ExitCode {
+    report_make(promote(scratch, folder))
+}
+
+fn run_helper(which: MakeHelper<'_>, folder: &NewFolder) -> Result<Dir, Unmade> {
     let mut helper = Command::new(program::luned().map_err(Unmade::Failed)?);
-    helper.args(["promote-scratch", "--", scratch.as_str(), folder.as_str()]);
+    which.apply_args(&mut helper, folder);
     let uncertain = |why: String| {
         Unmade::InDoubt(format!(
-            "promote scratch to {}: {why}, check the folder before retrying",
+            "{} {}: {why}, check the folder before retrying",
+            which.action(),
             folder.target()
         ))
     };
@@ -157,8 +148,8 @@ pub(crate) fn promote_scratch(scratch: &Dir, folder: &NewFolder) -> Result<Dir, 
     Dir::parse(path).map_err(uncertain)
 }
 
-pub(crate) fn make_promoted_scratch(scratch: &Dir, folder: &NewFolder) -> ExitCode {
-    match promote(scratch, folder) {
+fn report_make(result: Result<Dir, Unmade>) -> ExitCode {
+    match result {
         Ok(worktree) => {
             println!("{worktree}");
             ExitCode::SUCCESS
@@ -267,5 +258,65 @@ mod tests {
         ] {
             assert!(NewFolder::parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn report_make_maps_outcomes_to_helper_exit_codes() {
+        let worktree = Dir::parse("/tmp/project").unwrap();
+        assert_eq!(report_make(Ok(worktree)), ExitCode::SUCCESS);
+        assert_eq!(
+            report_make(Err(Unmade::Present("already present".to_owned()))),
+            ExitCode::from(PRESENT)
+        );
+        assert_eq!(
+            report_make(Err(Unmade::Failed("failed".to_owned()))),
+            ExitCode::from(FAILED)
+        );
+        assert_eq!(
+            report_make(Err(Unmade::InDoubt("uncertain".to_owned()))),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn make_helper_args_round_trip_through_helper_subcommands() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            helper: crate::helper::Helper,
+        }
+
+        let folder = NewFolder::parse("notes").unwrap();
+        let scratch = Dir::parse("/tmp/scratch").unwrap();
+
+        let mut new_cmd = Command::new("luned");
+        MakeHelper::NewProject.apply_args(&mut new_cmd, &folder);
+        let parsed =
+            Cli::try_parse_from(std::iter::once("luned".as_ref()).chain(new_cmd.get_args()))
+                .unwrap();
+        assert!(matches!(
+            parsed.helper,
+            crate::helper::Helper::NewProject { name } if name == folder
+        ));
+        assert_eq!(MakeHelper::NewProject.action(), "wt new");
+
+        let mut promote_cmd = Command::new("luned");
+        MakeHelper::PromoteScratch(&scratch).apply_args(&mut promote_cmd, &folder);
+        let parsed =
+            Cli::try_parse_from(std::iter::once("luned".as_ref()).chain(promote_cmd.get_args()))
+                .unwrap();
+        assert!(matches!(
+            parsed.helper,
+            crate::helper::Helper::PromoteScratch {
+                scratch: parsed_scratch,
+                name,
+            } if parsed_scratch == scratch.as_str() && name == folder
+        ));
+        assert_eq!(
+            MakeHelper::PromoteScratch(&scratch).action(),
+            "promote scratch to"
+        );
     }
 }
