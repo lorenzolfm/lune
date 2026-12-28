@@ -29,6 +29,7 @@ use tower::{BoxError, Service, service_fn};
 
 use crate::api;
 use crate::api::daemon_client::DaemonClient;
+use crate::api::daemon_frames_client::DaemonFramesClient;
 use crate::daemon::{
     ANSWERING_MAX, BRIDGED_STREAM_WINDOW_BYTES, QUESTIONS_MAX, connection_window_bytes,
 };
@@ -217,6 +218,8 @@ const SAID_MAX: u64 = 4096;
 
 pub type Daemon = DaemonClient<Older<Within<Channel>>>;
 
+pub type DaemonFrames = DaemonFramesClient<Older<Within<Channel>>>;
+
 #[derive(Debug, Default)]
 struct GoneInner {
     marked: AtomicBool,
@@ -292,9 +295,26 @@ fn daemon(channel: Channel, gone: Option<Gone>, answer: Answer, peer: &'static s
         .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
 }
 
+fn daemon_frames(
+    channel: Channel,
+    gone: Option<Gone>,
+    answer: Answer,
+    peer: &'static str,
+) -> DaemonFrames {
+    let within = match gone {
+        Some(gone) => Within::watched(channel, answer.0, timed_out, gone),
+        None => Within::new(channel, answer.0, timed_out),
+    };
+    DaemonFramesClient::new(Older::new(within, peer))
+        .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
+}
+
 #[cfg(test)]
-pub(crate) fn unwatched(channel: Channel, answer: Answer) -> Daemon {
-    daemon(channel, None, answer, HERE)
+pub(crate) fn unwatched_pair(channel: Channel, answer: Answer) -> (Daemon, DaemonFrames) {
+    (
+        daemon(channel.clone(), None, answer, HERE),
+        daemon_frames(channel, None, answer, HERE),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +579,10 @@ impl Shared {
 
     fn daemon(&self, answer: Answer) -> Daemon {
         daemon(self.channel.clone(), Some(self.gone.clone()), answer, HERE)
+    }
+
+    fn daemon_frames(&self, answer: Answer) -> DaemonFrames {
+        daemon_frames(self.channel.clone(), Some(self.gone.clone()), answer, HERE)
     }
 
     async fn ask_unary<T, F>(
@@ -1729,6 +1753,31 @@ impl Shared {
         )
         .await
     }
+
+    pub async fn packed_frames(
+        &self,
+        answer: Answer,
+        words: impl IntoStreamingRequest<Message = api::FramesRequest>,
+    ) -> Result<Held<Streaming<crate::mux::own::api::PackedToViewer>>, Unasked> {
+        let wait = answer.waits();
+        assert!(
+            !wait.is_zero(),
+            "a held stream waits some time for its answer"
+        );
+        if self.gone.is() {
+            return Err(Unasked::Unsent(Unsent::ChannelGone));
+        }
+        let permit = self.budget.hold().map_err(Unasked::Unsent)?;
+        let mut frames = self.daemon_frames(answer);
+        let heard = match tokio::time::timeout(wait, frames.packed_frames(words)).await {
+            Ok(heard) => heard.map_err(Unasked::Asked)?.into_inner(),
+            Err(_) => return Err(Unasked::Asked(Status::deadline_exceeded(unanswered(wait)))),
+        };
+        Ok(Held {
+            heard,
+            _permit: permit,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2368,6 +2417,15 @@ pub async fn through(
     command: std::process::Command,
     round_trip: RoundTrip,
 ) -> Result<Daemon, Error> {
+    through_with_frames(command, round_trip)
+        .await
+        .map(|(daemon, _)| daemon)
+}
+
+pub(crate) async fn through_with_frames(
+    command: std::process::Command,
+    round_trip: RoundTrip,
+) -> Result<(Daemon, DaemonFrames), Error> {
     let mut command = Some(command);
     let channel = bridged_endpoint(round_trip)
         .connect_with_connector(service_fn(move |_: Uri| {
@@ -2378,7 +2436,10 @@ pub async fn through(
             }
         }))
         .await?;
-    Ok(daemon(channel, None, round_trip.answer, THERE))
+    Ok((
+        daemon(channel.clone(), None, round_trip.answer, THERE),
+        daemon_frames(channel, None, round_trip.answer, THERE),
+    ))
 }
 
 fn went() -> io::Error {
@@ -4153,7 +4214,7 @@ mod tests {
 
         let tasks = tasks::shared();
         tasks.block_on(async {
-            let mut daemon = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let (mut daemon, _) = connect_bridged_with_delay(&folder, ONE_WAY).await;
             let mut flooders = Vec::new();
             for _ in 0..FLOODERS {
                 let request = AskRequest {
@@ -4644,7 +4705,10 @@ mod tests {
         });
     }
 
-    async fn connect_bridged_with_delay(folder: &Folder, one_way: Gap) -> super::Daemon {
+    async fn connect_bridged_with_delay(
+        folder: &Folder,
+        one_way: Gap,
+    ) -> (super::Daemon, super::DaemonFrames) {
         let mut socket = Some(folder.socket());
         let round_trip = RoundTrip::of(Duration::from_secs(30));
         let channel = super::bridged_endpoint(round_trip)
@@ -4663,7 +4727,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        super::daemon(channel, None, round_trip.answer, super::THERE)
+        (
+            super::daemon(channel.clone(), None, round_trip.answer, super::THERE),
+            super::daemon_frames(channel, None, round_trip.answer, super::THERE),
+        )
     }
 
     async fn measure_tunnel_download(
@@ -4849,12 +4916,13 @@ mod tests {
 
         let tasks = tasks::shared();
         tasks.block_on(async {
-            let daemon_client = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let (daemon_client, packed_frames_client) =
+                connect_bridged_with_delay(&folder, ONE_WAY).await;
             let bridges = Arc::new(crate::remote::Bridges::default());
             let destination: Destination = "bench".parse().unwrap();
             let test_bridge =
                 crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
-            test_bridge.connected(daemon_client);
+            test_bridge.connected(daemon_client, packed_frames_client);
 
             let (core_tx, _core_rx) = std::sync::mpsc::sync_channel(64);
             let active = Arc::new(AtomicBool::new(false));
@@ -4902,13 +4970,14 @@ mod tests {
 
         let tasks = tasks::shared();
         tasks.block_on(async {
-            let daemon_client = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let (daemon_client, packed_frames_client) =
+                connect_bridged_with_delay(&folder, ONE_WAY).await;
             let mut rpc_client = daemon_client.clone();
             let bridges = Arc::new(crate::remote::Bridges::default());
             let destination: Destination = "concurrent".parse().unwrap();
             let test_bridge =
                 crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
-            test_bridge.connected(daemon_client);
+            test_bridge.connected(daemon_client, packed_frames_client);
 
             let (core_tx, _core_rx) = std::sync::mpsc::sync_channel(64);
             let active = Arc::new(AtomicBool::new(false));

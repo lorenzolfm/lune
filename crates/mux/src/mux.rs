@@ -28,6 +28,8 @@ use model::{EndedOutcome, MetaMut, Model, Terminal};
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
+mod frame_bench;
+#[cfg(test)]
 mod fuzz;
 
 pub const TERMINALS_MAX: usize = lune_protocol::MUX_TERMINALS_MAX;
@@ -1959,12 +1961,7 @@ mod model {
     }
 
     fn told_closed(client: ClientId, out: &ViewerOut, key: TerminalKey) {
-        let closed = api::to_viewer::Event::Closed(api::Closed {
-            terminal: Some(key.said()),
-        });
-        if let Err(TrySendError::Full(_)) = out.try_send(Ok(api::ToViewer {
-            event: Some(closed),
-        })) {
+        if let Err(TrySendError::Full(())) = out.try_send_closed(key.said()) {
             eprintln!(
                 "lune-mux: viewer {client} had no room to hear terminal {} closed",
                 key.id

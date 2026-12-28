@@ -31,7 +31,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Response, Status, Streaming};
 use tower::service_fn;
 
-use super::api::{self, mux_client::MuxClient};
+use super::api::{self, mux_client::MuxClient, mux_frames_client::MuxFramesClient};
 use super::frames::{RowsRead, colours, size_heard};
 use super::in_no_terminal;
 use crate::changes::Unchanged;
@@ -344,8 +344,7 @@ pub(super) struct Matched {
 impl Matched {
     pub(super) fn streams(self, room: Room) -> Streams {
         Streams {
-            client: MuxClient::new(Older::new(self.channel, PROGRAM))
-                .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX),
+            channel: self.channel,
             room,
         }
     }
@@ -532,7 +531,7 @@ impl Drop for Tracked {
 }
 
 pub(super) struct Streams {
-    client: MuxClient<Older<Channel>>,
+    channel: Channel,
     room: Room,
 }
 
@@ -541,13 +540,33 @@ impl Streams {
         self,
         words: impl tonic::IntoStreamingRequest<Message = api::FromViewer>,
     ) -> Result<Roomed<Streaming<api::ToViewer>>, Status> {
-        let Streams { mut client, room } = self;
+        let Streams { channel, room } = self;
+        let mut client = MuxClient::new(Older::new(channel, PROGRAM))
+            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
         let heard = client.show(words).await?.into_inner();
         Ok(Roomed { heard, _room: room })
     }
 
+    pub(super) async fn show_packed(
+        self,
+        words: impl tonic::IntoStreamingRequest<Message = api::FromViewer>,
+    ) -> Result<Roomed<Streaming<api::PackedToViewer>>, (Self, Status)> {
+        let Streams { channel, room } = self;
+        let mut client = MuxFramesClient::new(Older::new(channel.clone(), PROGRAM))
+            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
+        match client.show_packed(words).await {
+            Ok(heard) => Ok(Roomed {
+                heard: heard.into_inner(),
+                _room: room,
+            }),
+            Err(status) => Err((Streams { channel, room }, status)),
+        }
+    }
+
     async fn watch(self) -> Result<Roomed<Streaming<api::Watched>>, Status> {
-        let Streams { mut client, room } = self;
+        let Streams { channel, room } = self;
+        let mut client = MuxClient::new(Older::new(channel, PROGRAM))
+            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
         let heard = client.watch(api::WatchRequest {}).await?.into_inner();
         Ok(Roomed { heard, _room: room })
     }
