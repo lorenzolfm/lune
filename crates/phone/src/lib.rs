@@ -33,8 +33,8 @@ pub use crate::moonlight::{
 };
 pub use crate::outgoing::Outgoing;
 pub use crate::terminal::{
-    ChangedRow, Cursor, CursorShape, Framed, Grid, GridDelta, HoldEnd, HoldResize, HoldStart,
-    KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize,
+    ChangedRow, Cursor, CursorShape, Framed, Grid, GridDelta, GridScroll, HoldEnd, HoldResize,
+    HoldStart, KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize,
     TerminalView, terminal_side_max,
 };
 pub use crate::unanswered::{Explained, Refusals, Unanswered};

@@ -4,10 +4,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Chat, Core, Explained, Found, Framed, Grid, Harness, Held, HoldEnd, HoldResize, HoldStart,
-    KeyName, Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step,
-    Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered,
-    waits,
+    At, Chat, Core, Explained, Found, Framed, Grid, GridScroll, Harness, Held, HoldEnd, HoldResize,
+    HoldStart, KeyName, Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached,
+    Refusals, Step, Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched,
+    Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 use luned::program;
@@ -218,6 +218,33 @@ impl ShownView {
                         "delta cursor column out of bounds: {cursor:?}"
                     );
                 }
+                let revealed = match delta.scroll {
+                    None => 0..0,
+                    Some(GridScroll::Up { rows }) => {
+                        let shift = usize::from(rows);
+                        assert!(
+                            shift > 0 && shift < grid.rows.len(),
+                            "delta scroll out of bounds: {delta:?}"
+                        );
+                        for index in 0..(grid.rows.len() - shift) {
+                            grid.rows[index] = grid.rows[index + shift].clone();
+                        }
+                        (grid.rows.len() - shift)..grid.rows.len()
+                    }
+                    Some(GridScroll::Down { rows }) => {
+                        let shift = usize::from(rows);
+                        assert!(
+                            shift > 0 && shift < grid.rows.len(),
+                            "delta scroll out of bounds: {delta:?}"
+                        );
+                        for index in (shift..grid.rows.len()).rev() {
+                            grid.rows[index] = grid.rows[index - shift].clone();
+                        }
+                        0..shift
+                    }
+                };
+                let mut seen_revealed = vec![false; revealed.len()];
+                let mut covered_revealed = 0;
                 for changed in delta.rows {
                     let index = usize::from(changed.index);
                     assert!(
@@ -225,8 +252,22 @@ impl ShownView {
                         "delta row index {index} out of bounds for {} rows",
                         grid.rows.len()
                     );
+                    if revealed.contains(&index) {
+                        let offset = index - revealed.start;
+                        assert!(
+                            !seen_revealed[offset],
+                            "delta updates revealed row {index} twice"
+                        );
+                        seen_revealed[offset] = true;
+                        covered_revealed += 1;
+                    }
                     grid.rows[index] = changed.row;
                 }
+                assert_eq!(
+                    covered_revealed,
+                    revealed.len(),
+                    "delta missing revealed rows: {revealed:?}"
+                );
                 grid.cursor = delta.cursor;
                 grid.scrolled_back = delta.scrolled_back;
                 grid.scrollback = delta.scrollback;

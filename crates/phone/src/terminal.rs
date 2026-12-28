@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use lune_domain::projects::layout::SIDE_MAX;
@@ -147,9 +148,24 @@ pub struct ChangedRow {
     pub row: Row,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum GridScroll {
+    Up { rows: u16 },
+    Down { rows: u16 },
+}
+
+impl From<RowShift> for GridScroll {
+    fn from(shift: RowShift) -> GridScroll {
+        match shift {
+            RowShift::Up(rows) => GridScroll::Up { rows: rows.get() },
+            RowShift::Down(rows) => GridScroll::Down { rows: rows.get() },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct GridDelta {
-    pub scroll_by: i32,
+    pub scroll: Option<GridScroll>,
     pub rows: Vec<ChangedRow>,
     pub cursor: Option<Cursor>,
     pub scrolled_back: u32,
@@ -571,7 +587,30 @@ fn shown_size(grid: &Grid) -> Size {
 enum Pending {
     None,
     Whole,
-    Changed { scroll_by: i32, dirty: Vec<bool> },
+    Changed {
+        shift: Option<RowShift>,
+        dirty: Vec<bool>,
+    },
+}
+
+enum CombinedShift {
+    Kept(Option<RowShift>),
+    Whole,
+}
+
+fn combine_shift(prior: Option<RowShift>, shift: RowShift, rows: NonZeroU16) -> CombinedShift {
+    let combined = prior.map_or(0, RowShift::by) + shift.by();
+    let Some(magnitude) = u16::try_from(combined.unsigned_abs())
+        .ok()
+        .filter(|count| *count < rows.get())
+    else {
+        return CombinedShift::Whole;
+    };
+    match NonZeroU16::new(magnitude) {
+        None => CombinedShift::Kept(None),
+        Some(count) if combined > 0 => CombinedShift::Kept(Some(RowShift::Up(count))),
+        Some(count) => CombinedShift::Kept(Some(RowShift::Down(count))),
+    }
 }
 
 struct Shown {
@@ -662,7 +701,7 @@ impl Painter {
                             shown.grid.rows[at] = row;
                         }
                         shown.pending = Pending::Changed {
-                            scroll_by: 0,
+                            shift: None,
                             dirty: changed,
                         };
                     }
@@ -710,27 +749,30 @@ impl Painter {
                             shown.grid.rows[at] = row;
                         }
                         shown.pending = Pending::Changed {
-                            scroll_by: shift.by(),
+                            shift: Some(shift),
                             dirty: changed,
                         };
                     }
-                    Pending::Changed { scroll_by, dirty } => {
-                        let combined = *scroll_by + shift.by();
-                        if combined.unsigned_abs() >= u32::from(height) {
+                    Pending::Changed {
+                        shift: prior,
+                        dirty,
+                    } => match combine_shift(*prior, shift, size.rows.cells()) {
+                        CombinedShift::Whole => {
                             for (at, row) in painted {
                                 shown.grid.rows[at] = row;
                             }
                             shown.pending = Pending::Whole;
-                        } else {
+                        }
+                        CombinedShift::Kept(combined) => {
                             assert_eq!(dirty.len(), shown.grid.rows.len());
-                            *scroll_by = combined;
+                            *prior = combined;
                             shift.rotate(dirty);
                             for (at, row) in painted {
                                 shown.grid.rows[at] = row;
                                 dirty[at] = true;
                             }
                         }
-                    }
+                    },
                 }
                 (
                     shown.grid.cursor,
@@ -999,12 +1041,8 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
             Pending::Whole => Some(Framed::Shown {
                 grid: shown.grid.clone(),
             }),
-            Pending::Changed { scroll_by, dirty } => {
+            Pending::Changed { shift, dirty } => {
                 assert_eq!(dirty.len(), shown.grid.rows.len());
-                assert!(
-                    usize::try_from(scroll_by.unsigned_abs())
-                        .is_ok_and(|shift| shift < shown.grid.rows.len())
-                );
                 assert!(shown.grid.scrolled_back <= shown.grid.scrollback);
                 let dirty_count = dirty.iter().filter(|is_dirty| **is_dirty).count();
                 let mut rows = Vec::with_capacity(dirty_count);
@@ -1019,9 +1057,23 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
                     }
                 }
                 assert_eq!(rows.len(), dirty_count);
+                if let Some(shift) = shift {
+                    assert!(shift.count() < shown.grid.rows.len());
+                    assert!(
+                        shift
+                            .said_by(
+                                rows.iter().map(|changed| usize::from(changed.index)),
+                                shown.grid.rows.len(),
+                            )
+                            .is_ok()
+                    );
+                }
+                let scroll = shift
+                    .filter(|_| dirty_count < shown.grid.rows.len())
+                    .map(GridScroll::from);
                 Some(Framed::Changed {
                     delta: GridDelta {
-                        scroll_by,
+                        scroll,
                         rows,
                         cursor: shown.grid.cursor,
                         scrolled_back: shown.grid.scrolled_back,
@@ -2211,7 +2263,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("scrolled frame emits Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, 1);
+        assert_eq!(delta.scroll, Some(GridScroll::Up { rows: 1 }));
         assert_eq!(delta.rows.len(), 1);
         assert_eq!(delta.rows[0].index, 3);
         assert_eq!(delta.rows[0].row.text, "e");
@@ -2223,7 +2275,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("downward scrolled frame emits Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, -2);
+        assert_eq!(delta.scroll, Some(GridScroll::Down { rows: 2 }));
         let changed_rows: Vec<(u16, &str)> = delta
             .rows
             .iter()
@@ -2266,29 +2318,46 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("failed Scrolled must leave prior pending delta intact");
         };
-        assert_eq!(delta.scroll_by, 0);
+        assert_eq!(delta.scroll, None);
         assert_eq!(delta.rows.len(), 1);
         assert_eq!(delta.rows[0].index, 0);
         assert_eq!(delta.rows[0].row.text, "k");
     }
 
     fn apply_delta(grid: &mut Grid, delta: GridDelta) {
-        if delta.scroll_by > 0 {
-            let shift = usize::try_from(delta.scroll_by).unwrap();
-            assert!(shift < grid.rows.len());
-            for index in 0..(grid.rows.len() - shift) {
-                grid.rows[index] = grid.rows[index + shift].clone();
+        let revealed = match delta.scroll {
+            None => 0..0,
+            Some(GridScroll::Up { rows }) => {
+                let shift = usize::from(rows);
+                assert!(shift > 0 && shift < grid.rows.len());
+                for index in 0..(grid.rows.len() - shift) {
+                    grid.rows[index] = grid.rows[index + shift].clone();
+                }
+                (grid.rows.len() - shift)..grid.rows.len()
             }
-        } else if delta.scroll_by < 0 {
-            let shift = usize::try_from(-delta.scroll_by).unwrap();
-            assert!(shift < grid.rows.len());
-            for index in (shift..grid.rows.len()).rev() {
-                grid.rows[index] = grid.rows[index - shift].clone();
+            Some(GridScroll::Down { rows }) => {
+                let shift = usize::from(rows);
+                assert!(shift > 0 && shift < grid.rows.len());
+                for index in (shift..grid.rows.len()).rev() {
+                    grid.rows[index] = grid.rows[index - shift].clone();
+                }
+                0..shift
             }
-        }
+        };
+        let mut seen_revealed = vec![false; revealed.len()];
+        let mut covered_revealed = 0;
         for changed in delta.rows {
-            grid.rows[usize::from(changed.index)] = changed.row;
+            let index = usize::from(changed.index);
+            assert!(index < grid.rows.len());
+            if revealed.contains(&index) {
+                let offset = index - revealed.start;
+                assert!(!seen_revealed[offset]);
+                seen_revealed[offset] = true;
+                covered_revealed += 1;
+            }
+            grid.rows[index] = changed.row;
         }
+        assert_eq!(covered_revealed, revealed.len());
         grid.cursor = delta.cursor;
         grid.scrolled_back = delta.scrolled_back;
         grid.scrollback = delta.scrollback;
@@ -2347,7 +2416,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("two coalesced single-row scrolls must emit Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, 2);
+        assert_eq!(delta.scroll, Some(GridScroll::Up { rows: 2 }));
         let pairs: Vec<(u16, String)> = delta
             .rows
             .iter()
@@ -2362,7 +2431,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("Changed followed by Scrolled must coalesce into Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, 1);
+        assert_eq!(delta.scroll, Some(GridScroll::Up { rows: 1 }));
         let pairs: Vec<(u16, String)> = delta
             .rows
             .iter()
@@ -2377,7 +2446,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("Scrolled followed by Changed must coalesce into Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, -1);
+        assert_eq!(delta.scroll, Some(GridScroll::Down { rows: 1 }));
         let pairs: Vec<(u16, String)> = delta
             .rows
             .iter()
@@ -2419,7 +2488,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("opposite-direction scrolls with positive net shift must emit Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, 1);
+        assert_eq!(delta.scroll, Some(GridScroll::Up { rows: 1 }));
         apply_delta(&mut client, delta);
         assert_eq!(row_texts(&client), vec!["x", "c", "d", "e"]);
 
@@ -2438,7 +2507,7 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("opposite-direction scrolls cancelling to zero must emit Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, 0);
+        assert_eq!(delta.scroll, None);
         apply_delta(&mut client, delta);
         assert_eq!(row_texts(&client), vec!["p", "q", "d", "e"]);
 
@@ -2457,9 +2526,61 @@ mod tests {
         let Framed::Changed { delta } = runtime.block_on(view.next()) else {
             panic!("opposite-direction scrolls with negative net shift must emit Framed::Changed");
         };
-        assert_eq!(delta.scroll_by, -1);
+        assert_eq!(delta.scroll, Some(GridScroll::Down { rows: 1 }));
         apply_delta(&mut client, delta);
         assert_eq!(row_texts(&client), vec!["u", "v", "w", "d"]);
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 3, vec![(1, r("1")), (2, r("2")), (3, r("3"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, -2, vec![(0, r("4")), (1, r("5"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(0, r("S")), (2, r("6")), (3, r("7"))]),
+        )
+        .unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("multi-step opposite scrolls with extra dirty row must emit Framed::Changed");
+        };
+        assert_eq!(delta.scroll, None);
+        assert_eq!(delta.rows.len(), 4);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["S", "1", "6", "7"]);
+
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 3, vec![(1, r("8")), (2, r("9")), (3, r("0"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, -2, vec![(0, r("A")), (1, r("B"))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            scrolled(3, 4, 2, vec![(2, r("C")), (3, r("D"))]),
+        )
+        .unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("multi-step opposite scrolls preserving one row must emit Framed::Changed");
+        };
+        assert_eq!(delta.scroll, Some(GridScroll::Up { rows: 3 }));
+        assert_eq!(delta.rows.len(), 3);
+        apply_delta(&mut client, delta);
+        assert_eq!(row_texts(&client), vec!["7", "8", "C", "D"]);
     }
 
     #[test]
@@ -2826,7 +2947,7 @@ mod tests {
             let Framed::Changed { delta } = runtime.block_on(view.next()) else {
                 panic!("single-row scroll must emit Framed::Changed");
             };
-            assert_eq!(delta.scroll_by, 1);
+            assert_eq!(delta.scroll, Some(GridScroll::Up { rows: 1 }));
             single_rows += delta.rows.len();
             single_bytes += delta
                 .rows
@@ -2858,7 +2979,7 @@ mod tests {
             let Framed::Changed { delta } = runtime.block_on(view.next()) else {
                 panic!("5-row scroll must emit Framed::Changed");
             };
-            assert_eq!(delta.scroll_by, -5);
+            assert_eq!(delta.scroll, Some(GridScroll::Down { rows: 5 }));
             multi_rows += delta.rows.len();
             multi_bytes += delta
                 .rows

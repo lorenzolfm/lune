@@ -26,26 +26,41 @@ extension TerminalGrid {
                 cursor.column < width,
                 "delta cursor column out of bounds")
         }
-        if delta.scrollBy > 0 {
-            let shift = Int(delta.scrollBy)
-            precondition(shift < rows.count, "delta scrollBy out of bounds")
+        let revealed: Range<Int>
+        switch delta.scroll {
+        case nil:
+            revealed = 0..<0
+        case .up(let count):
+            let shift = Int(count)
+            precondition(shift > 0 && shift < rows.count, "delta scroll out of bounds")
             for index in 0..<(rows.count - shift) {
                 rows[index] = rows[index + shift]
             }
-        } else if delta.scrollBy < 0 {
-            let shift = -Int(delta.scrollBy)
-            precondition(shift < rows.count, "delta scrollBy out of bounds")
+            revealed = (rows.count - shift)..<rows.count
+        case .down(let count):
+            let shift = Int(count)
+            precondition(shift > 0 && shift < rows.count, "delta scroll out of bounds")
             for index in stride(from: rows.count - 1, through: shift, by: -1) {
                 rows[index] = rows[index - shift]
             }
+            revealed = 0..<shift
         }
+        var seenRevealed = revealed.isEmpty ? [] : Array(repeating: false, count: revealed.count)
+        var coveredRevealed = 0
         for changed in delta.rows {
             let index = Int(changed.index)
             precondition(
                 rows.indices.contains(index),
                 "delta row index out of bounds")
+            if revealed.contains(index) {
+                let offset = index - revealed.lowerBound
+                precondition(!seenRevealed[offset], "delta updates revealed row twice")
+                seenRevealed[offset] = true
+                coveredRevealed += 1
+            }
             rows[index] = changed.row
         }
+        precondition(coveredRevealed == revealed.count, "delta missing revealed rows")
         cursor = delta.cursor
         scrolledBack = delta.scrolledBack
         scrollback = delta.scrollback

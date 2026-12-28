@@ -151,12 +151,12 @@ struct TerminalStateTests {
         #expect(viewing(isActive: false, opens: 1) == viewing(isActive: false, opens: 2))
     }
 
-    @Test func applyingZeroScrollDeltaReplacesOnlyChangedRows() {
+    @Test func applyingUnscrolledDeltaReplacesOnlyChangedRows() {
         var grid = gridWithRows(["a", "b", "c", "d"])
         let cursor = TerminalCursor(row: 1, column: 2, shape: .block)
         grid.apply(
             GridDelta(
-                scrollBy: 0,
+                scroll: nil,
                 rows: [ChangedRow(index: 1, row: Row(runs: [], text: "B"))],
                 cursor: cursor,
                 scrolledBack: 1,
@@ -171,7 +171,7 @@ struct TerminalStateTests {
         var grid = gridWithRows(["a", "b", "c", "d"])
         grid.apply(
             GridDelta(
-                scrollBy: 1,
+                scroll: .up(rows: 1),
                 rows: [ChangedRow(index: 3, row: Row(runs: [], text: "e"))],
                 cursor: nil,
                 scrolledBack: 0,
@@ -185,7 +185,7 @@ struct TerminalStateTests {
         var grid = gridWithRows(["b", "c", "d", "e"])
         grid.apply(
             GridDelta(
-                scrollBy: -2,
+                scroll: .down(rows: 2),
                 rows: [
                     ChangedRow(index: 0, row: Row(runs: [], text: "x")),
                     ChangedRow(index: 1, row: Row(runs: [], text: "y")),
@@ -202,7 +202,7 @@ struct TerminalStateTests {
         var grid = gridWithRows(["a", "b", "c", "d"])
         grid.apply(
             GridDelta(
-                scrollBy: 1,
+                scroll: .up(rows: 1),
                 rows: [
                     ChangedRow(index: 0, row: Row(runs: [], text: "B")),
                     ChangedRow(index: 3, row: Row(runs: [], text: "e")),
@@ -214,7 +214,7 @@ struct TerminalStateTests {
 
         grid.apply(
             GridDelta(
-                scrollBy: 0,
+                scroll: nil,
                 rows: [
                     ChangedRow(index: 0, row: Row(runs: [], text: "p")),
                     ChangedRow(index: 1, row: Row(runs: [], text: "q")),
