@@ -14,7 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Status, Streaming};
 
-use super::api::{self, from_viewer, to_viewer, typed};
+use super::api::{self, from_viewer, packed_to_viewer, to_viewer, typed};
 use super::frames::{Copied, Frame, colours};
 use super::server::{
     RELAYED_MAX, Reached, Reply, Room, Roomed, reached_at, refused, socket, unreached_at,
@@ -236,6 +236,26 @@ pub(crate) async fn relayed(
     Ok(heard.map(|heard| heard.map_err(|status| Reply::of(&status))))
 }
 
+pub(crate) async fn relayed_packed(
+    said: impl Stream<Item = api::FromViewer> + Send + 'static,
+) -> Result<impl Stream<Item = Result<api::PackedToViewer, Reply>> + Send + 'static, Unrelayed> {
+    let room = Room::relayed().ok_or(Unrelayed::Full)?;
+    let socket = socket().map_err(|failure| Unrelayed::Socket(failure.to_string()))?;
+    let unreached = |error: io::Error| Unrelayed::Unreached(unreached_at(&socket, &error));
+    let streams = match reached_at(&socket).await.map_err(unreached)? {
+        Reached::Matched(matched) => matched.streams(room),
+        Reached::Unreached => return Err(Unrelayed::Unreached("lune-mux does not run".to_owned())),
+        Reached::Incompatible(incompatible) => {
+            return Err(Unrelayed::Unreached(incompatible.to_string()));
+        }
+    };
+    let heard = streams
+        .show_packed(said)
+        .await
+        .map_err(|(_, status)| Unrelayed::Mux(Reply::of(&status)))?;
+    Ok(heard.map(|heard| heard.map_err(|status| Reply::of(&status))))
+}
+
 fn said_by_luned(status: &Status) -> String {
     match status.message() {
         "" => format!("luned: {}", status.code().description()),
@@ -254,18 +274,35 @@ fn untaken() -> String {
     format!("lune-mux has yet to take the last {SAID_MAX} events sent its viewer")
 }
 
+enum WireMessage {
+    Legacy(api::ToViewer),
+    Packed(api::PackedToViewer),
+}
+
 enum Hearing {
     Mux(Roomed<Streaming<api::ToViewer>>),
+    MuxPacked(Roomed<Streaming<api::PackedToViewer>>),
     On(crate::Held<Streaming<api::ToViewer>>),
+    OnPacked(crate::Held<Streaming<api::PackedToViewer>>),
 }
 
 impl Stream for Hearing {
-    type Item = Result<api::ToViewer, Status>;
+    type Item = Result<WireMessage, Status>;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.get_mut() {
-            Hearing::Mux(heard) => Pin::new(heard).poll_next(context),
-            Hearing::On(heard) => Pin::new(heard).poll_next(context),
+            Hearing::Mux(heard) => Pin::new(heard)
+                .poll_next(context)
+                .map(|item| item.map(|res| res.map(WireMessage::Legacy))),
+            Hearing::MuxPacked(heard) => Pin::new(heard)
+                .poll_next(context)
+                .map(|item| item.map(|res| res.map(WireMessage::Packed))),
+            Hearing::On(heard) => Pin::new(heard)
+                .poll_next(context)
+                .map(|item| item.map(|res| res.map(WireMessage::Legacy))),
+            Hearing::OnPacked(heard) => Pin::new(heard)
+                .poll_next(context)
+                .map(|item| item.map(|res| res.map(WireMessage::Packed))),
         }
     }
 }
@@ -273,9 +310,7 @@ impl Stream for Hearing {
 async fn hearing(
     reach: &Reach,
     greeting: Greeting,
-    sent: mpsc::Receiver<api::FromViewer>,
-) -> Result<Hearing, String> {
-    let sent = ReceiverStream::new(sent);
+) -> Result<(Hearing, mpsc::Sender<api::FromViewer>), String> {
     match reach {
         Reach::Mux { socket, runs_in } => {
             let room = Room::relayed().ok_or_else(|| format!("lune-mux: {}", Unrelayed::Full))?;
@@ -285,12 +320,26 @@ async fn hearing(
                 Ok(Reached::Incompatible(incompatible)) => return Err(incompatible.to_string()),
                 Err(error) => return Err(unreached_at(socket, &error)),
             };
-            let hello = from_viewer::Event::Hello(greeting.greeted(*runs_in));
-            let first = api::FromViewer { event: Some(hello) };
-            let heard = streams.show(tokio_stream::once(first).chain(sent)).await;
-            heard
-                .map(Hearing::Mux)
-                .map_err(|status| refused(&status).to_string())
+            let first = || api::FromViewer {
+                event: Some(from_viewer::Event::Hello(greeting.greeted(*runs_in))),
+            };
+            let (sending, sent) = mpsc::channel(SAID_MAX);
+            match streams
+                .show_packed(tokio_stream::once(first()).chain(ReceiverStream::new(sent)))
+                .await
+            {
+                Ok(heard) => Ok((Hearing::MuxPacked(heard), sending)),
+                Err((streams, status)) if status.code() == tonic::Code::Unimplemented => {
+                    drop(sending);
+                    let (sending, sent) = mpsc::channel(SAID_MAX);
+                    let heard = streams
+                        .show(tokio_stream::once(first()).chain(ReceiverStream::new(sent)))
+                        .await
+                        .map_err(|status| refused(&status).to_string())?;
+                    Ok((Hearing::Mux(heard), sending))
+                }
+                Err((_, status)) => Err(refused(&status).to_string()),
+            }
         }
         Reach::On { luned, destination } => {
             let daemon = match crate::reach(luned).await {
@@ -300,29 +349,45 @@ async fn hearing(
                 }
                 Err(error) => return Err(format!("luned is not reached: {error}")),
             };
-            let on = Some(On {
-                destination: destination.to_string(),
-            });
-            let hello = frames_request::Hello {
-                on,
-                greeting: Some(greeting.greeted(None)),
+            let make_first = || {
+                let on = Some(On {
+                    destination: destination.to_string(),
+                });
+                let hello = frames_request::Hello {
+                    on,
+                    greeting: Some(greeting.greeted(None)),
+                };
+                FramesRequest {
+                    event: Some(frames_request::Event::Hello(hello)),
+                }
             };
-            let first = FramesRequest {
-                event: Some(frames_request::Event::Hello(hello)),
-            };
-            let said = |said| FramesRequest {
+            let wrap_said = |said| FramesRequest {
                 event: Some(frames_request::Event::Said(said)),
             };
-            let words = tokio_stream::once(first).chain(sent.map(said));
-            let heard =
-                daemon
-                    .frames(crate::ANSWER, words)
-                    .await
-                    .map_err(|unasked| match unasked {
-                        crate::Unasked::Unsent(unsent) => unsent.to_string(),
-                        crate::Unasked::Asked(status) => said_by_luned(&status),
-                    })?;
-            Ok(Hearing::On(heard))
+            let map_unasked = |unasked| match unasked {
+                crate::Unasked::Unsent(unsent) => unsent.to_string(),
+                crate::Unasked::Asked(status) => said_by_luned(&status),
+            };
+            let (sending, sent) = mpsc::channel(SAID_MAX);
+            let words =
+                tokio_stream::once(make_first()).chain(ReceiverStream::new(sent).map(wrap_said));
+            match daemon.packed_frames(crate::ANSWER, words).await {
+                Ok(heard) => Ok((Hearing::OnPacked(heard), sending)),
+                Err(crate::Unasked::Asked(status))
+                    if status.code() == tonic::Code::Unimplemented =>
+                {
+                    drop(sending);
+                    let (sending, sent) = mpsc::channel(SAID_MAX);
+                    let words = tokio_stream::once(make_first())
+                        .chain(ReceiverStream::new(sent).map(wrap_said));
+                    let heard = daemon
+                        .frames(crate::ANSWER, words)
+                        .await
+                        .map_err(map_unasked)?;
+                    Ok((Hearing::On(heard), sending))
+                }
+                Err(unasked) => Err(map_unasked(unasked)),
+            }
         }
     }
 }
@@ -358,6 +423,31 @@ pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String
             .map(ViewerEvent::Closed)
             .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
         None => Err("lune-mux said nothing to its viewer".to_owned()),
+    }
+}
+
+pub(super) fn packed_to_viewer_heard(said: api::PackedToViewer) -> Result<ViewerEvent, String> {
+    match said.event {
+        Some(packed_to_viewer::Event::Frame(frame)) => Frame::heard_packed(frame)
+            .map(ViewerEvent::Frame)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(packed_to_viewer::Event::Copied(copied)) => Copied::heard(copied)
+            .map(ViewerEvent::Copied)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(packed_to_viewer::Event::Refused(api::Refused { reason })) => {
+            Ok(ViewerEvent::Refused(reason))
+        }
+        Some(packed_to_viewer::Event::Closed(closed)) => TerminalKey::read(closed.terminal)
+            .map(ViewerEvent::Closed)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        None => Err("lune-mux said nothing to its viewer".to_owned()),
+    }
+}
+
+fn wire_message_heard(said: WireMessage) -> Result<ViewerEvent, String> {
+    match said {
+        WireMessage::Legacy(said) => to_viewer_heard(said),
+        WireMessage::Packed(said) => packed_to_viewer_heard(said),
     }
 }
 
@@ -412,6 +502,18 @@ impl PendingFrames {
     }
 }
 
+impl From<api::ToViewer> for WireMessage {
+    fn from(said: api::ToViewer) -> Self {
+        WireMessage::Legacy(said)
+    }
+}
+
+impl From<api::PackedToViewer> for WireMessage {
+    fn from(said: api::PackedToViewer) -> Self {
+        WireMessage::Packed(said)
+    }
+}
+
 async fn stream(
     reach: &Reach,
     greeting: Greeting,
@@ -420,9 +522,8 @@ async fn stream(
     copy_budget: &Arc<Semaphore>,
     told: &mut impl FnMut(Seen),
 ) -> Result<String, Dropped> {
-    let (sending, sent) = mpsc::channel(SAID_MAX);
-    let hearing = match hearing(reach, greeting, sent).await {
-        Ok(hearing) => hearing,
+    let (hearing, sending) = match hearing(reach, greeting).await {
+        Ok(pair) => pair,
         Err(why) => return Ok(why),
     };
     pump(
@@ -437,10 +538,10 @@ async fn stream(
     .await
 }
 
-async fn pump(
+async fn pump<M: Into<WireMessage>>(
     reach: &Reach,
     inbox: Inbox<Saying>,
-    hearing: impl Stream<Item = Result<api::ToViewer, Status>>,
+    hearing: impl Stream<Item = Result<M, Status>>,
     sending: mpsc::Sender<api::FromViewer>,
     frame_budget: &Arc<Semaphore>,
     copy_budget: &Arc<Semaphore>,
@@ -487,7 +588,7 @@ async fn pump(
                     Some(Err(status)) => return Ok(heard_from(reach, &status)),
                     None => return Ok("lune-mux let go of it".to_owned()),
                 };
-                match to_viewer_heard(said) {
+                match wire_message_heard(said.into()) {
                     Ok(ViewerEvent::Frame(frame)) => {
                         if pending_frames.is_empty() {
                             match Arc::clone(frame_budget).try_acquire_owned() {
@@ -1189,6 +1290,167 @@ mod tests {
 
             drop(held);
             drop(outbox);
+        });
+    }
+
+    struct LegacyOnlyMux {
+        key: TerminalKey,
+    }
+
+    #[tonic::async_trait]
+    impl lune_mux::api::mux_server::Mux for LegacyOnlyMux {
+        type WatchStream = tokio_stream::Empty<Result<lune_mux::api::Watched, tonic::Status>>;
+        type ShowStream =
+            tokio_stream::Iter<std::vec::IntoIter<Result<lune_mux::api::ToViewer, tonic::Status>>>;
+
+        async fn info(
+            &self,
+            _: tonic::Request<lune_mux::api::InfoRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::InfoResponse>, tonic::Status> {
+            Ok(tonic::Response::new(lune_mux::api::InfoResponse {
+                version: crate::release::VERSION.to_owned(),
+                built: crate::release::built(),
+                protocol: Some(lune_protocol::PROTOCOL),
+                protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+            }))
+        }
+
+        async fn look(
+            &self,
+            _: tonic::Request<lune_mux::api::LookRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::Looked>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn new_terminal(
+            &self,
+            _: tonic::Request<lune_mux::api::NewTerminalRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::NewTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn list(
+            &self,
+            _: tonic::Request<lune_mux::api::ListRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::Listing>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn watch(
+            &self,
+            _: tonic::Request<lune_mux::api::WatchRequest>,
+        ) -> Result<tonic::Response<Self::WatchStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn press(
+            &self,
+            _: tonic::Request<lune_mux::api::PressRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::PressResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn close_terminal(
+            &self,
+            _: tonic::Request<lune_mux::api::CloseTerminalRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::CloseTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn size_terminal(
+            &self,
+            _: tonic::Request<lune_mux::api::SizeTerminalRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::SizeTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn tag_terminal(
+            &self,
+            _: tonic::Request<lune_mux::api::TagTerminalRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::TagTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn dump(
+            &self,
+            _: tonic::Request<lune_mux::api::DumpRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::DumpResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn read_rows(
+            &self,
+            _: tonic::Request<lune_mux::api::ReadRowsRequest>,
+        ) -> Result<tonic::Response<lune_mux::api::ReadRowsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn show(
+            &self,
+            _: tonic::Request<tonic::Streaming<lune_mux::api::FromViewer>>,
+        ) -> Result<tonic::Response<Self::ShowStream>, tonic::Status> {
+            let wire = wire_whole(self.key, &["ok"]);
+            let bytes = prost::Message::encode_to_vec(&wire);
+            let msg = prost::Message::decode(bytes.as_slice()).unwrap();
+            Ok(tonic::Response::new(tokio_stream::iter(vec![Ok(msg)])))
+        }
+    }
+
+    #[test]
+    fn viewer_falls_back_to_legacy_mux_show_when_show_packed_is_unimplemented() {
+        use tokio_stream::StreamExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("legacy-mux.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let key = TerminalKey {
+                id: NonZeroU32::MIN,
+                made: OwnMade::from_nanos(77),
+            };
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(lune_mux::api::mux_server::MuxServer::new(LegacyOnlyMux {
+                        key,
+                    }))
+                    .serve_with_incoming_shutdown(
+                        tokio_stream::wrappers::UnixListenerStream::new(listener),
+                        async {
+                            let _ = shutdown_rx.await;
+                        },
+                    ),
+            );
+
+            let reach = super::Reach::Mux {
+                socket,
+                runs_in: None,
+            };
+            let greeting = super::Greeting {
+                foreground: None,
+                background: None,
+            };
+            let (heard, _sending_tx) = super::hearing(&reach, greeting).await.unwrap();
+            let super::Hearing::Mux(mut stream) = heard else {
+                panic!("expected fallback to legacy Mux.Show stream");
+            };
+            let first = stream
+                .next()
+                .await
+                .expect("stream yields frame")
+                .expect("frame is ok");
+            let super::ViewerEvent::Frame(frame) = super::to_viewer_heard(first).unwrap() else {
+                panic!("expected frame event");
+            };
+            assert_eq!(frame.terminal(), key);
+            assert_eq!(frame.size().get(), (2, 1));
+
+            let _ = shutdown_tx.send(());
+            let _ = server.await;
         });
     }
 }

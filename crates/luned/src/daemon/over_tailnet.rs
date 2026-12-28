@@ -8,6 +8,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::Host;
 use super::status::{BridgeError, InvalidRequest, RequestField, TailnetOpensError, UnservedCall};
 use crate::api::change_projects_request::Change;
+use crate::api::daemon_frames_server::DaemonFrames;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
@@ -1027,6 +1028,26 @@ impl Daemon for OverTailnet {
         _: Request<api::ListSavedReviewsRequest>,
     ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
         Err(unserved("ListSavedReviews").into())
+    }
+}
+
+#[tonic::async_trait]
+impl DaemonFrames for OverTailnet {
+    type PackedFramesStream = <Host as DaemonFrames>::PackedFramesStream;
+
+    async fn packed_frames(
+        &self,
+        request: Request<Streaming<FramesRequest>>,
+    ) -> Result<Response<Self::PackedFramesStream>, Status> {
+        self.0
+            .packed_frames_served(
+                request,
+                super::FramesPolicy {
+                    said: served_said,
+                    copies: super::Copies::Drop,
+                },
+            )
+            .await
     }
 }
 

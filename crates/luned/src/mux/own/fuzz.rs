@@ -27,7 +27,7 @@ use prost::Message as _;
 use super::api;
 use super::frames::{Frame, Line, Rows, RowsRead, SIDE_MAX, Shows, size_heard};
 use super::server::{Heard, Is, Shown, heard, tags_of, terminals};
-use super::viewer::{ViewerEvent, to_viewer_heard};
+use super::viewer::{ViewerEvent, packed_to_viewer_heard, to_viewer_heard};
 use crate::release;
 
 const FIXED_SEEDS: [u64; 4] = [
@@ -122,6 +122,30 @@ fn valid_line() -> api::Line {
     };
     assert_eq!(line.glyphs.len(), 3);
     line
+}
+
+fn valid_packed_line_and_styles() -> (Vec<api::PackedStyle>, api::PackedLine) {
+    use lune_protocol::packed_frame::{
+        CellRef, PackedColour, PackedUnderline, StyleSpec, StyleTable, encode_line,
+    };
+
+    let mut table = StyleTable::new();
+    let styled = StyleSpec {
+        foreground: Some(PackedColour::Palette(7)),
+        background: Some(PackedColour::Rgb([10, 20, 30])),
+        bold: true,
+        underline: PackedUnderline::Single,
+        ..StyleSpec::PLAIN
+    };
+    let cells = [
+        (CellRef::Narrow("a"), styled),
+        (CellRef::Wide("日"), StyleSpec::PLAIN),
+        (CellRef::Blank, StyleSpec::PLAIN),
+    ];
+    let line = encode_line(api::Ending::Here, &cells, &mut table, |&(cell, style)| {
+        (cell, style)
+    });
+    (table.into_styles(), line)
 }
 
 fn valid_terminal(id: u32, running: bool) -> api::Terminal {
@@ -307,6 +331,89 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
         let bytes = to_viewer.encode_to_vec();
         let decoded = api::ToViewer::decode(bytes.as_slice()).unwrap();
         assert!(to_viewer_heard(decoded).is_ok());
+        push_checked(bytes);
+    }
+
+    let (packed_styles, packed_line) = valid_packed_line_and_styles();
+    for packed_to_viewer in [
+        api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Frame(api::PackedFrame {
+                terminal: Some(valid_key(1)),
+                size: Some(api::Size {
+                    columns: 4,
+                    rows: 2,
+                }),
+                styles: packed_styles.clone(),
+                rows: Some(api::packed_frame::Rows::Whole(api::PackedWhole {
+                    lines: vec![packed_line.clone(), packed_line.clone()],
+                })),
+                cursor: Some(api::Cursor {
+                    row: 1,
+                    column: 2,
+                    shape: api::CursorShape::Block.into(),
+                    blinking: true,
+                }),
+                clusters: true,
+                mouse_tracking: true,
+                scrolled_back: 0,
+                scrollback: 10,
+            })),
+        },
+        api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Frame(api::PackedFrame {
+                terminal: Some(valid_key(1)),
+                size: Some(api::Size {
+                    columns: 4,
+                    rows: 3,
+                }),
+                styles: packed_styles.clone(),
+                rows: Some(api::packed_frame::Rows::Changed(api::PackedChanged {
+                    rows: vec![api::PackedRow {
+                        index: 2,
+                        line: Some(packed_line.clone()),
+                    }],
+                })),
+                ..api::PackedFrame::default()
+            })),
+        },
+        api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Frame(api::PackedFrame {
+                terminal: Some(valid_key(1)),
+                size: Some(api::Size {
+                    columns: 4,
+                    rows: 3,
+                }),
+                styles: packed_styles,
+                rows: Some(api::packed_frame::Rows::Scrolled(api::PackedScrolled {
+                    by: -1,
+                    rows: vec![api::PackedRow {
+                        index: 0,
+                        line: Some(packed_line),
+                    }],
+                })),
+                ..api::PackedFrame::default()
+            })),
+        },
+        api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Copied(api::Copied {
+                terminal: Some(valid_key(1)),
+                text: "copied text".to_owned(),
+            })),
+        },
+        api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Refused(api::Refused {
+                reason: "too busy".to_owned(),
+            })),
+        },
+        api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Closed(api::Closed {
+                terminal: Some(valid_key(1)),
+            })),
+        },
+    ] {
+        let bytes = packed_to_viewer.encode_to_vec();
+        let decoded = api::PackedToViewer::decode(bytes.as_slice()).unwrap();
+        assert!(packed_to_viewer_heard(decoded).is_ok());
         push_checked(bytes);
     }
 
@@ -610,6 +717,29 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
             suite: SUITE_NAME,
             seed,
             iteration,
+            target: "PackedToViewer",
+            bytes,
+        };
+        if let Ok(said) = api::PackedToViewer::decode(bytes)
+            && let Ok(event) = packed_to_viewer_heard(said)
+        {
+            match event {
+                ViewerEvent::Frame(frame) => assert_frame_bounds(&frame, wire_len),
+                ViewerEvent::Copied(copied) => {
+                    let (_, text) = copied.into_parts();
+                    assert!((1..=CLIPBOARD_BYTES_MAX).contains(&text.as_str().len()));
+                    assert!(text.as_str().len() <= wire_len);
+                }
+                ViewerEvent::Refused(reason) => assert!(reason.len() <= wire_len),
+                ViewerEvent::Closed(_) => {}
+            }
+        }
+    }
+    {
+        let _guard = SeedGuard {
+            suite: SUITE_NAME,
+            seed,
+            iteration,
             target: "Watched",
             bytes,
         };
@@ -873,6 +1003,164 @@ fn server_wire_messages_refuse_or_bound_past_their_limits() {
     assert!(huge_copy.len() <= RPC_MESSAGE_BYTES_MAX);
     let decoded = api::ToViewer::decode(huge_copy.as_slice()).unwrap();
     assert!(to_viewer_heard(decoded).is_err());
+}
+
+#[test]
+fn packed_frame_rejects_malformed_inputs_without_panicking() {
+    let base_frame =
+        |styles: Vec<api::PackedStyle>, line: api::PackedLine, columns: u32| api::PackedToViewer {
+            event: Some(api::packed_to_viewer::Event::Frame(api::PackedFrame {
+                terminal: Some(valid_key(1)),
+                size: Some(api::Size { columns, rows: 1 }),
+                styles,
+                rows: Some(api::packed_frame::Rows::Whole(api::PackedWhole {
+                    lines: vec![line],
+                })),
+                ..api::PackedFrame::default()
+            })),
+        };
+
+    let cases: Vec<(&str, api::PackedToViewer)> = vec![
+        (
+            "unknown opcode",
+            base_frame(
+                vec![],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![],
+                    ops: vec![0xFF],
+                },
+                4,
+            ),
+        ),
+        (
+            "truncated varint",
+            base_frame(
+                vec![],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![],
+                    ops: vec![0x00, 0x80],
+                },
+                4,
+            ),
+        ),
+        (
+            "out of range style index",
+            base_frame(
+                vec![api::PackedStyle::default()],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![],
+                    ops: vec![0x00, 1, 1],
+                },
+                4,
+            ),
+        ),
+        (
+            "truncated utf8 in text",
+            base_frame(
+                vec![api::PackedStyle::default()],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![0xE6, 0x97],
+                    ops: vec![0x02, 0, 2],
+                },
+                4,
+            ),
+        ),
+        (
+            "text slice past end",
+            base_frame(
+                vec![api::PackedStyle::default()],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: b"ab".to_vec(),
+                    ops: vec![0x01, 0, 3],
+                },
+                4,
+            ),
+        ),
+        (
+            "non ascii byte in ascii run",
+            base_frame(
+                vec![api::PackedStyle::default()],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![0xC3, 0xA9],
+                    ops: vec![0x01, 0, 2],
+                },
+                4,
+            ),
+        ),
+        (
+            "column overflow",
+            base_frame(
+                vec![api::PackedStyle::default()],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: b"abcde".to_vec(),
+                    ops: vec![0x01, 0, 5],
+                },
+                4,
+            ),
+        ),
+        (
+            "wide grapheme overflows wraps wide reserved column",
+            base_frame(
+                vec![api::PackedStyle::default()],
+                api::PackedLine {
+                    ending: api::Ending::WrapsWide.into(),
+                    text: "a日".as_bytes().to_vec(),
+                    ops: vec![0x01, 0, 1, 0x03, 0, 3],
+                },
+                3,
+            ),
+        ),
+        (
+            "invalid style color tag",
+            base_frame(
+                vec![api::PackedStyle {
+                    foreground: 0x0300_0000,
+                    background: 0,
+                    underline_colour: 0,
+                    flags: 0,
+                }],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![],
+                    ops: vec![],
+                },
+                4,
+            ),
+        ),
+        (
+            "unknown style flags",
+            base_frame(
+                vec![api::PackedStyle {
+                    foreground: 0,
+                    background: 0,
+                    underline_colour: 0,
+                    flags: 1 << 20,
+                }],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![],
+                    ops: vec![],
+                },
+                4,
+            ),
+        ),
+    ];
+
+    for (name, msg) in cases {
+        let bytes = msg.encode_to_vec();
+        let decoded = api::PackedToViewer::decode(bytes.as_slice()).unwrap();
+        assert!(
+            packed_to_viewer_heard(decoded).is_err(),
+            "{name} should be rejected"
+        );
+    }
 }
 
 #[test]

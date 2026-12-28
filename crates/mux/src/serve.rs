@@ -15,7 +15,7 @@ use tokio_stream::{Stream, StreamExt as _};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::api::{self, mux_server};
+use crate::api::{self, mux_frames_server, mux_server};
 use crate::asked::{self, Dumped, Opens, Press, ReadRows, Size, TerminalKey, ViewerHeard};
 use crate::folder::Claim;
 use crate::id::ClientId;
@@ -23,7 +23,9 @@ use crate::leader::GRACE;
 use crate::mux::{Listed, Mux};
 use crate::pty;
 use crate::screen::Looked;
-use crate::terminal::{Outgoing, ToTerminal, ViewerOut, viewer_channel};
+use crate::terminal::{
+    Outgoing, ToTerminal, ViewerGoing, ViewerOut, packed_viewer_channel, viewer_channel,
+};
 use crate::unread::TYPED_BYTES_MAX;
 
 pub const FIRST_TERMINAL: Duration = Duration::from_secs(30);
@@ -176,15 +178,7 @@ impl mux_server::Mux for Service {
     type ShowStream = Viewed;
 
     async fn show(&self, request: Request<Streaming<api::FromViewer>>) -> Answer<Self::ShowStream> {
-        let mut heard = request.into_inner();
-        let first = tokio::time::timeout(HELLO_WAIT, heard.message()).await;
-        let first = first.map_err(|_| Status::deadline_exceeded("no hello came in time"))??;
-        let first = first.ok_or_else(|| Status::invalid_argument("no hello came"))?;
-        let greeting = asked::greeting(first)?;
-        let (out, going) = viewer_channel();
-        let (gone, let_go) = oneshot::channel();
-        let client = self.mux.view(greeting, out.clone(), gone)?;
-        tokio::spawn(listen_to_viewer(Arc::clone(&self.mux), client, heard, out));
+        let (going, let_go) = self.start_viewer(request, viewer_channel()).await?;
         Ok(Response::new(Viewed {
             going: ReceiverStream::new(going),
             let_go,
@@ -199,6 +193,42 @@ impl mux_server::Mux for Service {
             built,
             protocol: Some(lune_protocol::PROTOCOL),
             protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+        }))
+    }
+}
+
+impl Service {
+    async fn start_viewer(
+        &self,
+        request: Request<Streaming<api::FromViewer>>,
+        channel: (ViewerOut, ViewerGoing),
+    ) -> Result<(ViewerGoing, oneshot::Receiver<()>), Status> {
+        let mut heard = request.into_inner();
+        let first = tokio::time::timeout(HELLO_WAIT, heard.message()).await;
+        let first = first.map_err(|_| Status::deadline_exceeded("no hello came in time"))??;
+        let first = first.ok_or_else(|| Status::invalid_argument("no hello came"))?;
+        let greeting = asked::greeting(first)?;
+        let (out, going) = channel;
+        let (gone, let_go) = oneshot::channel();
+        let client = self.mux.view(greeting, out.clone(), gone)?;
+        tokio::spawn(listen_to_viewer(Arc::clone(&self.mux), client, heard, out));
+        Ok((going, let_go))
+    }
+}
+
+#[tonic::async_trait]
+impl mux_frames_server::MuxFrames for Service {
+    type ShowPackedStream = PackedViewed;
+
+    async fn show_packed(
+        &self,
+        request: Request<Streaming<api::FromViewer>>,
+    ) -> Answer<Self::ShowPackedStream> {
+        let (going, let_go) = self.start_viewer(request, packed_viewer_channel()).await?;
+        Ok(Response::new(PackedViewed {
+            going: ReceiverStream::new(going),
+            let_go,
+            ended: false,
         }))
     }
 }
@@ -235,20 +265,13 @@ async fn listen_to_viewer(
         };
         for refusal in refusals {
             let reason = refusal.message().to_owned();
-            let refused = api::to_viewer::Event::Refused(api::Refused { reason });
-            if out
-                .send(Ok(api::ToViewer {
-                    event: Some(refused),
-                }))
-                .await
-                .is_err()
-            {
+            if out.send_refused(reason).await.is_err() {
                 eprintln!("lune-mux: viewer {client} went before it heard it was refused");
             }
         }
     };
     if let Some(refusal) = ending
-        && let Err(TrySendError::Full(_)) = out.try_send(Err(refusal))
+        && let Err(TrySendError::Full(_)) = out.try_send_error(refusal)
     {
         eprintln!("lune-mux: viewer {client} had no room for its ending refusal");
     }
@@ -271,6 +294,37 @@ impl Stream for Viewed {
         match Pin::new(&mut self.going).poll_next(context) {
             Poll::Ready(Some(outgoing)) => {
                 let said = outgoing.into_message();
+                self.ended = said.is_err();
+                Poll::Ready(Some(said))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if Pin::new(&mut self.let_go).poll(context).is_ready() {
+                    self.ended = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+pub struct PackedViewed {
+    going: ReceiverStream<Outgoing>,
+    let_go: oneshot::Receiver<()>,
+    ended: bool,
+}
+
+impl Stream for PackedViewed {
+    type Item = Result<api::PackedToViewer, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.going).poll_next(context) {
+            Poll::Ready(Some(outgoing)) => {
+                let said = outgoing.into_packed_message();
                 self.ended = said.is_err();
                 Poll::Ready(Some(said))
             }
@@ -363,6 +417,12 @@ pub async fn serve(claim: Claim) -> io::Result<()> {
             .max_concurrent_streams(lune_protocol::MUX_STREAMS_MAX)
             .add_service(
                 mux_server::MuxServer::new(Service {
+                    mux: Arc::clone(&mux),
+                })
+                .max_decoding_message_size(MESSAGE_BYTES_MAX),
+            )
+            .add_service(
+                mux_frames_server::MuxFramesServer::new(Service {
                     mux: Arc::clone(&mux),
                 })
                 .max_decoding_message_size(MESSAGE_BYTES_MAX),

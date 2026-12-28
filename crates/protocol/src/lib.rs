@@ -19,6 +19,7 @@ pub mod machine;
 pub mod made;
 pub mod moonlight;
 pub mod needs;
+pub mod packed_frame;
 pub mod process;
 pub mod program_resume;
 pub mod program_status;

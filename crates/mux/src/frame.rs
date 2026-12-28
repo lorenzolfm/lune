@@ -1,4 +1,7 @@
 use lune_protocol::MUX_SCROLLBACK_ROWS_MAX;
+use lune_protocol::packed_frame::{
+    CellRef, PackedColour, PackedUnderline, StyleSpec, StyleTable, encode_line,
+};
 
 use crate::api;
 use crate::asked::TerminalKey;
@@ -256,6 +259,124 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
         column: cursor.column.into(),
         shape: shape.into(),
         blinking: cursor.blinking,
+    }
+}
+
+fn ending_said(ending: Ending) -> api::Ending {
+    match ending {
+        Ending::Here => api::Ending::Here,
+        Ending::Wraps => api::Ending::Wraps,
+        Ending::WrapsWide => api::Ending::WrapsWide,
+    }
+}
+
+fn colour_spec(colour: StyleColor) -> Option<PackedColour> {
+    match colour {
+        StyleColor::None => None,
+        StyleColor::Palette(index) => Some(PackedColour::Palette(index.0)),
+        StyleColor::Rgb(rgb) => Some(PackedColour::Rgb([rgb.r, rgb.g, rgb.b])),
+    }
+}
+
+fn style_spec(style: &Style) -> StyleSpec {
+    let underline = match style.underline {
+        Underline::Single => PackedUnderline::Single,
+        Underline::Double => PackedUnderline::Double,
+        Underline::Curly => PackedUnderline::Curly,
+        Underline::Dotted => PackedUnderline::Dotted,
+        Underline::Dashed => PackedUnderline::Dashed,
+        _ => PackedUnderline::None,
+    };
+    StyleSpec {
+        foreground: colour_spec(style.fg_color),
+        background: colour_spec(style.bg_color),
+        underline_colour: colour_spec(style.underline_color),
+        bold: style.bold,
+        italic: style.italic,
+        faint: style.faint,
+        blink: style.blink,
+        inverse: style.inverse,
+        invisible: style.invisible,
+        strikethrough: style.strikethrough,
+        overline: style.overline,
+        underline,
+    }
+}
+
+#[must_use]
+pub fn line_said_packed(line: &Line, styles: &mut StyleTable) -> api::PackedLine {
+    encode_line(ending_said(line.ending()), line.cells(), styles, |cell| {
+        let glyph = match &cell.glyph {
+            Glyph::Blank => CellRef::Blank,
+            Glyph::Narrow(grapheme) => CellRef::Narrow(grapheme.as_str()),
+            Glyph::Wide(grapheme) => CellRef::Wide(grapheme.as_str()),
+        };
+        (glyph, style_spec(&cell.style))
+    })
+}
+
+pub fn batch_packed<'a>(
+    terminal: TerminalKey,
+    view: &View,
+    diffs: impl ExactSizeIterator<Item = &'a Since>,
+    flags: Flags,
+) -> impl Iterator<Item = api::PackedFrame> {
+    diffs.map(move |since| said_packed(terminal, view, since, flags))
+}
+
+#[must_use]
+pub fn said_packed(
+    terminal: TerminalKey,
+    view: &View,
+    since: &Since,
+    flags: Flags,
+) -> api::PackedFrame {
+    assert_rows(since, view.lines().len());
+    let mut styles = StyleTable::new();
+    let rows = match since {
+        Since::Changed(rows) => api::packed_frame::Rows::Changed(api::PackedChanged {
+            rows: rows
+                .iter()
+                .map(|&index| api::PackedRow {
+                    index: index.into(),
+                    line: Some(line_said_packed(
+                        &view.lines()[usize::from(index)],
+                        &mut styles,
+                    )),
+                })
+                .collect(),
+        }),
+        Since::Scrolled { by, rows } => api::packed_frame::Rows::Scrolled(api::PackedScrolled {
+            by: by.by(),
+            rows: rows
+                .iter()
+                .map(|&index| api::PackedRow {
+                    index: index.into(),
+                    line: Some(line_said_packed(
+                        &view.lines()[usize::from(index)],
+                        &mut styles,
+                    )),
+                })
+                .collect(),
+        }),
+        Since::Whole => api::packed_frame::Rows::Whole(api::PackedWhole {
+            lines: view
+                .lines()
+                .iter()
+                .map(|line| line_said_packed(line, &mut styles))
+                .collect(),
+        }),
+    };
+    api::PackedFrame {
+        terminal: Some(terminal.said()),
+        size: Some(view.size().said()),
+        rows: Some(rows),
+        cursor: view.cursor().map(cursor_said),
+        clusters: flags.clusters,
+        mouse_tracking: flags.tracks,
+        scrolled_back: flags.scrollback.back(),
+        scrollback: flags.scrollback.total(),
+        styles: styles.into_styles(),
     }
 }
 

@@ -44,6 +44,7 @@ use crate::ack::{self, Inspection as AckInspection, Submission as AckSubmission,
 use crate::answers::{self, Answer, Runs};
 use crate::api::change_projects_request::{self, AddWorktree, Join};
 use crate::api::clone_repository_response::Landed as ClonedLanded;
+use crate::api::daemon_frames_server::{DaemonFrames, DaemonFramesServer};
 use crate::api::daemon_server::{Daemon, DaemonServer};
 use crate::api::keep_checks_response::{self, Failed as FailedCheck};
 use crate::api::keep_image_request::{Image, Part};
@@ -102,7 +103,7 @@ use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Creation, Filing, Unfiled};
 use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
-use crate::mux::own::api::{FromViewer, ToViewer};
+use crate::mux::own::api::{FromViewer, PackedToViewer, ToViewer};
 use crate::mux::own::{server, viewer};
 use crate::panics::Hooked;
 use crate::printed::Kept as KeptFile;
@@ -505,6 +506,7 @@ pub async fn serve(
         let incoming = tailnet::incoming(SWEEP, devices_file);
         let served = router(tailnet::server())
             .add_service(DaemonServer::new(OverTailnet(Arc::clone(&host))))
+            .add_service(DaemonFramesServer::new(OverTailnet(Arc::clone(&host))))
             .serve_with_incoming_shutdown(incoming, closed);
         Some(AbortOnDrop::new(tokio::spawn(async move {
             if let Err(error) = served.await {
@@ -516,6 +518,7 @@ pub async fn serve(
     };
     let mut served = AbortOnDrop::new(tokio::spawn(
         router(Server::builder())
+            .add_service(DaemonFramesServer::from_arc(Arc::clone(&host)))
             .add_service(DaemonServer::from_arc(host))
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), ended),
     ));
@@ -4600,6 +4603,48 @@ fn ended_by(
     Box::pin(answer.chain(refusal))
 }
 
+fn ended_by_packed(
+    answer: impl Stream<Item = Result<PackedToViewer, Status>> + Send + 'static,
+    mut refused: oneshot::Receiver<DaemonError>,
+    copies: Copies,
+) -> Pin<Box<dyn Stream<Item = Result<PackedToViewer, Status>> + Send>> {
+    let answer = answer.filter(move |word| match copies {
+        Copies::Forward => true,
+        Copies::Drop => !matches!(
+            word,
+            Ok(PackedToViewer {
+                event: Some(crate::mux::own::api::packed_to_viewer::Event::Copied(_)),
+            })
+        ),
+    });
+    let refusal = tokio_stream::once(()).filter_map(move |()| {
+        refused
+            .try_recv()
+            .ok()
+            .map(|error| Err(Status::from(error)))
+    });
+    Box::pin(answer.chain(refusal))
+}
+
+#[tonic::async_trait]
+impl DaemonFrames for Host {
+    type PackedFramesStream = Counted<Result<PackedToViewer, Status>>;
+
+    async fn packed_frames(
+        &self,
+        request: Request<Streaming<FramesRequest>>,
+    ) -> Result<Response<Self::PackedFramesStream>, Status> {
+        self.packed_frames_served(
+            request,
+            FramesPolicy {
+                said: |_| Ok(()),
+                copies: Copies::Forward,
+            },
+        )
+        .await
+    }
+}
+
 type RebaseWait = Pin<Box<dyn Future<Output = RebaseResponse> + Send>>;
 
 struct SyncedRebase<S> {
@@ -5356,6 +5401,103 @@ impl Host {
         ))
     }
 
+    async fn packed_frames_served(
+        &self,
+        request: Request<Streaming<FramesRequest>>,
+        policy: FramesPolicy,
+    ) -> Result<Response<<Host as DaemonFrames>::PackedFramesStream>, Status> {
+        use crate::api::frames_request::{Event, Hello};
+        use crate::mux::own::api::from_viewer;
+        let FramesPolicy {
+            said: served,
+            copies,
+        } = policy;
+        let mut heard = request.into_inner();
+        let Some(FramesRequest {
+            event: Some(Event::Hello(Hello { on, greeting })),
+        }) = heard.message().await?
+        else {
+            return Err(InvalidRequest::new("the first word is no hello").into());
+        };
+        let greeting = greeting.ok_or_else(|| InvalidRequest::new("the hello greets nobody"))?;
+        if on.is_some() && greeting.runs_in.is_some() {
+            return Err(InvalidRequest::new(RUNS_IN_ON).into());
+        }
+        let (refuse, refused) = oneshot::channel::<DaemonError>();
+        let mut refuse = Some(refuse);
+        let note_talk_input = matches!(copies, Copies::Forward).then(|| self.talk.clone());
+        let mut last_noted_input: Option<Instant> = None;
+        let said = heard.map_while(move |word| {
+            let refusal: DaemonError = match word {
+                Ok(FramesRequest {
+                    event: Some(Event::Said(said)),
+                }) => match served(&said) {
+                    Ok(()) => {
+                        if let Some(talk) = &note_talk_input
+                            && is_human_frame_input(&said)
+                        {
+                            let now = Instant::now();
+                            if last_noted_input.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= Duration::from_secs(30)
+                            }) {
+                                last_noted_input = Some(now);
+                                talk.user_input(SystemTime::now());
+                            }
+                        }
+                        return Some(said);
+                    }
+                    Err(unserved) => unserved.into(),
+                },
+                Ok(FramesRequest {
+                    event: Some(Event::Hello(_)),
+                }) => InvalidRequest::new("a hello comes only first").into(),
+                Ok(FramesRequest { event: None }) => {
+                    InvalidRequest::new("a word of the frames says nothing").into()
+                }
+                Err(_) => return None,
+            };
+            let refuse = refuse
+                .take()
+                .expect("the words for frames end at the first refused");
+            match refuse.send(refusal) {
+                Ok(()) | Err(_) => {}
+            }
+            None
+        });
+        if let Some((packed_frames, permit)) = self.bridged_held_packed(on).await? {
+            let mut packed_frames = packed_frames.ok_or_else(|| {
+                Status::unimplemented("packed frames is not available on this bridge")
+            })?;
+            let hello = Hello {
+                on: None,
+                greeting: Some(greeting),
+            };
+            let first = FramesRequest {
+                event: Some(Event::Hello(hello)),
+            };
+            let rest = said.map(|said| FramesRequest {
+                event: Some(Event::Said(said)),
+            });
+            let answer = packed_frames
+                .packed_frames(tokio_stream::once(first).chain(rest))
+                .await?;
+            let stream = ended_by_packed(answer.into_inner(), refused, copies);
+            return Ok(Response::new(self.counted(Held {
+                stream,
+                _permit: permit,
+            })));
+        }
+        let first = FromViewer {
+            event: Some(from_viewer::Event::Hello(greeting)),
+        };
+        let answer = viewer::relayed_packed(tokio_stream::once(first).chain(said))
+            .await?
+            .map(|word| word.map_err(|reply| Status::from(viewer::Unrelayed::Mux(reply))));
+        Ok(Response::new(
+            self.counted(ended_by_packed(answer, refused, copies)),
+        ))
+    }
+
     async fn runs_in(&self, terminal: &api::TerminalKey) -> Runs {
         let id = terminal.id;
         let ListAgentsResponse { agents, .. } = match self.ask(Command::List).await {
@@ -5449,13 +5591,34 @@ impl Host {
         &self,
         on: Option<api::On>,
     ) -> Result<Option<(client::Daemon, OwnedSemaphorePermit)>, HeldBridgeError> {
-        let Some((destination, Bridging { daemon, held })) = self.bridge(on).await? else {
+        let Some((destination, Bridging { daemon, held, .. })) = self.bridge(on).await? else {
             return Ok(None);
         };
         let permit = held
             .try_acquire_owned()
             .map_err(|_| HeldBridgeError::TooManyStreams(destination))?;
         Ok(Some((daemon, permit)))
+    }
+
+    async fn bridged_held_packed(
+        &self,
+        on: Option<api::On>,
+    ) -> Result<Option<(Option<client::DaemonFrames>, OwnedSemaphorePermit)>, HeldBridgeError> {
+        let Some((
+            destination,
+            Bridging {
+                packed_frames,
+                held,
+                ..
+            },
+        )) = self.bridge(on).await?
+        else {
+            return Ok(None);
+        };
+        let permit = held
+            .try_acquire_owned()
+            .map_err(|_| HeldBridgeError::TooManyStreams(destination))?;
+        Ok(Some((packed_frames, permit)))
     }
 
     async fn bridge(
