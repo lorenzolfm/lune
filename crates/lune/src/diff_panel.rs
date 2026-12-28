@@ -178,16 +178,33 @@ enum NoticeKind {
 mod address {
     use lune_diff::patch::{Block, ChangedLine, ContextLine, FilePatch};
 
+    #[derive(Clone, Copy)]
+    enum RowKind {
+        Context,
+        Deleted,
+        Added,
+    }
+
+    impl RowKind {
+        const fn label(self) -> &'static str {
+            match self {
+                RowKind::Context => "context",
+                RowKind::Deleted => "deleted",
+                RowKind::Added => "added",
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct ContextAddress {
+    struct BlockLineAddress {
         file: usize,
         hunk: usize,
         block: usize,
         line: usize,
     }
 
-    impl ContextAddress {
-        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+    impl BlockLineAddress {
+        const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
             Self {
                 file,
                 hunk,
@@ -196,119 +213,99 @@ mod address {
             }
         }
 
-        pub(super) const fn file(self) -> usize {
+        const fn file(self) -> usize {
             self.file
         }
 
-        pub(super) fn get(self, file: &FilePatch) -> &ContextLine {
+        fn resolve<'a, T>(
+            self,
+            file: &'a FilePatch,
+            kind: RowKind,
+            extract: impl FnOnce(&'a Block) -> &'a [T],
+        ) -> &'a T {
+            let row_kind = kind.label();
             let hunks = file.hunks();
             assert!(
                 self.hunk < hunks.len(),
-                "context row references an existing hunk"
+                "{row_kind} row references an existing hunk"
             );
             let hunk = &hunks[self.hunk];
             assert!(
                 self.block < hunk.blocks.len(),
-                "context row references an existing block"
+                "{row_kind} row references an existing block"
             );
-            let Block::Context(lines) = &hunk.blocks[self.block] else {
-                unreachable!("ContextAddress is only constructed for Context blocks");
-            };
+            let lines = extract(&hunk.blocks[self.block]);
             assert!(
                 self.line < lines.len(),
-                "context row references an existing line"
+                "{row_kind} row references an existing line"
             );
             &lines[self.line]
         }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct DeletedAddress {
-        file: usize,
-        hunk: usize,
-        block: usize,
-        line: usize,
-    }
+    pub(super) struct ContextAddress(BlockLineAddress);
 
-    impl DeletedAddress {
+    impl ContextAddress {
         pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
-            Self {
-                file,
-                hunk,
-                block,
-                line,
-            }
+            Self(BlockLineAddress::new(file, hunk, block, line))
         }
 
         pub(super) const fn file(self) -> usize {
-            self.file
+            self.0.file()
         }
 
-        pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
-            let hunks = file.hunks();
-            assert!(
-                self.hunk < hunks.len(),
-                "deleted row references an existing hunk"
-            );
-            let hunk = &hunks[self.hunk];
-            assert!(
-                self.block < hunk.blocks.len(),
-                "deleted row references an existing block"
-            );
-            let Block::Changed(changed) = &hunk.blocks[self.block] else {
-                unreachable!("DeletedAddress is only constructed for Changed blocks");
-            };
-            let deleted = changed.deleted();
-            assert!(
-                self.line < deleted.len(),
-                "deleted row references an existing line"
-            );
-            &deleted[self.line]
+        pub(super) fn get(self, file: &FilePatch) -> &ContextLine {
+            self.0.resolve(file, RowKind::Context, |block| match block {
+                Block::Context(lines) => lines,
+                Block::Changed(_) => {
+                    unreachable!("ContextAddress is only constructed for Context blocks")
+                }
+            })
         }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct AddedAddress {
-        file: usize,
-        hunk: usize,
-        block: usize,
-        line: usize,
-    }
+    pub(super) struct DeletedAddress(BlockLineAddress);
 
-    impl AddedAddress {
+    impl DeletedAddress {
         pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
-            Self {
-                file,
-                hunk,
-                block,
-                line,
-            }
+            Self(BlockLineAddress::new(file, hunk, block, line))
         }
 
         pub(super) const fn file(self) -> usize {
-            self.file
+            self.0.file()
         }
 
         pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
-            let hunks = file.hunks();
-            assert!(
-                self.hunk < hunks.len(),
-                "added row references an existing hunk"
-            );
-            let hunk = &hunks[self.hunk];
-            assert!(
-                self.block < hunk.blocks.len(),
-                "added row references an existing block"
-            );
-            let Block::Changed(changed) = &hunk.blocks[self.block] else {
-                unreachable!("AddedAddress is only constructed for Changed blocks");
-            };
-            let added = changed.added();
-            assert!(
-                self.line < added.len(),
-                "added row references an existing line"
-            );
-            &added[self.line]
+            self.0.resolve(file, RowKind::Deleted, |block| match block {
+                Block::Changed(changed) => changed.deleted(),
+                Block::Context(_) => {
+                    unreachable!("DeletedAddress is only constructed for Changed blocks")
+                }
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct AddedAddress(BlockLineAddress);
+
+    impl AddedAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self(BlockLineAddress::new(file, hunk, block, line))
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.0.file()
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
+            self.0.resolve(file, RowKind::Added, |block| match block {
+                Block::Changed(changed) => changed.added(),
+                Block::Context(_) => {
+                    unreachable!("AddedAddress is only constructed for Changed blocks")
+                }
+            })
         }
     }
 }
@@ -6515,5 +6512,75 @@ new mode 100755\n";
             DiffPanelAction::Info("comment restored")
         );
         assert!(panel.context().expect("restored").has_comments);
+    }
+
+    #[test]
+    fn line_addresses_resolve_file_and_lines() {
+        let loaded = loaded_from(sample_patch());
+        let file = &loaded.patch().files[0];
+
+        let context = ContextAddress::new(0, 0, 0, 0);
+        assert_eq!(context.file(), 0);
+        assert_eq!(FileRow::Context(context).file_index(), 0);
+        let context_line = context.get(file);
+        assert_eq!(context_line.old_line, 1);
+        assert_eq!(context_line.new_line, 1);
+        assert_eq!(context_line.text, "fn one() {");
+
+        let deleted = DeletedAddress::new(0, 0, 1, 0);
+        assert_eq!(deleted.file(), 0);
+        assert_eq!(FileRow::Deleted(deleted).file_index(), 0);
+        let deleted_line = deleted.get(file);
+        assert_eq!(deleted_line.line, 2);
+        assert_eq!(deleted_line.text, "    let old = 1;");
+
+        let added = AddedAddress::new(0, 0, 1, 1);
+        assert_eq!(added.file(), 0);
+        assert_eq!(FileRow::Added(added).file_index(), 0);
+        let added_line = added.get(file);
+        assert_eq!(added_line.line, 3);
+        assert_eq!(added_line.text, "    let extra = 3;");
+    }
+
+    #[test]
+    #[should_panic(expected = "context row references an existing hunk")]
+    fn context_address_panics_on_out_of_bounds_hunk() {
+        let loaded = loaded_from(sample_patch());
+        let _ = ContextAddress::new(0, 1, 0, 0).get(&loaded.patch().files[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "deleted row references an existing block")]
+    fn deleted_address_panics_on_out_of_bounds_block() {
+        let loaded = loaded_from(sample_patch());
+        let _ = DeletedAddress::new(0, 0, 3, 0).get(&loaded.patch().files[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "added row references an existing line")]
+    fn added_address_panics_on_out_of_bounds_line() {
+        let loaded = loaded_from(sample_patch());
+        let _ = AddedAddress::new(0, 0, 1, 2).get(&loaded.patch().files[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "ContextAddress is only constructed for Context blocks")]
+    fn context_address_panics_on_changed_block() {
+        let loaded = loaded_from(sample_patch());
+        let _ = ContextAddress::new(0, 0, 1, 0).get(&loaded.patch().files[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "DeletedAddress is only constructed for Changed blocks")]
+    fn deleted_address_panics_on_context_block() {
+        let loaded = loaded_from(sample_patch());
+        let _ = DeletedAddress::new(0, 0, 0, 0).get(&loaded.patch().files[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "AddedAddress is only constructed for Changed blocks")]
+    fn added_address_panics_on_context_block() {
+        let loaded = loaded_from(sample_patch());
+        let _ = AddedAddress::new(0, 0, 0, 0).get(&loaded.patch().files[0]);
     }
 }
