@@ -25,31 +25,59 @@ extension Spoken {
     }
 }
 
+enum ListingRetryKind: Equatable {
+    case projects
+    case worktrees(ProjectTag)
+
+    func spoken(on machine: String) -> Spoken {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        switch self {
+        case .projects:
+            return .retryingProjects(on: machine)
+        case .worktrees(let project):
+            return .retryingWorktrees(in: project.name)
+        }
+    }
+
+    func target(on machine: String, previousError: String) -> ListingRetryTarget {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        switch self {
+        case .projects:
+            return .projects(machine: machine)
+        case .worktrees(let project):
+            return .worktrees(
+                ProjectSeat(machine: machine, project: project.id),
+                previousError: previousError)
+        }
+    }
+}
+
 enum ListingRetryTarget: Equatable {
     case projects(machine: String)
-    case worktrees(ProjectSeat)
+    case worktrees(ProjectSeat, previousError: String)
 }
 
 enum ListingRetryOutcome {
     static func resolve(
         in model: Model?,
         target: ListingRetryTarget,
-        previousError: String,
-        cancelled: Bool
+        refresh: HostRefreshOutcome
     ) -> Spoken? {
         switch target {
         case .projects(let machine):
-            return resolveProjects(in: model, machine: machine, cancelled: cancelled)
-        case .worktrees(let seat):
+            precondition(!machine.isEmpty, "machine name must not be empty")
+            return resolveProjects(in: model, machine: machine, refresh: refresh)
+        case .worktrees(let seat, let previousError):
+            precondition(!seat.machine.isEmpty, "machine name must not be empty")
             return resolveWorktrees(
-                in: model, seat: seat, previousError: previousError, cancelled: cancelled)
+                in: model, seat: seat, previousError: previousError, refresh: refresh)
         }
     }
 
     private static func resolveProjects(
         in model: Model?,
         machine: String,
-        cancelled: Bool
+        refresh: HostRefreshOutcome
     ) -> Spoken? {
         guard let updated = model?.machines.first(where: { $0.name == machine }) else {
             return nil
@@ -58,7 +86,8 @@ enum ListingRetryOutcome {
         case .kept:
             return .loadedProjects(on: machine)
         case .unkept(let remaining):
-            return cancelled ? nil : .error(remaining)
+            guard refresh == .settled, updated.reached.isReached else { return nil }
+            return .error(remaining)
         case .untold:
             return nil
         }
@@ -68,7 +97,7 @@ enum ListingRetryOutcome {
         in model: Model?,
         seat: ProjectSeat,
         previousError: String,
-        cancelled: Bool
+        refresh: HostRefreshOutcome
     ) -> Spoken? {
         guard let updated = model?.machines.first(where: { $0.name == seat.machine }),
             case .kept(let projects) = updated.held,
@@ -79,7 +108,7 @@ enum ListingRetryOutcome {
         guard let remaining = project.holds.unlisted else {
             return .loadedWorktrees(in: project.tag.name)
         }
-        guard !cancelled, remaining == previousError else {
+        guard refresh == .settled, updated.reached.isReached, remaining == previousError else {
             return nil
         }
         return .error(remaining)
@@ -89,24 +118,11 @@ enum ListingRetryOutcome {
 struct ListingRetryNotice: View {
     let why: String
     let machine: Machine
-    let spoken: Spoken
-    let projectSeat: ProjectSeat?
+    let kind: ListingRetryKind
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
     @State private var retrying = false
     @State private var sensory = SensoryCue()
-
-    init(
-        why: String,
-        machine: Machine,
-        spoken: Spoken,
-        projectSeat: ProjectSeat? = nil
-    ) {
-        self.why = why
-        self.machine = machine
-        self.spoken = spoken
-        self.projectSeat = projectSeat
-    }
 
     var body: some View {
         ErrorNotice(
@@ -123,18 +139,15 @@ struct ListingRetryNotice: View {
         .sensoryCue(sensory)
         .task(id: retrying) {
             guard retrying else { return }
-            let previousError = why
-            let target =
-                projectSeat.map(ListingRetryTarget.worktrees)
-                ?? .projects(machine: machine.name)
-            let pending = announcements.post(spoken, settles: AnnouncementBus.busySettle)
-            await luned.refreshHost(via: machine.at.via)
+            let target = kind.target(on: machine.name, previousError: why)
+            let pending = announcements.post(
+                kind.spoken(on: machine.name), settles: AnnouncementBus.busySettle)
+            let refresh = await luned.refreshHost(via: machine.at.via)
             announcements.cancel(pending)
             if let outcome = ListingRetryOutcome.resolve(
                 in: luned.model,
                 target: target,
-                previousError: previousError,
-                cancelled: Task.isCancelled
+                refresh: refresh
             ) {
                 announcements.post(outcome)
             }

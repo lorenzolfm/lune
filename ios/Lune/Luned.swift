@@ -137,11 +137,16 @@ final class Luned: OvernightQueueFetching {
         _ = renewed(host)
     }
 
-    func refreshHost(via host: String, timeout: Duration = Luned.refreshTimeout) async {
+    @discardableResult
+    func refreshHost(
+        via host: String, timeout: Duration = Luned.refreshTimeout
+    ) async -> HostRefreshOutcome {
         guard !Task.isCancelled, let reach = renewed(host), case .watching = reach.wire
-        else { return }
+        else { return .aborted }
+        let watchGeneration = watches
         await hostRefreshGates.wait(for: reach.id, timeout: timeout)
         await waitForGather()
+        return !Task.isCancelled && watching && watches == watchGeneration ? .settled : .aborted
     }
 
     private func renewed(_ host: String) -> Reach? {

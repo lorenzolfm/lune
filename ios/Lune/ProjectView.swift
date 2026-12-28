@@ -41,9 +41,7 @@ struct ProjectView: View {
                 if let machine, let why = project.holds.unlisted {
                     Section {
                         ListingRetryNotice(
-                            why: why, machine: machine,
-                            spoken: .retryingWorktrees(in: project.tag.name),
-                            projectSeat: seat)
+                            why: why, machine: machine, kind: .worktrees(project.tag))
                     }
                 }
                 if let orchestrator = project.orchestrator {

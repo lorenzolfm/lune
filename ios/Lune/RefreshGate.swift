@@ -1,3 +1,8 @@
+nonisolated enum HostRefreshOutcome: Equatable, Sendable {
+    case settled
+    case aborted
+}
+
 final class RefreshGate {
     private struct Pending {
         let token: UInt64

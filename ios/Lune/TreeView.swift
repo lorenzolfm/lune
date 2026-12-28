@@ -91,8 +91,7 @@ private struct MachineSection: View {
                     }
                 }
             case .unkept(let why):
-                ListingRetryNotice(
-                    why: why, machine: machine, spoken: .retryingProjects(on: machine.name))
+                ListingRetryNotice(why: why, machine: machine, kind: .projects)
             case .untold:
                 if machine.reached.isReached {
                     ContentUnavailableView(

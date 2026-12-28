@@ -36,14 +36,18 @@ struct HostRefreshTests {
             let reissue = refreshing(luned, via: "mac")
             await waitUntil { observers.value.count == 2 }
             observers.value[1].changed(telling: FakeTelling(id: 1))
-            #expect(await reissue.value < Self.stalled)
+            let reissueResult = await reissue.value
+            #expect(reissueResult.elapsed < Self.stalled)
+            #expect(reissueResult.outcome == .settled)
             #expect(luned.reaches.first?.reached == .reached)
             #expect(luned.isMachineReached("mac"))
 
             let lost = refreshing(luned, via: "mac")
             await waitUntil { observers.value.count == 3 }
             observers.value[2].lost(why: Explained("offline"))
-            #expect(await lost.value < Self.stalled)
+            let lostResult = await lost.value
+            #expect(lostResult.elapsed < Self.stalled)
+            #expect(lostResult.outcome == .settled)
             #expect(luned.reaches.first?.reached.isReached == false)
             #expect(!luned.isMachineReached("mac"))
 
@@ -51,7 +55,9 @@ struct HostRefreshTests {
             await waitUntil { observers.value.count == 4 }
             #expect(luned.reaches.first?.reached == .reaching)
             observers.value[3].changed(telling: FakeTelling(id: 1))
-            #expect(await restart.value < Self.stalled)
+            let restartResult = await restart.value
+            #expect(restartResult.elapsed < Self.stalled)
+            #expect(restartResult.outcome == .settled)
             #expect(luned.reaches.first?.reached == .reached)
             #expect(luned.isMachineReached("mac"))
         }
@@ -60,30 +66,47 @@ struct HostRefreshTests {
     @Test func refreshHostSettlesOnTimeoutRemoveAndUnwatch() async throws {
         try await withObservedLuned(host: "mac") { luned, observers in
             let timeout: Duration = .milliseconds(30)
-            let waited = await ContinuousClock().measure {
-                await luned.refreshHost(via: "mac", timeout: timeout)
-            }
+            let start = ContinuousClock.now
+            let timedOutOutcome = await luned.refreshHost(via: "mac", timeout: timeout)
+            let waited = ContinuousClock.now - start
             #expect(waited >= timeout)
+            #expect(timedOutOutcome == .settled)
 
             let removing = refreshing(luned, via: "mac")
             await Task.yield()
             luned.remove("mac")
-            #expect(await removing.value < Self.stalled)
+            #expect(await removing.value.elapsed < Self.stalled)
 
             try luned.add("linux")
             await waitUntil { observers.value.count == 2 }
             let unwatching = refreshing(luned, via: "linux")
             await Task.yield()
             luned.unwatch()
-            #expect(await unwatching.value < Self.stalled)
+            let unwatchResult = await unwatching.value
+            #expect(unwatchResult.elapsed < Self.stalled)
+            #expect(unwatchResult.outcome == .aborted)
+            #expect(await luned.refreshHost(via: "linux", timeout: timeout) == .aborted)
         }
     }
 
-    private func refreshing(_ luned: Luned, via host: String) -> Task<Duration, Never> {
+    @Test func refreshHostReportsAbortedWhenTaskCancels() async throws {
+        try await withObservedLuned(host: "mac") { luned, _ in
+            let cancelled = refreshing(luned, via: "mac")
+            await Task.yield()
+            cancelled.cancel()
+            let result = await cancelled.value
+            #expect(result.elapsed < Self.stalled)
+            #expect(result.outcome == .aborted)
+        }
+    }
+
+    private func refreshing(
+        _ luned: Luned, via host: String
+    ) -> Task<(elapsed: Duration, outcome: HostRefreshOutcome), Never> {
         Task {
-            await ContinuousClock().measure {
-                await luned.refreshHost(via: host, timeout: Self.stalled)
-            }
+            let start = ContinuousClock.now
+            let outcome = await luned.refreshHost(via: host, timeout: Self.stalled)
+            return (ContinuousClock.now - start, outcome)
         }
     }
 

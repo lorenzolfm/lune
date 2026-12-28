@@ -11,25 +11,36 @@ struct ListingAndProjectAnnouncementTests {
         #expect(Spoken.loadedWorktrees(in: "lune") == Spoken("Loaded worktrees in lune"))
     }
 
-    @Test func projectListRetryResolvesRecoveryEvenWhenTaskCancels() {
+    @Test func listingRetryKindDerivesMatchingProgressCopyAndTarget() {
+        let project = sampleProjectTag(id: 7, name: "lune")
+
+        #expect(ListingRetryKind.projects.spoken(on: "mac") == .retryingProjects(on: "mac"))
+        #expect(
+            ListingRetryKind.projects.target(on: "mac", previousError: "ignored")
+                == .projects(machine: "mac"))
+        #expect(
+            ListingRetryKind.worktrees(project).spoken(on: "mac")
+                == .retryingWorktrees(in: "lune"))
+        #expect(
+            ListingRetryKind.worktrees(project).target(on: "mac", previousError: "git failed")
+                == .worktrees(ProjectSeat(machine: "mac", project: 7), previousError: "git failed"))
+    }
+
+    @Test func projectListRetryResolvesRecoveryEvenWhenRefreshAborts() {
         let target = ListingRetryTarget.projects(machine: "mac")
         let recovered = makeModel([
             makeMachine("mac", held: .kept(projects: []))
         ])
 
         #expect(
-            ListingRetryOutcome.resolve(
-                in: recovered, target: target, previousError: "connection refused",
-                cancelled: false)
+            ListingRetryOutcome.resolve(in: recovered, target: target, refresh: .settled)
                 == Spoken.loadedProjects(on: "mac"))
         #expect(
-            ListingRetryOutcome.resolve(
-                in: recovered, target: target, previousError: "connection refused",
-                cancelled: true)
+            ListingRetryOutcome.resolve(in: recovered, target: target, refresh: .aborted)
                 == Spoken.loadedProjects(on: "mac"))
     }
 
-    @Test func projectListRetryResolvesFailuresAndSilentCancel() {
+    @Test func projectListRetryResolvesReachedFailuresAndSuppressesOfflineOrAborted() {
         let target = ListingRetryTarget.projects(machine: "mac")
         let sameFailure = makeModel([
             makeMachine("mac", held: .unkept(why: "connection refused"))
@@ -43,45 +54,37 @@ struct ListingAndProjectAnnouncementTests {
                 reached: .unreached(why: Explained("offline"), since: nil),
                 held: .unkept(why: "connection refused"))
         ])
+        let reachingFailure = makeModel([
+            makeMachine(
+                "mac",
+                reached: .reaching,
+                held: .unkept(why: "connection refused"))
+        ])
         let untold = makeModel([
             makeMachine("mac", held: .untold)
         ])
 
         #expect(
-            ListingRetryOutcome.resolve(
-                in: sameFailure, target: target, previousError: "connection refused",
-                cancelled: false)
+            ListingRetryOutcome.resolve(in: sameFailure, target: target, refresh: .settled)
                 == Spoken.error("connection refused"))
         #expect(
-            ListingRetryOutcome.resolve(
-                in: changedFailure, target: target, previousError: "connection refused",
-                cancelled: false)
+            ListingRetryOutcome.resolve(in: changedFailure, target: target, refresh: .settled)
                 == Spoken.error("timed out"))
         #expect(
-            ListingRetryOutcome.resolve(
-                in: offlineFailure, target: target, previousError: "connection refused",
-                cancelled: false)
-                == Spoken.error("connection refused"))
-        #expect(
-            ListingRetryOutcome.resolve(
-                in: sameFailure, target: target, previousError: "connection refused",
-                cancelled: true)
+            ListingRetryOutcome.resolve(in: offlineFailure, target: target, refresh: .settled)
                 == nil)
         #expect(
-            ListingRetryOutcome.resolve(
-                in: untold, target: target, previousError: "connection refused",
-                cancelled: false)
+            ListingRetryOutcome.resolve(in: reachingFailure, target: target, refresh: .settled)
                 == nil)
         #expect(
-            ListingRetryOutcome.resolve(
-                in: nil, target: target, previousError: "connection refused",
-                cancelled: false)
-                == nil)
+            ListingRetryOutcome.resolve(in: sameFailure, target: target, refresh: .aborted) == nil)
+        #expect(ListingRetryOutcome.resolve(in: untold, target: target, refresh: .settled) == nil)
+        #expect(ListingRetryOutcome.resolve(in: nil, target: target, refresh: .settled) == nil)
     }
 
-    @Test func worktreeRetryResolvesRecoveryEvenWhenTaskCancels() {
+    @Test func worktreeRetryResolvesRecoveryEvenWhenRefreshAborts() {
         let seat = ProjectSeat(machine: "mac", project: 7)
-        let target = ListingRetryTarget.worktrees(seat)
+        let target = ListingRetryTarget.worktrees(seat, previousError: "git failed")
         let recovered = makeModel([
             makeMachine(
                 "mac",
@@ -91,55 +94,42 @@ struct ListingAndProjectAnnouncementTests {
         ])
 
         #expect(
-            ListingRetryOutcome.resolve(
-                in: recovered, target: target, previousError: "git failed", cancelled: false)
+            ListingRetryOutcome.resolve(in: recovered, target: target, refresh: .settled)
                 == Spoken.loadedWorktrees(in: "lune"))
         #expect(
-            ListingRetryOutcome.resolve(
-                in: recovered, target: target, previousError: "git failed", cancelled: true)
+            ListingRetryOutcome.resolve(in: recovered, target: target, refresh: .aborted)
                 == Spoken.loadedWorktrees(in: "lune"))
     }
 
-    @Test func worktreeRetryDeduplicatesChangedFailuresAndCancelsSilently() {
+    @Test func worktreeRetryDeduplicatesChangedFailuresAndSuppressesOfflineOrAborted() {
         let seat = ProjectSeat(machine: "mac", project: 7)
-        let target = ListingRetryTarget.worktrees(seat)
-        let sameFailure = makeModel([
-            makeMachine(
-                "mac",
-                held: .kept(projects: [
-                    makeProject(
-                        id: 7, name: "lune",
-                        holds: .clone(worktrees: [], unopened: .unlisted(why: "git failed")))
-                ]))
-        ])
-        let changedFailure = makeModel([
-            makeMachine(
-                "mac",
-                held: .kept(projects: [
-                    makeProject(
-                        id: 7, name: "lune",
-                        holds: .clone(worktrees: [], unopened: .unlisted(why: "permission denied")))
-                ]))
-        ])
+        let target = ListingRetryTarget.worktrees(seat, previousError: "git failed")
+        let sameFailure = makeWorktreeFailureModel(why: "git failed")
+        let offlineFailure = makeWorktreeFailureModel(
+            reached: .unreached(why: Explained("offline"), since: nil),
+            why: "git failed")
+        let reachingFailure = makeWorktreeFailureModel(reached: .reaching, why: "git failed")
+        let changedFailure = makeWorktreeFailureModel(why: "permission denied")
         let missingProject = makeModel([
             makeMachine("mac", held: .kept(projects: []))
         ])
 
         #expect(
-            ListingRetryOutcome.resolve(
-                in: sameFailure, target: target, previousError: "git failed", cancelled: false)
+            ListingRetryOutcome.resolve(in: sameFailure, target: target, refresh: .settled)
                 == Spoken.error("git failed"))
         #expect(
-            ListingRetryOutcome.resolve(
-                in: changedFailure, target: target, previousError: "git failed", cancelled: false)
+            ListingRetryOutcome.resolve(in: offlineFailure, target: target, refresh: .settled)
                 == nil)
         #expect(
-            ListingRetryOutcome.resolve(
-                in: sameFailure, target: target, previousError: "git failed", cancelled: true)
+            ListingRetryOutcome.resolve(in: reachingFailure, target: target, refresh: .settled)
                 == nil)
         #expect(
-            ListingRetryOutcome.resolve(
-                in: missingProject, target: target, previousError: "git failed", cancelled: false)
+            ListingRetryOutcome.resolve(in: changedFailure, target: target, refresh: .settled)
+                == nil)
+        #expect(
+            ListingRetryOutcome.resolve(in: sameFailure, target: target, refresh: .aborted) == nil)
+        #expect(
+            ListingRetryOutcome.resolve(in: missingProject, target: target, refresh: .settled)
                 == nil)
     }
 
@@ -171,7 +161,7 @@ struct ListingAndProjectAnnouncementTests {
         var delivered: [Spoken] = []
         let bus = AnnouncementBus(deliver: { delivered.append($0) })
         let seat = ProjectSeat(machine: "mac", project: 7)
-        let target = ListingRetryTarget.worktrees(seat)
+        let target = ListingRetryTarget.worktrees(seat, previousError: "git failed")
         let failingModel = makeModel([
             makeMachine(
                 "mac",
@@ -183,14 +173,12 @@ struct ListingAndProjectAnnouncementTests {
         ])
 
         let first = try #require(
-            ListingRetryOutcome.resolve(
-                in: failingModel, target: target, previousError: "git failed", cancelled: false))
+            ListingRetryOutcome.resolve(in: failingModel, target: target, refresh: .settled))
         bus.post(first)
         let firstCue = bus.cue
 
         let second = try #require(
-            ListingRetryOutcome.resolve(
-                in: failingModel, target: target, previousError: "git failed", cancelled: false))
+            ListingRetryOutcome.resolve(in: failingModel, target: target, refresh: .settled))
         bus.post(second)
         let secondCue = bus.cue
 
@@ -204,6 +192,22 @@ struct ListingAndProjectAnnouncementTests {
 
     private func makeModel(_ machines: [Machine]) -> Model {
         Model(machines: machines, inbox: [], flows: [], needs: [], subscriptions: [])
+    }
+
+    private func makeWorktreeFailureModel(
+        reached: Reached = .reached,
+        why: String
+    ) -> Model {
+        makeModel([
+            makeMachine(
+                "mac",
+                reached: reached,
+                held: .kept(projects: [
+                    makeProject(
+                        id: 7, name: "lune",
+                        holds: .clone(worktrees: [], unopened: .unlisted(why: why)))
+                ]))
+        ])
     }
 
     private func makeMachine(
