@@ -2871,21 +2871,55 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
     Said::new(body).expect("a CI fix is asked for in words")
 }
 
+#[derive(Clone, Copy)]
+enum PrMergeKind<'a> {
+    Single,
+    Batch { riders: &'a [StackedMember] },
+}
+
+impl<'a> PrMergeKind<'a> {
+    fn batch(riders: &'a [StackedMember]) -> Self {
+        assert!(!riders.is_empty(), "a batch merge has at least one rider");
+        assert!(
+            riders.len() < LAND_BATCH_MAX,
+            "a batch merge stays within LAND_BATCH_MAX"
+        );
+        Self::Batch { riders }
+    }
+
+    const fn metric_label(self) -> &'static str {
+        match self {
+            Self::Single => "flows::merge_pr",
+            Self::Batch { .. } => "flows::merge_batch",
+        }
+    }
+
+    fn finish_merged(self, dir: &Dir, page: &PullPage) {
+        match self {
+            Self::Single => {
+                github::client().invalidate_pull(page);
+                if let Some(repo) = github::local_repository(dir) {
+                    github::client().invalidate_repo(&repo);
+                }
+            }
+            Self::Batch { riders } => close_batch_riders(dir, page, riders),
+        }
+    }
+}
+
 fn run_pr_merge_checked(
     dir: &Dir,
     page: &PullPage,
     merge_method: MergeMethod,
     expected_head: &GitOid,
-    extra_args: &[String],
-    metric_label: &'static str,
+    kind: PrMergeKind<'_>,
     check_arrived: bool,
     still_current: impl Fn() -> bool,
-    on_merged: impl FnOnce(),
 ) -> Result<MergeOutcome, RateLimitHit> {
     if check_arrived {
         match github::confirm_merge(page, expected_head) {
             Ok(github::MergeConfirmation::Merged) => {
-                on_merged();
+                kind.finish_merged(dir, page);
                 return Ok(MergeOutcome::Merged);
             }
             Ok(github::MergeConfirmation::Pending | github::MergeConfirmation::NotMerged) => {}
@@ -2897,26 +2931,28 @@ fn run_pr_merge_checked(
         return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
     }
     let mut gh = Command::new("gh");
-    let mut args = Vec::with_capacity(6 + extra_args.len());
-    args.extend_from_slice(&[
+    gh.args([
         "pr",
         "merge",
         merge_method.gh_flag(),
         "--match-head-commit",
         expected_head.as_str(),
     ]);
-    args.extend(extra_args.iter().map(String::as_str));
-    args.push(page.url());
-    git::local(gh.args(args).current_dir(dir));
+    if let (PrMergeKind::Batch { riders }, MergeMethod::Squash) = (kind, merge_method) {
+        let (subject, body) = batch_squash_subject_and_body(page, riders);
+        gh.args(["--subject", &subject, "--body", &body]);
+    }
+    gh.arg(page.url());
+    git::local(gh.current_dir(dir));
     match github::client().run_gh(
         Resource::GraphQl,
-        metric_label,
+        kind.metric_label(),
         &mut gh,
         "gh pr merge",
         MERGE_LIMIT,
     ) {
         Ok(_) => {
-            on_merged();
+            kind.finish_merged(dir, page);
             Ok(MergeOutcome::Merged)
         }
         Err(GitHubError::RateLimited(hit)) => Err(hit),
@@ -2943,16 +2979,9 @@ pub fn merge_pr_checked(
         page,
         merge_method,
         expected_head,
-        &[],
-        "flows::merge_pr",
+        PrMergeKind::Single,
         check_arrived,
         still_current,
-        || {
-            github::client().invalidate_pull(page);
-            if let Some(repo) = github::local_repository(dir) {
-                github::client().invalidate_repo(&repo);
-            }
-        },
     )
 }
 
@@ -3374,27 +3403,14 @@ pub fn merge_batch_checked(
     check_arrived: bool,
     still_current: impl Fn() -> bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
-    assert!(!riders.is_empty(), "a batch merge has at least one rider");
-    assert!(
-        riders.len() < LAND_BATCH_MAX,
-        "a batch merge stays within LAND_BATCH_MAX"
-    );
-    let extra_args = if merge_method == MergeMethod::Squash {
-        let (subject, body) = batch_squash_subject_and_body(leader_pr, riders);
-        vec!["--subject".to_owned(), subject, "--body".to_owned(), body]
-    } else {
-        Vec::new()
-    };
     run_pr_merge_checked(
         dir,
         leader_pr,
         merge_method,
         expected_head,
-        &extra_args,
-        "flows::merge_batch",
+        PrMergeKind::batch(riders),
         check_arrived,
         still_current,
-        || close_batch_riders(dir, leader_pr, riders),
     )
 }
 
@@ -7691,6 +7707,10 @@ mod tests {
             assert_eq!(arrived, MergeOutcome::Merged);
             let log = std::fs::read_to_string(log_path).unwrap();
             assert!(
+                log.contains("pr view --json"),
+                "confirmed single PR merge must query pr view:\n{log}"
+            );
+            assert!(
                 !log.contains("pr merge"),
                 "confirmed single PR merge must skip gh pr merge:\n{log}"
             );
@@ -7740,6 +7760,7 @@ mod tests {
                 "non-squash batch merge must close riders:\n{log}"
             );
 
+            std::fs::write(log_path, "").unwrap();
             std::fs::write(mode_path, "race\n").unwrap();
             let race =
                 merge_pr_checked(&dir, &pr1, MergeMethod::Squash, &head, false, || true).unwrap();
@@ -7755,6 +7776,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(batch_race, MergeOutcome::BaseUpdatedRace);
+            let log = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                log.contains("--subject Land batch: #1, #2"),
+                "squash batch merge must pass batch squash subject:\n{log}"
+            );
+            assert!(
+                !log.contains("pr close"),
+                "raced batch merge must not close riders:\n{log}"
+            );
 
             std::fs::write(mode_path, "rate_limit\n").unwrap();
             let limited = merge_pr_checked(&dir, &pr1, MergeMethod::Squash, &head, false, || true);
