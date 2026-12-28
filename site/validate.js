@@ -29,7 +29,16 @@ const SECTION_HEIGHT = 3000;
 const SCROLL_STEP = 60;
 const MIN_TEXT_CONTRAST = 4.5;
 const MIN_NON_TEXT_CONTRAST = 3;
-const SCENE_FILLS = ["#fbeecb", "#ffc45e", "#8fb9bf", "#20283b", "#081c2d"];
+const SCENE_FILLS = ["#000000", "#ffffff", "#fbeecb", "#ffc45e", "#8fb9bf", "#20283b", "#081c2d", "#04101e", "#030d18"];
+const SCRIM_SELECTORS = [
+  ".hero .copy",
+  ".issue .copy",
+  ".issue .typed",
+  ".window .copy",
+  ".flow .stage>h2",
+  ".flow #steps",
+  ".morning .copy"
+];
 const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title", "noscript"]);
 const VOID_TAGS = new Set([
   "area",
@@ -253,9 +262,12 @@ function isHiddenFromReaders(element) {
 const SIMPLE_SELECTOR = /\*|::?[\w-]+(?:\([^)]*\))?|[#.]?[a-zA-Z][\w-]*|\[[\w-]+\]/g;
 
 function matchesCompound(element, compound, state, pseudo = "") {
+  assert(compound && compound !== ">", "invalid selector compound in site validator: " + compound);
   const parts = compound.match(SIMPLE_SELECTOR) ?? [];
   assert.equal(parts.join(""), compound, "unsupported selector in site validator: " + compound);
-  const pseudoElement = parts.find((part) => part.startsWith("::"));
+  const pseudoElements = parts.filter((part) => part.startsWith("::"));
+  assert(pseudoElements.length <= 1, "multiple pseudo-elements in selector: " + compound);
+  const pseudoElement = pseudoElements[0];
   if (pseudo === "") {
     if (pseudoElement) return false;
   } else if (pseudoElement !== "::" + pseudo) {
@@ -274,30 +286,36 @@ function matchesCompound(element, compound, state, pseudo = "") {
   });
 }
 
+function matchesTokens(element, tokens, index) {
+  if (index < 0) return true;
+  if (!element) return false;
+  const direct = tokens[index] === ">";
+  const targetIndex = direct ? index - 1 : index;
+  assert(targetIndex >= 0, "dangling combinator in site validator selector");
+  const target = tokens[targetIndex];
+  if (direct) {
+    return matchesCompound(element, target, "") && matchesTokens(element.parentElement, tokens, targetIndex - 1);
+  }
+  for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+    if (matchesCompound(ancestor, target, "") && matchesTokens(ancestor.parentElement, tokens, targetIndex - 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function matchesSelector(element, selector, state, pseudo = "") {
   const tokens = selector.replace(/\s*>\s*/g, " > ").trim().split(/\s+/);
-  if (!matchesCompound(element, tokens.pop(), state, pseudo)) return false;
-  let ancestor = element.parentElement;
-  while (tokens.length > 0) {
-    const direct = tokens.at(-1) === ">";
-    if (direct) tokens.pop();
-    const target = tokens.pop();
-    if (direct) {
-      if (!ancestor || !matchesCompound(ancestor, target, "")) return false;
-    } else {
-      while (ancestor && !matchesCompound(ancestor, target, "")) ancestor = ancestor.parentElement;
-      if (!ancestor) return false;
-    }
-    ancestor = ancestor.parentElement;
-  }
-  return true;
+  assert(tokens.length > 0 && tokens[0] !== ">" && tokens.at(-1) !== ">", "malformed selector in site validator: " + selector);
+  if (!matchesCompound(element, tokens.at(-1), state, pseudo)) return false;
+  return matchesTokens(element.parentElement, tokens, tokens.length - 2);
 }
 
 function specificity(selector) {
   const weights = [0, 0, 0];
   for (const part of selector.replace(/:not\(([^)]*)\)/g, "$1").match(SIMPLE_SELECTOR) ?? []) {
     if (part === "*") continue;
-    weights[part.startsWith("#") ? 0 : /^[.:[]/.test(part) ? 1 : 2] += 1;
+    weights[part.startsWith("#") ? 0 : !part.startsWith("::") && /^[.:[]/.test(part) ? 1 : 2] += 1;
   }
   return weights[0] * 10000 + weights[1] * 100 + weights[2];
 }
@@ -477,9 +495,9 @@ function contrastRatio(first, second) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-function mediaApplies(ancestors, viewport) {
+function mediaApplies(ancestors, viewport, { forcedColors = false } = {}) {
   return ancestors.every((ancestor) => ancestor.replace(/^@media ?/, "").split(" and ").every((feature) => {
-    if (/^\(forced-colors:\s*active\)$/.test(feature)) return false;
+    if (/^\(forced-colors:\s*active\)$/.test(feature)) return forcedColors;
     const query = /^\((min|max)-(width|height): ?(\d+)px\)$/.exec(feature);
     assert(query, "unsupported at-rule in site validator: " + ancestor);
     const [, bound, axis, limit] = query;
@@ -495,11 +513,11 @@ function screenMatches(query, viewport, reducedMotion) {
   }));
 }
 
-function createCascade(blocks, viewport, state) {
+function createCascade(blocks, viewport, state, options = {}) {
   const rules = [];
   const tokens = new Map();
   for (const { prelude, ancestors, declarations } of blocks) {
-    if (prelude.startsWith("@") || !mediaApplies(ancestors, viewport)) continue;
+    if (prelude.startsWith("@") || !mediaApplies(ancestors, viewport, options)) continue;
     for (const selector of prelude.split(",").map((part) => part.trim())) {
       rules.push({ selector, weight: specificity(selector), declarations });
     }
@@ -544,9 +562,16 @@ function backdropLayer(read, node) {
   if (value !== null && value !== "none") return parseCssColor(value);
   if (node.tagName === "HEADER") {
     const content = read(node, ["content"], "before");
+    const display = read(node, ["display"], "before");
+    const visibility = read(node, ["visibility"], "before");
     const opacity = Number(read(node, ["opacity"], "before") ?? 1);
     const beforeBg = read(node, ["background", "background-color"], "before");
-    if (content !== null && opacity > 0 && beforeBg !== null && beforeBg !== "none") {
+    if (
+      content !== null && content !== "none" && content !== "normal" &&
+      display !== "none" && visibility !== "hidden" &&
+      Number.isFinite(opacity) && opacity > 0 &&
+      beforeBg !== null && beforeBg !== "none"
+    ) {
       const color = parseCssColor(beforeBg);
       return { ...color, a: color.a * opacity };
     }
@@ -614,6 +639,7 @@ function validateContrast(blocks, elements) {
   const readable = elements.filter((element) => element.ownText.trim() && !isHiddenFromReaders(element) &&
     hasAncestor(element, elements.find((candidate) => candidate.tagName === "BODY")) && element.tagName !== "SCRIPT");
   const controls = elements.filter((element) => ["A", "BUTTON"].includes(element.tagName));
+  const header = elements.find((element) => element.tagName === "HEADER");
   const root = elements.find((element) => element.tagName === "HTML");
   const modes = [
     { live: false, lightsky: false, label: "static" },
@@ -665,6 +691,12 @@ function validateContrast(blocks, elements) {
               assertContrast(outlineColor, surface, MIN_NON_TEXT_CONTRAST,
                 "focus outline on \"" + control.textContent.trim() + "\" over " + label + " at " + viewport.width + "px " + mode.label);
             }
+            assertSurfaceContrast(
+              outlineColor,
+              surfaceColors(focusRead, header, { live: mode.live }),
+              MIN_NON_TEXT_CONTRAST,
+              "focus outline on \"" + control.textContent.trim() + "\" over header at " + viewport.width + "px " + mode.label
+            );
             const offsetMatch = /^(\d+(?:\.\d+)?)px$/.exec(focusRead(control, ["outline-offset"]) ?? "");
             const offset = offsetMatch ? Number(offsetMatch[1]) : 0;
             assert(offset > 0, "expected positive outline-offset on: " + control.textContent.trim());
@@ -693,6 +725,44 @@ function validateContrast(blocks, elements) {
               "focus outline on \"" + control.textContent.trim() + "\" at " + viewport.width + "px " + mode.label
             );
           }
+        }
+      }
+    }
+  } finally {
+    root.classList.remove("live", "lightsky");
+  }
+}
+
+function validateForcedColors(blocks, document) {
+  const root = document.documentElement;
+  const header = document.querySelector("header");
+  assert(header, "missing header element for forced-colors check");
+  const plates = SCRIM_SELECTORS.flatMap((selector) => {
+    const matched = document.querySelectorAll(selector);
+    assert(matched.length > 0, "missing scrim plate for forced-colors check: " + selector);
+    return matched.map((element) => [selector, element]);
+  });
+  const modes = [
+    { live: false, lightsky: false, label: "static" },
+    { live: true, lightsky: false, label: "live night" },
+    { live: true, lightsky: true, label: "live lightsky" }
+  ];
+  try {
+    for (const viewport of ALL_VIEWPORTS) {
+      const read = createCascade(blocks, viewport, "", { forcedColors: true });
+      for (const mode of modes) {
+        root.classList.toggle("live", mode.live);
+        root.classList.toggle("lightsky", mode.lightsky);
+        const where = viewport.width + "x" + viewport.height + " " + mode.label;
+        assert.equal(read(header, ["background", "background-color"], "before"), "Canvas",
+          "header::before must resolve to Canvas under forced-colors at " + where);
+        assert.equal(read(header, ["border-bottom"], "before"), "1px solid CanvasText",
+          "header::before must have a CanvasText bottom border under forced-colors at " + where);
+        for (const [selector, element] of plates) {
+          assert.equal(read(element, ["background", "background-color"]), "Canvas",
+            selector + " must resolve to Canvas under forced-colors at " + where);
+          assert.equal(read(element, ["border"]), "1px solid CanvasText",
+            selector + " must have a CanvasText border under forced-colors at " + where);
         }
       }
     }
@@ -737,6 +807,9 @@ function validateReflow(blocks, document) {
     assert(code, "copy button missing sibling code element: " + button.getAttribute("data-copy"));
     return code;
   });
+  const typedCommand = document.querySelector(".issue .typed");
+  assert(typedCommand, "missing .issue .typed element");
+  const wrappingText = [...installCodes, typedCommand];
 
   try {
     for (const viewport of ALL_VIEWPORTS) {
@@ -755,16 +828,19 @@ function validateReflow(blocks, document) {
           assert.equal(headerDisplay, "grid", "header must use grid layout at " + mode);
           assert.notEqual(read(clock, ["display"]), "none", "decorative #clock must show at " + mode);
         }
-        for (const code of installCodes) {
+        for (const code of wrappingText) {
           const tabindex = code.getAttribute("tabindex");
           const focusable = tabindex !== null && /^\s*\+?\d+\s*$/.test(tabindex);
           const whiteSpace = (read(code, ["white-space"]) ?? "normal").trim().split(/\s+/);
           const overflowWrap = read(code, ["overflow-wrap", "word-wrap"]) ?? "normal";
+          const overflowX = read(code, ["overflow-x", "overflow"]) ?? "visible";
           if (!focusable) {
             assert(!whiteSpace.includes("nowrap") && !whiteSpace.includes("pre"),
-              "unfocusable install code must wrap at " + mode + ": " + code.textContent);
+              "unfocusable command text must wrap at " + mode + ": " + code.textContent);
             assert(["anywhere", "break-word"].includes(overflowWrap),
-              "unfocusable install code must allow word breaking at " + mode + ": " + code.textContent);
+              "unfocusable command text must allow word breaking at " + mode + ": " + code.textContent);
+            assert(!["auto", "scroll"].includes(overflowX),
+              "unfocusable command text must not horizontally scroll at " + mode + ": " + code.textContent);
           }
         }
       }
@@ -874,6 +950,7 @@ function validateCss(root, document, elements) {
     .filter((element) => element.getAttribute("rel") === "preload" && element.getAttribute("as") === "font")
     .map((element) => element.getAttribute("href")));
   validateContrast(blocks, elements);
+  validateForcedColors(blocks, document);
   validateStaticVisibility(blocks, elements);
   validateReflow(blocks, document);
   return blocks;
@@ -938,7 +1015,7 @@ function snapshot(elements) {
     element.textContent,
     element.getAttribute("style"),
     [...element.style.written],
-    ["on", "dark", "lightsky", "under"].map((name) => element.classList.contains(name))
+    ["on", "dark", "lightsky"].map((name) => element.classList.contains(name))
   ]);
 }
 
@@ -1069,7 +1146,7 @@ async function validateModeSwitch(source) {
     return app.layoutReads() - before;
   };
   const queueFrameInFullLiveState = () => {
-    const showsEveryClass = () => ["lightsky", "under", "dark"].every((name) => root.classList.contains(name));
+    const showsEveryClass = () => ["lightsky", "dark"].every((name) => root.classList.contains(name));
     let position = 0;
     for (app.scrollTo(position); !showsEveryClass(); app.scrollTo(position)) {
       position += SCROLL_STEP;
@@ -1161,6 +1238,17 @@ function validateScroll(source, viewport, cssBlocks) {
   const headerLinks = header.querySelectorAll("a");
   const read = createCascade(cssBlocks, viewport, "");
   const sceneBases = SCENE_FILLS.map(parseCssColor);
+  const skies = document.querySelectorAll(".sky");
+  assert(skies.length > 0, "expected .sky layers");
+  const skyStops = skies.map((el) => topSurfaceColor(read, el));
+  const daySection = document.querySelector(".day");
+  const installSection = document.querySelector("#install");
+  assert(daySection && installSection, "expected .day and #install sections");
+  const dayTop = daySection.getBoundingClientRect().top;
+  const installTop = installSection.getBoundingClientRect().top;
+  const barHeight = header.offsetHeight;
+  const dayColor = topSurfaceColor(read, daySection);
+  const installColor = topSurfaceColor(read, installSection);
   const clock = document.querySelector("#clock");
   const typed = document.querySelector("#typed");
   const command = parseHtmlDocument(source.html).document.querySelector("#typed").textContent;
@@ -1181,11 +1269,16 @@ function validateScroll(source, viewport, cssBlocks) {
     const [hours, minutes] = clock.textContent.split(":").map(Number);
     times.push((hours < 12 ? hours + 24 : hours) * 60 + minutes);
     assert(times.length < 2 || times.at(-1) >= times.at(-2), "the clock ran backwards while scrolling down");
-    const rawSky = header.style.written.get("--sky");
-    assert(rawSky, "missing --sky on header at " + position + "px");
-    const skyColor = parseCssColor(read.resolve(rawSky));
-    const overScene = rawSky.startsWith("rgb(");
-    const baseColors = overScene ? [skyColor, ...sceneBases] : [skyColor];
+    let skyColor = skyStops[0];
+    for (let index = 1; index < skies.length; index += 1) {
+      const rawOpacity = skies[index].style.opacity;
+      const opacity = rawOpacity === "" ? Number(read(skies[index], ["opacity"]) ?? 1) : Number(rawOpacity);
+      if (opacity > 0) skyColor = compositeOver({ ...skyStops[index], a: opacity }, skyColor);
+    }
+    const landed = position >= installTop - 60;
+    const overDay = !landed && position > dayTop - barHeight;
+    const overScene = !landed && !overDay;
+    const baseColors = landed ? [installColor] : overDay ? [dayColor] : [skyColor, ...sceneBases];
     for (const link of headerLinks) {
       const fg = textColor(read, link);
       assertSurfaceContrast(
