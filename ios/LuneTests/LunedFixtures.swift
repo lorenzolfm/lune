@@ -4,6 +4,25 @@ import Testing
 
 @testable import Lune
 
+extension Model {
+    nonisolated init(
+        machines: [Machine],
+        inbox: [Agent],
+        flows: [FlowEntry],
+        needs: [Need],
+        subscriptions: [Subscription]
+    ) {
+        self.init(
+            machines: machines,
+            inbox: inbox,
+            flows: flows,
+            needs: needs,
+            subscriptions: subscriptions,
+            launchWarnings: []
+        )
+    }
+}
+
 nonisolated func emptyMachine(_ name: String, reached: Reached) -> Machine {
     Machine(
         name: name, at: At(via: name, on: nil), reached: reached,

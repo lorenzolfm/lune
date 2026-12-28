@@ -812,9 +812,41 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
     }
 }
 
+fn snapshot_launch_warnings(path: &Path) -> Option<Vec<luned::api::LaunchWarning>> {
+    luned::tasks::shared().block_on(async {
+        let daemon =
+            tokio::time::timeout(flow::LAUNCH_WARNING_ANSWER.waits(), daemon::running(path))
+                .await
+                .ok()?
+                .ok()?;
+        daemon
+            .snapshot(flow::LAUNCH_WARNING_ANSWER, luned::LocalWatch::Client)
+            .await
+            .ok()
+            .map(|host| host.into_host().launch_warnings)
+    })
+}
+
+fn baseline_launch_warning(path: &Path) -> Option<(u32, u64)> {
+    snapshot_launch_warnings(path)
+        .as_deref()
+        .and_then(flow::baseline_launch_warning)
+}
+
+fn report_new_launch_warnings(path: &Path, baseline: Option<(u32, u64)>) {
+    if let Some(warnings) = snapshot_launch_warnings(path) {
+        let fresh = flow::new_launch_warnings(baseline, &warnings);
+        flow::print_launch_warnings(&fresh);
+    }
+}
+
 fn open_agent_tab(path: &Path, worktree: WorktreeId, opens: Opens, folder: &Path) -> Left {
+    let baseline = baseline_launch_warning(path);
     match worktrees::opened(path, worktree, opens, Opening::Tab) {
-        Ok(()) => Left::Done,
+        Ok(()) => {
+            report_new_launch_warnings(path, baseline);
+            Left::Done
+        }
         Err(why) => Left::Unfinished(format!("no agent started on {}: {why}", folder.display())),
     }
 }
@@ -827,6 +859,7 @@ fn start_ship_flow(
     folder: &Path,
 ) -> Left {
     let label = folder.display();
+    let baseline = baseline_launch_warning(path);
     match flow::start_on(
         path,
         worktree,
@@ -838,7 +871,10 @@ fn start_ship_flow(
         options.effort,
         &options.terms,
     ) {
-        Ok(Some(_)) => Left::Done,
+        Ok(Some(_)) => {
+            report_new_launch_warnings(path, baseline);
+            Left::Done
+        }
         Ok(None) => no_flow(
             folder,
             format!("no flow started on {label}: luned started none and said so"),
@@ -1393,5 +1429,36 @@ mod tests {
             .unwrap();
             assert_eq!(AfterStart::of(&ship), AfterStart::Stay, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn launch_warning_snapshot_is_best_effort_when_daemon_is_absent() {
+        let missing = tempfile::tempdir().expect("tempdir");
+        let baseline = baseline_launch_warning(missing.path());
+        assert_eq!(baseline, None);
+        report_new_launch_warnings(missing.path(), baseline);
+    }
+
+    #[test]
+    fn launch_warning_diff_skips_baseline_invalid_and_duplicate_entries() {
+        let warning = |pid, number, text: &str| luned::api::LaunchWarning {
+            pid,
+            number,
+            text: text.to_owned(),
+        };
+        let baseline = flow::baseline_launch_warning(&[warning(12, 4, "earlier")]);
+        assert_eq!(baseline, Some((12, 4)));
+        let fresh = flow::new_launch_warnings(
+            baseline,
+            &[
+                warning(12, 4, "earlier"),
+                warning(0, 5, "zero pid"),
+                warning(12, 0, "zero number"),
+                warning(12, 5, "   "),
+                warning(12, 6, "mcp setup failed"),
+                warning(12, 6, "mcp setup failed again"),
+            ],
+        );
+        assert_eq!(fresh, vec!["mcp setup failed"]);
     }
 }

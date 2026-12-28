@@ -8,12 +8,15 @@ struct InboxView: View {
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
     @State private var triageTriggers: UInt64 = 0
+    @State private var dismissedWarnings: Set<LaunchWarningID> = []
 
     var body: some View {
         InboxList(
             model: model,
             only: shown(in: model),
+            dismissedWarnings: dismissedWarnings,
             clearFilter: { only = nil },
+            onDismissWarning: { dismissedWarnings.insert($0) },
             failed: $failed,
             onOpenTerminal: openTerminal,
             onAsk: openAsk
@@ -86,6 +89,18 @@ extension InboxTerminalDestination {
     }
 }
 
+struct LaunchWarningID: Hashable {
+    let machine: String
+    let pid: UInt32
+    let number: UInt64
+}
+
+extension LaunchWarning {
+    var identity: LaunchWarningID {
+        LaunchWarningID(machine: machine, pid: pid, number: number)
+    }
+}
+
 private struct NeedID: Hashable {
     let machine: String
     let id: UInt32
@@ -98,7 +113,9 @@ extension Need {
 private struct InboxList: View {
     let model: Model
     let only: String?
+    let dismissedWarnings: Set<LaunchWarningID>
     let clearFilter: () -> Void
+    let onDismissWarning: (LaunchWarningID) -> Void
     @Binding var failed: ActionFailure?
     let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
@@ -107,6 +124,9 @@ private struct InboxList: View {
     var body: some View {
         let shownMachines = model.machines.filter { shows($0.name) }
         let away = shownMachines.filter { !$0.reached.isReached }
+        let warnings = model.launchWarnings.filter {
+            shows($0.machine) && !dismissedWarnings.contains($0.identity)
+        }
         let needs = model.needs.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
@@ -122,6 +142,7 @@ private struct InboxList: View {
                     hasStaleNeeds: hasStaleNeeds,
                     hasStaleAgents: hasStaleAgents)
             )
+            LaunchWarningsSection(warnings: warnings, onDismiss: onDismissWarning)
             if !needs.isEmpty {
                 Section {
                     ForEach(needs, id: \.identity) { need in
@@ -191,5 +212,60 @@ private struct InboxList: View {
             target: .folder(worktree.folder),
             title: worktree.name
         )
+    }
+}
+
+private struct LaunchWarningsSection: View {
+    let warnings: [LaunchWarning]
+    let onDismiss: (LaunchWarningID) -> Void
+
+    var body: some View {
+        if !warnings.isEmpty {
+            Section {
+                ForEach(warnings, id: \.identity) { warning in
+                    LaunchWarningRow(warning: warning) {
+                        onDismiss(warning.identity)
+                    }
+                }
+            } header: {
+                InboxSectionHeader(
+                    title: "Launch warnings",
+                    count: warnings.count,
+                    hue: .yellow
+                )
+            }
+        }
+    }
+}
+
+private struct LaunchWarningRow: View {
+    let warning: LaunchWarning
+    let onDismiss: () -> Void
+
+    var body: some View {
+        AdaptiveRowHeader(alignment: .top) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                MachineChip(name: warning.machine)
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.mute)
+                Label(warning.text, systemImage: "exclamationmark.triangle")
+                    .font(Palette.Typography.rowSubtitle)
+                    .foregroundStyle(Palette.yellow)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } trailing: {
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Palette.mute)
+                    .accessibilityLabel("Dismiss launch warning")
+                    .touchTarget()
+            }
+            .buttonStyle(.borderless)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button("Dismiss", systemImage: "xmark", action: onDismiss)
+                .tint(Palette.mute)
+        }
     }
 }

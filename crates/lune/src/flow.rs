@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
@@ -12,8 +12,8 @@ use lune_domain::projects::{Dir, WorktreeId};
 use lune_domain::rows::{FlowRow, Project};
 use lune_protocol::github::GitHubPullPage;
 use luned::api::{
-    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, ListFlowsRequest,
-    ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
+    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, LaunchWarning,
+    ListFlowsRequest, ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
 };
 
 use crate::agents;
@@ -971,6 +971,9 @@ fn start(
         start_args.effort,
         &terms,
     );
+    let baseline = snapshot_launch_warnings(tasks, daemon)
+        .as_deref()
+        .and_then(baseline_launch_warning);
     let response = tasks
         .block_on(daemon.start_flow(daemon::ASKING, request))
         .map_err(|unasked| unasked.said(None))?;
@@ -978,6 +981,7 @@ fn start(
         Some(flow) => print_summary_detail(&flow, &folders),
         None => println!("flow started on {}", folders.named(worktree)),
     }
+    report_new_launch_warnings(tasks, daemon, baseline);
     Ok(())
 }
 
@@ -1367,6 +1371,71 @@ fn worktree_of(
         }
     }
     Ok((real, best.map(|(_, id)| id)))
+}
+
+pub(crate) const LAUNCH_WARNING_ANSWER: luned::Answer = luned::Answer::of(Duration::from_secs(2));
+
+pub(crate) fn baseline_launch_warning(warnings: &[LaunchWarning]) -> Option<(u32, u64)> {
+    warnings
+        .iter()
+        .filter(|warning| is_valid_launch_warning(warning))
+        .map(|warning| (warning.pid, warning.number))
+        .max()
+}
+
+pub(crate) fn new_launch_warnings(
+    baseline: Option<(u32, u64)>,
+    warnings: &[LaunchWarning],
+) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(warnings.len());
+    let mut fresh = Vec::new();
+    for warning in warnings {
+        if !is_valid_launch_warning(warning) {
+            continue;
+        }
+        if let Some((base_pid, base_number)) = baseline
+            && warning.pid == base_pid
+            && warning.number <= base_number
+        {
+            continue;
+        }
+        if !seen.insert((warning.pid, warning.number)) {
+            continue;
+        }
+        fresh.push(warning.text.trim().to_owned());
+    }
+    fresh
+}
+
+pub(crate) fn print_launch_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+fn is_valid_launch_warning(warning: &LaunchWarning) -> bool {
+    warning.pid != 0 && warning.number != 0 && !warning.text.trim().is_empty()
+}
+
+fn snapshot_launch_warnings(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+) -> Option<Vec<LaunchWarning>> {
+    tasks
+        .block_on(daemon.snapshot(LAUNCH_WARNING_ANSWER, luned::LocalWatch::Client))
+        .ok()
+        .map(|host| host.into_host().launch_warnings)
+}
+
+fn report_new_launch_warnings(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    baseline: Option<(u32, u64)>,
+) {
+    if let Some(warnings) = snapshot_launch_warnings(tasks, daemon) {
+        let fresh = new_launch_warnings(baseline, &warnings);
+        print_launch_warnings(&fresh);
+    }
 }
 
 fn print_warnings(warnings: &[String]) {
@@ -2449,5 +2518,42 @@ mod tests {
         }
         let why = terms(start_after("")).unwrap_err();
         assert!(why.starts_with("--start-after"), "{why}");
+    }
+
+    #[test]
+    fn launch_warnings_filter_invalid_deduplicate_and_detect_post_baseline_and_restarts() {
+        let warning = |pid, number, text: &str| LaunchWarning {
+            pid,
+            number,
+            text: text.to_owned(),
+        };
+        let before = vec![
+            warning(0, 99, "ignored zero pid"),
+            warning(10, 0, "ignored zero number"),
+            warning(10, 5, "   "),
+            warning(10, 2, "old warning"),
+            warning(10, 3, "latest baseline"),
+        ];
+        let baseline = baseline_launch_warning(&before);
+        assert_eq!(baseline, Some((10, 3)));
+
+        let after = vec![
+            warning(10, 2, "old warning"),
+            warning(10, 3, "latest baseline"),
+            warning(0, 4, "zero pid"),
+            warning(10, 0, "zero number"),
+            warning(10, 4, "   "),
+            warning(10, 5, "  mcp server failed  "),
+            warning(10, 5, "duplicate number"),
+            warning(7, 1, "restarted daemon warning"),
+        ];
+        assert_eq!(
+            new_launch_warnings(baseline, &after),
+            vec!["mcp server failed", "restarted daemon warning"]
+        );
+        assert_eq!(
+            new_launch_warnings(None, &[warning(10, 1, "first warning")]),
+            vec!["first warning"]
+        );
     }
 }
