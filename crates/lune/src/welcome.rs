@@ -22,6 +22,7 @@ const PROMPT_CHARS_MAX: usize = 4096;
 
 const _: () = assert!(MAX_VISIBLE_ITEMS > 0);
 const _: () = assert!(PROMPT_CHARS_MAX > 0);
+const _: () = assert!(moonlight::SELECTION_GUTTER <= u16::MAX as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WelcomeAction {
@@ -445,15 +446,14 @@ impl Launcher {
 
         let title_style = base_style.add_modifier(Modifier::BOLD);
         let muted_style = Style::new().fg(moonlight::MUTE).bg(moonlight::INK);
-        let prompt_border_style = if focused && self.selection.is_none() {
-            Style::new()
+        let prompt_state = selection_state(self.selection.is_none(), focused);
+        let prompt_border_style = match prompt_state {
+            SelectionState::Focused => Style::new()
                 .fg(moonlight::ACCENT)
                 .bg(moonlight::INK)
-                .add_modifier(Modifier::BOLD)
-        } else if self.selection.is_none() {
-            Style::new().fg(moonlight::ACCENT).bg(moonlight::INK)
-        } else {
-            muted_style
+                .add_modifier(Modifier::BOLD),
+            SelectionState::Resting => Style::new().fg(moonlight::ACCENT).bg(moonlight::INK),
+            SelectionState::None => muted_style,
         };
         let section_style = muted_style.add_modifier(Modifier::BOLD);
 
@@ -504,7 +504,7 @@ impl Launcher {
                     visible_tail(&self.prompt, usize::from(rest_width))
                 };
                 buffer.set_stringn(after_prefix, y, shown, usize::from(rest_width), text_style);
-                if focused && self.selection.is_none() {
+                if prompt_state == SelectionState::Focused {
                     let typed_width = if self.prompt.is_empty() {
                         0
                     } else {
@@ -575,9 +575,9 @@ impl Launcher {
                         break;
                     }
                     let item = &items[idx];
-                    let is_selected = self.selection == Some(idx);
-                    draw_item_row(buffer, left, y, content_width, item, is_selected, focused);
-                    if focused && is_selected {
+                    let state = selection_state(self.selection == Some(idx), focused);
+                    draw_item_row(buffer, left, y, content_width, item, state);
+                    if state == SelectionState::Focused {
                         cursor = crate::cursor::navigation_on_row(buffer, area, y);
                     }
                     self.hit_rows.push(HitRow {
@@ -619,9 +619,9 @@ impl Launcher {
                     break;
                 }
                 let item = &items[idx];
-                let is_selected = self.selection == Some(idx);
-                draw_item_row(buffer, left, y, content_width, item, is_selected, focused);
-                if focused && is_selected {
+                let state = selection_state(self.selection == Some(idx), focused);
+                draw_item_row(buffer, left, y, content_width, item, state);
+                if state == SelectionState::Focused {
                     cursor = crate::cursor::navigation_on_row(buffer, area, y);
                 }
                 self.hit_rows.push(HitRow {
@@ -655,25 +655,23 @@ fn visible_tail(text: &str, max_width: usize) -> &str {
     &text[start..]
 }
 
+const fn selection_state(selected: bool, focused: bool) -> SelectionState {
+    match (selected, focused) {
+        (true, true) => SelectionState::Focused,
+        (true, false) => SelectionState::Resting,
+        (false, _) => SelectionState::None,
+    }
+}
+
 fn draw_item_row(
     buffer: &mut Buffer,
     left: u16,
     y: u16,
     width: u16,
     item: &ItemKind,
-    selected: bool,
-    focused: bool,
+    state: SelectionState,
 ) {
-    let state = if selected {
-        if focused {
-            SelectionState::Focused
-        } else {
-            SelectionState::Resting
-        }
-    } else {
-        SelectionState::None
-    };
-    let gutter = u16::try_from(moonlight::SELECTION_GUTTER).unwrap_or(2);
+    let gutter = u16::try_from(moonlight::SELECTION_GUTTER).expect("selection gutter fits u16");
     let text_x = left.saturating_add(gutter);
     let text_width = width.saturating_sub(gutter);
     if text_width > 0 {
@@ -698,14 +696,12 @@ fn draw_item_row(
             );
         }
     }
-    if state != SelectionState::None {
-        moonlight::paint_selection_row(
-            buffer,
-            Rect::new(left, y, width, 1),
-            state,
-            state.pane_ground(),
-        );
-    }
+    moonlight::paint_selection_row(
+        buffer,
+        Rect::new(left, y, width, 1),
+        state,
+        state.pane_ground(),
+    );
 }
 
 fn is_persistent_housed(housed: &Housed) -> bool {
@@ -961,6 +957,15 @@ mod tests {
                 modified_at: None,
             }],
         );
+
+        for (focused, label) in [
+            (true, "welcome sections focused"),
+            (false, "welcome sections unfocused"),
+        ] {
+            let mut buffer = Buffer::empty(area);
+            let _ = launcher.draw(&mut buffer, area, &listing, focused);
+            moonlight::assert_buffer_contrast(&buffer, label);
+        }
 
         for ch in "al".chars() {
             assert_eq!(
