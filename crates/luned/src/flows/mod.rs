@@ -2079,11 +2079,11 @@ impl Actor {
         }
         let asks = self.registry.shared_asks();
         let worktrees = &self.worktrees;
-        let (jobs, immediate) = self.shared_turns.plan(&asks, now, |ask| {
-            let dir = worktrees
-                .folder(ask.worktree)
-                .ok_or_else(|| unknown_worktree(ask.worktree))?;
-            shared_turn::TurnLocation::resolve(dir, &ask.pull, &ask.base)
+        let (jobs, immediate) = self.shared_turns.plan(&asks, now, |worktree| {
+            worktrees
+                .folder(worktree)
+                .cloned()
+                .ok_or_else(|| unknown_worktree(worktree))
         });
         for update in immediate {
             self.apply_shared_turn_update(&update, false);
