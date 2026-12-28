@@ -30,7 +30,6 @@
   for (const button of $$("[data-copy]")) button.addEventListener("click", () => { copy(button); });
 
   const LAND = {
-    "--sky":   ["#0c2c49", "#04101e", "#0b2944", "#7fb0bb", "#5fa3b3"],
     "--far":   ["#2f6780", "#143c56", "#2c5a72", "#88a3a8", "#d98f79"],
     "--snow":  ["#8fb9bf", "#3d6c84", "#7f9fae", "#f6d8c0", "#ffe3bd"],
     "--mid":   ["#1d4d68", "#0d2f48", "#1b4560", "#567f8d", "#a86a68"],
@@ -45,7 +44,7 @@
   };
   const AT = [1384, 1560, 1745, 1790, 1868];
   const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  const [sky, ...land] = Object.entries(LAND).map(([name, list]) => [name, list.map(rgb)]);
+  const land = Object.entries(LAND).map(([name, list]) => [name, list.map(rgb)]);
   const between = (t) => {
     let i = 0;
     while (i < AT.length - 2 && t > AT[i + 1]) i++;
@@ -56,7 +55,7 @@
   const slim = [[1384, 82, 16, .42, .2, -28], [1410, 86, 15, .3, .2, -26], [1446, 50, 45, .5, .2, -20], [1500, 62, 45, .74, .16, -18],
     [1575, 62, 45, .74, .3, -12], [1650, 62, 45, .74, .62, -6], [1712, 62, 45, .76, 1, 0], [1742, 62, 45, .76, 1, 0], [1792, 30, 88, .6, 1, 10], [1890, 8, 120, .5, 1, 12]];
 
-  const scene = $(".scene"), skies = $$(".sky"), moon = $(".moon"), phase = $("#phase"), header = $("header"), stars = $(".stars"), sun = $(".sun");
+  const scene = $(".scene"), skies = $$(".sky"), moon = $(".moon"), phase = $("#phase"), stars = $(".stars"), sun = $(".sun");
   const windows = $$(".w").map((el) => ({ el, on: +el.dataset.on, off: +(el.dataset.off ?? Infinity), again: +(el.dataset.again ?? Infinity) }));
   const lights = (t) => { for (const w of windows) w.el.classList.toggle("on", (t >= w.on && t < w.off) || t >= w.again); };
   const lit = (f) => {
@@ -74,17 +73,15 @@
     const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install");
     const evening = clock.textContent;
     const session = new AbortController(), { signal } = session;
-    let points = [], veils = [], bar = 0, floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, width = 0, termWidth = 0, panImageWidth = 0, panImageHeight = 0, panWidth = 0, panHeight = 0, narrow = false, home = null, frame = 0, tint = -1, veil = "";
+    let points = [], floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, width = 0, termWidth = 0, panImageWidth = 0, panImageHeight = 0, panWidth = 0, panHeight = 0, narrow = false, home = null, frame = 0, tint = -1;
 
     const measure = () => {
-      view = innerHeight; width = innerWidth; narrow = width <= 800; bar = header.offsetHeight;
-      points = []; veils = [];
+      view = innerHeight; width = innerWidth; narrow = width <= 800;
+      points = [];
       for (const s of sections) {
         s.top = s.el.getBoundingClientRect().top + scrollY;
         s.end = s.top + Math.max(1, s.el.offsetHeight - view);
         points.push([s.top, s.from], [s.end, s.to]);
-        const box = s.el.querySelector(".stage") ?? s.el, inset = parseFloat(getComputedStyle(box).paddingTop) || 0;
-        veils.push([s.end + Math.max(8, inset - bar - 8), s.end + view]);
       }
       const bottom = (el) => {
         let reach = el.offsetHeight;
@@ -119,7 +116,6 @@
         const from = Math.min(AT.length - 2, Math.floor(step / 60)), shade = step / 60 - from;
         const tone = (list) => `rgb(${list[from].map((c, i) => Math.round(mix(c, list[from + 1][i], shade)))})`;
         for (const [name, list] of land) scene.style.setProperty(name, tone(list));
-        veil = tone(sky[1]);
       }
       stars.style.opacity = mix(.55, 1, span(t, 1390, 1500)) * (1 - span(t, 1745, 1778));
       sun.style.transform = `translateY(${mix(92, 44, ease(span(t, 1866, 1869)))}vh) scale(${1 + 6 * ease(span(t, 1868.6, 1871.4)) ** 2})`;
@@ -133,10 +129,7 @@
       lit(m[4]); lights(t);
       const minutes = Math.floor(t) % 1440;
       clock.textContent = `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
-      const landed = y >= arrival, day = y > sections.at(-1).top - bar;
-      root.classList.toggle("lightsky", t > 1768 && !landed);
-      root.classList.toggle("under", day || veils.some(([from, to]) => y > from && y < to));
-      header.style.setProperty("--sky", landed ? "var(--ink)" : day ? "var(--sun)" : veil);
+      root.classList.toggle("lightsky", t >= 1779 && y < arrival);
 
       const a = at(1);
       typed.textContent = command.slice(0, Math.round(command.length * span(a, .04, .42)));
@@ -185,8 +178,8 @@
     return () => {
       session.abort();
       cancelAnimationFrame(frame);
-      root.classList.remove("live", "lightsky", "under", "dark");
-      for (const el of [...skies, scene, stars, sun, moon, header, tree, term, leave, crop, panImage]) el.removeAttribute("style");
+      root.classList.remove("live", "lightsky", "dark");
+      for (const el of [...skies, scene, stars, sun, moon, tree, term, leave, crop, panImage]) el.removeAttribute("style");
       for (const el of [...steps, ...caps]) el.classList.remove("on");
       clock.textContent = evening; typed.textContent = command;
       rest();
