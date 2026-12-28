@@ -9,8 +9,8 @@ use lune_diff::viewer::{
 };
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag,
-    ReviewFinding, ReviewMode, ReviewReport, ReviewStage, ThreadReply, ThreadStatus,
+    DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingState,
+    FindingTag, ReviewFinding, ReviewMode, ReviewReport, ReviewStage, ThreadReply, ThreadStatus,
 };
 use lune_protocol::github::GitHubPullPage;
 use luned::Destination;
@@ -1191,12 +1191,15 @@ enum SelectedKey {
     Finding(FindingId),
 }
 
+fn selectable_items_len(report: &ReviewReport) -> usize {
+    usize::from(report.draft_ack().is_some())
+        + report.thread_replies().len()
+        + report.findings().len()
+}
+
 fn selectable_items(report: &ReviewReport) -> Vec<SelectableItem> {
-    let mut items = Vec::with_capacity(
-        usize::from(report.draft_ack().is_some())
-            + report.thread_replies().len()
-            + report.findings().len(),
-    );
+    let expected = selectable_items_len(report);
+    let mut items = Vec::with_capacity(expected);
     if report.draft_ack().is_some() {
         items.push(SelectableItem::DraftAck);
     }
@@ -1206,6 +1209,7 @@ fn selectable_items(report: &ReviewReport) -> Vec<SelectableItem> {
     for idx in grouped_finding_indices(report) {
         items.push(SelectableItem::Finding(idx));
     }
+    assert_eq!(items.len(), expected);
     items
 }
 
@@ -1219,6 +1223,120 @@ struct LoadedFindingsView {
     scroll: usize,
     follow_cursor: bool,
     editor: Option<DraftEditor>,
+}
+
+#[derive(Clone, Copy)]
+enum MutationMode {
+    Toggle,
+    Edit,
+}
+
+impl MutationMode {
+    const fn posted_suffix(self) -> &'static str {
+        match self {
+            MutationMode::Toggle => "to GitHub",
+            MutationMode::Edit => "and cannot be edited",
+        }
+    }
+
+    const fn edit_suffix(self) -> &'static str {
+        match self {
+            MutationMode::Toggle => "",
+            MutationMode::Edit => " and cannot be edited",
+        }
+    }
+}
+
+fn draft_ack_lock_notice(ack: &DraftAck, mode: MutationMode) -> Option<String> {
+    ack.is_posted()
+        .then(|| format!("drafted ACK is already posted {}", mode.posted_suffix()))
+}
+
+fn thread_reply_lock_notice(reply: &ThreadReply, mode: MutationMode) -> Option<String> {
+    reply.is_posted().then(|| {
+        format!(
+            "reply {} is already posted {}",
+            reply.id(),
+            mode.posted_suffix()
+        )
+    })
+}
+
+fn finding_lock_notice(finding: &ReviewFinding, mode: MutationMode) -> Option<String> {
+    match finding.state() {
+        FindingState::Posted { .. } => Some(format!(
+            "finding {} is already posted {}",
+            finding.id(),
+            mode.posted_suffix()
+        )),
+        FindingState::Fixed { .. } => Some(format!(
+            "finding {} is already fixed{}",
+            finding.id(),
+            mode.edit_suffix()
+        )),
+        FindingState::Filed { url } => Some(format!(
+            "finding {} is already filed as {}{}",
+            finding.id(),
+            url.issue_number(),
+            mode.edit_suffix()
+        )),
+        FindingState::Pending { .. } | FindingState::NotFixed { .. } => None,
+    }
+}
+
+impl LoadedFindingsView {
+    fn clamp_cursor(&mut self) {
+        let total = selectable_items_len(&self.loaded.report);
+        self.cursor = self.cursor.min(total.saturating_sub(1));
+    }
+
+    fn replace_loaded(&mut self, loaded: LoadedFindings) {
+        self.loaded = loaded;
+        self.clamp_cursor();
+    }
+
+    fn replace_report(&mut self, report: ReviewReport, pr_summary: Option<String>) {
+        self.loaded.report = report;
+        self.loaded.pr_summary = pr_summary;
+        self.clamp_cursor();
+    }
+
+    fn build_mutation(
+        &self,
+        op: ReviewMutationOp,
+        recovery_editor: Option<Box<DraftEditor>>,
+    ) -> FindingsAction {
+        let error_kind = match &op {
+            ReviewMutationOp::EditFindingDraft { .. }
+            | ReviewMutationOp::PickFindingWithDraft { .. }
+            | ReviewMutationOp::EditReplyDraft { .. }
+            | ReviewMutationOp::PickReplyWithDraft { .. }
+            | ReviewMutationOp::EditDraftAck { .. } => ReviewMutationErrorKind::ReviewSave,
+            ReviewMutationOp::ToggleFindingPicked { .. } => ReviewMutationErrorKind::FindingPick,
+            ReviewMutationOp::ToggleReplyPicked { .. } => ReviewMutationErrorKind::ReplyPick,
+            ReviewMutationOp::ToggleDraftAckKind => ReviewMutationErrorKind::AckKind,
+        };
+        FindingsAction::Mutate(Box::new(ReviewMutation {
+            origin: ReviewMutationOrigin::FindingsPane,
+            source: self.loaded.source.clone(),
+            head_sha: self.loaded.report.head_sha().clone(),
+            expected_revision: self.loaded.report.revision(),
+            op,
+            error_kind,
+            recovery_editor,
+            keep_visible: false,
+        }))
+    }
+
+    fn toggle_draft_ack(&self) -> FindingsAction {
+        let Some(ack) = self.loaded.report.draft_ack() else {
+            return FindingsAction::None;
+        };
+        if let Some(notice) = draft_ack_lock_notice(ack, MutationMode::Toggle) {
+            return FindingsAction::Notice(notice);
+        }
+        self.build_mutation(ReviewMutationOp::ToggleDraftAckKind, None)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1365,18 +1483,22 @@ impl FindingsPane {
         false
     }
 
-    pub fn set_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
-        if let FindingsPaneState::Loaded(view) = &self.state
-            && (view.pinned_past_review || view.editor.is_some())
-        {
-            return false;
-        }
+    fn replace_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
         let changed = !matches!(
             &self.state,
             FindingsPaneState::Unavailable(current) if *current == reason
         );
         self.state = FindingsPaneState::Unavailable(reason);
         changed
+    }
+
+    pub fn set_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
+        if let FindingsPaneState::Loaded(view) = &self.state
+            && (view.pinned_past_review || view.editor.is_some())
+        {
+            return false;
+        }
+        self.replace_unavailable(reason)
     }
 
     pub fn set_loading_if_unloaded(&mut self) -> bool {
@@ -1387,12 +1509,7 @@ impl FindingsPane {
     }
 
     pub fn set_loading_for_pin(&mut self) -> bool {
-        let changed = !matches!(
-            &self.state,
-            FindingsPaneState::Unavailable(FindingsUnavailableReason::Loading)
-        );
-        self.state = FindingsPaneState::Unavailable(FindingsUnavailableReason::Loading);
-        changed
+        self.replace_unavailable(FindingsUnavailableReason::Loading)
     }
 
     pub fn apply_pinned(
@@ -1428,12 +1545,7 @@ impl FindingsPane {
     }
 
     pub fn apply_pinned_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
-        let changed = !matches!(
-            &self.state,
-            FindingsPaneState::Unavailable(current) if *current == reason
-        );
-        self.state = FindingsPaneState::Unavailable(reason);
-        changed
+        self.replace_unavailable(reason)
     }
 
     pub fn apply_pinned_refresh(
@@ -1461,13 +1573,7 @@ impl FindingsPane {
         if let LoadOutcome::Loaded(fresh) = outcome
             && *fresh != view.loaded
         {
-            view.loaded = *fresh;
-            let total = selectable_items(&view.loaded.report).len();
-            if total == 0 {
-                view.cursor = 0;
-            } else {
-                view.cursor = view.cursor.min(total - 1);
-            }
+            view.replace_loaded(*fresh);
             dirty = true;
         }
         dirty
@@ -1496,13 +1602,7 @@ impl FindingsPane {
                 && fresh.report.head_sha() == view.loaded.report.head_sha()
                 && *fresh != view.loaded
             {
-                view.loaded = *fresh;
-                let total = selectable_items(&view.loaded.report).len();
-                if total == 0 {
-                    view.cursor = 0;
-                } else {
-                    view.cursor = view.cursor.min(total - 1);
-                }
+                view.replace_loaded(*fresh);
                 return true;
             }
             return false;
@@ -1587,22 +1687,10 @@ impl FindingsPane {
                         changed
                     }
                     LoadOutcome::Absent => {
-                        let changed = !matches!(
-                            &self.state,
-                            FindingsPaneState::Unavailable(FindingsUnavailableReason::NoReviewYet)
-                        );
-                        self.state =
-                            FindingsPaneState::Unavailable(FindingsUnavailableReason::NoReviewYet);
-                        changed
+                        self.replace_unavailable(FindingsUnavailableReason::NoReviewYet)
                     }
                     LoadOutcome::Failed { error } => {
-                        let next = FindingsUnavailableReason::Failed(error);
-                        let changed = !matches!(
-                            &self.state,
-                            FindingsPaneState::Unavailable(current) if *current == next
-                        );
-                        self.state = FindingsPaneState::Unavailable(next);
-                        changed
+                        self.replace_unavailable(FindingsUnavailableReason::Failed(error))
                     }
                 }
             }
@@ -1624,28 +1712,14 @@ impl FindingsPane {
         }
         match outcome {
             Ok(UpdateOutcome::Saved { report, pr_summary }) => {
-                view.loaded.report = report;
-                view.loaded.pr_summary = pr_summary;
-                let total = selectable_items(&view.loaded.report).len();
-                if total == 0 {
-                    view.cursor = 0;
-                } else {
-                    view.cursor = view.cursor.min(total - 1);
-                }
+                view.replace_report(report, pr_summary);
                 (true, None)
             }
             Ok(UpdateOutcome::Conflict {
                 latest_report,
                 latest_summary,
             }) => {
-                view.loaded.report = latest_report;
-                view.loaded.pr_summary = latest_summary;
-                let total = selectable_items(&view.loaded.report).len();
-                if total == 0 {
-                    view.cursor = 0;
-                } else {
-                    view.cursor = view.cursor.min(total - 1);
-                }
+                view.replace_report(latest_report, latest_summary);
                 let (editor_msg, notice_msg) = if mutation.source.is_remote() {
                     (
                         "review findings changed on the remote machine and were reloaded; press Ctrl+S again to apply",
@@ -1692,14 +1766,7 @@ impl FindingsPane {
         if view.loaded.report == *report && view.loaded.pr_summary.as_ref() == pr_summary {
             return false;
         }
-        view.loaded.report = report.clone();
-        view.loaded.pr_summary = pr_summary.cloned();
-        let total = selectable_items(&view.loaded.report).len();
-        if total == 0 {
-            view.cursor = 0;
-        } else {
-            view.cursor = view.cursor.min(total - 1);
-        }
+        view.replace_report(report.clone(), pr_summary.cloned());
         true
     }
 
@@ -1775,16 +1842,7 @@ impl FindingsPane {
                             return FindingsAction::Redraw;
                         }
                     };
-                    return FindingsAction::Mutate(Box::new(ReviewMutation {
-                        origin: ReviewMutationOrigin::FindingsPane,
-                        source: view.loaded.source.clone(),
-                        head_sha: view.loaded.report.head_sha().clone(),
-                        expected_revision: view.loaded.report.revision(),
-                        op,
-                        error_kind: ReviewMutationErrorKind::ReviewSave,
-                        recovery_editor: Some(Box::new(editor)),
-                        keep_visible: false,
-                    }));
+                    return view.build_mutation(op, Some(Box::new(editor)));
                 }
             }
         }
@@ -1887,111 +1945,39 @@ impl FindingsPane {
             }
             PaneKey::Shortcut('x') => match items.get(view.cursor) {
                 None => FindingsAction::None,
-                Some(SelectableItem::DraftAck) => {
-                    let Some(ack) = view.loaded.report.draft_ack().cloned() else {
-                        return FindingsAction::None;
-                    };
-                    if ack.is_posted() {
-                        return FindingsAction::Notice(
-                            "drafted ACK is already posted to GitHub".to_owned(),
-                        );
-                    }
-                    FindingsAction::Mutate(Box::new(ReviewMutation {
-                        origin: ReviewMutationOrigin::FindingsPane,
-                        source: view.loaded.source.clone(),
-                        head_sha: view.loaded.report.head_sha().clone(),
-                        expected_revision: view.loaded.report.revision(),
-                        op: ReviewMutationOp::ToggleDraftAckKind,
-                        error_kind: ReviewMutationErrorKind::AckKind,
-                        recovery_editor: None,
-                        keep_visible: false,
-                    }))
-                }
+                Some(SelectableItem::DraftAck) => view.toggle_draft_ack(),
                 Some(SelectableItem::ThreadReply(idx)) => {
-                    let reply = view.loaded.report.thread_replies()[*idx].clone();
-                    if reply.is_posted() {
-                        return FindingsAction::Notice(format!(
-                            "reply {} is already posted to GitHub",
-                            reply.id()
-                        ));
+                    let reply = &view.loaded.report.thread_replies()[*idx];
+                    if let Some(notice) = thread_reply_lock_notice(reply, MutationMode::Toggle) {
+                        return FindingsAction::Notice(notice);
                     }
                     if reply.body().is_none() {
-                        view.editor = Some(DraftEditor::pick_reply_with_draft(&reply));
+                        view.editor = Some(DraftEditor::pick_reply_with_draft(reply));
                         return FindingsAction::Redraw;
                     }
                     let id = reply.id().clone();
-                    FindingsAction::Mutate(Box::new(ReviewMutation {
-                        origin: ReviewMutationOrigin::FindingsPane,
-                        source: view.loaded.source.clone(),
-                        head_sha: view.loaded.report.head_sha().clone(),
-                        expected_revision: view.loaded.report.revision(),
-                        op: ReviewMutationOp::ToggleReplyPicked { id },
-                        error_kind: ReviewMutationErrorKind::ReplyPick,
-                        recovery_editor: None,
-                        keep_visible: false,
-                    }))
+                    view.build_mutation(ReviewMutationOp::ToggleReplyPicked { id }, None)
                 }
                 Some(SelectableItem::Finding(idx)) => {
                     let mode = view.loaded.report.mode();
-                    let finding = view.loaded.report.findings()[*idx].clone();
-                    if finding.is_posted() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already posted to GitHub",
-                            finding.id()
-                        ));
-                    }
-                    if finding.is_fixed() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already fixed",
-                            finding.id()
-                        ));
-                    }
-                    if let Some(url) = finding.issue_url() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already filed as {}",
-                            finding.id(),
-                            url.issue_number()
-                        ));
+                    let finding = &view.loaded.report.findings()[*idx];
+                    if let Some(notice) = finding_lock_notice(finding, MutationMode::Toggle) {
+                        return FindingsAction::Notice(notice);
                     }
                     if finding.needs_draft_to_pick(mode) {
-                        view.editor = Some(DraftEditor::pick_with_draft(&finding));
+                        view.editor = Some(DraftEditor::pick_with_draft(finding));
                         return FindingsAction::Redraw;
                     }
                     let id = finding.id().clone();
-                    FindingsAction::Mutate(Box::new(ReviewMutation {
-                        origin: ReviewMutationOrigin::FindingsPane,
-                        source: view.loaded.source.clone(),
-                        head_sha: view.loaded.report.head_sha().clone(),
-                        expected_revision: view.loaded.report.revision(),
-                        op: ReviewMutationOp::ToggleFindingPicked { id },
-                        error_kind: ReviewMutationErrorKind::FindingPick,
-                        recovery_editor: None,
-                        keep_visible: false,
-                    }))
+                    view.build_mutation(ReviewMutationOp::ToggleFindingPicked { id }, None)
                 }
             },
             PaneKey::Shortcut('t') => {
-                if !matches!(items.get(view.cursor), Some(SelectableItem::DraftAck)) {
-                    return FindingsAction::None;
+                if matches!(items.get(view.cursor), Some(SelectableItem::DraftAck)) {
+                    view.toggle_draft_ack()
+                } else {
+                    FindingsAction::None
                 }
-                let Some(ack) = view.loaded.report.draft_ack().cloned() else {
-                    return FindingsAction::None;
-                };
-                if ack.is_posted() {
-                    return FindingsAction::Notice(
-                        "drafted ACK is already posted to GitHub".to_owned(),
-                    );
-                }
-                FindingsAction::Mutate(Box::new(ReviewMutation {
-                    origin: ReviewMutationOrigin::FindingsPane,
-                    source: view.loaded.source.clone(),
-                    head_sha: view.loaded.report.head_sha().clone(),
-                    expected_revision: view.loaded.report.revision(),
-                    op: ReviewMutationOp::ToggleDraftAckKind,
-                    error_kind: ReviewMutationErrorKind::AckKind,
-                    recovery_editor: None,
-                    keep_visible: false,
-                }))
             }
             PaneKey::Shortcut('e' | 'i') => match items.get(view.cursor) {
                 None => FindingsAction::None,
@@ -1999,10 +1985,8 @@ impl FindingsPane {
                     let Some(ack) = view.loaded.report.draft_ack() else {
                         return FindingsAction::None;
                     };
-                    if ack.is_posted() {
-                        return FindingsAction::Notice(
-                            "drafted ACK is already posted and cannot be edited".to_owned(),
-                        );
+                    if let Some(notice) = draft_ack_lock_notice(ack, MutationMode::Edit) {
+                        return FindingsAction::Notice(notice);
                     }
                     view.editor = Some(DraftEditor::edit_draft_ack(
                         view.loaded.report.head_sha(),
@@ -2012,11 +1996,8 @@ impl FindingsPane {
                 }
                 Some(SelectableItem::ThreadReply(idx)) => {
                     let reply = &view.loaded.report.thread_replies()[*idx];
-                    if reply.is_posted() {
-                        return FindingsAction::Notice(format!(
-                            "reply {} is already posted and cannot be edited",
-                            reply.id()
-                        ));
+                    if let Some(notice) = thread_reply_lock_notice(reply, MutationMode::Edit) {
+                        return FindingsAction::Notice(notice);
                     }
                     view.editor = Some(DraftEditor::edit_reply(reply));
                     FindingsAction::Redraw
@@ -2024,24 +2005,8 @@ impl FindingsPane {
                 Some(SelectableItem::Finding(idx)) => {
                     let mode = view.loaded.report.mode();
                     let finding = &view.loaded.report.findings()[*idx];
-                    if finding.is_posted() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already posted and cannot be edited",
-                            finding.id()
-                        ));
-                    }
-                    if finding.is_fixed() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already fixed and cannot be edited",
-                            finding.id()
-                        ));
-                    }
-                    if let Some(url) = finding.issue_url() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already filed as {} and cannot be edited",
-                            finding.id(),
-                            url.issue_number()
-                        ));
+                    if let Some(notice) = finding_lock_notice(finding, MutationMode::Edit) {
+                        return FindingsAction::Notice(notice);
                     }
                     view.editor = Some(DraftEditor::edit(finding, mode));
                     FindingsAction::Redraw
@@ -3201,8 +3166,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use lune_domain::reviews::{
-        DiffSide, FINDINGS_FILE, FindingBody, FindingSkill, FindingState, FindingSummary,
-        LineRange, ReviewPath,
+        DiffSide, FINDINGS_FILE, FindingBody, FindingSkill, FindingSummary, LineRange, ReviewPath,
     };
 
     use super::*;
@@ -4613,5 +4577,338 @@ mod tests {
             picker.key(&KeyEvent::from(KeyCode::Esc), SingleKeyShortcuts::Disabled),
             PastReviewsOutcome::Close
         ));
+    }
+
+    #[test]
+    fn mutability_guards_emit_exact_notices_for_toggle_and_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let fixed_sha = GitOid::parse(&"f".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{
+                "head_sha": "{head}",
+                "mode": "others-pr",
+                "summary": "Summary",
+                "draft_ack": {{
+                    "kind": "ack",
+                    "note": "looks good",
+                    "posted_url": "https://github.com/acme/widget/pull/42#pullrequestreview-1"
+                }},
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/lib.rs","line":10,"status":"addressed","reason":"fixed","body":"ty","posted_url":"https://github.com/acme/widget/pull/42#discussion_r101"}}
+                ],
+                "findings": [
+                    {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"posted","body":"body","posted_url":"https://github.com/acme/widget/pull/42#discussion_r201"}}
+                ]
+            }}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut pane,
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                source: ReviewSource::Local(dir.path().to_path_buf()),
+                head_sha: head.clone(),
+                worktree_head: None,
+            },
+            false,
+        ));
+
+        let key_x = KeyEvent::from(KeyCode::Char('x'));
+        let key_t = KeyEvent::from(KeyCode::Char('t'));
+        let key_e = KeyEvent::from(KeyCode::Char('e'));
+        let key_i = KeyEvent::from(KeyCode::Char('i'));
+        let key_j = KeyEvent::from(KeyCode::Char('j'));
+
+        assert_eq!(
+            pane.key(&key_x, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("drafted ACK is already posted to GitHub".to_owned())
+        );
+        assert_eq!(
+            pane.key(&key_t, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("drafted ACK is already posted to GitHub".to_owned())
+        );
+        assert_eq!(
+            pane.key(&key_e, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("drafted ACK is already posted and cannot be edited".to_owned())
+        );
+        assert_eq!(
+            pane.key(&key_i, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("drafted ACK is already posted and cannot be edited".to_owned())
+        );
+
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        assert_eq!(
+            pane.key(&key_x, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("reply r1 is already posted to GitHub".to_owned())
+        );
+        assert_eq!(
+            pane.key(&key_t, SingleKeyShortcuts::Enabled),
+            FindingsAction::None
+        );
+        assert_eq!(
+            pane.key(&key_e, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("reply r1 is already posted and cannot be edited".to_owned())
+        );
+
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        assert_eq!(
+            pane.key(&key_x, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("finding f1 is already posted to GitHub".to_owned())
+        );
+        assert_eq!(
+            pane.key(&key_e, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("finding f1 is already posted and cannot be edited".to_owned())
+        );
+
+        let own_dir = tempfile::tempdir().unwrap();
+        let own_raw = format!(
+            r#"{{
+                "head_sha": "{head}",
+                "mode": "own-pr",
+                "summary": "Summary",
+                "findings": [
+                    {{"id":"f2","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":8,"side":"RIGHT","summary":"fixed","body":"body","fixed_sha":"{fixed_sha}"}},
+                    {{"id":"f3","tag":"follow-up","skill":"thermo-nuclear","path":"src/lib.rs","line":12,"side":"RIGHT","summary":"filed","body":"body","issue_url":"https://github.com/acme/widget/issues/360"}}
+                ]
+            }}"#
+        );
+        let own_report = ReviewReport::parse(&own_raw).unwrap();
+        review_store::save_review_dir(own_dir.path(), &own_report, Some("Summary")).unwrap();
+
+        let mut own_pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut own_pane,
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                source: ReviewSource::Local(own_dir.path().to_path_buf()),
+                head_sha: head.clone(),
+                worktree_head: None,
+            },
+            false,
+        ));
+        assert_eq!(
+            own_pane.key(&key_x, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("finding f2 is already fixed".to_owned())
+        );
+        assert_eq!(
+            own_pane.key(&key_e, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("finding f2 is already fixed and cannot be edited".to_owned())
+        );
+
+        let _ = own_pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        assert_eq!(
+            own_pane.key(&key_x, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice("finding f3 is already filed as #360".to_owned())
+        );
+        assert_eq!(
+            own_pane.key(&key_e, SingleKeyShortcuts::Enabled),
+            FindingsAction::Notice(
+                "finding f3 is already filed as #360 and cannot be edited".to_owned()
+            )
+        );
+
+        let unposted_dir = tempfile::tempdir().unwrap();
+        let unposted_report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{head}","next_step":"ack","findings":[],"draft_ack":{{"kind":"ack","note":"tested"}}}}"#
+        ))
+        .unwrap();
+        review_store::save_review_dir(unposted_dir.path(), &unposted_report, None).unwrap();
+
+        let mut unposted_pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut unposted_pane,
+            FindingsSyncTarget::Available {
+                pr,
+                source: ReviewSource::Local(unposted_dir.path().to_path_buf()),
+                head_sha: head,
+                worktree_head: None,
+            },
+            false,
+        ));
+        assert!(matches!(
+            unposted_pane.key(&key_x, SingleKeyShortcuts::Enabled),
+            FindingsAction::Mutate(m) if matches!(m.op, ReviewMutationOp::ToggleDraftAckKind)
+                && m.error_kind == ReviewMutationErrorKind::AckKind
+                && m.recovery_editor.is_none()
+        ));
+        assert!(matches!(
+            unposted_pane.key(&key_t, SingleKeyShortcuts::Enabled),
+            FindingsAction::Mutate(m) if matches!(m.op, ReviewMutationOp::ToggleDraftAckKind)
+                && m.error_kind == ReviewMutationErrorKind::AckKind
+                && m.recovery_editor.is_none()
+        ));
+    }
+
+    #[test]
+    fn unavailable_transitions_report_changes_and_preserve_apply_pinned_semantics() {
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let source = ReviewSource::Local(PathBuf::from("/tmp/nonexistent-review"));
+
+        let mut pane = FindingsPane::empty();
+        assert!(!pane.set_unavailable(FindingsUnavailableReason::NoReviewYet));
+        assert!(pane.set_unavailable(FindingsUnavailableReason::Loading));
+        assert!(!pane.set_unavailable(FindingsUnavailableReason::Loading));
+
+        assert!(!pane.set_loading_for_pin());
+        assert!(pane.apply_pinned_unavailable(FindingsUnavailableReason::Failed("err".to_owned())));
+        assert!(
+            !pane.apply_pinned_unavailable(FindingsUnavailableReason::Failed("err".to_owned()))
+        );
+        assert!(pane.set_loading_for_pin());
+
+        let target = FindingsSyncTarget::Available {
+            pr: pr.clone(),
+            source: source.clone(),
+            head_sha: head.clone(),
+            worktree_head: None,
+        };
+        assert!(pane.apply_sync(target.clone(), Some(LoadOutcome::Absent), false));
+        assert!(!pane.apply_sync(target.clone(), Some(LoadOutcome::Absent), false));
+        assert!(pane.apply_sync(
+            target.clone(),
+            Some(LoadOutcome::Failed {
+                error: "boom".to_owned(),
+            }),
+            false,
+        ));
+        assert!(!pane.apply_sync(
+            target,
+            Some(LoadOutcome::Failed {
+                error: "boom".to_owned(),
+            }),
+            false,
+        ));
+
+        assert!(pane.apply_pinned(
+            pr.clone(),
+            None,
+            LoadOutcome::Failed {
+                error: "boom".to_owned(),
+            },
+        ));
+        assert!(pane.apply_pinned(pr.clone(), None, LoadOutcome::Absent));
+        assert!(pane.apply_pinned(pr.clone(), None, LoadOutcome::Absent));
+
+        let report =
+            ReviewReport::parse(&format!(r#"{{"head_sha":"{head}","findings":[]}}"#)).unwrap();
+        let loaded = LoadedFindings {
+            source,
+            report,
+            pr_summary: None,
+        };
+        assert!(pane.apply_pinned(pr, None, LoadOutcome::Loaded(Box::new(loaded))));
+        assert!(!pane.set_unavailable(FindingsUnavailableReason::NoReviewYet));
+        assert!(pane.set_loading_for_pin());
+    }
+
+    #[test]
+    fn cursor_clamps_across_refresh_sync_mutation_and_external_update() {
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+        let source = ReviewSource::Local(PathBuf::from("/tmp/cursor-clamp-review"));
+        let make_report = |count: usize| {
+            let findings: Vec<String> = (1..=count)
+                .map(|i| {
+                    format!(
+                        r#"{{"id":"f{i}","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":{i},"side":"RIGHT","summary":"s{i}","body":"b{i}"}}"#
+                    )
+                })
+                .collect();
+            ReviewReport::parse(&format!(
+                r#"{{"head_sha":"{head}","mode":"own-pr","findings":[{}]}}"#,
+                findings.join(",")
+            ))
+            .unwrap()
+        };
+        let make_loaded = |count: usize| LoadedFindings {
+            source: source.clone(),
+            report: make_report(count),
+            pr_summary: None,
+        };
+        let cursor_of = |pane: &FindingsPane| match &pane.state {
+            FindingsPaneState::Loaded(view) => view.cursor,
+            FindingsPaneState::Unavailable(_) => panic!("expected loaded pane"),
+        };
+
+        let mut pane = FindingsPane::empty();
+        assert!(pane.apply_pinned(
+            pr.clone(),
+            None,
+            LoadOutcome::Loaded(Box::new(make_loaded(3))),
+        ));
+        let key_j = KeyEvent::from(KeyCode::Char('j'));
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        assert_eq!(cursor_of(&pane), 2);
+
+        assert!(pane.apply_pinned_refresh(
+            &source,
+            &head,
+            None,
+            LoadOutcome::Loaded(Box::new(make_loaded(2))),
+        ));
+        assert_eq!(cursor_of(&pane), 1);
+
+        assert!(pane.apply_sync(
+            FindingsSyncTarget::Available {
+                pr,
+                source: source.clone(),
+                head_sha: head.clone(),
+                worktree_head: None,
+            },
+            Some(LoadOutcome::Loaded(Box::new(make_loaded(1)))),
+            true,
+        ));
+        assert_eq!(cursor_of(&pane), 0);
+
+        assert!(pane.apply_external_update(&source, &make_report(3), None));
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        assert_eq!(cursor_of(&pane), 2);
+
+        let mutation = ReviewMutation {
+            origin: ReviewMutationOrigin::FindingsPane,
+            source: source.clone(),
+            head_sha: head.clone(),
+            expected_revision: 0,
+            op: ReviewMutationOp::ToggleDraftAckKind,
+            error_kind: ReviewMutationErrorKind::AckKind,
+            recovery_editor: None,
+            keep_visible: false,
+        };
+        assert_eq!(
+            pane.apply_mutation_result(
+                &mutation,
+                Ok(UpdateOutcome::Saved {
+                    report: make_report(2),
+                    pr_summary: None,
+                }),
+            ),
+            (true, None)
+        );
+        assert_eq!(cursor_of(&pane), 1);
+
+        let (changed, notice) = pane.apply_mutation_result(
+            &mutation,
+            Ok(UpdateOutcome::Conflict {
+                latest_report: make_report(0),
+                latest_summary: None,
+            }),
+        );
+        assert!(changed);
+        assert!(notice.is_some());
+        assert_eq!(cursor_of(&pane), 0);
+
+        assert!(pane.apply_external_update(&source, &make_report(2), None));
+        let _ = pane.key(&key_j, SingleKeyShortcuts::Enabled);
+        assert_eq!(cursor_of(&pane), 1);
+        assert!(pane.apply_external_update(&source, &make_report(0), None));
+        assert_eq!(cursor_of(&pane), 0);
     }
 }
