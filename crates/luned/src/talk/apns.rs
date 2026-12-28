@@ -13,7 +13,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Bytes;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::client::conn::http2::SendRequest;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use lune_protocol::machine::MachineId;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
@@ -23,8 +24,8 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
-use tokio::task::AbortHandle;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
@@ -32,24 +33,211 @@ use super::push::{PushNotice, PushOutcome, PushTransport};
 use crate::devices;
 use crate::log;
 use crate::notifications::{self, ApnsConfig, AppleId, NotificationsConfig};
-use crate::push_devices::{BundleId, PushDeviceStore, PushRegistration};
+use crate::push_devices::{
+    BundleId, PUSH_DEVICES_MAX, PushDeviceStore, PushEnvironment, PushRegistration,
+};
 
 const KEY_BYTES_MAX: u64 = 16 * 1024;
 const RESPONSE_BYTES_MAX: usize = 4 * 1024;
 const IN_FLIGHT_MAX: usize = 16;
+const DEVICE_FANOUT_MAX: usize = PUSH_DEVICES_MAX;
 const JWT_TTL: Duration = Duration::from_mins(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const APNS_PORT: u16 = 443;
 
 const _: () = assert!(KEY_BYTES_MAX > 0);
 const _: () = assert!(RESPONSE_BYTES_MAX > 0);
 const _: () = assert!(IN_FLIGHT_MAX > 0);
+const _: () = assert!(DEVICE_FANOUT_MAX > 0);
 
-struct AbortOnDrop(AbortHandle);
+struct PooledConnection {
+    generation: u64,
+    sender: SendRequest<Full<Bytes>>,
+}
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+enum SlotState {
+    Open {
+        next_generation: u64,
+        connection: Option<PooledConnection>,
+    },
+    Closed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionOrigin {
+    Fresh,
+    Reused,
+}
+
+struct AcquiredConnection {
+    generation: u64,
+    sender: SendRequest<Full<Bytes>>,
+    origin: ConnectionOrigin,
+}
+
+enum CacheLookup {
+    Hit(AcquiredConnection),
+    Miss,
+    Closed,
+}
+
+enum AcquireError {
+    Closed,
+    Connect(String),
+}
+
+enum AttemptFailure {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl AttemptFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
+async fn wait_closed(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&closed| closed).await;
+}
+
+struct HostSlot {
+    state: Mutex<SlotState>,
+    connect_lock: AsyncMutex<()>,
+}
+
+impl HostSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Open {
+                next_generation: 1,
+                connection: None,
+            }),
+            connect_lock: AsyncMutex::new(()),
+        }
+    }
+
+    fn try_cached(&self) -> CacheLookup {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *guard {
+            SlotState::Closed => CacheLookup::Closed,
+            SlotState::Open { connection, .. } => {
+                if let Some(conn) = connection.as_ref() {
+                    if !conn.sender.is_closed() {
+                        return CacheLookup::Hit(AcquiredConnection {
+                            generation: conn.generation,
+                            sender: conn.sender.clone(),
+                            origin: ConnectionOrigin::Reused,
+                        });
+                    }
+                    *connection = None;
+                }
+                CacheLookup::Miss
+            }
+        }
+    }
+
+    async fn acquire(
+        &self,
+        endpoint: &Endpoint,
+        environment: PushEnvironment,
+        shutdown: &watch::Sender<bool>,
+    ) -> Result<AcquiredConnection, AcquireError> {
+        match self.try_cached() {
+            CacheLookup::Hit(conn) => return Ok(conn),
+            CacheLookup::Closed => return Err(AcquireError::Closed),
+            CacheLookup::Miss => {}
+        }
+        let mut shutdown_rx = shutdown.subscribe();
+        let _connect_guard = tokio::select! {
+            biased;
+            () = wait_closed(&mut shutdown_rx) => return Err(AcquireError::Closed),
+            guard = self.connect_lock.lock() => guard,
+        };
+        match self.try_cached() {
+            CacheLookup::Hit(conn) => return Ok(conn),
+            CacheLookup::Closed => return Err(AcquireError::Closed),
+            CacheLookup::Miss => {}
+        }
+        let sender = tokio::select! {
+            biased;
+            () = wait_closed(&mut shutdown_rx) => return Err(AcquireError::Closed),
+            result = connect_endpoint(endpoint, environment, shutdown) => {
+                result.map_err(AcquireError::Connect)?
+            }
+        };
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *guard {
+            SlotState::Closed => Err(AcquireError::Closed),
+            SlotState::Open {
+                next_generation,
+                connection,
+            } => {
+                let generation = *next_generation;
+                *next_generation = generation.wrapping_add(1);
+                let cloned = sender.clone();
+                *connection = Some(PooledConnection { generation, sender });
+                Ok(AcquiredConnection {
+                    generation,
+                    sender: cloned,
+                    origin: ConnectionOrigin::Fresh,
+                })
+            }
+        }
+    }
+
+    fn evict_if_matches(&self, generation: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let SlotState::Open { connection, .. } = &mut *guard
+            && connection
+                .as_ref()
+                .is_some_and(|conn| conn.generation == generation)
+        {
+            *connection = None;
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = SlotState::Closed;
+    }
+}
+
+struct ConnectionPool {
+    sandbox: HostSlot,
+    production: HostSlot,
+    shutdown: watch::Sender<bool>,
+}
+
+impl ConnectionPool {
+    fn new() -> Self {
+        let (shutdown, _) = watch::channel(false);
+        Self {
+            sandbox: HostSlot::new(),
+            production: HostSlot::new(),
+            shutdown,
+        }
+    }
+
+    fn slot(&self, environment: PushEnvironment) -> &HostSlot {
+        match environment {
+            PushEnvironment::Sandbox => &self.sandbox,
+            PushEnvironment::Production => &self.production,
+        }
+    }
+
+    fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    fn close_all(&self) {
+        self.sandbox.close();
+        self.production.close();
+        self.shutdown.send_replace(true);
     }
 }
 
@@ -224,9 +412,16 @@ pub struct ApnsTransport {
     machine_name: Option<String>,
     machine_id: Option<MachineId>,
     endpoint: Endpoint,
+    pool: Arc<ConnectionPool>,
     runtime: Handle,
     in_flight: Arc<Semaphore>,
     load_notifications: Arc<dyn Fn() -> NotificationsConfig + Send + Sync>,
+}
+
+impl Drop for ApnsTransport {
+    fn drop(&mut self) {
+        self.pool.close_all();
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +456,7 @@ impl ApnsTransport {
             machine_name,
             machine_id,
             endpoint: Endpoint::Apple { tls },
+            pool: Arc::new(ConnectionPool::new()),
             runtime,
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT_MAX)),
             load_notifications: Arc::new(|| notifications::load().config),
@@ -288,6 +484,7 @@ impl ApnsTransport {
             machine_name: options.machine_name,
             machine_id: options.machine_id,
             endpoint: Endpoint::PlainHttp2 { addr },
+            pool: Arc::new(ConnectionPool::new()),
             runtime,
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT_MAX)),
             load_notifications: Arc::new(move || config.clone()),
@@ -356,6 +553,7 @@ impl PushTransport for ApnsTransport {
             signer: Arc::clone(&self.signer),
             default_bundle_id: self.default_bundle_id.clone(),
             endpoint: self.endpoint.clone(),
+            pool: Arc::clone(&self.pool),
             allowlist: self.allowlist.clone(),
             store: Arc::clone(&self.store),
         };
@@ -375,6 +573,7 @@ struct DeliveryJob {
     signer: Arc<JwtSigner>,
     default_bundle_id: BundleId,
     endpoint: Endpoint,
+    pool: Arc<ConnectionPool>,
     allowlist: Allowlist,
     store: Arc<PushDeviceStore>,
 }
@@ -387,6 +586,7 @@ async fn deliver_all(job: DeliveryJob) {
         signer,
         default_bundle_id,
         endpoint,
+        pool,
         allowlist,
         store,
     } = job;
@@ -414,51 +614,96 @@ async fn deliver_all(job: DeliveryJob) {
         return;
     }
 
+    let jwt: Arc<str> = Arc::from(jwt);
+    let default_bundle_id = Arc::new(default_bundle_id);
+    let mut tasks = JoinSet::new();
+
     for reg in registrations {
-        let topic = reg
-            .bundle_id
-            .as_ref()
-            .map_or(default_bundle_id.as_str(), BundleId::as_str);
-        match timeout(
+        if tasks.len() >= DEVICE_FANOUT_MAX {
+            let _ = tasks.join_next().await;
+        }
+        let endpoint = endpoint.clone();
+        let pool = Arc::clone(&pool);
+        let jwt = Arc::clone(&jwt);
+        let default_bundle_id = Arc::clone(&default_bundle_id);
+        let payload = payload.clone();
+        let signer = Arc::clone(&signer);
+        let store = Arc::clone(&store);
+        tasks.spawn(async move {
+            deliver_device(
+                &endpoint,
+                &pool,
+                &reg,
+                &default_bundle_id,
+                &jwt,
+                payload,
+                &signer,
+                &store,
+            )
+            .await;
+        });
+    }
+
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn deliver_device(
+    endpoint: &Endpoint,
+    pool: &ConnectionPool,
+    reg: &PushRegistration,
+    default_bundle_id: &BundleId,
+    jwt: &str,
+    payload: Bytes,
+    signer: &JwtSigner,
+    store: &PushDeviceStore,
+) {
+    let topic = reg
+        .bundle_id
+        .as_ref()
+        .map_or(default_bundle_id.as_str(), BundleId::as_str);
+    let mut shutdown_rx = pool.subscribe_shutdown();
+    let outcome = tokio::select! {
+        biased;
+        () = wait_closed(&mut shutdown_rx) => return,
+        outcome = timeout(
             REQUEST_TIMEOUT,
-            send_one(&endpoint, &reg, topic, &jwt, payload.clone()),
-        )
-        .await
-        {
-            Ok(Ok(DeliveryStatus::Delivered)) => {}
-            Ok(Ok(DeliveryStatus::EvictToken(reason))) => {
-                if store.evict_token(&reg.token) {
-                    log::say(&format!(
-                        "apns: evicted stale push token for device {} ({reason})",
-                        reg.device
-                    ));
-                }
-            }
-            Ok(Ok(DeliveryStatus::ExpiredToken)) => {
-                signer.invalidate();
+            send_one(endpoint, pool, reg, topic, jwt, payload),
+        ) => outcome,
+    };
+    match outcome {
+        Ok(Ok(DeliveryStatus::Delivered)) => {}
+        Ok(Ok(DeliveryStatus::EvictToken(reason))) => {
+            if store.evict_token(&reg.token) {
                 log::say(&format!(
-                    "apns: provider token expired for device {}; invalidated cache",
+                    "apns: evicted stale push token for device {} ({reason})",
                     reg.device
                 ));
             }
-            Ok(Ok(DeliveryStatus::Rejected { status, reason })) => {
-                log::say(&format!(
-                    "apns: delivery rejected for device {} (HTTP {status}: {reason})",
-                    reg.device
-                ));
-            }
-            Ok(Err(why)) => {
-                log::say(&format!(
-                    "apns: delivery failed for device {}: {why}",
-                    reg.device
-                ));
-            }
-            Err(_) => {
-                log::say(&format!(
-                    "apns: delivery timed out for device {}",
-                    reg.device
-                ));
-            }
+        }
+        Ok(Ok(DeliveryStatus::ExpiredToken)) => {
+            signer.invalidate();
+            log::say(&format!(
+                "apns: provider token expired for device {}; invalidated cache",
+                reg.device
+            ));
+        }
+        Ok(Ok(DeliveryStatus::Rejected { status, reason })) => {
+            log::say(&format!(
+                "apns: delivery rejected for device {} (HTTP {status}: {reason})",
+                reg.device
+            ));
+        }
+        Ok(Err(why)) => {
+            log::say(&format!(
+                "apns: delivery failed for device {}: {why}",
+                reg.device
+            ));
+        }
+        Err(_) => {
+            log::say(&format!(
+                "apns: delivery timed out for device {}",
+                reg.device
+            ));
         }
     }
 }
@@ -472,6 +717,7 @@ enum DeliveryStatus {
 
 async fn send_one(
     endpoint: &Endpoint,
+    pool: &ConnectionPool,
     reg: &PushRegistration,
     topic: &str,
     jwt: &str,
@@ -482,41 +728,22 @@ async fn send_one(
         #[cfg(test)]
         Endpoint::PlainHttp2 { addr } => addr.to_string(),
     };
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(format!(
-            "https://{authority}/3/device/{}",
-            reg.token.as_str()
-        ))
-        .header(header::AUTHORIZATION, format!("bearer {jwt}"))
-        .header("apns-topic", topic)
-        .header("apns-push-type", "alert")
-        .header("apns-priority", "10")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(payload))
-        .map_err(|error| format!("request build failed: {error}"))?;
-
-    let response = match endpoint {
-        Endpoint::Apple { tls } => {
-            let tcp = TcpStream::connect((authority.as_str(), APNS_PORT))
-                .await
-                .map_err(|error| format!("tcp connect failed: {error}"))?;
-            let server_name = ServerName::try_from(authority.clone())
-                .map_err(|_| "invalid APNs server name".to_owned())?;
-            let tls_stream = tls
-                .connect(server_name, tcp)
-                .await
-                .map_err(|error| format!("tls handshake failed: {error}"))?;
-            send_h2(TokioIo::new(tls_stream), req).await?
-        }
-        #[cfg(test)]
-        Endpoint::PlainHttp2 { addr } => {
-            let tcp = TcpStream::connect(*addr)
-                .await
-                .map_err(|error| format!("tcp connect failed: {error}"))?;
-            send_h2(TokioIo::new(tcp), req).await?
-        }
+    let uri = format!("https://{authority}/3/device/{}", reg.token.as_str());
+    let auth = format!("bearer {jwt}");
+    let build_request = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, &auth)
+            .header("apns-topic", topic)
+            .header("apns-push-type", "alert")
+            .header("apns-priority", "10")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(payload.clone()))
+            .map_err(|error| format!("request build failed: {error}"))
     };
+
+    let response = send_h2_pooled(pool, endpoint, reg.environment, build_request).await?;
 
     let status = response.status();
     let body_bytes = Limited::new(response.into_body(), RESPONSE_BYTES_MAX)
@@ -548,24 +775,117 @@ async fn send_one(
     })
 }
 
-async fn send_h2<IO>(
-    io: IO,
+async fn send_h2_pooled(
+    pool: &ConnectionPool,
+    endpoint: &Endpoint,
+    environment: PushEnvironment,
+    build_request: impl Fn() -> Result<Request<Full<Bytes>>, String>,
+) -> Result<http::Response<hyper::body::Incoming>, String> {
+    match send_h2_attempt(pool, endpoint, environment, build_request()?).await {
+        Ok(response) => Ok(response),
+        Err(AttemptFailure::Retryable(_)) => {
+            send_h2_attempt(pool, endpoint, environment, build_request()?)
+                .await
+                .map_err(AttemptFailure::into_message)
+        }
+        Err(AttemptFailure::Fatal(error)) => Err(error),
+    }
+}
+
+async fn send_h2_attempt(
+    pool: &ConnectionPool,
+    endpoint: &Endpoint,
+    environment: PushEnvironment,
     req: Request<Full<Bytes>>,
-) -> Result<http::Response<hyper::body::Incoming>, String>
+) -> Result<http::Response<hyper::body::Incoming>, AttemptFailure> {
+    let slot = pool.slot(environment);
+    let mut acquired = slot
+        .acquire(endpoint, environment, &pool.shutdown)
+        .await
+        .map_err(|error| match error {
+            AcquireError::Closed => AttemptFailure::Fatal("apns transport shut down".to_owned()),
+            AcquireError::Connect(why) => AttemptFailure::Fatal(why),
+        })?;
+    if let Err(error) = acquired.sender.ready().await {
+        slot.evict_if_matches(acquired.generation);
+        let message = format!("http2 connection not ready: {error}");
+        return Err(match acquired.origin {
+            ConnectionOrigin::Reused => AttemptFailure::Retryable(message),
+            ConnectionOrigin::Fresh => AttemptFailure::Fatal(message),
+        });
+    }
+    match acquired.sender.try_send_request(req).await {
+        Ok(response) => Ok(response),
+        Err(mut try_err) => {
+            let unsent = try_err.take_message().is_some();
+            let error = try_err.into_error();
+            slot.evict_if_matches(acquired.generation);
+            let message = format!("http2 request failed: {error}");
+            if acquired.origin == ConnectionOrigin::Reused && (unsent || !error.is_user()) {
+                return Err(AttemptFailure::Retryable(message));
+            }
+            Err(AttemptFailure::Fatal(message))
+        }
+    }
+}
+
+async fn connect_endpoint(
+    endpoint: &Endpoint,
+    environment: PushEnvironment,
+    shutdown: &watch::Sender<bool>,
+) -> Result<SendRequest<Full<Bytes>>, String> {
+    match endpoint {
+        Endpoint::Apple { tls } => {
+            let host = environment.apns_host();
+            let tcp = TcpStream::connect((host, APNS_PORT))
+                .await
+                .map_err(|error| format!("tcp connect failed: {error}"))?;
+            let _ = tcp.set_nodelay(true);
+            let server_name = ServerName::try_from(host.to_owned())
+                .map_err(|_| "invalid APNs server name".to_owned())?;
+            let tls_stream = tls
+                .connect(server_name, tcp)
+                .await
+                .map_err(|error| format!("tls handshake failed: {error}"))?;
+            connect_h2(TokioIo::new(tls_stream), shutdown).await
+        }
+        #[cfg(test)]
+        Endpoint::PlainHttp2 { addr } => {
+            let tcp = TcpStream::connect(*addr)
+                .await
+                .map_err(|error| format!("tcp connect failed: {error}"))?;
+            let _ = tcp.set_nodelay(true);
+            connect_h2(TokioIo::new(tcp), shutdown).await
+        }
+    }
+}
+
+async fn connect_h2<IO>(
+    io: IO,
+    shutdown: &watch::Sender<bool>,
+) -> Result<SendRequest<Full<Bytes>>, String>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+    let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(H2_KEEP_ALIVE_INTERVAL))
+        .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true);
+    let (sender, conn) = builder
+        .handshake(io)
         .await
         .map_err(|error| format!("http2 handshake failed: {error}"))?;
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
+    let mut shutdown_rx = shutdown.subscribe();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = wait_closed(&mut shutdown_rx) => {}
+            _ = conn => {}
+        }
     });
-    let _abort = AbortOnDrop(driver.abort_handle());
-    sender
-        .send_request(req)
-        .await
-        .map_err(|error| format!("http2 request failed: {error}"))
+    Ok(sender)
 }
 
 fn build_tls_connector() -> Result<TlsConnector, String> {
@@ -593,17 +913,20 @@ fn build_tls_connector() -> Result<TlsConnector, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs::{self, Permissions};
     use std::num::NonZeroU32;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hyper::service::service_fn;
     use lune_protocol::made::Made;
     use p256::ecdsa::VerifyingKey;
     use p256::ecdsa::signature::Verifier as _;
     use p256::pkcs8::EncodePrivateKey as _;
+    use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc, oneshot};
 
     use super::*;
     use crate::devices::DeviceId;
@@ -907,5 +1230,818 @@ mod tests {
         config.muted_machines.here = true;
         assert!(!config.allows_push(NotificationCategory::Asked, None));
         assert!(!config.allows_push(NotificationCategory::Asked, Some("local")));
+    }
+
+    fn sample_notice(body: &str) -> PushNotice {
+        PushNotice {
+            title: "lune: claude".to_owned(),
+            body: body.to_owned(),
+            cause: CauseKey::Agent {
+                terminal: "7-123456789".to_owned(),
+            },
+            category: NotificationCategory::Asked,
+            terminal: Some(NotedTerminal {
+                id: NonZeroU32::new(7).unwrap(),
+                made: Made::from_nanos(123_456_789),
+            }),
+            project: Some("lune".to_owned()),
+            worktree: None,
+            pr: None,
+        }
+    }
+
+    fn test_transport(store: Arc<PushDeviceStore>, addr: SocketAddr) -> ApnsTransport {
+        let (pem, _) = generated_pem();
+        let signer = Arc::new(
+            JwtSigner::from_pem_str(&pem, apple_id("ABC1234567"), apple_id("TEAM123456")).unwrap(),
+        );
+        ApnsTransport::for_test(
+            signer,
+            store,
+            addr,
+            Handle::current(),
+            TestApnsOptions {
+                devices_file: None,
+                default_bundle_id: BundleId::parse("com.lorenzolfm.lune").unwrap(),
+                machine_name: Some("mac-mini".to_owned()),
+                machine_id: None,
+                config: NotificationsConfig::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn apns_transport_reuses_single_connection_per_environment() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let (seen_tx, mut seen_rx) = mpsc::channel::<(usize, String)>(32);
+
+            let server_accepted = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let conn_id = server_accepted.fetch_add(1, Ordering::AcqRel) + 1;
+                    let tx = seen_tx.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let tx = tx.clone();
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let _ = req.into_body().collect().await;
+                                let _ = tx.send((conn_id, path)).await;
+                                Ok::<_, hyper::Error>(
+                                    http::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            let sandbox_tokens = [
+                sample_token('1'),
+                sample_token('2'),
+                sample_token('3'),
+                sample_token('4'),
+            ];
+            let prod_tokens = [sample_token('a'), sample_token('b')];
+            for (idx, token) in sandbox_tokens.iter().enumerate() {
+                store
+                    .register(
+                        device(&format!("nSand{idx}CNTRL")),
+                        token.clone(),
+                        PushEnvironment::Sandbox,
+                        None,
+                    )
+                    .unwrap();
+            }
+            for (idx, token) in prod_tokens.iter().enumerate() {
+                store
+                    .register(
+                        device(&format!("nProd{idx}CNTRL")),
+                        token.clone(),
+                        PushEnvironment::Production,
+                        None,
+                    )
+                    .unwrap();
+            }
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            for round in 0..3 {
+                assert_eq!(
+                    transport
+                        .send(&sample_notice(&format!("round {round}")))
+                        .unwrap(),
+                    PushOutcome::Sent
+                );
+            }
+
+            let patience = lune_waits::Patience::begun();
+            let mut sandbox_conns = HashSet::new();
+            let mut prod_conns = HashSet::new();
+            for _ in 0..18 {
+                let (conn_id, path) = patience
+                    .awaited("reused apns request received", seen_rx.recv())
+                    .await
+                    .unwrap();
+                if sandbox_tokens.iter().any(|t| path.ends_with(t.as_str())) {
+                    sandbox_conns.insert(conn_id);
+                } else if prod_tokens.iter().any(|t| path.ends_with(t.as_str())) {
+                    prod_conns.insert(conn_id);
+                } else {
+                    panic!("unexpected token path: {path}");
+                }
+            }
+
+            assert_eq!(accepted.load(Ordering::Acquire), 2);
+            assert_eq!(sandbox_conns.len(), 1);
+            assert_eq!(prod_conns.len(), 1);
+            assert_ne!(sandbox_conns, prod_conns);
+
+            drop(transport);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn apns_transport_fans_out_concurrently_without_stalling_healthy_devices() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let stalled_token = sample_token('1');
+            let healthy_token = sample_token('2');
+            let stalled_path = format!("/3/device/{}", stalled_token.as_str());
+
+            let stalled_arrived = Arc::new(Notify::new());
+            let release_stalled = Arc::new(Notify::new());
+            let (healthy_tx, mut healthy_rx) = mpsc::channel::<String>(4);
+
+            let arrived_for_server = Arc::clone(&stalled_arrived);
+            let release_for_server = Arc::clone(&release_stalled);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let stalled_path = stalled_path.clone();
+                    let arrived = Arc::clone(&arrived_for_server);
+                    let release = Arc::clone(&release_for_server);
+                    let healthy_tx = healthy_tx.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let stalled_path = stalled_path.clone();
+                            let arrived = Arc::clone(&arrived);
+                            let release = Arc::clone(&release);
+                            let healthy_tx = healthy_tx.clone();
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let _ = req.into_body().collect().await;
+                                if path == stalled_path {
+                                    arrived.notify_one();
+                                    release.notified().await;
+                                } else {
+                                    let _ = healthy_tx.send(path).await;
+                                }
+                                Ok::<_, hyper::Error>(
+                                    http::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            store
+                .register(
+                    device("nAlpha1CNTRL"),
+                    stalled_token,
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+            store
+                .register(
+                    device("nBeta2CNTRL"),
+                    healthy_token.clone(),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            assert_eq!(
+                transport.send(&sample_notice("fanout check")).unwrap(),
+                PushOutcome::Sent
+            );
+
+            let patience = lune_waits::Patience::begun();
+            patience
+                .awaited(
+                    "stalled device request arrived concurrently",
+                    stalled_arrived.notified(),
+                )
+                .await;
+            let delivered_path = patience
+                .awaited(
+                    "healthy device receives push while stalled device blocks",
+                    healthy_rx.recv(),
+                )
+                .await
+                .unwrap();
+
+            assert!(delivered_path.ends_with(healthy_token.as_str()));
+            release_stalled.notify_one();
+
+            drop(transport);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn apns_transport_reconnects_after_server_closes_connection() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let (seen_tx, mut seen_rx) = mpsc::channel::<(usize, String)>(8);
+            let (first_closed_tx, first_closed_rx) = oneshot::channel::<()>();
+
+            let server_accepted = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                let mut first_closed_tx = Some(first_closed_tx);
+                for conn_index in 1..=2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    server_accepted.fetch_add(1, Ordering::AcqRel);
+                    let tx = seen_tx.clone();
+                    let (first_req_tx, first_req_rx) = oneshot::channel::<()>();
+                    let first_req_tx = Arc::new(Mutex::new(Some(first_req_tx)));
+                    let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let tx = tx.clone();
+                        let first_req_tx = Arc::clone(&first_req_tx);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let _ = req.into_body().collect().await;
+                            let _ = tx.send((conn_index, path)).await;
+                            if let Some(done) = first_req_tx
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                            {
+                                let _ = done.send(());
+                            }
+                            Ok::<_, hyper::Error>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service);
+                    if conn_index == 1 {
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = first_req_rx => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
+                        if let Some(done) = first_closed_tx.take() {
+                            let _ = done.send(());
+                        }
+                    } else {
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                    }
+                }
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            let token = sample_token('c');
+            store
+                .register(
+                    device("nRecon1CNTRL"),
+                    token.clone(),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            let patience = lune_waits::Patience::begun();
+
+            assert_eq!(
+                transport.send(&sample_notice("before close")).unwrap(),
+                PushOutcome::Sent
+            );
+            let (first_conn, first_path) = patience
+                .awaited("first notification delivered", seen_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(first_conn, 1);
+            assert!(first_path.ends_with(token.as_str()));
+
+            patience
+                .awaited("server closed first h2 connection", first_closed_rx)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                transport.send(&sample_notice("after close")).unwrap(),
+                PushOutcome::Sent
+            );
+            let (second_conn, second_path) = patience
+                .awaited(
+                    "second notification delivered after reconnect",
+                    seen_rx.recv(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(second_conn, 2);
+            assert!(second_path.ends_with(token.as_str()));
+            assert_eq!(accepted.load(Ordering::Acquire), 2);
+
+            drop(transport);
+            patience
+                .awaited("reconnect test server finishes", server)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn apns_transport_drop_aborts_pooled_connection_drivers() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let (seen_tx, mut seen_rx) = mpsc::channel::<String>(4);
+            let (conn_closed_tx, mut conn_closed_rx) = oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let seen_tx = seen_tx.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        let _ = seen_tx.send(path).await;
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+                let _ = conn_closed_tx.send(());
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            let token = sample_token('9');
+            store
+                .register(
+                    device("nDrop1CNTRL"),
+                    token.clone(),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            let patience = lune_waits::Patience::begun();
+
+            assert_eq!(
+                transport.send(&sample_notice("keep open")).unwrap(),
+                PushOutcome::Sent
+            );
+            let delivered = patience
+                .awaited("initial notification delivered", seen_rx.recv())
+                .await
+                .unwrap();
+            assert!(delivered.ends_with(token.as_str()));
+            assert!(
+                matches!(
+                    conn_closed_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "pooled connection should remain open while ApnsTransport is alive"
+            );
+
+            drop(transport);
+
+            patience
+                .awaited(
+                    "pooled connection closes promptly after ApnsTransport drop",
+                    conn_closed_rx,
+                )
+                .await
+                .unwrap();
+            patience
+                .awaited("drop test server finishes", server)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn apns_transport_eviction_preserves_other_in_flight_streams() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let slow_token = sample_token('1');
+            let fast_token = sample_token('2');
+            let slow_path = format!("/3/device/{}", slow_token.as_str());
+
+            let slow_arrived = Arc::new(Notify::new());
+            let release_slow = Arc::new(Notify::new());
+            let (conn1_closed_tx, conn1_closed_rx) = oneshot::channel::<()>();
+            let (conn2_tx, mut conn2_rx) = mpsc::channel::<String>(4);
+
+            let slow_arrived_srv = Arc::clone(&slow_arrived);
+            let release_slow_srv = Arc::clone(&release_slow);
+            let server = tokio::spawn(async move {
+                let (stream1, _) = listener.accept().await.unwrap();
+                let slow_path_1 = slow_path.clone();
+                let arrived = Arc::clone(&slow_arrived_srv);
+                let release = Arc::clone(&release_slow_srv);
+                let service1 = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let slow_path = slow_path_1.clone();
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        if path == slow_path {
+                            arrived.notify_one();
+                            release.notified().await;
+                            return Ok::<_, hyper::Error>(
+                                http::Response::builder()
+                                    .status(StatusCode::GONE)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"reason":"Unregistered"}"#,
+                                    )))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let conn1_task = tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream1), service1)
+                        .await;
+                    let _ = conn1_closed_tx.send(());
+                });
+
+                let (stream2, _) = listener.accept().await.unwrap();
+                let conn2_tx_srv = conn2_tx.clone();
+                let service2 = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let tx = conn2_tx_srv.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        let _ = tx.send(path).await;
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let conn2_task = tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream2), service2)
+                        .await;
+                });
+
+                let _ = conn1_task.await;
+                let _ = conn2_task.await;
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            store
+                .register(
+                    device("nSlow1CNTRL"),
+                    slow_token.clone(),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            let patience = lune_waits::Patience::begun();
+
+            assert_eq!(
+                transport.send(&sample_notice("first in flight")).unwrap(),
+                PushOutcome::Sent
+            );
+            patience
+                .awaited("first request arrived on conn 1", slow_arrived.notified())
+                .await;
+
+            transport
+                .pool
+                .slot(PushEnvironment::Sandbox)
+                .evict_if_matches(1);
+
+            store
+                .register(
+                    device("nFast2CNTRL"),
+                    fast_token.clone(),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                transport.send(&sample_notice("second reconnects")).unwrap(),
+                PushOutcome::Sent
+            );
+
+            let mut saw_fast_on_conn2 = false;
+            for _ in 0..2 {
+                let path = patience
+                    .awaited("second notice delivered on conn 2", conn2_rx.recv())
+                    .await
+                    .unwrap();
+                if path.ends_with(fast_token.as_str()) {
+                    saw_fast_on_conn2 = true;
+                }
+            }
+            assert!(saw_fast_on_conn2);
+
+            release_slow.notify_one();
+
+            lune_waits::eventually_async(
+                "in-flight stream on evicted conn 1 completes and evicts 410 token",
+                || {
+                    let store = Arc::clone(&store);
+                    let slow = slow_token.clone();
+                    async move {
+                        (!store.snapshot().iter().any(|reg| reg.token == slow)).then_some(())
+                    }
+                },
+            )
+            .await;
+
+            patience
+                .awaited(
+                    "evicted conn 1 drains and closes without leaking driver",
+                    conn1_closed_rx,
+                )
+                .await
+                .unwrap();
+
+            drop(transport);
+            patience
+                .awaited("eviction preservation server finishes", server)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn apns_transport_retries_reused_connection_when_peer_drops_mid_request() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let (seen_tx, mut seen_rx) = mpsc::channel::<(usize, String)>(8);
+
+            let server_accepted = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                let (stream1, _) = listener.accept().await.unwrap();
+                server_accepted.fetch_add(1, Ordering::AcqRel);
+                let (drop_conn_tx, drop_conn_rx) = oneshot::channel::<()>();
+                let drop_conn_tx = Arc::new(Mutex::new(Some(drop_conn_tx)));
+                let req_count = Arc::new(AtomicUsize::new(0));
+                let tx1 = seen_tx.clone();
+                let service1 = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let tx = tx1.clone();
+                    let drop_tx = Arc::clone(&drop_conn_tx);
+                    let count = req_count.fetch_add(1, Ordering::AcqRel) + 1;
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        if count == 1 {
+                            let _ = tx.send((1, path)).await;
+                            return Ok::<_, hyper::Error>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        if let Some(done) = drop_tx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                        {
+                            let _ = done.send(());
+                        }
+                        std::future::pending::<Result<http::Response<Full<Bytes>>, hyper::Error>>()
+                            .await
+                    }
+                });
+                let conn1 = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream1), service1);
+                tokio::select! {
+                    _ = conn1 => {}
+                    _ = drop_conn_rx => {}
+                }
+
+                let (stream2, _) = listener.accept().await.unwrap();
+                server_accepted.fetch_add(1, Ordering::AcqRel);
+                let tx2 = seen_tx.clone();
+                let service2 = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let tx = tx2.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        let _ = tx.send((2, path)).await;
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream2), service2)
+                    .await;
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            let token = sample_token('a');
+            store
+                .register(
+                    device("nDropMid1CNTRL"),
+                    token.clone(),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            let patience = lune_waits::Patience::begun();
+
+            assert_eq!(
+                transport.send(&sample_notice("first ok")).unwrap(),
+                PushOutcome::Sent
+            );
+            let (conn1, path1) = patience
+                .awaited("first notice delivered on conn 1", seen_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(conn1, 1);
+            assert!(path1.ends_with(token.as_str()));
+
+            assert_eq!(
+                transport
+                    .send(&sample_notice("second hits mid-request drop"))
+                    .unwrap(),
+                PushOutcome::Sent
+            );
+            let (conn2, path2) = patience
+                .awaited("second notice retried on conn 2", seen_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(conn2, 2);
+            assert!(path2.ends_with(token.as_str()));
+            assert_eq!(accepted.load(Ordering::Acquire), 2);
+
+            drop(transport);
+            patience
+                .awaited("mid-request drop server finishes", server)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn apns_transport_drop_cancels_in_flight_connect_promptly() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+            let (eof_tx, mut eof_rx) = oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = accepted_tx.send(());
+                let mut buf = [0_u8; 256];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = eof_tx.send(());
+            });
+
+            let store = Arc::new(PushDeviceStore::in_memory());
+            store
+                .register(
+                    device("nHang1CNTRL"),
+                    sample_token('8'),
+                    PushEnvironment::Sandbox,
+                    None,
+                )
+                .unwrap();
+
+            let transport = test_transport(Arc::clone(&store), addr);
+            let in_flight = Arc::clone(&transport.in_flight);
+            let patience = lune_waits::Patience::begun();
+
+            assert_eq!(
+                transport.send(&sample_notice("hung handshake")).unwrap(),
+                PushOutcome::Sent
+            );
+            patience
+                .awaited("server accepted stalled handshake socket", accepted_rx)
+                .await
+                .unwrap();
+            assert!(matches!(
+                eof_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(in_flight.available_permits(), IN_FLIGHT_MAX - 1);
+
+            drop(transport);
+
+            patience
+                .awaited("stalled handshake socket closes on transport drop", eof_rx)
+                .await
+                .unwrap();
+            lune_waits::eventually_async("in-flight permit released on transport drop", || {
+                let in_flight = Arc::clone(&in_flight);
+                async move { (in_flight.available_permits() == IN_FLIGHT_MAX).then_some(()) }
+            })
+            .await;
+
+            patience
+                .awaited("stalled handshake server finishes", server)
+                .await
+                .unwrap();
+        });
     }
 }
