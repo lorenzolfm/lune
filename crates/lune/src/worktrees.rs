@@ -168,8 +168,8 @@ fn said_unready(unready: Unready, refused: &str) -> String {
     }
 }
 
-fn in_doubt(maybe: &str) -> impl Fn(String) -> Unready + '_ {
-    move |why| Unready::InDoubt(format!("{why}, so {maybe}"))
+fn in_doubt(why: &str, maybe: &str) -> Unready {
+    Unready::InDoubt(format!("{why}, so {maybe}"))
 }
 
 fn run_unready<T>(
@@ -182,9 +182,9 @@ fn run_unready<T>(
         .map_err(|unready| said_unready(unready, refused))
 }
 
-fn made_worktree(id: u64, late: impl FnOnce(String) -> Unready) -> Result<Landing, Unready> {
+fn made_worktree(id: u64, maybe: &str) -> Result<Landing, Unready> {
     WorktreeId::of(id)
-        .ok_or_else(|| late(zero("worktree")))
+        .ok_or_else(|| in_doubt(&zero("worktree"), maybe))
         .map(Landed::Made)
         .map(Landing::Worktree)
 }
@@ -219,19 +219,19 @@ async fn streamed_unready<M, P>(
     answer: Result<luned::Held<Streaming<M>>, Unasked>,
     patience: Duration,
     missing_log: &str,
-    late: impl Fn(String) -> Unready,
+    maybe: &str,
     payload: impl FnOnce(M) -> Option<P>,
 ) -> Result<P, Unready> {
     let mut answer = answer.map_err(|unasked| unbranched_asked(&unasked))?;
     let answered = answered_within(
         patience,
         async { answer.message().await.map_err(|status| unbranched(&status)) },
-        &late,
+        |why| in_doubt(&why, maybe),
     )
     .await?;
     answered.and_then(payload).ok_or_else(|| {
         luned::log::say(missing_log);
-        late(plain(WorktreeOp::MissingResult))
+        in_doubt(&plain(WorktreeOp::MissingResult), maybe)
     })
 }
 
@@ -368,18 +368,18 @@ fn branched_target(
         opens: None,
         folder,
     };
-    let late = in_doubt("the worktree may be made");
+    let maybe = "the worktree may be made";
     run_unready(path, "no worktree made", async |daemon| {
         let answer = daemon.make_worktree(daemon::ASKING, request).await;
         let landed = streamed_unready(
             answer,
             links::WORKTREE_PATIENCE,
             "make_worktree RPC ended with no worktree",
-            &late,
+            maybe,
             |answered| answered.landed,
         )
         .await?;
-        let id = |id| WorktreeId::of(id).ok_or_else(|| late(zero("worktree")));
+        let id = |id| WorktreeId::of(id).ok_or_else(|| in_doubt(&zero("worktree"), maybe));
         match landed {
             Answered::Made(made) | Answered::Started(made) => id(made).map(Landed::Made),
             Answered::Found(found) => id(found).map(Landed::Found),
@@ -828,21 +828,20 @@ pub fn cloned(
     };
     let refused = format!("nothing cloned for {repository}");
     let maybe = format!("{repository} may be cloned");
-    let late = in_doubt(&maybe);
     run_unready(path, &refused, async |daemon| {
         let answer = daemon.clone_repository(daemon::ASKING, request).await;
         let landed = streamed_unready(
             answer,
             CLONE_PATIENCE,
             "clone_repository RPC ended with no cloned project",
-            &late,
+            &maybe,
             |answered| answered.landed,
         )
         .await?;
         match landed {
-            ClonedAnswered::Worktree(id) => made_worktree(id, &late),
+            ClonedAnswered::Worktree(id) => made_worktree(id, &maybe),
             ClonedAnswered::Project(id) => ProjectId::of(id)
-                .ok_or_else(|| late(zero("project")))
+                .ok_or_else(|| in_doubt(&zero("project"), &maybe))
                 .map(Landing::Unopened),
         }
     })
@@ -862,18 +861,17 @@ pub fn made_new(
     let named = folder.target();
     let refused = format!("no project made at {named}");
     let maybe = format!("{named} may be made");
-    let late = in_doubt(&maybe);
     run_unready(path, &refused, async |daemon| {
         let answer = daemon.new_project(daemon::ASKING, request).await;
         let worktree = streamed_unready(
             answer,
             CLONE_PATIENCE,
             "new_project RPC ended with no new project",
-            &late,
+            &maybe,
             |answered| Some(answered.worktree),
         )
         .await?;
-        made_worktree(worktree, &late)
+        made_worktree(worktree, &maybe)
     })
 }
 
@@ -888,7 +886,7 @@ pub fn start_scratch(
         prompt: prompt.to_owned(),
         opens: Some(opens.to_api()),
     };
-    let late = in_doubt("scratch run may have started");
+    let maybe = "scratch run may have started";
     run_unready(path, "no scratch run started", async |daemon| {
         let answered = answered_within(
             daemon::ASKING.waits(),
@@ -898,10 +896,10 @@ pub fn start_scratch(
                     .await
                     .map_err(|unasked| unbranched_asked(&unasked))
             },
-            &late,
+            |why| in_doubt(&why, maybe),
         )
         .await?;
-        made_worktree(answered.worktree, &late)
+        made_worktree(answered.worktree, maybe)
     })
 }
 
@@ -921,18 +919,17 @@ pub fn promote_scratch(
     let named = folder.target();
     let refused = format!("no project promoted to {named}");
     let maybe = format!("{named} may be made");
-    let late = in_doubt(&maybe);
     run_unready(path, &refused, async |daemon| {
         let answer = daemon.promote_scratch(daemon::ASKING, request).await;
         let worktree = streamed_unready(
             answer,
             CLONE_PATIENCE,
             "promote_scratch RPC ended with no promoted project",
-            &late,
+            &maybe,
             |answered| Some(answered.worktree),
         )
         .await?;
-        made_worktree(worktree, &late)
+        made_worktree(worktree, &maybe)
     })
 }
 
@@ -1439,17 +1436,15 @@ mod tests {
 
     #[test]
     fn made_worktree_rejects_zero_and_wraps_nonzero_ids() {
-        let late = in_doubt("the worktree may be made");
+        let maybe = "the worktree may be made";
         assert_eq!(
-            made_worktree(7, &late),
+            made_worktree(7, maybe),
             Ok(Landing::Worktree(Landed::Made(WorktreeId::of(7).unwrap())))
         );
         let invalid = plain(WorktreeOp::InvalidId);
         assert_eq!(
-            made_worktree(0, &late),
-            Err(Unready::InDoubt(format!(
-                "{invalid}, so the worktree may be made"
-            )))
+            made_worktree(0, maybe),
+            Err(Unready::InDoubt(format!("{invalid}, so {maybe}")))
         );
     }
 }
