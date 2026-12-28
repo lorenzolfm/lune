@@ -2427,20 +2427,13 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let orchestrators = self.orchestrators.clone();
-        let response = blocking(move || -> Result<StartOrchestratorResponse, DaemonError> {
-            let reply =
-                orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Start {
-                    target: parsed_target,
-                    harness: parsed_harness,
-                    launch_options: parsed_launch,
-                    answer,
-                })
-                .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
-            reply.map_err(|why| PreconditionFailed::new(why).into())
+        self.ask_orchestrators(move |answer| orchestrators::Command::Start {
+            target: parsed_target,
+            harness: parsed_harness,
+            launch_options: parsed_launch,
+            answer,
         })
-        .await??;
-        Ok(Response::new(response))
+        .await
     }
 
     async fn stop_orchestrator(
@@ -2455,17 +2448,11 @@ impl Daemon for Host {
                 .stop_orchestrator(StopOrchestratorRequest { on: None, target })
                 .await;
         }
-        let orchestrators = self.orchestrators.clone();
-        let response = blocking(move || -> Result<StopOrchestratorResponse, DaemonError> {
-            let reply = orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Stop {
-                target: parsed_target,
-                answer,
-            })
-            .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
-            reply.map_err(|why| PreconditionFailed::new(why).into())
+        self.ask_orchestrators(|answer| orchestrators::Command::Stop {
+            target: parsed_target,
+            answer,
         })
-        .await??;
-        Ok(Response::new(response))
+        .await
     }
 
     async fn list_orchestrators(
@@ -2478,16 +2465,8 @@ impl Daemon for Host {
                 .list_orchestrators(ListOrchestratorsRequest { on: None })
                 .await;
         }
-        let orchestrators = self.orchestrators.clone();
-        let response = blocking(move || -> Result<ListOrchestratorsResponse, DaemonError> {
-            let reply = orchestrators::ask(&orchestrators, |answer| orchestrators::Command::List {
-                answer,
-            })
-            .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
-            reply.map_err(|why| PreconditionFailed::new(why).into())
-        })
-        .await??;
-        Ok(Response::new(response))
+        self.ask_orchestrators(|answer| orchestrators::Command::List { answer })
+            .await
     }
 
     async fn note_journal(
@@ -3861,19 +3840,7 @@ impl Daemon for Host {
             .map_err(InvalidRequest::new)?;
         let parsed_mode =
             lune_domain::flows::FlowMode::of_api(mode).map_err(InvalidRequest::new)?;
-        let parsed_harness = match api::Harness::try_from(harness) {
-            Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
-            Ok(api::Harness::Pi) => Harness::Pi,
-            Ok(api::Harness::Antigravity) => Harness::Antigravity,
-            Ok(api::Harness::Codex) => Harness::Codex,
-            Ok(api::Harness::Custom) => {
-                return Err(PreconditionFailed::new("custom agents do not run flows").into());
-            }
-            Err(_) => {
-                return Err(InvalidRequest::new("harness: unknown harness").into());
-            }
-        };
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let flow_harness = parse_flow_harness(harness)?;
         let flow_terms::AskedStart {
             prompt,
             effort,
@@ -3913,10 +3880,8 @@ impl Daemon for Host {
             },
             None => FlowEntry::PullRequest,
         };
-        let layouts = self.layouts.clone();
-        let flows = self.flows.clone();
-        let started = blocking(move || -> Result<_, DaemonError> {
-            let folder = worktree_folder(&layouts, worktree_id)?;
+        self.start_flow_response(move |layouts, flows| {
+            let folder = worktree_folder(layouts, worktree_id)?;
             let parsed_entry = match flows::ops::check_start(&folder.dir, parsed_entry) {
                 Ok(entry) => entry,
                 Err(why) => {
@@ -3928,14 +3893,14 @@ impl Daemon for Host {
                 }
             };
             let terms = flow_terms::Resolver {
-                layouts: &layouts,
-                flows: &flows,
+                layouts,
+                flows,
                 worktree: worktree_id,
                 folder: &folder,
                 own_pr: flow_terms::OwnPr::of_entry(&parsed_entry),
             }
             .terms(asked_terms)?;
-            let result = flows::ask(&flows, |answer| flows::Command::Start {
+            ask_flows(flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
                 flow_name,
@@ -3946,13 +3911,9 @@ impl Daemon for Host {
                 effort: parsed_effort,
                 terms,
                 answer,
-            })?;
-            result.map_err(|why| PreconditionFailed::new(why).into())
+            })
         })
-        .await??;
-        Ok(Response::new(FlowStateResponse {
-            flow: Some(started),
-        }))
+        .await
     }
 
     async fn start_review_flow(
@@ -3971,16 +3932,7 @@ impl Daemon for Host {
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
-        let parsed_harness = match api::Harness::try_from(harness) {
-            Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
-            Ok(api::Harness::Pi) => Harness::Pi,
-            Ok(api::Harness::Antigravity) => Harness::Antigravity,
-            Ok(api::Harness::Codex) => Harness::Codex,
-            Ok(api::Harness::Custom) => {
-                return Err(PreconditionFailed::new("custom agents do not run flows").into());
-            }
-            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
-        };
+        let flow_harness = parse_flow_harness(harness)?;
         let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
             .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))?;
         let expected_head = expected_head_sha
@@ -4011,11 +3963,8 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
-        let layouts = self.layouts.clone();
-        let flows = self.flows.clone();
-        let started = blocking(move || -> Result<_, DaemonError> {
-            let folder = worktree_folder(&layouts, worktree_id)?;
+        self.start_flow_response(move |layouts, flows| {
+            let folder = worktree_folder(layouts, worktree_id)?;
             let base = flows::ops::prepare_review_start(&folder.dir, pr, expected_head.as_ref())
                 .map_err(PreconditionFailed::new)?;
             let review = match since_head {
@@ -4027,20 +3976,16 @@ impl Daemon for Host {
                 ),
                 None => base,
             };
-            let result = flows::ask(&flows, |answer| flows::Command::StartReview {
+            ask_flows(flows, |answer| flows::Command::StartReview {
                 worktree: worktree_id,
                 folder,
                 harness: flow_harness,
                 review,
                 review_skills: parsed_review_skills,
                 answer,
-            })?;
-            result.map_err(|why| PreconditionFailed::new(why).into())
+            })
         })
-        .await??;
-        Ok(Response::new(FlowStateResponse {
-            flow: Some(started),
-        }))
+        .await
     }
 
     async fn start_review_fix_flow(
@@ -4058,16 +4003,7 @@ impl Daemon for Host {
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
-        let parsed_harness = match api::Harness::try_from(harness) {
-            Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
-            Ok(api::Harness::Pi) => Harness::Pi,
-            Ok(api::Harness::Antigravity) => Harness::Antigravity,
-            Ok(api::Harness::Codex) => Harness::Codex,
-            Ok(api::Harness::Custom) => {
-                return Err(PreconditionFailed::new("custom agents do not run flows").into());
-            }
-            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
-        };
+        let flow_harness = parse_flow_harness(harness)?;
         let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
             .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))?;
         let reviewed_head = lune_domain::flows::GitOid::parse(&reviewed_head_sha)
@@ -4091,26 +4027,19 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
-        let layouts = self.layouts.clone();
-        let flows = self.flows.clone();
-        let started = blocking(move || -> Result<_, DaemonError> {
-            let folder = worktree_folder(&layouts, worktree_id)?;
+        self.start_flow_response(move |layouts, flows| {
+            let folder = worktree_folder(layouts, worktree_id)?;
             flows::ops::check_review_fix_worktree(&folder.dir, fix.pr())
                 .map_err(PreconditionFailed::new)?;
-            let result = flows::ask(&flows, |answer| flows::Command::StartReviewFix {
+            ask_flows(flows, |answer| flows::Command::StartReviewFix {
                 worktree: worktree_id,
                 folder,
                 harness: flow_harness,
                 fix,
                 answer,
-            })?;
-            result.map_err(|why| PreconditionFailed::new(why).into())
+            })
         })
-        .await??;
-        Ok(Response::new(FlowStateResponse {
-            flow: Some(started),
-        }))
+        .await
     }
 
     async fn control_flow(
@@ -5597,6 +5526,39 @@ impl Host {
         Ok(Response::new(response))
     }
 
+    async fn ask_orchestrators<T: Send + 'static>(
+        &self,
+        question: impl FnOnce(oneshot::Sender<Result<T, String>>) -> orchestrators::Command
+        + Send
+        + 'static,
+    ) -> Result<Response<T>, Status> {
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<T, DaemonError> {
+            let reply = orchestrators::ask(&orchestrators, question)
+                .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn start_flow_response(
+        &self,
+        start: impl FnOnce(
+            &SyncSender<layouts::Command>,
+            &SyncSender<flows::Command>,
+        ) -> Result<api::FlowSummary, DaemonError>
+        + Send
+        + 'static,
+    ) -> Result<Response<FlowStateResponse>, Status> {
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let started = blocking(move || start(&layouts, &flows)).await??;
+        Ok(Response::new(FlowStateResponse {
+            flow: Some(started),
+        }))
+    }
+
     async fn trust_ask(&self, target: Option<crate::asks::AskTrustTarget>) {
         let Some(target) = target else {
             return;
@@ -5816,6 +5778,30 @@ fn automation_daemon_error(error: crate::automations::AutomationError) -> Daemon
             PreconditionFailed::new(why).into()
         }
     }
+}
+
+fn parse_flow_harness(harness: i32) -> Result<FlowHarness, DaemonError> {
+    let parsed = match api::Harness::try_from(harness) {
+        Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
+        Ok(api::Harness::Pi) => Harness::Pi,
+        Ok(api::Harness::Antigravity) => Harness::Antigravity,
+        Ok(api::Harness::Codex) => Harness::Codex,
+        Ok(api::Harness::Custom) => {
+            return Err(PreconditionFailed::new("custom agents do not run flows").into());
+        }
+        Err(_) => {
+            return Err(InvalidRequest::field(RequestField::Harness, "unknown harness").into());
+        }
+    };
+    FlowHarness::of(parsed).map_err(|why| PreconditionFailed::new(why).into())
+}
+
+fn ask_flows<T>(
+    flows: &SyncSender<flows::Command>,
+    question: impl FnOnce(oneshot::Sender<Result<T, String>>) -> flows::Command,
+) -> Result<T, DaemonError> {
+    let result = flows::ask(flows, question)?;
+    result.map_err(|why| PreconditionFailed::new(why).into())
 }
 
 #[cfg(test)]
@@ -6711,6 +6697,199 @@ mod tests {
             assert_eq!(precondition.message(), "automation not found");
         });
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn parse_flow_harness_maps_valid_custom_and_unknown_values() {
+        assert_eq!(
+            super::parse_flow_harness(api::Harness::Unspecified.into()).unwrap(),
+            lune_domain::agent::FlowHarness::ClaudeCode
+        );
+        assert_eq!(
+            super::parse_flow_harness(api::Harness::ClaudeCode.into()).unwrap(),
+            lune_domain::agent::FlowHarness::ClaudeCode
+        );
+        assert_eq!(
+            super::parse_flow_harness(api::Harness::Pi.into()).unwrap(),
+            lune_domain::agent::FlowHarness::Pi
+        );
+        assert_eq!(
+            super::parse_flow_harness(api::Harness::Antigravity.into()).unwrap(),
+            lune_domain::agent::FlowHarness::Antigravity
+        );
+        assert_eq!(
+            super::parse_flow_harness(api::Harness::Codex.into()).unwrap(),
+            lune_domain::agent::FlowHarness::Codex
+        );
+
+        let custom =
+            Status::from(super::parse_flow_harness(api::Harness::Custom.into()).unwrap_err());
+        assert_eq!(custom.code(), Code::FailedPrecondition);
+        assert_eq!(custom.message(), "custom agents do not run flows");
+
+        let unknown = Status::from(super::parse_flow_harness(999).unwrap_err());
+        assert_eq!(unknown.code(), Code::InvalidArgument);
+        assert_eq!(unknown.message(), "harness: unknown harness");
+    }
+
+    #[test]
+    fn ask_orchestrators_returns_actor_reply() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host = Host {
+            orchestrators: tx,
+            ..host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0)
+        };
+        let responder = std::thread::spawn(move || {
+            let command = rx.recv().unwrap();
+            match command {
+                crate::orchestrators::Command::List { answer } => {
+                    let _ = answer.send(Ok(api::ListOrchestratorsResponse::default()));
+                }
+                _ => panic!("expected List command"),
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let response = runtime
+            .block_on(
+                host.ask_orchestrators(|answer| crate::orchestrators::Command::List { answer }),
+            )
+            .unwrap();
+        assert_eq!(
+            response.into_inner(),
+            api::ListOrchestratorsResponse::default()
+        );
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn ask_orchestrators_reports_stopped_actor_as_failed_precondition() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let host = Host {
+            orchestrators: tx,
+            ..host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let status = runtime
+            .block_on(
+                host.ask_orchestrators(|answer| crate::orchestrators::Command::List { answer }),
+            )
+            .unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "orchestrators actor stopped");
+    }
+
+    #[test]
+    fn ask_orchestrators_maps_inner_error_to_failed_precondition() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host = Host {
+            orchestrators: tx,
+            ..host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0)
+        };
+        let responder = std::thread::spawn(move || match rx.recv().unwrap() {
+            crate::orchestrators::Command::List { answer } => {
+                let _ = answer.send(Err("orchestrator unavailable".to_owned()));
+            }
+            _ => panic!("expected List command"),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let status = runtime
+            .block_on(
+                host.ask_orchestrators(|answer| crate::orchestrators::Command::List { answer }),
+            )
+            .unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "orchestrator unavailable");
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn start_flow_response_wraps_reply_and_maps_errors() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let host = Host {
+            flows: tx,
+            ..host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0)
+        };
+        let expected = api::FlowSummary {
+            worktree: 7,
+            ..api::FlowSummary::default()
+        };
+        let reply = expected.clone();
+        let responder = std::thread::spawn(move || {
+            match rx.recv().unwrap() {
+                crate::flows::Command::Start { answer, .. } => {
+                    let _ = answer.send(Ok(reply));
+                }
+                _ => panic!("expected Start command"),
+            }
+            match rx.recv().unwrap() {
+                crate::flows::Command::Start { answer, .. } => {
+                    let _ = answer.send(Err("flow already running".to_owned()));
+                }
+                _ => panic!("expected Start command"),
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sample_start = |answer| crate::flows::Command::Start {
+            worktree: lune_domain::projects::WorktreeId::of(7).unwrap(),
+            folder: crate::layouts::Rooted {
+                dir: lune_domain::projects::Dir::parse("/tmp/repo").unwrap(),
+                project: lune_domain::projects::ProjectId::of(1).unwrap(),
+                revision: crate::projects::Revision::default(),
+            },
+            flow_name: None,
+            mode: lune_domain::flows::FlowMode::Interactive,
+            harness: lune_domain::agent::FlowHarness::ClaudeCode,
+            entry: lune_domain::flows::FlowEntry::PullRequest,
+            review_skills: lune_domain::flows::ShipReviewSkills::Default,
+            effort: None,
+            terms: lune_domain::flows::StartTerms::default(),
+            answer,
+        };
+        runtime.block_on(async {
+            let started = host
+                .start_flow_response(move |_layouts, flows| super::ask_flows(flows, sample_start))
+                .await
+                .unwrap();
+            assert_eq!(
+                started.into_inner(),
+                api::FlowStateResponse {
+                    flow: Some(expected),
+                }
+            );
+
+            let failed = host
+                .start_flow_response(move |_layouts, flows| super::ask_flows(flows, sample_start))
+                .await
+                .unwrap_err();
+            assert_eq!(failed.code(), Code::FailedPrecondition);
+            assert_eq!(failed.message(), "flow already running");
+        });
+        responder.join().unwrap();
+
+        let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
+        drop(stopped_rx);
+        let stopped_host = Host {
+            flows: stopped_tx,
+            ..host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0)
+        };
+        let stopped =
+            runtime
+                .block_on(stopped_host.start_flow_response(move |_layouts, flows| {
+                    super::ask_flows(flows, sample_start)
+                }))
+                .unwrap_err();
+        assert_eq!(stopped.code(), Code::Unavailable);
+        assert_eq!(stopped.message(), "the flows actor has stopped");
     }
 
     #[test]
