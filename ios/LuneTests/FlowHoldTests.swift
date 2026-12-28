@@ -1,5 +1,7 @@
 import LunePhone
+import SwiftUI
 import Testing
+import UIKit
 
 @testable import Lune
 
@@ -241,6 +243,155 @@ struct FlowHoldTests {
 
             #expect(failures == ["The flow changed. Check its current state and try again."])
             #expect(!coordinator.isBusy(target.seat))
+        }
+    }
+}
+
+@MainActor
+@Observable
+private final class LandAfterStage {
+    let flows: [FlowEntry]
+    var after: LandAfterChoice
+
+    init(flows: [FlowEntry], after: LandAfterChoice) {
+        self.flows = flows
+        self.after = after
+    }
+}
+
+private struct StagedLandAfterOptions: View {
+    @Bindable var stage: LandAfterStage
+
+    var body: some View {
+        VStack {
+            LandAfterFlowOptions(flows: stage.flows, after: $stage.after)
+        }
+    }
+}
+
+@MainActor
+struct LandHoldSheetAccessibilityTests {
+    private static let waitsMax = 200
+
+    private func flowEntry(worktree: UInt64, name: String) -> FlowEntry {
+        let running = Flow(
+            harness: .claudeCode,
+            harnessNext: nil,
+            flowName: "pr",
+            title: nil,
+            progress: "1/3",
+            activeView: nil,
+            since: nil,
+            badge: "running",
+            state: .running,
+            detail: nil,
+            awaitingIdle: nil,
+            limitResetsAt: nil,
+            controls: [],
+            interactive: false,
+            overnight: false,
+            pendingLandHold: nil,
+            landHoldEditable: false,
+            upNext: nil,
+            startAfter: nil,
+            landAfter: nil)
+        return FlowEntry(
+            machine: "mac",
+            project: ProjectTag(id: 1, name: "lune", colour: .blue),
+            worktree: worktree,
+            worktreeName: name,
+            flow: running,
+            terminal: nil)
+    }
+
+    private func accessibilityNodes(in root: Any) -> [NSObject] {
+        guard let object = root as? NSObject else { return [] }
+        var nodes: [NSObject] = []
+        if object.isAccessibilityElement {
+            nodes.append(object)
+        }
+        if let children = object.accessibilityElements, !children.isEmpty {
+            for child in children {
+                nodes.append(contentsOf: accessibilityNodes(in: child))
+            }
+        } else if let view = object as? UIView {
+            for subview in view.subviews {
+                nodes.append(contentsOf: accessibilityNodes(in: subview))
+            }
+        }
+        return nodes
+    }
+
+    private func optionNode(named headline: String, in window: UIWindow) -> NSObject? {
+        accessibilityNodes(in: window).first {
+            ($0.accessibilityLabel ?? "").contains(headline)
+        }
+    }
+
+    private func until(_ reached: () -> Bool) async throws {
+        for _ in 0..<Self.waitsMax where !reached() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(reached())
+    }
+
+    private func withStage(
+        _ stage: LandAfterStage,
+        _ body: (UIWindow) async throws -> Void
+    ) async throws {
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(
+            rootView: StagedLandAfterOptions(stage: stage))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await until {
+            stage.flows.allSatisfy { optionNode(named: $0.headline, in: window) != nil }
+        }
+        try await body(window)
+    }
+
+    @Test func activeFlowOptionsExposeSelectedTraitWithoutSelectedInLabel() async throws {
+        let first = flowEntry(worktree: 1, name: "feat-first")
+        let second = flowEntry(worktree: 2, name: "feat-second")
+        let stage = LandAfterStage(flows: [first, second], after: .flow(worktree: 1))
+
+        try await withStage(stage) { window in
+            let firstNode = try #require(optionNode(named: first.headline, in: window))
+            let secondNode = try #require(optionNode(named: second.headline, in: window))
+            let firstSelectedLabel = firstNode.accessibilityLabel
+            let secondUnselectedLabel = secondNode.accessibilityLabel
+            #expect(firstNode.accessibilityTraits.contains(.selected))
+            #expect(!(firstSelectedLabel ?? "").contains("Selected"))
+            #expect(!secondNode.accessibilityTraits.contains(.selected))
+
+            stage.after = .flow(worktree: 2)
+            try await until {
+                let firstSelected =
+                    optionNode(named: first.headline, in: window)?.accessibilityTraits.contains(
+                        .selected) ?? true
+                let secondSelected =
+                    optionNode(named: second.headline, in: window)?.accessibilityTraits.contains(
+                        .selected) ?? false
+                return !firstSelected && secondSelected
+            }
+            let updatedFirst = try #require(optionNode(named: first.headline, in: window))
+            let updatedSecond = try #require(optionNode(named: second.headline, in: window))
+            #expect(updatedFirst.accessibilityLabel == firstSelectedLabel)
+            #expect(updatedSecond.accessibilityLabel == secondUnselectedLabel)
+            #expect(!(updatedSecond.accessibilityLabel ?? "").contains("Selected"))
+
+            stage.after.typedText = "#42"
+            try await until {
+                let firstSelected =
+                    optionNode(named: first.headline, in: window)?.accessibilityTraits.contains(
+                        .selected) ?? true
+                let secondSelected =
+                    optionNode(named: second.headline, in: window)?.accessibilityTraits.contains(
+                        .selected) ?? true
+                return !firstSelected && !secondSelected
+            }
         }
     }
 }

@@ -42,6 +42,38 @@ extension [FlowEntry] {
     }
 }
 
+struct LandAfterFlowOptions: View {
+    let flows: [FlowEntry]
+    @Binding var after: LandAfterChoice
+
+    var body: some View {
+        ForEach(flows, id: \.seat) { entry in
+            let choice = LandAfterChoice.flow(worktree: entry.worktree)
+            let isSelected = after == choice
+            Button {
+                after = choice
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                        Text(entry.headline)
+                            .foregroundStyle(.primary)
+                        Text(entry.placeLine)
+                            .font(Palette.Typography.metadata)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(.tint)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .accessibilitySelected(isSelected)
+        }
+    }
+}
+
 struct LandHoldSheet<Options: View>: View {
     let title: String
     let message: String
@@ -126,28 +158,7 @@ struct LandHoldSheet<Options: View>: View {
         let flows = activeFlows
         if !flows.isEmpty {
             Section("Active flows") {
-                ForEach(flows, id: \.seat) { entry in
-                    let choice = LandAfterChoice.flow(worktree: entry.worktree)
-                    Button {
-                        after = choice
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                                Text(entry.headline)
-                                    .foregroundStyle(.primary)
-                                Text(entry.placeLine)
-                                    .font(Palette.Typography.metadata)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if after == choice {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                                    .accessibilityLabel("Selected")
-                            }
-                        }
-                    }
-                }
+                LandAfterFlowOptions(flows: flows, after: $after)
             }
         }
     }
