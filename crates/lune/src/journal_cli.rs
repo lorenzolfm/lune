@@ -1,14 +1,17 @@
+use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use luned::api::{
-    JournalEvent, JournalRequest, ListNeedsRequest, Need, NeedDoneRequest, NeedYouRequest,
-    NoteJournalRequest, On,
+    JournalEvent, JournalRequest, JournalResponse, ListNeedsRequest, ListNeedsResponse, Need,
+    NeedDoneRequest, NeedYouRequest, NoteJournalRequest, On,
 };
 use luned::journal::{Kind, READ_MAX};
-use luned::{Destination, Shared};
+use luned::{ASKED_MAX, Destination, Shared};
 use serde::Serialize;
+use tokio::task::JoinSet;
 
 use crate::commands::causes;
 use crate::daemon;
@@ -230,41 +233,205 @@ struct ToldNeed {
     need: Need,
 }
 
-async fn listed_needs(daemon: &Shared, on: Option<&Destination>) -> Result<Vec<ToldNeed>, String> {
-    let machines: Vec<Option<Destination>> = if let Some(on) = on {
-        vec![Some(on.clone())]
-    } else {
-        let mut machines = vec![None];
-        match forward_cli::reached_remotes(daemon).await {
-            Ok(remotes) => machines.extend(remotes.into_iter().map(Some)),
-            Err(why) => eprintln!("lune: other machines are not read: {why}"),
-        }
-        machines
-    };
-    let mut told = Vec::new();
-    for machine in machines {
-        let request = ListNeedsRequest {
-            on: machine.as_ref().map(|destination| On {
+const ASKED_LIMIT: NonZeroUsize = NonZeroUsize::new(ASKED_MAX).expect("ASKED_MAX is positive");
+
+enum Target {
+    On(Destination),
+    All { remotes: Vec<Destination> },
+}
+
+enum Machine {
+    Local,
+    Remote(Destination),
+}
+
+impl Machine {
+    fn on(&self) -> Option<On> {
+        match self {
+            Machine::Local => None,
+            Machine::Remote(destination) => Some(On {
                 destination: destination.as_str().to_owned(),
             }),
-        };
-        let answer = match (daemon.list_needs(daemon::ASKING, request).await, &machine) {
-            (Ok(answer), _) => answer,
-            (Err(error), None) => return Err(causes(&error)),
-            (Err(error), Some(destination)) if on.is_some() => {
-                return Err(format!("{destination}: {}", causes(&error)));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TaskSlot {
+    Local,
+    Remote(usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Asked<T> {
+    On {
+        destination: Destination,
+        answer: T,
+    },
+    All {
+        local: T,
+        remotes: Vec<(Destination, Result<T, String>)>,
+    },
+}
+
+async fn target_machines(daemon: &Shared, on: Option<&Destination>) -> Target {
+    if let Some(on) = on {
+        Target::On(on.clone())
+    } else {
+        let remotes = match forward_cli::reached_remotes(daemon).await {
+            Ok(remotes) => remotes,
+            Err(why) => {
+                eprintln!("lune: other machines are not read: {why}");
+                Vec::new()
             }
-            (Err(error), Some(destination)) => {
-                eprintln!("lune: {destination}: {}", causes(&error));
-                continue;
-            }
         };
-        told.extend(answer.needs.into_iter().map(|need| ToldNeed {
-            on: machine.clone(),
-            need,
-        }));
+        Target::All { remotes }
+    }
+}
+
+async fn ask_machines<T, F>(
+    target: Target,
+    in_flight_max: NonZeroUsize,
+    mut ask: impl FnMut(Machine) -> F,
+) -> Result<Asked<T>, String>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, String>> + Send + 'static,
+{
+    match target {
+        Target::On(destination) => {
+            let answer = ask(Machine::Remote(destination.clone()))
+                .await
+                .map_err(|why| format!("{destination}: {why}"))?;
+            Ok(Asked::On {
+                destination,
+                answer,
+            })
+        }
+        Target::All { remotes } if remotes.is_empty() => {
+            let local = ask(Machine::Local).await?;
+            Ok(Asked::All {
+                local,
+                remotes: Vec::new(),
+            })
+        }
+        Target::All { remotes } => {
+            let limit = in_flight_max.get();
+            let mut local = None;
+            let mut remote_answers: Vec<Option<Result<T, String>>> =
+                std::iter::repeat_with(|| None)
+                    .take(remotes.len())
+                    .collect();
+            let mut pending = std::iter::once((TaskSlot::Local, Machine::Local)).chain(
+                remotes
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, destination)| {
+                        (TaskSlot::Remote(index), Machine::Remote(destination))
+                    }),
+            );
+            let mut in_flight = JoinSet::new();
+
+            for (slot, machine) in pending.by_ref().take(limit) {
+                let future = ask(machine);
+                in_flight.spawn(async move { (slot, future.await) });
+            }
+
+            while let Some(joined) = in_flight.join_next().await {
+                let (slot, answer) = joined.unwrap_or_else(|ended| {
+                    assert!(ended.is_panic(), "a machine query task is never cancelled");
+                    std::panic::resume_unwind(ended.into_panic())
+                });
+                match slot {
+                    TaskSlot::Local => {
+                        let previous = local.replace(answer?);
+                        assert!(previous.is_none(), "local machine is queried once");
+                    }
+                    TaskSlot::Remote(index) => {
+                        let previous = remote_answers[index].replace(answer);
+                        assert!(previous.is_none(), "each remote machine is queried once");
+                    }
+                }
+                if let Some((next_slot, next_machine)) = pending.next() {
+                    let future = ask(next_machine);
+                    in_flight.spawn(async move { (next_slot, future.await) });
+                }
+                assert!(in_flight.len() <= limit);
+            }
+
+            let local = local.expect("local query finished with an answer");
+            let remotes = remotes
+                .into_iter()
+                .zip(remote_answers)
+                .map(|(destination, answer)| {
+                    (
+                        destination,
+                        answer.expect("remote query finished with an answer"),
+                    )
+                })
+                .collect();
+            Ok(Asked::All { local, remotes })
+        }
+    }
+}
+
+fn collect_needs(answered: Asked<ListNeedsResponse>, warnings: &mut Vec<String>) -> Vec<ToldNeed> {
+    let mut told = Vec::new();
+    match answered {
+        Asked::On {
+            destination,
+            answer,
+        } => {
+            told.extend(answer.needs.into_iter().map(|need| ToldNeed {
+                on: Some(destination.clone()),
+                need,
+            }));
+        }
+        Asked::All { local, remotes } => {
+            told.extend(
+                local
+                    .needs
+                    .into_iter()
+                    .map(|need| ToldNeed { on: None, need }),
+            );
+            for (destination, answered) in remotes {
+                let answer = match answered {
+                    Ok(answer) => answer,
+                    Err(why) => {
+                        warnings.push(format!("lune: {destination}: {why}"));
+                        continue;
+                    }
+                };
+                told.extend(answer.needs.into_iter().map(|need| ToldNeed {
+                    on: Some(destination.clone()),
+                    need,
+                }));
+            }
+        }
     }
     told.sort_by_key(|told| told.need.since.map(|since| (since.seconds, since.nanos)));
+    told
+}
+
+async fn listed_needs(daemon: &Shared, on: Option<&Destination>) -> Result<Vec<ToldNeed>, String> {
+    let target = target_machines(daemon, on).await;
+    let answered = ask_machines(target, ASKED_LIMIT, |machine| {
+        let daemon = daemon.clone();
+        async move {
+            let request = ListNeedsRequest { on: machine.on() };
+            daemon
+                .list_needs(daemon::ASKING, request)
+                .await
+                .map_err(|error| causes(&error))
+        }
+    })
+    .await?;
+    let mut warnings = Vec::new();
+    let told = collect_needs(answered, &mut warnings);
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
     Ok(told)
 }
 
@@ -363,63 +530,86 @@ struct Told {
     event: JournalEvent,
 }
 
-async fn read(daemon: &Shared, args: &Args) -> Result<Read, String> {
-    let machines: Vec<Option<Destination>> = if let Some(on) = &args.on {
-        vec![Some(on.clone())]
-    } else {
-        let mut machines = vec![None];
-        match forward_cli::reached_remotes(daemon).await {
-            Ok(remotes) => machines.extend(remotes.into_iter().map(Some)),
-            Err(why) => eprintln!("lune: other machines are not read: {why}"),
-        }
-        machines
-    };
-    let since = args.since.map(|since| since.at(SystemTime::now()));
+fn push_events(
+    events: &mut Vec<Told>,
+    warnings: &mut Vec<String>,
+    on: Option<&Destination>,
+    answer: JournalResponse,
+) {
+    let named = on.map_or_else(|| "this machine".to_owned(), ToString::to_string);
+    if answer.cut {
+        warnings.push(format!(
+            "lune: {named}: only the newest {READ_MAX} events are told"
+        ));
+    }
+    if answer.unread > 0 {
+        warnings.push(format!(
+            "lune: {named}: {} lines of the journal do not read",
+            answer.unread
+        ));
+    }
+    events.extend(answer.events.into_iter().map(|event| Told {
+        on: on.cloned(),
+        at: event.at.and_then(|at| SystemTime::try_from(at).ok()),
+        event,
+    }));
+}
+
+fn collect_events(answered: Asked<JournalResponse>, warnings: &mut Vec<String>) -> Read {
     let mut events = Vec::new();
-    for machine in machines {
-        let request = JournalRequest {
-            on: machine.as_ref().map(|destination| On {
-                destination: destination.as_str().to_owned(),
-            }),
-            since: since.map(prost_types::Timestamp::from),
-            kinds: args
-                .kinds
-                .iter()
-                .map(|kind| kind.name().to_owned())
-                .collect(),
-        };
-        let answered = daemon.journal(daemon::ASKING, request).await;
-        let answer = match (answered, &machine) {
-            (Ok(answer), _) => answer,
-            (Err(error), None) => return Err(causes(&error)),
-            (Err(error), Some(destination)) if args.on.is_some() => {
-                return Err(format!("{destination}: {}", causes(&error)));
+    match answered {
+        Asked::On {
+            destination,
+            answer,
+        } => push_events(&mut events, warnings, Some(&destination), answer),
+        Asked::All { local, remotes } => {
+            push_events(&mut events, warnings, None, local);
+            for (destination, answered) in remotes {
+                let answer = match answered {
+                    Ok(answer) => answer,
+                    Err(why) => {
+                        warnings.push(format!("lune: {destination}: {why}"));
+                        continue;
+                    }
+                };
+                push_events(&mut events, warnings, Some(&destination), answer);
             }
-            (Err(error), Some(destination)) => {
-                eprintln!("lune: {destination}: {}", causes(&error));
-                continue;
-            }
-        };
-        let named = machine
-            .as_ref()
-            .map_or_else(|| "this machine".to_owned(), ToString::to_string);
-        if answer.cut {
-            eprintln!("lune: {named}: only the newest {READ_MAX} events are told");
         }
-        if answer.unread > 0 {
-            eprintln!(
-                "lune: {named}: {} lines of the journal do not read",
-                answer.unread
-            );
-        }
-        events.extend(answer.events.into_iter().map(|event| Told {
-            on: machine.clone(),
-            at: event.at.and_then(|at| SystemTime::try_from(at).ok()),
-            event,
-        }));
     }
     events.sort_by_key(|told| told.at);
-    Ok(Read { events })
+    Read { events }
+}
+
+async fn read(daemon: &Shared, args: &Args) -> Result<Read, String> {
+    let target = target_machines(daemon, args.on.as_ref()).await;
+    let since = args.since.map(|since| since.at(SystemTime::now()));
+    let kinds: Vec<String> = args
+        .kinds
+        .iter()
+        .map(|kind| kind.name().to_owned())
+        .collect();
+    let answered = ask_machines(target, ASKED_LIMIT, |machine| {
+        let daemon = daemon.clone();
+        let kinds = kinds.clone();
+        async move {
+            let request = JournalRequest {
+                on: machine.on(),
+                since: since.map(prost_types::Timestamp::from),
+                kinds,
+            };
+            daemon
+                .journal(daemon::ASKING, request)
+                .await
+                .map_err(|error| causes(&error))
+        }
+    })
+    .await?;
+    let mut warnings = Vec::new();
+    let read = collect_events(answered, &mut warnings);
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    Ok(read)
 }
 
 #[derive(Serialize)]
@@ -529,11 +719,19 @@ fn print(read: &Read, json: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use luned::api::JournalEvent;
+    use luned::api::{JournalEvent, JournalResponse, ListNeedsResponse, Need};
+    use luned::journal::READ_MAX;
+    use luned::{ASKED_MAX, Destination};
+    use tokio::sync::{Barrier, Notify};
 
-    use super::{Line, Since, Told, since};
+    use super::{
+        ASKED_LIMIT, Asked, Line, Machine, Since, Target, Told, ask_machines, collect_events,
+        collect_needs, since,
+    };
 
     #[test]
     fn since_takes_a_span_or_a_time() {
@@ -603,5 +801,402 @@ mod tests {
              \"step\":\"implement\",\"pr\":\"https://github.com/o/n/pull/1\",\
              \"reason\":\"step failed\",\"detail\":\"it ended\"}"
         );
+    }
+
+    fn destination(name: &str) -> Destination {
+        name.parse().unwrap()
+    }
+
+    #[test]
+    fn ask_machines_fans_out_concurrently_up_to_limit() {
+        luned::tasks::shared().block_on(async {
+            let remotes: Vec<Destination> = (1..=(ASKED_MAX * 2))
+                .map(|index| destination(&format!("host{index}")))
+                .collect();
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let first_wave = Arc::new(Barrier::new(ASKED_MAX));
+
+            let answered = lune_waits::awaited(
+                "bounded fan-out runs ASKED_MAX tasks together",
+                ask_machines(
+                    Target::All {
+                        remotes: remotes.clone(),
+                    },
+                    ASKED_LIMIT,
+                    |machine| {
+                        let active = Arc::clone(&active);
+                        let peak = Arc::clone(&peak);
+                        let first_wave = Arc::clone(&first_wave);
+                        async move {
+                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(now <= ASKED_MAX, "concurrency {now} exceeded {ASKED_MAX}");
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            let is_first_wave = match &machine {
+                                Machine::Local => true,
+                                Machine::Remote(name) => name
+                                    .as_str()
+                                    .strip_prefix("host")
+                                    .and_then(|rest| rest.parse::<usize>().ok())
+                                    .is_some_and(|index| index < ASKED_MAX),
+                            };
+                            if is_first_wave {
+                                first_wave.wait().await;
+                            } else {
+                                tokio::task::yield_now().await;
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            Ok(match machine {
+                                Machine::Local => "here".to_owned(),
+                                Machine::Remote(name) => name.to_string(),
+                            })
+                        }
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(peak.load(Ordering::SeqCst), ASKED_MAX);
+            let Asked::All {
+                local,
+                remotes: answered_remotes,
+            } = answered
+            else {
+                unreachable!("all-machines query returns Asked::All");
+            };
+            assert_eq!(local, "here");
+            let expected: Vec<(Destination, Result<String, String>)> = remotes
+                .into_iter()
+                .map(|remote| {
+                    let name = remote.to_string();
+                    (remote, Ok(name))
+                })
+                .collect();
+            assert_eq!(answered_remotes, expected);
+        });
+    }
+
+    #[test]
+    fn ask_machines_cancels_remotes_when_local_fails() {
+        struct DropCount(Arc<AtomicUsize>);
+
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        luned::tasks::shared().block_on(async {
+            let first_wave_remotes = ASKED_MAX - 1;
+            let remotes: Vec<Destination> = (1..=ASKED_MAX)
+                .map(|index| destination(&format!("slow-{index}")))
+                .collect();
+            let first_wave = Arc::new(Barrier::new(ASKED_MAX));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let queued_started = Arc::new(AtomicBool::new(false));
+            let queued_name = format!("slow-{ASKED_MAX}");
+            let began = lune_waits::Began::now();
+
+            let result = lune_waits::awaited(
+                "local failure cancels in-flight remotes",
+                ask_machines(Target::All { remotes }, ASKED_LIMIT, |machine| {
+                    let first_wave = Arc::clone(&first_wave);
+                    let dropped = Arc::clone(&dropped);
+                    let queued_started = Arc::clone(&queued_started);
+                    let queued_name = queued_name.clone();
+                    async move {
+                        match machine {
+                            Machine::Local => {
+                                first_wave.wait().await;
+                                Err("local daemon down".to_owned())
+                            }
+                            Machine::Remote(name) if name.as_str() == queued_name => {
+                                queued_started.store(true, Ordering::SeqCst);
+                                Ok(())
+                            }
+                            Machine::Remote(_) => {
+                                let _guard = DropCount(dropped);
+                                first_wave.wait().await;
+                                std::future::pending::<Result<(), String>>().await
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            assert_eq!(result.unwrap_err(), "local daemon down");
+            lune_waits::eventually_async("all in-flight remote tasks are dropped", async || {
+                (dropped.load(Ordering::SeqCst) == first_wave_remotes).then_some(())
+            })
+            .await;
+            assert!(
+                !queued_started.load(Ordering::SeqCst),
+                "queued remotes beyond the first wave must not start after local fails"
+            );
+            assert!(
+                began.lasted().is_under(lune_waits::OUTLASTING),
+                "local failure should not wait for hung remotes"
+            );
+        });
+    }
+
+    #[test]
+    fn ask_machines_handles_single_machine_directly() {
+        luned::tasks::shared().block_on(async {
+            let local_ok = ask_machines(
+                Target::All {
+                    remotes: Vec::new(),
+                },
+                ASKED_LIMIT,
+                |_| async { Ok::<_, String>(7_u32) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                local_ok,
+                Asked::All {
+                    local: 7_u32,
+                    remotes: Vec::new(),
+                }
+            );
+
+            let local_err = ask_machines(
+                Target::All {
+                    remotes: Vec::new(),
+                },
+                ASKED_LIMIT,
+                |_| async { Err::<u32, String>("local failed".to_owned()) },
+            )
+            .await;
+            assert_eq!(local_err.unwrap_err(), "local failed");
+
+            let remote = destination("alpha");
+            let remote_ok = ask_machines(Target::On(remote.clone()), ASKED_LIMIT, |_| async {
+                Ok::<_, String>(9_u32)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                remote_ok,
+                Asked::On {
+                    destination: remote.clone(),
+                    answer: 9_u32,
+                }
+            );
+
+            let remote_err = ask_machines(Target::On(remote), ASKED_LIMIT, |_| async {
+                Err::<u32, String>("unreachable".to_owned())
+            })
+            .await;
+            assert_eq!(remote_err.unwrap_err(), "alpha: unreachable");
+        });
+    }
+
+    #[test]
+    fn needs_collection_keeps_machine_order_for_ties_warnings_and_on_errors() {
+        luned::tasks::shared().block_on(async {
+            let shared_ts = prost_types::Timestamp {
+                seconds: 1_793_282_592,
+                nanos: 0,
+            };
+            let remotes = vec![
+                destination("alpha"),
+                destination("beta"),
+                destination("gamma"),
+            ];
+            let release_alpha = Arc::new(Notify::new());
+            let release_local = Arc::new(Notify::new());
+
+            let answered = lune_waits::awaited(
+                "needs fan-out finishes out of order",
+                ask_machines(Target::All { remotes }, ASKED_LIMIT, |machine| {
+                    let release_alpha = Arc::clone(&release_alpha);
+                    let release_local = Arc::clone(&release_local);
+                    async move {
+                        match machine {
+                            Machine::Local => {
+                                release_local.notified().await;
+                                Ok(ListNeedsResponse {
+                                    needs: vec![Need {
+                                        id: 1,
+                                        project: "local-proj".to_owned(),
+                                        since: Some(shared_ts),
+                                        ..Need::default()
+                                    }],
+                                })
+                            }
+                            Machine::Remote(name) if name.as_str() == "alpha" => {
+                                release_alpha.notified().await;
+                                release_local.notify_one();
+                                Err("alpha timed out".to_owned())
+                            }
+                            Machine::Remote(name) if name.as_str() == "beta" => {
+                                release_alpha.notify_one();
+                                Ok(ListNeedsResponse {
+                                    needs: vec![Need {
+                                        id: 2,
+                                        project: "beta-proj".to_owned(),
+                                        since: Some(shared_ts),
+                                        ..Need::default()
+                                    }],
+                                })
+                            }
+                            Machine::Remote(name) if name.as_str() == "gamma" => {
+                                Err("gamma refused".to_owned())
+                            }
+                            Machine::Remote(other) => Err(format!("unexpected host {other}")),
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let mut warnings = Vec::new();
+            let told = collect_needs(answered, &mut warnings);
+            let ordered: Vec<(Option<&str>, u32)> = told
+                .iter()
+                .map(|entry| (entry.on.as_ref().map(Destination::as_str), entry.need.id))
+                .collect();
+            assert_eq!(ordered, vec![(None, 1), (Some("beta"), 2)]);
+            assert_eq!(
+                warnings,
+                vec![
+                    "lune: alpha: alpha timed out".to_owned(),
+                    "lune: gamma: gamma refused".to_owned(),
+                ]
+            );
+
+            let on_err = ask_machines(Target::On(destination("alpha")), ASKED_LIMIT, |_| async {
+                Err::<ListNeedsResponse, String>("down".to_owned())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(on_err, "alpha: down");
+        });
+    }
+
+    #[test]
+    fn journal_collection_keeps_machine_order_for_ties_warnings_and_on_errors() {
+        luned::tasks::shared().block_on(async {
+            let shared_ts = prost_types::Timestamp {
+                seconds: 1_793_282_592,
+                nanos: 0,
+            };
+            let remotes = vec![
+                destination("alpha"),
+                destination("beta"),
+                destination("gamma"),
+            ];
+            let release_local = Arc::new(Notify::new());
+
+            let answered = lune_waits::awaited(
+                "journal fan-out finishes out of order",
+                ask_machines(Target::All { remotes }, ASKED_LIMIT, |machine| {
+                    let release_local = Arc::clone(&release_local);
+                    async move {
+                        match machine {
+                            Machine::Local => {
+                                release_local.notified().await;
+                                Ok(JournalResponse {
+                                    events: vec![JournalEvent {
+                                        at: Some(shared_ts),
+                                        machine: "local".to_owned(),
+                                        kind: "note".to_owned(),
+                                        ..JournalEvent::default()
+                                    }],
+                                    cut: true,
+                                    unread: 0,
+                                })
+                            }
+                            Machine::Remote(name) if name.as_str() == "alpha" => {
+                                Err("alpha down".to_owned())
+                            }
+                            Machine::Remote(name) if name.as_str() == "beta" => {
+                                release_local.notify_one();
+                                Ok(JournalResponse {
+                                    events: vec![JournalEvent {
+                                        at: Some(shared_ts),
+                                        machine: "beta".to_owned(),
+                                        kind: "note".to_owned(),
+                                        ..JournalEvent::default()
+                                    }],
+                                    cut: false,
+                                    unread: 2,
+                                })
+                            }
+                            Machine::Remote(name) if name.as_str() == "gamma" => {
+                                Err("gamma down".to_owned())
+                            }
+                            Machine::Remote(other) => Err(format!("unexpected host {other}")),
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let mut warnings = Vec::new();
+            let read = collect_events(answered, &mut warnings);
+            let ordered: Vec<(Option<&str>, &str)> = read
+                .events
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.on.as_ref().map(Destination::as_str),
+                        entry.event.machine.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(ordered, vec![(None, "local"), (Some("beta"), "beta")]);
+            assert_eq!(
+                warnings,
+                vec![
+                    format!("lune: this machine: only the newest {READ_MAX} events are told"),
+                    "lune: alpha: alpha down".to_owned(),
+                    "lune: beta: 2 lines of the journal do not read".to_owned(),
+                    "lune: gamma: gamma down".to_owned(),
+                ]
+            );
+
+            let mut on_warnings = Vec::new();
+            let on_read = collect_events(
+                Asked::On {
+                    destination: destination("beta"),
+                    answer: JournalResponse {
+                        events: vec![JournalEvent {
+                            at: Some(shared_ts),
+                            machine: "beta".to_owned(),
+                            kind: "note".to_owned(),
+                            ..JournalEvent::default()
+                        }],
+                        cut: true,
+                        unread: 1,
+                    },
+                },
+                &mut on_warnings,
+            );
+            assert_eq!(on_read.events.len(), 1);
+            assert_eq!(
+                on_read.events[0].on.as_ref().map(Destination::as_str),
+                Some("beta")
+            );
+            assert_eq!(
+                on_warnings,
+                vec![
+                    format!("lune: beta: only the newest {READ_MAX} events are told"),
+                    "lune: beta: 1 lines of the journal do not read".to_owned(),
+                ]
+            );
+
+            let on_err = ask_machines(Target::On(destination("beta")), ASKED_LIMIT, |_| async {
+                Err::<JournalResponse, String>("refused".to_owned())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(on_err, "beta: refused");
+        });
     }
 }
