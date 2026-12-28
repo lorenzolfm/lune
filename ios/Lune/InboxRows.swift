@@ -46,6 +46,20 @@ private enum Resolution {
     case done
 }
 
+enum InboxRoute: Hashable {
+    case agent(TerminalKey, initialMode: AgentSessionMode)
+    case terminal(TerminalPlace)
+
+    @ViewBuilder var page: some View {
+        switch self {
+        case .agent(let terminal, let initialMode):
+            AgentSessionView(terminal: terminal, initialMode: initialMode)
+        case .terminal(let place):
+            TerminalPage(place: place)
+        }
+    }
+}
+
 enum AgentRowDestination: Hashable {
     case summary(TerminalKey)
     case terminal(TerminalPlace)
@@ -60,6 +74,13 @@ enum AgentRowDestination: Hashable {
         }
     }
 
+    var inboxRoute: InboxRoute {
+        switch self {
+        case .summary(let terminal): .agent(terminal, initialMode: .summary)
+        case .terminal(let place): .terminal(place)
+        }
+    }
+
     var terminalDestination: InboxTerminalDestination {
         switch self {
         case .summary(let terminal): .session(terminal)
@@ -71,6 +92,13 @@ enum AgentRowDestination: Hashable {
 enum InboxTerminalDestination: Hashable {
     case session(TerminalKey)
     case terminal(TerminalPlace)
+
+    var inboxRoute: InboxRoute {
+        switch self {
+        case .session(let terminal): .agent(terminal, initialMode: .terminal)
+        case .terminal(let place): .terminal(place)
+        }
+    }
 
     static func forAgent(_ agent: Agent) -> Self? {
         AgentRowDestination(agent)?.terminalDestination
@@ -100,12 +128,9 @@ struct AgentRowLink<Label: View>: View {
     }
 
     var body: some View {
-        switch destination {
-        case .summary(let terminal):
-            NavigationLink(value: terminal, label: label)
-        case .terminal(let place):
-            NavigationLink(value: place, label: label)
-        case nil:
+        if let destination {
+            NavigationLink(value: destination.inboxRoute, label: label)
+        } else {
             label()
         }
     }
@@ -124,7 +149,7 @@ struct NeedRow: View {
             if let destination = InboxTerminalDestination.forNeed(
                 need, title: title, in: luned.indexed)
             {
-                NavigationLink(value: destination) { row }
+                NavigationLink(value: destination.inboxRoute) { row }
             } else {
                 row
             }

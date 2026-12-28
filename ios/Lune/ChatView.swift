@@ -78,6 +78,7 @@ struct ChatView: View {
                 AskView(place: place, opening: nil)
             }
         }
+        .dismissOnPushRoute($brief)
     }
 
     @ToolbarContentBuilder

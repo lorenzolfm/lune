@@ -182,9 +182,8 @@ struct PushDeepLink: Equatable, Sendable {
 @MainActor
 final class PushRouter {
     var selectedTab: MainTab = .inbox
-    var inboxPath = NavigationPath()
+    var inboxPath: [InboxRoute] = []
     private(set) var pendingDeepLink: PushDeepLink?
-    private(set) var lastOpenedTerminal: TerminalKey?
     private(set) var routeSequence: UInt64 = 0
     @ObservationIgnored private var resolveTerminal: (PushDeepLink) -> TerminalKey?
 
@@ -213,11 +212,23 @@ final class PushRouter {
             return nil
         }
         selectedTab = .inbox
-        inboxPath = NavigationPath()
-        inboxPath.append(terminal)
-        lastOpenedTerminal = terminal
+        inboxPath = [.agent(terminal, initialMode: .summary)]
         routeSequence &+= 1
         return terminal
+    }
+
+    @discardableResult
+    func openInboxTerminal(_ destination: InboxTerminalDestination) -> Bool {
+        guard inboxPath.isEmpty else {
+            return false
+        }
+        inboxPath.append(destination.inboxRoute)
+        return true
+    }
+
+    func resetNavigation() {
+        selectedTab = .inbox
+        inboxPath.removeAll()
     }
 }
 
@@ -302,6 +313,37 @@ final class LuneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
             pushRouter.route(deepLink, hasModel: luned?.hasModel ?? false)
         } else {
             pendingDeepLink = deepLink
+        }
+    }
+}
+
+private struct DismissOnPushRouteModifier: ViewModifier {
+    @Environment(PushRouter.self) private var pushRouter: PushRouter?
+    let dismiss: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: pushRouter?.routeSequence) { previous, current in
+            if previous != nil, current != nil {
+                dismiss()
+            }
+        }
+    }
+}
+
+extension View {
+    func dismissOnPushRoute(perform dismiss: @escaping () -> Void) -> some View {
+        modifier(DismissOnPushRouteModifier(dismiss: dismiss))
+    }
+
+    func dismissOnPushRoute(_ isPresented: Binding<Bool>) -> some View {
+        dismissOnPushRoute {
+            isPresented.wrappedValue = false
+        }
+    }
+
+    func dismissOnPushRoute<Item>(_ item: Binding<Item?>) -> some View {
+        dismissOnPushRoute {
+            item.wrappedValue = nil
         }
     }
 }

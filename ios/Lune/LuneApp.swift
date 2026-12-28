@@ -45,6 +45,8 @@ struct LuneApp: App {
             .onChange(of: luned.hasModel) { _, ready in
                 if ready {
                     _ = pushRouter.consumePendingIfReady(hasModel: true)
+                } else {
+                    pushRouter.resetNavigation()
                 }
             }
         }
@@ -89,9 +91,10 @@ private struct MainTabs: View {
         .onChange(of: pushRouter.pendingDeepLink) { _, _ in
             _ = pushRouter.consumePendingIfReady(hasModel: luned.hasModel)
         }
-        .onChange(of: pushRouter.routeSequence) { _, _ in
+        .dismissOnPushRoute {
             asking = false
             machines = false
+            chats.full = false
         }
         .sheet(isPresented: $asking) {
             AskSheet(asking: $asking, chats: $chats)
@@ -110,15 +113,13 @@ private struct MainTabs: View {
 
     private func inboxRoot<Content: View>(
         _ title: String,
-        path: Binding<NavigationPath>,
+        path: Binding<[InboxRoute]>,
         @ViewBuilder content: () -> Content
     ) -> some View {
         NavigationStack(path: path) {
             content()
                 .navigationTitle(title)
-                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-                .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
-                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+                .navigationDestination(for: InboxRoute.self) { $0.page }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Machines", systemImage: "desktopcomputer") { machines = true }
@@ -139,6 +140,7 @@ private struct MainTabs: View {
                 .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
                 .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
                 .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+                .navigationDestination(for: InboxRoute.self) { $0.page }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Machines", systemImage: "desktopcomputer") { machines = true }

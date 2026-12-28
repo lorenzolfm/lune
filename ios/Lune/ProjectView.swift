@@ -140,6 +140,13 @@ struct ProjectView: View {
                 onCancel: { heldStart = nil }
             )
         }
+        .dismissOnPushRoute {
+            asking = nil
+            startingAgent = false
+            tackling = nil
+            heldStart = nil
+            queuedFlow = nil
+        }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
         .announce(Self.statusAnnouncement(for: project))

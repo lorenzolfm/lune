@@ -195,4 +195,38 @@ struct InboxTerminalRoutingTests {
         #expect(
             InboxTerminalDestination.forNeed(need, title: "Main orchestrator", in: nil) == nil)
     }
+
+    @Test func pushRouterOpensInboxTerminalAndGuardsDuplicatePushes() {
+        let router = PushRouter()
+        let firstKey = FakeTerminalKey(machine: "mac", visitKey: "9-900")
+        let secondKey = FakeTerminalKey(machine: "mac", visitKey: "10-1000")
+        let first = InboxTerminalDestination.session(firstKey)
+        let second = InboxTerminalDestination.terminal(
+            TerminalPlace(terminal: secondKey, title: "codex"))
+
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.openInboxTerminal(first))
+        #expect(router.inboxPath.count == 1)
+        if case .agent(let opened, initialMode: .terminal)? = router.inboxPath.first {
+            #expect(opened === firstKey)
+        } else {
+            Issue.record("expected terminal-mode agent route on inboxPath")
+        }
+        #expect(router.routeSequence == 0)
+
+        #expect(!router.openInboxTerminal(first))
+        #expect(!router.openInboxTerminal(second))
+        #expect(router.inboxPath.count == 1)
+
+        router.inboxPath.removeLast()
+        #expect(router.inboxPath.isEmpty)
+        #expect(router.openInboxTerminal(second))
+        #expect(router.inboxPath.count == 1)
+        if case .terminal(let place)? = router.inboxPath.first {
+            #expect(place.terminal === secondKey)
+            #expect(place.title == "codex")
+        } else {
+            Issue.record("expected standalone terminal route on inboxPath")
+        }
+    }
 }
