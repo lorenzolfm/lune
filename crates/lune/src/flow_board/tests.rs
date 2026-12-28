@@ -1455,13 +1455,20 @@ fn a_narrow_header_keeps_both_tabs_and_ultra_narrow_toggles_on_click() {
 
     let buffer = drawn(&mut pane, 12, 12);
     let shown = lines(&buffer);
-    assert!(shown[0].starts_with("▸ "), "{}", shown[0]);
+    assert!(shown[0].contains("▸ Deps"), "{}", shown[0]);
     assert!(!shown[0].contains("Board"), "{}", shown[0]);
     assert!(!shown[0].contains("chain"), "{}", shown[0]);
 
     assert_eq!(
         mouse(&mut pane, DOWN, Position::new(0, 0), now),
         BoardAction::Redraw
+    );
+    assert_eq!(pane.tab, BoardTab::Board);
+
+    let _ = drawn(&mut pane, 0, 0);
+    assert_eq!(
+        mouse(&mut pane, DOWN, Position::new(0, 0), now),
+        BoardAction::None
     );
     assert_eq!(pane.tab, BoardTab::Board);
 }
@@ -1482,17 +1489,31 @@ fn a_short_viewport_keeps_footer_rows_from_three_to_seven_rows() {
         assert_eq!(four.height, cap);
         assert_eq!(four, Frame::of(area, true, 4).footer.unwrap());
     }
+    for height in [8, 12, 16, 24] {
+        let area = Rect::new(0, 0, 80, height);
+        let frame = Frame::of(area, true, 50);
+        let footer = frame.footer.unwrap();
+        let hidden = frame.hidden.unwrap();
+        assert!(footer.top() >= hidden.bottom(), "{height}: {frame:?}");
+        assert_eq!(footer.bottom(), area.bottom(), "{height}: {frame:?}");
+    }
     let mut pane = pane_of(busy_board());
-    for height in 3..=7 {
-        let shown = lines(&drawn(&mut pane, 80, height));
-        assert!(
-            shown.last().unwrap().contains("Enter open"),
-            "height {height}: {}",
-            shown.join("\n")
-        );
+    for width in [48, 80] {
+        for height in 3..=7 {
+            let shown = lines(&drawn(&mut pane, width, height));
+            assert!(
+                shown.last().unwrap().contains("Enter open"),
+                "{width}x{height}: {}",
+                shown.join("\n")
+            );
+        }
     }
     let tiny = lines(&drawn(&mut pane, 80, 2));
     assert!(tiny[0].contains("▸ Board"), "{}", tiny[0]);
+
+    let mut empty = pane_of(board(&[]));
+    let shown = text(&drawn(&mut empty, 80, 3));
+    assert!(shown.contains("No flows yet"), "{shown}");
 }
 
 #[test]
@@ -1506,14 +1527,39 @@ fn a_short_pane_keeps_wait_prompt_action_and_exit_hints() {
     let waits_short = text(&drawn(&mut pane, 48, 3));
     assert!(waits_short.contains("Esc cancel"), "{waits_short}");
 
+    let waits_two_rows = text(&drawn(&mut pane, 48, 4));
+    assert!(waits_two_rows.contains('◆'), "{waits_two_rows}");
+    assert!(waits_two_rows.contains("Esc cancel"), "{waits_two_rows}");
+
     press(&mut pane, KeyCode::Char('l'));
+    let ultra_narrow_short = text(&drawn(&mut pane, 20, 3));
+    assert!(
+        ultra_narrow_short.contains("Esc cancel"),
+        "{ultra_narrow_short}"
+    );
     for width in [48, 80] {
         for height in 3..=7 {
             let shown = text(&drawn(&mut pane, width, height));
             assert!(shown.contains("Enter set it"), "{width}x{height}:\n{shown}");
             assert!(shown.contains("Esc cancel"), "{width}x{height}:\n{shown}");
+            if height >= 4 {
+                assert!(shown.contains('◆'), "{width}x{height}:\n{shown}");
+            }
         }
     }
+
+    let mut waiting = building(2, "Already waiting");
+    waiting.land_after = chart::after_flow(1);
+    let mut refused = pane_of(board(&[queued(1, "Source", 1), waiting]));
+    let _ = drawn(&mut refused, 80, 24);
+    assert_eq!(press(&mut refused, KeyCode::Char('a')), BoardAction::Redraw);
+    press(&mut refused, KeyCode::Char('l'));
+    let refused_short = text(&drawn(&mut refused, 48, 4));
+    assert!(
+        refused_short.contains("already waits on"),
+        "{refused_short}"
+    );
+    assert!(refused_short.contains("Esc cancel"), "{refused_short}");
 
     let mut both_waits = queued(1, "Flow waiting to start and to land", 1);
     both_waits.start_after = chart::after_flow(2);

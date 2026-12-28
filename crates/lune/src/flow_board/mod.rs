@@ -36,7 +36,7 @@ use chart::{Held, NodeKey};
 use chart_pane::{ChartPane, Go, PAGE_NODES, Pressed};
 use model::{At, Column};
 use points::{Aim, Pointed, Pointing, Waiter};
-use render::{Does, Edge, Fitted, Footer, Frame, LaneLook, LaneRows, Lit, Row, Tone};
+use render::{Does, Edge, Fitted, Footer, Frame, HeaderTabs, LaneLook, LaneRows, Lit, Row, Tone};
 
 pub const TAB: &str = "Board";
 
@@ -59,6 +59,14 @@ impl BoardTab {
         match self {
             BoardTab::Board => TAB,
             BoardTab::Dependencies => "Dependencies",
+        }
+    }
+
+    #[must_use]
+    pub const fn compact_name(self) -> &'static str {
+        match self {
+            BoardTab::Board => TAB,
+            BoardTab::Dependencies => "Deps",
         }
     }
 
@@ -213,7 +221,7 @@ pub struct BoardPane {
     dragging: Option<Dragging>,
     clicked: Option<Click>,
     laid: LaidBoard,
-    tabs: Vec<(Rect, BoardTab)>,
+    tabs: HeaderTabs,
     chart: ChartPane,
     asks: Asking,
 }
@@ -756,12 +764,27 @@ impl BoardPane {
     }
 
     fn press_tab(&mut self, at: Position) -> Option<BoardAction> {
-        let (_, tab) = self.tabs.iter().find(|(shown, _)| shown.contains(at))?;
-        let tab = *tab;
-        if tab == self.tab && self.tabs.len() > 1 {
-            return Some(BoardAction::None);
+        match self.tabs {
+            HeaderTabs::None => None,
+            HeaderTabs::Toggle(shown) => shown.contains(at).then(|| self.turn_other()),
+            HeaderTabs::Both {
+                board,
+                dependencies,
+            } => {
+                let tab = if board.contains(at) {
+                    BoardTab::Board
+                } else if dependencies.contains(at) {
+                    BoardTab::Dependencies
+                } else {
+                    return None;
+                };
+                if tab == self.tab {
+                    Some(BoardAction::None)
+                } else {
+                    Some(self.turn_other())
+                }
+            }
         }
-        Some(self.turn_other())
     }
 
     fn click(&mut self, key: Clicked, now: Instant) -> Option<BoardAction> {
@@ -920,25 +943,25 @@ impl BoardPane {
         shortcuts: SingleKeyShortcuts,
     ) -> Option<crate::cursor::CursorPlacement> {
         self.laid = LaidBoard::default();
+        self.tabs = HeaderTabs::None;
         if area.is_empty() {
             return None;
         }
         let Some(board) = self.board.clone() else {
             return crate::cursor::navigation_on_row(buffer, area, area.y);
         };
-        let local = |at: Rect| Rect {
-            x: at.x - area.x,
-            y: at.y - area.y,
-            ..at
-        };
-        let bare = Frame::of(area, false, 1);
-        let tabs = render::draw_header(buffer, bare.header, &board, self.tab);
-        self.tabs = tabs.into_iter().map(|(at, tab)| (local(at), tab)).collect();
+        let bare = Frame::of(area, false, 0);
+        self.tabs = render::draw_header(buffer, bare.header, &board, self.tab).translated(area);
         if board.is_empty() {
             render::draw_empty(buffer, bare.columns, &board);
             return crate::cursor::navigation_on_row(buffer, area, area.y);
         }
-        let footer = self.footer(&board, shortcuts, bare.header.width);
+        let footer = self.footer(
+            &board,
+            shortcuts,
+            bare.header.width,
+            Frame::footer_cap(area.height),
+        );
         let footer_rows = footer.rows();
         let cursor = match self.tab {
             BoardTab::Board => self.draw_columns(buffer, area, &board, focused, footer_rows),
@@ -961,18 +984,27 @@ impl BoardPane {
         cursor.or_else(|| crate::cursor::navigation_on_row(buffer, area, area.y))
     }
 
-    fn footer(&self, board: &Board, shortcuts: SingleKeyShortcuts, width: u16) -> Footer {
+    fn footer(
+        &self,
+        board: &Board,
+        shortcuts: SingleKeyShortcuts,
+        width: u16,
+        rows_max: u16,
+    ) -> Footer {
+        if rows_max == 0 {
+            return Footer::default();
+        }
         match &self.asks {
             Asking::Nothing => {
                 let card = match self.tab {
                     BoardTab::Board => self.selected.as_ref().map(|it| it.at),
                     BoardTab::Dependencies => self.chart.card(board).map(|(at, _)| at),
                 };
-                render::hints(self.tab, &does(board, card), shortcuts, width)
+                render::hints(self.tab, &does(board, card), shortcuts, width, rows_max)
             }
             Asking::Points(pointing) => {
                 let (said, tone) = self.pointing_said(board, pointing);
-                render::pointing_lines(&said, tone, shortcuts, width)
+                render::pointing_lines(&said, tone, shortcuts, width, rows_max)
             }
             Asking::Clears(source) => {
                 let card = board.find(source).and_then(|at| board.card(at));
