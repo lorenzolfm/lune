@@ -153,9 +153,7 @@ struct NewAgentView: View {
                 Text("Full access").tag(PermissionMode?.some(.fullAccess))
             }
             if let notice = launchChoices.permissionNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                NewAgentPermissionNotice(notice: notice)
             }
         }
     }
@@ -201,19 +199,7 @@ extension NewAgentView {
                 }
             }
             Button(action: start) {
-                Group {
-                    if outbox.locked {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Starting…")
-                        }
-                    } else {
-                        Label("Start", systemImage: "play.fill")
-                    }
-                }
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .touchTarget()
+                NewAgentStartButtonLabel(isLocked: outbox.locked)
             }
             .prominentAction()
             .disabled(!launchState.canStart)
@@ -320,5 +306,38 @@ extension NewAgentView {
             landed = made
         }
         Task { await outbox.send(going) }
+    }
+}
+
+struct NewAgentPermissionNotice: View {
+    static let foregroundColor = Palette.mute
+
+    let notice: String
+
+    var body: some View {
+        Text(notice)
+            .font(.caption)
+            .foregroundStyle(Self.foregroundColor)
+    }
+}
+
+struct NewAgentStartButtonLabel: View {
+    let isLocked: Bool
+
+    var body: some View {
+        Group {
+            if isLocked {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .accessibilityHidden(true)
+                    Text("Starting…")
+                }
+            } else {
+                Label("Start", systemImage: "play.fill")
+            }
+        }
+        .font(.headline)
+        .frame(maxWidth: .infinity)
+        .touchTarget()
     }
 }

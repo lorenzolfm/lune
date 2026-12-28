@@ -2,7 +2,9 @@ import Accessibility
 import Foundation
 import LunePhone
 import Observation
+import SwiftUI
 import Testing
+import UIKit
 
 @testable import Lune
 
@@ -304,5 +306,91 @@ struct NewAgentLaunchOptionAndObservationTests {
         await luned.waitForGather()
         #expect(wakes.withLock { $0 } == 1)
         #expect(luned.machineReaches.first { $0.name == "vps" }?.isReached == false)
+    }
+}
+
+@MainActor
+struct NewAgentAccessibilityTests {
+    @Test func permissionNoticeUsesPaletteMuteWithAccessibleContrastOnSurface() throws {
+        #expect(NewAgentPermissionNotice.foregroundColor == Palette.mute)
+
+        let appearances: [(UIUserInterfaceStyle, UIAccessibilityContrast)] = [
+            (.light, .normal),
+            (.light, .high),
+            (.dark, .normal),
+            (.dark, .high),
+        ]
+        for (style, contrast) in appearances {
+            let traits = UITraitCollection { mutableTraits in
+                mutableTraits.userInterfaceStyle = style
+                mutableTraits.accessibilityContrast = contrast
+            }
+            let ratio = try contrastRatio(
+                foreground: NewAgentPermissionNotice.foregroundColor,
+                background: Palette.surface,
+                traits: traits)
+            #expect(ratio >= 4.5)
+        }
+
+        let notice = try #require(permissionNotice(harness: .pi, mode: .supervised))
+        let host = UIHostingController(rootView: NewAgentPermissionNotice(notice: notice))
+        let size = host.sizeThatFits(
+            in: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        #expect(size.width > 0)
+        #expect(size.height > 0)
+    }
+
+    @Test func startingButtonLabelHidesDecorativeProgressViewFromVoiceOver() async throws {
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(
+            rootView: NewAgentStartButtonLabel(isLocked: true))
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        for _ in 0..<100 where accessibilityNodes(in: window).isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let nodes = accessibilityNodes(in: window)
+        #expect(nodes.count == 1)
+        #expect(nodes.compactMap(\.accessibilityLabel) == ["Starting…"])
+    }
+
+    private func contrastRatio(
+        foreground: Color,
+        background: Color,
+        traits: UITraitCollection
+    ) throws -> Double {
+        let fgLuminance = try relativeLuminance(UIColor(foreground).resolvedColor(with: traits))
+        let bgLuminance = try relativeLuminance(UIColor(background).resolvedColor(with: traits))
+        let lighter = max(fgLuminance, bgLuminance)
+        let darker = min(fgLuminance, bgLuminance)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    private func relativeLuminance(_ color: UIColor) throws -> Double {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        try #require(color.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+        let channel: (CGFloat) -> Double = { value in
+            let scalar = Double(value)
+            return scalar <= 0.04045 ? scalar / 12.92 : pow((scalar + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+    }
+
+    private func accessibilityNodes(in root: Any) -> [NSObject] {
+        guard let object = root as? NSObject else { return [] }
+        var nodes = object.isAccessibilityElement ? [object] : []
+        if let children = object.accessibilityElements, !children.isEmpty {
+            nodes.append(contentsOf: children.flatMap(accessibilityNodes))
+        } else if let view = object as? UIView {
+            nodes.append(contentsOf: view.subviews.flatMap(accessibilityNodes))
+        }
+        return nodes
     }
 }
