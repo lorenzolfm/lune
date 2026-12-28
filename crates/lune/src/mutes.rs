@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use lune_domain::projects::{ProjectId, WorktreeId};
 
-use crate::folder_watch::Watch;
+use crate::folder_watch::{System, Watch};
 use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
 use crate::scopes::{self, Folders, Scope, Scopes, Update, Wrote};
@@ -120,17 +120,20 @@ impl Mutes {
     }
 }
 
-pub fn watch(mutes: &Mutes, events: ToLoop) -> notify::Result<Watch> {
-    scopes::watch(&mutes.scopes, events, Event::Mutes)
+pub fn watch(system: &System, mutes: &Mutes, events: ToLoop) -> notify::Result<Watch> {
+    scopes::watch(system, &mutes.scopes, events, Event::Mutes)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use lune_waits::{eventually, goes_quiet};
+    use lune_waits::eventually;
+    use notify::EventKind;
+    use notify::event::CreateKind;
 
     use super::*;
+    use crate::folder_watch::simulated::{Answer, Simulated};
 
     fn within(root: &Path) -> Mutes {
         Mutes::within(root.join("muted"), root.join("muted-machines"))
@@ -173,15 +176,25 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let mut here = within(scratch.path());
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here, events.to_loop()).unwrap();
-        goes_quiet("the watch goes quiet", || heard.try_recv().ok());
+        let simulated = Simulated::that(Answer::Stands);
+        let watcher = watch(&simulated.system(), &here, events.to_loop()).unwrap();
+        watcher.wait_until_ready();
+        eventually("the folders of the mutes are watched", || {
+            let mut dirs = here.dirs().into_iter();
+            dirs.all(|dir| simulated.watches(dir)).then_some(())
+        });
         let inside = Within::Worktree(project(1), worktree(2));
 
         assert!(within(scratch.path()).toggle(&Machine::Local, inside).muted);
-        eventually("a mute made elsewhere", || match heard.try_recv().ok()? {
-            Event::Mutes(update) => here.apply(update).then_some(()),
+        let (_, name) = inside.scope(&Machine::Local).file();
+        let made = EventKind::Create(CreateKind::File);
+        assert!(simulated.tells(made, &here.dirs()[0].join(name)));
+        let update = eventually("a mute made elsewhere", || match heard.try_recv().ok()? {
+            Event::Mutes(update @ Update::Delta { .. }) => Some(update),
+            Event::Mutes(Update::Snapshot { .. }) => None,
             _ => panic!("expected Event::Mutes"),
         });
+        assert!(here.apply(update));
         assert_eq!(here.silencing(&Machine::Local, inside), Some(inside));
         let next = within(scratch.path());
         assert_eq!(next.silencing(&Machine::Local, inside), Some(inside));

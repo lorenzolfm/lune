@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use lune_domain::projects::{ProjectId, WorktreeId};
 use luned::Destination;
 
-use crate::folder_watch::Watch;
+use crate::folder_watch::{System, Watch};
 use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
 use crate::state::{
@@ -455,10 +455,15 @@ impl Targets {
     }
 }
 
-pub fn watch(scopes: &Scopes, events: ToLoop, heard: fn(Update) -> Event) -> notify::Result<Watch> {
+pub fn watch(
+    system: &System,
+    scopes: &Scopes,
+    events: ToLoop,
+    heard: fn(Update) -> Event,
+) -> notify::Result<Watch> {
     let dirs = scopes.dirs();
     let targets = scopes.targets();
-    state::watch(&dirs, events, move |changes| {
+    state::watch(system, &dirs, events, move |changes| {
         let Some(targets) = targets.as_ref() else {
             return Loaded {
                 event: None,
