@@ -7,21 +7,25 @@ use luned::repositories::scratch::ScratchFolder;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
-use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
 
-use crate::cursor::CursorPlacement;
+use crate::cursor::{CursorPlacement, Field};
 use crate::machines::Machine;
 use crate::moonlight::{self, SelectionState};
 use crate::picker::{Housed, Listing};
 use crate::sidebar::Place;
+use crate::sweep::cells;
 use crate::worktrees::Folder;
 
 const MAX_CONTENT_WIDTH: u16 = 78;
 const MAX_VISIBLE_ITEMS: usize = 16;
 const PROMPT_CHARS_MAX: usize = 4096;
+const WHEEL_ROWS: usize = 3;
 
 const _: () = assert!(MAX_VISIBLE_ITEMS > 0);
 const _: () = assert!(PROMPT_CHARS_MAX > 0);
+const _: () = assert!(WHEEL_ROWS > 0);
 const _: () = assert!(moonlight::SELECTION_GUTTER <= u16::MAX as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,9 +124,11 @@ struct HitRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct Launcher {
-    prompt: String,
+    prompt: Field<String>,
     selection: Option<usize>,
     scroll: usize,
+    last_item_count: usize,
+    last_item_budget: usize,
     repositories: Vec<(Machine, Repository)>,
     scratch: Vec<(Machine, ScratchFolder)>,
     loaded: bool,
@@ -187,44 +193,45 @@ impl Launcher {
 
     #[must_use]
     pub fn clear_if_active(&mut self) -> bool {
-        if self.prompt.is_empty() && self.selection.is_none() {
+        if self.prompt.is_empty() && self.selection.is_none() && self.scroll == 0 {
             return false;
         }
-        self.prompt.clear();
+        self.prompt = Field::default();
         self.selection = None;
         self.scroll = 0;
         true
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
-        let mut count = self.prompt.chars().count();
-        let mut added = false;
+        let mut count = self.prompt.as_str().chars().count();
+        let mut normalized = String::new();
         for ch in text.chars() {
             if count >= PROMPT_CHARS_MAX {
                 break;
             }
-            let normalized = if matches!(ch, '\n' | '\r' | '\t') {
+            let ch = if matches!(ch, '\n' | '\r' | '\t') {
                 ' '
             } else if ch.is_control() {
                 continue;
             } else {
                 ch
             };
-            self.prompt.push(normalized);
+            normalized.push(ch);
             count += 1;
-            added = true;
         }
-        if added {
+        if self.prompt.insert_str(&normalized) {
             self.selection = None;
             self.scroll = 0;
+            true
+        } else {
+            false
         }
-        added
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn prompt(&self) -> &str {
-        &self.prompt
+        self.prompt.as_str()
     }
 
     fn items(&self, listing: &Listing) -> Vec<ItemKind> {
@@ -279,7 +286,7 @@ impl Launcher {
             });
         }
 
-        let query = self.prompt.trim();
+        let query = self.prompt.as_str().trim();
         items
             .into_iter()
             .filter(|item| item.matches_query(query))
@@ -309,17 +316,25 @@ impl Launcher {
                 self.select_prev(items.len());
                 WelcomeAction::Changed
             }
+            KeyCode::PageDown if bare => self.page_down(items.len()),
+            KeyCode::PageUp if bare => self.page_up(items.len()),
+            KeyCode::Left if bare => self.move_prompt_cursor(Field::move_left),
+            KeyCode::Right if bare => self.move_prompt_cursor(Field::move_right),
+            KeyCode::Home if bare => self.move_prompt_cursor(Field::move_home),
+            KeyCode::End if bare => self.move_prompt_cursor(Field::move_end),
+            KeyCode::Char('a') if ctrl_only => self.move_prompt_cursor(Field::move_home),
+            KeyCode::Char('e') if ctrl_only => self.move_prompt_cursor(Field::move_end),
             KeyCode::Enter if bare => {
                 if let Some(idx) = self.selection
                     && let Some(item) = items.get(idx)
                 {
                     let action = item.to_action();
-                    self.prompt.clear();
+                    self.prompt = Field::default();
                     self.selection = None;
                     self.scroll = 0;
                     return action;
                 }
-                let prompt = std::mem::take(&mut self.prompt);
+                let prompt = std::mem::take(&mut self.prompt).into_buffer();
                 self.selection = None;
                 self.scroll = 0;
                 WelcomeAction::StartScratch {
@@ -334,28 +349,14 @@ impl Launcher {
                     WelcomeAction::None
                 }
             }
-            KeyCode::Backspace if bare => {
-                if self.prompt.pop().is_some() {
-                    self.selection = None;
-                    self.scroll = 0;
-                    WelcomeAction::Changed
-                } else {
-                    WelcomeAction::None
-                }
-            }
-            KeyCode::Char('u') if ctrl_only => {
-                if self.prompt.is_empty() {
-                    WelcomeAction::None
-                } else {
-                    self.prompt.clear();
-                    self.selection = None;
-                    self.scroll = 0;
-                    WelcomeAction::Changed
-                }
-            }
+            KeyCode::Backspace if bare => self.edit_prompt(Field::backspace),
+            KeyCode::Delete if bare => self.edit_prompt(Field::delete),
+            KeyCode::Char('u') if ctrl_only => self.edit_prompt(Field::delete_to_line_start),
+            KeyCode::Char('k') if ctrl_only => self.edit_prompt(Field::delete_to_line_end),
+            KeyCode::Char('w') if ctrl_only => self.edit_prompt(Field::delete_prev_word),
             KeyCode::Char(ch) if (bare || shift_only) && !ch.is_control() => {
-                if self.prompt.chars().count() < PROMPT_CHARS_MAX {
-                    self.prompt.push(ch);
+                if self.prompt.as_str().chars().count() < PROMPT_CHARS_MAX {
+                    self.prompt.insert_char(ch);
                     self.selection = None;
                     self.scroll = 0;
                     WelcomeAction::Changed
@@ -364,6 +365,84 @@ impl Launcher {
                 }
             }
             _ => WelcomeAction::None,
+        }
+    }
+
+    fn move_prompt_cursor(&mut self, move_fn: impl FnOnce(&mut Field<String>)) -> WelcomeAction {
+        let before = self.prompt.cursor();
+        let was_selected = self.selection.take().is_some();
+        move_fn(&mut self.prompt);
+        if self.prompt.cursor() != before || was_selected {
+            WelcomeAction::Changed
+        } else {
+            WelcomeAction::None
+        }
+    }
+
+    fn edit_prompt(&mut self, edit: impl FnOnce(&mut Field<String>) -> bool) -> WelcomeAction {
+        if edit(&mut self.prompt) {
+            self.selection = None;
+            self.scroll = 0;
+            WelcomeAction::Changed
+        } else {
+            WelcomeAction::None
+        }
+    }
+
+    fn page_step(&self) -> usize {
+        if self.last_item_budget > 0 {
+            self.last_item_budget
+        } else {
+            MAX_VISIBLE_ITEMS
+        }
+    }
+
+    fn page_down(&mut self, len: usize) -> WelcomeAction {
+        if len == 0 {
+            return WelcomeAction::None;
+        }
+        let step = self.page_step();
+        if let Some(idx) = self.selection {
+            let next = idx.saturating_add(step).min(len - 1);
+            if next == idx {
+                WelcomeAction::None
+            } else {
+                self.selection = Some(next);
+                WelcomeAction::Changed
+            }
+        } else {
+            let max_scroll = len.saturating_sub(step);
+            let next = self.scroll.saturating_add(step).min(max_scroll);
+            if next == self.scroll {
+                WelcomeAction::None
+            } else {
+                self.scroll = next;
+                WelcomeAction::Changed
+            }
+        }
+    }
+
+    fn page_up(&mut self, len: usize) -> WelcomeAction {
+        if len == 0 {
+            return WelcomeAction::None;
+        }
+        let step = self.page_step();
+        if let Some(idx) = self.selection {
+            let next = idx.saturating_sub(step).min(len - 1);
+            if next == idx {
+                WelcomeAction::None
+            } else {
+                self.selection = Some(next);
+                WelcomeAction::Changed
+            }
+        } else {
+            let next = self.scroll.saturating_sub(step);
+            if next == self.scroll {
+                WelcomeAction::None
+            } else {
+                self.scroll = next;
+                WelcomeAction::Changed
+            }
         }
     }
 
@@ -387,8 +466,11 @@ impl Launcher {
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> WelcomeAction {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return WelcomeAction::None;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => return self.scroll_wheel_up(),
+            MouseEventKind::ScrollDown => return self.scroll_wheel_down(),
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return WelcomeAction::None,
         }
         let hit = self
             .hit_rows
@@ -403,13 +485,42 @@ impl Launcher {
                 WelcomeAction::Changed
             }
             Some(HitTarget::Action(action)) => {
-                self.prompt.clear();
+                self.prompt = Field::default();
                 self.selection = None;
                 self.scroll = 0;
                 action
             }
             None => WelcomeAction::None,
         }
+    }
+
+    fn scroll_wheel_up(&mut self) -> WelcomeAction {
+        let next = self.scroll.saturating_sub(WHEEL_ROWS);
+        self.apply_wheel_scroll(next)
+    }
+
+    fn scroll_wheel_down(&mut self) -> WelcomeAction {
+        let max_scroll = self.last_item_count.saturating_sub(self.last_item_budget);
+        let next = self.scroll.saturating_add(WHEEL_ROWS).min(max_scroll);
+        self.apply_wheel_scroll(next)
+    }
+
+    fn apply_wheel_scroll(&mut self, next: usize) -> WelcomeAction {
+        if next == self.scroll {
+            return WelcomeAction::None;
+        }
+        self.scroll = next;
+        if let Some(sel) = self.selection
+            && self.last_item_budget > 0
+        {
+            let window_end = self.scroll.saturating_add(self.last_item_budget);
+            if sel < self.scroll {
+                self.selection = Some(self.scroll);
+            } else if sel >= window_end {
+                self.selection = Some(window_end - 1);
+            }
+        }
+        WelcomeAction::Changed
     }
 
     pub fn draw(
@@ -498,20 +609,31 @@ impl Launcher {
             let after_prefix = left.saturating_add(2);
             let rest_width = content_width.saturating_sub(2);
             if rest_width > 0 {
-                let shown = if self.prompt.is_empty() {
-                    placeholder
+                if self.prompt.is_empty() {
+                    buffer.set_stringn(
+                        after_prefix,
+                        y,
+                        placeholder,
+                        usize::from(rest_width),
+                        text_style,
+                    );
+                    if prompt_state == SelectionState::Focused {
+                        cursor = CursorPlacement::text_input(Position::new(after_prefix, y), area);
+                    }
                 } else {
-                    visible_tail(&self.prompt, usize::from(rest_width))
-                };
-                buffer.set_stringn(after_prefix, y, shown, usize::from(rest_width), text_style);
-                if prompt_state == SelectionState::Focused {
-                    let typed_width = if self.prompt.is_empty() {
-                        0
-                    } else {
-                        u16::try_from(shown.width()).unwrap_or(rest_width)
-                    };
-                    let cursor_x = after_prefix.saturating_add(typed_width.min(rest_width));
-                    cursor = CursorPlacement::text_input(Position::new(cursor_x, y), area);
+                    let viewport = prompt_viewport(&self.prompt, usize::from(rest_width));
+                    buffer.set_stringn(
+                        after_prefix,
+                        y,
+                        viewport.text,
+                        usize::from(rest_width),
+                        text_style,
+                    );
+                    if prompt_state == SelectionState::Focused {
+                        let cursor_x = after_prefix
+                            .saturating_add(viewport.cursor_col.min(rest_width.saturating_sub(1)));
+                        cursor = CursorPlacement::text_input(Position::new(cursor_x, y), area);
+                    }
                 }
             }
             self.hit_rows.push(HitRow {
@@ -531,9 +653,14 @@ impl Launcher {
             (true | false, false) => 1,
         };
         let remaining_rows = usize::from(max_y.saturating_sub(y));
-        let item_budget = remaining_rows
-            .saturating_sub(header_rows)
-            .clamp(1, MAX_VISIBLE_ITEMS);
+        let available = remaining_rows.saturating_sub(header_rows);
+        let item_budget = if items.len() > available.min(MAX_VISIBLE_ITEMS) {
+            available.saturating_sub(2).clamp(1, MAX_VISIBLE_ITEMS)
+        } else {
+            available.clamp(1, MAX_VISIBLE_ITEMS)
+        };
+        self.last_item_count = items.len();
+        self.last_item_budget = item_budget;
 
         if let Some(sel) = self.selection {
             if sel < self.scroll {
@@ -541,13 +668,13 @@ impl Launcher {
             } else if sel >= self.scroll + item_budget {
                 self.scroll = sel + 1 - item_budget;
             }
-        } else {
-            self.scroll = 0;
         }
         let max_scroll = items.len().saturating_sub(item_budget);
         self.scroll = self.scroll.min(max_scroll);
 
         let window_end = (self.scroll + item_budget).min(items.len());
+        let hidden_above = self.scroll;
+        let hidden_below = items.len().saturating_sub(window_end);
         let visible_indices: Vec<usize> = (self.scroll..window_end).collect();
         let project_indices: Vec<usize> = visible_indices
             .iter()
@@ -559,6 +686,12 @@ impl Launcher {
             .copied()
             .filter(|&idx| items[idx].is_scratch())
             .collect();
+
+        if hidden_above > 0 && available >= 2 && y < max_y {
+            let cue = format!("  ↑ {hidden_above} more");
+            buffer.set_stringn(left, y, &cue, usize::from(content_width), muted_style);
+            y += 1;
+        }
 
         if (!project_indices.is_empty() || !has_non_scratch) && y < max_y {
             buffer.set_stringn(
@@ -634,25 +767,50 @@ impl Launcher {
             }
         }
 
+        if hidden_below > 0 && y < max_y {
+            let cue = format!("  ↓ {hidden_below} more");
+            buffer.set_stringn(left, y, &cue, usize::from(content_width), muted_style);
+        }
+
         cursor
     }
 }
 
-fn visible_tail(text: &str, max_width: usize) -> &str {
-    if text.width() <= max_width {
-        return text;
-    }
-    let mut used = 0usize;
-    let mut start = text.len();
-    for (idx, ch) in text.char_indices().rev() {
-        let ch_width = ch.width().unwrap_or(0);
-        if used + ch_width > max_width {
+struct PromptViewport<'a> {
+    text: &'a str,
+    cursor_col: u16,
+}
+
+fn prompt_viewport(field: &Field<String>, width: usize) -> PromptViewport<'_> {
+    let (before, after) = field.split_at_cursor();
+    let under_cursor = after.graphemes(true).next().map_or(1, cells).max(1);
+    let room = width.saturating_sub(under_cursor);
+
+    let mut start = before.len();
+    let mut cursor_col = 0;
+    for (at, grapheme) in before.grapheme_indices(true).rev() {
+        let col = cursor_col + cells(grapheme);
+        if col > room {
             break;
         }
-        used += ch_width;
-        start = idx;
+        start = at;
+        cursor_col = col;
     }
-    &text[start..]
+
+    let mut end = before.len();
+    let mut shown = cursor_col;
+    for grapheme in after.graphemes(true) {
+        shown += cells(grapheme);
+        if shown > width {
+            break;
+        }
+        end += grapheme.len();
+    }
+
+    PromptViewport {
+        text: &field.as_str()[start..end],
+        cursor_col: u16::try_from(cursor_col).unwrap_or(u16::MAX),
+    }
 }
 
 const fn selection_state(selected: bool, focused: bool) -> SelectionState {
@@ -914,6 +1072,379 @@ mod tests {
                 dir,
             }
         );
+    }
+
+    fn key_ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn numbered_scratch(count: usize) -> Vec<ScratchFolder> {
+        (0..count)
+            .map(|i| ScratchFolder {
+                path: Dir::parse(&format!("/tmp/lune/.scratch/2026-12-26-item-{i:02}")).unwrap(),
+                name: format!("item-{i:02}"),
+                modified_at: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prompt_cursor_navigation_and_editing_keys() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        for ch in "alpha beta gamma".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Right), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Delete), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.key(&key_ctrl('a'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Left), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Backspace), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Delete), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "lpha beta gamma");
+        assert_eq!(
+            launcher.key(&key_char('A'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "Alpha beta gamma");
+
+        assert_eq!(
+            launcher.key(&key_ctrl('e'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_ctrl('w'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "Alpha beta ");
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Home), &listing),
+            WelcomeAction::Changed
+        );
+        for _ in 0..6 {
+            assert_eq!(
+                launcher.key(&key_code(KeyCode::Right), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        assert_eq!(
+            launcher.key(&key_ctrl('k'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "Alpha ");
+
+        assert_eq!(
+            launcher.key(&key_char('!'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Left), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_ctrl('u'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "!");
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::End), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Backspace), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "");
+    }
+
+    #[test]
+    fn paste_inserts_at_cursor_normalizes_controls_and_respects_char_cap() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        assert_eq!(
+            launcher.key(&key_char('a'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_char('z'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Left), &listing),
+            WelcomeAction::Changed
+        );
+        assert!(launcher.paste("b\n\r\t\x07c"));
+        assert_eq!(launcher.prompt(), "ab   cz");
+        assert_eq!(
+            launcher.key(&key_char('!'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.prompt(), "ab   c!z");
+
+        let filler = "x".repeat(PROMPT_CHARS_MAX + 50);
+        assert!(launcher.paste(&filler));
+        assert_eq!(launcher.prompt().chars().count(), PROMPT_CHARS_MAX);
+        assert!(!launcher.paste("extra"));
+        assert_eq!(launcher.key(&key_char('q'), &listing), WelcomeAction::None);
+    }
+
+    #[test]
+    fn prompt_viewport_aligns_hardware_cursor_over_active_grapheme() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 16, 8);
+        let mut buffer = Buffer::empty(area);
+
+        for ch in "0123456789abcdef".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        let cursor_end = launcher.draw(&mut buffer, area, &listing, true).unwrap();
+        let content_width = area.width.saturating_sub(4).min(MAX_CONTENT_WIDTH);
+        let left = area.x + area.width.saturating_sub(content_width) / 2;
+        let after_prefix = left + 2;
+        let rest_width = content_width - 2;
+        assert_eq!(cursor_end.position.x, after_prefix + rest_width - 1);
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Home), &listing),
+            WelcomeAction::Changed
+        );
+        let cursor_home = launcher.draw(&mut buffer, area, &listing, true).unwrap();
+        assert_eq!(cursor_home.position.x, after_prefix);
+        assert_eq!(buffer.cell(cursor_home.position).unwrap().symbol(), "0");
+
+        for _ in 0..12 {
+            assert_eq!(
+                launcher.key(&key_code(KeyCode::Right), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        let cursor_mid = launcher.draw(&mut buffer, area, &listing, true).unwrap();
+        assert_eq!(buffer.cell(cursor_mid.position).unwrap().symbol(), "c");
+
+        assert!(launcher.clear_if_active());
+        for ch in "abcdef中ghij".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        for _ in 0..5 {
+            assert_eq!(
+                launcher.key(&key_code(KeyCode::Left), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        let cursor_wide = launcher.draw(&mut buffer, area, &listing, true).unwrap();
+        assert_eq!(buffer.cell(cursor_wide.position).unwrap().symbol(), "中");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_decoupled_from_selection_and_esc_resets() {
+        let mut launcher = Launcher::new();
+        launcher.set_scratch(&Machine::Local, numbered_scratch(25));
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+
+        let cursor = launcher.draw(&mut buffer, area, &listing, true);
+        assert!(cursor.is_some());
+        assert_eq!(launcher.selection, None);
+        assert_eq!(launcher.scroll, 0);
+
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollUp, 10, 10)),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10)),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.selection, None);
+        assert_eq!(launcher.scroll, WHEEL_ROWS);
+
+        let cursor_scrolled = launcher.draw(&mut buffer, area, &listing, true);
+        assert!(cursor_scrolled.is_some());
+        assert_eq!(launcher.scroll, WHEEL_ROWS);
+
+        let max_scroll = 25 - launcher.last_item_budget;
+        for _ in 0..20 {
+            let _ = launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10));
+        }
+        assert_eq!(launcher.scroll, max_scroll);
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10)),
+            WelcomeAction::None
+        );
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Esc), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.scroll, 0);
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Esc), &listing),
+            WelcomeAction::None
+        );
+
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10)),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.scroll, WHEEL_ROWS);
+        assert_eq!(
+            launcher.key(&key_char('i'), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.scroll, 0);
+    }
+
+    #[test]
+    fn page_up_and_page_down_move_viewport_and_selection_and_clamp() {
+        let mut launcher = Launcher::new();
+        launcher.set_scratch(&Machine::Local, numbered_scratch(25));
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let budget = launcher.last_item_budget;
+        assert!(budget > 0);
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageUp), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.selection, None);
+        assert_eq!(launcher.scroll, budget);
+
+        for _ in 0..20 {
+            let _ = launcher.key(&key_code(KeyCode::PageDown), &listing);
+        }
+        assert_eq!(launcher.scroll, 25 - budget);
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::None
+        );
+
+        for _ in 0..20 {
+            let _ = launcher.key(&key_code(KeyCode::PageUp), &listing);
+        }
+        assert_eq!(launcher.scroll, 0);
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Down), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.selection, Some(0));
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageUp), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.selection, Some(budget));
+
+        for _ in 0..20 {
+            let _ = launcher.key(&key_code(KeyCode::PageDown), &listing);
+        }
+        assert_eq!(launcher.selection, Some(24));
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::None
+        );
+    }
+
+    #[test]
+    fn overflow_cues_show_hidden_counts_and_disappear_when_all_items_fit() {
+        let mut launcher = Launcher::new();
+        launcher.set_scratch(&Machine::Local, numbered_scratch(25));
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let budget = launcher.last_item_budget;
+        let top_text = buffer_text(&buffer);
+        assert!(!top_text.contains('↑'), "{top_text}");
+        assert!(
+            top_text.contains(&format!("↓ {} more", 25 - budget)),
+            "{top_text}"
+        );
+
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10)),
+            WelcomeAction::Changed
+        );
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let mid_text = buffer_text(&buffer);
+        assert!(
+            mid_text.contains(&format!("↑ {WHEEL_ROWS} more")),
+            "{mid_text}"
+        );
+        assert!(
+            mid_text.contains(&format!("↓ {} more", 25 - WHEEL_ROWS - budget)),
+            "{mid_text}"
+        );
+
+        for _ in 0..20 {
+            let _ = launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10));
+        }
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let bottom_text = buffer_text(&buffer);
+        assert!(
+            bottom_text.contains(&format!("↑ {} more", 25 - budget)),
+            "{bottom_text}"
+        );
+        assert!(!bottom_text.contains('↓'), "{bottom_text}");
+
+        launcher.set_scratch(&Machine::Local, numbered_scratch(3));
+        let tall_area = Rect::new(0, 0, 80, 20);
+        let mut tall_buf = Buffer::empty(tall_area);
+        let _ = launcher.draw(&mut tall_buf, tall_area, &listing, true);
+        let fits_text = buffer_text(&tall_buf);
+        assert!(!fits_text.contains('↑'), "{fits_text}");
+        assert!(!fits_text.contains('↓'), "{fits_text}");
     }
 
     #[test]
