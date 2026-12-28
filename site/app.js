@@ -70,13 +70,15 @@
     const sections = $$("[data-from]").map((el) => ({ el, from: +el.dataset.from, to: +el.dataset.to }));
     const [tree, term, crop, pan] = ["#tree", "#term", "#rows b", "#pan"].map($);
     const panImage = pan.querySelector("img"), typed = $("#typed"), command = typed.textContent;
-    const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install");
+    const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install"), header = $("header"), main = $("main");
     const evening = clock.textContent;
     const session = new AbortController(), { signal } = session;
-    let points = [], floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, width = 0, termWidth = 0, panImageWidth = 0, panImageHeight = 0, panWidth = 0, panHeight = 0, narrow = false, home = null, frame = 0, tint = -1;
+    let points = [], floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, width = 0, termWidth = 0, panImageWidth = 0, panImageHeight = 0, panWidth = 0, panHeight = 0, headerHeight = 0, mainHeight = 0, narrow = false, home = null, frame = 0, tint = -1;
 
     const measure = () => {
       view = innerHeight; width = innerWidth; narrow = width <= 800;
+      headerHeight = header.offsetHeight;
+      root.style.setProperty("--header-h", `${headerHeight}px`);
       points = [];
       for (const s of sections) {
         s.top = s.el.getBoundingClientRect().top + scrollY;
@@ -98,6 +100,7 @@
       panImageHeight = panImage.offsetHeight;
       panWidth = pan.clientWidth;
       panHeight = pan.clientHeight;
+      mainHeight = main.offsetHeight;
       tint = -1; draw();
     };
     const timeAt = (y) => {
@@ -173,12 +176,23 @@
     addEventListener("load", measure, { signal });
     panImage.addEventListener("load", measure, { signal });
     document.fonts?.ready.then(() => { if (!signal.aborted) measure(); });
+    let observer = null;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(() => {
+        if (!signal.aborted && (header.offsetHeight !== headerHeight || main.offsetHeight !== mainHeight)) measure();
+      });
+      observer.observe(header);
+      observer.observe(main);
+    }
     measure();
 
     return () => {
       session.abort();
+      observer?.disconnect();
       cancelAnimationFrame(frame);
       root.classList.remove("live", "lightsky", "dark");
+      root.style.removeProperty("--header-h");
+      if (!root.style.length) root.removeAttribute("style");
       for (const el of [...skies, scene, stars, sun, moon, tree, term, leave, crop, panImage]) el.removeAttribute("style");
       for (const el of [...steps, ...caps]) el.classList.remove("on");
       clock.textContent = evening; typed.textContent = command;
