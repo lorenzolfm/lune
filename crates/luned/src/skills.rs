@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -16,7 +16,24 @@ const LIMIT: Duration = Duration::from_secs(15);
 
 const CLAUDE_PLUGIN_DEPTH: usize = 6;
 
+const CLAUDE_PLUGINS_MAX: usize = 256;
+
+const CLAUDE_PLUGIN_KEEPS_MAX: usize = 64;
+
+const CLAUDE_PLUGIN_DIRS_MAX: usize = 512;
+
+const CLAUDE_DIR_ENTRIES_MAX: usize = 4096;
+
+const CLAUDE_SKILL_FILES_MAX: usize = 2048;
+
 const WORKFLOW_LINES: usize = 64;
+
+const _: () = assert!(CLAUDE_PLUGIN_DEPTH > 0);
+const _: () = assert!(CLAUDE_PLUGINS_MAX > 0);
+const _: () = assert!(CLAUDE_PLUGIN_KEEPS_MAX > 0);
+const _: () = assert!(CLAUDE_PLUGIN_DIRS_MAX > 0);
+const _: () = assert!(CLAUDE_DIR_ENTRIES_MAX > 0);
+const _: () = assert!(CLAUDE_SKILL_FILES_MAX > 0);
 
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 
@@ -117,35 +134,23 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "keeps the Result contract expected by daemon::list_skills across harnesses"
-)]
-pub(crate) fn found_in(cwd: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {
+pub(crate) fn found_in(cwd: &Dir, harness: Harness) -> Vec<Skill> {
     match harness {
-        Harness::ClaudeCode => Ok(claude_found_at(Path::new(cwd.as_str()))),
+        Harness::ClaudeCode => claude_found_at(cwd.as_path()),
         Harness::Pi => {
             let home = env_dir("HOME");
             let agent =
                 env_dir("PI_CODING_AGENT_DIR").or_else(|| Some(home.as_ref()?.join(PI_AGENT)));
-            Ok(pi_found(
-                Path::new(cwd.as_str()),
-                home.as_deref(),
-                agent.as_deref(),
-            ))
+            pi_found(cwd.as_path(), home.as_deref(), agent.as_deref())
         }
         Harness::Antigravity => {
             let home = env_dir("HOME");
-            Ok(agy_found(Path::new(cwd.as_str()), home.as_deref()))
+            agy_found(cwd.as_path(), home.as_deref())
         }
         Harness::Codex => {
             let home = env_dir("HOME");
             let codex = crate::codex::folder();
-            Ok(codex_found(
-                Path::new(cwd.as_str()),
-                home.as_deref(),
-                codex.as_deref(),
-            ))
+            codex_found(cwd.as_path(), home.as_deref(), codex.as_deref())
         }
     }
 }
@@ -161,7 +166,7 @@ fn claude_plugins(dir: &Path) -> String {
 fn claude_plugins_with(program: &str, dir: &Path) -> String {
     let mut command = Command::new(program);
     command.args(["plugin", "list", "--json"]).current_dir(dir);
-    let Ok(ran) = program::run(&mut command, LIMIT) else {
+    let Ok(ran) = program::run_alone(&mut command, LIMIT) else {
         return String::new();
     };
     let Ok(stdout) = ran.answer() else {
@@ -170,46 +175,46 @@ fn claude_plugins_with(program: &str, dir: &Path) -> String {
     String::from_utf8_lossy(&stdout).into_owned()
 }
 
-fn claude_found_at(cwd: &Path) -> Vec<Skill> {
-    let Ok(dir) = fs::canonicalize(cwd) else {
-        return Vec::new();
-    };
-    if !dir.is_dir() {
-        return Vec::new();
-    }
-    let config = claude_config_dir(env_dir("CLAUDE_CONFIG_DIR"), env_dir("HOME"));
-    let plugins = claude_plugins(&dir);
-    claude_found(&dir, config.as_deref(), &plugins)
+fn canonical_dir(path: &Path) -> Option<PathBuf> {
+    let dir = fs::canonicalize(path).ok()?;
+    dir.is_dir().then_some(dir)
 }
 
-fn claude_found(cwd: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Skill> {
-    let Ok(dir) = fs::canonicalize(cwd) else {
+fn claude_found_at(cwd: &Path) -> Vec<Skill> {
+    let Some(dir) = canonical_dir(cwd) else {
         return Vec::new();
     };
-    if !dir.is_dir() {
-        return Vec::new();
-    }
+    let config = claude_config_dir(env_dir("CLAUDE_CONFIG_DIR"), env_dir("HOME"));
+    let plugins = claude_plugins(&dir);
+    claude_found_in_dir(&dir, config.as_deref(), &plugins)
+}
+
+fn claude_found_in_dir(dir: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Skill> {
     let mut found = Vec::new();
+    let mut bases = Vec::new();
+    let mut seen_bases = HashSet::new();
     let top = dir
         .ancestors()
         .find(|ancestor| ancestor.join(".git").exists());
     for ancestor in dir.ancestors() {
-        claude_under(&ancestor.join(".claude"), &mut found);
+        push_unique_path(&mut bases, &mut seen_bases, ancestor.join(".claude"));
         if Some(ancestor) == top {
             break;
         }
     }
     if let Some(config) = config {
-        claude_under(config, &mut found);
+        let config_key = fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
+        if seen_bases.insert(config_key) {
+            bases.push(config.to_path_buf());
+        }
     }
-    let mut plugins = plugins_on(plugins_json);
-    let mut paths: Vec<String> = plugins.keys().cloned().collect();
-    paths.sort();
-    for install_path in paths {
-        let Some(plugin) = plugins.get_mut(&install_path) else {
-            continue;
-        };
-        let root = Path::new(&install_path);
+    for base in &bases {
+        claude_under(base, &mut found);
+    }
+    for (root, mut plugin) in plugins_on(plugins_json)
+        .into_iter()
+        .take(CLAUDE_PLUGINS_MAX)
+    {
         let manifest_path = root.join(MANIFEST);
         if manifest_path.is_file()
             && let Ok(manifest) = read_bounded_lossy(&manifest_path)
@@ -218,31 +223,35 @@ fn claude_found(cwd: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Sk
         }
         let mut skill_paths = Vec::new();
         if root.is_dir()
-            && let Ok(real_root) = fs::canonicalize(root)
+            && let Ok(real_root) = fs::canonicalize(&root)
         {
-            let mut visited = HashSet::from([real_root]);
-            claude_plugin_skills(root, 0, &mut visited, &mut skill_paths);
+            let mut walk = PluginWalk {
+                plugin: &plugin,
+                visited: HashSet::from([real_root]),
+                dirs_visited: 0,
+                files: &mut skill_paths,
+            };
+            claude_plugin_skills(&root, "", 0, &mut walk);
         }
         for file in skill_paths {
-            let Ok(rel) = file.strip_prefix(root) else {
+            let Ok(rel) = file.strip_prefix(&root) else {
                 continue;
             };
             let Some(rel) = rel.to_str() else {
                 continue;
             };
-            if let Some(name) = plugin.name(rel)
-                && let Some(text) = claude_front_text(&file)
+            if let Some(name) = plugin.skill_name(rel)
+                && let Some(front) = claude_front(&file)
             {
-                found.push((name, Front::read(&text)));
+                found.push((name, front));
             }
         }
         for (name, path) in sorted_non_dot_entries(&root.join("commands")) {
-            if path.extension().is_some_and(|extension| extension == "md")
+            if let Some(stem) = name.strip_suffix(".md")
                 && path.is_file()
-                && let Some(skill_name) = plugin.name(&format!("commands/{name}"))
-                && let Some(text) = claude_front_text(&path)
+                && let Some(front) = claude_front(&path)
             {
-                found.push((skill_name, Front::read(&text)));
+                found.push((plugin.command_name(stem), front));
             }
         }
     }
@@ -253,26 +262,23 @@ fn claude_under(base: &Path, found: &mut Vec<(String, Front)>) {
     for (name, path) in sorted_non_dot_entries(&base.join("skills")) {
         let skill = path.join("SKILL.md");
         if skill.is_file()
-            && let Some(text) = claude_front_text(&skill)
-            && let Some(entry) = own(&format!("skills/{name}/SKILL.md"), &text)
+            && let Some(front) = claude_front(&skill)
         {
-            found.push(entry);
+            found.push((name, front));
         }
     }
     for (name, path) in sorted_non_dot_entries(&base.join("commands")) {
-        if path.extension().is_some_and(|extension| extension == "md")
+        if let Some(stem) = name.strip_suffix(".md")
             && path.is_file()
-            && let Some(text) = claude_front_text(&path)
-            && let Some(entry) = own(&format!("commands/{name}"), &text)
+            && let Some(front) = claude_front(&path)
         {
-            found.push(entry);
+            found.push((stem.to_owned(), front));
         }
     }
     for (name, path) in sorted_non_dot_entries(&base.join("workflows")) {
-        if path.extension().is_some_and(|extension| extension == "js")
+        if let Some(stem) = name.strip_suffix(".js")
             && path.is_file()
-            && let Some(text) = workflow_head(&path)
-            && let Some(entry) = own(&format!("workflows/{name}"), &text)
+            && let Some(entry) = claude_workflow(stem, &path)
         {
             found.push(entry);
         }
@@ -284,6 +290,7 @@ fn sorted_non_dot_entries(dir: &Path) -> Vec<(String, PathBuf)> {
         return Vec::new();
     };
     let mut entries: Vec<(String, PathBuf)> = listed
+        .take(CLAUDE_DIR_ENTRIES_MAX)
         .filter_map(Result::ok)
         .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
         .filter(|(name, _)| !name.starts_with('.'))
@@ -292,61 +299,81 @@ fn sorted_non_dot_entries(dir: &Path) -> Vec<(String, PathBuf)> {
     entries
 }
 
-fn claude_plugin_skills(
-    dir: &Path,
-    depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    files: &mut Vec<PathBuf>,
-) {
-    if depth >= CLAUDE_PLUGIN_DEPTH {
+struct PluginWalk<'a> {
+    plugin: &'a Plugin,
+    visited: HashSet<PathBuf>,
+    dirs_visited: usize,
+    files: &'a mut Vec<PathBuf>,
+}
+
+fn claude_plugin_skills(dir: &Path, rel: &str, depth: usize, walk: &mut PluginWalk<'_>) {
+    if depth >= CLAUDE_PLUGIN_DEPTH || walk.files.len() >= CLAUDE_SKILL_FILES_MAX {
         return;
     }
     let Ok(listed) = fs::read_dir(dir) else {
         return;
     };
     let mut entries: Vec<(String, PathBuf)> = listed
+        .take(CLAUDE_DIR_ENTRIES_MAX)
         .filter_map(Result::ok)
         .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
         .collect();
     entries.sort();
     for (name, path) in entries {
+        if walk.files.len() >= CLAUDE_SKILL_FILES_MAX {
+            break;
+        }
         if name == "node_modules" || name == ".git" {
             continue;
         }
-        if name == "SKILL.md" && path.is_file() {
-            files.push(path);
-        } else if depth + 1 < CLAUDE_PLUGIN_DEPTH
-            && path.is_dir()
-            && let Ok(real) = fs::canonicalize(&path)
-            && visited.insert(real.clone())
-        {
-            claude_plugin_skills(&path, depth + 1, visited, files);
-            visited.remove(&real);
+        if name == "SKILL.md" && depth > 0 && path.is_file() {
+            walk.files.push(path);
+        } else if depth + 1 < CLAUDE_PLUGIN_DEPTH && walk.dirs_visited < CLAUDE_PLUGIN_DIRS_MAX {
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if walk.plugin.may_contain_kept(rel, &child_rel)
+                && path.is_dir()
+                && let Ok(real) = fs::canonicalize(&path)
+                && walk.visited.insert(real.clone())
+            {
+                walk.dirs_visited += 1;
+                claude_plugin_skills(&path, &child_rel, depth + 1, walk);
+                walk.visited.remove(&real);
+            }
         }
     }
 }
 
-fn read_bounded_lossy(file: &Path) -> io::Result<String> {
+fn read_bounded_bytes(file: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(file)?
         .take(FRONT_BYTES)
         .read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
-fn claude_front_text(file: &Path) -> Option<String> {
-    match frontmatter(file) {
-        Ok(Some(text)) => Some(text),
-        Ok(None) => Some(String::new()),
-        Err(error) if error.kind() == ErrorKind::InvalidData => {
-            let text = read_bounded_lossy(file).ok()?;
-            Some(frontmatter_lines(&text).unwrap_or_default())
-        }
-        Err(_) => None,
-    }
+fn read_bounded_lossy(file: &Path) -> io::Result<String> {
+    let bytes = read_bounded_bytes(file)?;
+    let truncated = u64::try_from(bytes.len()).is_ok_and(|len| len == FRONT_BYTES);
+    let valid = match std::str::from_utf8(&bytes) {
+        Err(error) if truncated && error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        Ok(_) | Err(_) => &bytes[..],
+    };
+    Ok(String::from_utf8_lossy(valid).into_owned())
 }
 
-fn workflow_head(file: &Path) -> Option<String> {
+fn claude_front(file: &Path) -> Option<Front> {
+    let text = read_bounded_lossy(file).ok()?;
+    Some(match frontmatter_lines(&text) {
+        Some(front) => Front::read(&front),
+        None => Front::default(),
+    })
+}
+
+fn claude_workflow(stem: &str, file: &Path) -> Option<(String, Front)> {
     let text = read_bounded_lossy(file).ok()?;
     let mut lines = Vec::new();
     for line in text.lines().take(WORKFLOW_LINES) {
@@ -355,7 +382,18 @@ fn workflow_head(file: &Path) -> Option<String> {
             break;
         }
     }
-    Some(lines.join("\n"))
+    let head = lines.join("\n");
+    let name = meta(&head, "name").unwrap_or_else(|| stem.to_owned());
+    let description = meta(&head, "description").unwrap_or_default();
+    Some((
+        name,
+        Front {
+            name: None,
+            description,
+            invocable: true,
+            runs: Runs::ForAnyone,
+        },
+    ))
 }
 
 fn listed(found: impl Iterator<Item = (String, Front)>) -> Vec<Skill> {
@@ -646,10 +684,7 @@ fn skill_files(dir: &Path, root: &Path, kept: Kept, depth: usize, files: &mut Ve
 }
 
 fn frontmatter(file: &Path) -> io::Result<Option<String>> {
-    let mut bytes = Vec::new();
-    File::open(file)?
-        .take(FRONT_BYTES)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_bounded_bytes(file)?;
     let truncated = u64::try_from(bytes.len()).is_ok_and(|len| len == FRONT_BYTES);
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
@@ -674,40 +709,6 @@ fn frontmatter_lines(text: &str) -> Option<String> {
     Some(front.join("\n"))
 }
 
-fn own(path: &str, text: &str) -> Option<(String, Front)> {
-    let workflow = path
-        .strip_prefix("workflows/")
-        .and_then(|path| path.strip_suffix(".js"));
-    if let Some(file) = workflow.filter(|file| one_name(file)) {
-        let name = meta(text, "name").unwrap_or_else(|| file.to_owned());
-        let description = meta(text, "description").unwrap_or_default();
-        let front = Front {
-            name: None,
-            description,
-            invocable: true,
-            runs: Runs::ForAnyone,
-        };
-        return Some((name, front));
-    }
-    let skill = path
-        .strip_prefix("skills/")
-        .and_then(|path| path.strip_suffix("/SKILL.md"));
-    let name = skill
-        .filter(|name| one_name(name))
-        .or_else(|| command(path))?;
-    Some((name.to_owned(), Front::read(text)))
-}
-
-fn command(path: &str) -> Option<&str> {
-    path.strip_prefix("commands/")?
-        .strip_suffix(".md")
-        .filter(|name| one_name(name))
-}
-
-fn one_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('/')
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Installed {
@@ -721,22 +722,26 @@ struct Plugin {
     keeps: Vec<String>,
 }
 
-fn plugins_on(listed: &str) -> HashMap<String, Plugin> {
+fn plugins_on(listed: &str) -> BTreeMap<PathBuf, Plugin> {
     let Ok(installed) = serde_json::from_str::<Vec<Installed>>(listed) else {
-        return HashMap::new();
+        return BTreeMap::new();
     };
     installed
         .into_iter()
-        .filter(|plugin| plugin.enabled && !plugin.install_path.is_empty())
-        .map(|plugin| {
+        .filter(|plugin| plugin.enabled)
+        .filter_map(|plugin| {
+            let install_path = PathBuf::from(plugin.install_path);
             let name = plugin.id.split('@').next().unwrap_or_default().to_owned();
-            (
-                plugin.install_path,
+            if !install_path.is_absolute() || name.is_empty() {
+                return None;
+            }
+            Some((
+                install_path,
                 Plugin {
                     name,
                     keeps: vec!["skills".to_owned()],
                 },
-            )
+            ))
         })
         .collect()
 }
@@ -753,18 +758,36 @@ impl Plugin {
             }
             _ => Vec::new(),
         };
-        self.keeps
-            .extend(paths.into_iter().map(|path| bare(path).to_owned()));
+        for path in paths {
+            if self.keeps.len() >= CLAUDE_PLUGIN_KEEPS_MAX {
+                break;
+            }
+            let kept = bare(path);
+            if !self.keeps.iter().any(|existing| existing == kept) {
+                self.keeps.push(kept.to_owned());
+            }
+        }
     }
 
-    fn name(&self, path: &str) -> Option<String> {
-        if let Some(command) = command(path) {
-            return Some(format!("{}:{command}", self.name));
-        }
+    fn may_contain_kept(&self, parent_rel: &str, child_rel: &str) -> bool {
+        self.keeps.iter().any(|kept| {
+            kept == parent_rel
+                || kept == child_rel
+                || kept
+                    .strip_prefix(child_rel)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    fn skill_name(&self, path: &str) -> Option<String> {
         let dir = path.strip_suffix("/SKILL.md")?;
         let (holder, skill) = dir.rsplit_once('/').unwrap_or(("", dir));
         let kept = self.keeps.iter().any(|kept| kept == dir || kept == holder);
         kept.then(|| format!("{}:{skill}", self.name))
+    }
+
+    fn command_name(&self, stem: &str) -> String {
+        format!("{}:{stem}", self.name)
     }
 }
 
@@ -885,6 +908,13 @@ fn unquote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claude_found(cwd: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Skill> {
+        let Some(dir) = canonical_dir(cwd) else {
+            return Vec::new();
+        };
+        claude_found_in_dir(&dir, config, plugins_json)
+    }
 
     fn skill(name: &str, description: &str) -> Skill {
         let name = Name::new(name.to_owned()).expect("a name");
@@ -1581,7 +1611,7 @@ mod tests {
         put(
             &plugin,
             MANIFEST,
-            r#"{"skills": ["./skills", "./linked", "./a/b/c/d/e/f"]}"#,
+            r#"{"skills": ["./skills", "./linked", "./a/b/c/d", "./a/b/c/d/e/f"]}"#,
         );
         put(
             &plugin,
@@ -1600,6 +1630,11 @@ mod tests {
         );
         put(
             &plugin,
+            "a/b/c/d/at-six/SKILL.md",
+            &md_front("description: At maxdepth 6."),
+        );
+        put(
+            &plugin,
             "a/b/c/d/e/f/too-deep/SKILL.md",
             &md_front("description: Beyond maxdepth 6."),
         );
@@ -1607,14 +1642,38 @@ mod tests {
         put(&target, "SKILL.md", &md_front("description: Linked."));
         std::os::unix::fs::symlink(&target, plugin.join("linked")).unwrap();
         std::os::unix::fs::symlink(&plugin, plugin.join("skills/loop")).unwrap();
+        std::os::unix::fs::symlink(root, plugin.join("unkept-escape")).unwrap();
         let plugins = plugins_json(&[("cyclic@market", true, &plugin)]);
         assert_eq!(
             claude_found(&cwd, None, &plugins),
             [
+                skill("cyclic:at-six", "At maxdepth 6."),
                 skill("cyclic:good", "Good."),
                 skill("cyclic:linked", "Linked."),
             ]
         );
+        let rejected = serde_json::json!([
+            {
+                "id": "rel@market",
+                "scope": "user",
+                "enabled": true,
+                "installPath": "relative/plugin"
+            },
+            {
+                "id": "@market",
+                "scope": "user",
+                "enabled": true,
+                "installPath": plugin.to_str().expect("utf8 path")
+            },
+            {
+                "id": "",
+                "scope": "user",
+                "enabled": true,
+                "installPath": plugin.to_str().expect("utf8 path")
+            }
+        ])
+        .to_string();
+        assert_eq!(claude_found(&cwd, None, &rejected), []);
     }
 
     #[test]
