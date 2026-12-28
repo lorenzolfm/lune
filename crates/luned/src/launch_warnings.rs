@@ -7,12 +7,13 @@ use crate::restart::{clamp_line, one_line};
 
 pub const LAUNCH_WARNING_STALE: Duration = Duration::from_mins(5);
 
-pub const LAUNCH_WARNINGS_MAX: usize = 16;
+pub const LAUNCH_WARNINGS_MAX: usize = lune_protocol::launch_warnings::MAX;
 
 const TEXT_BYTES_MAX: usize = log::SAID_MAX;
 
 const _: () = assert!(LAUNCH_WARNING_STALE.as_secs() > 0);
 const _: () = assert!(LAUNCH_WARNINGS_MAX > 0);
+const _: () = assert!(TEXT_BYTES_MAX == lune_protocol::launch_warnings::TEXT_BYTES_MAX);
 
 #[derive(Debug, Default)]
 pub struct LaunchWarnings {

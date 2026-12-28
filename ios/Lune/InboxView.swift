@@ -8,16 +8,25 @@ struct InboxView: View {
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
     @State private var triageTriggers: UInt64 = 0
+    @State private var warningDismissals = LaunchWarningDismissals()
 
     var body: some View {
         InboxList(
             model: model,
             only: shown(in: model),
+            warningDismissals: warningDismissals,
             clearFilter: { only = nil },
+            onDismissWarning: { warningDismissals.dismiss($0) },
             failed: $failed,
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
+        .onChange(of: model.launchWarnings) { _, _ in
+            warningDismissals.reconcile(model: model)
+        }
+        .onChange(of: model.machines.map(MachineReach.init)) { _, _ in
+            warningDismissals.reconcile(model: model)
+        }
         .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
         .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
@@ -86,6 +95,51 @@ extension InboxTerminalDestination {
     }
 }
 
+struct LaunchWarningID: Hashable {
+    let machine: String
+    let pid: UInt32
+    let number: UInt64
+}
+
+extension LaunchWarning {
+    var identity: LaunchWarningID {
+        LaunchWarningID(machine: machine, pid: pid, number: number)
+    }
+}
+
+struct LaunchWarningDismissals: Equatable {
+    private(set) var dismissed: Set<LaunchWarningID> = []
+
+    mutating func dismiss(_ id: LaunchWarningID) {
+        dismissed.insert(id)
+    }
+
+    func visible(in warnings: [LaunchWarning], machineFilter: String?) -> [LaunchWarning] {
+        warnings.filter { warning in
+            (machineFilter == nil || warning.machine == machineFilter)
+                && !dismissed.contains(warning.identity)
+        }
+    }
+
+    mutating func reconcile(model: Model) {
+        guard !dismissed.isEmpty else { return }
+        let active = Set(model.launchWarnings.map(\.identity))
+        let machinesByName = Dictionary(
+            model.machines.map { ($0.name, $0.reached.isReached) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        dismissed = dismissed.filter { id in
+            if active.contains(id) {
+                return true
+            }
+            guard let isReached = machinesByName[id.machine] else {
+                return false
+            }
+            return !isReached
+        }
+    }
+}
+
 private struct NeedID: Hashable {
     let machine: String
     let id: UInt32
@@ -98,7 +152,9 @@ extension Need {
 private struct InboxList: View {
     let model: Model
     let only: String?
+    let warningDismissals: LaunchWarningDismissals
     let clearFilter: () -> Void
+    let onDismissWarning: (LaunchWarningID) -> Void
     @Binding var failed: ActionFailure?
     let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
@@ -107,6 +163,7 @@ private struct InboxList: View {
     var body: some View {
         let shownMachines = model.machines.filter { shows($0.name) }
         let away = shownMachines.filter { !$0.reached.isReached }
+        let warnings = warningDismissals.visible(in: model.launchWarnings, machineFilter: only)
         let needs = model.needs.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
@@ -122,6 +179,7 @@ private struct InboxList: View {
                     hasStaleNeeds: hasStaleNeeds,
                     hasStaleAgents: hasStaleAgents)
             )
+            LaunchWarningsSection(warnings: warnings, onDismiss: onDismissWarning)
             if !needs.isEmpty {
                 Section {
                     ForEach(needs, id: \.identity) { need in
@@ -191,5 +249,61 @@ private struct InboxList: View {
             target: .folder(worktree.folder),
             title: worktree.name
         )
+    }
+}
+
+private struct LaunchWarningsSection: View {
+    let warnings: [LaunchWarning]
+    let onDismiss: (LaunchWarningID) -> Void
+
+    var body: some View {
+        if !warnings.isEmpty {
+            Section {
+                ForEach(warnings, id: \.identity) { warning in
+                    LaunchWarningRow(warning: warning) {
+                        onDismiss(warning.identity)
+                    }
+                }
+            } header: {
+                InboxSectionHeader(
+                    title: "Launch warnings",
+                    count: warnings.count,
+                    hue: .yellow
+                )
+            }
+        }
+    }
+}
+
+private struct LaunchWarningRow: View {
+    let warning: LaunchWarning
+    let onDismiss: () -> Void
+
+    var body: some View {
+        AdaptiveRowHeader(alignment: .top) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                MachineChip(name: warning.machine)
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.mute)
+                Label(warning.text, systemImage: "exclamationmark.triangle")
+                    .font(Palette.Typography.rowSubtitle)
+                    .foregroundStyle(Palette.yellow)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } trailing: {
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Palette.mute)
+                    .accessibilityHidden(true)
+                    .touchTarget()
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss launch warning: \(warning.text)")
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button("Dismiss", systemImage: "xmark", action: onDismiss)
+                .tint(Palette.mute)
+        }
     }
 }

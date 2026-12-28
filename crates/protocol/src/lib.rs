@@ -12,6 +12,7 @@ pub mod forwards;
 pub mod git;
 pub mod github;
 pub mod grapheme;
+pub mod launch_warnings;
 pub mod level;
 pub mod linear;
 pub mod machine;
