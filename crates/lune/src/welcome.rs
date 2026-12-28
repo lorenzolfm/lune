@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::projects::{Dir, ProjectId};
@@ -21,10 +22,12 @@ use crate::worktrees::Folder;
 const MAX_CONTENT_WIDTH: u16 = 78;
 const MAX_VISIBLE_ITEMS: usize = 16;
 const PROMPT_CHARS_MAX: usize = 4096;
+const PASTE_SCAN_CHARS_MAX: usize = PROMPT_CHARS_MAX * 4;
 const WHEEL_ROWS: usize = 3;
 
 const _: () = assert!(MAX_VISIBLE_ITEMS > 0);
 const _: () = assert!(PROMPT_CHARS_MAX > 0);
+const _: () = assert!(PASTE_SCAN_CHARS_MAX >= PROMPT_CHARS_MAX);
 const _: () = assert!(WHEEL_ROWS > 0);
 const _: () = assert!(moonlight::SELECTION_GUTTER <= u16::MAX as usize);
 
@@ -122,17 +125,27 @@ struct HitRow {
     target: HitTarget,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RenderedList {
+    item_count: NonZeroUsize,
+    item_budget: NonZeroUsize,
+}
+
+#[derive(Clone, Debug)]
+struct RenderedLayout {
+    hit_rows: Vec<HitRow>,
+    list: Option<RenderedList>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Launcher {
     prompt: Field<String>,
     selection: Option<usize>,
     scroll: usize,
-    last_item_count: usize,
-    last_item_budget: usize,
     repositories: Vec<(Machine, Repository)>,
     scratch: Vec<(Machine, ScratchFolder)>,
     loaded: bool,
-    hit_rows: Vec<HitRow>,
+    rendered: Option<RenderedLayout>,
 }
 
 impl Launcher {
@@ -205,7 +218,7 @@ impl Launcher {
     pub fn paste(&mut self, text: &str) -> bool {
         let mut count = self.prompt.as_str().chars().count();
         let mut normalized = String::new();
-        for ch in text.chars() {
+        for ch in text.chars().take(PASTE_SCAN_CHARS_MAX) {
             if count >= PROMPT_CHARS_MAX {
                 break;
             }
@@ -390,11 +403,10 @@ impl Launcher {
     }
 
     fn page_step(&self) -> usize {
-        if self.last_item_budget > 0 {
-            self.last_item_budget
-        } else {
-            MAX_VISIBLE_ITEMS
-        }
+        self.rendered
+            .as_ref()
+            .and_then(|rendered| rendered.list)
+            .map_or(MAX_VISIBLE_ITEMS, |list| list.item_budget.get())
     }
 
     fn page_down(&mut self, len: usize) -> WelcomeAction {
@@ -403,20 +415,22 @@ impl Launcher {
         }
         let step = self.page_step();
         if let Some(idx) = self.selection {
-            let next = idx.saturating_add(step).min(len - 1);
-            if next == idx {
+            let current = idx.min(len - 1);
+            let next = current.saturating_add(step).min(len - 1);
+            self.selection = Some(next);
+            if next == current {
                 WelcomeAction::None
             } else {
-                self.selection = Some(next);
                 WelcomeAction::Changed
             }
         } else {
             let max_scroll = len.saturating_sub(step);
-            let next = self.scroll.saturating_add(step).min(max_scroll);
-            if next == self.scroll {
+            let current = self.scroll.min(max_scroll);
+            let next = current.saturating_add(step).min(max_scroll);
+            self.scroll = next;
+            if next == current {
                 WelcomeAction::None
             } else {
-                self.scroll = next;
                 WelcomeAction::Changed
             }
         }
@@ -428,19 +442,22 @@ impl Launcher {
         }
         let step = self.page_step();
         if let Some(idx) = self.selection {
-            let next = idx.saturating_sub(step).min(len - 1);
-            if next == idx {
+            let current = idx.min(len - 1);
+            let next = current.saturating_sub(step);
+            self.selection = Some(next);
+            if next == current {
                 WelcomeAction::None
             } else {
-                self.selection = Some(next);
                 WelcomeAction::Changed
             }
         } else {
-            let next = self.scroll.saturating_sub(step);
-            if next == self.scroll {
+            let max_scroll = len.saturating_sub(step);
+            let current = self.scroll.min(max_scroll);
+            let next = current.saturating_sub(step);
+            self.scroll = next;
+            if next == current {
                 WelcomeAction::None
             } else {
-                self.scroll = next;
                 WelcomeAction::Changed
             }
         }
@@ -473,10 +490,12 @@ impl Launcher {
             _ => return WelcomeAction::None,
         }
         let hit = self
-            .hit_rows
-            .iter()
-            .find(|row| {
-                row.y == mouse.row && mouse.column >= row.x_start && mouse.column < row.x_end
+            .rendered
+            .as_ref()
+            .and_then(|rendered| {
+                rendered.hit_rows.iter().find(|row| {
+                    row.y == mouse.row && mouse.column >= row.x_start && mouse.column < row.x_end
+                })
             })
             .map(|row| row.target.clone());
         match hit {
@@ -495,29 +514,42 @@ impl Launcher {
     }
 
     fn scroll_wheel_up(&mut self) -> WelcomeAction {
+        let Some(list) = self.rendered.as_ref().and_then(|rendered| rendered.list) else {
+            return WelcomeAction::None;
+        };
         let next = self.scroll.saturating_sub(WHEEL_ROWS);
-        self.apply_wheel_scroll(next)
+        self.apply_wheel_scroll(next, list)
     }
 
     fn scroll_wheel_down(&mut self) -> WelcomeAction {
-        let max_scroll = self.last_item_count.saturating_sub(self.last_item_budget);
+        let Some(list) = self.rendered.as_ref().and_then(|rendered| rendered.list) else {
+            return WelcomeAction::None;
+        };
+        let max_scroll = list.item_count.get().saturating_sub(list.item_budget.get());
+        if self.scroll >= max_scroll {
+            return WelcomeAction::None;
+        }
         let next = self.scroll.saturating_add(WHEEL_ROWS).min(max_scroll);
-        self.apply_wheel_scroll(next)
+        self.apply_wheel_scroll(next, list)
     }
 
-    fn apply_wheel_scroll(&mut self, next: usize) -> WelcomeAction {
+    fn apply_wheel_scroll(&mut self, next: usize, list: RenderedList) -> WelcomeAction {
         if next == self.scroll {
             return WelcomeAction::None;
         }
         self.scroll = next;
-        if let Some(sel) = self.selection
-            && self.last_item_budget > 0
-        {
-            let window_end = self.scroll.saturating_add(self.last_item_budget);
-            if sel < self.scroll {
-                self.selection = Some(self.scroll);
-            } else if sel >= window_end {
-                self.selection = Some(window_end - 1);
+        if let Some(sel) = self.selection {
+            let item_count = list.item_count.get();
+            let window_end = self
+                .scroll
+                .saturating_add(list.item_budget.get())
+                .min(item_count);
+            let min_sel = self.scroll.min(item_count - 1);
+            let max_sel = window_end.saturating_sub(1);
+            if sel < min_sel {
+                self.selection = Some(min_sel);
+            } else if sel > max_sel {
+                self.selection = Some(max_sel);
             }
         }
         WelcomeAction::Changed
@@ -539,10 +571,11 @@ impl Launcher {
                 }
             }
         }
-        self.hit_rows.clear();
+        self.rendered = None;
         if area.width < 6 || area.height < 4 {
             return None;
         }
+        let mut hit_rows = Vec::new();
 
         let items = self.items(listing);
         if let Some(idx) = self.selection
@@ -636,7 +669,7 @@ impl Launcher {
                     }
                 }
             }
-            self.hit_rows.push(HitRow {
+            hit_rows.push(HitRow {
                 y,
                 x_start: left,
                 x_end: left.saturating_add(content_width),
@@ -659,8 +692,8 @@ impl Launcher {
         } else {
             available.clamp(1, MAX_VISIBLE_ITEMS)
         };
-        self.last_item_count = items.len();
-        self.last_item_budget = item_budget;
+        let item_budget_nz =
+            NonZeroUsize::new(item_budget).expect("item_budget is clamped to at least 1");
 
         if let Some(sel) = self.selection {
             if sel < self.scroll {
@@ -687,13 +720,38 @@ impl Launcher {
             .filter(|&idx| items[idx].is_scratch())
             .collect();
 
-        if hidden_above > 0 && available >= 2 && y < max_y {
+        let show_projects_section = !project_indices.is_empty() || !has_non_scratch;
+        let visible_header_rows = match (show_projects_section, !scratch_indices.is_empty()) {
+            (true, true) => {
+                if has_non_scratch {
+                    3
+                } else {
+                    4
+                }
+            }
+            (true, false) => {
+                if has_non_scratch {
+                    1
+                } else {
+                    2
+                }
+            }
+            (false, true) => 1,
+            (false, false) => 0,
+        };
+
+        if hidden_above > 0
+            && remaining_rows > visible_header_rows + visible_indices.len()
+            && y < max_y
+        {
             let cue = format!("  ↑ {hidden_above} more");
             buffer.set_stringn(left, y, &cue, usize::from(content_width), muted_style);
             y += 1;
         }
 
-        if (!project_indices.is_empty() || !has_non_scratch) && y < max_y {
+        let mut drawn_items = 0usize;
+
+        if show_projects_section && y < max_y {
             buffer.set_stringn(
                 left,
                 y,
@@ -713,12 +771,13 @@ impl Launcher {
                     if state == SelectionState::Focused {
                         cursor = crate::cursor::navigation_on_row(buffer, area, y);
                     }
-                    self.hit_rows.push(HitRow {
+                    hit_rows.push(HitRow {
                         y,
                         x_start: left,
                         x_end: left.saturating_add(content_width),
                         target: HitTarget::Action(item.to_action()),
                     });
+                    drawn_items += 1;
                     y += 1;
                 }
             } else if y < max_y {
@@ -733,37 +792,37 @@ impl Launcher {
         }
 
         if !scratch_indices.is_empty() && y < max_y {
-            if !project_indices.is_empty() || !has_non_scratch {
-                if y + 1 >= max_y {
-                    return cursor;
-                }
+            if show_projects_section {
                 y += 1;
             }
-            buffer.set_stringn(
-                left,
-                y,
-                "Recent scratch",
-                usize::from(content_width),
-                section_style,
-            );
-            y += 1;
-            for idx in scratch_indices {
-                if y >= max_y {
-                    break;
-                }
-                let item = &items[idx];
-                let state = selection_state(self.selection == Some(idx), focused);
-                draw_item_row(buffer, left, y, content_width, item, state);
-                if state == SelectionState::Focused {
-                    cursor = crate::cursor::navigation_on_row(buffer, area, y);
-                }
-                self.hit_rows.push(HitRow {
+            if y < max_y {
+                buffer.set_stringn(
+                    left,
                     y,
-                    x_start: left,
-                    x_end: left.saturating_add(content_width),
-                    target: HitTarget::Action(item.to_action()),
-                });
+                    "Recent scratch",
+                    usize::from(content_width),
+                    section_style,
+                );
                 y += 1;
+                for idx in scratch_indices {
+                    if y >= max_y {
+                        break;
+                    }
+                    let item = &items[idx];
+                    let state = selection_state(self.selection == Some(idx), focused);
+                    draw_item_row(buffer, left, y, content_width, item, state);
+                    if state == SelectionState::Focused {
+                        cursor = crate::cursor::navigation_on_row(buffer, area, y);
+                    }
+                    hit_rows.push(HitRow {
+                        y,
+                        x_start: left,
+                        x_end: left.saturating_add(content_width),
+                        target: HitTarget::Action(item.to_action()),
+                    });
+                    drawn_items += 1;
+                    y += 1;
+                }
             }
         }
 
@@ -771,6 +830,16 @@ impl Launcher {
             let cue = format!("  ↓ {hidden_below} more");
             buffer.set_stringn(left, y, &cue, usize::from(content_width), muted_style);
         }
+
+        let list = if drawn_items > 0 {
+            NonZeroUsize::new(items.len()).map(|item_count| RenderedList {
+                item_count,
+                item_budget: item_budget_nz,
+            })
+        } else {
+            None
+        };
+        self.rendered = Some(RenderedLayout { hit_rows, list });
 
         cursor
     }
@@ -1302,7 +1371,7 @@ mod tests {
         assert!(cursor_scrolled.is_some());
         assert_eq!(launcher.scroll, WHEEL_ROWS);
 
-        let max_scroll = 25 - launcher.last_item_budget;
+        let max_scroll = 25 - launcher.page_step();
         for _ in 0..20 {
             let _ = launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10));
         }
@@ -1342,7 +1411,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 14);
         let mut buffer = Buffer::empty(area);
         let _ = launcher.draw(&mut buffer, area, &listing, true);
-        let budget = launcher.last_item_budget;
+        let budget = launcher.page_step();
         assert!(budget > 0);
 
         assert_eq!(
@@ -1404,7 +1473,7 @@ mod tests {
         let mut buffer = Buffer::empty(area);
 
         let _ = launcher.draw(&mut buffer, area, &listing, true);
-        let budget = launcher.last_item_budget;
+        let budget = launcher.page_step();
         let top_text = buffer_text(&buffer);
         assert!(!top_text.contains('↑'), "{top_text}");
         assert!(
@@ -1445,6 +1514,132 @@ mod tests {
         let fits_text = buffer_text(&tall_buf);
         assert!(!fits_text.contains('↑'), "{fits_text}");
         assert!(!fits_text.contains('↓'), "{fits_text}");
+    }
+
+    #[test]
+    fn tiny_area_clears_rendered_scroll_bounds_and_scroll_down_never_reverses() {
+        let mut launcher = Launcher::new();
+        launcher.set_scratch(&Machine::Local, numbered_scratch(5));
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let budget = launcher.page_step();
+        assert_eq!(budget, 2);
+
+        launcher.set_scratch(&Machine::Local, numbered_scratch(25));
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.scroll, 4);
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10)),
+            WelcomeAction::None
+        );
+        assert_eq!(launcher.scroll, 4);
+
+        let tiny = Rect::new(0, 0, 5, 3);
+        let mut tiny_buf = Buffer::empty(tiny);
+        assert!(launcher.draw(&mut tiny_buf, tiny, &listing, true).is_none());
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 2, 1)),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            launcher.mouse(mouse_event(MouseEventKind::ScrollUp, 2, 1)),
+            WelcomeAction::None
+        );
+        assert_eq!(launcher.scroll, 4);
+    }
+
+    #[test]
+    fn page_navigation_clamps_stale_scroll_and_selection_after_items_shrink() {
+        let mut launcher = Launcher::new();
+        launcher.set_scratch(&Machine::Local, numbered_scratch(25));
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let budget = launcher.page_step();
+        assert_eq!(budget, 2);
+
+        for _ in 0..20 {
+            let _ = launcher.key(&key_code(KeyCode::PageDown), &listing);
+        }
+        assert_eq!(launcher.scroll, 25 - budget);
+
+        launcher.set_scratch(&Machine::Local, numbered_scratch(10));
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(launcher.scroll, 10 - budget);
+
+        launcher.scroll = 25 - budget;
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageUp), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.scroll, 10 - budget - budget);
+
+        launcher.selection = Some(24);
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::None
+        );
+        assert_eq!(launcher.selection, Some(9));
+
+        launcher.selection = Some(24);
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageUp), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.selection, Some(9 - budget));
+    }
+
+    #[test]
+    fn paste_bounds_scan_on_large_control_only_input() {
+        let mut launcher = Launcher::new();
+        let control_flood = "\x07".repeat(PASTE_SCAN_CHARS_MAX + 100);
+        let payload = format!("{control_flood}tail");
+        assert!(!launcher.paste(&payload));
+        assert_eq!(launcher.prompt(), "");
+    }
+
+    #[test]
+    fn short_mixed_section_pane_shows_both_overflow_cues_when_only_projects_visible() {
+        let mut launcher = Launcher::new();
+        launcher.set_repositories(
+            &Machine::Local,
+            (0..6)
+                .map(|i| {
+                    Repository::at(Dir::parse(&format!("/tmp/projects/repo-{i:02}")).unwrap())
+                        .unwrap()
+                })
+                .collect(),
+        );
+        launcher.set_scratch(&Machine::Local, numbered_scratch(6));
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        assert_eq!(launcher.page_step(), 1);
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::PageDown), &listing),
+            WelcomeAction::Changed
+        );
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("↑ 1 more"), "{text}");
+        assert!(text.contains("repo-01"), "{text}");
+        assert!(text.contains("↓ 10 more"), "{text}");
     }
 
     #[test]
