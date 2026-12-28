@@ -151,6 +151,7 @@ struct SettledSpoken: Equatable {
     let settles: Duration
 
     init(_ spoken: Spoken, settles: Duration = .zero) {
+        precondition(settles >= .zero, "announcement settle delay must not be negative")
         self.spoken = spoken
         self.settles = settles
     }
@@ -198,11 +199,20 @@ final class AnnouncementBus {
     }
 
     @discardableResult
-    func post(_ spoken: Spoken, settles: Duration = .zero) -> PendingAnnouncement {
+    func post(
+        _ spoken: Spoken,
+        settles: Duration = .zero,
+        on surface: UUID? = nil,
+        onDeliver: (() -> Void)? = nil
+    ) -> PendingAnnouncement {
         precondition(settles >= .zero, "announcement settle delay must not be negative")
+        if let surface, !isFrontmost(surface) {
+            return PendingAnnouncement(token: nil)
+        }
         cancelPending()
         guard settles > .zero else {
             emit(spoken)
+            onDeliver?()
             return PendingAnnouncement(token: nil)
         }
         nextToken &+= 1
@@ -216,10 +226,19 @@ final class AnnouncementBus {
             }
             guard !Task.isCancelled, let self, self.scheduled?.token == token else { return }
             self.scheduled = nil
+            if let surface, !self.isFrontmost(surface) {
+                return
+            }
             self.emit(spoken)
+            onDeliver?()
         }
         scheduled = ScheduledAnnouncement(token: token, task: task)
         return PendingAnnouncement(token: token)
+    }
+
+    func isPending(_ pending: PendingAnnouncement) -> Bool {
+        guard let token = pending.token else { return false }
+        return scheduled?.token == token
     }
 
     func cancel(_ pending: PendingAnnouncement) {

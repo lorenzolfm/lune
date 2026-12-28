@@ -10,12 +10,14 @@ enum AgentScreenStatus: Equatable {
         isActive: Bool
     ) {
         guard isActive else { return nil }
-        if !availability.hasAgent {
+        switch availability {
+        case .exited:
             precondition(!machine.isEmpty, "agent machine name must not be empty")
             self = .unavailable(machine: machine)
-        } else if availability.isReached, !hasWaiting, !hasUnreadError {
+        case .reached:
+            guard !hasWaiting, !hasUnreadError else { return nil }
             self = .loading
-        } else {
+        case .offline:
             return nil
         }
     }
@@ -23,9 +25,11 @@ enum AgentScreenStatus: Equatable {
     var settledSpoken: SettledSpoken {
         switch self {
         case .unavailable(let machine):
-            SettledSpoken(Spoken("\(copyText(key: .agentUnavailable).summary) on \(machine)"))
+            precondition(!machine.isEmpty, "agent machine name must not be empty")
+            return SettledSpoken(
+                Spoken("\(copyText(key: .agentUnavailable).summary) on \(machine)"))
         case .loading:
-            SettledSpoken(
+            return SettledSpoken(
                 Spoken("Loading agent screen", .low), settles: AnnouncementBus.busySettle)
         }
     }

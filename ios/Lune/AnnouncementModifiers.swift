@@ -261,56 +261,45 @@ private struct OfflineMachinesAnnouncement: ViewModifier {
     }
 }
 
+private struct SettledStatusTrigger: Equatable {
+    let status: SettledSpoken?
+    let isActive: Bool
+}
+
 private struct SettledStatusAnnouncement: ViewModifier {
     let status: SettledSpoken?
     let isActive: Bool
     let surface: UUID?
     @Environment(AnnouncementBus.self) private var announcements
     @State private var fallbackSurface = UUID()
-    @State private var announced: Spoken?
-    @State private var pending: PendingAnnouncement?
+    @State private var tracker = SettledAnnouncementTracker()
 
     private var activeSurface: UUID { surface ?? fallbackSurface }
 
     func body(content: Content) -> some View {
+        let trigger = SettledStatusTrigger(status: status, isActive: isActive)
         content
             .onAppear {
                 if isActive { announcements.uncover(activeSurface) }
-                sync(status)
             }
             .onDisappear {
-                cancelPending()
+                tracker.reset(in: announcements)
                 announcements.close(activeSurface)
             }
             .onChange(of: isActive) { _, active in
                 announcements.setActive(active, surface: activeSurface)
-                if active {
-                    sync(status)
-                } else {
-                    cancelPending()
-                    announced = nil
+                if !active {
+                    tracker.reset(in: announcements)
                 }
             }
-            .onChange(of: status) { _, now in sync(now) }
-    }
-
-    private func cancelPending() {
-        if let pending {
-            announcements.cancel(pending)
-            self.pending = nil
-        }
-    }
-
-    private func sync(_ now: SettledSpoken?) {
-        cancelPending()
-        guard let now else {
-            announced = nil
-            return
-        }
-        guard isActive, announcements.isFrontmost(activeSurface) else { return }
-        guard now.spoken != announced else { return }
-        announced = now.spoken
-        pending = announcements.post(now.spoken, settles: now.settles)
+            .onChange(of: status) { _, now in
+                tracker.cancelIfChanged(now, in: announcements)
+            }
+            .task(id: trigger) {
+                guard !Task.isCancelled else { return }
+                tracker.sync(
+                    status, isActive: isActive, surface: activeSurface, in: announcements)
+            }
     }
 }
 
@@ -334,7 +323,7 @@ private struct ProjectErrorsAnnouncement: ViewModifier {
                 let news = tracker.heard(now)
                 guard announcements.isFrontmost(activeSurface) else { return }
                 for spoken in news {
-                    announcements.post(spoken)
+                    announcements.post(spoken, on: activeSurface)
                 }
             }
     }

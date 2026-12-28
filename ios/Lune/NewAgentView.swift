@@ -33,13 +33,13 @@ struct NewAgentView: View {
             if let targetReach {
                 OfflineMachinesSection(reaches: [targetReach])
             }
-            if let landed {
+            if let landed, let handoff {
                 NewAgentConfirmationSections(
                     landed: landed,
                     branch: trimmedBranch,
                     harnessTitle: launchChoices.harness.title,
                     sentPrompt: sentPrompt,
-                    handoff: handoffStatus(for: landed, reach: reach),
+                    handoff: handoff,
                     isRefreshing: refreshTask != nil,
                     onRefresh: refreshHandoff
                 )
@@ -62,7 +62,7 @@ struct NewAgentView: View {
         .interactiveDismissDisabled(dismissGuard(for: launchState).blocksInteractiveDismiss)
         .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
-            bottomBar(launchState: launchState, reach: reach)
+            bottomBar(launchState: launchState, handoff: handoff)
         }
         .onDisappear {
             focusedField = nil
@@ -168,11 +168,13 @@ struct NewAgentView: View {
 
 extension NewAgentView {
     @ViewBuilder
-    private func bottomBar(launchState: NewAgentLaunchState, reach: NewAgentReach) -> some View {
+    private func bottomBar(launchState: NewAgentLaunchState, handoff: NewAgentHandoffStatus?)
+        -> some View
+    {
         VStack(alignment: .leading, spacing: 8) {
-            if let landed {
+            if let handoff {
                 NewAgentConfirmationBottomBar(
-                    destination: handoffStatus(for: landed, reach: reach).destination,
+                    destination: handoff.destination,
                     onOpen: onOpen,
                     onDone: { dismiss() }
                 )

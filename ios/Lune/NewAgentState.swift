@@ -230,19 +230,18 @@ enum NewAgentHandoffStatus: Equatable {
     }
 
     func settledSpoken(isRefreshing: Bool) -> SettledSpoken? {
-        if case .ready(let destination) = self {
-            return SettledSpoken(Spoken(destination.readyAnnouncement))
-        }
-        if isRefreshing {
-            return SettledSpoken(Spoken("Refreshing…", .low), settles: AnnouncementBus.busySettle)
-        }
         switch self {
+        case .ready(let destination):
+            SettledSpoken(Spoken(destination.readyAnnouncement))
         case .waiting:
-            return SettledSpoken(
-                Spoken("Waiting for the terminal to appear…", .low),
+            SettledSpoken(
+                Spoken(
+                    isRefreshing ? "Refreshing…" : "Waiting for the terminal to appear…", .low),
                 settles: AnnouncementBus.busySettle)
-        case .ready, .reaching, .offline:
-            return nil
+        case .reaching, .offline:
+            isRefreshing
+                ? SettledSpoken(Spoken("Refreshing…", .low), settles: AnnouncementBus.busySettle)
+                : nil
         }
     }
 }
