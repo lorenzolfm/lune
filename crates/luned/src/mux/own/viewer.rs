@@ -1400,6 +1400,7 @@ mod tests {
     fn viewer_falls_back_to_legacy_mux_show_when_show_packed_is_unimplemented() {
         use tokio_stream::StreamExt as _;
 
+        lune_protocol::stamp!();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

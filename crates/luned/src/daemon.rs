@@ -4580,19 +4580,15 @@ fn is_human_frame_input(said: &FromViewer) -> bool {
     )
 }
 
-fn ended_by(
-    answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
+fn ended_by_with<T: Send + 'static>(
+    answer: impl Stream<Item = Result<T, Status>> + Send + 'static,
     mut refused: oneshot::Receiver<DaemonError>,
     copies: Copies,
-) -> Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>> {
+    is_copied: fn(&T) -> bool,
+) -> Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>> {
     let answer = answer.filter(move |word| match copies {
         Copies::Forward => true,
-        Copies::Drop => !matches!(
-            word,
-            Ok(ToViewer {
-                event: Some(crate::mux::own::api::to_viewer::Event::Copied(_)),
-            })
-        ),
+        Copies::Drop => !matches!(word, Ok(item) if is_copied(item)),
     });
     let refusal = tokio_stream::once(()).filter_map(move |()| {
         refused
@@ -4603,27 +4599,34 @@ fn ended_by(
     Box::pin(answer.chain(refusal))
 }
 
+fn ended_by(
+    answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
+    refused: oneshot::Receiver<DaemonError>,
+    copies: Copies,
+) -> Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>> {
+    ended_by_with(answer, refused, copies, |word| {
+        matches!(
+            word,
+            ToViewer {
+                event: Some(crate::mux::own::api::to_viewer::Event::Copied(_)),
+            }
+        )
+    })
+}
+
 fn ended_by_packed(
     answer: impl Stream<Item = Result<PackedToViewer, Status>> + Send + 'static,
-    mut refused: oneshot::Receiver<DaemonError>,
+    refused: oneshot::Receiver<DaemonError>,
     copies: Copies,
 ) -> Pin<Box<dyn Stream<Item = Result<PackedToViewer, Status>> + Send>> {
-    let answer = answer.filter(move |word| match copies {
-        Copies::Forward => true,
-        Copies::Drop => !matches!(
+    ended_by_with(answer, refused, copies, |word| {
+        matches!(
             word,
-            Ok(PackedToViewer {
+            PackedToViewer {
                 event: Some(crate::mux::own::api::packed_to_viewer::Event::Copied(_)),
-            })
-        ),
-    });
-    let refusal = tokio_stream::once(()).filter_map(move |()| {
-        refused
-            .try_recv()
-            .ok()
-            .map(|error| Err(Status::from(error)))
-    });
-    Box::pin(answer.chain(refusal))
+            }
+        )
+    })
 }
 
 #[tonic::async_trait]
@@ -5309,13 +5312,21 @@ impl Host {
         Ok(Response::new(self.counted(steps)))
     }
 
-    async fn frames_served(
+    async fn prepare_frames_stream(
         &self,
         request: Request<Streaming<FramesRequest>>,
         policy: FramesPolicy,
-    ) -> Result<Response<<Host as Daemon>::FramesStream>, Status> {
+    ) -> Result<
+        (
+            Option<api::On>,
+            crate::mux::own::api::Greeting,
+            impl Stream<Item = FromViewer> + Send + 'static,
+            oneshot::Receiver<DaemonError>,
+            Copies,
+        ),
+        Status,
+    > {
         use crate::api::frames_request::{Event, Hello};
-        use crate::mux::own::api::from_viewer;
         let FramesPolicy {
             said: served,
             copies,
@@ -5372,6 +5383,18 @@ impl Host {
             }
             None
         });
+        Ok((on, greeting, said, refused, copies))
+    }
+
+    async fn frames_served(
+        &self,
+        request: Request<Streaming<FramesRequest>>,
+        policy: FramesPolicy,
+    ) -> Result<Response<<Host as Daemon>::FramesStream>, Status> {
+        use crate::api::frames_request::{Event, Hello};
+        use crate::mux::own::api::from_viewer;
+        let (on, greeting, said, refused, copies) =
+            self.prepare_frames_stream(request, policy).await?;
         if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
             let hello = Hello {
                 on: None,
@@ -5408,66 +5431,9 @@ impl Host {
     ) -> Result<Response<<Host as DaemonFrames>::PackedFramesStream>, Status> {
         use crate::api::frames_request::{Event, Hello};
         use crate::mux::own::api::from_viewer;
-        let FramesPolicy {
-            said: served,
-            copies,
-        } = policy;
-        let mut heard = request.into_inner();
-        let Some(FramesRequest {
-            event: Some(Event::Hello(Hello { on, greeting })),
-        }) = heard.message().await?
-        else {
-            return Err(InvalidRequest::new("the first word is no hello").into());
-        };
-        let greeting = greeting.ok_or_else(|| InvalidRequest::new("the hello greets nobody"))?;
-        if on.is_some() && greeting.runs_in.is_some() {
-            return Err(InvalidRequest::new(RUNS_IN_ON).into());
-        }
-        let (refuse, refused) = oneshot::channel::<DaemonError>();
-        let mut refuse = Some(refuse);
-        let note_talk_input = matches!(copies, Copies::Forward).then(|| self.talk.clone());
-        let mut last_noted_input: Option<Instant> = None;
-        let said = heard.map_while(move |word| {
-            let refusal: DaemonError = match word {
-                Ok(FramesRequest {
-                    event: Some(Event::Said(said)),
-                }) => match served(&said) {
-                    Ok(()) => {
-                        if let Some(talk) = &note_talk_input
-                            && is_human_frame_input(&said)
-                        {
-                            let now = Instant::now();
-                            if last_noted_input.is_none_or(|prev| {
-                                now.saturating_duration_since(prev) >= Duration::from_secs(30)
-                            }) {
-                                last_noted_input = Some(now);
-                                talk.user_input(SystemTime::now());
-                            }
-                        }
-                        return Some(said);
-                    }
-                    Err(unserved) => unserved.into(),
-                },
-                Ok(FramesRequest {
-                    event: Some(Event::Hello(_)),
-                }) => InvalidRequest::new("a hello comes only first").into(),
-                Ok(FramesRequest { event: None }) => {
-                    InvalidRequest::new("a word of the frames says nothing").into()
-                }
-                Err(_) => return None,
-            };
-            let refuse = refuse
-                .take()
-                .expect("the words for frames end at the first refused");
-            match refuse.send(refusal) {
-                Ok(()) | Err(_) => {}
-            }
-            None
-        });
-        if let Some((packed_frames, permit)) = self.bridged_held_packed(on).await? {
-            let mut packed_frames = packed_frames.ok_or_else(|| {
-                Status::unimplemented("packed frames is not available on this bridge")
-            })?;
+        let (on, greeting, said, refused, copies) =
+            self.prepare_frames_stream(request, policy).await?;
+        if let Some((mut packed_frames, permit)) = self.bridged_held_packed(on).await? {
             let hello = Hello {
                 on: None,
                 greeting: Some(greeting),
@@ -5603,7 +5569,7 @@ impl Host {
     async fn bridged_held_packed(
         &self,
         on: Option<api::On>,
-    ) -> Result<Option<(Option<client::DaemonFrames>, OwnedSemaphorePermit)>, HeldBridgeError> {
+    ) -> Result<Option<(client::DaemonFrames, OwnedSemaphorePermit)>, HeldBridgeError> {
         let Some((
             destination,
             Bridging {

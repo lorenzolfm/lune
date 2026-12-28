@@ -320,13 +320,13 @@ enum Kept {
     Coming,
     Daemon {
         daemon: client::Daemon,
-        packed_frames: Option<client::DaemonFrames>,
+        packed_frames: client::DaemonFrames,
     },
 }
 
 pub struct Bridging {
     pub daemon: client::Daemon,
-    pub packed_frames: Option<client::DaemonFrames>,
+    pub packed_frames: client::DaemonFrames,
     pub held: Arc<Semaphore>,
 }
 
@@ -416,10 +416,10 @@ impl TestBridge {
         self.0.synced(version);
     }
 
-    pub(crate) fn connected(&self, daemon: client::Daemon) {
+    pub(crate) fn connected(&self, daemon: client::Daemon, packed_frames: client::DaemonFrames) {
         self.0.keep(Kept::Daemon {
             daemon,
-            packed_frames: None,
+            packed_frames,
         });
     }
 }
@@ -905,7 +905,7 @@ async fn watched(
                         let (version, host) = received(&destination, local, &mut anomalies);
                         seen = Seen::Following(FollowingSeen::Answered {
                             daemon,
-                            packed_frames: Some(packed_frames),
+                            packed_frames,
                             after: version,
                             at: SystemTime::now(),
                             projects: host.projects.clone(),
@@ -945,7 +945,7 @@ async fn watched(
                         projects,
                     } => match connect(&bridged, true, &said, &folder).await {
                         Ok((daemon, packed_frames)) => {
-                            (daemon, Some(packed_frames), true, after, at, projects)
+                            (daemon, packed_frames, true, after, at, projects)
                         }
                         Err(failed) => {
                             let Some(next) = handle_failure(
@@ -1219,7 +1219,7 @@ enum InitialSeen {
 enum FollowingSeen {
     Answered {
         daemon: client::Daemon,
-        packed_frames: Option<client::DaemonFrames>,
+        packed_frames: client::DaemonFrames,
         after: LocalVersion,
         at: SystemTime,
         projects: Option<api::Projects>,
@@ -1233,7 +1233,12 @@ enum FollowingSeen {
 
 impl FollowingSeen {
     #[cfg(test)]
-    fn unchanged(self, daemon: client::Daemon, at: SystemTime) -> FollowingSeen {
+    fn unchanged(
+        self,
+        daemon: client::Daemon,
+        packed_frames: client::DaemonFrames,
+        at: SystemTime,
+    ) -> FollowingSeen {
         let (after, projects) = match self {
             FollowingSeen::Answered {
                 after, projects, ..
@@ -1244,7 +1249,7 @@ impl FollowingSeen {
         };
         FollowingSeen::Answered {
             daemon,
-            packed_frames: None,
+            packed_frames,
             after,
             at,
             projects,
@@ -1357,7 +1362,7 @@ async fn connect(
     if reconnecting {
         bridged.keep(Kept::Daemon {
             daemon: daemon.clone(),
-            packed_frames: Some(packed_frames.clone()),
+            packed_frames: packed_frames.clone(),
         });
     }
     Ok((daemon, packed_frames))
@@ -1549,9 +1554,9 @@ mod tests {
 
     use super::*;
 
-    fn unreached_daemon() -> client::Daemon {
+    fn unreached_clients() -> (client::Daemon, client::DaemonFrames) {
         let channel = Channel::from_static("http://[::1]:1").connect_lazy();
-        client::unwatched(channel, client::ANSWER)
+        client::unwatched_pair(channel, client::ANSWER)
     }
 
     fn answered() -> Seen {
@@ -1560,9 +1565,10 @@ mod tests {
 
     fn answered_with(projects: Option<api::Projects>) -> Seen {
         let after = LocalVersion::new(NonZeroU32::new(1).unwrap(), 1);
+        let (daemon, packed_frames) = unreached_clients();
         Seen::Following(FollowingSeen::Answered {
-            daemon: unreached_daemon(),
-            packed_frames: None,
+            daemon,
+            packed_frames,
             after,
             at: SystemTime::now(),
             projects,
@@ -1876,7 +1882,8 @@ mod tests {
         let Seen::Following(broke) = answered_with(heard.clone()).failed(refused()) else {
             panic!("first failure after answering moves to broke");
         };
-        let recovered = broke.unchanged(unreached_daemon(), SystemTime::now());
+        let (daemon, packed_frames) = unreached_clients();
+        let recovered = broke.unchanged(daemon, packed_frames, SystemTime::now());
         let FollowingSeen::Answered {
             after, projects, ..
         } = recovered

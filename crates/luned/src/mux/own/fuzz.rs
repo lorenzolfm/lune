@@ -125,8 +125,9 @@ fn valid_line() -> api::Line {
 }
 
 fn valid_packed_line_and_styles() -> (Vec<api::PackedStyle>, api::PackedLine) {
+    use lune_protocol::grapheme::Grapheme;
     use lune_protocol::packed_frame::{
-        CellRef, PackedColour, PackedUnderline, StyleSpec, StyleTable, encode_line,
+        CellRef, PackedColour, PackedEnding, PackedUnderline, StyleSpec, StyleTable, encode_line,
     };
 
     let mut table = StyleTable::new();
@@ -137,12 +138,14 @@ fn valid_packed_line_and_styles() -> (Vec<api::PackedStyle>, api::PackedLine) {
         underline: PackedUnderline::Single,
         ..StyleSpec::PLAIN
     };
+    let a = Grapheme::from_str("a").unwrap();
+    let cjk = Grapheme::from_str("日").unwrap();
     let cells = [
-        (CellRef::Narrow("a"), styled),
-        (CellRef::Wide("日"), StyleSpec::PLAIN),
+        (CellRef::Narrow(&a), styled),
+        (CellRef::Wide(&cjk), StyleSpec::PLAIN),
         (CellRef::Blank, StyleSpec::PLAIN),
     ];
-    let line = encode_line(api::Ending::Here, &cells, &mut table, |&(cell, style)| {
+    let line = encode_line(PackedEnding::Here, &cells, &mut table, |&(cell, style)| {
         (cell, style)
     });
     (table.into_styles(), line)
@@ -1007,6 +1010,10 @@ fn server_wire_messages_refuse_or_bound_past_their_limits() {
 
 #[test]
 fn packed_frame_rejects_malformed_inputs_without_panicking() {
+    use lune_protocol::packed_frame::{
+        OP_ASCII_RUN, OP_BLANK_RUN, OP_NARROW_GRAPHEME, OP_WIDE_GRAPHEME,
+    };
+
     let base_frame =
         |styles: Vec<api::PackedStyle>, line: api::PackedLine, columns: u32| api::PackedToViewer {
             event: Some(api::packed_to_viewer::Event::Frame(api::PackedFrame {
@@ -1020,105 +1027,114 @@ fn packed_frame_rejects_malformed_inputs_without_panicking() {
             })),
         };
 
-    let cases: Vec<(&str, api::PackedToViewer)> = vec![
+    let cases: Vec<(&str, &str, api::PackedToViewer)> = vec![
         (
+            "unknown opcode",
             "unknown opcode",
             base_frame(
                 vec![],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: vec![],
-                    ops: vec![0xFF],
+                    ops: vec![0xFF, 0],
                 },
                 4,
             ),
         ),
         (
             "truncated varint",
+            "op stream ended unexpectedly",
             base_frame(
                 vec![],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: vec![],
-                    ops: vec![0x00, 0x80],
+                    ops: vec![OP_BLANK_RUN, 0x80],
                 },
                 4,
             ),
         ),
         (
             "out of range style index",
+            "out of range",
             base_frame(
                 vec![api::PackedStyle::default()],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: vec![],
-                    ops: vec![0x00, 1, 1],
+                    ops: vec![OP_BLANK_RUN, 2, 1],
                 },
                 4,
             ),
         ),
         (
             "truncated utf8 in text",
+            "invalid utf-8",
             base_frame(
                 vec![api::PackedStyle::default()],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: vec![0xE6, 0x97],
-                    ops: vec![0x02, 0, 2],
+                    ops: vec![OP_NARROW_GRAPHEME, 0, 2],
                 },
                 4,
             ),
         ),
         (
             "text slice past end",
+            "reads past the line text",
             base_frame(
                 vec![api::PackedStyle::default()],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: b"ab".to_vec(),
-                    ops: vec![0x01, 0, 3],
+                    ops: vec![OP_ASCII_RUN, 0, 3],
                 },
                 4,
             ),
         ),
         (
             "non ascii byte in ascii run",
+            "non-printable bytes",
             base_frame(
                 vec![api::PackedStyle::default()],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: vec![0xC3, 0xA9],
-                    ops: vec![0x01, 0, 2],
+                    ops: vec![OP_ASCII_RUN, 0, 2],
                 },
                 4,
             ),
         ),
         (
             "column overflow",
+            "overflows with ascii run",
             base_frame(
                 vec![api::PackedStyle::default()],
                 api::PackedLine {
                     ending: api::Ending::Here.into(),
                     text: b"abcde".to_vec(),
-                    ops: vec![0x01, 0, 5],
+                    ops: vec![OP_ASCII_RUN, 0, 5],
                 },
                 4,
             ),
         ),
         (
             "wide grapheme overflows wraps wide reserved column",
+            "overflows with a wide grapheme",
             base_frame(
                 vec![api::PackedStyle::default()],
                 api::PackedLine {
                     ending: api::Ending::WrapsWide.into(),
                     text: "a日".as_bytes().to_vec(),
-                    ops: vec![0x01, 0, 1, 0x03, 0, 3],
+                    ops: vec![OP_ASCII_RUN, 0, 1, OP_WIDE_GRAPHEME, 0, 3],
                 },
                 3,
             ),
         ),
         (
             "invalid style color tag",
+            "packed colour",
             base_frame(
                 vec![api::PackedStyle {
                     foreground: 0x0300_0000,
@@ -1136,6 +1152,7 @@ fn packed_frame_rejects_malformed_inputs_without_panicking() {
         ),
         (
             "unknown style flags",
+            "unknown attribute flags",
             base_frame(
                 vec![api::PackedStyle {
                     foreground: 0,
@@ -1151,14 +1168,30 @@ fn packed_frame_rejects_malformed_inputs_without_panicking() {
                 4,
             ),
         ),
+        (
+            "too many styles for frame size",
+            "over the limit of 4",
+            base_frame(
+                vec![api::PackedStyle::default(); 5],
+                api::PackedLine {
+                    ending: api::Ending::Here.into(),
+                    text: vec![],
+                    ops: vec![],
+                },
+                4,
+            ),
+        ),
     ];
 
-    for (name, msg) in cases {
+    for (name, expected, msg) in cases {
         let bytes = msg.encode_to_vec();
         let decoded = api::PackedToViewer::decode(bytes.as_slice()).unwrap();
+        let Err(err) = packed_to_viewer_heard(decoded) else {
+            panic!("{name} should be rejected");
+        };
         assert!(
-            packed_to_viewer_heard(decoded).is_err(),
-            "{name} should be rejected"
+            err.contains(expected),
+            "{name}: expected error containing {expected:?}, got {err:?}"
         );
     }
 }

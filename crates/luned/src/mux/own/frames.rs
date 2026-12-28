@@ -5,11 +5,17 @@ pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::{Grapheme, GraphemeError};
 use lune_protocol::packed_frame::{
-    DecodedCell, PackedColour, StyleSpec, decode_line, decode_styles,
+    DecodedCell, PACKED_STYLES_MAX, PackedColour, PackedEnding, StyleSpec, decode_line,
+    decode_styles_with,
 };
 pub use lune_protocol::row_shift::RowShift;
 
 use super::api;
+
+const _: () = assert!(
+    (SIDE_MAX as usize) * (SIDE_MAX as usize) <= PACKED_STYLES_MAX,
+    "every cell of a maximum-size frame can hold a distinct packed style"
+);
 
 pub(super) fn size_heard(what: &str, size: Option<api::Size>) -> Result<Size, String> {
     let size = size.ok_or_else(|| format!("{what} has no size"))?;
@@ -207,7 +213,7 @@ impl Line {
         let mut glyphs = Vec::with_capacity(usize::from(columns.get()));
         let ending = decode_line(
             &line,
-            columns.get(),
+            columns.cells(),
             styles,
             &Style::PLAIN,
             |cell, style| {
@@ -223,12 +229,9 @@ impl Line {
             },
         )?;
         let ending = match ending {
-            api::Ending::Here => Ending::Here,
-            api::Ending::Wraps => Ending::Wraps,
-            api::Ending::WrapsWide => Ending::WrapsWide,
-            api::Ending::Unspecified => {
-                return Err("a row of a frame does not say how it ends".into());
-            }
+            PackedEnding::Here => Ending::Here,
+            PackedEnding::Wraps => Ending::Wraps,
+            PackedEnding::WrapsWide => Ending::WrapsWide,
         };
         let parsed = Line::new(glyphs, ending, columns)?;
         assert_eq!(parsed.columns(), columns);
@@ -785,11 +788,10 @@ impl Frame {
                 lune_protocol::MUX_SCROLLBACK_ROWS_MAX
             ));
         };
-        let styles: Vec<Style> = decode_styles(&frame.styles)?
-            .into_iter()
-            .map(style_from_spec)
-            .collect();
-        let rows = match frame.rows.ok_or("a frame has no rows")? {
+        let raw_rows = frame.rows.ok_or("a frame has no rows")?;
+        let max_styles = usize::from(size.columns.get()) * usize::from(size.rows.get());
+        let styles = decode_styles_with(&frame.styles, max_styles, style_from_spec)?;
+        let rows = match raw_rows {
             api::packed_frame::Rows::Whole(api::PackedWhole { lines }) => {
                 if lines.len() != usize::from(size.rows.get()) {
                     return Err(format!("a frame of {} rows has {}", size.rows, lines.len()));
@@ -1794,8 +1796,33 @@ mod tests {
     #[test]
     fn packed_frame_round_trip_matches_legacy_cell_for_cell() {
         use lune_protocol::packed_frame::{
-            CellRef, PackedColour, PackedUnderline, StyleSpec, StyleTable, encode_line,
+            CellRef, PackedColour, PackedEnding, PackedUnderline, StyleSpec, StyleTable,
+            encode_line,
         };
+
+        enum TestCell {
+            Blank,
+            Narrow(Grapheme),
+            Wide(Grapheme),
+        }
+
+        impl TestCell {
+            fn narrow(text: &str) -> Self {
+                Self::Narrow(Grapheme::from_str(text).unwrap())
+            }
+
+            fn wide(text: &str) -> Self {
+                Self::Wide(Grapheme::from_str(text).unwrap())
+            }
+
+            fn as_ref(&self) -> CellRef<'_> {
+                match self {
+                    Self::Blank => CellRef::Blank,
+                    Self::Narrow(grapheme) => CellRef::Narrow(grapheme),
+                    Self::Wide(grapheme) => CellRef::Wide(grapheme),
+                }
+            }
+        }
 
         fn api_colour(colour: Option<PackedColour>) -> Option<api::Colour> {
             match colour? {
@@ -1844,7 +1871,7 @@ mod tests {
         }
 
         fn build_pair(
-            rows: &[(api::Ending, Vec<(CellRef<'_>, StyleSpec)>)],
+            rows: &[(PackedEnding, Vec<(TestCell, StyleSpec)>)],
             table: &mut StyleTable,
         ) -> (Vec<api::Line>, Vec<api::PackedLine>) {
             let mut legacy = Vec::with_capacity(rows.len());
@@ -1853,13 +1880,13 @@ mod tests {
                 let glyphs = cells
                     .iter()
                     .map(|(cell, style)| {
-                        let shows = match *cell {
-                            CellRef::Blank => api::glyph::Shows::Blank(api::Blank {}),
-                            CellRef::Narrow(grapheme) => api::glyph::Shows::Narrow(api::Narrow {
-                                grapheme: grapheme.to_owned(),
+                        let shows = match cell {
+                            TestCell::Blank => api::glyph::Shows::Blank(api::Blank {}),
+                            TestCell::Narrow(grapheme) => api::glyph::Shows::Narrow(api::Narrow {
+                                grapheme: grapheme.as_str().to_owned(),
                             }),
-                            CellRef::Wide(grapheme) => api::glyph::Shows::Wide(api::Wide {
-                                grapheme: grapheme.to_owned(),
+                            TestCell::Wide(grapheme) => api::glyph::Shows::Wide(api::Wide {
+                                grapheme: grapheme.as_str().to_owned(),
                             }),
                         };
                         api::Glyph {
@@ -1870,11 +1897,11 @@ mod tests {
                     .collect();
                 legacy.push(api::Line {
                     glyphs,
-                    ending: (*ending).into(),
+                    ending: ending.to_api().into(),
                 });
 
-                packed.push(encode_line(*ending, cells, table, |&(cell, style)| {
-                    (cell, style)
+                packed.push(encode_line(*ending, cells, table, |(cell, style)| {
+                    (cell.as_ref(), *style)
                 }));
             }
             (legacy, packed)
@@ -1919,73 +1946,73 @@ mod tests {
 
         let plain = StyleSpec::PLAIN;
         let row0 = vec![
-            (CellRef::Narrow("H"), plain),
-            (CellRef::Narrow("i"), plain),
-            (CellRef::Blank, plain),
-            (CellRef::Blank, rgb_style),
-            (CellRef::Narrow("R"), rgb_style),
-            (CellRef::Narrow("G"), palette_style),
-            (CellRef::Blank, plain),
-            (CellRef::Blank, plain),
+            (TestCell::narrow("H"), plain),
+            (TestCell::narrow("i"), plain),
+            (TestCell::Blank, plain),
+            (TestCell::Blank, rgb_style),
+            (TestCell::narrow("R"), rgb_style),
+            (TestCell::narrow("G"), palette_style),
+            (TestCell::Blank, plain),
+            (TestCell::Blank, plain),
         ];
         let row1 = vec![
-            (CellRef::Wide("日"), rgb_style),
-            (CellRef::Wide("👨‍👩‍👧‍👦"), plain),
-            (CellRef::Narrow("a\u{0301}"), palette_style),
-            (CellRef::Narrow("x"), plain),
-            (CellRef::Blank, plain),
-            (CellRef::Blank, plain),
+            (TestCell::wide("日"), rgb_style),
+            (TestCell::wide("👨‍👩‍👧‍👦"), plain),
+            (TestCell::narrow("a\u{0301}"), palette_style),
+            (TestCell::narrow("x"), plain),
+            (TestCell::Blank, plain),
+            (TestCell::Blank, plain),
         ];
         let row2_wraps_wide = vec![
             (
-                CellRef::Narrow("a"),
+                TestCell::narrow("a"),
                 StyleSpec {
                     underline: underlines[0],
                     ..plain
                 },
             ),
             (
-                CellRef::Narrow("b"),
+                TestCell::narrow("b"),
                 StyleSpec {
                     underline: underlines[1],
                     ..plain
                 },
             ),
             (
-                CellRef::Narrow("c"),
+                TestCell::narrow("c"),
                 StyleSpec {
                     underline: underlines[2],
                     ..plain
                 },
             ),
             (
-                CellRef::Narrow("d"),
+                TestCell::narrow("d"),
                 StyleSpec {
                     underline: underlines[3],
                     ..plain
                 },
             ),
             (
-                CellRef::Narrow("e"),
+                TestCell::narrow("e"),
                 StyleSpec {
                     underline: underlines[4],
                     ..plain
                 },
             ),
             (
-                CellRef::Narrow("f"),
+                TestCell::narrow("f"),
                 StyleSpec {
                     underline: underlines[5],
                     ..plain
                 },
             ),
-            (CellRef::Blank, plain),
+            (TestCell::Blank, plain),
         ];
 
         let raw_rows = vec![
-            (api::Ending::Here, row0),
-            (api::Ending::Wraps, row1),
-            (api::Ending::WrapsWide, row2_wraps_wide),
+            (PackedEnding::Here, row0),
+            (PackedEnding::Wraps, row1),
+            (PackedEnding::WrapsWide, row2_wraps_wide),
         ];
 
         let cursor = Some(api::Cursor {

@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::num::NonZeroU16;
 
 use lune_domain::mux::OwnMade;
 use lune_protocol::packed_frame::{DecodedCell, StyleSpec, decode_line, decode_styles};
@@ -124,7 +125,9 @@ fn fixture_flags() -> Flags {
 
 fn decode_packed_cells(frame: &api::PackedFrame) -> (usize, usize) {
     let styles = decode_styles(&frame.styles).expect("valid packed styles");
-    let columns = u16::try_from(frame.size.as_ref().expect("size").columns).unwrap();
+    let columns =
+        NonZeroU16::new(u16::try_from(frame.size.as_ref().expect("size").columns).unwrap())
+            .expect("nonzero fixture columns");
     let Some(api::packed_frame::Rows::Whole(whole)) = frame.rows.as_ref() else {
         panic!("expected whole packed frame");
     };

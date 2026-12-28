@@ -175,15 +175,11 @@ impl mux_server::Mux for Service {
         ))
     }
 
-    type ShowStream = Viewed;
+    type ShowStream = Viewed<api::ToViewer>;
 
     async fn show(&self, request: Request<Streaming<api::FromViewer>>) -> Answer<Self::ShowStream> {
-        let (going, let_go) = self.start_viewer(request, viewer_channel()).await?;
-        Ok(Response::new(Viewed {
-            going: ReceiverStream::new(going),
-            let_go,
-            ended: false,
-        }))
+        let viewed = self.start_viewer(request, viewer_channel()).await?;
+        Ok(Response::new(viewed))
     }
 
     async fn info(&self, _: Request<api::InfoRequest>) -> Answer<api::InfoResponse> {
@@ -198,11 +194,11 @@ impl mux_server::Mux for Service {
 }
 
 impl Service {
-    async fn start_viewer(
+    async fn start_viewer<M>(
         &self,
         request: Request<Streaming<api::FromViewer>>,
-        channel: (ViewerOut, ViewerGoing),
-    ) -> Result<(ViewerGoing, oneshot::Receiver<()>), Status> {
+        channel: (ViewerOut, ViewerGoing<M>),
+    ) -> Result<Viewed<M>, Status> {
         let mut heard = request.into_inner();
         let first = tokio::time::timeout(HELLO_WAIT, heard.message()).await;
         let first = first.map_err(|_| Status::deadline_exceeded("no hello came in time"))??;
@@ -212,24 +208,24 @@ impl Service {
         let (gone, let_go) = oneshot::channel();
         let client = self.mux.view(greeting, out.clone(), gone)?;
         tokio::spawn(listen_to_viewer(Arc::clone(&self.mux), client, heard, out));
-        Ok((going, let_go))
+        Ok(Viewed {
+            going: ReceiverStream::new(going),
+            let_go,
+            ended: false,
+        })
     }
 }
 
 #[tonic::async_trait]
 impl mux_frames_server::MuxFrames for Service {
-    type ShowPackedStream = PackedViewed;
+    type ShowPackedStream = Viewed<api::PackedToViewer>;
 
     async fn show_packed(
         &self,
         request: Request<Streaming<api::FromViewer>>,
     ) -> Answer<Self::ShowPackedStream> {
-        let (going, let_go) = self.start_viewer(request, packed_viewer_channel()).await?;
-        Ok(Response::new(PackedViewed {
-            going: ReceiverStream::new(going),
-            let_go,
-            ended: false,
-        }))
+        let viewed = self.start_viewer(request, packed_viewer_channel()).await?;
+        Ok(Response::new(viewed))
     }
 }
 
@@ -278,14 +274,14 @@ async fn listen_to_viewer(
     mux.unview(client);
 }
 
-pub struct Viewed {
-    going: ReceiverStream<Outgoing>,
+pub struct Viewed<M> {
+    going: ReceiverStream<Outgoing<M>>,
     let_go: oneshot::Receiver<()>,
     ended: bool,
 }
 
-impl Stream for Viewed {
-    type Item = Result<api::ToViewer, Status>;
+impl<M> Stream for Viewed<M> {
+    type Item = Result<M, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.ended {
@@ -294,37 +290,6 @@ impl Stream for Viewed {
         match Pin::new(&mut self.going).poll_next(context) {
             Poll::Ready(Some(outgoing)) => {
                 let said = outgoing.into_message();
-                self.ended = said.is_err();
-                Poll::Ready(Some(said))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => {
-                if Pin::new(&mut self.let_go).poll(context).is_ready() {
-                    self.ended = true;
-                    return Poll::Ready(None);
-                }
-                Poll::Pending
-            }
-        }
-    }
-}
-
-pub struct PackedViewed {
-    going: ReceiverStream<Outgoing>,
-    let_go: oneshot::Receiver<()>,
-    ended: bool,
-}
-
-impl Stream for PackedViewed {
-    type Item = Result<api::PackedToViewer, Status>;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.ended {
-            return Poll::Ready(None);
-        }
-        match Pin::new(&mut self.going).poll_next(context) {
-            Poll::Ready(Some(outgoing)) => {
-                let said = outgoing.into_packed_message();
                 self.ended = said.is_err();
                 Poll::Ready(Some(said))
             }

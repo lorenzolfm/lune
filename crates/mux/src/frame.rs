@@ -1,10 +1,16 @@
 use lune_protocol::MUX_SCROLLBACK_ROWS_MAX;
 use lune_protocol::packed_frame::{
-    CellRef, PackedColour, PackedUnderline, StyleSpec, StyleTable, encode_line,
+    CellRef, PACKED_STYLES_MAX, PackedColour, PackedEnding, PackedUnderline, StyleSpec, StyleTable,
+    encode_line,
 };
 
 use crate::api;
-use crate::asked::TerminalKey;
+use crate::asked::{SIDE_MAX, TerminalKey};
+
+const _: () = assert!(
+    (SIDE_MAX as usize) * (SIDE_MAX as usize) <= PACKED_STYLES_MAX,
+    "every cell of a maximum-size frame can hold a distinct packed style"
+);
 use crate::screen::{
     Cell, Cursor, CursorShape, Ending, Glyph, Line, Since, Style, StyleColor, Underline, View,
 };
@@ -262,11 +268,11 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
     }
 }
 
-fn ending_said(ending: Ending) -> api::Ending {
+fn ending_packed(ending: Ending) -> PackedEnding {
     match ending {
-        Ending::Here => api::Ending::Here,
-        Ending::Wraps => api::Ending::Wraps,
-        Ending::WrapsWide => api::Ending::WrapsWide,
+        Ending::Here => PackedEnding::Here,
+        Ending::Wraps => PackedEnding::Wraps,
+        Ending::WrapsWide => PackedEnding::WrapsWide,
     }
 }
 
@@ -305,11 +311,11 @@ fn style_spec(style: &Style) -> StyleSpec {
 
 #[must_use]
 pub fn line_said_packed(line: &Line, styles: &mut StyleTable) -> api::PackedLine {
-    encode_line(ending_said(line.ending()), line.cells(), styles, |cell| {
+    encode_line(ending_packed(line.ending()), line.cells(), styles, |cell| {
         let glyph = match &cell.glyph {
             Glyph::Blank => CellRef::Blank,
-            Glyph::Narrow(grapheme) => CellRef::Narrow(grapheme.as_str()),
-            Glyph::Wide(grapheme) => CellRef::Wide(grapheme.as_str()),
+            Glyph::Narrow(grapheme) => CellRef::Narrow(grapheme),
+            Glyph::Wide(grapheme) => CellRef::Wide(grapheme),
         };
         (glyph, style_spec(&cell.style))
     })

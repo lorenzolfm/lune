@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 
 use crate::grapheme::Grapheme;
 use crate::mux::v1::{Ending, PackedLine, PackedStyle};
 
-pub const PACKED_STYLES_MAX: usize = u16::MAX as usize;
+pub const PACKED_STYLES_MAX: usize = 1_000_000;
 
 const COLOUR_TAG_MASK: u32 = 0xFF00_0000;
 const COLOUR_NONE: u32 = 0;
@@ -23,10 +24,39 @@ const UNDERLINE_SHIFT: u32 = 8;
 const UNDERLINE_MASK: u32 = 0x7 << UNDERLINE_SHIFT;
 const FLAGS_KNOWN_MASK: u32 = 0x7FF;
 
-const OP_BLANK_RUN: u8 = 0x01;
-const OP_ASCII_RUN: u8 = 0x02;
-const OP_NARROW_GRAPHEME: u8 = 0x03;
-const OP_WIDE_GRAPHEME: u8 = 0x04;
+pub const OP_BLANK_RUN: u8 = 0x01;
+pub const OP_ASCII_RUN: u8 = 0x02;
+pub const OP_NARROW_GRAPHEME: u8 = 0x03;
+pub const OP_WIDE_GRAPHEME: u8 = 0x04;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackedEnding {
+    Here,
+    Wraps,
+    WrapsWide,
+}
+
+impl PackedEnding {
+    #[must_use]
+    pub const fn to_api(self) -> Ending {
+        match self {
+            PackedEnding::Here => Ending::Here,
+            PackedEnding::Wraps => Ending::Wraps,
+            PackedEnding::WrapsWide => Ending::WrapsWide,
+        }
+    }
+
+    pub fn from_api(raw: i32) -> Result<Self, String> {
+        match Ending::try_from(raw) {
+            Ok(Ending::Here) => Ok(PackedEnding::Here),
+            Ok(Ending::Wraps) => Ok(PackedEnding::Wraps),
+            Ok(Ending::WrapsWide) => Ok(PackedEnding::WrapsWide),
+            Ok(Ending::Unspecified) | Err(_) => {
+                Err("a row of a frame does not say how it ends".to_owned())
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PackedColour {
@@ -208,18 +238,27 @@ pub fn decode_style(style: &PackedStyle) -> Result<StyleSpec, String> {
     })
 }
 
-pub fn decode_styles(styles: &[PackedStyle]) -> Result<Vec<StyleSpec>, String> {
-    if styles.len() > PACKED_STYLES_MAX {
+pub fn decode_styles_with<S>(
+    styles: &[PackedStyle],
+    max_styles: usize,
+    mut map: impl FnMut(StyleSpec) -> S,
+) -> Result<Vec<S>, String> {
+    let limit = max_styles.min(PACKED_STYLES_MAX);
+    if styles.len() > limit {
         return Err(format!(
-            "a packed frame has {} styles, over the limit of {PACKED_STYLES_MAX}",
+            "a packed frame has {} styles, over the limit of {limit}",
             styles.len()
         ));
     }
     let mut decoded = Vec::with_capacity(styles.len());
     for style in styles {
-        decoded.push(decode_style(style)?);
+        decoded.push(map(decode_style(style)?));
     }
     Ok(decoded)
+}
+
+pub fn decode_styles(styles: &[PackedStyle]) -> Result<Vec<StyleSpec>, String> {
+    decode_styles_with(styles, PACKED_STYLES_MAX, |spec| spec)
 }
 
 #[derive(Default)]
@@ -260,8 +299,8 @@ impl StyleTable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellRef<'a> {
     Blank,
-    Narrow(&'a str),
-    Wide(&'a str),
+    Narrow(&'a Grapheme),
+    Wide(&'a Grapheme),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,7 +356,7 @@ fn is_printable_ascii_grapheme(grapheme: &str) -> Option<u8> {
 
 #[must_use]
 pub fn encode_line<C>(
-    ending: Ending,
+    ending: PackedEnding,
     cells: &[C],
     styles: &mut StyleTable,
     mut cell_of: impl FnMut(&C) -> (CellRef<'_>, StyleSpec),
@@ -334,7 +373,7 @@ pub fn encode_line<C>(
     let active = &cells[..trimmed_len];
     if active.is_empty() {
         return PackedLine {
-            ending: ending.into(),
+            ending: ending.to_api().into(),
             text: Vec::new(),
             ops: Vec::new(),
         };
@@ -372,7 +411,7 @@ pub fn encode_line<C>(
                 push_varint(&mut ops, count);
             }
             CellRef::Narrow(grapheme) => {
-                if let Some(first_byte) = is_printable_ascii_grapheme(grapheme) {
+                if let Some(first_byte) = is_printable_ascii_grapheme(grapheme.as_str()) {
                     let start = at;
                     text.push(first_byte);
                     at += 1;
@@ -384,7 +423,7 @@ pub fn encode_line<C>(
                         let CellRef::Narrow(next) = next_cell else {
                             break;
                         };
-                        let Some(byte) = is_printable_ascii_grapheme(next) else {
+                        let Some(byte) = is_printable_ascii_grapheme(next.as_str()) else {
                             break;
                         };
                         text.push(byte);
@@ -417,7 +456,7 @@ pub fn encode_line<C>(
     }
 
     PackedLine {
-        ending: ending.into(),
+        ending: ending.to_api().into(),
         text,
         ops,
     }
@@ -425,23 +464,14 @@ pub fn encode_line<C>(
 
 pub fn decode_line<S>(
     line: &PackedLine,
-    columns: u16,
+    columns: NonZeroU16,
     styles: &[S],
     plain_style: &S,
     mut push: impl FnMut(DecodedCell, &S),
-) -> Result<Ending, String> {
-    let ending = match Ending::try_from(line.ending) {
-        Ok(Ending::Here) => Ending::Here,
-        Ok(Ending::Wraps) => Ending::Wraps,
-        Ok(Ending::WrapsWide) => Ending::WrapsWide,
-        Ok(Ending::Unspecified) | Err(_) => {
-            return Err("a row of a frame does not say how it ends".to_owned());
-        }
-    };
-    let reserved = usize::from(ending == Ending::WrapsWide);
-    let max_cols = usize::from(columns)
-        .checked_sub(reserved)
-        .ok_or_else(|| format!("a row of {columns} columns cannot reserve a wide-wrap column"))?;
+) -> Result<PackedEnding, String> {
+    let ending = PackedEnding::from_api(line.ending)?;
+    let reserved = usize::from(ending == PackedEnding::WrapsWide);
+    let max_cols = usize::from(columns.get()) - reserved;
     let text_str = std::str::from_utf8(&line.text)
         .map_err(|_| "a packed line has invalid utf-8 text".to_owned())?;
 
@@ -646,64 +676,76 @@ mod tests {
             underline: PackedUnderline::Curly,
             ..StyleSpec::PLAIN
         };
+        let a = Grapheme::from_str("a").unwrap();
+        let b = Grapheme::from_str("b").unwrap();
+        let cjk = Grapheme::from_str("日").unwrap();
+        let combined = Grapheme::from_str("e\u{0301}").unwrap();
         let mut table = StyleTable::new();
         let cells = vec![
-            (CellRef::Narrow("a"), accent),
-            (CellRef::Narrow("b"), accent),
-            (CellRef::Wide("日"), StyleSpec::PLAIN),
-            (CellRef::Narrow("e\u{0301}"), accent),
+            (CellRef::Narrow(&a), accent),
+            (CellRef::Narrow(&b), accent),
+            (CellRef::Wide(&cjk), StyleSpec::PLAIN),
+            (CellRef::Narrow(&combined), accent),
             (CellRef::Blank, accent),
             (CellRef::Blank, StyleSpec::PLAIN),
             (CellRef::Blank, StyleSpec::PLAIN),
         ];
-        let packed = encode_line(Ending::WrapsWide, &cells, &mut table, |&(cell, style)| {
-            (cell, style)
-        });
+        let packed = encode_line(
+            PackedEnding::WrapsWide,
+            &cells,
+            &mut table,
+            |&(cell, style)| (cell, style),
+        );
         let styles = decode_styles(&table.into_styles()).unwrap();
         let mut decoded = Vec::new();
-        let ending = decode_line(&packed, 9, &styles, &StyleSpec::PLAIN, |cell, style| {
-            decoded.push((cell, *style));
-        })
+        let ending = decode_line(
+            &packed,
+            NonZeroU16::new(9).unwrap(),
+            &styles,
+            &StyleSpec::PLAIN,
+            |cell, style| {
+                decoded.push((cell, *style));
+            },
+        )
         .unwrap();
-        assert_eq!(ending, Ending::WrapsWide);
+        assert_eq!(ending, PackedEnding::WrapsWide);
         assert_eq!(decoded.len(), 7);
-        assert_eq!(
-            decoded[0],
-            (
-                DecodedCell::Narrow(Grapheme::from_str("a").unwrap()),
-                accent
-            )
-        );
-        assert_eq!(
-            decoded[1],
-            (
-                DecodedCell::Narrow(Grapheme::from_str("b").unwrap()),
-                accent
-            )
-        );
-        assert_eq!(
-            decoded[2],
-            (
-                DecodedCell::Wide(Grapheme::from_str("日").unwrap()),
-                StyleSpec::PLAIN
-            )
-        );
-        assert_eq!(
-            decoded[3],
-            (
-                DecodedCell::Narrow(Grapheme::from_str("e\u{0301}").unwrap()),
-                accent
-            )
-        );
+        assert_eq!(decoded[0], (DecodedCell::Narrow(a), accent));
+        assert_eq!(decoded[1], (DecodedCell::Narrow(b), accent));
+        assert_eq!(decoded[2], (DecodedCell::Wide(cjk), StyleSpec::PLAIN));
+        assert_eq!(decoded[3], (DecodedCell::Narrow(combined), accent));
         assert_eq!(decoded[4], (DecodedCell::Blank, accent));
         assert_eq!(decoded[5], (DecodedCell::Blank, StyleSpec::PLAIN));
         assert_eq!(decoded[6], (DecodedCell::Blank, StyleSpec::PLAIN));
     }
 
     #[test]
+    fn style_table_handles_more_than_u16_max_styles_and_decode_enforces_frame_cap() {
+        let mut table = StyleTable::new();
+        let count = usize::from(u16::MAX) + 128;
+        for index in 0..count {
+            let red = ((index >> 16) & 0xFF) as u8;
+            let green = ((index >> 8) & 0xFF) as u8;
+            let blue = (index & 0xFF) as u8;
+            let style = StyleSpec {
+                foreground: Some(PackedColour::Rgb([red, green, blue])),
+                ..StyleSpec::PLAIN
+            };
+            let interned = table.intern(style);
+            assert_eq!(interned, u32::try_from(index + 1).unwrap());
+        }
+        let encoded = table.into_styles();
+        assert_eq!(encoded.len(), count);
+        let decoded = decode_styles(&encoded).unwrap();
+        assert_eq!(decoded.len(), count);
+        assert!(decode_styles_with(&encoded, 16, |spec| spec).is_err());
+    }
+
+    #[test]
     fn line_decode_rejects_malformed_ops_utf8_and_overflows() {
         let plain = &StyleSpec::PLAIN;
         let styles: &[StyleSpec] = &[];
+        let cols = NonZeroU16::new(4).unwrap();
         let mut out = Vec::new();
 
         let bad_utf8 = PackedLine {
@@ -711,41 +753,49 @@ mod tests {
             text: vec![0xFF],
             ops: vec![OP_NARROW_GRAPHEME, 0, 1],
         };
-        assert!(decode_line(&bad_utf8, 4, styles, plain, |c, s| out.push((c, *s))).is_err());
+        assert!(decode_line(&bad_utf8, cols, styles, plain, |c, s| out.push((c, *s))).is_err());
 
         let bad_style = PackedLine {
             ending: Ending::Here.into(),
             text: Vec::new(),
             ops: vec![OP_BLANK_RUN, 1, 1],
         };
-        assert!(decode_line(&bad_style, 4, styles, plain, |c, s| out.push((c, *s))).is_err());
+        assert!(decode_line(&bad_style, cols, styles, plain, |c, s| out.push((c, *s))).is_err());
 
         let overflow = PackedLine {
             ending: Ending::WrapsWide.into(),
             text: Vec::new(),
             ops: vec![OP_BLANK_RUN, 0, 4],
         };
-        assert!(decode_line(&overflow, 4, styles, plain, |c, s| out.push((c, *s))).is_err());
+        assert!(decode_line(&overflow, cols, styles, plain, |c, s| out.push((c, *s))).is_err());
 
         let split_utf8 = PackedLine {
             ending: Ending::Here.into(),
             text: "日".as_bytes().to_vec(),
             ops: vec![OP_WIDE_GRAPHEME, 0, 1],
         };
-        assert!(decode_line(&split_utf8, 4, styles, plain, |c, s| out.push((c, *s))).is_err());
+        assert!(decode_line(&split_utf8, cols, styles, plain, |c, s| out.push((c, *s))).is_err());
 
         let trailing_text = PackedLine {
             ending: Ending::Here.into(),
             text: b"ab".to_vec(),
             ops: vec![OP_ASCII_RUN, 0, 1],
         };
-        assert!(decode_line(&trailing_text, 4, styles, plain, |c, s| out.push((c, *s))).is_err());
+        assert!(
+            decode_line(&trailing_text, cols, styles, plain, |c, s| out
+                .push((c, *s)))
+            .is_err()
+        );
 
         let control_ascii = PackedLine {
             ending: Ending::Here.into(),
             text: vec![0x1b],
             ops: vec![OP_ASCII_RUN, 0, 1],
         };
-        assert!(decode_line(&control_ascii, 4, styles, plain, |c, s| out.push((c, *s))).is_err());
+        assert!(
+            decode_line(&control_ascii, cols, styles, plain, |c, s| out
+                .push((c, *s)))
+            .is_err()
+        );
     }
 }

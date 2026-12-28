@@ -94,94 +94,108 @@ const _: () = assert!(CLIENT_COPIES_MAX + FOR_WORDS < CLIENT_MESSAGES);
 const _: () = assert!(CLIENT_FRAMES_MAX + CLIENT_COPIES_MAX + FOR_WORDS <= CLIENT_MESSAGES);
 const _: () = assert!(MESSAGES_PER_TURN <= MESSAGES_MAX);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireFormat {
-    Legacy,
-    Packed,
-}
-
-enum OutgoingMessage {
-    Legacy(api::ToViewer),
-    Packed(api::PackedToViewer),
-}
-
-pub struct Outgoing {
-    message: Result<OutgoingMessage, Status>,
+pub struct Outgoing<M> {
+    message: Result<M, Status>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
-impl Outgoing {
-    pub fn into_message(self) -> Result<api::ToViewer, Status> {
-        match self.message {
-            Ok(OutgoingMessage::Legacy(message)) => Ok(message),
-            Ok(OutgoingMessage::Packed(_)) => {
-                unreachable!("legacy viewer stream only receives legacy messages")
-            }
-            Err(status) => Err(status),
-        }
-    }
-
-    pub fn into_packed_message(self) -> Result<api::PackedToViewer, Status> {
-        match self.message {
-            Ok(OutgoingMessage::Packed(message)) => Ok(message),
-            Ok(OutgoingMessage::Legacy(_)) => {
-                unreachable!("packed viewer stream only receives packed messages")
-            }
-            Err(status) => Err(status),
-        }
+impl<M> Outgoing<M> {
+    pub fn into_message(self) -> Result<M, Status> {
+        self.message
     }
 }
 
 #[derive(Clone)]
+enum OutgoingTx {
+    Legacy(mpsc::Sender<Outgoing<api::ToViewer>>),
+    Packed(mpsc::Sender<Outgoing<api::PackedToViewer>>),
+}
+
+#[derive(Clone)]
 pub struct ViewerOut {
-    tx: mpsc::Sender<Outgoing>,
+    tx: OutgoingTx,
     copies: Arc<Semaphore>,
     frames: Arc<Semaphore>,
-    format: WireFormat,
 }
 
-pub type ViewerGoing = mpsc::Receiver<Outgoing>;
+pub type ViewerGoing<M = api::ToViewer> = mpsc::Receiver<Outgoing<M>>;
 
 #[must_use]
-pub fn viewer_channel() -> (ViewerOut, ViewerGoing) {
-    viewer_channel_with(WireFormat::Legacy)
-}
-
-#[must_use]
-pub fn packed_viewer_channel() -> (ViewerOut, ViewerGoing) {
-    viewer_channel_with(WireFormat::Packed)
-}
-
-fn viewer_channel_with(format: WireFormat) -> (ViewerOut, ViewerGoing) {
+pub fn viewer_channel() -> (ViewerOut, ViewerGoing<api::ToViewer>) {
     let (tx, rx) = mpsc::channel(CLIENT_MESSAGES);
     let copies = Arc::new(Semaphore::new(CLIENT_COPIES_MAX));
     let frames = Arc::new(Semaphore::new(CLIENT_FRAMES_MAX));
     (
         ViewerOut {
-            tx,
+            tx: OutgoingTx::Legacy(tx),
             copies,
             frames,
-            format,
         },
         rx,
     )
 }
 
+#[must_use]
+pub fn packed_viewer_channel() -> (ViewerOut, ViewerGoing<api::PackedToViewer>) {
+    let (tx, rx) = mpsc::channel(CLIENT_MESSAGES);
+    let copies = Arc::new(Semaphore::new(CLIENT_COPIES_MAX));
+    let frames = Arc::new(Semaphore::new(CLIENT_FRAMES_MAX));
+    (
+        ViewerOut {
+            tx: OutgoingTx::Packed(tx),
+            copies,
+            frames,
+        },
+        rx,
+    )
+}
+
+fn try_send_with_permit<M>(
+    tx: &mpsc::Sender<Outgoing<M>>,
+    budget: &Arc<Semaphore>,
+    message: M,
+) -> Sent {
+    if tx.is_closed() {
+        return Sent::Closed;
+    }
+    if tx.capacity() <= FOR_WORDS {
+        return Sent::Full;
+    }
+    let permit = match Arc::clone(budget).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => return Sent::Full,
+        Err(TryAcquireError::Closed) => return Sent::Closed,
+    };
+    match tx.try_send(Outgoing {
+        message: Ok(message),
+        _permit: Some(permit),
+    }) {
+        Ok(()) => Sent::Taken,
+        Err(TrySendError::Full(_)) => Sent::Full,
+        Err(TrySendError::Closed(_)) => Sent::Closed,
+    }
+}
+
 impl ViewerOut {
     #[must_use]
-    pub fn format(&self) -> WireFormat {
-        self.format
+    pub fn is_closed(&self) -> bool {
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => tx.is_closed(),
+            OutgoingTx::Packed(tx) => tx.is_closed(),
+        }
     }
 
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+    fn capacity_raw(&self) -> usize {
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => tx.capacity(),
+            OutgoingTx::Packed(tx) => tx.capacity(),
+        }
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.tx.capacity()
+        self.capacity_raw()
     }
 
     #[cfg(test)]
@@ -189,152 +203,165 @@ impl ViewerOut {
         &self,
         message: Result<api::ToViewer, Status>,
     ) -> Result<(), TrySendError<Result<api::ToViewer, Status>>> {
-        let message = message.map(OutgoingMessage::Legacy);
-        self.tx
-            .try_send(Outgoing {
-                message,
-                _permit: None,
-            })
-            .map_err(|error| {
-                let unwrap = |outgoing: Outgoing| match outgoing.message {
-                    Ok(OutgoingMessage::Legacy(message)) => Ok(message),
-                    Ok(OutgoingMessage::Packed(_)) => unreachable!("legacy try_send"),
-                    Err(status) => Err(status),
-                };
-                match error {
-                    TrySendError::Full(outgoing) => TrySendError::Full(unwrap(outgoing)),
-                    TrySendError::Closed(outgoing) => TrySendError::Closed(unwrap(outgoing)),
-                }
-            })
+        let OutgoingTx::Legacy(tx) = &self.tx else {
+            panic!("try_send is only valid on a legacy viewer channel");
+        };
+        tx.try_send(Outgoing {
+            message,
+            _permit: None,
+        })
+        .map_err(|error| match error {
+            TrySendError::Full(outgoing) => TrySendError::Full(outgoing.message),
+            TrySendError::Closed(outgoing) => TrySendError::Closed(outgoing.message),
+        })
     }
 
     pub fn try_send_closed(&self, key: api::TerminalKey) -> Result<(), TrySendError<()>> {
-        let message = match self.format {
-            WireFormat::Legacy => OutgoingMessage::Legacy(api::ToViewer {
-                event: Some(api::to_viewer::Event::Closed(api::Closed {
-                    terminal: Some(key),
-                })),
-            }),
-            WireFormat::Packed => OutgoingMessage::Packed(api::PackedToViewer {
-                event: Some(api::packed_to_viewer::Event::Closed(api::Closed {
-                    terminal: Some(key),
-                })),
-            }),
-        };
-        self.tx
-            .try_send(Outgoing {
-                message: Ok(message),
-                _permit: None,
-            })
-            .map_err(|error| match error {
+        fn map_error<M>(error: &TrySendError<M>) -> TrySendError<()> {
+            match error {
                 TrySendError::Full(_) => TrySendError::Full(()),
                 TrySendError::Closed(_) => TrySendError::Closed(()),
-            })
+            }
+        }
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => tx
+                .try_send(Outgoing {
+                    message: Ok(api::ToViewer {
+                        event: Some(api::to_viewer::Event::Closed(api::Closed {
+                            terminal: Some(key),
+                        })),
+                    }),
+                    _permit: None,
+                })
+                .map_err(|error| map_error(&error)),
+            OutgoingTx::Packed(tx) => tx
+                .try_send(Outgoing {
+                    message: Ok(api::PackedToViewer {
+                        event: Some(api::packed_to_viewer::Event::Closed(api::Closed {
+                            terminal: Some(key),
+                        })),
+                    }),
+                    _permit: None,
+                })
+                .map_err(|error| map_error(&error)),
+        }
     }
 
     pub fn try_send_error(&self, status: Status) -> Result<(), TrySendError<Status>> {
-        self.tx
-            .try_send(Outgoing {
-                message: Err(status),
-                _permit: None,
-            })
-            .map_err(|error| {
-                let unwrap = |outgoing: Outgoing| match outgoing.message {
-                    Err(status) => status,
-                    Ok(_) => unreachable!("error try_send"),
-                };
-                match error {
-                    TrySendError::Full(outgoing) => TrySendError::Full(unwrap(outgoing)),
-                    TrySendError::Closed(outgoing) => TrySendError::Closed(unwrap(outgoing)),
+        fn map_error<M>(error: TrySendError<Outgoing<M>>) -> TrySendError<Status> {
+            match error {
+                TrySendError::Full(outgoing) => {
+                    TrySendError::Full(outgoing.message.err().expect("sent error status"))
                 }
-            })
+                TrySendError::Closed(outgoing) => {
+                    TrySendError::Closed(outgoing.message.err().expect("sent error status"))
+                }
+            }
+        }
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => tx
+                .try_send(Outgoing {
+                    message: Err(status),
+                    _permit: None,
+                })
+                .map_err(map_error),
+            OutgoingTx::Packed(tx) => tx
+                .try_send(Outgoing {
+                    message: Err(status),
+                    _permit: None,
+                })
+                .map_err(map_error),
+        }
     }
 
     pub async fn send_refused(&self, reason: String) -> Result<(), ()> {
-        let message = match self.format {
-            WireFormat::Legacy => OutgoingMessage::Legacy(api::ToViewer {
-                event: Some(api::to_viewer::Event::Refused(api::Refused { reason })),
-            }),
-            WireFormat::Packed => OutgoingMessage::Packed(api::PackedToViewer {
-                event: Some(api::packed_to_viewer::Event::Refused(api::Refused {
-                    reason,
-                })),
-            }),
-        };
-        self.tx
-            .send(Outgoing {
-                message: Ok(message),
-                _permit: None,
-            })
-            .await
-            .map_err(|_| ())
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => tx
+                .send(Outgoing {
+                    message: Ok(api::ToViewer {
+                        event: Some(api::to_viewer::Event::Refused(api::Refused { reason })),
+                    }),
+                    _permit: None,
+                })
+                .await
+                .map_err(|_| ()),
+            OutgoingTx::Packed(tx) => tx
+                .send(Outgoing {
+                    message: Ok(api::PackedToViewer {
+                        event: Some(api::packed_to_viewer::Event::Refused(api::Refused {
+                            reason,
+                        })),
+                    }),
+                    _permit: None,
+                })
+                .await
+                .map_err(|_| ()),
+        }
     }
 
     fn has_frame_room(&self) -> bool {
-        self.tx.capacity() > FOR_WORDS && self.frames.available_permits() > 0
+        self.capacity_raw() > FOR_WORDS && self.frames.available_permits() > 0
     }
 
-    fn try_send_frame_message(&self, message: OutgoingMessage) -> Sent {
-        if self.tx.is_closed() {
-            return Sent::Closed;
-        }
-        if self.tx.capacity() <= FOR_WORDS {
-            return Sent::Full;
-        }
-        let permit = match Arc::clone(&self.frames).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => return Sent::Full,
-            Err(TryAcquireError::Closed) => return Sent::Closed,
-        };
-        match self.tx.try_send(Outgoing {
-            message: Ok(message),
-            _permit: Some(permit),
-        }) {
-            Ok(()) => Sent::Taken,
-            Err(TrySendError::Full(_)) => Sent::Full,
-            Err(TrySendError::Closed(_)) => Sent::Closed,
-        }
-    }
-
+    #[cfg(test)]
     fn try_send_frame(&self, frame: api::Frame) -> Sent {
-        self.try_send_frame_message(OutgoingMessage::Legacy(api::ToViewer {
-            event: Some(api::to_viewer::Event::Frame(frame)),
-        }))
+        let OutgoingTx::Legacy(tx) = &self.tx else {
+            panic!("try_send_frame is only valid on a legacy viewer channel");
+        };
+        try_send_with_permit(
+            tx,
+            &self.frames,
+            api::ToViewer {
+                event: Some(api::to_viewer::Event::Frame(frame)),
+            },
+        )
     }
 
-    fn try_send_packed_frame(&self, frame: api::PackedFrame) -> Sent {
-        self.try_send_frame_message(OutgoingMessage::Packed(api::PackedToViewer {
-            event: Some(api::packed_to_viewer::Event::Frame(frame)),
-        }))
+    fn try_send_single_frame(
+        &self,
+        key: TerminalKey,
+        view: &View,
+        since: &Since,
+        flags: Flags,
+    ) -> Sent {
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => try_send_with_permit(
+                tx,
+                &self.frames,
+                api::ToViewer {
+                    event: Some(api::to_viewer::Event::Frame(frame::said(
+                        key, view, since, flags,
+                    ))),
+                },
+            ),
+            OutgoingTx::Packed(tx) => try_send_with_permit(
+                tx,
+                &self.frames,
+                api::PackedToViewer {
+                    event: Some(api::packed_to_viewer::Event::Frame(frame::said_packed(
+                        key, view, since, flags,
+                    ))),
+                },
+            ),
+        }
     }
 
     fn try_send_copied(&self, copied: api::Copied) -> Sent {
-        if self.tx.is_closed() {
-            return Sent::Closed;
-        }
-        if self.tx.capacity() <= FOR_WORDS {
-            return Sent::Full;
-        }
-        let permit = match Arc::clone(&self.copies).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => return Sent::Full,
-            Err(TryAcquireError::Closed) => return Sent::Closed,
-        };
-        let message = match self.format {
-            WireFormat::Legacy => OutgoingMessage::Legacy(api::ToViewer {
-                event: Some(api::to_viewer::Event::Copied(copied)),
-            }),
-            WireFormat::Packed => OutgoingMessage::Packed(api::PackedToViewer {
-                event: Some(api::packed_to_viewer::Event::Copied(copied)),
-            }),
-        };
-        match self.tx.try_send(Outgoing {
-            message: Ok(message),
-            _permit: Some(permit),
-        }) {
-            Ok(()) => Sent::Taken,
-            Err(TrySendError::Full(_)) => Sent::Full,
-            Err(TrySendError::Closed(_)) => Sent::Closed,
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => try_send_with_permit(
+                tx,
+                &self.copies,
+                api::ToViewer {
+                    event: Some(api::to_viewer::Event::Copied(copied)),
+                },
+            ),
+            OutgoingTx::Packed(tx) => try_send_with_permit(
+                tx,
+                &self.copies,
+                api::PackedToViewer {
+                    event: Some(api::packed_to_viewer::Event::Copied(copied)),
+                },
+            ),
         }
     }
 }
@@ -1915,10 +1942,7 @@ impl Thread {
                     continue;
                 };
                 if ready.len() == 1 {
-                    watcher.deliver(
-                        frame::said(self.key, drawn.view(), &since, flags),
-                        shown.clone(),
-                    );
+                    watcher.deliver_single(self.key, drawn.view(), &since, flags, shown.clone());
                 } else {
                     push_since_group(&mut groups, index, since);
                 }
@@ -1981,9 +2005,12 @@ impl Thread {
                 continue;
             };
             if ready.len() == 1 {
-                let frame = frame::said(self.key, &view, &since, flags);
-                watcher.deliver(
-                    frame,
+                let sent = watcher
+                    .viewer
+                    .frames
+                    .try_send_single_frame(self.key, &view, &since, flags);
+                watcher.apply_sent(
+                    sent,
                     Shown {
                         at: At::Back { view, fresh: true },
                         flags,
@@ -2055,8 +2082,8 @@ impl Thread {
 }
 
 impl Watcher {
-    fn deliver(&mut self, frame: api::Frame, shown: Shown) {
-        match self.viewer.frames.try_send_frame(frame) {
+    fn apply_sent(&mut self, sent: Sent, shown: Shown) {
+        match sent {
             Sent::Taken => {
                 self.shown = Some(shown);
                 self.owed = false;
@@ -2066,15 +2093,19 @@ impl Watcher {
         }
     }
 
-    fn deliver_packed(&mut self, frame: api::PackedFrame, shown: Shown) {
-        match self.viewer.frames.try_send_packed_frame(frame) {
-            Sent::Taken => {
-                self.shown = Some(shown);
-                self.owed = false;
-            }
-            Sent::Full => self.owed = true,
-            Sent::Closed => self.owed = false,
-        }
+    fn deliver_single(
+        &mut self,
+        key: TerminalKey,
+        view: &View,
+        since: &Since,
+        flags: Flags,
+        shown: Shown,
+    ) {
+        let sent = self
+            .viewer
+            .frames
+            .try_send_single_frame(key, view, since, flags);
+        self.apply_sent(sent, shown);
     }
 
     fn fresh_back(&self) -> Option<(&Arc<View>, Flags)> {
@@ -2145,6 +2176,9 @@ fn push_since_group(groups: &mut Vec<SinceGroup>, watcher_index: usize, since: S
     }
 }
 
+type TypedTargets<M> = Vec<(usize, mpsc::Sender<Outgoing<M>>)>;
+type TypedGroups<'a, M> = Vec<(&'a Since, TypedTargets<M>)>;
+
 fn deliver_view_groups(
     key: TerminalKey,
     watchers: &mut [Watcher],
@@ -2152,15 +2186,15 @@ fn deliver_view_groups(
     shown: &Shown,
     groups: &[SinceGroup],
 ) {
-    let mut legacy_groups: Vec<(&Since, Vec<usize>)> = Vec::new();
-    let mut packed_groups: Vec<(&Since, Vec<usize>)> = Vec::new();
+    let mut legacy_groups: TypedGroups<'_, api::ToViewer> = Vec::new();
+    let mut packed_groups: TypedGroups<'_, api::PackedToViewer> = Vec::new();
     for group in groups {
         let mut legacy = Vec::new();
         let mut packed = Vec::new();
         for &index in group.others.iter().chain(std::iter::once(&group.last)) {
-            match watchers[index].viewer.frames.format() {
-                WireFormat::Legacy => legacy.push(index),
-                WireFormat::Packed => packed.push(index),
+            match &watchers[index].viewer.frames.tx {
+                OutgoingTx::Legacy(tx) => legacy.push((index, tx.clone())),
+                OutgoingTx::Packed(tx) => packed.push((index, tx.clone())),
             }
         }
         if !legacy.is_empty() {
@@ -2177,14 +2211,28 @@ fn deliver_view_groups(
             legacy_groups.iter().map(|(since, _)| *since),
             shown.flags,
         );
-        for ((_, indices), frame) in legacy_groups.iter().zip(frames) {
-            let Some((&last, others)) = indices.split_last() else {
+        for ((_, targets), frame) in legacy_groups.iter().zip(frames) {
+            let Some(((last_index, last_tx), others)) = targets.split_last() else {
                 continue;
             };
-            for &index in others {
-                watchers[index].deliver(frame.clone(), shown.clone());
+            for (index, tx) in others {
+                let sent = try_send_with_permit(
+                    tx,
+                    &watchers[*index].viewer.frames.frames,
+                    api::ToViewer {
+                        event: Some(api::to_viewer::Event::Frame(frame.clone())),
+                    },
+                );
+                watchers[*index].apply_sent(sent, shown.clone());
             }
-            watchers[last].deliver(frame, shown.clone());
+            let sent = try_send_with_permit(
+                last_tx,
+                &watchers[*last_index].viewer.frames.frames,
+                api::ToViewer {
+                    event: Some(api::to_viewer::Event::Frame(frame)),
+                },
+            );
+            watchers[*last_index].apply_sent(sent, shown.clone());
         }
     }
     if !packed_groups.is_empty() {
@@ -2194,14 +2242,28 @@ fn deliver_view_groups(
             packed_groups.iter().map(|(since, _)| *since),
             shown.flags,
         );
-        for ((_, indices), frame) in packed_groups.iter().zip(frames) {
-            let Some((&last, others)) = indices.split_last() else {
+        for ((_, targets), frame) in packed_groups.iter().zip(frames) {
+            let Some(((last_index, last_tx), others)) = targets.split_last() else {
                 continue;
             };
-            for &index in others {
-                watchers[index].deliver_packed(frame.clone(), shown.clone());
+            for (index, tx) in others {
+                let sent = try_send_with_permit(
+                    tx,
+                    &watchers[*index].viewer.frames.frames,
+                    api::PackedToViewer {
+                        event: Some(api::packed_to_viewer::Event::Frame(frame.clone())),
+                    },
+                );
+                watchers[*index].apply_sent(sent, shown.clone());
             }
-            watchers[last].deliver_packed(frame, shown.clone());
+            let sent = try_send_with_permit(
+                last_tx,
+                &watchers[*last_index].viewer.frames.frames,
+                api::PackedToViewer {
+                    event: Some(api::packed_to_viewer::Event::Frame(frame)),
+                },
+            );
+            watchers[*last_index].apply_sent(sent, shown.clone());
         }
     }
 }
@@ -3565,6 +3627,117 @@ mod tests {
             FRAME_GAP * target_frames,
             "four paced frames span at least 4 * FRAME_GAP",
         );
+    }
+
+    fn add_packed_watcher(
+        thread: &mut Thread,
+        client: ClientId,
+        back: usize,
+    ) -> ViewerGoing<api::PackedToViewer> {
+        let (out, rx) = packed_viewer_channel();
+        thread.watchers.push(Watcher {
+            viewer: Viewer {
+                client,
+                frames: out,
+                colours: Colours::default(),
+                came: Arrival::next(&mut None),
+                scroll_frames: true,
+            },
+            back,
+            shown: None,
+            owed: false,
+            copied: None,
+        });
+        rx
+    }
+
+    fn take_packed_frame(rx: &mut ViewerGoing<api::PackedToViewer>) -> api::PackedFrame {
+        let outgoing = rx.try_recv().unwrap();
+        let event = outgoing.into_message().unwrap().event.unwrap();
+        let api::packed_to_viewer::Event::Frame(frame) = event else {
+            panic!("expected a packed frame event");
+        };
+        frame
+    }
+
+    #[test]
+    fn single_packed_viewer_receives_bottom_and_scrolled_back_frames() {
+        let mut thread = test_thread(Size::new(16, 2).unwrap(), SCROLLBACK_BYTES);
+        let mut clients = None;
+        let client = ClientId::next(&mut clients);
+        let mut rx = add_packed_watcher(&mut thread, client, 0);
+        let past = Instant::now().checked_sub(FRAME_GAP).unwrap();
+
+        for line in 0..8 {
+            thread
+                .screen
+                .write(format!("\x1b[38;2;200;100;50mline-{line:02}\x1b[0m\r\n").as_bytes())
+                .unwrap();
+        }
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let bottom_frame = take_packed_frame(&mut rx);
+        assert_eq!(bottom_frame.scrolled_back, 0);
+        assert!(bottom_frame.scrollback > 0);
+        assert_ne!(bottom_frame.styles.len(), 0);
+        assert!(matches!(
+            bottom_frame.rows,
+            Some(api::packed_frame::Rows::Whole(_))
+        ));
+
+        thread.back(client, Some(3));
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let scrolled_frame = take_packed_frame(&mut rx);
+        assert_eq!(scrolled_frame.scrolled_back, 3);
+        assert!(matches!(
+            scrolled_frame.rows,
+            Some(api::packed_frame::Rows::Whole(_))
+        ));
+    }
+
+    #[test]
+    fn mixed_legacy_and_packed_viewers_both_receive_frames_and_copies() {
+        let mut thread = test_thread(Size::new(12, 2).unwrap(), SCROLLBACK_BYTES);
+        let mut clients = None;
+        let mut legacy_rx = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut packed_rx = add_packed_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let past = Instant::now().checked_sub(FRAME_GAP).unwrap();
+
+        thread.screen.write(b"\x1b[31mhi\x1b[0m\r\nnext").unwrap();
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let legacy = take_frame(&mut legacy_rx);
+        let packed = take_packed_frame(&mut packed_rx);
+        assert_eq!(legacy.size, packed.size);
+        assert_eq!(legacy.scrollback, packed.scrollback);
+        assert!(matches!(legacy.rows, Some(api::frame::Rows::Whole(_))));
+        assert!(matches!(
+            packed.rows,
+            Some(api::packed_frame::Rows::Whole(_))
+        ));
+
+        let text = Arc::new(ClipboardText::new("copied".to_owned()).unwrap());
+        for watcher in &mut thread.watchers {
+            watcher.copied = Some(Arc::clone(&text));
+        }
+        thread.tell_copied(true);
+        let legacy_copy = legacy_rx.try_recv().unwrap().into_message().unwrap();
+        let packed_copy = packed_rx.try_recv().unwrap().into_message().unwrap();
+        assert!(matches!(
+            legacy_copy.event,
+            Some(api::to_viewer::Event::Copied(api::Copied { ref text, .. })) if text == "copied"
+        ));
+        assert!(matches!(
+            packed_copy.event,
+            Some(api::packed_to_viewer::Event::Copied(api::Copied { ref text, .. }))
+                if text == "copied"
+        ));
     }
 }
 
