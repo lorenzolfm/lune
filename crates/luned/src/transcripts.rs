@@ -2419,51 +2419,65 @@ impl fmt::Display for SuggestedCommand {
     }
 }
 
+struct SuggestedCommandCollector {
+    seen: HashSet<SuggestedCommand>,
+    commands: Vec<SuggestedCommand>,
+}
+
+impl SuggestedCommandCollector {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            commands: Vec::new(),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.commands.len() >= SUGGESTED_COMMANDS_MAX
+    }
+
+    fn extend(&mut self, candidates: impl Iterator<Item = SuggestedCommand>) {
+        for command in candidates {
+            if self.is_full() {
+                break;
+            }
+            if self.seen.insert(command.clone()) {
+                self.commands.push(command);
+            }
+        }
+        assert!(self.commands.len() <= SUGGESTED_COMMANDS_MAX);
+        assert_eq!(self.seen.len(), self.commands.len());
+    }
+
+    fn into_vec(self) -> Vec<SuggestedCommand> {
+        assert!(self.commands.len() <= SUGGESTED_COMMANDS_MAX);
+        assert_eq!(self.seen.len(), self.commands.len());
+        self.commands
+    }
+}
+
 #[must_use]
 pub fn suggested_commands(end: &TranscriptEnd) -> Vec<SuggestedCommand> {
     let texts = recent_assistant_texts(end);
-    let parsed: Vec<ParsedAssistantText> = texts
-        .iter()
-        .map(|text| parse_assistant_text(text))
-        .collect();
-    let mut seen: HashSet<SuggestedCommand> = HashSet::new();
-    let mut commands = Vec::new();
-    collect_suggested_candidates(
-        parsed
-            .iter()
-            .flat_map(|entry| entry.primary.iter().rev().map(String::as_str)),
-        &mut seen,
-        &mut commands,
-    );
-    if commands.len() < SUGGESTED_COMMANDS_MAX {
-        collect_suggested_candidates(
-            parsed
-                .iter()
-                .flat_map(|entry| entry.untagged.iter().rev().map(String::as_str)),
-            &mut seen,
-            &mut commands,
-        );
+    let mut collector = SuggestedCommandCollector::new();
+    let mut untagged_fallback: Vec<Vec<SuggestedCommand>> = Vec::new();
+    for text in &texts {
+        let parsed = parse_assistant_text(text);
+        collector.extend(parsed.primary.into_iter().rev());
+        if collector.is_full() {
+            return collector.into_vec();
+        }
+        if !parsed.untagged.is_empty() {
+            untagged_fallback.push(parsed.untagged);
+        }
     }
-    assert!(commands.len() <= SUGGESTED_COMMANDS_MAX);
-    commands
-}
-
-fn collect_suggested_candidates<'a>(
-    candidates: impl Iterator<Item = &'a str>,
-    seen: &mut HashSet<SuggestedCommand>,
-    commands: &mut Vec<SuggestedCommand>,
-) {
-    for raw in candidates {
-        if commands.len() == SUGGESTED_COMMANDS_MAX {
+    for blocks in untagged_fallback {
+        collector.extend(blocks.into_iter().rev());
+        if collector.is_full() {
             break;
         }
-        let Some(command) = SuggestedCommand::parse(raw) else {
-            continue;
-        };
-        if seen.insert(command.clone()) {
-            commands.push(command);
-        }
     }
+    collector.into_vec()
 }
 
 fn recent_assistant_texts(end: &TranscriptEnd) -> Vec<String> {
@@ -2577,26 +2591,104 @@ impl FenceMarker {
     }
 }
 
-enum OpenFence<'a> {
-    Shell {
-        marker: FenceMarker,
-        min_count: usize,
-        body: Vec<&'a str>,
-    },
-    Untagged {
-        marker: FenceMarker,
-        min_count: usize,
-        body: Vec<&'a str>,
-    },
-    Other {
-        marker: FenceMarker,
-        min_count: usize,
-    },
+const SHELL_FENCE_TAGS: [&str; 8] = [
+    "sh",
+    "bash",
+    "zsh",
+    "shell",
+    "fish",
+    "console",
+    "shellsession",
+    "bash-session",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceKind {
+    Shell,
+    Untagged,
+    Other,
+}
+
+impl FenceKind {
+    fn from_info(info: &str) -> Self {
+        match info.split_whitespace().next() {
+            None => Self::Untagged,
+            Some(tag)
+                if SHELL_FENCE_TAGS
+                    .iter()
+                    .any(|candidate| tag.eq_ignore_ascii_case(candidate)) =>
+            {
+                Self::Shell
+            }
+            Some(_) => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FenceOpening {
+    marker: FenceMarker,
+    min_count: usize,
+}
+
+impl FenceOpening {
+    const MIN_COUNT: usize = 3;
+
+    fn parse(trimmed: &str) -> Option<(Self, FenceKind)> {
+        let marker = match trimmed.chars().next()? {
+            '`' => FenceMarker::Backtick,
+            '~' => FenceMarker::Tilde,
+            _ => return None,
+        };
+        let ch = marker.ch();
+        let count = trimmed.chars().take_while(|&c| c == ch).count();
+        if count < Self::MIN_COUNT {
+            return None;
+        }
+        let info = &trimmed[count..];
+        if marker == FenceMarker::Backtick && info.contains('`') {
+            return None;
+        }
+        let opening = Self {
+            marker,
+            min_count: count,
+        };
+        assert!(opening.min_count >= Self::MIN_COUNT);
+        Some((opening, FenceKind::from_info(info)))
+    }
+
+    fn is_closed_by(self, trimmed: &str) -> bool {
+        assert!(self.min_count >= Self::MIN_COUNT);
+        let ch = self.marker.ch();
+        let count = trimmed.chars().take_while(|&c| c == ch).count();
+        count >= self.min_count && trimmed[count..].trim().is_empty()
+    }
+}
+
+enum OpenFenceBody<'a> {
+    Shell(Vec<&'a str>),
+    Untagged(Vec<&'a str>),
+    Other,
+}
+
+struct OpenFence<'a> {
+    opening: FenceOpening,
+    body: OpenFenceBody<'a>,
 }
 
 struct ParsedAssistantText {
-    primary: Vec<String>,
-    untagged: Vec<String>,
+    primary: Vec<SuggestedCommand>,
+    untagged: Vec<SuggestedCommand>,
+}
+
+fn push_parsed_fence(target: &mut Vec<SuggestedCommand>, lines: &[&str]) {
+    if lines.is_empty() {
+        return;
+    }
+    let joined = lines.join("\n");
+    if let Some(command) = SuggestedCommand::parse(&joined) {
+        target.push(command);
+    }
 }
 
 fn parse_assistant_text(text: &str) -> ParsedAssistantText {
@@ -2605,101 +2697,48 @@ fn parse_assistant_text(text: &str) -> ParsedAssistantText {
     let mut open: Option<OpenFence<'_>> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        match &mut open {
-            Some(OpenFence::Shell {
-                marker,
-                min_count,
-                body,
-            }) => {
-                if is_closing_fence(trimmed, *marker, *min_count) {
-                    primary.push(body.join("\n"));
-                    open = None;
+        match open.take() {
+            Some(mut fence) => {
+                if fence.opening.is_closed_by(trimmed) {
+                    match fence.body {
+                        OpenFenceBody::Shell(lines) => push_parsed_fence(&mut primary, &lines),
+                        OpenFenceBody::Untagged(lines) => push_parsed_fence(&mut untagged, &lines),
+                        OpenFenceBody::Other => {}
+                    }
                 } else {
-                    body.push(line);
-                }
-            }
-            Some(OpenFence::Untagged {
-                marker,
-                min_count,
-                body,
-            }) => {
-                if is_closing_fence(trimmed, *marker, *min_count) {
-                    untagged.push(body.join("\n"));
-                    open = None;
-                } else {
-                    body.push(line);
-                }
-            }
-            Some(OpenFence::Other { marker, min_count }) => {
-                if is_closing_fence(trimmed, *marker, *min_count) {
-                    open = None;
+                    match &mut fence.body {
+                        OpenFenceBody::Shell(lines) | OpenFenceBody::Untagged(lines) => {
+                            lines.push(line);
+                        }
+                        OpenFenceBody::Other => {}
+                    }
+                    open = Some(fence);
                 }
             }
             None => {
-                if let Some((marker, min_count, info)) = opening_fence(trimmed) {
-                    open = Some(if is_shell_fence_info(info) {
-                        OpenFence::Shell {
-                            marker,
-                            min_count,
-                            body: Vec::new(),
-                        }
-                    } else if is_untagged_fence_info(info) {
-                        OpenFence::Untagged {
-                            marker,
-                            min_count,
-                            body: Vec::new(),
-                        }
-                    } else {
-                        OpenFence::Other { marker, min_count }
-                    });
-                } else if let Some(rest) = trimmed.strip_prefix("$ ") {
-                    primary.push(rest.to_owned());
+                if let Some((opening, kind)) = FenceOpening::parse(trimmed) {
+                    let body = match kind {
+                        FenceKind::Shell => OpenFenceBody::Shell(Vec::new()),
+                        FenceKind::Untagged => OpenFenceBody::Untagged(Vec::new()),
+                        FenceKind::Other => OpenFenceBody::Other,
+                    };
+                    open = Some(OpenFence { opening, body });
+                } else if trimmed.starts_with("$ ")
+                    && let Some(command) = SuggestedCommand::parse(trimmed)
+                {
+                    primary.push(command);
                 }
             }
         }
     }
-    if let Some(OpenFence::Shell { body, .. }) = open
-        && body.iter().any(|line| !line.trim().is_empty())
+    if let Some(OpenFence {
+        body: OpenFenceBody::Shell(lines),
+        ..
+    }) = open
     {
-        primary.push(body.join("\n"));
+        push_parsed_fence(&mut primary, &lines);
     }
     ParsedAssistantText { primary, untagged }
-}
-
-fn opening_fence(trimmed: &str) -> Option<(FenceMarker, usize, &str)> {
-    let marker = match trimmed.chars().next()? {
-        '`' => FenceMarker::Backtick,
-        '~' => FenceMarker::Tilde,
-        _ => return None,
-    };
-    let ch = marker.ch();
-    let count = trimmed.chars().take_while(|&c| c == ch).count();
-    if count < 3 {
-        return None;
-    }
-    let info = &trimmed[count..];
-    if marker == FenceMarker::Backtick && info.contains('`') {
-        return None;
-    }
-    Some((marker, count, info))
-}
-
-fn is_closing_fence(trimmed: &str, marker: FenceMarker, min_count: usize) -> bool {
-    let ch = marker.ch();
-    let count = trimmed.chars().take_while(|&c| c == ch).count();
-    count >= min_count && trimmed[count..].trim().is_empty()
-}
-
-fn is_shell_fence_info(info: &str) -> bool {
-    let tag = info.split_whitespace().next().unwrap_or("");
-    matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "sh" | "bash" | "zsh" | "shell" | "fish" | "console" | "shellsession" | "bash-session"
-    )
-}
-
-fn is_untagged_fence_info(info: &str) -> bool {
-    info.split_whitespace().next().is_none()
 }
 
 const fn is_bidi_control(ch: char) -> bool {
@@ -5829,11 +5868,11 @@ mod tests {
             vec!["cargo check".to_owned(), "crates/\n  luned/".to_owned(),]
         );
 
-        let untagged_only = claude_assistant_line("Try:\n```\ngit diff --stat\n```\n");
+        let untagged_only = claude_assistant_line("Try:\n```\ngit log --oneline -n 5\n```\n");
         let only_end = TranscriptEnd::Claude(TailLines::new(format!("{untagged_only}\n")).unwrap());
         assert_eq!(
             suggested_strings(&only_end),
-            vec!["git diff --stat".to_owned()]
+            vec!["git log --oneline -n 5".to_owned()]
         );
 
         let duplicate =
@@ -5862,5 +5901,44 @@ mod tests {
         let untagged_end =
             TranscriptEnd::Claude(TailLines::new(format!("{unclosed_untagged}\n")).unwrap());
         assert_eq!(suggested_strings(&untagged_end), Vec::<String>::new());
+
+        let prompt_only_unclosed = claude_assistant_line("Streaming:\n~~~BASH\n$ \n\x07\u{202E}");
+        let prompt_only_end =
+            TranscriptEnd::Claude(TailLines::new(format!("{prompt_only_unclosed}\n")).unwrap());
+        assert_eq!(suggested_strings(&prompt_only_end), Vec::<String>::new());
+    }
+
+    #[test]
+    fn suggested_commands_strips_standalone_dollar_prompt_only_once() {
+        let msg = claude_assistant_line(
+            "Outside:\n$ $ echo hi\nFenced:\n```bash\n$ $ echo fenced\n```\n",
+        );
+        let end = TranscriptEnd::Claude(TailLines::new(format!("{msg}\n")).unwrap());
+        assert_eq!(
+            suggested_strings(&end),
+            vec!["$ echo fenced".to_owned(), "$ echo hi".to_owned()]
+        );
+    }
+
+    #[test]
+    fn suggested_commands_skips_untagged_fallback_when_primary_reaches_cap() {
+        use std::fmt::Write as _;
+
+        let older_untagged = claude_assistant_line("Fallback:\n```\nshould-not-appear\n```");
+        let mut primary_text = String::new();
+        for idx in 0..SUGGESTED_COMMANDS_MAX {
+            let _ = writeln!(primary_text, "$ echo primary-{idx}");
+        }
+        let newer_primary = claude_assistant_line(&primary_text);
+        let end = TranscriptEnd::Claude(
+            TailLines::new(format!("{older_untagged}\n{newer_primary}\n")).unwrap(),
+        );
+        let commands = suggested_strings(&end);
+        assert_eq!(commands.len(), SUGGESTED_COMMANDS_MAX);
+        assert_eq!(
+            commands[0],
+            format!("echo primary-{}", SUGGESTED_COMMANDS_MAX - 1)
+        );
+        assert!(!commands.iter().any(|cmd| cmd == "should-not-appear"));
     }
 }
