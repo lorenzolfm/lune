@@ -9,8 +9,8 @@ use lune_diff::viewer::{
 };
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag,
-    ReviewFinding, ReviewMode, ReviewReport, ReviewStage, ThreadReply, ThreadStatus,
+    DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingState,
+    FindingTag, ReviewFinding, ReviewMode, ReviewReport, ReviewStage, ThreadReply, ThreadStatus,
 };
 use lune_protocol::github::GitHubPullPage;
 use luned::Destination;
@@ -1191,12 +1191,15 @@ enum SelectedKey {
     Finding(FindingId),
 }
 
+fn selectable_items_len(report: &ReviewReport) -> usize {
+    usize::from(report.draft_ack().is_some())
+        + report.thread_replies().len()
+        + report.findings().len()
+}
+
 fn selectable_items(report: &ReviewReport) -> Vec<SelectableItem> {
-    let mut items = Vec::with_capacity(
-        usize::from(report.draft_ack().is_some())
-            + report.thread_replies().len()
-            + report.findings().len(),
-    );
+    let expected = selectable_items_len(report);
+    let mut items = Vec::with_capacity(expected);
     if report.draft_ack().is_some() {
         items.push(SelectableItem::DraftAck);
     }
@@ -1206,6 +1209,7 @@ fn selectable_items(report: &ReviewReport) -> Vec<SelectableItem> {
     for idx in grouped_finding_indices(report) {
         items.push(SelectableItem::Finding(idx));
     }
+    assert_eq!(items.len(), expected);
     items
 }
 
@@ -1259,47 +1263,59 @@ fn thread_reply_lock_notice(reply: &ThreadReply, mode: MutationMode) -> Option<S
 }
 
 fn finding_lock_notice(finding: &ReviewFinding, mode: MutationMode) -> Option<String> {
-    if finding.is_posted() {
-        return Some(format!(
+    match finding.state() {
+        FindingState::Posted { .. } => Some(format!(
             "finding {} is already posted {}",
             finding.id(),
             mode.posted_suffix()
-        ));
-    }
-    if finding.is_fixed() {
-        return Some(format!(
+        )),
+        FindingState::Fixed { .. } => Some(format!(
             "finding {} is already fixed{}",
             finding.id(),
             mode.edit_suffix()
-        ));
-    }
-    if let Some(url) = finding.issue_url() {
-        return Some(format!(
+        )),
+        FindingState::Filed { url } => Some(format!(
             "finding {} is already filed as {}{}",
             finding.id(),
             url.issue_number(),
             mode.edit_suffix()
-        ));
+        )),
+        FindingState::Pending { .. } | FindingState::NotFixed { .. } => None,
     }
-    None
 }
 
 impl LoadedFindingsView {
     fn clamp_cursor(&mut self) {
-        let total = selectable_items(&self.loaded.report).len();
-        if total == 0 {
-            self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.min(total - 1);
-        }
+        let total = selectable_items_len(&self.loaded.report);
+        self.cursor = self.cursor.min(total.saturating_sub(1));
+    }
+
+    fn replace_loaded(&mut self, loaded: LoadedFindings) {
+        self.loaded = loaded;
+        self.clamp_cursor();
+    }
+
+    fn replace_report(&mut self, report: ReviewReport, pr_summary: Option<String>) {
+        self.loaded.report = report;
+        self.loaded.pr_summary = pr_summary;
+        self.clamp_cursor();
     }
 
     fn build_mutation(
         &self,
         op: ReviewMutationOp,
-        error_kind: ReviewMutationErrorKind,
         recovery_editor: Option<Box<DraftEditor>>,
     ) -> FindingsAction {
+        let error_kind = match &op {
+            ReviewMutationOp::EditFindingDraft { .. }
+            | ReviewMutationOp::PickFindingWithDraft { .. }
+            | ReviewMutationOp::EditReplyDraft { .. }
+            | ReviewMutationOp::PickReplyWithDraft { .. }
+            | ReviewMutationOp::EditDraftAck { .. } => ReviewMutationErrorKind::ReviewSave,
+            ReviewMutationOp::ToggleFindingPicked { .. } => ReviewMutationErrorKind::FindingPick,
+            ReviewMutationOp::ToggleReplyPicked { .. } => ReviewMutationErrorKind::ReplyPick,
+            ReviewMutationOp::ToggleDraftAckKind => ReviewMutationErrorKind::AckKind,
+        };
         FindingsAction::Mutate(Box::new(ReviewMutation {
             origin: ReviewMutationOrigin::FindingsPane,
             source: self.loaded.source.clone(),
@@ -1319,11 +1335,7 @@ impl LoadedFindingsView {
         if let Some(notice) = draft_ack_lock_notice(ack, MutationMode::Toggle) {
             return FindingsAction::Notice(notice);
         }
-        self.build_mutation(
-            ReviewMutationOp::ToggleDraftAckKind,
-            ReviewMutationErrorKind::AckKind,
-            None,
-        )
+        self.build_mutation(ReviewMutationOp::ToggleDraftAckKind, None)
     }
 }
 
@@ -1561,8 +1573,7 @@ impl FindingsPane {
         if let LoadOutcome::Loaded(fresh) = outcome
             && *fresh != view.loaded
         {
-            view.loaded = *fresh;
-            view.clamp_cursor();
+            view.replace_loaded(*fresh);
             dirty = true;
         }
         dirty
@@ -1591,8 +1602,7 @@ impl FindingsPane {
                 && fresh.report.head_sha() == view.loaded.report.head_sha()
                 && *fresh != view.loaded
             {
-                view.loaded = *fresh;
-                view.clamp_cursor();
+                view.replace_loaded(*fresh);
                 return true;
             }
             return false;
@@ -1702,18 +1712,14 @@ impl FindingsPane {
         }
         match outcome {
             Ok(UpdateOutcome::Saved { report, pr_summary }) => {
-                view.loaded.report = report;
-                view.loaded.pr_summary = pr_summary;
-                view.clamp_cursor();
+                view.replace_report(report, pr_summary);
                 (true, None)
             }
             Ok(UpdateOutcome::Conflict {
                 latest_report,
                 latest_summary,
             }) => {
-                view.loaded.report = latest_report;
-                view.loaded.pr_summary = latest_summary;
-                view.clamp_cursor();
+                view.replace_report(latest_report, latest_summary);
                 let (editor_msg, notice_msg) = if mutation.source.is_remote() {
                     (
                         "review findings changed on the remote machine and were reloaded; press Ctrl+S again to apply",
@@ -1760,9 +1766,7 @@ impl FindingsPane {
         if view.loaded.report == *report && view.loaded.pr_summary.as_ref() == pr_summary {
             return false;
         }
-        view.loaded.report = report.clone();
-        view.loaded.pr_summary = pr_summary.cloned();
-        view.clamp_cursor();
+        view.replace_report(report.clone(), pr_summary.cloned());
         true
     }
 
@@ -1838,11 +1842,7 @@ impl FindingsPane {
                             return FindingsAction::Redraw;
                         }
                     };
-                    return view.build_mutation(
-                        op,
-                        ReviewMutationErrorKind::ReviewSave,
-                        Some(Box::new(editor)),
-                    );
+                    return view.build_mutation(op, Some(Box::new(editor)));
                 }
             }
         }
@@ -1956,11 +1956,7 @@ impl FindingsPane {
                         return FindingsAction::Redraw;
                     }
                     let id = reply.id().clone();
-                    view.build_mutation(
-                        ReviewMutationOp::ToggleReplyPicked { id },
-                        ReviewMutationErrorKind::ReplyPick,
-                        None,
-                    )
+                    view.build_mutation(ReviewMutationOp::ToggleReplyPicked { id }, None)
                 }
                 Some(SelectableItem::Finding(idx)) => {
                     let mode = view.loaded.report.mode();
@@ -1973,11 +1969,7 @@ impl FindingsPane {
                         return FindingsAction::Redraw;
                     }
                     let id = finding.id().clone();
-                    view.build_mutation(
-                        ReviewMutationOp::ToggleFindingPicked { id },
-                        ReviewMutationErrorKind::FindingPick,
-                        None,
-                    )
+                    view.build_mutation(ReviewMutationOp::ToggleFindingPicked { id }, None)
                 }
             },
             PaneKey::Shortcut('t') => {
@@ -3174,8 +3166,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use lune_domain::reviews::{
-        DiffSide, FINDINGS_FILE, FindingBody, FindingSkill, FindingState, FindingSummary,
-        LineRange, ReviewPath,
+        DiffSide, FINDINGS_FILE, FindingBody, FindingSkill, FindingSummary, LineRange, ReviewPath,
     };
 
     use super::*;
