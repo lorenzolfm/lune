@@ -5780,7 +5780,7 @@ fn automation_daemon_error(error: crate::automations::AutomationError) -> Daemon
     }
 }
 
-fn parse_flow_harness(harness: i32) -> Result<FlowHarness, Status> {
+fn parse_flow_harness(harness: i32) -> Result<FlowHarness, DaemonError> {
     let parsed = match api::Harness::try_from(harness) {
         Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
         Ok(api::Harness::Pi) => Harness::Pi,
@@ -5789,7 +5789,9 @@ fn parse_flow_harness(harness: i32) -> Result<FlowHarness, Status> {
         Ok(api::Harness::Custom) => {
             return Err(PreconditionFailed::new("custom agents do not run flows").into());
         }
-        Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
+        Err(_) => {
+            return Err(InvalidRequest::field(RequestField::Harness, "unknown harness").into());
+        }
     };
     FlowHarness::of(parsed).map_err(|why| PreconditionFailed::new(why).into())
 }
@@ -6720,11 +6722,12 @@ mod tests {
             lune_domain::agent::FlowHarness::Codex
         );
 
-        let custom = super::parse_flow_harness(api::Harness::Custom.into()).unwrap_err();
+        let custom =
+            Status::from(super::parse_flow_harness(api::Harness::Custom.into()).unwrap_err());
         assert_eq!(custom.code(), Code::FailedPrecondition);
         assert_eq!(custom.message(), "custom agents do not run flows");
 
-        let unknown = super::parse_flow_harness(999).unwrap_err();
+        let unknown = Status::from(super::parse_flow_harness(999).unwrap_err());
         assert_eq!(unknown.code(), Code::InvalidArgument);
         assert_eq!(unknown.message(), "harness: unknown harness");
     }
