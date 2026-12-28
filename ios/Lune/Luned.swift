@@ -137,11 +137,16 @@ final class Luned: OvernightQueueFetching {
         _ = renewed(host)
     }
 
-    func refreshHost(via host: String, timeout: Duration = Luned.refreshTimeout) async {
+    @discardableResult
+    func refreshHost(
+        via host: String, timeout: Duration = Luned.refreshTimeout
+    ) async -> HostRefreshOutcome {
         guard !Task.isCancelled, let reach = renewed(host), case .watching = reach.wire
-        else { return }
+        else { return .aborted }
+        let watchGeneration = watches
         await hostRefreshGates.wait(for: reach.id, timeout: timeout)
         await waitForGather()
+        return !Task.isCancelled && watching && watches == watchGeneration ? .settled : .aborted
     }
 
     private func renewed(_ host: String) -> Reach? {
@@ -241,26 +246,6 @@ final class Luned: OvernightQueueFetching {
 
     func waitForGather() async {
         await gatherer?.waitForIdle()
-    }
-
-    func route(toOptional machine: String?) throws -> (core: Core, far: String?) {
-        guard let machine = machine ?? hosts.first else {
-            throw Unanswered.Refused(why: Explained("no machine is named"))
-        }
-        return try route(to: machine)
-    }
-
-    func route(to machine: String) throws -> (core: Core, far: String?) {
-        guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
-            throw Unanswered.Refused(why: Explained("the phone no longer shows \(machine)"))
-        }
-        guard let reach = reaches.first(where: { $0.host == route.via }) else {
-            throw Unanswered.Refused(why: Explained("the phone no longer watches \(route.via)"))
-        }
-        switch reach.wire {
-        case .refused(let why, _, _): throw Unanswered.Refused(why: why)
-        case .watching(let core, _): return (core, route.on)
-        }
     }
 }
 
