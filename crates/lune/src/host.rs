@@ -42318,4 +42318,39 @@ diff --git a/src/lib.rs b/src/lib.rs
         });
         assert_eq!(received, vec!["Answer.".to_owned()]);
     }
+
+    #[test]
+    fn panel_overlays_over_inbox_clear_inbox_menu_actions() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        let mut host = busy_host(2, "work");
+        host.needs.push(lune_protocol::v1::Need {
+            id: 7,
+            project: "work".to_owned(),
+            what: "approve deploy".to_owned(),
+            action: "run deploy".to_owned(),
+            since: Some(prost_types::Timestamp::from(now.system)),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        app.sidebar.show_section(Showing::Inbox, now.system);
+
+        let inbox_context = app.context();
+        assert!(inbox_context.fits(crate::actions::Action::InboxResolveNeed));
+        assert!(inbox_context.fits(crate::actions::Action::InboxRefresh));
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Sidebar)));
+        let log_context = app.context();
+        assert!(!log_context.fits(crate::actions::Action::InboxResolveNeed));
+        assert!(!log_context.fits(crate::actions::Action::InboxRefresh));
+
+        app.follow(Asked::Log(LogCommand::Close), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Sidebar)));
+        let diff_context = app.context();
+        assert!(!diff_context.fits(crate::actions::Action::InboxResolveNeed));
+        assert!(!diff_context.fits(crate::actions::Action::InboxRefresh));
+    }
 }

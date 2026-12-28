@@ -99,11 +99,11 @@ use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
     self, ActivePane, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
-    HiddenReviewsToggle, Hint, InboxContext, InteractiveDid, InteractiveMenu, InteractiveWants,
-    Label, MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid,
-    ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal,
-    SidebarChord, SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants, Watched,
-    WatchedPrContext, WorktreeRow,
+    HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
+    MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
+    PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
+    SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext,
+    WorktreeRow,
 };
 use crate::moonlight;
 use crate::mutes::Within;
@@ -11537,14 +11537,17 @@ impl SidebarState {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
         });
         if self.showing == Showing::Inbox {
-            context = context.with_inbox(Some(InboxContext {
-                need: self
-                    .inbox
-                    .lit()
-                    .and_then(crate::inbox::InboxEntry::need_target),
-            }));
-        }
-        if self.has_waiting_overnight_orders() {
+            let need = self.inbox.lit().and_then(|entry| {
+                let target = entry.need_target()?;
+                assert_eq!(
+                    &target.on,
+                    context.machine(),
+                    "inbox need target stays on the context machine"
+                );
+                Some(target.id)
+            });
+            context = context.with_pane(ActivePane::Inbox { need });
+        } else if self.has_waiting_overnight_orders() {
             context = context.with_pane(ActivePane::WaitingOrders);
         }
         assert_eq!(
