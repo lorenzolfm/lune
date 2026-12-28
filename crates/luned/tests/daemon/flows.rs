@@ -2727,19 +2727,27 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         daemon.start_review_fix_flow(fix_req).await.unwrap();
     });
 
-    eventually(
+    eventually_showing(
         "fix flow finishes and records outcomes in review.json",
         || {
-            let raw = fs::read_to_string(review_dir.join("review.json")).ok()?;
-            let parsed = lune_domain::reviews::ReviewReport::parse(&raw).ok()?;
             let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
             assert!(
                 !status.contains("pause:"),
                 "fix flow paused unexpectedly:\n{status}\nlog:\n{}",
                 logged(&owned.host)
             );
-            (parsed.findings()[0].fixed_sha().is_some() && status.contains("status: fixed"))
-                .then_some(parsed)
+            let parsed = fs::read_to_string(review_dir.join("review.json"))
+                .ok()
+                .and_then(|raw| lune_domain::reviews::ReviewReport::parse(&raw).ok());
+            match parsed {
+                Some(parsed)
+                    if parsed.findings()[0].fixed_sha().is_some()
+                        && status.contains("status: fixed") =>
+                {
+                    Ok(parsed)
+                }
+                _ => Err(flow_stood(&owned.host, &worktree)),
+            }
         },
     );
 

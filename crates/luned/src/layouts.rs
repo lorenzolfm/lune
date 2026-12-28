@@ -2524,13 +2524,7 @@ impl Layouts {
                     return Ok(HeardMade::Ended);
                 }
                 self.made_on(terminal, key, mux, at, Some(inner), remade);
-                if self.listed.contains_key(&key) {
-                    let known = self
-                        .known
-                        .get_mut(&terminal)
-                        .expect("a made terminal is known");
-                    known.heard = Heard::Seen;
-                }
+                self.mark_seen_if_listed(terminal, key);
             }
             Some(known) if known.key == key => known.remade = remade,
             Some(known) => {
@@ -2546,6 +2540,34 @@ impl Layouts {
             "terminal {terminal} is known once lune-mux has made it"
         );
         Ok(HeardMade::Kept)
+    }
+
+    fn mark_seen_if_listed(&mut self, terminal: TerminalViewId, key: TerminalKey) {
+        let Some(listed) = self.listed.get(&key) else {
+            return;
+        };
+        let ended_exit = match listed.is {
+            Is::Ended { exit, .. } => Some(exit),
+            Is::Running { .. } => None,
+        };
+        let known = self
+            .known
+            .get_mut(&terminal)
+            .expect("a made terminal is known");
+        assert_eq!(
+            known.key, key,
+            "terminal {terminal} is known with the key just made"
+        );
+        known.heard = Heard::Seen;
+        if let Some(exit) = ended_exit {
+            if self.flows.is_some() && !self.awaiting.closes(terminal) {
+                self.queue_flow_exit(terminal.view(), exit);
+                self.flush_flow_exits();
+            }
+            if self.is_ship_log(terminal.view()) && !self.awaiting.closes(terminal) {
+                self.logs_ended(&[]);
+            }
+        }
     }
 
     fn end_covered_missing(&mut self, terminal: TerminalViewId, remade_at: Option<Instant>) {
@@ -6173,13 +6195,7 @@ impl Layouts {
                 continue;
             }
             self.made_on(terminal, key, mux, Instant::now(), None, None);
-            if self.listed.contains_key(&key) {
-                let known = self
-                    .known
-                    .get_mut(&terminal)
-                    .expect("an adopted terminal is known");
-                known.heard = Heard::Seen;
-            }
+            self.mark_seen_if_listed(terminal, key);
         }
         let lost: BTreeSet<TerminalViewId> = lost.into_values().collect();
         assert!(adopted.is_subset(&lost), "only a lost terminal is adopted");
@@ -7983,10 +7999,11 @@ impl Layouts {
                     if self.awaiting.closes(terminal) {
                         return None;
                     }
-                    let was_running = before
-                        .get(&known.key)
-                        .is_none_or(|was| !matches!(was.is, Is::Ended { .. }));
-                    was_running.then_some((terminal.view(), exit))
+                    let already_ended = before_keys.get(&terminal).copied() == Some(known.key)
+                        && before
+                            .get(&known.key)
+                            .is_some_and(|was| matches!(was.is, Is::Ended { .. }));
+                    (!already_ended).then_some((terminal.view(), exit))
                 })
                 .collect();
             assert!(newly_ended.len() <= self.known.len());
@@ -8583,11 +8600,9 @@ impl Layouts {
                 if !self.known.contains_key(&terminal)
                     && !self.sleep_store.contains(terminal.view())
                 {
-                    if let Some(listed) = self.listed.get(&key) {
-                        self.made(terminal, key, Instant::now(), listed.size, None);
-                        if let Some(known) = self.known.get_mut(&terminal) {
-                            known.heard = Heard::Seen;
-                        }
+                    if let Some(size) = self.listed.get(&key).map(|listed| listed.size) {
+                        self.made(terminal, key, Instant::now(), size, None);
+                        self.mark_seen_if_listed(terminal, key);
                     } else if then == AfterSleep::WakeNow
                         && let Err(wake_why) = self.wake_now(terminal)
                     {
@@ -16296,5 +16311,183 @@ mod tests {
             Some(1),
             "ship log covered missing before RESTORE_SETTLE charges a crash attempt instead of resetting backoff"
         );
+    }
+
+    #[test]
+    fn flow_exit_is_delivered_once_when_ended_listing_precedes_make_adopt_or_tag_match() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        let home_dir = scratch.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+        let Some(Made::Project(project)) = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(home, None),
+                name: None,
+            })
+            .unwrap()
+        else {
+            panic!("adding folder makes a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let (flows_tx, flows_rx) = mpsc::sync_channel(8);
+        layouts.heard(Command::AttachFlows(flows_tx));
+
+        let mux = MuxInstance::from_raw(9191);
+        let since = Instant::now();
+        let whole = |up_to: u32| ListingScope::Whole {
+            watermark: Some(PlacedWatermark::new(mux, NonZeroU32::new(up_to).unwrap())),
+        };
+        let ended_terminal = |terminal: TerminalViewId, code: i32| {
+            let mut item = listed(Is::Ended {
+                exit: lune_domain::flows::TerminalExit::Code(code),
+                statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+            });
+            item.tag = tag(terminal.view());
+            item
+        };
+
+        let (flow_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let flow_call = layouts.awaiting.making[&flow_terminal].call;
+        let (flow_tx, mut flow_rx) = oneshot::channel();
+        layouts.awaiting.making.insert(
+            flow_terminal,
+            Making {
+                call: flow_call,
+                then: OnMade::Open(
+                    Opening {
+                        terminal: flow_terminal,
+                        inner: UNSHOWN_SIZE,
+                    },
+                    Opener::Flow {
+                        replaces: None,
+                        answer: flow_tx,
+                    },
+                ),
+            },
+        );
+        let key1 = mux_key(1);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([(key1, ended_terminal(flow_terminal, 0))]),
+            scope: whole(1),
+            since,
+        });
+        assert!(
+            flows_rx.try_recv().is_err(),
+            "in-flight make is not yet known during heard_listed"
+        );
+        layouts.heard_answer(Answer::Made {
+            call: flow_call,
+            terminal: flow_terminal,
+            made: Ok(MadeTerminal {
+                key: key1,
+                mux: Some(mux),
+                mcp_artifact: None,
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert_eq!(flow_rx.try_recv().unwrap(), Ok(flow_terminal.view()));
+        assert!(matches!(
+            flows_rx.try_recv(),
+            Ok(crate::flows::Command::TerminalExited {
+                view,
+                exit: lune_domain::flows::TerminalExit::Code(0),
+            }) if view == flow_terminal.view()
+        ));
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([(key1, ended_terminal(flow_terminal, 0))]),
+            scope: whole(1),
+            since,
+        });
+        assert!(
+            flows_rx.try_recv().is_err(),
+            "subsequent listing does not duplicate already-delivered flow exit"
+        );
+
+        let (adopted_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        layouts.awaiting.making.remove(&adopted_terminal);
+        let key2 = mux_key(2);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([
+                (key1, ended_terminal(flow_terminal, 0)),
+                (
+                    key2,
+                    listed(Is::Ended {
+                        exit: lune_domain::flows::TerminalExit::Code(1),
+                        statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+                    }),
+                ),
+            ]),
+            scope: whole(2),
+            since,
+        });
+        assert!(flows_rx.try_recv().is_err());
+        layouts.adopt(
+            BTreeMap::from([(adopted_terminal.view(), adopted_terminal)]),
+            Ok(ListedTags {
+                tags: vec![(tag(adopted_terminal.view()), key2)],
+                mux: Some(mux),
+            }),
+        );
+        assert!(matches!(
+            flows_rx.try_recv(),
+            Ok(crate::flows::Command::TerminalExited {
+                view,
+                exit: lune_domain::flows::TerminalExit::Code(1),
+            }) if view == adopted_terminal.view()
+        ));
+
+        let (tag_terminal, _rx) = open_shell_in_worktree(&mut layouts, worktree);
+        let key3 = mux_key(3);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([
+                (key1, ended_terminal(flow_terminal, 0)),
+                (key2, ended_terminal(adopted_terminal, 1)),
+                (key3, ended_terminal(tag_terminal, 2)),
+            ]),
+            scope: whole(3),
+            since,
+        });
+        assert!(flows_rx.try_recv().is_err());
+        layouts.awaiting.making.remove(&tag_terminal);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([
+                (key1, ended_terminal(flow_terminal, 0)),
+                (key2, ended_terminal(adopted_terminal, 1)),
+                (key3, ended_terminal(tag_terminal, 2)),
+            ]),
+            scope: whole(3),
+            since,
+        });
+        assert!(matches!(
+            flows_rx.try_recv(),
+            Ok(crate::flows::Command::TerminalExited {
+                view,
+                exit: lune_domain::flows::TerminalExit::Code(2),
+            }) if view == tag_terminal.view()
+        ));
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([
+                (key1, ended_terminal(flow_terminal, 0)),
+                (key2, ended_terminal(adopted_terminal, 1)),
+                (key3, ended_terminal(tag_terminal, 2)),
+            ]),
+            scope: whole(3),
+            since,
+        });
+        assert!(flows_rx.try_recv().is_err());
     }
 }
