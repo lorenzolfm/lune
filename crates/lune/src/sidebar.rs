@@ -110,7 +110,7 @@ use crate::mutes::Within;
 use crate::news::{Dwell, Forgot, News};
 use crate::notices::{Fading, Level, NOTHING_TO_DISMISS, Notices, Standing};
 use crate::peers::Goes;
-use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
+use crate::picker::{Here, Holds, Housed, Listing, MachineReach, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
 use crate::prune;
 use crate::pull::{
@@ -2139,6 +2139,14 @@ impl Away {
             Away::Reaching => ("reaching…", None),
             Away::Here => ("this machine", None),
             Away::Unreached { since, word, .. } => (word, *since),
+        }
+    }
+
+    fn to_machine_reach(&self) -> MachineReach {
+        match self {
+            Away::Reaching => MachineReach::Reaching,
+            Away::Here => MachineReach::Here,
+            Away::Unreached { word, .. } => MachineReach::Unreached(word),
         }
     }
 }
@@ -5423,6 +5431,10 @@ impl Sidebar {
         self.edit(|state| state.set_project_filter(Some((on, project)), wall));
     }
 
+    pub fn focus_machine(&mut self, machine: Machine, wall: SystemTime) {
+        self.edit(|state| state.focus_machine(machine, wall));
+    }
+
     pub fn toggle_project_filter(&mut self, wall: SystemTime) -> FilterToggled {
         self.edit(|state| state.toggle_project_filter(wall))
     }
@@ -7385,10 +7397,12 @@ impl SidebarState {
                 holds,
             });
         }
-        let away = seen.err().map(|away| away.said().0);
+        let reach = seen
+            .err()
+            .map_or(MachineReach::Reachable, Away::to_machine_reach);
         Shelved {
             on: machine.clone(),
-            away,
+            reach,
             projects,
         }
     }
@@ -8305,6 +8319,21 @@ impl SidebarState {
         self.project_filter = filter;
         self.refresh_reviews();
         self.rebuild(wall);
+    }
+
+    fn focus_machine(&mut self, machine: Machine, wall: SystemTime) {
+        let _ = self.close_flash();
+        let _ = self.unselect();
+        self.close_search(wall);
+        self.unpend();
+        self.show_section(Showing::Work, wall);
+        if self.project_filter.is_some() {
+            self.set_project_filter(None, wall);
+        }
+        let target = Spot::Machine(machine);
+        if self.row_of(&target).is_some() {
+            self.light(target);
+        }
     }
 
     fn toggle_project_filter(&mut self, wall: SystemTime) -> FilterToggled {
@@ -28919,20 +28948,24 @@ mod tests {
                 .map(|housed| housed.project.listed().name());
             (
                 shelved.on.clone(),
-                shelved.away,
+                shelved.reach,
                 projects.map(ToString::to_string).collect(),
             )
         });
         let main = || vec!["main".to_owned()];
         let far = |at: &str| Machine::Remote(at.parse().unwrap());
-        let shelves: Vec<(Machine, Option<&str>, Vec<String>)> = each.collect();
+        let shelves: Vec<(Machine, MachineReach, Vec<String>)> = each.collect();
         assert_eq!(
             shelves,
             [
-                (Machine::Local, None, main()),
-                (Machine::Remote(nixos()), None, main()),
-                (far("me@vps"), Some("unreachable"), Vec::new()),
-                (far("pi"), Some("reaching…"), Vec::new()),
+                (Machine::Local, MachineReach::Reachable, main()),
+                (Machine::Remote(nixos()), MachineReach::Reachable, main()),
+                (
+                    far("me@vps"),
+                    MachineReach::Unreached("unreachable"),
+                    Vec::new()
+                ),
+                (far("pi"), MachineReach::Reaching, Vec::new()),
             ]
         );
         sidebar.light(Spot::Machine(Machine::Remote(nixos())));
@@ -37197,5 +37230,69 @@ mod tests {
         let empty_ctx = empty.row_context();
         assert!(!empty_ctx.fits(Action::InboxResolveNeed));
         assert!(empty_ctx.fits(Action::InboxRefresh));
+    }
+
+    #[test]
+    fn focus_machine_switches_to_work_clears_project_filter_and_highlights_machine_header() {
+        let mut sidebar = fresh();
+        let dest: Destination = "dev@box".parse().unwrap();
+        let remote_machine = Machine::Remote(dest.clone());
+        let mut host = Host {
+            projects: Some(projects_of(vec![session(
+                "lune",
+                1,
+                vec![view(1, 0, "/home/you/lune", "zsh")],
+            )])),
+            ..Host::default()
+        };
+        host.remotes.push(remote(
+            "dev@box",
+            up(
+                vec![session("api", 2, vec![view(2, 0, "/srv/api", "zsh")])],
+                Vec::new(),
+            ),
+        ));
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.filter_project(Machine::Local, ProjectId::of(1).unwrap(), test_wall());
+        sidebar.show_section(Showing::Reviews, test_wall());
+        assert_eq!(sidebar.showing(), Showing::Reviews);
+
+        sidebar.focus_machine(remote_machine.clone(), test_wall());
+        assert_eq!(sidebar.showing(), Showing::Work);
+        assert_eq!(sidebar.on_header(), Some(remote_machine));
+    }
+
+    #[test]
+    fn focus_machine_closes_work_search_and_highlights_hidden_machine() {
+        let mut sidebar = fresh();
+        let dest: Destination = "dev@box".parse().unwrap();
+        let remote_machine = Machine::Remote(dest);
+        let mut host = Host {
+            projects: Some(projects_of(vec![session(
+                "lune",
+                1,
+                vec![view(1, 0, "/home/you/lune", "zsh")],
+            )])),
+            ..Host::default()
+        };
+        host.remotes.push(remote(
+            "dev@box",
+            up(
+                vec![session("api", 2, vec![view(2, 0, "/srv/api", "zsh")])],
+                Vec::new(),
+            ),
+        ));
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.edit(|state| state.open_search(test_wall()));
+        let _ = pressed(&mut sidebar, KeyCode::Char('l'));
+        let _ = pressed(&mut sidebar, KeyCode::Char('u'));
+        let _ = pressed(&mut sidebar, KeyCode::Char('n'));
+        assert_eq!(sidebar.holding(), Holding::Search);
+
+        sidebar.focus_machine(remote_machine.clone(), test_wall());
+        assert_ne!(sidebar.holding(), Holding::Search);
+        assert_eq!(sidebar.on_header(), Some(remote_machine));
     }
 }
