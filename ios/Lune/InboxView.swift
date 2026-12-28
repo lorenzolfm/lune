@@ -8,19 +8,25 @@ struct InboxView: View {
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
     @State private var triageTriggers: UInt64 = 0
-    @State private var dismissedWarnings: Set<LaunchWarningID> = []
+    @State private var warningDismissals = LaunchWarningDismissals()
 
     var body: some View {
         InboxList(
             model: model,
             only: shown(in: model),
-            dismissedWarnings: dismissedWarnings,
+            warningDismissals: warningDismissals,
             clearFilter: { only = nil },
-            onDismissWarning: { dismissedWarnings.insert($0) },
+            onDismissWarning: { warningDismissals.dismiss($0) },
             failed: $failed,
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
+        .onChange(of: model.launchWarnings) { _, _ in
+            warningDismissals.reconcile(model: model)
+        }
+        .onChange(of: model.machines.map(MachineReach.init)) { _, _ in
+            warningDismissals.reconcile(model: model)
+        }
         .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
         .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
@@ -101,6 +107,39 @@ extension LaunchWarning {
     }
 }
 
+struct LaunchWarningDismissals: Equatable {
+    private(set) var dismissed: Set<LaunchWarningID> = []
+
+    mutating func dismiss(_ id: LaunchWarningID) {
+        dismissed.insert(id)
+    }
+
+    func visible(in warnings: [LaunchWarning], machineFilter: String?) -> [LaunchWarning] {
+        warnings.filter { warning in
+            (machineFilter == nil || warning.machine == machineFilter)
+                && !dismissed.contains(warning.identity)
+        }
+    }
+
+    mutating func reconcile(model: Model) {
+        guard !dismissed.isEmpty else { return }
+        let active = Set(model.launchWarnings.map(\.identity))
+        let machinesByName = Dictionary(
+            model.machines.map { ($0.name, $0.reached.isReached) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        dismissed = dismissed.filter { id in
+            if active.contains(id) {
+                return true
+            }
+            guard let isReached = machinesByName[id.machine] else {
+                return false
+            }
+            return !isReached
+        }
+    }
+}
+
 private struct NeedID: Hashable {
     let machine: String
     let id: UInt32
@@ -113,7 +152,7 @@ extension Need {
 private struct InboxList: View {
     let model: Model
     let only: String?
-    let dismissedWarnings: Set<LaunchWarningID>
+    let warningDismissals: LaunchWarningDismissals
     let clearFilter: () -> Void
     let onDismissWarning: (LaunchWarningID) -> Void
     @Binding var failed: ActionFailure?
@@ -124,9 +163,7 @@ private struct InboxList: View {
     var body: some View {
         let shownMachines = model.machines.filter { shows($0.name) }
         let away = shownMachines.filter { !$0.reached.isReached }
-        let warnings = model.launchWarnings.filter {
-            shows($0.machine) && !dismissedWarnings.contains($0.identity)
-        }
+        let warnings = warningDismissals.visible(in: model.launchWarnings, machineFilter: only)
         let needs = model.needs.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
@@ -258,10 +295,11 @@ private struct LaunchWarningRow: View {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Palette.mute)
-                    .accessibilityLabel("Dismiss launch warning")
+                    .accessibilityHidden(true)
                     .touchTarget()
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss launch warning: \(warning.text)")
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button("Dismiss", systemImage: "xmark", action: onDismiss)

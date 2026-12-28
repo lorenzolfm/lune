@@ -782,6 +782,8 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             let holders = worktrees::holders(path)?;
             let at = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
             let folder = PathBuf::from(at.as_str());
+            let agent_baseline =
+                matches!(starts, Starts::Agent { .. }).then(|| baseline_launch_warning(path));
             let landed = match starts {
                 Starts::Ship(_) => worktrees::join_ship(path, &at, branch.as_str())?,
                 Starts::Shell | Starts::Agent { .. } => {
@@ -790,10 +792,22 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             };
             let worktree = landed.worktree();
             let left = match (starts, landed) {
-                (Starts::Shell, _) | (Starts::Agent { .. }, Landed::Made(_)) => Left::Done,
-                (Starts::Agent { .. }, Landed::Found(_)) => {
-                    open_agent_tab(path, worktree, opens, &folder)
+                (Starts::Shell, _) => Left::Done,
+                (Starts::Agent { .. }, Landed::Made(_)) => {
+                    if let Some(baseline) = &agent_baseline {
+                        report_new_launch_warnings(path, baseline);
+                    }
+                    Left::Done
                 }
+                (Starts::Agent { .. }, Landed::Found(_)) => open_agent_tab_with_baseline(
+                    path,
+                    worktree,
+                    opens,
+                    &folder,
+                    agent_baseline
+                        .as_ref()
+                        .unwrap_or(&flow::LaunchWarningBaseline::Unavailable),
+                ),
                 (Starts::Ship(options), _) => {
                     start_ship_flow(path, worktree, options, None, &folder)
                 }
@@ -812,36 +826,66 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
     }
 }
 
-fn snapshot_launch_warnings(path: &Path) -> Option<Vec<luned::api::LaunchWarning>> {
+enum LaunchWarningProbe {
+    NotRunning,
+    Unavailable,
+    Warnings(Vec<luned::api::LaunchWarning>),
+}
+
+fn probe_launch_warnings(path: &Path) -> LaunchWarningProbe {
     luned::tasks::shared().block_on(async {
         let daemon =
-            tokio::time::timeout(flow::LAUNCH_WARNING_ANSWER.waits(), daemon::running(path))
+            match tokio::time::timeout(flow::LAUNCH_WARNING_ANSWER.waits(), daemon::running(path))
                 .await
-                .ok()?
-                .ok()?;
-        daemon
+            {
+                Ok(Ok(daemon)) => daemon,
+                Ok(Err(daemon::Unreached::NoneRuns(_))) => return LaunchWarningProbe::NotRunning,
+                Ok(Err(daemon::Unreached::Failed(_))) | Err(_) => {
+                    return LaunchWarningProbe::Unavailable;
+                }
+            };
+        match daemon
             .snapshot(flow::LAUNCH_WARNING_ANSWER, luned::LocalWatch::Client)
             .await
-            .ok()
-            .map(|host| host.into_host().launch_warnings)
+        {
+            Ok(host) => LaunchWarningProbe::Warnings(host.into_host().launch_warnings),
+            Err(_) => LaunchWarningProbe::Unavailable,
+        }
     })
 }
 
-fn baseline_launch_warning(path: &Path) -> Option<(u32, u64)> {
-    snapshot_launch_warnings(path)
-        .as_deref()
-        .and_then(flow::baseline_launch_warning)
+fn baseline_launch_warning(path: &Path) -> flow::LaunchWarningBaseline {
+    match probe_launch_warnings(path) {
+        LaunchWarningProbe::NotRunning => flow::LaunchWarningBaseline::empty(),
+        LaunchWarningProbe::Unavailable => flow::LaunchWarningBaseline::Unavailable,
+        LaunchWarningProbe::Warnings(warnings) => {
+            flow::LaunchWarningBaseline::from_snapshot(&warnings)
+        }
+    }
 }
 
-fn report_new_launch_warnings(path: &Path, baseline: Option<(u32, u64)>) {
-    if let Some(warnings) = snapshot_launch_warnings(path) {
-        let fresh = flow::new_launch_warnings(baseline, &warnings);
+fn report_new_launch_warnings(path: &Path, baseline: &flow::LaunchWarningBaseline) {
+    if !baseline.is_observed() {
+        return;
+    }
+    if let LaunchWarningProbe::Warnings(warnings) = probe_launch_warnings(path) {
+        let fresh = baseline.fresh(&warnings);
         flow::print_launch_warnings(&fresh);
     }
 }
 
 fn open_agent_tab(path: &Path, worktree: WorktreeId, opens: Opens, folder: &Path) -> Left {
     let baseline = baseline_launch_warning(path);
+    open_agent_tab_with_baseline(path, worktree, opens, folder, &baseline)
+}
+
+fn open_agent_tab_with_baseline(
+    path: &Path,
+    worktree: WorktreeId,
+    opens: Opens,
+    folder: &Path,
+    baseline: &flow::LaunchWarningBaseline,
+) -> Left {
     match worktrees::opened(path, worktree, opens, Opening::Tab) {
         Ok(()) => {
             report_new_launch_warnings(path, baseline);
@@ -872,7 +916,7 @@ fn start_ship_flow(
         &options.terms,
     ) {
         Ok(Some(_)) => {
-            report_new_launch_warnings(path, baseline);
+            report_new_launch_warnings(path, &baseline);
             Left::Done
         }
         Ok(None) => no_flow(
@@ -945,6 +989,8 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         )
         | (ResolvedLink::OpenIssue { .. }, Some(_)) => Opens::Shell,
     };
+    let issue_baseline = (matches!(resolved, ResolvedLink::OpenIssue { .. }) && off.is_none())
+        .then(|| baseline_launch_warning(path));
     let landed = if matches!(resolved, ResolvedLink::Ship { .. }) && off.is_none() {
         worktrees::join_ship(path, &ready.folder, &tab)?
     } else {
@@ -975,6 +1021,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                 ))
             } else {
                 let pr = link.pull_page();
+                let baseline = baseline_launch_warning(path);
                 match flow::start_review_on(
                     path,
                     worktree,
@@ -983,7 +1030,10 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                     ready.head_sha.as_ref(),
                     skills.as_ref(),
                 ) {
-                    Ok(_) => Left::Done,
+                    Ok(_) => {
+                        report_new_launch_warnings(path, &baseline);
+                        Left::Done
+                    }
                     Err(why) => Left::Unfinished(format!("no review started on {tab}: {why}")),
                 }
             }
@@ -993,14 +1043,25 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
             (Landed::Made(_), Some(off)) => Left::Noted(format!("{} is {off}", folder.display())),
         },
         ResolvedLink::OpenIssue { link, .. } => match (landed, off) {
-            (Landed::Found(_), Some(_)) | (Landed::Made(_), None) => Left::Done,
+            (Landed::Found(_), Some(_)) => Left::Done,
+            (Landed::Made(_), None) => {
+                if let Some(baseline) = &issue_baseline {
+                    report_new_launch_warnings(path, baseline);
+                }
+                Left::Done
+            }
             (Landed::Made(_), Some(off)) => Left::Noted(format!(
                 "{} is {off}, so no agent starts there",
                 folder.display()
             )),
             (Landed::Found(_), None) => {
                 match worktrees::opened(path, worktree, agent, Opening::IfEmpty) {
-                    Ok(()) => Left::Done,
+                    Ok(()) => {
+                        if let Some(baseline) = &issue_baseline {
+                            report_new_launch_warnings(path, baseline);
+                        }
+                        Left::Done
+                    }
                     Err(why) => {
                         Left::Unfinished(format!("no agent started on {}: {why}", link.tab()))
                     }
@@ -1434,9 +1495,16 @@ mod tests {
     #[test]
     fn launch_warning_snapshot_is_best_effort_when_daemon_is_absent() {
         let missing = tempfile::tempdir().expect("tempdir");
-        let baseline = baseline_launch_warning(missing.path());
-        assert_eq!(baseline, None);
-        report_new_launch_warnings(missing.path(), baseline);
+        let absent = missing.path().join("absent");
+        let empty = baseline_launch_warning(&absent);
+        assert_eq!(empty, flow::LaunchWarningBaseline::empty());
+        report_new_launch_warnings(&absent, &empty);
+
+        let not_a_dir = missing.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"").expect("file");
+        let unavailable = baseline_launch_warning(&not_a_dir);
+        assert_eq!(unavailable, flow::LaunchWarningBaseline::Unavailable);
+        report_new_launch_warnings(&not_a_dir, &unavailable);
     }
 
     #[test]
@@ -1446,19 +1514,20 @@ mod tests {
             number,
             text: text.to_owned(),
         };
-        let baseline = flow::baseline_launch_warning(&[warning(12, 4, "earlier")]);
-        assert_eq!(baseline, Some((12, 4)));
-        let fresh = flow::new_launch_warnings(
-            baseline,
-            &[
+        let baseline = flow::LaunchWarningBaseline::from_snapshot(&[warning(12, 4, "earlier")]);
+        assert!(baseline.is_observed());
+        let fresh: Vec<String> = baseline
+            .fresh(&[
                 warning(12, 4, "earlier"),
                 warning(0, 5, "zero pid"),
                 warning(12, 0, "zero number"),
                 warning(12, 5, "   "),
                 warning(12, 6, "mcp setup failed"),
                 warning(12, 6, "mcp setup failed again"),
-            ],
-        );
+            ])
+            .into_iter()
+            .map(lune_protocol::launch_warnings::ValidLaunchWarning::into_text)
+            .collect();
         assert_eq!(fresh, vec!["mcp setup failed"]);
     }
 }

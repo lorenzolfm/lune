@@ -9,6 +9,7 @@ use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::{ParsedPullRequests, PullPage};
+use lune_protocol::launch_warnings;
 use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
 use lune_protocol::project_colour;
@@ -170,6 +171,7 @@ pub struct LaunchWarning {
 
 impl LaunchWarning {
     pub(crate) fn on_machine(&self, machine: &str) -> LaunchWarning {
+        assert!(!machine.is_empty(), "a machine has a name");
         LaunchWarning {
             machine: machine.to_owned(),
             ..self.clone()
@@ -1007,23 +1009,17 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
 }
 
 fn launch_warnings_of(machine: &str, warnings: &[api::LaunchWarning]) -> Vec<LaunchWarning> {
-    let mut seen = HashSet::with_capacity(warnings.len());
-    let mut kept = Vec::with_capacity(warnings.len());
-    for warning in warnings {
-        let text = warning.text.trim();
-        if warning.pid == 0 || warning.number == 0 || text.is_empty() {
-            continue;
-        }
-        if !seen.insert((warning.pid, warning.number)) {
-            continue;
-        }
-        kept.push(LaunchWarning {
+    assert!(!machine.is_empty(), "a machine has a name");
+    let kept: Vec<LaunchWarning> = launch_warnings::parse_all(warnings)
+        .into_iter()
+        .map(|warning| LaunchWarning {
             machine: machine.to_owned(),
-            pid: warning.pid,
-            number: warning.number,
-            text: text.to_owned(),
-        });
-    }
+            pid: warning.key().pid().get(),
+            number: warning.key().number().get(),
+            text: warning.into_text(),
+        })
+        .collect();
+    assert!(kept.len() <= launch_warnings::MAX);
     kept
 }
 
@@ -5223,13 +5219,14 @@ mod tests {
                 warning(42, 1, "   "),
                 warning(42, 2, "  local mcp failed  "),
                 warning(42, 2, "duplicate local"),
+                warning(42, 3, &"x".repeat(launch_warnings::TEXT_BYTES_MAX + 1)),
             ],
             remotes: vec![api::Remote {
                 destination: "lorenzo@mac".to_owned(),
                 reached: Some(remote::Reached::Host(remote::Host {
                     launch_warnings: vec![
                         warning(0, 5, "bad remote"),
-                        warning(99, 1, "remote mcp failed"),
+                        warning(99, 1, "remote mcp \x1b[31mfailed\u{202e}"),
                         warning(99, 1, "duplicate remote"),
                     ],
                     ..remote::Host::default()
@@ -5251,9 +5248,21 @@ mod tests {
                     machine: "lorenzo@mac".to_owned(),
                     pid: 99,
                     number: 1,
-                    text: "remote mcp failed".to_owned(),
+                    text: "remote mcp \\x1b[31mfailed\\u{202e}".to_owned(),
                 },
             ]
         );
+
+        let flood: Vec<api::LaunchWarning> = (1..=u64::try_from(launch_warnings::MAX + 8).unwrap())
+            .map(|n| warning(55, n, &format!("warning {n}")))
+            .collect();
+        let flooded = told(
+            "nixos",
+            &api::Host {
+                launch_warnings: flood,
+                ..api::Host::default()
+            },
+        );
+        assert_eq!(flooded.launch_warnings.len(), launch_warnings::MAX);
     }
 }
