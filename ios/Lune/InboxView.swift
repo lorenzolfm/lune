@@ -1,21 +1,84 @@
 import LunePhone
 import SwiftUI
 
+struct InboxMachineFilter: Equatable {
+    private(set) var selection: String?
+
+    init() {}
+
+    static func canFilter(availableMachines: [String]) -> Bool {
+        var first: String?
+        for machine in availableMachines where !machine.isEmpty {
+            if let seen = first {
+                if seen != machine {
+                    return true
+                }
+            } else {
+                first = machine
+            }
+        }
+        return false
+    }
+
+    static func reconciled(selection: String?, availableMachines: [String]) -> String? {
+        guard canFilter(availableMachines: availableMachines),
+            let selection,
+            !selection.isEmpty,
+            availableMachines.contains(selection)
+        else {
+            return nil
+        }
+        return selection
+    }
+
+    func shown(in availableMachines: [String]) -> String? {
+        Self.reconciled(selection: selection, availableMachines: availableMachines)
+    }
+
+    mutating func reconcile(availableMachines: [String]) {
+        let updated = shown(in: availableMachines)
+        if selection != updated {
+            selection = updated
+        }
+    }
+
+    @discardableResult
+    mutating func select(_ next: String?, availableMachines: [String]) -> Bool {
+        let before = shown(in: availableMachines)
+        selection = before
+        guard let next else {
+            selection = nil
+            return before != nil
+        }
+        guard let validated = Self.reconciled(selection: next, availableMachines: availableMachines)
+        else {
+            return false
+        }
+        selection = validated
+        return validated != before
+    }
+}
+
 struct InboxView: View {
     let model: Model
     @State private var openedTerminal: InboxTerminalDestination?
-    @State private var only: String?
+    @State private var machineFilter = InboxMachineFilter()
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
-    @State private var triageTriggers: UInt64 = 0
+    @State private var sensory = SensoryCue()
     @State private var warningDismissals = LaunchWarningDismissals()
 
+    private var availableMachineNames: [String] {
+        model.machines.map(\.name)
+    }
+
     var body: some View {
+        let names = availableMachineNames
         InboxList(
             model: model,
-            only: shown(in: model),
+            only: machineFilter.shown(in: names),
             warningDismissals: warningDismissals,
-            clearFilter: { only = nil },
+            clearFilter: { updateFilter(nil) },
             onDismissWarning: { warningDismissals.dismiss($0) },
             failed: $failed,
             onOpenTerminal: openTerminal,
@@ -30,56 +93,73 @@ struct InboxView: View {
         .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
         .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
-            if model.machines.count > 1 {
-                let machine = shown(in: model)
-                let reaches = model.machines.map(MachineReach.init)
-                let selectedReach = machine.flatMap { name in
-                    reaches.first { $0.name == name }
-                }
-                Menu {
-                    Picker("Machine", selection: $only) {
-                        Text("Every machine").tag(String?.none)
-                        ForEach(reaches, id: \.name) { reach in
-                            Label(reach.pickerTitle, systemImage: reach.reached.pickerSymbol)
-                                .tag(String?.some(reach.name))
-                        }
-                    }
-                } label: {
-                    Label(
-                        "Machine shown",
-                        systemImage: machine == nil
-                            ? "line.3.horizontal.decrease.circle"
-                            : "line.3.horizontal.decrease.circle.fill")
-                }
-                .accessibilityValue(
-                    selectedReach.map {
-                        Text(
-                            verbatim: MachineReachability.selectorAccessibilityValue(
-                                host: $0.name, away: $0.away?.status))
-                    } ?? Text("Every machine")
-                )
+            if InboxMachineFilter.canFilter(availableMachines: names) {
+                machineFilterMenu
             }
         }
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
         .actionFailureAlert($failed)
-        .sensoryFeedback(.impact(weight: .light), trigger: triageTriggers)
+        .onChange(of: names) { _, updatedNames in
+            machineFilter.reconcile(availableMachines: updatedNames)
+        }
+        .sensoryCue(sensory)
     }
 
-    private func shown(in model: Model) -> String? {
-        model.machines.contains { $0.name == only } ? only : nil
+    private var machineFilterMenu: some View {
+        let reaches = model.machines.map(MachineReach.init)
+        let machine = machineFilter.shown(in: reaches.map(\.name))
+        let selectedReach = machine.flatMap { name in
+            reaches.first { $0.name == name }
+        }
+        assert((machine == nil) == (selectedReach == nil))
+        return Menu {
+            Picker("Machine", selection: filterSelection) {
+                Text("Every machine").tag(String?.none)
+                ForEach(reaches, id: \.name) { reach in
+                    Label(reach.pickerTitle, systemImage: reach.reached.pickerSymbol)
+                        .tag(String?.some(reach.name))
+                }
+            }
+        } label: {
+            Label(
+                "Machine shown",
+                systemImage: selectedReach == nil
+                    ? "line.3.horizontal.decrease.circle"
+                    : "line.3.horizontal.decrease.circle.fill")
+        }
+        .accessibilityValue(
+            selectedReach.map {
+                Text(
+                    verbatim: MachineReachability.selectorAccessibilityValue(
+                        host: $0.name, away: $0.away?.status))
+            } ?? Text("Every machine")
+        )
+    }
+
+    private var filterSelection: Binding<String?> {
+        Binding(
+            get: { machineFilter.shown(in: availableMachineNames) },
+            set: { updateFilter($0) }
+        )
+    }
+
+    private func updateFilter(_ next: String?) {
+        if machineFilter.select(next, availableMachines: availableMachineNames) {
+            sensory.fire(.selection)
+        }
     }
 
     private func openTerminal(_ destination: InboxTerminalDestination) {
         guard openedTerminal == nil else { return }
-        triageTriggers &+= 1
+        sensory.fire(.impact(weight: .light))
         openedTerminal = destination
     }
 
     private func openAsk(_ place: AskPlace) {
         guard asking == nil else { return }
-        triageTriggers &+= 1
+        sensory.fire(.impact(weight: .light))
         asking = place
     }
 }
