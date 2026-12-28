@@ -118,6 +118,17 @@ enum BriefStatus: Equatable {
         loaded.map(BriefStatus.ready) ?? .empty
     }
 
+    func startingFetch(for machine: String?) -> BriefStatus {
+        switch self {
+        case .empty:
+            .loading(existing: nil, request: .fetch, machine: machine)
+        case .failed(let existing, _, _):
+            .loading(existing: existing, request: .fetch, machine: machine)
+        case .loading, .preparing, .ready:
+            self
+        }
+    }
+
     static func loaded(from brief: TalkBrief, existing: LoadedBrief?) -> BriefStatus {
         let fresh = LoadedBrief(brief)
         let retained = fresh ?? (existing?.session == brief.session ? existing : nil)

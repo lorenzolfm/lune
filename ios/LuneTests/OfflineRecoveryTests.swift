@@ -171,6 +171,40 @@ struct OfflineRecoveryTests {
         #expect(BriefStatus.empty.disconnected == .empty)
     }
 
+    @Test func startingABriefFetchEntersLoadingOnlyFromEmptyOrFailed() throws {
+        let brief = try #require(
+            LoadedBrief(
+                TalkBrief(
+                    session: "s1", briefedAt: nil, brief: "All quiet", preparing: false, error: nil)
+            ))
+
+        let fromEmpty = BriefStatus.empty.startingFetch(for: "mac")
+        #expect(fromEmpty == .loading(existing: nil, request: .fetch, machine: "mac"))
+        #expect(fromEmpty.disconnected == .empty)
+
+        let failedEmpty = BriefStatus.failed(existing: nil, message: "connection lost")
+        let fromFailedEmpty = failedEmpty.startingFetch(for: "mac")
+        #expect(fromFailedEmpty == .loading(existing: nil, request: .fetch, machine: "mac"))
+        #expect(fromFailedEmpty.disconnected == .empty)
+
+        let failedLoaded = BriefStatus.failed(
+            existing: brief, message: "timeout", retry: .retryFailed)
+        let fromFailedLoaded = failedLoaded.startingFetch(for: "mac")
+        #expect(fromFailedLoaded == .loading(existing: brief, request: .fetch, machine: "mac"))
+        #expect(fromFailedLoaded.disconnected == .ready(brief))
+
+        let stable: [BriefStatus] = [
+            .loading(existing: nil, request: .fetch, machine: "mac"),
+            .loading(existing: brief, request: .retryFailed, machine: "mac"),
+            .preparing(existing: nil),
+            .preparing(existing: brief),
+            .ready(brief),
+        ]
+        for status in stable {
+            #expect(status.startingFetch(for: "linux") == status)
+        }
+    }
+
     @Test func offlineHostBannerShowsRetryOnlyWhenUnreachedWithoutSwitch() {
         let unreached = AwayMachine(name: "mac", via: "hub", status: offlineAway)
         let reaching = AwayMachine(name: "mac", via: "hub", status: .reaching)

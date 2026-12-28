@@ -196,6 +196,9 @@ extension AskView {
         nextOutbox.typed = draft
         outbox = nextOutbox
         briefStatus = .empty
+        if case .active(let machine, _, _) = talkPollKey {
+            briefStatus = briefStatus.startingFetch(for: machine)
+        }
         conversation = nil
         turns = []
         assert(turns.isEmpty, "turns must be cleared on host change")
@@ -284,6 +287,7 @@ extension AskView {
             briefStatus = .preparing(existing: existing)
             await loadBrief(.retryFailed)
         } else {
+            briefStatus = briefStatus.startingFetch(for: target)
             await loadBrief()
         }
         for _ in 0..<briefPollAttemptsMax {
