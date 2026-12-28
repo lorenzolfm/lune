@@ -546,6 +546,8 @@ actions! {
     InboxSection,
     InboxResolveNeed,
     InboxRefresh,
+    InboxToggleActivity,
+    InboxCycleActivityFilter,
     ToggleMotion,
     TalkOpen,
     TalkNew,
@@ -1822,6 +1824,18 @@ impl Action {
                 'I',
                 "Refresh inbox",
                 &["feed", "reload", "sync", "ended"],
+            ),
+            Action::InboxToggleActivity => sub(
+                Domain::Layout,
+                'T',
+                "Toggle activity feed",
+                &["inbox", "timeline", "chronological", "journal"],
+            ),
+            Action::InboxCycleActivityFilter => sub(
+                Domain::Layout,
+                'C',
+                "Cycle activity filter",
+                &["inbox", "category", "agents", "flows", "prs", "reviews"],
             ),
             Action::ToggleMotion => sub(
                 Domain::Layout,

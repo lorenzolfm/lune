@@ -6006,9 +6006,8 @@ impl Runner {
                     ActionKind::ListInboxEnded,
                     |on, ended| Event::InboxEnded { on, ended },
                     move |luned, on| {
-                        let kinds = vec![crate::inbox::ENDED_KIND.to_owned()];
                         let response =
-                            Luned::at(luned, on, reach::ANSWER)?.journal(since, kinds)?;
+                            Luned::at(luned, on, reach::ANSWER)?.journal(since, Vec::new())?;
                         Ok(crate::inbox::ended_of_api(&response, wall))
                     },
                 );
@@ -42405,12 +42404,16 @@ diff --git a/src/lib.rs b/src/lib.rs
         let inbox_context = app.context();
         assert!(inbox_context.fits(crate::actions::Action::InboxResolveNeed));
         assert!(inbox_context.fits(crate::actions::Action::InboxRefresh));
+        assert!(inbox_context.fits(crate::actions::Action::InboxToggleActivity));
+        assert!(!inbox_context.fits(crate::actions::Action::InboxCycleActivityFilter));
 
         app.follow(Asked::Log(LogCommand::Open), now);
         assert!(matches!(app.holder(), Holder::Log(Beneath::Sidebar)));
         let log_context = app.context();
         assert!(!log_context.fits(crate::actions::Action::InboxResolveNeed));
         assert!(!log_context.fits(crate::actions::Action::InboxRefresh));
+        assert!(!log_context.fits(crate::actions::Action::InboxToggleActivity));
+        assert!(!log_context.fits(crate::actions::Action::InboxCycleActivityFilter));
 
         app.follow(Asked::Log(LogCommand::Close), now);
         let worktree = WorktreeId::of(100).unwrap();
@@ -42419,6 +42422,8 @@ diff --git a/src/lib.rs b/src/lib.rs
         let diff_context = app.context();
         assert!(!diff_context.fits(crate::actions::Action::InboxResolveNeed));
         assert!(!diff_context.fits(crate::actions::Action::InboxRefresh));
+        assert!(!diff_context.fits(crate::actions::Action::InboxToggleActivity));
+        assert!(!diff_context.fits(crate::actions::Action::InboxCycleActivityFilter));
     }
 
     #[test]

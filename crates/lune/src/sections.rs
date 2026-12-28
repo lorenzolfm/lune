@@ -670,6 +670,11 @@ impl<E: Entry> Sheet<E> {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.at = None;
+        self.top = 0;
+    }
+
     pub fn set(&mut self, entries: Vec<E>) {
         assert!(entries.len() <= E::LIMIT, "a sheet lists a bounded count");
         let was = self.lit_index();

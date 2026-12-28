@@ -8,7 +8,9 @@ use std::time::SystemTime;
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
+use lune_protocol::github::{IssuePage, PullPage};
 use lune_protocol::v1 as api;
+use luned::journal::Kind;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -21,16 +23,246 @@ use crate::sections::{self, DETAIL_INDENT, DONE_FOR, DOT, ENTRIES_MAX, Entry, Pi
 use crate::sidebar::{self, Place};
 use crate::sweep::cells;
 
-pub const ENDED_KIND: &str = "agent_ended";
 pub const RESOLVE_NEED: char = 'x';
 pub const REFRESH: char = 'r';
+pub const TOGGLE_ACTIVITY: char = 't';
+pub const CYCLE_FILTER: char = 'c';
 pub const ENDED_MAX: usize = 256;
 
 const AGE_BUDGET: usize = 4;
+const MIN_ACTIVITY_PREVIEW_CELLS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownKind(String);
+
+impl UnknownKind {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let clean = sanitize_line(raw);
+        (!clean.is_empty()).then_some(Self(clean))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Known(Kind),
+    Unknown(UnknownKind),
+    Unspecified,
+}
+
+impl EventKind {
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let clean = sanitize_line(raw);
+        if clean.is_empty() {
+            return EventKind::Unspecified;
+        }
+        match clean.parse::<Kind>() {
+            Ok(kind) => EventKind::Known(kind),
+            Err(_) => EventKind::Unknown(UnknownKind(clean)),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_agent_ended(&self) -> bool {
+        matches!(self, EventKind::Known(Kind::AgentEnded))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            EventKind::Known(kind) => kind.name(),
+            EventKind::Unknown(kind) => kind.as_str(),
+            EventKind::Unspecified => "",
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            EventKind::Known(kind) => kind.name().replace('_', " "),
+            EventKind::Unknown(kind) => kind.as_str().replace('_', " "),
+            EventKind::Unspecified => "event".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InboxMode {
+    #[default]
+    Inbox,
+    Activity(ActivityFilter),
+}
+
+impl InboxMode {
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            InboxMode::Inbox => InboxMode::Activity(ActivityFilter::All),
+            InboxMode::Activity(_) => InboxMode::Inbox,
+        }
+    }
+
+    #[must_use]
+    pub const fn cycle_filter(self) -> Option<Self> {
+        match self {
+            InboxMode::Inbox => None,
+            InboxMode::Activity(filter) => Some(InboxMode::Activity(filter.next())),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    Agents,
+    Flows,
+    PullRequests,
+    Reviews,
+}
+
+impl ActivityFilter {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            ActivityFilter::All => ActivityFilter::Agents,
+            ActivityFilter::Agents => ActivityFilter::Flows,
+            ActivityFilter::Flows => ActivityFilter::PullRequests,
+            ActivityFilter::PullRequests => ActivityFilter::Reviews,
+            ActivityFilter::Reviews => ActivityFilter::All,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ActivityFilter::All => "All",
+            ActivityFilter::Agents => "Agents",
+            ActivityFilter::Flows => "Flows",
+            ActivityFilter::PullRequests => "PRs",
+            ActivityFilter::Reviews => "Reviews",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches(self, kind: &EventKind) -> bool {
+        match self {
+            ActivityFilter::All => true,
+            ActivityFilter::Agents => match kind {
+                EventKind::Known(known) => matches!(
+                    known,
+                    Kind::AgentWaiting
+                        | Kind::AgentStoppedWaiting
+                        | Kind::AgentEnded
+                        | Kind::OrchestratorNote
+                        | Kind::OrchestratorEnded
+                ),
+                EventKind::Unknown(_) | EventKind::Unspecified => false,
+            },
+            ActivityFilter::Flows => match kind {
+                EventKind::Known(known) => matches!(
+                    known,
+                    Kind::FlowStarted
+                        | Kind::FlowNotStarted
+                        | Kind::StepStarted
+                        | Kind::FlowPaused
+                        | Kind::FlowResumed
+                        | Kind::FlowRetried
+                        | Kind::FlowSwitched
+                        | Kind::FlowTakenOver
+                        | Kind::FlowAborted
+                        | Kind::FlowLanded
+                        | Kind::FlowDone
+                        | Kind::StepReported
+                        | Kind::AutomationCreated
+                        | Kind::AutomationUpdated
+                        | Kind::AutomationRemoved
+                        | Kind::AutomationRunStarted
+                        | Kind::AutomationRunFinished
+                ),
+                EventKind::Unknown(_) | EventKind::Unspecified => false,
+            },
+            ActivityFilter::PullRequests => match kind {
+                EventKind::Known(known) => matches!(
+                    known,
+                    Kind::PrOpened
+                        | Kind::ChecksFailing
+                        | Kind::ChecksPassing
+                        | Kind::PrMerged
+                        | Kind::PrClosed
+                        | Kind::IssueFiled
+                ),
+                EventKind::Unknown(_) | EventKind::Unspecified => false,
+            },
+            ActivityFilter::Reviews => match kind {
+                EventKind::Known(known) => matches!(known, Kind::ReviewPosted | Kind::AckPosted),
+                EventKind::Unknown(_) | EventKind::Unspecified => false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityBucket {
+    Agents,
+    Flows,
+    PullRequests,
+    Reviews,
+    Other,
+}
+
+impl ActivityBucket {
+    const fn of(kind: &EventKind) -> Self {
+        match kind {
+            EventKind::Known(known) => match known {
+                Kind::AgentWaiting
+                | Kind::AgentStoppedWaiting
+                | Kind::AgentEnded
+                | Kind::OrchestratorNote
+                | Kind::OrchestratorEnded => ActivityBucket::Agents,
+                Kind::FlowStarted
+                | Kind::FlowNotStarted
+                | Kind::StepStarted
+                | Kind::FlowPaused
+                | Kind::FlowResumed
+                | Kind::FlowRetried
+                | Kind::FlowSwitched
+                | Kind::FlowTakenOver
+                | Kind::FlowAborted
+                | Kind::FlowLanded
+                | Kind::FlowDone
+                | Kind::StepReported
+                | Kind::AutomationCreated
+                | Kind::AutomationUpdated
+                | Kind::AutomationRemoved
+                | Kind::AutomationRunStarted
+                | Kind::AutomationRunFinished => ActivityBucket::Flows,
+                Kind::PrOpened
+                | Kind::ChecksFailing
+                | Kind::ChecksPassing
+                | Kind::PrMerged
+                | Kind::PrClosed
+                | Kind::IssueFiled => ActivityBucket::PullRequests,
+                Kind::ReviewPosted | Kind::AckPosted => ActivityBucket::Reviews,
+                Kind::NeedsYou | Kind::NeedsYouDone | Kind::RestartResumed | Kind::TalkQueue => {
+                    ActivityBucket::Other
+                }
+            },
+            EventKind::Unknown(_) | EventKind::Unspecified => ActivityBucket::Other,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndedEvent {
     pub at: SystemTime,
+    pub kind: EventKind,
     pub project: Option<String>,
     pub worktree: Option<String>,
     pub agent: Option<String>,
@@ -40,10 +272,9 @@ pub struct EndedEvent {
 #[must_use]
 pub fn ended_of_api(response: &api::JournalResponse, wall: SystemTime) -> Vec<EndedEvent> {
     let cutoff = wall.checked_sub(DONE_FOR);
-    let mut ended: Vec<EndedEvent> = response
+    let mut parsed: Vec<EndedEvent> = response
         .events
         .iter()
-        .filter(|event| event.kind == ENDED_KIND)
         .filter_map(|event| {
             let at = event.at.and_then(|at| SystemTime::try_from(at).ok())?;
             if let Some(cutoff) = cutoff
@@ -51,48 +282,123 @@ pub fn ended_of_api(response: &api::JournalResponse, wall: SystemTime) -> Vec<En
             {
                 return None;
             }
-            let preview = ended_preview(event);
+            let kind = EventKind::parse(&event.kind);
+            let preview = event_preview(&kind, event);
             Some(EndedEvent {
                 at,
-                project: event
-                    .project
-                    .as_deref()
-                    .map(sanitize_line)
-                    .filter(|s| !s.is_empty()),
-                worktree: event
-                    .worktree
-                    .as_deref()
-                    .map(sanitize_line)
-                    .filter(|s| !s.is_empty()),
-                agent: event
-                    .agent
-                    .as_deref()
-                    .map(sanitize_line)
-                    .filter(|s| !s.is_empty()),
+                kind,
+                project: clean_opt(event.project.as_deref()),
+                worktree: clean_opt(event.worktree.as_deref()),
+                agent: clean_opt(event.agent.as_deref()),
                 preview,
             })
         })
         .collect();
-    ended.sort_by_key(|event| Reverse(event.at));
-    ended.truncate(ENDED_MAX);
-    ended
+    parsed.sort_by_key(|event| Reverse(event.at));
+
+    let mut kept = Vec::with_capacity(parsed.len().min(ENTRIES_MAX));
+    let mut all_kept = 0usize;
+    let mut ended_kept = 0usize;
+    let mut agents_kept = 0usize;
+    let mut flows_kept = 0usize;
+    let mut prs_kept = 0usize;
+    let mut reviews_kept = 0usize;
+    for event in parsed {
+        let bucket = ActivityBucket::of(&event.kind);
+        let bucket_needs_more = match bucket {
+            ActivityBucket::Agents => agents_kept < ENDED_MAX,
+            ActivityBucket::Flows => flows_kept < ENDED_MAX,
+            ActivityBucket::PullRequests => prs_kept < ENDED_MAX,
+            ActivityBucket::Reviews => reviews_kept < ENDED_MAX,
+            ActivityBucket::Other => false,
+        };
+        let ended_needs_more = event.kind.is_agent_ended() && ended_kept < ENDED_MAX;
+        let all_needs_more = all_kept < ENTRIES_MAX;
+        if !all_needs_more && !bucket_needs_more && !ended_needs_more {
+            continue;
+        }
+        if all_needs_more {
+            all_kept += 1;
+        }
+        if event.kind.is_agent_ended() {
+            ended_kept = ended_kept.saturating_add(1);
+        }
+        match bucket {
+            ActivityBucket::Agents => agents_kept = agents_kept.saturating_add(1),
+            ActivityBucket::Flows => flows_kept = flows_kept.saturating_add(1),
+            ActivityBucket::PullRequests => prs_kept = prs_kept.saturating_add(1),
+            ActivityBucket::Reviews => reviews_kept = reviews_kept.saturating_add(1),
+            ActivityBucket::Other => {}
+        }
+        kept.push(event);
+    }
+    assert!(
+        kept.len() <= ENTRIES_MAX + 5 * ENDED_MAX,
+        "retained journal events stay bounded"
+    );
+    kept
 }
 
-fn ended_preview(event: &api::JournalEvent) -> String {
-    for text in [
-        event.detail.as_deref(),
-        event.reason.as_deref(),
-        event.title.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let clean = sanitize_line(text);
-        if !clean.is_empty() {
-            return clean;
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_line).filter(|s| !s.is_empty())
+}
+
+fn compact_pr(raw: &str) -> String {
+    PullPage::parse(raw).map_or_else(|_| raw.to_owned(), |page| page.number().to_string())
+}
+
+fn compact_issue(raw: &str) -> String {
+    IssuePage::parse(raw).map_or_else(|_| raw.to_owned(), |page| page.label())
+}
+
+fn event_preview(kind: &EventKind, event: &api::JournalEvent) -> String {
+    let flow = clean_opt(event.flow.as_deref());
+    let step = clean_opt(event.step.as_deref());
+    let pr = clean_opt(event.pr.as_deref()).map(|raw| compact_pr(&raw));
+    let issue = clean_opt(event.issue.as_deref()).map(|raw| compact_issue(&raw));
+    let title = clean_opt(event.title.as_deref());
+    let need = clean_opt(event.need.as_deref());
+    let reason = clean_opt(event.reason.as_deref());
+    let detail = clean_opt(event.detail.as_deref());
+    let action = clean_opt(event.action.as_deref());
+
+    let mut named = Vec::new();
+    for (prefix, field) in [
+        ("flow ", flow.as_deref()),
+        ("step ", step.as_deref()),
+        ("", pr.as_deref()),
+        ("", title.as_deref()),
+        ("", issue.as_deref()),
+        ("need ", need.as_deref()),
+    ] {
+        if let Some(field) = field {
+            named.push(format!("{prefix}{field}"));
         }
     }
-    "ended".to_owned()
+    let told = match (reason, detail) {
+        (Some(reason), Some(detail)) => Some(format!("{reason}: {detail}")),
+        (Some(told), None) | (None, Some(told)) => Some(told),
+        (None, None) => None,
+    };
+
+    let mut parts = Vec::new();
+    if !named.is_empty() {
+        parts.push(named.join(" "));
+    }
+    if let Some(told) = told {
+        parts.push(told);
+    }
+    if let Some(action) = action {
+        parts.push(format!("do: {action}"));
+    }
+    if !parts.is_empty() {
+        return parts.join(" — ");
+    }
+    if kind.is_agent_ended() {
+        "ended".to_owned()
+    } else {
+        kind.label()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -100,6 +406,7 @@ pub enum InboxGroup {
     NeedsYou,
     Waiting,
     Finished,
+    Activity,
 }
 
 impl InboxGroup {
@@ -109,6 +416,7 @@ impl InboxGroup {
             InboxGroup::NeedsYou => "Needs you",
             InboxGroup::Waiting => "Waiting",
             InboxGroup::Finished => "Finished",
+            InboxGroup::Activity => "Activity",
         }
     }
 }
@@ -146,6 +454,11 @@ pub enum InboxKey {
         at: SystemTime,
         ordinal: usize,
     },
+    Activity {
+        on: Machine,
+        at: SystemTime,
+        ordinal: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +487,13 @@ enum InboxKind {
     FinishedEnded {
         at: SystemTime,
         ordinal: usize,
+        worktree: Option<String>,
+        agent: Option<String>,
+    },
+    Activity {
+        at: SystemTime,
+        ordinal: usize,
+        kind: EventKind,
         worktree: Option<String>,
         agent: Option<String>,
     },
@@ -207,7 +527,8 @@ impl InboxEntry {
             }),
             InboxKind::Waiting { .. }
             | InboxKind::FinishedView { .. }
-            | InboxKind::FinishedEnded { .. } => None,
+            | InboxKind::FinishedEnded { .. }
+            | InboxKind::Activity { .. } => None,
         }
     }
 
@@ -229,6 +550,7 @@ impl InboxEntry {
             InboxKind::FinishedView { .. } | InboxKind::FinishedEnded { .. } => {
                 InboxGroup::Finished
             }
+            InboxKind::Activity { .. } => InboxGroup::Activity,
         }
     }
 
@@ -238,7 +560,7 @@ impl InboxEntry {
             InboxKind::Need { since, .. }
             | InboxKind::Waiting { since, .. }
             | InboxKind::FinishedView { since, .. } => since,
-            InboxKind::FinishedEnded { at, .. } => Some(at),
+            InboxKind::FinishedEnded { at, .. } | InboxKind::Activity { at, .. } => Some(at),
         }
     }
 
@@ -247,7 +569,8 @@ impl InboxEntry {
             InboxKind::Need { .. } => None,
             InboxKind::Waiting { worktree, .. }
             | InboxKind::FinishedView { worktree, .. }
-            | InboxKind::FinishedEnded { worktree, .. } => worktree.as_deref(),
+            | InboxKind::FinishedEnded { worktree, .. }
+            | InboxKind::Activity { worktree, .. } => worktree.as_deref(),
         }
     }
 
@@ -257,7 +580,19 @@ impl InboxEntry {
             InboxKind::Waiting { agent, .. } | InboxKind::FinishedView { agent, .. } => {
                 Some(agent.as_str())
             }
-            InboxKind::FinishedEnded { agent, .. } => agent.as_deref(),
+            InboxKind::FinishedEnded { agent, .. } | InboxKind::Activity { agent, .. } => {
+                agent.as_deref()
+            }
+        }
+    }
+
+    fn activity_kind(&self) -> Option<&EventKind> {
+        match &self.kind {
+            InboxKind::Activity { kind, .. } => Some(kind),
+            InboxKind::Need { .. }
+            | InboxKind::Waiting { .. }
+            | InboxKind::FinishedView { .. }
+            | InboxKind::FinishedEnded { .. } => None,
         }
     }
 
@@ -276,7 +611,7 @@ impl InboxEntry {
     }
 
     fn glyph(&self) -> Span<'static> {
-        match self.kind {
+        match &self.kind {
             InboxKind::Need { .. } => Span::styled(
                 format!("{} ", icons::INBOX),
                 Style::new()
@@ -304,6 +639,7 @@ impl InboxEntry {
                 format!("{} ", icons::INBOX),
                 Style::new().fg(moonlight::GREEN),
             ),
+            InboxKind::Activity { kind, .. } => activity_glyph(kind),
         }
     }
 
@@ -329,12 +665,13 @@ impl InboxEntry {
                 ..
             }
             | InboxKind::FinishedView { .. }
-            | InboxKind::FinishedEnded { .. } => Cow::Borrowed(self.preview.as_str()),
+            | InboxKind::FinishedEnded { .. }
+            | InboxKind::Activity { .. } => Cow::Borrowed(self.preview.as_str()),
         }
     }
 
     fn preview_style(&self) -> Style {
-        match self.kind {
+        match &self.kind {
             InboxKind::Waiting {
                 severity: WaitingSeverity::Error,
                 ..
@@ -347,7 +684,119 @@ impl InboxEntry {
             InboxKind::FinishedView { .. } | InboxKind::FinishedEnded { .. } => {
                 Style::new().fg(moonlight::MUTE)
             }
+            InboxKind::Activity { kind, .. } => activity_preview_style(kind),
         }
+    }
+}
+
+fn activity_glyph(kind: &EventKind) -> Span<'static> {
+    match kind {
+        EventKind::Known(known) => match known {
+            Kind::AgentWaiting | Kind::NeedsYou => Span::styled(
+                format!("{} ", icons::INBOX),
+                Style::new()
+                    .fg(moonlight::YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Kind::AgentEnded | Kind::AgentStoppedWaiting | Kind::NeedsYouDone => Span::styled(
+                format!("{} ", icons::INBOX),
+                Style::new().fg(moonlight::GREEN),
+            ),
+            Kind::OrchestratorNote | Kind::OrchestratorEnded => Span::styled(
+                format!("{} ", icons::ORCHESTRATOR),
+                Style::new().fg(moonlight::CYAN),
+            ),
+            Kind::FlowAborted | Kind::FlowNotStarted => {
+                Span::styled(format!("{} ", icons::FLOW), Style::new().fg(moonlight::RED))
+            }
+            Kind::FlowPaused => Span::styled(
+                format!("{} ", icons::FLOW),
+                Style::new().fg(moonlight::YELLOW),
+            ),
+            Kind::FlowLanded | Kind::FlowDone => Span::styled(
+                format!("{} ", icons::FLOW),
+                Style::new().fg(moonlight::GREEN),
+            ),
+            Kind::FlowStarted
+            | Kind::StepStarted
+            | Kind::FlowResumed
+            | Kind::FlowRetried
+            | Kind::FlowSwitched
+            | Kind::FlowTakenOver
+            | Kind::StepReported
+            | Kind::AutomationCreated
+            | Kind::AutomationUpdated
+            | Kind::AutomationRemoved
+            | Kind::AutomationRunStarted
+            | Kind::AutomationRunFinished => Span::styled(
+                format!("{} ", icons::FLOW),
+                Style::new().fg(moonlight::BLUE),
+            ),
+            Kind::ChecksFailing | Kind::PrClosed => Span::styled(
+                format!("{} ", icons::PULL_REQUEST),
+                Style::new().fg(moonlight::RED),
+            ),
+            Kind::ChecksPassing | Kind::PrMerged => Span::styled(
+                format!("{} ", icons::PULL_REQUEST),
+                Style::new().fg(moonlight::GREEN),
+            ),
+            Kind::PrOpened | Kind::IssueFiled => Span::styled(
+                format!("{} ", icons::PULL_REQUEST),
+                Style::new().fg(moonlight::MAUVE),
+            ),
+            Kind::ReviewPosted | Kind::AckPosted => Span::styled(
+                format!("{} ", icons::REVIEW),
+                Style::new().fg(moonlight::CYAN),
+            ),
+            Kind::RestartResumed | Kind::TalkQueue => Span::styled(
+                format!("{} ", icons::WORKTREE),
+                Style::new().fg(moonlight::MUTE),
+            ),
+        },
+        EventKind::Unknown(_) | EventKind::Unspecified => Span::styled(
+            format!("{} ", icons::WORKTREE),
+            Style::new().fg(moonlight::MUTE),
+        ),
+    }
+}
+
+fn activity_preview_style(kind: &EventKind) -> Style {
+    match kind {
+        EventKind::Known(known) => match known {
+            Kind::ChecksFailing | Kind::FlowAborted | Kind::FlowNotStarted | Kind::PrClosed => {
+                Style::new().fg(moonlight::RED)
+            }
+            Kind::AgentWaiting | Kind::FlowPaused | Kind::NeedsYou => {
+                Style::new().fg(moonlight::YELLOW)
+            }
+            Kind::ChecksPassing | Kind::PrMerged | Kind::FlowLanded | Kind::FlowDone => {
+                Style::new().fg(moonlight::GREEN)
+            }
+            Kind::FlowStarted
+            | Kind::StepStarted
+            | Kind::FlowResumed
+            | Kind::FlowRetried
+            | Kind::FlowSwitched
+            | Kind::FlowTakenOver
+            | Kind::StepReported
+            | Kind::PrOpened
+            | Kind::AgentStoppedWaiting
+            | Kind::AgentEnded
+            | Kind::ReviewPosted
+            | Kind::AckPosted
+            | Kind::IssueFiled
+            | Kind::OrchestratorNote
+            | Kind::OrchestratorEnded
+            | Kind::NeedsYouDone
+            | Kind::RestartResumed
+            | Kind::TalkQueue
+            | Kind::AutomationCreated
+            | Kind::AutomationUpdated
+            | Kind::AutomationRemoved
+            | Kind::AutomationRunStarted
+            | Kind::AutomationRunFinished => Style::new().fg(moonlight::MUTE),
+        },
+        EventKind::Unknown(_) | EventKind::Unspecified => Style::new().fg(moonlight::MUTE),
     }
 }
 
@@ -380,6 +829,11 @@ impl Entry for InboxEntry {
                 at: *at,
                 ordinal: *ordinal,
             },
+            InboxKind::Activity { at, ordinal, .. } => InboxKey::Activity {
+                on: self.on.clone(),
+                at: *at,
+                ordinal: *ordinal,
+            },
         }
     }
 
@@ -388,7 +842,12 @@ impl Entry for InboxEntry {
     }
 
     fn heading(group: &InboxGroup) -> Option<String> {
-        Some(group.name().to_owned())
+        match group {
+            InboxGroup::Activity => None,
+            InboxGroup::NeedsYou | InboxGroup::Waiting | InboxGroup::Finished => {
+                Some(group.name().to_owned())
+            }
+        }
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
@@ -398,7 +857,7 @@ impl Entry for InboxEntry {
             InboxGroup::NeedsYou | InboxGroup::Waiting => Style::new()
                 .fg(moonlight::TEXT)
                 .add_modifier(Modifier::BOLD),
-            InboxGroup::Finished => Style::new().fg(moonlight::TEXT),
+            InboxGroup::Finished | InboxGroup::Activity => Style::new().fg(moonlight::TEXT),
         };
         let mut lines = sections::named_lines(&glyph, &title, title_style, width);
         let mute = Style::new().fg(moonlight::MUTE);
@@ -411,12 +870,29 @@ impl Entry for InboxEntry {
         } else {
             0
         };
-        let preview_room = available.saturating_sub(age_reserve).max(1);
         let display_preview = self.display_preview();
-        let preview = sidebar::cut(&display_preview, preview_room);
         let mut detail_pieces = Vec::new();
+        let content_room = available.saturating_sub(age_reserve);
+        let label_reserve = self
+            .activity_kind()
+            .map(EventKind::label)
+            .filter(|label| label.as_str() != display_preview.as_ref())
+            .and_then(|label| {
+                let reserve = cells(&label) + dot_cells;
+                (content_room >= reserve + MIN_ACTIVITY_PREVIEW_CELLS).then_some((label, reserve))
+            });
+        let preview_room = label_reserve
+            .as_ref()
+            .map_or(content_room, |(_, reserve)| content_room - *reserve)
+            .max(1);
+        let preview = sidebar::cut(&display_preview, preview_room);
+        let mut used = cells(&preview) + age_reserve;
+        if let Some((label, reserve)) = label_reserve {
+            used += reserve;
+            detail_pieces.push(Piece::shed(label, mute));
+        }
         if let Some(agent) = self.agent().filter(|agent| !agent.is_empty()) {
-            let needed = cells(agent) + dot_cells + cells(&preview) + age_reserve;
+            let needed = cells(agent) + dot_cells + used;
             if needed <= available {
                 detail_pieces.push(Piece::shed(agent.to_owned(), mute));
             }
@@ -631,6 +1107,9 @@ pub fn assemble(
     }
 
     for input in ended {
+        if !input.event.kind.is_agent_ended() {
+            continue;
+        }
         if let Some(cutoff) = cutoff
             && input.event.at < cutoff
         {
@@ -682,6 +1161,83 @@ pub fn assemble(
         entries.push(entry);
     }
     entries
+}
+
+#[must_use]
+pub fn badge_count(needs: &[NeedInput<'_>], agents_in: &[AgentInput<'_>]) -> usize {
+    let waiting = agents_in
+        .iter()
+        .filter(|input| {
+            matches!(
+                AgentStatus::of_api(input.agent),
+                AgentStatus::Blocked { .. } | AgentStatus::Error { .. }
+            )
+        })
+        .count();
+    (needs.len() + waiting).min(ENTRIES_MAX)
+}
+
+#[must_use]
+pub fn assemble_activity(
+    events: Vec<EndedInput<'_>>,
+    filter: ActivityFilter,
+    wall: SystemTime,
+) -> Vec<InboxEntry> {
+    let cutoff = wall.checked_sub(DONE_FOR);
+    let mut ordinals: HashMap<(Machine, SystemTime), usize> = HashMap::new();
+    let mut entries = Vec::new();
+    for input in events {
+        if let Some(cutoff) = cutoff
+            && input.event.at < cutoff
+        {
+            continue;
+        }
+        if !filter.matches(&input.event.kind) {
+            continue;
+        }
+        let slot = ordinals
+            .entry((input.on.clone(), input.event.at))
+            .or_insert(0);
+        let ordinal = *slot;
+        *slot += 1;
+        let project = input
+            .project
+            .or_else(|| input.event.project.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| input.event.kind.label());
+        let worktree = input
+            .worktree
+            .or_else(|| input.event.worktree.clone())
+            .filter(|s| !s.is_empty());
+        entries.push(InboxEntry {
+            on: input.on,
+            machine: input.machine,
+            project,
+            preview: input.event.preview.clone(),
+            place: input.place,
+            kind: InboxKind::Activity {
+                at: input.event.at,
+                ordinal,
+                kind: input.event.kind.clone(),
+                worktree,
+                agent: input.event.agent.clone(),
+            },
+        });
+    }
+    entries.sort_by_key(|entry| Reverse(entry.since()));
+    entries.truncate(ENTRIES_MAX);
+    entries
+}
+
+#[must_use]
+pub fn activity_headers(
+    filter: ActivityFilter,
+    offline: &[String],
+    journal_errors: &[(String, String)],
+) -> Vec<String> {
+    let mut lines = vec![format!("Activity · {}", filter.name())];
+    lines.extend(offline_headers(offline, journal_errors));
+    lines
 }
 
 #[must_use]
@@ -828,6 +1384,7 @@ mod tests {
 
         let ended = EndedEvent {
             at: ts(9_850),
+            kind: EventKind::Known(Kind::AgentEnded),
             project: Some("lune".to_owned()),
             worktree: Some("feat-inbox".to_owned()),
             agent: Some("codex".to_owned()),
@@ -937,7 +1494,7 @@ mod tests {
             events: vec![
                 api::JournalEvent {
                     at: Some(proto_ts(100)),
-                    kind: ENDED_KIND.to_owned(),
+                    kind: Kind::AgentEnded.name().to_owned(),
                     project: Some("old".to_owned()),
                     detail: Some("too old".to_owned()),
                     ..api::JournalEvent::default()
@@ -951,7 +1508,7 @@ mod tests {
                 },
                 api::JournalEvent {
                     at: Some(proto_ts(day + 200)),
-                    kind: ENDED_KIND.to_owned(),
+                    kind: Kind::AgentEnded.name().to_owned(),
                     project: Some("lune".to_owned()),
                     worktree: Some("wt-a".to_owned()),
                     detail: Some("first reply".to_owned()),
@@ -959,7 +1516,7 @@ mod tests {
                 },
                 api::JournalEvent {
                     at: Some(proto_ts(day + 400)),
-                    kind: ENDED_KIND.to_owned(),
+                    kind: Kind::AgentEnded.name().to_owned(),
                     project: Some("lune".to_owned()),
                     worktree: Some("wt-b".to_owned()),
                     reason: Some("completed\nturn".to_owned()),
@@ -971,11 +1528,35 @@ mod tests {
         };
 
         let ended = ended_of_api(&response, wall);
-        assert_eq!(ended.len(), 2);
+        assert_eq!(ended.len(), 3);
+        assert_eq!(ended[0].kind, EventKind::Known(Kind::AgentEnded));
         assert_eq!(ended[0].worktree.as_deref(), Some("wt-b"));
         assert_eq!(ended[0].preview, "completed turn");
+        assert_eq!(ended[1].kind, EventKind::Known(Kind::AgentEnded));
         assert_eq!(ended[1].worktree.as_deref(), Some("wt-a"));
         assert_eq!(ended[1].preview, "first reply");
+        assert_eq!(ended[2].kind, EventKind::Known(Kind::AgentWaiting));
+        assert_eq!(ended[2].preview, "wrong kind");
+
+        let finished = assemble(
+            Vec::new(),
+            Vec::new(),
+            ended
+                .iter()
+                .map(|event| EndedInput {
+                    on: Machine::Local,
+                    machine: None,
+                    project: None,
+                    worktree: None,
+                    event,
+                    place: None,
+                })
+                .collect(),
+            wall,
+        );
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished[0].worktree(), Some("wt-b"));
+        assert_eq!(finished[1].worktree(), Some("wt-a"));
     }
 
     #[test]
@@ -1173,6 +1754,348 @@ mod tests {
     fn blocked_preview_falls_back_when_other_reason_strips_to_empty() {
         let control_only = BlockedReason::Other(Said::new("\x07".to_owned()).unwrap());
         assert_eq!(blocked_phrase(&control_only), "waits for input");
+    }
+
+    #[test]
+    fn ended_of_api_parses_multi_kind_fields_and_cli_preview_precedence() {
+        let day = DONE_FOR.as_secs();
+        let wall = ts(day + 1_000);
+        let response = api::JournalResponse {
+            events: vec![
+                api::JournalEvent {
+                    at: Some(proto_ts(day + 200)),
+                    kind: "pr_opened".to_owned(),
+                    project: Some("lune".to_owned()),
+                    worktree: Some("feat-activity".to_owned()),
+                    pr: Some("#1706".to_owned()),
+                    title: Some("Add activity feed".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(day + 300)),
+                    kind: "step_started".to_owned(),
+                    project: Some("lune".to_owned()),
+                    flow: Some("ship".to_owned()),
+                    step: Some("verify".to_owned()),
+                    reason: Some("ci".to_owned()),
+                    detail: Some("running\ttests".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(day + 400)),
+                    kind: "needs_you".to_owned(),
+                    project: Some("lune".to_owned()),
+                    need: Some("approve".to_owned()),
+                    action: Some("merge PR".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(day + 500)),
+                    kind: "future_custom_event".to_owned(),
+                    project: Some("lune".to_owned()),
+                    issue: Some("#330".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+            ],
+            cut: false,
+            unread: 0,
+        };
+
+        let events = ended_of_api(&response, wall);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].kind.as_str(), "future_custom_event");
+        assert_eq!(events[0].preview, "#330");
+
+        assert_eq!(events[1].kind, EventKind::Known(Kind::NeedsYou));
+        assert_eq!(events[1].preview, "need approve — do: merge PR");
+
+        assert_eq!(events[2].kind, EventKind::Known(Kind::StepStarted));
+        assert_eq!(
+            events[2].preview,
+            "flow ship step verify — ci: running tests"
+        );
+
+        assert_eq!(events[3].kind, EventKind::Known(Kind::PrOpened));
+        assert_eq!(events[3].preview, "#1706 Add activity feed");
+    }
+
+    #[test]
+    fn ended_of_api_compacts_github_urls_and_keeps_activity_label_on_narrow_width() {
+        let day = DONE_FOR.as_secs();
+        let wall = ts(day + 1_000);
+        let response = api::JournalResponse {
+            events: vec![
+                api::JournalEvent {
+                    at: Some(proto_ts(day + 900)),
+                    kind: "checks_failing".to_owned(),
+                    project: Some("lune".to_owned()),
+                    worktree: Some("feat-inbox".to_owned()),
+                    pr: Some("https://github.com/lorenzolfm/lune/pull/1745".to_owned()),
+                    detail: Some("on feat-inbox".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(day + 800)),
+                    kind: "issue_filed".to_owned(),
+                    project: Some("lune".to_owned()),
+                    issue: Some("https://github.com/lorenzolfm/lune/issues/330".to_owned()),
+                    detail: Some("activity feed".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+            ],
+            cut: false,
+            unread: 0,
+        };
+
+        let events = ended_of_api(&response, wall);
+        assert_eq!(events[0].preview, "!1745 — on feat-inbox");
+        assert_eq!(events[1].preview, "#330 — activity feed");
+
+        let entries = assemble_activity(
+            events
+                .iter()
+                .map(|event| EndedInput {
+                    on: Machine::Local,
+                    machine: None,
+                    project: None,
+                    worktree: None,
+                    event,
+                    place: None,
+                })
+                .collect(),
+            ActivityFilter::All,
+            wall,
+        );
+        let rendered = entries[0]
+            .lines(36, wall)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("checks failing"), "{rendered}");
+        assert!(rendered.contains("!1745"), "{rendered}");
+    }
+
+    #[test]
+    fn ended_of_api_preserves_agent_ended_and_rare_categories_under_heavy_noise() {
+        let day = DONE_FOR.as_secs();
+        let wall = ts(day + 5_000);
+        let mut events = Vec::new();
+        events.push(api::JournalEvent {
+            at: Some(proto_ts(day + 100)),
+            kind: Kind::AgentEnded.name().to_owned(),
+            project: Some("lune".to_owned()),
+            worktree: Some("wt-ended".to_owned()),
+            detail: Some("finished early".to_owned()),
+            ..api::JournalEvent::default()
+        });
+        events.push(api::JournalEvent {
+            at: Some(proto_ts(day + 110)),
+            kind: Kind::ReviewPosted.name().to_owned(),
+            project: Some("lune".to_owned()),
+            pr: Some("https://github.com/lorenzolfm/lune/pull/99".to_owned()),
+            detail: Some("LGTM".to_owned()),
+            ..api::JournalEvent::default()
+        });
+        for i in 0..(ENTRIES_MAX + 50) {
+            events.push(api::JournalEvent {
+                at: Some(proto_ts(day + 200 + i as u64)),
+                kind: Kind::StepStarted.name().to_owned(),
+                project: Some("lune".to_owned()),
+                flow: Some("ship".to_owned()),
+                step: Some(format!("step-{i}")),
+                ..api::JournalEvent::default()
+            });
+        }
+        let response = api::JournalResponse {
+            events,
+            cut: false,
+            unread: 0,
+        };
+
+        let parsed = ended_of_api(&response, wall);
+        let inputs = || {
+            parsed
+                .iter()
+                .map(|event| EndedInput {
+                    on: Machine::Local,
+                    machine: None,
+                    project: None,
+                    worktree: None,
+                    event,
+                    place: None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let inbox_entries = assemble(Vec::new(), Vec::new(), inputs(), wall);
+        assert_eq!(inbox_entries.len(), 1);
+        assert_eq!(inbox_entries[0].worktree(), Some("wt-ended"));
+        assert_eq!(inbox_entries[0].preview, "finished early");
+
+        let reviews = assemble_activity(inputs(), ActivityFilter::Reviews, wall);
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].preview, "!99 — LGTM");
+
+        let all = assemble_activity(inputs(), ActivityFilter::All, wall);
+        assert_eq!(all.len(), ENTRIES_MAX);
+    }
+
+    #[test]
+    fn activity_filter_cycles_and_routes_known_and_unknown_kinds() {
+        assert_eq!(ActivityFilter::All.next(), ActivityFilter::Agents);
+        assert_eq!(ActivityFilter::Agents.next(), ActivityFilter::Flows);
+        assert_eq!(ActivityFilter::Flows.next(), ActivityFilter::PullRequests);
+        assert_eq!(ActivityFilter::PullRequests.next(), ActivityFilter::Reviews);
+        assert_eq!(ActivityFilter::Reviews.next(), ActivityFilter::All);
+
+        assert!(ActivityFilter::Agents.matches(&EventKind::Known(Kind::AgentEnded)));
+        assert!(ActivityFilter::Agents.matches(&EventKind::Known(Kind::AgentWaiting)));
+        assert!(ActivityFilter::Agents.matches(&EventKind::Known(Kind::OrchestratorNote)));
+        assert!(!ActivityFilter::Agents.matches(&EventKind::Known(Kind::PrOpened)));
+
+        assert!(ActivityFilter::Flows.matches(&EventKind::Known(Kind::FlowStarted)));
+        assert!(ActivityFilter::Flows.matches(&EventKind::Known(Kind::StepReported)));
+        assert!(ActivityFilter::Flows.matches(&EventKind::Known(Kind::AutomationRunFinished)));
+        assert!(!ActivityFilter::Flows.matches(&EventKind::Known(Kind::ReviewPosted)));
+
+        assert!(ActivityFilter::PullRequests.matches(&EventKind::Known(Kind::PrOpened)));
+        assert!(ActivityFilter::PullRequests.matches(&EventKind::Known(Kind::ChecksFailing)));
+        assert!(ActivityFilter::PullRequests.matches(&EventKind::Known(Kind::PrMerged)));
+        assert!(!ActivityFilter::PullRequests.matches(&EventKind::Known(Kind::AgentEnded)));
+
+        assert!(ActivityFilter::Reviews.matches(&EventKind::Known(Kind::ReviewPosted)));
+        assert!(ActivityFilter::Reviews.matches(&EventKind::Known(Kind::AckPosted)));
+        assert!(!ActivityFilter::Reviews.matches(&EventKind::Known(Kind::PrOpened)));
+
+        let unknown = EventKind::parse("brand_new_future_kind");
+        assert!(ActivityFilter::All.matches(&unknown));
+        assert!(!ActivityFilter::Agents.matches(&unknown));
+        assert!(!ActivityFilter::Flows.matches(&unknown));
+        assert!(!ActivityFilter::PullRequests.matches(&unknown));
+        assert!(!ActivityFilter::Reviews.matches(&unknown));
+        assert_eq!(EventKind::parse("   "), EventKind::Unspecified);
+        assert_eq!(EventKind::Unspecified.label(), "event");
+    }
+
+    #[test]
+    fn assemble_activity_sorts_newest_first_filters_categories_and_fits_widths() {
+        let day = DONE_FOR.as_secs();
+        let wall = ts(day + 1_000);
+        let events = [
+            EndedEvent {
+                at: ts(100),
+                kind: EventKind::Known(Kind::PrOpened),
+                project: Some("old".to_owned()),
+                worktree: None,
+                agent: None,
+                preview: "expired".to_owned(),
+            },
+            EndedEvent {
+                at: ts(day + 200),
+                kind: EventKind::Known(Kind::FlowStarted),
+                project: Some("lune".to_owned()),
+                worktree: Some("wt-flow".to_owned()),
+                agent: None,
+                preview: "flow ship".to_owned(),
+            },
+            EndedEvent {
+                at: ts(day + 400),
+                kind: EventKind::Known(Kind::ChecksFailing),
+                project: Some("lune".to_owned()),
+                worktree: Some("wt-pr".to_owned()),
+                agent: None,
+                preview: "#42 — clippy failed".to_owned(),
+            },
+            EndedEvent {
+                at: ts(day + 600),
+                kind: EventKind::Known(Kind::ReviewPosted),
+                project: Some("lune".to_owned()),
+                worktree: Some("wt-rev".to_owned()),
+                agent: None,
+                preview: "#42 — LGTM".to_owned(),
+            },
+            EndedEvent {
+                at: ts(day + 800),
+                kind: EventKind::parse("future_unknown_kind"),
+                project: Some("lune".to_owned()),
+                worktree: None,
+                agent: None,
+                preview: "future unknown kind".to_owned(),
+            },
+        ];
+
+        let inputs = || {
+            events
+                .iter()
+                .map(|event| EndedInput {
+                    on: Machine::Local,
+                    machine: None,
+                    project: None,
+                    worktree: None,
+                    event,
+                    place: None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let all = assemble_activity(inputs(), ActivityFilter::All, wall);
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            all[0].activity_kind().map(EventKind::as_str),
+            Some("future_unknown_kind")
+        );
+        assert_eq!(
+            all[1].activity_kind(),
+            Some(&EventKind::Known(Kind::ReviewPosted))
+        );
+        assert_eq!(
+            all[2].activity_kind(),
+            Some(&EventKind::Known(Kind::ChecksFailing))
+        );
+        assert_eq!(
+            all[3].activity_kind(),
+            Some(&EventKind::Known(Kind::FlowStarted))
+        );
+        assert!(all.iter().all(|entry| !entry.counts_in_badge()));
+        assert!(all.iter().all(|entry| entry.need_target().is_none()));
+        assert_eq!(InboxEntry::heading(&InboxGroup::Activity), None);
+
+        let prs = assemble_activity(inputs(), ActivityFilter::PullRequests, wall);
+        assert_eq!(prs.len(), 1);
+        assert_eq!(
+            prs[0].activity_kind(),
+            Some(&EventKind::Known(Kind::ChecksFailing))
+        );
+
+        let reviews = assemble_activity(inputs(), ActivityFilter::Reviews, wall);
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0].activity_kind(),
+            Some(&EventKind::Known(Kind::ReviewPosted))
+        );
+
+        let flows = assemble_activity(inputs(), ActivityFilter::Flows, wall);
+        assert_eq!(flows.len(), 1);
+        assert_eq!(
+            flows[0].activity_kind(),
+            Some(&EventKind::Known(Kind::FlowStarted))
+        );
+
+        for entry in &all {
+            for width in [16, 28, 48, 80] {
+                let lines = entry.lines(width, wall);
+                assert!(lines.len() >= 2, "width={width}");
+                for line in &lines {
+                    let text = line.to_string();
+                    assert!(
+                        cells(&text) <= width,
+                        "width={width} overflowed: {text:?} ({} cells)",
+                        cells(&text)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
