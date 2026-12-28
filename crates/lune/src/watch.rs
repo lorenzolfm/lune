@@ -32,10 +32,6 @@ impl Reconnect {
     }
 }
 
-pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) -> AbortOnDrop<()> {
-    start_with_reconnect(folder, events, waiter, Reconnect::new())
-}
-
 pub fn start_with_reconnect(
     folder: PathBuf,
     events: ToLoop,

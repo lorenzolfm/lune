@@ -3647,6 +3647,7 @@ enum Effect {
     RetireRemotes(HashSet<Destination>),
     Ssh(Destination),
     Forget(Destination),
+    ReconnectMachine(Machine),
     BrowseLink(pull::PageLink),
     BrowseUrl(lune_protocol::forwards::ForwardUrl),
     FetchPorts {
@@ -4512,6 +4513,7 @@ struct Runner {
         )
     )]
     watch: Option<AbortOnDrop<()>>,
+    watch_reconnect: Option<crate::watch::Reconnect>,
     _watching: Vec<folder_watch::Watch>,
     diff_panel_watch: Option<WorktreeWatch>,
     last_input_noted: Option<Instant>,
@@ -4539,6 +4541,7 @@ impl Runner {
             review_post_inspect: None,
             sessions: None,
             watch,
+            watch_reconnect: None,
             _watching: watching,
             diff_panel_watch: None,
             last_input_noted: None,
@@ -5797,6 +5800,28 @@ impl Runner {
                     app.notice_at(Level::Error, format!("forget {destination}: {why}"), now);
                 }
             },
+            Effect::ReconnectMachine(Machine::Local) => {
+                if let Some(reconnect) = &self.watch_reconnect {
+                    reconnect.now();
+                }
+            }
+            Effect::ReconnectMachine(Machine::Remote(destination)) => {
+                if let Ok(luned) = self.luned() {
+                    let luned = luned.to_path_buf();
+                    let destination = destination.to_string();
+                    drop(luned::tasks::shared().spawn(async move {
+                        if let Ok(current) = crate::daemon::current(&luned).await {
+                            let request = luned::api::ListOrchestratorsRequest {
+                                on: Some(luned::api::On { destination }),
+                            };
+                            let _ = current
+                                .daemon
+                                .list_orchestrators(crate::daemon::ASKING, request)
+                                .await;
+                        }
+                    }));
+                }
+            }
             Effect::BrowseLink(link) => {
                 if let Err(why) = self.browser.open(&link, &self.events, now.steady) {
                     app.notice_at(Level::Error, why, now);
@@ -7440,14 +7465,21 @@ impl App {
             }
             None => {}
         }
-        let watch = luned.as_ref().map(|folder| {
-            crate::watch::start(
-                folder.as_path().to_owned(),
-                events.to_loop(),
-                luned::LocalWatch::Window,
-            )
-        });
-        let runtime = Runner::new(luned, events, watch, watching);
+        let (watch, watch_reconnect) = match luned.as_ref() {
+            Some(folder) => {
+                let reconnect = crate::watch::Reconnect::new();
+                let handle = crate::watch::start_with_reconnect(
+                    folder.as_path().to_owned(),
+                    events.to_loop(),
+                    luned::LocalWatch::Window,
+                    reconnect.clone(),
+                );
+                (Some(handle), Some(reconnect))
+            }
+            None => (None, None),
+        };
+        let mut runtime = Runner::new(luned, events, watch, watching);
+        runtime.watch_reconnect = watch_reconnect;
         (app, runtime)
     }
 
@@ -7828,6 +7860,7 @@ impl App {
             }
             Effect::Ssh(_)
             | Effect::Forget(_)
+            | Effect::ReconnectMachine(_)
             | Effect::BrowseLink(_)
             | Effect::BrowseUrl(_)
             | Effect::FetchPorts { .. }
@@ -11575,7 +11608,9 @@ impl App {
     fn open_picker(&mut self, list: List, now: SystemTime) {
         self.pickers += 1;
         let aim = match (list, self.pane.side()) {
-            (List::Projects | List::Actions, SplitSide::Sidebar(_)) => self.sidebar.on_header(),
+            (List::Projects | List::Actions | List::Machines, SplitSide::Sidebar(_)) => {
+                self.sidebar.on_header()
+            }
             _ => None,
         };
         let aim = aim.unwrap_or_default();
@@ -11665,6 +11700,7 @@ impl App {
             Shortcut::Projects => self.open_picker(List::Projects, wall),
             Shortcut::Agents => self.open_picker(List::Agents, wall),
             Shortcut::History => self.open_picker(List::History, wall),
+            Shortcut::Machines => self.open_picker(List::Machines, wall),
             Shortcut::QuickOpen => self.open_picker(List::Files, wall),
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
@@ -16225,6 +16261,18 @@ impl App {
                     wall,
                 );
                 self.sidebar.filter_project(on, project, wall);
+            }
+            Picked::FocusMachine(machine) => {
+                self.give(
+                    SplitSide::Sidebar(self.pane.side().sidebar_browsing()),
+                    None,
+                    wall,
+                );
+                self.sidebar.focus_machine(machine, wall);
+            }
+            Picked::ReconnectMachine(machine) => {
+                self.give(self.pane.side(), None, wall);
+                self.queue_effect(Effect::ReconnectMachine(machine));
             }
             Picked::Go { on, place } => match self.go(&on, &place, wall) {
                 Navigated::Shown => {
@@ -42352,5 +42400,59 @@ diff --git a/src/lib.rs b/src/lib.rs
         let diff_context = app.context();
         assert!(!diff_context.fits(crate::actions::Action::InboxResolveNeed));
         assert!(!diff_context.fits(crate::actions::Action::InboxRefresh));
+    }
+
+    #[test]
+    fn machines_shortcut_focuses_machine_reconnects_and_forgets_remote_from_local() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        let dest: Destination = "dev@box".parse().unwrap();
+        let remote = Machine::Remote(dest.clone());
+        let mut host = two_project_host();
+        host.remotes.push(luned::api::Remote {
+            destination: dest.to_string(),
+            reached: None,
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        app.sidebar.focus_machine(Machine::Local, now.system);
+        assert_eq!(app.sidebar.on_header(), Some(Machine::Local));
+        assert!(!app.context().fits(crate::actions::Action::ForgetMachine));
+        let _ = app.take_effects();
+
+        app.run_shortcut(crate::actions::Shortcut::Machines, now);
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        assert!(app.key(&KeyEvent::from(KeyCode::Down), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Enter), now));
+        assert!(app.over.is_none());
+        assert_eq!(app.sidebar.on_header(), Some(remote.clone()));
+
+        app.sidebar.focus_machine(Machine::Local, now.system);
+        app.run_shortcut(crate::actions::Shortcut::Machines, now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Down), now));
+        assert!(app.key(
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            now
+        ));
+        assert!(app.over.is_none());
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReconnectMachine(on) if *on == remote)),
+            "Ctrl+r on away remote queues Effect::ReconnectMachine: {effects:?}"
+        );
+
+        app.run_shortcut(crate::actions::Shortcut::Machines, now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Down), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Delete), now));
+        assert!(app.over.is_none());
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Forget(forgotten) if *forgotten == dest)),
+            "Delete on remote host while local is focused queues Effect::Forget: {effects:?}"
+        );
     }
 }

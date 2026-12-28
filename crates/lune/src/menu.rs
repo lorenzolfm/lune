@@ -2025,6 +2025,11 @@ impl Prompt {
     }
 
     #[must_use]
+    pub fn machine() -> Prompt {
+        Prompt::new(Typing::Machine)
+    }
+
+    #[must_use]
     pub fn branch(project: ProjectRow) -> Prompt {
         Prompt::branch_in(WorktreeTarget::Project(project))
     }
@@ -4012,6 +4017,7 @@ impl Context {
                 | Focus::Sleeping { .. }
                 | Focus::NonTerminal { .. } => Offer::Brief(self.brief_session()),
             },
+            Action::Machines => Offer::Shortcut(Shortcut::Machines),
             Action::NewMachine => Offer::Typed(Typing::Machine),
             Action::ForgetMachine => match &self.machine {
                 Machine::Remote(destination) => Offer::ForgetMachine(destination),
@@ -11838,6 +11844,7 @@ mod tests {
             ),
             [
                 "─ Machine ─────────────────────",
+                " s  Switch…",
                 " a  Add…",
                 " d  Forget",
                 " <BS> - Back, <ESC> - Close",
@@ -11922,7 +11929,7 @@ mod tests {
         );
         assert_eq!(
             at(local_header(), Some('m')),
-            [" a  Add…", " <BS> - Back, <ESC> - Close"]
+            [" s  Switch…", " a  Add…", " <BS> - Back, <ESC> - Close"]
         );
         assert!(!local_header().fits(Action::ForgetMachine));
         assert!(!local_header().fits(Action::NewWorktree));

@@ -323,6 +323,7 @@ pub enum List {
     Agents,
     Projects,
     History,
+    Machines,
     Files,
 }
 
@@ -345,6 +346,7 @@ enum BrowseKind {
     Agents,
     Projects,
     History,
+    Machines,
     Files,
 }
 
@@ -354,17 +356,19 @@ impl BrowseKind {
             BrowseKind::Worktrees => BrowseKind::Agents,
             BrowseKind::Agents => BrowseKind::Projects,
             BrowseKind::Projects => BrowseKind::History,
-            BrowseKind::History => BrowseKind::Worktrees,
+            BrowseKind::History => BrowseKind::Machines,
+            BrowseKind::Machines => BrowseKind::Worktrees,
             BrowseKind::Files => BrowseKind::Files,
         }
     }
 
     fn back(self) -> BrowseKind {
         match self {
-            BrowseKind::Worktrees => BrowseKind::History,
+            BrowseKind::Worktrees => BrowseKind::Machines,
             BrowseKind::Agents => BrowseKind::Worktrees,
             BrowseKind::Projects => BrowseKind::Agents,
             BrowseKind::History => BrowseKind::Projects,
+            BrowseKind::Machines => BrowseKind::History,
             BrowseKind::Files => BrowseKind::Files,
         }
     }
@@ -375,6 +379,7 @@ impl BrowseKind {
             BrowseKind::Agents => "Agents",
             BrowseKind::Projects => "Projects",
             BrowseKind::History => "History",
+            BrowseKind::Machines => "Machines",
             BrowseKind::Files => "Files",
         }
     }
@@ -398,6 +403,7 @@ enum Browse {
         scope: SessionScope,
         harness: Option<agents::Harness>,
     },
+    Machines,
     Files(Option<FileTarget>),
 }
 
@@ -408,6 +414,7 @@ impl Browse {
             BrowseKind::Agents => Browse::Agents,
             BrowseKind::Projects => Browse::Projects,
             BrowseKind::History => Browse::history(listing, aim),
+            BrowseKind::Machines => Browse::Machines,
             BrowseKind::Files => Browse::files(listing),
         }
     }
@@ -437,6 +444,7 @@ impl Browse {
             Browse::Agents => BrowseKind::Agents,
             Browse::Projects => BrowseKind::Projects,
             Browse::History { .. } => BrowseKind::History,
+            Browse::Machines => BrowseKind::Machines,
             Browse::Files(_) => BrowseKind::Files,
         }
     }
@@ -477,6 +485,10 @@ impl Mode {
                 browse: Browse::history(listing, aim),
                 stage: BrowseStage::search(),
             },
+            List::Machines => Mode::Browse {
+                browse: Browse::Machines,
+                stage: BrowseStage::search(),
+            },
             List::Files => Mode::Browse {
                 browse: Browse::files(listing),
                 stage: BrowseStage::search(),
@@ -514,6 +526,10 @@ impl Mode {
                 browse: Browse::History { .. },
                 ..
             } => List::History,
+            Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => List::Machines,
             Mode::Browse {
                 browse: Browse::Files(_),
                 ..
@@ -759,6 +775,8 @@ pub enum Picked {
         worktree: WorktreeId,
         path: RelativePath,
     },
+    FocusMachine(Machine),
+    ReconnectMachine(Machine),
 }
 
 pub enum Heard {
@@ -1173,9 +1191,33 @@ pub enum Pick {
     Row(Key),
     ProjectRow(ProjectKey),
     HistoryRow(HistoryKey),
+    MachineRow(MachineKey),
     FileRow(FileKey),
     Skill(skills::Name),
     Flow(WorktreeId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachineKey {
+    Machine {
+        on: Machine,
+        away: Option<&'static str>,
+        projects: usize,
+    },
+    Add,
+}
+
+impl MachineKey {
+    fn same(&self, other: &MachineKey) -> bool {
+        match (self, other) {
+            (MachineKey::Machine { on, .. }, MachineKey::Machine { on: other_on, .. }) => {
+                on == other_on
+            }
+            (MachineKey::Add, MachineKey::Add) => true,
+            (MachineKey::Machine { .. }, MachineKey::Add)
+            | (MachineKey::Add, MachineKey::Machine { .. }) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1621,6 +1663,12 @@ impl RowKey for HistoryKey {
 impl RowKey for FileKey {
     fn same(&self, other: &Self) -> bool {
         FileKey::same(self, other)
+    }
+}
+
+impl RowKey for MachineKey {
+    fn same(&self, other: &Self) -> bool {
+        MachineKey::same(self, other)
     }
 }
 
@@ -2327,6 +2375,7 @@ enum ActiveList<'a> {
         harness: Option<agents::Harness>,
         term: &'a str,
     },
+    Machines(&'a str),
     Files(&'a str),
 }
 
@@ -2340,6 +2389,7 @@ impl<'a> ActiveList<'a> {
             | ActiveList::Worktrees { term, .. }
             | ActiveList::Agents(term)
             | ActiveList::History { term, .. }
+            | ActiveList::Machines(term)
             | ActiveList::Files(term) => term,
         }
     }
@@ -2641,6 +2691,7 @@ struct Dirty {
     projects: Option<bool>,
     actions: Option<bool>,
     history: Option<bool>,
+    machines: Option<bool>,
     files: Option<bool>,
 }
 
@@ -2655,6 +2706,7 @@ impl Dirty {
         Self::mark(&mut self.projects, snap);
         Self::mark(&mut self.actions, snap);
         Self::mark(&mut self.history, snap);
+        Self::mark(&mut self.machines, snap);
         Self::mark(&mut self.files, snap);
     }
 
@@ -2687,6 +2739,7 @@ struct RebuildCounts {
     projects: usize,
     actions: usize,
     history: usize,
+    machines: usize,
     files: usize,
     pick_project: usize,
 }
@@ -2711,6 +2764,7 @@ pub struct Picker {
     agents: Rows,
     projects: Rows<ProjectKey>,
     history: Rows<HistoryKey>,
+    machines: Rows<MachineKey>,
     files: Rows<FileKey>,
     dirty: Dirty,
     #[cfg(test)]
@@ -2829,6 +2883,7 @@ impl Picker {
             agents: Rows::default(),
             projects: Rows::default(),
             history: Rows::default(),
+            machines: Rows::default(),
             files: Rows::default(),
             dirty: Dirty::default(),
             #[cfg(test)]
@@ -4232,6 +4287,15 @@ impl Picker {
                                 self.history.at = Some(at);
                                 self.history_preview_scroll.set(0);
                             }
+                            (Browse::Machines, Pick::MachineRow(row)) => {
+                                let Some(at) =
+                                    self.machines.rows.iter().position(|it| it.key.same(&row))
+                                else {
+                                    self.set_browse_stage(BrowseStage::Search { error });
+                                    return Picked::Nothing;
+                                };
+                                self.machines.at = Some(at);
+                            }
                             (Browse::Files(_), Pick::FileRow(row)) => {
                                 let Some(at) =
                                     self.files.rows.iter().position(|it| it.key.same(&row))
@@ -5139,6 +5203,7 @@ impl Picker {
             ActiveList::Agents(_) => BrowseKind::Agents.title().to_owned(),
             ActiveList::Projects(_) => BrowseKind::Projects.title().to_owned(),
             ActiveList::History { .. } => BrowseKind::History.title().to_owned(),
+            ActiveList::Machines(_) => BrowseKind::Machines.title().to_owned(),
             ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
         };
         let input_right = self.palette_agent_harness().map(agents::name);
@@ -5259,6 +5324,10 @@ impl Picker {
                 term,
             },
             Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => ActiveList::Machines(term),
+            Mode::Browse {
                 browse: Browse::Files(_),
                 ..
             } => ActiveList::Files(term),
@@ -5274,6 +5343,7 @@ impl Picker {
             ActiveList::Worktrees { .. } => count(self.worktrees.at, self.worktrees.rows.len()),
             ActiveList::Agents(_) => count(self.agents.at, self.agents.rows.len()),
             ActiveList::History { .. } => count(self.history.at, self.history.rows.len()),
+            ActiveList::Machines(_) => count(self.machines.at, self.machines.rows.len()),
             ActiveList::Files(_) => count(self.files.at, self.files.rows.len()),
         }
     }
@@ -5294,7 +5364,11 @@ impl Picker {
             Mode::Commands { .. }
             | Mode::Browse {
                 browse:
-                    Browse::Agents | Browse::Projects | Browse::History { .. } | Browse::Files(_),
+                    Browse::Agents
+                    | Browse::Projects
+                    | Browse::History { .. }
+                    | Browse::Machines
+                    | Browse::Files(_),
                 ..
             } => None,
         }
@@ -5345,6 +5419,7 @@ impl Picker {
                 }
                 parts.join(" · ")
             }
+            ActiveList::Machines(_) => BrowseKind::Machines.title().to_owned(),
             ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
         }
     }
@@ -5715,6 +5790,10 @@ impl Picker {
                 self.history_preview_scroll.set(0);
             }
             Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => self.machines.step(by),
+            Mode::Browse {
                 browse: Browse::Files(_),
                 ..
             } => self.files.step(by),
@@ -5812,6 +5891,9 @@ impl Picker {
             KeyCode::Char('r') if control && self.files_failed() => {
                 self.retry_files();
                 Picked::Nothing
+            }
+            KeyCode::Char('r') if control && self.mode.list() == List::Machines => {
+                self.reconnect_selected_machine()
             }
             KeyCode::Char('r') if control => {
                 if let Some(stage) = self.rename_stage() {
@@ -5930,7 +6012,7 @@ impl Picker {
                 matches!(key, ProjectKey::Housed { on: at, goes, .. } if *at == on && goes.project().id() == project)
             }),
             Mode::Browse {
-                browse: Browse::History { .. } | Browse::Files(_),
+                browse: Browse::History { .. } | Browse::Machines | Browse::Files(_),
                 ..
             } => {}
         }
@@ -6132,6 +6214,10 @@ impl Picker {
                 ..
             } => return self.enter_history(),
             Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => return self.enter_machine(),
+            Mode::Browse {
                 browse: Browse::Files(_),
                 ..
             } => return self.enter_file(),
@@ -6294,6 +6380,7 @@ impl Picker {
                 Shortcut::Projects => BrowseKind::Projects,
                 Shortcut::Agents => BrowseKind::Agents,
                 Shortcut::History => BrowseKind::History,
+                Shortcut::Machines => BrowseKind::Machines,
                 other => return Picked::Shortcut(other),
             };
             self.term.clear();
@@ -6583,6 +6670,10 @@ impl Picker {
                 ..
             } => &self.agents,
             Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => return self.forget_selected_machine(),
+            Mode::Browse {
                 browse: Browse::Projects | Browse::History { .. } | Browse::Files(_),
                 ..
             } => return Picked::Nothing,
@@ -6683,7 +6774,8 @@ impl Picker {
             },
             Mode::Commands { .. }
             | Mode::Browse {
-                browse: Browse::Agents | Browse::History { .. } | Browse::Files(_),
+                browse:
+                    Browse::Agents | Browse::History { .. } | Browse::Machines | Browse::Files(_),
                 ..
             } => None,
         }
@@ -6789,6 +6881,14 @@ impl Picker {
                 }
             }
             Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => {
+                if let Some(snap) = self.dirty.machines.take() {
+                    self.rebuild_machines(snap);
+                }
+            }
+            Mode::Browse {
                 browse: Browse::Files(_),
                 ..
             } => {
@@ -6797,6 +6897,166 @@ impl Picker {
                 }
             }
         }
+    }
+
+    fn enter_machine(&mut self) -> Picked {
+        let Some(row) = self.machines.selected() else {
+            return Picked::Nothing;
+        };
+        match &row.key {
+            MachineKey::Machine { on, .. } => Picked::FocusMachine(on.clone()),
+            MachineKey::Add => {
+                self.set_browse_stage(BrowseStage::Prompt {
+                    prompt: Prompt::machine(),
+                    on: Machine::Local,
+                    aimed: ChainTarget::Palette,
+                });
+                Picked::Nothing
+            }
+        }
+    }
+
+    fn forget_selected_machine(&self) -> Picked {
+        match self.machines.selected().map(|row| &row.key) {
+            Some(MachineKey::Machine {
+                on: Machine::Remote(destination),
+                ..
+            }) => Picked::Done {
+                done: Done::Forget(destination.clone()),
+                origin: self.palette.context.origin(),
+            },
+            Some(
+                MachineKey::Machine {
+                    on: Machine::Local, ..
+                }
+                | MachineKey::Add,
+            )
+            | None => Picked::Nothing,
+        }
+    }
+
+    fn reconnect_selected_machine(&self) -> Picked {
+        match self.machines.selected().map(|row| &row.key) {
+            Some(MachineKey::Machine {
+                on, away: Some(_), ..
+            }) => Picked::ReconnectMachine(on.clone()),
+            Some(MachineKey::Machine { away: None, .. } | MachineKey::Add) | None => {
+                Picked::Nothing
+            }
+        }
+    }
+
+    fn rebuild_machines(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.machines += 1;
+        }
+        let term = self.term.as_str();
+        let machine_label = |on: &Machine| match on {
+            Machine::Local if self.listing.this.is_empty() => "local".to_owned(),
+            on => self.machine_name(on),
+        };
+        let mut entries: Vec<(MachineKey, String, &'static str)> = self
+            .listing
+            .shelves
+            .iter()
+            .map(|shelved| {
+                let name = machine_label(&shelved.on);
+                let kind = match &shelved.on {
+                    Machine::Local => "local",
+                    Machine::Remote(_) => "remote ssh",
+                };
+                (
+                    MachineKey::Machine {
+                        on: shelved.on.clone(),
+                        away: shelved.away,
+                        projects: shelved.projects.len(),
+                    },
+                    name,
+                    kind,
+                )
+            })
+            .collect();
+        if entries.is_empty() {
+            let away = self.listing.away.as_ref().map(|_| "unreachable");
+            entries.push((
+                MachineKey::Machine {
+                    on: Machine::Local,
+                    away,
+                    projects: 0,
+                },
+                machine_label(&Machine::Local),
+                "local",
+            ));
+        }
+        let rows = if term.is_empty() {
+            let mut rows: Vec<Row<MachineKey>> = entries
+                .into_iter()
+                .map(|(key, name, _)| Row::plain(key, name))
+                .collect();
+            rows.push(Row::plain(MachineKey::Add, "Add machine…".to_owned()));
+            rows
+        } else {
+            let mut matched: Vec<(u16, usize, Row<MachineKey>)> = Typos::found(|typos| {
+                let fuzzy = Fuzzy::new(term, typos);
+                let mut found = Vec::new();
+                for (index, (key, name, kind)) in entries.iter().enumerate() {
+                    let status = match key {
+                        MachineKey::Machine { away, .. } => away.unwrap_or("reachable"),
+                        MachineKey::Add => "",
+                    };
+                    if let Some((score, hits)) = fuzzy.hits(name) {
+                        found.push((
+                            score,
+                            index,
+                            Row::named(key.clone(), label::Named::whole(name.clone()), hits),
+                        ));
+                    } else if let Some(score) = fuzzy.score(&format!("{name} {status} {kind}")) {
+                        found.push((score, index, Row::plain(key.clone(), name.clone())));
+                    }
+                }
+                let add_label = "Add machine…";
+                if let Some((score, hits)) = fuzzy.hits(add_label) {
+                    found.push((
+                        score,
+                        entries.len(),
+                        Row::named(
+                            MachineKey::Add,
+                            label::Named::whole(add_label.to_owned()),
+                            hits,
+                        ),
+                    ));
+                } else if let Some(score) = fuzzy.score("add machine ssh host remote new") {
+                    found.push((
+                        score,
+                        entries.len(),
+                        Row::plain(MachineKey::Add, add_label.to_owned()),
+                    ));
+                }
+                found
+            });
+            matched.sort_by(|(a_score, a_idx, _), (b_score, b_idx, _)| {
+                Reverse(*a_score)
+                    .cmp(&Reverse(*b_score))
+                    .then_with(|| a_idx.cmp(b_idx))
+            });
+            matched.into_iter().map(|(_, _, row)| row).collect()
+        };
+        let start = if snap && self.aiming && term.is_empty() {
+            rows.iter()
+                .position(
+                    |row| matches!(&row.key, MachineKey::Machine { on, .. } if *on == self.aim),
+                )
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let held = self
+            .machines
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
+        self.machines.replace(rows, held.as_ref(), start);
     }
 
     fn enter_file(&mut self) -> Picked {
@@ -7399,7 +7659,7 @@ impl Picker {
                 ..
             }
             | Mode::Browse {
-                browse: Browse::History { .. },
+                browse: Browse::History { .. } | Browse::Machines,
                 ..
             } => None,
             Mode::Browse {
@@ -7543,7 +7803,7 @@ impl Picker {
                     }
                 }
             }
-            ActiveList::Agents(_) => {
+            ActiveList::Agents(_) | ActiveList::Machines(_) => {
                 if let Some(why) = &self.listing.away {
                     let why = format!("luned does not answer: {why}");
                     notes.extend(menu::wrap(&why, width, error));
@@ -7708,6 +7968,22 @@ impl Picker {
                     },
                 );
             }
+            ActiveList::Machines(_) => {
+                self.render_rows(
+                    &self.machines,
+                    active,
+                    width,
+                    room,
+                    &mut lines,
+                    &mut spots,
+                    |shown, row_width| {
+                        (
+                            Self::machine_row_line(shown, row_width),
+                            Pick::MachineRow(shown.key.clone()),
+                        )
+                    },
+                );
+            }
             ActiveList::Files(_) => {
                 self.render_rows(
                     &self.files,
@@ -7726,6 +8002,131 @@ impl Picker {
             }
         }
         (lines, spots, cadence)
+    }
+
+    fn machine_row_line(row: &Row<MachineKey>, width: usize) -> Line<'static> {
+        let hit_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let normal_style = Style::new().fg(moonlight::TEXT);
+        let mute_style = Style::new().fg(moonlight::MUTE);
+        let (badge_text, badge_style, detail) = match &row.key {
+            MachineKey::Machine { away, projects, .. } => {
+                let (status, style) = match away {
+                    None => ("reachable", Style::new().fg(moonlight::GREEN)),
+                    Some("unreachable") => ("unreachable", Style::new().fg(ERROR)),
+                    Some(status) => (*status, Style::new().fg(moonlight::YELLOW)),
+                };
+                let count = if *projects == 1 {
+                    "1 project".to_owned()
+                } else {
+                    format!("{projects} projects")
+                };
+                (status, style, count)
+            }
+            MachineKey::Add => ("ssh", Style::new().fg(ACCENT), "add host".to_owned()),
+        };
+        let suffix = format!("  {badge_text}  {detail}");
+        let name_room = width.saturating_sub(suffix.width());
+        let name = row.shown();
+        let mut spans = Vec::new();
+        let mut used = 0usize;
+        for (idx, ch) in name.chars().enumerate() {
+            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + ch_width > name_room {
+                break;
+            }
+            let style = if row.hits.binary_search(&idx).is_ok() {
+                hit_style
+            } else {
+                normal_style
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+            used += ch_width;
+        }
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(badge_text.to_owned(), badge_style));
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(detail, mute_style));
+        Line::from(spans)
+    }
+
+    fn draw_machine_preview(&self, buffer: &mut Buffer, area: Rect) {
+        let grey = Style::new().fg(moonlight::MUTE);
+        let inner = usize::from(area.width.saturating_sub(BORDER_LINES + 2)).max(1);
+        let Some(row) = self.machines.selected() else {
+            let lines = vec![Line::styled(" nothing highlighted", grey)];
+            framed(buffer, area, "Preview", "", lines);
+            return;
+        };
+        match &row.key {
+            MachineKey::Machine {
+                on, away, projects, ..
+            } => {
+                let status = away.unwrap_or("reachable");
+                let status_style = match away {
+                    None => Style::new().fg(moonlight::GREEN),
+                    Some("unreachable") => Style::new().fg(ERROR),
+                    Some(_) => Style::new().fg(moonlight::YELLOW),
+                };
+                let kind = match on {
+                    Machine::Local => "Local machine",
+                    Machine::Remote(_) => "Remote SSH host",
+                };
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled(kind, grey),
+                        Span::raw(" · "),
+                        Span::styled(status, status_style),
+                    ]),
+                    Line::default(),
+                ];
+                if let Some(shelved) = self.shelved(on) {
+                    if shelved.projects.is_empty() {
+                        lines.push(Line::styled(" No open projects", grey));
+                    } else {
+                        for housed in shelved.projects.iter().take(12) {
+                            lines.push(Line::styled(
+                                format!(" • {}", housed.project.listed().name()),
+                                Style::new().fg(moonlight::TEXT),
+                            ));
+                        }
+                        if shelved.projects.len() > 12 {
+                            lines.push(Line::styled(
+                                format!(" … and {} more", shelved.projects.len() - 12),
+                                grey,
+                            ));
+                        }
+                    }
+                }
+                lines.push(Line::default());
+                let mut actions = vec!["Enter focuses this machine in the sidebar."];
+                if away.is_some() {
+                    actions.push("Ctrl+r triggers an immediate reconnect.");
+                }
+                if matches!(on, Machine::Remote(_)) {
+                    actions.push("Delete forgets this remote host.");
+                }
+                lines.extend(menu::wrap(&actions.join(" "), inner, grey));
+                let right = if *projects == 1 {
+                    "1 project".to_owned()
+                } else {
+                    format!("{projects} projects")
+                };
+                framed(buffer, area, row.shown(), &right, lines);
+            }
+            MachineKey::Add => {
+                let mut lines = vec![
+                    Line::styled(" Add an SSH destination to lune's hosts file", grey),
+                    Line::default(),
+                ];
+                lines.extend(menu::wrap(
+                    "Enter opens the SSH destination prompt (for example user@host or an SSH config alias).",
+                    inner,
+                    grey,
+                ));
+                framed(buffer, area, "Add machine", "", lines);
+            }
+        }
     }
 
     fn file_row_line(row: &Row<FileKey>, width: usize) -> Line<'static> {
@@ -8338,6 +8739,7 @@ impl Picker {
                     None => format!("no sessions in {scope} scope"),
                 }
             }
+            ActiveList::Machines(_) => "no machines".to_owned(),
             ActiveList::Files(_) => {
                 if matches!(
                     self.mode,
@@ -8442,6 +8844,13 @@ impl Picker {
                 ..
             } => {
                 self.draw_history_preview(buffer, area, wall);
+                return cadence;
+            }
+            Mode::Browse {
+                browse: Browse::Machines,
+                ..
+            } => {
+                self.draw_machine_preview(buffer, area);
                 return cadence;
             }
             Mode::Browse {
@@ -8854,6 +9263,11 @@ impl Picker {
                     Resumes::Refused(_) => PromptRight::None,
                 },
             },
+            ActiveList::Machines(_) => match self.machines.selected().map(|row| &row.key) {
+                Some(MachineKey::Machine { .. }) => PromptRight::Enter(Cow::Borrowed("Focus")),
+                Some(MachineKey::Add) => PromptRight::Enter(Cow::Borrowed("Add")),
+                None => PromptRight::None,
+            },
             ActiveList::Files(_) => match (&self.files_lookup, self.files.selected()) {
                 (FilesLookup::Failed { .. }, _) => PromptRight::Enter(Cow::Borrowed("Retry")),
                 (FilesLookup::Listed { .. }, Some(row)) => {
@@ -9101,6 +9515,32 @@ impl Picker {
                             hints.push((Hint::Ctrl('o'), "Machine"));
                         }
                         hints.push((Hint::Tab, BrowseKind::History.next().title()));
+                        hints.push((Hint::Esc, "Close"));
+                        hints
+                    }
+                    Browse::Machines => {
+                        let selected = self.machines.selected().map(|row| &row.key);
+                        let enter = match selected {
+                            Some(MachineKey::Add) => "Add",
+                            _ => "Focus",
+                        };
+                        let mut hints = vec![
+                            (Hint::Moves, "Move"),
+                            (Hint::Enter, enter),
+                            (Hint::Tab, BrowseKind::Machines.next().title()),
+                        ];
+                        if matches!(selected, Some(MachineKey::Machine { away: Some(_), .. })) {
+                            hints.push((Hint::Ctrl('r'), "Reconnect"));
+                        }
+                        if matches!(
+                            selected,
+                            Some(MachineKey::Machine {
+                                on: Machine::Remote(_),
+                                ..
+                            })
+                        ) {
+                            hints.push((Hint::Delete, "Forget"));
+                        }
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
@@ -10771,7 +11211,7 @@ mod tests {
         let mut picker = Picker::opening(1, none_open(), (Machine::Local, lune), at_host());
         assert_eq!(rows(&picker), ["lune › old", "lune › spike"]);
         assert_eq!(press(&mut picker, KeyCode::BackTab), Picked::Nothing);
-        assert!(said(&picker).contains("─ History"), "{}", said(&picker));
+        assert!(said(&picker).contains("─ Machines"), "{}", said(&picker));
         assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
         assert_eq!(
             rows(&picker),
@@ -11125,7 +11565,13 @@ mod tests {
             folder: NewFolder::parse("zzz").unwrap(),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), zzz);
-        for title in ["Agents", "Worktrees", "History · All", "Projects"] {
+        for title in [
+            "Agents",
+            "Worktrees",
+            "Machines",
+            "History · All",
+            "Projects",
+        ] {
             press(&mut picker, KeyCode::BackTab);
             assert!(titled(&picker, title), "{title}");
         }
@@ -12551,6 +12997,7 @@ mod tests {
         press(&mut picker, KeyCode::Tab);
         press(&mut picker, KeyCode::Tab);
         press(&mut picker, KeyCode::Tab);
+        press(&mut picker, KeyCode::Tab);
         assert_eq!(
             picker.asks(),
             [] as [Ask; 0],
@@ -13359,7 +13806,7 @@ mod tests {
         );
         let aimed = at_fix(Origin::Views);
         let mut picker = Picker::open(1, List::Worktrees, works(), Machine::Local, aimed);
-        for list in ["Agents", "Projects", "History", "Worktrees"] {
+        for list in ["Agents", "Projects", "History", "Machines", "Worktrees"] {
             press(&mut picker, KeyCode::Tab);
             assert!(
                 said(&picker).contains(&format!("─ {list}")),
@@ -13517,6 +13964,8 @@ mod tests {
         let mut picker = unplaced();
         typed(&mut picker, "machine");
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(keyed_action(&picker).0, "Switch…");
+        typed(&mut picker, "add");
         assert_eq!(keyed_action(&picker).0, "Add…");
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         typed(&mut picker, "me@vps");
@@ -16006,6 +16455,7 @@ mod tests {
                     projects: usize::from(active == List::Projects),
                     actions: usize::from(active == List::Actions),
                     history: usize::from(active == List::History),
+                    machines: usize::from(active == List::Machines),
                     files: usize::from(active == List::Files),
                     pick_project: 0,
                 }
@@ -16020,6 +16470,7 @@ mod tests {
                     projects: if active == List::Projects { 3 } else { 0 },
                     actions: if active == List::Actions { 3 } else { 0 },
                     history: if active == List::History { 3 } else { 0 },
+                    machines: if active == List::Machines { 3 } else { 0 },
                     files: if active == List::Files { 3 } else { 0 },
                     pick_project: 0,
                 }
@@ -16032,6 +16483,7 @@ mod tests {
                     projects: (active != List::Projects).then_some(true),
                     actions: (active != List::Actions).then_some(true),
                     history: (active != List::History).then_some(true),
+                    machines: (active != List::Machines).then_some(true),
                     files: (active != List::Files).then_some(true),
                 }
             );
@@ -18140,5 +18592,164 @@ mod tests {
             ),
             Picked::QuickCommand(_)
         ));
+    }
+
+    #[test]
+    fn machines_browse_filters_shows_status_and_focuses_machine() {
+        let reachable_dest: Destination = "dev@box".parse().unwrap();
+        let reaching_dest: Destination = "ops@edge".parse().unwrap();
+        let away_dest: Destination = "me@vps".parse().unwrap();
+        let listing = Listing {
+            this: "workstation".to_owned(),
+            shelves: vec![
+                Shelved {
+                    on: Machine::Local,
+                    away: None,
+                    projects: vec![housed("lune", 1, Vec::new()), housed("web", 2, Vec::new())],
+                },
+                Shelved {
+                    on: Machine::Remote(reachable_dest.clone()),
+                    away: None,
+                    projects: vec![housed("api", 3, Vec::new())],
+                },
+                Shelved {
+                    on: Machine::Remote(reaching_dest.clone()),
+                    away: Some("reaching…"),
+                    projects: Vec::new(),
+                },
+                Shelved {
+                    on: Machine::Remote(away_dest.clone()),
+                    away: Some("unreachable"),
+                    projects: Vec::new(),
+                },
+            ],
+            ..Listing::default()
+        };
+        let mut picker = Picker::open(
+            1,
+            List::Machines,
+            listing,
+            Machine::Remote(reachable_dest.clone()),
+            at_host(),
+        );
+        let rendered = said(&picker);
+        assert!(rendered.contains("workstation"), "{rendered}");
+        assert!(rendered.contains("2 projects"), "{rendered}");
+        assert!(rendered.contains("dev@box"), "{rendered}");
+        assert!(rendered.contains("1 project"), "{rendered}");
+        assert!(rendered.contains("ops@edge"), "{rendered}");
+        assert!(rendered.contains("reaching…"), "{rendered}");
+        assert!(rendered.contains("me@vps"), "{rendered}");
+        assert!(rendered.contains("unreachable"), "{rendered}");
+        assert!(rendered.contains("Add machine…"), "{rendered}");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::FocusMachine(Machine::Remote(reachable_dest.clone())),
+            "opening Machines preselects aim"
+        );
+
+        typed(&mut picker, "vps");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::FocusMachine(Machine::Remote(away_dest))
+        );
+    }
+
+    #[test]
+    fn machines_browse_gates_delete_and_reconnect_and_supports_inline_add() {
+        let reachable_dest: Destination = "dev@box".parse().unwrap();
+        let away_dest: Destination = "me@vps".parse().unwrap();
+        let listing = Listing {
+            this: "workstation".to_owned(),
+            shelves: vec![
+                Shelved {
+                    on: Machine::Local,
+                    away: None,
+                    projects: vec![housed("lune", 1, Vec::new())],
+                },
+                Shelved {
+                    on: Machine::Remote(reachable_dest.clone()),
+                    away: None,
+                    projects: Vec::new(),
+                },
+                Shelved {
+                    on: Machine::Remote(away_dest.clone()),
+                    away: Some("unreachable"),
+                    projects: Vec::new(),
+                },
+            ],
+            ..Listing::default()
+        };
+        let mut picker = Picker::open(1, List::Machines, listing, Machine::Local, at_host());
+        let local_screen = said(&picker);
+        assert!(!local_screen.contains("<Del> - Forget"), "{local_screen}");
+        assert!(
+            !local_screen.contains("<Ctrl r> - Reconnect"),
+            "{local_screen}"
+        );
+        assert_eq!(press(&mut picker, KeyCode::Delete), Picked::Nothing);
+        assert_eq!(control(&mut picker, 'r'), Picked::Nothing);
+
+        press(&mut picker, KeyCode::Down);
+        let reachable_screen = said(&picker);
+        assert!(
+            reachable_screen.contains("<Del> - Forget"),
+            "{reachable_screen}"
+        );
+        assert!(
+            !reachable_screen.contains("<Ctrl r> - Reconnect"),
+            "{reachable_screen}"
+        );
+        assert_eq!(control(&mut picker, 'r'), Picked::Nothing);
+        assert_eq!(
+            press(&mut picker, KeyCode::Delete),
+            Picked::Done {
+                done: Done::Forget(reachable_dest),
+                origin: Origin::Views,
+            }
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let away_screen = said(&picker);
+        assert!(
+            away_screen.contains("<Ctrl r> - Reconnect"),
+            "{away_screen}"
+        );
+        assert!(away_screen.contains("<Del> - Forget"), "{away_screen}");
+        assert_eq!(
+            control(&mut picker, 'r'),
+            Picked::ReconnectMachine(Machine::Remote(away_dest.clone()))
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Delete),
+            Picked::Done {
+                done: Done::Forget(away_dest),
+                origin: Origin::Views,
+            }
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let add_screen = said(&picker);
+        assert!(add_screen.contains("<ENTER> - Add"), "{add_screen}");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "alice@build");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Done {
+                done: Done::Ssh("alice@build".parse().unwrap()),
+                origin: Origin::Views,
+            }
+        );
+    }
+
+    #[test]
+    fn command_palette_machine_switch_opens_machines_browse_mode() {
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "machine");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(keyed_action(&picker).0, "Switch…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(picker.mode.list(), List::Machines);
+        assert!(said(&picker).contains("─ Machines"), "{}", said(&picker));
     }
 }
