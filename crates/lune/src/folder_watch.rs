@@ -103,7 +103,14 @@ impl Poll {
         dirs: impl IntoIterator<Item = &'a Path>,
         wanted: &dyn Fn(&Path) -> bool,
     ) -> Poll {
-        let began = Instant::now();
+        Self::begun_at(Instant::now(), dirs, wanted)
+    }
+
+    pub fn begun_at<'a>(
+        began: Instant,
+        dirs: impl IntoIterator<Item = &'a Path>,
+        wanted: &dyn Fn(&Path) -> bool,
+    ) -> Poll {
         let stamp = Stamp::of(dirs, wanted, SystemTime::now());
         Poll {
             stamp,
@@ -309,7 +316,8 @@ impl<W: Fn(&Path) -> bool, C: Fn()> Folders<W, C> {
             placement = match (heard, placement) {
                 (Ok(Told::LetGo) | Err(RecvTimeoutError::Disconnected), _) => return,
                 (Err(RecvTimeoutError::Timeout), Placement::Refused { ask }) => {
-                    let (Ok(()) | Err(_)) = ask.try_send(());
+                    ask.try_send(())
+                        .expect("the placer awaits one retry after a refusal");
                     Placement::Underway { ask, again: true }
                 }
                 (Err(RecvTimeoutError::Timeout), placement) => placement,

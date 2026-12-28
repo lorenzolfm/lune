@@ -3725,6 +3725,29 @@ fn is_heard(path: &Path) -> bool {
         .is_none_or(|extension| !extension.eq_ignore_ascii_case("lock"))
 }
 
+#[derive(Clone, Copy)]
+struct TreeScan<'a> {
+    root: &'a Path,
+    stopped: &'a AtomicBool,
+}
+
+impl TreeScan<'_> {
+    fn poll(self, polled: &mut Option<Poll>) -> bool {
+        let began = Instant::now();
+        let folders = collect_watch_directories(&[self.root], &HashSet::new(), self.stopped);
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let directories = folders.iter().map(PathBuf::as_path);
+        if let Some(poll) = polled {
+            poll.changed(began, directories, &is_heard)
+        } else {
+            *polled = Some(Poll::begun_at(began, directories, &is_heard));
+            true
+        }
+    }
+}
+
 struct TreeStream<'a> {
     watcher: Box<dyn Watcher + Send>,
     polled: Option<Poll>,
@@ -3744,29 +3767,22 @@ impl<'a> TreeStream<'a> {
         self.polled.is_some()
     }
 
-    fn edit<T: Default + Send>(
-        &mut self,
-        directories: &[&Path],
-        edit: impl FnOnce(&mut dyn PathsMut) -> T + Send,
-    ) -> T {
+    fn edit(&mut self, scan: TreeScan<'_>, edit: impl FnOnce(&mut dyn PathsMut) + Send) {
         let refused_before = self.is_refused();
         let watcher = &mut self.watcher;
         let (polled, tell) = (&mut self.polled, self.tell);
-        let (edited, committed) = thread::scope(|scope| {
+        let committed = thread::scope(|scope| {
             let (placing, placed) = mpsc::sync_channel::<Infallible>(0);
             let worker = thread::Builder::new()
                 .name("diff-place".to_owned())
                 .spawn_scoped(scope, move || {
                     let _placing = placing;
                     let mut paths = watcher.paths_mut();
-                    let edited = edit(&mut *paths);
-                    (edited, paths.commit())
-                });
-            let worker = match worker {
-                Ok(worker) => worker,
-                Err(error) => return (T::default(), Err(notify::Error::io(error))),
-            };
-            poll_until_placed(&placed, polled, directories, tell);
+                    edit(&mut *paths);
+                    paths.commit()
+                })
+                .map_err(notify::Error::io)?;
+            poll_until_placed(&placed, polled, scan, tell);
             worker
                 .join()
                 .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
@@ -3786,35 +3802,27 @@ impl<'a> TreeStream<'a> {
                         "the diff panel's worktree is polled, as no watch starts: {error}"
                     ));
                 }
-                self.polled
-                    .get_or_insert_with(|| Poll::begun(directories.iter().copied(), &is_heard));
+                if self.polled.is_none() {
+                    scan.poll(&mut self.polled);
+                }
             }
         }
-        edited
     }
 }
 
 fn poll_until_placed(
     placed: &mpsc::Receiver<Infallible>,
     polled: &mut Option<Poll>,
-    directories: &[&Path],
+    scan: TreeScan<'_>,
     tell: &dyn Fn() -> bool,
 ) {
-    let directories = || directories.iter().copied();
-    loop {
+    while !scan.stopped.load(Ordering::Acquire) {
         let rest = polled.as_ref().map_or(folder_watch::POLL, Poll::rest);
         match placed.recv_timeout(rest) {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let changed = if let Some(poll) = polled {
-            poll.changed(Instant::now(), directories(), &is_heard)
-        } else {
-            *polled = Some(Poll::begun(directories(), &is_heard));
-            true
-        };
-        if changed && !tell() {
-            let Err(mpsc::RecvError) = placed.recv();
+        if scan.poll(polled) && !tell() {
             return;
         }
     }
@@ -3822,6 +3830,7 @@ fn poll_until_placed(
 
 fn evict_watched_paths(
     stream: &mut TreeStream<'_>,
+    scan: TreeScan<'_>,
     roots: &[PathBuf],
     seen: &mut HashSet<PathBuf>,
 ) -> bool {
@@ -3836,16 +3845,14 @@ fn evict_watched_paths(
     if evicted.is_empty() {
         return false;
     }
-    for path in &evicted {
-        seen.remove(path);
-    }
-    let left: Vec<&Path> = seen.iter().map(PathBuf::as_path).collect();
-    stream.edit(&left, |paths| {
+    let watched_before = seen.len();
+    stream.edit(scan, |paths| {
         for path in &evicted {
             let _ = paths.remove(path);
+            assert!(seen.remove(path));
         }
     });
-    true
+    seen.len() < watched_before
 }
 
 fn collect_watch_directories(
@@ -3958,26 +3965,24 @@ fn collect_watch_directories(
 
 fn watch_trees(
     stream: &mut TreeStream<'_>,
+    scan: TreeScan<'_>,
     starts: &[&Path],
     seen: &mut HashSet<PathBuf>,
-    stopped: &AtomicBool,
 ) -> bool {
     assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "watch table enters watch_trees within WATCH_DIRECTORIES_MAX"
     );
-    let pending = collect_watch_directories(starts, seen, stopped);
-    if pending.is_empty() || stopped.load(Ordering::Acquire) {
+    let pending = collect_watch_directories(starts, seen, scan.stopped);
+    if pending.is_empty() || scan.stopped.load(Ordering::Acquire) {
         return false;
     }
     let watched_before = seen.len();
-    let directories: Vec<&Path> = seen.iter().chain(&pending).map(PathBuf::as_path).collect();
-    let added = stream.edit(&directories, |paths| {
-        let mut added = Vec::with_capacity(pending.len());
+    stream.edit(scan, |paths| {
         let mut logged_error = false;
-        for directory in &pending {
-            match paths.add(directory, RecursiveMode::NonRecursive) {
-                Ok(()) => added.push(directory.clone()),
+        for directory in pending {
+            match paths.add(&directory, RecursiveMode::NonRecursive) {
+                Ok(()) => assert!(seen.insert(directory)),
                 Err(error) => {
                     if !logged_error {
                         log::say(&format!(
@@ -3989,9 +3994,7 @@ fn watch_trees(
                 }
             }
         }
-        added
     });
-    seen.extend(added);
     assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "diff panel watches stay within WATCH_DIRECTORIES_MAX"
@@ -3999,22 +4002,16 @@ fn watch_trees(
     seen.len() > watched_before
 }
 
-fn watch_unwatched(
-    stream: &mut TreeStream<'_>,
-    root: &Path,
-    seen: &mut HashSet<PathBuf>,
-    stopped: &AtomicBool,
-) {
-    while watch_trees(stream, &[root], seen, stopped) {}
+fn watch_unwatched(stream: &mut TreeStream<'_>, scan: TreeScan<'_>, seen: &mut HashSet<PathBuf>) {
+    while watch_trees(stream, scan, &[scan.root], seen) {}
 }
 
 fn follow_directories(
     stream: &mut TreeStream<'_>,
-    root: &Path,
+    scan: TreeScan<'_>,
     removed_paths: Vec<PathBuf>,
     created_directories: &[PathBuf],
     seen: &mut HashSet<PathBuf>,
-    stopped: &AtomicBool,
 ) {
     let mut evict_roots = removed_paths;
     for directory in created_directories {
@@ -4022,15 +4019,15 @@ fn follow_directories(
             evict_roots.push(directory.clone());
         }
     }
-    let evicted = evict_watched_paths(stream, &evict_roots, seen);
+    let evicted = evict_watched_paths(stream, scan, &evict_roots, seen);
     let starts: Vec<&Path> = created_directories
         .iter()
         .map(PathBuf::as_path)
         .filter(|directory| !should_skip_directory(directory))
         .collect();
-    let added = watch_trees(stream, &starts, seen, stopped);
+    let added = watch_trees(stream, scan, &starts, seen);
     if evicted || added {
-        watch_unwatched(stream, root, seen, stopped);
+        watch_unwatched(stream, scan, seen);
     }
 }
 
@@ -4056,16 +4053,14 @@ fn record_watch_event(
 
 fn look_again(
     stream: &mut TreeStream<'_>,
-    root: &Path,
+    scan: TreeScan<'_>,
     seen: &mut HashSet<PathBuf>,
-    stopped: &AtomicBool,
     reconcile: Option<&mut Poll>,
 ) -> bool {
-    let began = Instant::now();
     let standing = !stream.is_refused();
     if standing {
         let poll = reconcile.expect("only a watch with a reconciliation interval wakes");
-        if !poll.changed(began, seen.iter().map(PathBuf::as_path), &is_heard) {
+        if !poll.changed(Instant::now(), seen.iter().map(PathBuf::as_path), &is_heard) {
             return false;
         }
     }
@@ -4074,15 +4069,12 @@ fn look_again(
         .filter(|directory| !is_real_directory(directory))
         .cloned()
         .collect();
-    evict_watched_paths(stream, &gone, seen);
-    watch_unwatched(stream, root, seen, stopped);
+    evict_watched_paths(stream, scan, &gone, seen);
+    watch_unwatched(stream, scan, seen);
     if stream.is_refused() {
-        let directories: Vec<&Path> = seen.iter().map(PathBuf::as_path).collect();
-        stream.edit(&directories, |_| {});
+        stream.edit(scan, |_| {});
     }
-    let directories = seen.iter().map(PathBuf::as_path);
-    let polled = stream.polled.as_mut();
-    standing || polled.is_some_and(|poll| poll.changed(began, directories, &is_heard))
+    standing || (stream.is_refused() && scan.poll(&mut stream.polled))
 }
 
 enum Drained {
@@ -4093,9 +4085,8 @@ enum Drained {
 fn follow_events(
     first: WatchEvent,
     stream: &mut TreeStream<'_>,
-    root: &Path,
+    scan: TreeScan<'_>,
     seen: &mut HashSet<PathBuf>,
-    stopped: &AtomicBool,
     receiver: &mpsc::Receiver<WatchMessage>,
 ) -> Drained {
     let mut removed_paths = Vec::new();
@@ -4110,7 +4101,7 @@ fn follow_events(
             Err(TryRecvError::Empty) => break,
         }
     }
-    if stopped.load(Ordering::Acquire) {
+    if scan.stopped.load(Ordering::Acquire) {
         return Drained::Stopped;
     }
     assert!(
@@ -4121,14 +4112,7 @@ fn follow_events(
         created_directories.len() <= WATCH_QUEUE_MAX,
         "batched watch directories stay within WATCH_QUEUE_MAX"
     );
-    follow_directories(
-        stream,
-        root,
-        removed_paths,
-        &created_directories,
-        seen,
-        stopped,
-    );
+    follow_directories(stream, scan, removed_paths, &created_directories, seen);
     Drained::Changed
 }
 
@@ -4139,7 +4123,8 @@ fn run_watch(
     receiver: &mpsc::Receiver<WatchMessage>,
 ) {
     let mut seen = HashSet::new();
-    watch_unwatched(&mut stream, root, &mut seen, stopped);
+    let scan = TreeScan { root, stopped };
+    watch_unwatched(&mut stream, scan, &mut seen);
     let mut reconcile = folder_watch::WATCHED_POLL.map(|interval| {
         let poll = Poll::begun(seen.iter().map(PathBuf::as_path), &is_heard);
         (interval, poll)
@@ -4165,7 +4150,7 @@ fn run_watch(
                 Err(RecvTimeoutError::Disconnected) => None,
                 Err(RecvTimeoutError::Timeout) => {
                     let poll = reconcile.as_mut().map(|(_, poll)| poll);
-                    if look_again(&mut stream, root, &mut seen, stopped, poll) && !tell() {
+                    if look_again(&mut stream, scan, &mut seen, poll) && !tell() {
                         break;
                     }
                     continue;
@@ -4175,7 +4160,7 @@ fn run_watch(
         let Some(WatchMessage::Changed(first)) = heard else {
             break;
         };
-        match follow_events(first, &mut stream, root, &mut seen, stopped, receiver) {
+        match follow_events(first, &mut stream, scan, &mut seen, receiver) {
             Drained::Changed => {}
             Drained::Stopped => break,
         }
@@ -4552,7 +4537,11 @@ index 3333333..5555555 100644
         }
 
         fn watch(&mut self, root: &Path) {
-            watch_unwatched(&mut self.stream, root, &mut self.seen, &self.running);
+            let scan = TreeScan {
+                root,
+                stopped: &self.running,
+            };
+            watch_unwatched(&mut self.stream, scan, &mut self.seen);
         }
 
         fn follow(&mut self, root: &Path, removed: &[&Path], created: &[&Path]) {
@@ -4564,7 +4553,11 @@ index 3333333..5555555 100644
                 running,
                 ..
             } = self;
-            follow_directories(stream, root, removed, &created, seen, running);
+            let scan = TreeScan {
+                root,
+                stopped: running,
+            };
+            follow_directories(stream, scan, removed, &created, seen);
         }
 
         fn is_on(&self, folders: &[&Path]) {
@@ -4646,7 +4639,11 @@ index 3333333..5555555 100644
 
         fs::remove_dir_all(&removed).unwrap();
         let gone = std::slice::from_ref(&removed);
-        evict_watched_paths(&mut followed.stream, gone, &mut followed.seen);
+        let scan = TreeScan {
+            root: &root,
+            stopped: &followed.running,
+        };
+        evict_watched_paths(&mut followed.stream, scan, gone, &mut followed.seen);
         followed.is_on(&[&root, &sibling]);
 
         fs::create_dir_all(&nested).unwrap();
@@ -4773,6 +4770,50 @@ index 3333333..5555555 100644
     }
 
     #[test]
+    fn a_folder_created_during_placement_is_polled_before_the_watch_stands() {
+        let (_scratch, root) = tree(&[]);
+        let watched = Watched::opened(&root, Answer::Stalls);
+        watched.told("the initial scan");
+        let nested = root.join("src/nested");
+        fs::create_dir_all(&nested).unwrap();
+        watched.told("the new folders");
+        fs::write(nested.join("lib.rs"), "first").unwrap();
+        watched.told("a write inside the new folders");
+        assert!(watched.simulated.is_placing());
+        watched.simulated.answers(Answer::Stands);
+        watched.stands_on(&[&root, &root.join("src"), &nested]);
+    }
+
+    #[test]
+    fn a_slow_refusal_does_not_count_as_time_spent_scanning() {
+        let (_scratch, root) = tree(&[]);
+        let simulated = Simulated::that(Answer::Refuses);
+        let watcher = simulated.system().watcher(drop).unwrap();
+        let tell = || {
+            assert!(simulated.is_placing());
+            simulated.answers(Answer::Refuses);
+            true
+        };
+        let mut stream = TreeStream::of(watcher, &tell);
+        let stopped = AtomicBool::new(false);
+        let scan = TreeScan {
+            root: &root,
+            stopped: &stopped,
+        };
+        let mut seen = HashSet::new();
+        watch_unwatched(&mut stream, scan, &mut seen);
+        assert!(stream.is_refused());
+        simulated.answers(Answer::Stalls);
+        fs::create_dir(root.join("src")).unwrap();
+        let began = lune_waits::Began::now();
+        look_again(&mut stream, scan, &mut seen, None);
+        let retry = began.lasted();
+        retry.at_least(folder_watch::POLL, "the retry waited for a poll");
+        let poll = stream.polled.as_ref().unwrap();
+        retry.at_least(poll.rest() / 2, "backoff excludes the stalled placement");
+    }
+
+    #[test]
     fn a_write_right_after_the_watch_is_refused_is_polled() {
         write_during_notification(Answer::Refuses);
     }
@@ -4832,9 +4873,11 @@ index 3333333..5555555 100644
         let mut reconcile = |followed: &mut Followed| {
             look_again(
                 &mut followed.stream,
-                &root,
+                TreeScan {
+                    root: &root,
+                    stopped: &followed.running,
+                },
                 &mut followed.seen,
-                &followed.running,
                 Some(&mut poll),
             )
         };
