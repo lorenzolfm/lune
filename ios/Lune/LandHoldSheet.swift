@@ -53,23 +53,24 @@ struct LandAfterFlowOptions: View {
             Button {
                 after = choice
             } label: {
-                HStack {
+                AdaptiveRowHeader(alignment: .center) {
                     VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                         Text(entry.headline)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(Palette.text)
                         Text(entry.placeLine)
                             .font(Palette.Typography.metadata)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Palette.mute)
                     }
-                    Spacer()
+                } trailing: {
                     if isSelected {
                         Image(systemName: "checkmark")
-                            .foregroundStyle(.tint)
+                            .foregroundStyle(Palette.accent)
                             .accessibilityHidden(true)
                     }
                 }
             }
             .accessibilitySelected(isSelected)
+            .sensoryFeedback(.selection, trigger: isSelected) { _, selected in selected }
         }
     }
 }
@@ -79,14 +80,34 @@ struct LandHoldSheet<Options: View>: View {
     let message: String
     let submitLabel: String
     let seat: WorktreeSeat
-    @ViewBuilder let options: Options
+    let options: Options
     let onSubmit: (LandHold) -> Void
     let onCancel: () -> Void
 
     @Environment(Luned.self) private var luned
-    @State private var kind: LandHoldKind = .manual
+    @State private var kind: LandHoldKind
     @State private var reason = ""
     @State private var after: LandAfterChoice = .typed("")
+
+    init(
+        title: String,
+        message: String,
+        submitLabel: String,
+        seat: WorktreeSeat,
+        initialKind: LandHoldKind = .manual,
+        @ViewBuilder options: () -> Options,
+        onSubmit: @escaping (LandHold) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.title = title
+        self.message = message
+        self.submitLabel = submitLabel
+        self.seat = seat
+        self.options = options()
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+        _kind = State(initialValue: initialKind)
+    }
 
     private var activeFlows: [FlowEntry] {
         (luned.model?.flows ?? []).landingBefore(seat)
@@ -101,7 +122,7 @@ struct LandHoldSheet<Options: View>: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            MoonList {
                 Section {
                     Picker("Hold type", selection: $kind) {
                         ForEach(LandHoldKind.allCases) { option in
@@ -109,6 +130,7 @@ struct LandHoldSheet<Options: View>: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .sensoryFeedback(.selection, trigger: kind)
                 } footer: {
                     Text(message)
                 }
@@ -120,6 +142,7 @@ struct LandHoldSheet<Options: View>: View {
                 case .landAfter: landAfterSections
                 }
             }
+            .scrollDismissesKeyboard(.immediately)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -139,14 +162,14 @@ struct LandHoldSheet<Options: View>: View {
 
     private var manualSection: some View {
         Section("Manual hold") {
-            TextField("Optional hold reason", text: $reason)
+            PromptedTextField("Hold reason", text: $reason, prompt: "Optional hold reason")
         }
     }
 
     @ViewBuilder
     private var landAfterSections: some View {
         Section {
-            TextField("PR #N or URL", text: $after.typedText)
+            PromptedTextField("Pull request", text: $after.typedText, prompt: "PR #N or URL")
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
         } header: {

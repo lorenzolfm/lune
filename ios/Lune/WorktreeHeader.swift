@@ -45,6 +45,7 @@ struct HeldStartSheet: View {
                         Text("Interactive").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    .sensoryFeedback(.selection, trigger: interactive)
                 }
             },
             onSubmit: { start(interactive, $0) },

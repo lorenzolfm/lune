@@ -1,3 +1,4 @@
+import LunePhone
 import SwiftUI
 import Testing
 import UIKit
@@ -152,5 +153,76 @@ struct DynamicTypeTests {
         #expect(accessibilitySize.height > standardSize.height)
         #expect(wideStandardBusySize.height == wideStandardIdleSize.height)
         #expect(wideAccessibilityBusySize.height > wideAccessibilityIdleSize.height)
+    }
+
+    private func sampleRunningFlowEntry(worktree: UInt64, name: String) -> FlowEntry {
+        let running = Flow(
+            harness: .claudeCode,
+            harnessNext: nil,
+            flowName: "pr",
+            title: nil,
+            progress: "1/3",
+            activeView: nil,
+            since: nil,
+            badge: "running",
+            state: .running,
+            detail: nil,
+            awaitingIdle: nil,
+            limitResetsAt: nil,
+            controls: [],
+            interactive: false,
+            overnight: false,
+            pendingLandHold: nil,
+            landHoldEditable: false,
+            upNext: nil,
+            startAfter: nil,
+            landAfter: nil)
+        return FlowEntry(
+            machine: "mac",
+            project: ProjectTag(id: 1, name: "lune", colour: .blue),
+            worktree: worktree,
+            worktreeName: name,
+            flow: running,
+            terminal: nil)
+    }
+
+    @Test func landAfterFlowOptionsReflowsAtAccessibilityDynamicType() {
+        let entry = sampleRunningFlowEntry(worktree: 1, name: "feature-adaptive-land-after")
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let unselectedOptions = VStack {
+            LandAfterFlowOptions(flows: [entry], after: .constant(.typed("")))
+        }
+        let selectedOptions = VStack {
+            LandAfterFlowOptions(flows: [entry], after: .constant(.flow(worktree: 1)))
+        }
+
+        let standardHost = UIHostingController(rootView: selectedOptions.dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: selectedOptions.dynamicTypeSize(.accessibility5))
+        let wideStandardUnselectedHost = UIHostingController(
+            rootView: unselectedOptions.dynamicTypeSize(.large))
+        let wideStandardSelectedHost = UIHostingController(
+            rootView: selectedOptions.dynamicTypeSize(.large))
+        let wideAccessibilityUnselectedHost = UIHostingController(
+            rootView: unselectedOptions.dynamicTypeSize(.accessibility5))
+        let wideAccessibilitySelectedHost = UIHostingController(
+            rootView: selectedOptions.dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
+        let wideStandardUnselectedSize = wideStandardUnselectedHost.sizeThatFits(in: wideBounds)
+        let wideStandardSelectedSize = wideStandardSelectedHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilityUnselectedSize = wideAccessibilityUnselectedHost.sizeThatFits(
+            in: wideBounds)
+        let wideAccessibilitySelectedSize = wideAccessibilitySelectedHost.sizeThatFits(
+            in: wideBounds)
+
+        #expect(standardSize.width <= narrowBounds.width)
+        #expect(standardSize.height > 0)
+        #expect(accessibilitySize.width <= narrowBounds.width)
+        #expect(accessibilitySize.height > standardSize.height)
+        #expect(wideStandardSelectedSize.height == wideStandardUnselectedSize.height)
+        #expect(wideAccessibilitySelectedSize.height > wideAccessibilityUnselectedSize.height)
     }
 }
