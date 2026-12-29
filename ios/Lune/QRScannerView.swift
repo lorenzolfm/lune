@@ -16,6 +16,7 @@ struct QRScannerSheet: View {
             isAvailable: DataScannerViewController.isAvailable
         )
     )
+    @State private var surface = UUID()
 
     var body: some View {
         NavigationStack {
@@ -51,6 +52,8 @@ struct QRScannerSheet: View {
                 }
             }
         }
+        .onAppear { announcements.uncover(surface) }
+        .onDisappear { announcements.close(surface) }
     }
 
     private func handlePayloads(_ payloads: [String]) -> Bool {
@@ -61,7 +64,7 @@ struct QRScannerSheet: View {
             onScan(link)
             return true
         case .invalid(let message):
-            announcements.post(Spoken.error(message))
+            announcements.post(Spoken.error(message), on: surface)
             sensory.fire(.error)
             return false
         case .ignored:
@@ -70,7 +73,9 @@ struct QRScannerSheet: View {
     }
 
     private func handleUnavailable(_ reason: QRScannerUnavailable) {
-        state.markUnavailable(reason)
+        if state.markUnavailable(reason) {
+            announcements.post(Spoken.cameraUnavailable(reason.message), on: surface)
+        }
     }
 
     private func unavailableView(_ reason: QRScannerUnavailable) -> some View {

@@ -72,7 +72,12 @@ final class PairingCoordinator {
             return .failure(PairingFailure(message: "Pairing is already in progress."))
         }
         isPairing = true
-        defer { isPairing = false }
+        let pending = announcements.post(
+            Spoken.pairingMachine, settles: AnnouncementBus.busySettle)
+        defer {
+            announcements.cancel(pending)
+            isPairing = false
+        }
         do {
             let canonical = try await claim(link.host, link.token)
             let resolved: String
@@ -99,6 +104,18 @@ final class PairingCoordinator {
 
 struct PairingFailure: Error, Equatable {
     let message: String
+}
+
+extension Spoken {
+    static let pairingMachine = Spoken("Pairing…", .low)
+
+    static func cameraUnavailable(_ reason: String) -> Spoken {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Spoken.error("Camera unavailable")
+        }
+        return Spoken.error("Camera unavailable: \(trimmed)")
+    }
 }
 
 struct QRScannerUnavailable: Equatable, Sendable {
