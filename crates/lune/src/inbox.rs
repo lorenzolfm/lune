@@ -11,6 +11,8 @@ use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::github::{IssuePage, PullPage};
 use lune_protocol::v1 as api;
 use luned::journal::Kind;
+use luned::keys::SingleKeyShortcuts;
+use luned::links::PageLink;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -267,6 +269,7 @@ pub struct EndedEvent {
     pub worktree: Option<String>,
     pub agent: Option<String>,
     pub preview: String,
+    pub link: Option<PageLink>,
 }
 
 #[must_use]
@@ -284,6 +287,7 @@ pub fn ended_of_api(response: &api::JournalResponse, wall: SystemTime) -> Vec<En
             }
             let kind = EventKind::parse(&event.kind);
             let preview = event_preview(&kind, event);
+            let link = event_link(event);
             Some(EndedEvent {
                 at,
                 kind,
@@ -291,6 +295,7 @@ pub fn ended_of_api(response: &api::JournalResponse, wall: SystemTime) -> Vec<En
                 worktree: clean_opt(event.worktree.as_deref()),
                 agent: clean_opt(event.agent.as_deref()),
                 preview,
+                link,
             })
         })
         .collect();
@@ -349,6 +354,17 @@ fn compact_pr(raw: &str) -> String {
 
 fn compact_issue(raw: &str) -> String {
     IssuePage::parse(raw).map_or_else(|_| raw.to_owned(), |page| page.label())
+}
+
+fn event_link(event: &api::JournalEvent) -> Option<PageLink> {
+    clean_opt(event.pr.as_deref())
+        .and_then(|raw| PullPage::parse(&raw).ok())
+        .and_then(|page| PageLink::of_pull(&page))
+        .or_else(|| {
+            clean_opt(event.issue.as_deref())
+                .and_then(|raw| IssuePage::parse(&raw).ok())
+                .and_then(|page| PageLink::of_issue(&page))
+        })
 }
 
 fn event_preview(kind: &EventKind, event: &api::JournalEvent) -> String {
@@ -506,6 +522,7 @@ pub struct InboxEntry {
     project: String,
     preview: String,
     place: Option<Place>,
+    link: Option<PageLink>,
     kind: InboxKind,
 }
 
@@ -535,6 +552,11 @@ impl InboxEntry {
     #[must_use]
     pub fn place(&self) -> Option<&Place> {
         self.place.as_ref()
+    }
+
+    #[must_use]
+    pub fn link(&self) -> Option<&PageLink> {
+        self.link.as_ref()
     }
 
     #[must_use]
@@ -971,6 +993,7 @@ pub fn assemble(
                 project,
                 preview,
                 place: input.place,
+                link: None,
                 kind: InboxKind::Need {
                     id: input.id,
                     since,
@@ -1026,6 +1049,7 @@ pub fn assemble(
                     project,
                     preview,
                     place: input.place,
+                    link: None,
                     kind: InboxKind::Waiting {
                         identity,
                         ordinal,
@@ -1054,6 +1078,7 @@ pub fn assemble(
                     project,
                     preview,
                     place: input.place,
+                    link: None,
                     kind: InboxKind::Waiting {
                         identity,
                         ordinal,
@@ -1087,6 +1112,7 @@ pub fn assemble(
                     project,
                     preview,
                     place: input.place,
+                    link: None,
                     kind: InboxKind::FinishedView {
                         identity,
                         ordinal,
@@ -1135,6 +1161,7 @@ pub fn assemble(
             project,
             preview: input.event.preview.clone(),
             place: input.place,
+            link: input.event.link.clone(),
             kind: InboxKind::FinishedEnded {
                 at: input.event.at,
                 ordinal,
@@ -1215,6 +1242,7 @@ pub fn assemble_activity(
             project,
             preview: input.event.preview.clone(),
             place: input.place,
+            link: input.event.link.clone(),
             kind: InboxKind::Activity {
                 at: input.event.at,
                 ordinal,
@@ -1230,12 +1258,42 @@ pub fn assemble_activity(
 }
 
 #[must_use]
+pub(crate) fn cycle_filter_key(shortcuts: SingleKeyShortcuts) -> String {
+    match shortcuts {
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
+            crate::menu::single_key_label(crate::menu::Label::char(CYCLE_FILTER), shortcuts)
+        }
+        SingleKeyShortcuts::Disabled => {
+            crate::menu::space_keys(crate::actions::Action::InboxCycleActivityFilter)
+        }
+    }
+}
+
+#[must_use]
+fn toggle_activity_key(shortcuts: SingleKeyShortcuts) -> String {
+    match shortcuts {
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
+            crate::menu::single_key_label(crate::menu::Label::char(TOGGLE_ACTIVITY), shortcuts)
+        }
+        SingleKeyShortcuts::Disabled => {
+            crate::menu::space_keys(crate::actions::Action::InboxToggleActivity)
+        }
+    }
+}
+
+#[must_use]
 pub fn activity_headers(
     filter: ActivityFilter,
+    shortcuts: SingleKeyShortcuts,
     offline: &[String],
     journal_errors: &[(String, String)],
 ) -> Vec<String> {
-    let mut lines = vec![format!("Activity · {}", filter.name())];
+    let cycle = cycle_filter_key(shortcuts);
+    let toggle = toggle_activity_key(shortcuts);
+    let mut lines = vec![format!(
+        "Activity · {} · {cycle} filter · {toggle} inbox",
+        filter.name()
+    )];
     lines.extend(offline_headers(offline, journal_errors));
     lines
 }
@@ -1389,6 +1447,7 @@ mod tests {
             worktree: Some("feat-inbox".to_owned()),
             agent: Some("codex".to_owned()),
             preview: "All checks green".to_owned(),
+            link: None,
         };
 
         let entries = assemble(
@@ -1990,6 +2049,7 @@ mod tests {
                 worktree: None,
                 agent: None,
                 preview: "expired".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 200),
@@ -1998,6 +2058,7 @@ mod tests {
                 worktree: Some("wt-flow".to_owned()),
                 agent: None,
                 preview: "flow ship".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 400),
@@ -2006,6 +2067,7 @@ mod tests {
                 worktree: Some("wt-pr".to_owned()),
                 agent: None,
                 preview: "#42 — clippy failed".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 600),
@@ -2014,6 +2076,7 @@ mod tests {
                 worktree: Some("wt-rev".to_owned()),
                 agent: None,
                 preview: "#42 — LGTM".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 800),
@@ -2022,6 +2085,7 @@ mod tests {
                 worktree: None,
                 agent: None,
                 preview: "future unknown kind".to_owned(),
+                link: None,
             },
         ];
 
@@ -2212,5 +2276,137 @@ mod tests {
         let def_wide = plain(def_entry, 60);
         assert!(def_wide.contains("errored"), "{def_wide}");
         assert!(!def_wide.contains("Error: errored"), "{def_wide}");
+    }
+
+    #[test]
+    fn ended_of_api_retains_page_links_for_pull_github_issue_and_linear_issue() {
+        let wall = ts(10_000);
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let gh_issue_url = "https://github.com/lorenzolfm/lune/issues/77";
+        let linear_url = "https://linear.app/lune/issue/ENG-123";
+        let response = api::JournalResponse {
+            events: vec![
+                api::JournalEvent {
+                    at: Some(proto_ts(9_900)),
+                    kind: "pr_merged".to_owned(),
+                    project: Some("lune".to_owned()),
+                    pr: Some(pr_url.to_owned()),
+                    title: Some("Ship hints".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(9_800)),
+                    kind: "issue_filed".to_owned(),
+                    project: Some("lune".to_owned()),
+                    issue: Some(gh_issue_url.to_owned()),
+                    title: Some("Track empty state".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(9_700)),
+                    kind: "issue_filed".to_owned(),
+                    project: Some("lune".to_owned()),
+                    pr: Some("not-a-url".to_owned()),
+                    issue: Some(linear_url.to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(9_600)),
+                    kind: "flow_started".to_owned(),
+                    project: Some("lune".to_owned()),
+                    pr: Some("invalid".to_owned()),
+                    issue: Some("also-invalid".to_owned()),
+                    flow: Some("ship".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+            ],
+            ..api::JournalResponse::default()
+        };
+
+        let events = ended_of_api(&response, wall);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[0].link.as_ref().map(PageLink::url).as_deref(),
+            Some(pr_url)
+        );
+        assert_eq!(
+            events[1].link.as_ref().map(PageLink::url).as_deref(),
+            Some(gh_issue_url)
+        );
+        assert_eq!(
+            events[2].link.as_ref().map(PageLink::url).as_deref(),
+            Some(linear_url)
+        );
+        assert_eq!(events[3].link, None);
+
+        let entries = assemble_activity(
+            events
+                .iter()
+                .map(|event| EndedInput {
+                    on: Machine::Local,
+                    machine: None,
+                    project: None,
+                    worktree: None,
+                    event,
+                    place: None,
+                })
+                .collect(),
+            ActivityFilter::All,
+            wall,
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0].link().map(PageLink::url).as_deref(),
+            Some(pr_url)
+        );
+        assert_eq!(
+            entries[1].link().map(PageLink::url).as_deref(),
+            Some(gh_issue_url)
+        );
+        assert_eq!(
+            entries[2].link().map(PageLink::url).as_deref(),
+            Some(linear_url)
+        );
+        assert_eq!(entries[3].link(), None);
+    }
+
+    #[test]
+    fn activity_headers_include_shortcut_aware_filter_and_inbox_hints() {
+        let enabled = activity_headers(
+            ActivityFilter::PullRequests,
+            SingleKeyShortcuts::Enabled,
+            &["box".to_owned()],
+            &[],
+        );
+        assert_eq!(
+            enabled,
+            vec![
+                "Activity · PRs · c filter · t inbox".to_owned(),
+                "offline: box".to_owned(),
+            ]
+        );
+
+        let alt = activity_headers(
+            ActivityFilter::Reviews,
+            SingleKeyShortcuts::Alt,
+            &[],
+            &[("local".to_owned(), "boom".to_owned())],
+        );
+        assert_eq!(
+            alt,
+            vec![
+                "Activity · Reviews · Alt c filter · Alt t inbox".to_owned(),
+                "local: boom".to_owned(),
+            ]
+        );
+
+        let disabled =
+            activity_headers(ActivityFilter::All, SingleKeyShortcuts::Disabled, &[], &[]);
+        let cycle = crate::menu::space_keys(crate::actions::Action::InboxCycleActivityFilter);
+        let toggle = crate::menu::space_keys(crate::actions::Action::InboxToggleActivity);
+        assert_eq!(
+            disabled,
+            vec![format!("Activity · All · {cycle} filter · {toggle} inbox")]
+        );
     }
 }

@@ -8825,49 +8825,102 @@ fn title(keys: &Keys) -> String {
 pub fn sidebar_hint(
     width: usize,
     showing: Showing,
+    inbox_mode: crate::inbox::InboxMode,
     mode: SingleKeyShortcuts,
 ) -> (Line<'static>, Spots<KeyEvent>) {
-    let (search, help) = match mode {
-        SingleKeyShortcuts::Enabled => (("/", " search", " find"), ("?", " keys", " keys")),
-        SingleKeyShortcuts::Alt => (("Alt /", " search", " find"), ("Alt ?", " keys", " keys")),
-        SingleKeyShortcuts::Disabled => (("Find", "", ""), ("Keys", "", "")),
-    };
-    let navigate = match showing {
-        Showing::Work => (
-            KeyCode::Char(Command::Search.key()),
-            search.0,
-            search.1,
-            search.2,
+    let (search, help, activity, inbox, filter) = match mode {
+        SingleKeyShortcuts::Enabled => (
+            ("/", " search", " find"),
+            ("?", " keys", " keys"),
+            ("t", " activity", " act"),
+            ("t", " inbox", " inbox"),
+            ("c", " filter", " filter"),
         ),
-        Showing::Flows | Showing::Reviews | Showing::Orchestrators | Showing::Inbox => {
-            (KeyCode::Tab, "Tab", " next", " next")
-        }
+        SingleKeyShortcuts::Alt => (
+            ("Alt /", " search", " find"),
+            ("Alt ?", " keys", " keys"),
+            ("Alt t", " activity", " act"),
+            ("Alt t", " inbox", " inbox"),
+            ("Alt c", " filter", " filter"),
+        ),
+        SingleKeyShortcuts::Disabled => (
+            ("Find", "", ""),
+            ("Keys", "", ""),
+            ("Activity", "", ""),
+            ("Inbox", "", ""),
+            ("Filter", "", ""),
+        ),
     };
-    let items = [
-        (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
-        navigate,
-        (KeyCode::Char(ALL_KEYS), help.0, help.1, help.2),
-    ];
     const {
         assert!(SIDEBAR_MENU == ' ');
         assert!(Command::Search.key() == '/');
         assert!(ALL_KEYS == '?');
+        assert!(crate::inbox::TOGGLE_ACTIVITY == 't');
+        assert!(crate::inbox::CYCLE_FILTER == 'c');
     }
+    let space = (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd");
+    let help_item = (KeyCode::Char(ALL_KEYS), help.0, help.1, help.2);
+    let items: Vec<(KeyCode, &str, &str, &str)> = match showing {
+        Showing::Work => vec![
+            space,
+            (
+                KeyCode::Char(Command::Search.key()),
+                search.0,
+                search.1,
+                search.2,
+            ),
+            help_item,
+        ],
+        Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
+            vec![space, (KeyCode::Tab, "Tab", " next", " next"), help_item]
+        }
+        Showing::Inbox => match inbox_mode {
+            crate::inbox::InboxMode::Inbox => vec![
+                space,
+                (
+                    KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY),
+                    activity.0,
+                    activity.1,
+                    activity.2,
+                ),
+                help_item,
+            ],
+            crate::inbox::InboxMode::Activity(_) => vec![
+                space,
+                (
+                    KeyCode::Char(crate::inbox::CYCLE_FILTER),
+                    filter.0,
+                    filter.1,
+                    filter.2,
+                ),
+                (
+                    KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY),
+                    inbox.0,
+                    inbox.1,
+                    inbox.2,
+                ),
+                help_item,
+            ],
+        },
+    };
     let room = width.saturating_sub(1);
     let dim = Style::new().fg(moonlight::MUTE);
     let accent = Style::new().fg(ACCENT);
-    let candidates: [(&str, [Option<&str>; 3]); 3] = [
-        (
-            " · ",
-            [Some(items[0].2), Some(items[1].2), Some(items[2].2)],
-        ),
-        (
-            " · ",
-            [Some(items[0].3), Some(items[1].3), Some(items[2].3)],
-        ),
-        (" · ", [None, None, None]),
-    ];
-    let measure = |(separator, labels): &(&str, [Option<&str>; 3])| -> usize {
+    let full_labels: Vec<Option<&str>> = items.iter().map(|item| Some(item.2)).collect();
+    let short_labels: Vec<Option<&str>> = items.iter().map(|item| Some(item.3)).collect();
+    let no_labels: Vec<Option<&str>> = vec![None; items.len()];
+    let mut candidates: Vec<(&str, Vec<Option<&str>>)> =
+        vec![(" · ", full_labels), (" · ", short_labels)];
+    if showing == Showing::Inbox {
+        let focus_labels: Vec<Option<&str>> = items
+            .iter()
+            .enumerate()
+            .map(|(at, item)| (at > 0 && at + 1 < items.len()).then_some(item.2))
+            .collect();
+        candidates.push((" · ", focus_labels));
+    }
+    candidates.push((" · ", no_labels.clone()));
+    let measure = |(separator, labels): &(&str, Vec<Option<&str>>)| -> usize {
         let mut total = 0;
         for (at, ((_, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
             if at > 0 {
@@ -8883,11 +8936,11 @@ pub fn sidebar_hint(
     let (separator, labels) = candidates
         .into_iter()
         .find(|candidate| measure(candidate) <= room)
-        .unwrap_or((" ", [None, None, None]));
+        .unwrap_or((" ", no_labels));
     let mut spans = vec![Span::raw(" ")];
     let mut spots = Spots::default();
     let mut column = 1usize;
-    for (at, ((key, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
+    for (at, ((key, key_text, ..), label)) in items.iter().zip(&labels).enumerate() {
         if at > 0 {
             spans.push(Span::styled(separator, dim));
             column += separator.width();
@@ -8895,9 +8948,11 @@ pub fn sidebar_hint(
         let start = column;
         spans.push(Span::styled(*key_text, accent));
         column += key_text.width();
-        if let Some(label) = label {
+        if let Some(label) = label
+            && !label.is_empty()
+        {
             column += label.width();
-            spans.push(Span::styled(label, dim));
+            spans.push(Span::styled(*label, dim));
         }
         if column <= width {
             spots.add(0, start..column, KeyEvent::from(*key));
@@ -10478,8 +10533,14 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
-        let sidebar_hint =
-            |width, showing| sidebar_hint(width, showing, SingleKeyShortcuts::Enabled);
+        let sidebar_hint = |width, showing| {
+            sidebar_hint(
+                width,
+                showing,
+                crate::inbox::InboxMode::Inbox,
+                SingleKeyShortcuts::Enabled,
+            )
+        };
         let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
         let hint = hint.to_string();
         let tab = hint.find("Tab next").unwrap();
@@ -10525,6 +10586,122 @@ mod tests {
         assert_eq!(Top::of('r'), None);
         assert_eq!(Top::of('d'), Some(Top::Chord(SidebarChord::Close)));
         assert_eq!(Top::of('b'), None);
+    }
+
+    #[test]
+    fn sidebar_hint_adapts_to_inbox_mode_shortcuts_and_narrow_widths() {
+        let spot_for = |hint: &str, spots: &Spots<KeyEvent>, needle: &str| {
+            let offset = hint
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in {hint:?}"));
+            let column = u16::try_from(hint[..offset].width()).unwrap();
+            spots.at(ratatui::layout::Position::new(column, 0)).copied()
+        };
+
+        for (mode, activity_label, filter_label, inbox_label) in [
+            (
+                SingleKeyShortcuts::Enabled,
+                "t activity",
+                "c filter",
+                "t inbox",
+            ),
+            (
+                SingleKeyShortcuts::Alt,
+                "Alt t activity",
+                "Alt c filter",
+                "Alt t inbox",
+            ),
+            (SingleKeyShortcuts::Disabled, "Activity", "Filter", "Inbox"),
+        ] {
+            let (inbox_line, inbox_spots) =
+                sidebar_hint(60, Showing::Inbox, crate::inbox::InboxMode::Inbox, mode);
+            let inbox_text = inbox_line.to_string();
+            assert_eq!(
+                spot_for(&inbox_text, &inbox_spots, activity_label),
+                Some(KeyEvent::from(KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)))
+            );
+
+            let (activity_line, activity_spots) = sidebar_hint(
+                60,
+                Showing::Inbox,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All),
+                mode,
+            );
+            let activity_text = activity_line.to_string();
+            assert_eq!(
+                spot_for(&activity_text, &activity_spots, filter_label),
+                Some(KeyEvent::from(KeyCode::Char(crate::inbox::CYCLE_FILTER)))
+            );
+            assert_eq!(
+                spot_for(&activity_text, &activity_spots, inbox_label),
+                Some(KeyEvent::from(KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)))
+            );
+        }
+
+        assert_eq!(
+            sidebar_hint(
+                32,
+                Showing::Inbox,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::PullRequests),
+                SingleKeyShortcuts::Enabled,
+            )
+            .0
+            .to_string(),
+            " Space · c filter · t inbox · ?"
+        );
+        assert_eq!(
+            sidebar_hint(
+                18,
+                Showing::Inbox,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All),
+                SingleKeyShortcuts::Enabled,
+            )
+            .0
+            .to_string(),
+            " Space · c · t · ?"
+        );
+        assert_eq!(
+            sidebar_hint(
+                12,
+                Showing::Inbox,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All),
+                SingleKeyShortcuts::Enabled,
+            )
+            .0
+            .to_string(),
+            " Space c t ?"
+        );
+
+        for mode in [
+            SingleKeyShortcuts::Enabled,
+            SingleKeyShortcuts::Alt,
+            SingleKeyShortcuts::Disabled,
+        ] {
+            for inbox_mode in [
+                crate::inbox::InboxMode::Inbox,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::Reviews),
+            ] {
+                for width in [4, 8, 12, 16, 20, 24, 30, 35, 40, 60] {
+                    let (line, spots) = sidebar_hint(width, Showing::Inbox, inbox_mode, mode);
+                    let text = line.to_string();
+                    if width >= 25 {
+                        assert!(
+                            text.width() <= width,
+                            "mode={mode:?} inbox_mode={inbox_mode:?} width={width} overflowed: {text:?}"
+                        );
+                    }
+                    assert!(
+                        spots
+                            .at(ratatui::layout::Position::new(
+                                u16::try_from(width).unwrap(),
+                                0
+                            ))
+                            .is_none(),
+                        "spot out of bounds for width={width}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

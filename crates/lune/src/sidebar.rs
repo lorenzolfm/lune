@@ -5355,6 +5355,7 @@ impl Sidebar {
                 state.show_hidden_reviews,
                 mode,
             ));
+            state.refresh_inbox_header();
         });
     }
 
@@ -8141,6 +8142,50 @@ impl SidebarState {
         }
     }
 
+    fn refresh_inbox_header(&mut self) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let crate::inbox::InboxMode::Activity(filter) = self.inbox_mode else {
+            return;
+        };
+        let mut offline = Vec::new();
+        let mut journal_errors = Vec::new();
+        for (machine, seen) in machines(host, &self.shelves).each() {
+            if self
+                .project_filter
+                .as_ref()
+                .is_some_and(|(on, _)| *on != machine)
+            {
+                continue;
+            }
+            let Ok(_) = seen else {
+                if let Err(Away::Reaching | Away::Unreached { .. }) = seen
+                    && let Some(dest) = machine.destination()
+                {
+                    offline.push(dest.to_string());
+                }
+                continue;
+            };
+            let machine_name = machine
+                .destination()
+                .map_or_else(|| self.this.clone(), ToString::to_string);
+            if let Some(why) = self
+                .inbox_ended
+                .get(&machine)
+                .and_then(|listing| listing.error.as_deref())
+            {
+                journal_errors.push((machine_name, why.to_owned()));
+            }
+        }
+        self.inbox.set_header(crate::inbox::activity_headers(
+            filter,
+            self.single_key_shortcuts,
+            &offline,
+            &journal_errors,
+        ));
+    }
+
     fn rebuild_inbox(&mut self, wall: SystemTime) {
         let Some(host) = self.host.as_ref() else {
             self.clear_inbox();
@@ -8378,6 +8423,7 @@ impl SidebarState {
                 self.inbox.set(entries);
                 self.inbox.set_header(crate::inbox::activity_headers(
                     filter,
+                    self.single_key_shortcuts,
                     &offline,
                     &journal_errors,
                 ));
@@ -8897,6 +8943,8 @@ impl SidebarState {
                             on: entry.on().clone(),
                             place: place.clone(),
                         }
+                    } else if let Some(link) = entry.link() {
+                        Asked::Browse(link.clone())
                     } else {
                         self.notify(Level::Info, INBOX_NO_VIEW.to_owned());
                         Asked::Nothing
@@ -8973,27 +9021,37 @@ impl SidebarState {
                     NO_REVIEWS
                 },
             )),
-            Showing::Inbox => Some(self.inbox.render_viewport(
-                width,
-                room,
-                wall,
-                match self.inbox_mode {
-                    crate::inbox::InboxMode::Inbox => {
-                        if filtered {
-                            NO_FILTERED_INBOX
-                        } else {
-                            NO_INBOX
-                        }
-                    }
-                    crate::inbox::InboxMode::Activity(_) => {
-                        if filtered {
+            Showing::Inbox => {
+                let empty: std::borrow::Cow<'static, str> = match self.inbox_mode {
+                    crate::inbox::InboxMode::Inbox => std::borrow::Cow::Borrowed(if filtered {
+                        NO_FILTERED_INBOX
+                    } else {
+                        NO_INBOX
+                    }),
+                    crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All) => {
+                        std::borrow::Cow::Borrowed(if filtered {
                             NO_FILTERED_ACTIVITY
                         } else {
                             NO_ACTIVITY
+                        })
+                    }
+                    crate::inbox::InboxMode::Activity(filter) => {
+                        let cycle = crate::inbox::cycle_filter_key(self.single_key_shortcuts);
+                        if filtered {
+                            std::borrow::Cow::Owned(format!(
+                                "no {} activity in filtered project · press {cycle} to switch filter",
+                                filter.name()
+                            ))
+                        } else {
+                            std::borrow::Cow::Owned(format!(
+                                "no {} activity · press {cycle} to switch filter",
+                                filter.name()
+                            ))
                         }
                     }
-                },
-            )),
+                };
+                Some(self.inbox.render_viewport(width, room, wall, &empty))
+            }
         }
     }
 
@@ -9060,6 +9118,8 @@ impl SidebarState {
                                     on: entry.on().clone(),
                                     place: place.clone(),
                                 }
+                            } else if let Some(link) = entry.link() {
+                                Asked::Browse(link.clone())
                             } else {
                                 self.notify(Level::Info, INBOX_NO_VIEW.to_owned());
                                 Asked::Take
@@ -15295,8 +15355,12 @@ impl SidebarState {
             }
             Bottom::Hint => {
                 if room >= 1 {
-                    let (line, spots) =
-                        menu::sidebar_hint(width, self.showing, self.single_key_shortcuts);
+                    let (line, spots) = menu::sidebar_hint(
+                        width,
+                        self.showing,
+                        self.inbox_mode,
+                        self.single_key_shortcuts,
+                    );
                     let added = notes.extend_bottom(vec![line], None, width);
                     SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
                 } else {
@@ -36608,7 +36672,8 @@ mod tests {
             let mut sidebar = two_sessions();
             sidebar.focus(Keys::Sidebar, now.system);
             sidebar.set_single_key_shortcuts(mode);
-            let (line, spots) = menu::sidebar_hint(40, Showing::Work, mode);
+            let (line, spots) =
+                menu::sidebar_hint(40, Showing::Work, crate::inbox::InboxMode::Inbox, mode);
             let line = line.to_string();
             let click = |sidebar: &mut Sidebar, label: &str| {
                 let column = line[..line.find(label).unwrap()].width();
@@ -37108,6 +37173,7 @@ mod tests {
             worktree: Some("Tab #2".to_owned()),
             agent: Some("claude".to_owned()),
             preview: "All unit tests pass".to_owned(),
+            link: None,
         }];
         assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(ended), test_wall()));
 
@@ -37197,6 +37263,7 @@ mod tests {
                 worktree: Some(format!("{older_dir}/src")),
                 agent: Some("claude".to_owned()),
                 preview: "Finished in subdir".to_owned(),
+                link: None,
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(10),
@@ -37205,6 +37272,7 @@ mod tests {
                 worktree: Some("/tmp/removed/deleted-wt".to_owned()),
                 agent: Some("codex".to_owned()),
                 preview: "Cleaned up".to_owned(),
+                link: None,
             },
         ];
         assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(local_ended), test_wall()));
@@ -37215,6 +37283,7 @@ mod tests {
             worktree: Some("/tmp/unplaced/scratch".to_owned()),
             agent: Some("claude".to_owned()),
             preview: "Remote unplaced run".to_owned(),
+            link: None,
         }];
         assert!(sidebar.inbox_ended_listed(remote_machine.clone(), Ok(remote_ended), test_wall()));
 
@@ -37323,6 +37392,7 @@ mod tests {
                 worktree: Some("Tab #2".to_owned()),
                 agent: None,
                 preview: "#42 Add activity feed".to_owned(),
+                link: None,
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(10),
@@ -37331,6 +37401,7 @@ mod tests {
                 worktree: Some("/tmp/pruned/gone-wt".to_owned()),
                 agent: None,
                 preview: "flow ship".to_owned(),
+                link: None,
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(20),
@@ -37339,6 +37410,7 @@ mod tests {
                 worktree: None,
                 agent: None,
                 preview: "#99 — LGTM".to_owned(),
+                link: None,
             },
             crate::inbox::EndedEvent {
                 at: test_wall() - Duration::from_secs(30),
@@ -37347,6 +37419,7 @@ mod tests {
                 worktree: Some("Tab #2".to_owned()),
                 agent: Some("claude".to_owned()),
                 preview: "Finished turn".to_owned(),
+                link: None,
             },
         ];
         assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(events), test_wall()));
@@ -37956,5 +38029,269 @@ mod tests {
                 .text()
                 .contains("read aloud: luned does not reach dev@box now")
         }));
+    }
+
+    #[test]
+    fn inbox_footer_hints_and_activity_empty_states_reflect_mode_and_filters() {
+        let now = moment(160_000);
+        for (mode, activity_label, filter_label, inbox_label, expected_header_cycle) in [
+            (
+                SingleKeyShortcuts::Enabled,
+                "t activity",
+                "c filter",
+                "t inbox",
+                "c filter",
+            ),
+            (
+                SingleKeyShortcuts::Alt,
+                "Alt t activity",
+                "Alt c filter",
+                "Alt t inbox",
+                "Alt c filter",
+            ),
+            (
+                SingleKeyShortcuts::Disabled,
+                "Activity",
+                "Filter",
+                "Inbox",
+                "Space l C filter",
+            ),
+        ] {
+            let mut sidebar = two_sessions();
+            sidebar.focus(Keys::Sidebar, now.system);
+            sidebar.set_single_key_shortcuts(mode);
+            sidebar.show_section(Showing::Inbox, now.system);
+
+            let (inbox_line, inbox_spots) =
+                menu::sidebar_hint(60, Showing::Inbox, sidebar.state().inbox_mode, mode);
+            let inbox_text = inbox_line.to_string();
+            let act_col = inbox_text[..inbox_text.find(activity_label).unwrap()].width();
+            let act_key = inbox_spots
+                .at(Position::new(u16::try_from(act_col).unwrap(), 0))
+                .unwrap();
+            assert_eq!(
+                sidebar.keys_clicked(Keyed::Legend, act_key, now),
+                Asked::Nothing
+            );
+            assert_eq!(
+                sidebar.state().inbox_mode,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All)
+            );
+            let activity_view = drawn_whole(&mut sidebar, 60, 24);
+            assert!(
+                activity_view.contains(expected_header_cycle),
+                "mode={mode:?}:\n{activity_view}"
+            );
+
+            let (act_line, act_spots) =
+                menu::sidebar_hint(60, Showing::Inbox, sidebar.state().inbox_mode, mode);
+            let act_text = act_line.to_string();
+            let filter_col = act_text[..act_text.find(filter_label).unwrap()].width();
+            let filter_key = act_spots
+                .at(Position::new(u16::try_from(filter_col).unwrap(), 0))
+                .unwrap();
+            assert_eq!(
+                sidebar.keys_clicked(Keyed::Legend, filter_key, now),
+                Asked::Nothing
+            );
+            assert_eq!(
+                sidebar.state().inbox_mode,
+                crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::Agents)
+            );
+
+            let inbox_col = act_text[..act_text.find(inbox_label).unwrap()].width();
+            let inbox_key = act_spots
+                .at(Position::new(u16::try_from(inbox_col).unwrap(), 0))
+                .unwrap();
+            assert_eq!(
+                sidebar.keys_clicked(Keyed::Legend, inbox_key, now),
+                Asked::Nothing
+            );
+            assert_eq!(sidebar.state().inbox_mode, crate::inbox::InboxMode::Inbox);
+        }
+
+        let mut sidebar = two_sessions();
+        let older_id = sidebar
+            .state()
+            .shelves
+            .iter()
+            .find(|shelf| shelf.machine == Machine::Local)
+            .and_then(|shelf| shelf.kept())
+            .and_then(|projects| {
+                projects
+                    .iter()
+                    .find(|known| known.project.listed().name().as_str() == "older")
+            })
+            .map(|known| known.project.id())
+            .expect("older project exists");
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.show_section(Showing::Inbox, test_wall());
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)),
+            Asked::Nothing
+        );
+
+        let all_empty = drawn_whole(&mut sidebar, 60, 24);
+        assert!(all_empty.contains(NO_ACTIVITY), "{all_empty}");
+
+        let _ = pressed(&mut sidebar, KeyCode::Char(crate::inbox::CYCLE_FILTER));
+        let _ = pressed(&mut sidebar, KeyCode::Char(crate::inbox::CYCLE_FILTER));
+        let _ = pressed(&mut sidebar, KeyCode::Char(crate::inbox::CYCLE_FILTER));
+        let prs_empty = drawn_whole(&mut sidebar, 60, 24);
+        assert!(
+            prs_empty.contains("no PRs activity · press c to switch filter"),
+            "{prs_empty}"
+        );
+        assert!(!prs_empty.contains(NO_ACTIVITY), "{prs_empty}");
+
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        let prs_alt_empty = drawn_whole(&mut sidebar, 60, 24);
+        assert!(
+            prs_alt_empty.contains("Activity · PRs · Alt c filter · Alt t inbox"),
+            "{prs_alt_empty}"
+        );
+        assert!(
+            prs_alt_empty.contains("no PRs activity · press Alt c to switch filter"),
+            "{prs_alt_empty}"
+        );
+
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Enabled);
+        sidebar.filter_project(Machine::Local, older_id, test_wall());
+        let prs_filtered_empty = drawn_whole(&mut sidebar, 80, 24);
+        assert!(
+            prs_filtered_empty
+                .contains("no PRs activity in filtered project · press c to switch filter"),
+            "{prs_filtered_empty}"
+        );
+    }
+
+    #[test]
+    fn inbox_activity_fallback_opens_page_links_on_enter_and_click_and_keeps_worktree_navigation() {
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.show_section(Showing::Inbox, test_wall());
+
+        let pr_link = luned::links::PageLink::of_pull(
+            &lune_protocol::github::PullPage::parse("https://github.com/lorenzolfm/lune/pull/42")
+                .unwrap(),
+        )
+        .unwrap();
+        let linear_link = luned::links::PageLink::of_issue(
+            &lune_protocol::github::IssuePage::parse("https://linear.app/lune/issue/ENG-123")
+                .unwrap(),
+        )
+        .unwrap();
+
+        let events = vec![
+            crate::inbox::EndedEvent {
+                at: test_wall(),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::PrOpened),
+                project: Some("older".to_owned()),
+                worktree: Some("Tab #2".to_owned()),
+                agent: None,
+                preview: "#42 Live worktree PR".to_owned(),
+                link: Some(pr_link.clone()),
+            },
+            crate::inbox::EndedEvent {
+                at: test_wall() - Duration::from_secs(10),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::PrMerged),
+                project: Some("older".to_owned()),
+                worktree: Some("/tmp/pruned/merged-wt".to_owned()),
+                agent: None,
+                preview: "#42 Merged pruned PR".to_owned(),
+                link: Some(pr_link.clone()),
+            },
+            crate::inbox::EndedEvent {
+                at: test_wall() - Duration::from_secs(20),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::IssueFiled),
+                project: Some("older".to_owned()),
+                worktree: None,
+                agent: None,
+                preview: "ENG-123 Filed issue".to_owned(),
+                link: Some(linear_link.clone()),
+            },
+            crate::inbox::EndedEvent {
+                at: test_wall() - Duration::from_secs(30),
+                kind: crate::inbox::EventKind::Known(luned::journal::Kind::FlowStarted),
+                project: Some("older".to_owned()),
+                worktree: Some("/tmp/pruned/no-link-wt".to_owned()),
+                agent: None,
+                preview: "flow ship without url".to_owned(),
+                link: None,
+            },
+        ];
+        assert!(sidebar.inbox_ended_listed(Machine::Local, Ok(events), test_wall()));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)),
+            Asked::Nothing
+        );
+
+        let Asked::Go { on, place } = pressed(&mut sidebar, KeyCode::Enter) else {
+            panic!("live worktree PR row preserves Asked::Go");
+        };
+        assert_eq!(on, Machine::Local);
+        assert!(matches!(place, Place::Worktree(_)), "{place:?}");
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Enter),
+            Asked::Browse(pr_link.clone())
+        );
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Enter),
+            Asked::Browse(linear_link.clone())
+        );
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), Some(INBOX_NO_VIEW));
+        sidebar.dismiss_notice();
+
+        let area = Rect::new(0, 0, 60, 24);
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        framed(&mut sidebar, area);
+        let row_of = |needle: &str| {
+            u16::try_from(
+                lines
+                    .iter()
+                    .position(|line| line.contains(needle))
+                    .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", lines.join("\n"))),
+            )
+            .unwrap()
+        };
+        let click_row = |sidebar: &mut Sidebar, row: u16| {
+            sidebar.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 4,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                test_wall(),
+            )
+        };
+
+        let Asked::Show { on, place } = click_row(&mut sidebar, row_of("Live worktree PR")) else {
+            panic!("clicking live worktree PR row preserves Asked::Show");
+        };
+        assert_eq!(on, Machine::Local);
+        assert!(matches!(place, Place::Worktree(_)), "{place:?}");
+
+        assert_eq!(
+            click_row(&mut sidebar, row_of("Merged pruned PR")),
+            Asked::Browse(pr_link)
+        );
+        assert_eq!(
+            click_row(&mut sidebar, row_of("ENG-123 Filed issue")),
+            Asked::Browse(linear_link)
+        );
+        assert_eq!(
+            click_row(&mut sidebar, row_of("flow ship without url")),
+            Asked::Take
+        );
+        assert_eq!(sidebar.notices.newest(), Some(INBOX_NO_VIEW));
     }
 }
