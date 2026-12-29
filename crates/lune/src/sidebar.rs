@@ -3144,6 +3144,23 @@ impl MakingDisplay {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonAgent {
+    Fallback,
+    Notify,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentVoiceTarget {
+    NotAgent,
+    Notified,
+    Read {
+        on: Machine,
+        name: String,
+        session: SessionId,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Nothing,
@@ -3193,6 +3210,11 @@ pub enum Asked {
     CopyText(Excerpt),
     CopySuggestedCommand {
         on: Machine,
+        session: SessionId,
+    },
+    ReadAgentLast {
+        on: Machine,
+        name: String,
         session: SessionId,
     },
     Log(LogCommand),
@@ -5548,6 +5570,15 @@ impl Sidebar {
 
     pub fn lit_machine(&self) -> Option<Machine> {
         self.state().lit_machine()
+    }
+
+    pub fn focused_agent_for_voice(&mut self) -> AgentVoiceTarget {
+        let mut target = AgentVoiceTarget::NotAgent;
+        self.edit_if(|state| {
+            target = state.focused_agent_for_voice();
+            matches!(target, AgentVoiceTarget::Notified)
+        });
+        target
     }
 
     pub fn listing(&self) -> Listing {
@@ -12909,6 +12940,7 @@ impl SidebarState {
             Done::Act(on, act) => self.close(on, act),
             Done::Brief(briefed) => self.brief(briefed),
             Done::CopySuggestedCommand(on, view) => self.copy_suggested_command(on, view),
+            Done::ReadAgentLast(on, view) => self.read_agent_last(on, view),
             Done::Ask(context) => Asked::Ask(context),
             Done::PairPhone => Asked::PairPhone,
             Done::PairedDevices => Asked::PairedDevices,
@@ -13484,6 +13516,114 @@ impl SidebarState {
                 self.notify(Level::Info, format!("cannot read transcript: {why}"));
                 Asked::Nothing
             }
+        }
+    }
+
+    fn resolve_agent_for_voice(
+        &mut self,
+        on: Machine,
+        view: TerminalKey,
+        non_agent: NonAgent,
+    ) -> AgentVoiceTarget {
+        let Some(host) = &self.host else {
+            return AgentVoiceTarget::NotAgent;
+        };
+        let machines = machines(host, &self.shelves);
+        let seen = match &on {
+            Machine::Local => machines.here,
+            Machine::Remote(destination) => {
+                match machines
+                    .others
+                    .into_iter()
+                    .find(|(there, _)| there == destination)
+                {
+                    Some((_, Ok(seen))) => seen,
+                    Some((_, Err(_))) | None => match non_agent {
+                        NonAgent::Notify => {
+                            self.notify(
+                                Level::Error,
+                                format!("read aloud: luned does not reach {destination} now"),
+                            );
+                            return AgentVoiceTarget::Notified;
+                        }
+                        NonAgent::Fallback => return AgentVoiceTarget::NotAgent,
+                    },
+                }
+            }
+        };
+        let agents = seen.seated();
+        let Some(agent) = agents.get(&view).copied() else {
+            return match non_agent {
+                NonAgent::Notify => {
+                    self.notify(Level::Info, "focused view is not an agent".to_owned());
+                    AgentVoiceTarget::Notified
+                }
+                NonAgent::Fallback => AgentVoiceTarget::NotAgent,
+            };
+        };
+        let name = seen
+            .projects
+            .iter()
+            .find_map(|known| known.terminal(view))
+            .map_or_else(
+                || {
+                    given_name(agent)
+                        .or_else(|| agent.live_topic())
+                        .or_else(|| auto_name(agent))
+                        .unwrap_or("agent")
+                        .to_owned()
+                },
+                |terminal| label(Some(agent), terminal),
+            );
+        assert!(!name.trim().is_empty(), "agent voice target has a name");
+        match transcript(agent) {
+            Transcript::Named(session) => AgentVoiceTarget::Read { on, name, session },
+            Transcript::Unnamed => {
+                self.notify(Level::Info, "agent has no transcript yet".to_owned());
+                AgentVoiceTarget::Notified
+            }
+            Transcript::NotRead(why) => {
+                self.notify(Level::Info, format!("cannot read transcript: {why}"));
+                AgentVoiceTarget::Notified
+            }
+        }
+    }
+
+    fn focused_agent_for_voice(&mut self) -> AgentVoiceTarget {
+        let target = match self.showing {
+            Showing::Work => self.lit_spot().and_then(|spot| {
+                self.row_of(spot)?;
+                let Place::View(view_place) = spot.place()? else {
+                    return None;
+                };
+                Some((spot.machine(), view_place.view.key()))
+            }),
+            Showing::Orchestrators => self.orchestrators.lit().and_then(|entry| {
+                let Place::View(view_place) = entry.place()? else {
+                    return None;
+                };
+                Some((entry.on.clone(), view_place.view.key()))
+            }),
+            Showing::Inbox => self.inbox.lit().and_then(|entry| {
+                let Place::View(view_place) = entry.place()? else {
+                    return None;
+                };
+                Some((entry.on().clone(), view_place.view.key()))
+            }),
+            Showing::Flows | Showing::Reviews => None,
+        };
+        let Some((on, view)) = target else {
+            return AgentVoiceTarget::NotAgent;
+        };
+        self.resolve_agent_for_voice(on, view, NonAgent::Fallback)
+    }
+
+    fn read_agent_last(&mut self, on: Machine, view: TerminalKey) -> Asked {
+        match self.resolve_agent_for_voice(on, view, NonAgent::Notify) {
+            AgentVoiceTarget::Read { on, name, session } => {
+                Asked::ReadAgentLast { on, name, session }
+            }
+            AgentVoiceTarget::NotAgent | AgentVoiceTarget::Notified => Asked::Nothing,
         }
     }
 
@@ -37731,5 +37871,90 @@ mod tests {
         sidebar.focus_machine(remote_machine.clone(), test_wall());
         assert_ne!(sidebar.holding(), Holding::Search);
         assert_eq!(sidebar.on_header(), Some(remote_machine));
+    }
+
+    #[test]
+    fn focused_agent_for_voice_respects_showing_section_and_falls_back_on_unreachable_remote() {
+        let mut sidebar = fresh();
+        let session_str = "00000000-0000-0000-0000-000000000099";
+        let mut seated_agent = agent("lune", 2, Status::Busy, Some("fix-voice"));
+        seated_agent.session_id = Some(session_str.to_owned());
+        let mut host = Host {
+            projects: Some(projects_of(vec![session(
+                "lune",
+                1,
+                vec![
+                    view(1, 0, "/home/you/lune", "zsh"),
+                    view(2, 0, "/home/you/lune", "claude"),
+                ],
+            )])),
+            agents: vec![seated_agent],
+            ..Host::default()
+        };
+        let dest: Destination = "dev@box".parse().unwrap();
+        let remote_projects =
+            projects_of(vec![session("api", 2, vec![view(3, 0, "/srv/api", "zsh")])]);
+        host.remotes.push(remote(
+            "dev@box",
+            up(
+                vec![session("api", 2, vec![view(3, 0, "/srv/api", "zsh")])],
+                Vec::new(),
+            ),
+        ));
+        sidebar.hear(host.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        sidebar.light(Spot::Local(view_of("lune", 1, 2)));
+        assert_eq!(
+            sidebar.focused_agent_for_voice(),
+            AgentVoiceTarget::Read {
+                on: Machine::Local,
+                name: "fix-voice".to_owned(),
+                session: SessionId::parse(session_str).unwrap(),
+            }
+        );
+
+        for section in [Showing::Reviews, Showing::Flows] {
+            sidebar.show_section(section, test_wall());
+            assert_eq!(
+                sidebar.focused_agent_for_voice(),
+                AgentVoiceTarget::NotAgent
+            );
+        }
+
+        sidebar.show_section(Showing::Work, test_wall());
+        let mut disconnected = host;
+        disconnected.remotes[0] = remote(
+            "dev@box",
+            Reached::Unreached(remote::Unreached {
+                since: Some(Timestamp {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                why: "unreachable".to_owned(),
+                stopped: None,
+                projects: Some(remote_projects),
+                ssh_said: None,
+            }),
+        );
+        sidebar.hear(disconnected);
+        let remote_view = Spot::Remote(dest.clone(), view_of("api", 2, 3));
+        sidebar.light(remote_view.clone());
+        assert!(sidebar.row_of(&remote_view).is_some());
+        let toasts_before = sidebar.notices().toasts().count();
+        assert_eq!(
+            sidebar.focused_agent_for_voice(),
+            AgentVoiceTarget::NotAgent
+        );
+        assert_eq!(sidebar.notices().toasts().count(), toasts_before);
+
+        let asked = sidebar
+            .edit(|state| state.read_agent_last(Machine::Remote(dest), ViewKey::terminal(3).key()));
+        assert_eq!(asked, Asked::Nothing);
+        assert!(sidebar.notices().toasts().any(|notice| {
+            notice
+                .text()
+                .contains("read aloud: luned does not reach dev@box now")
+        }));
     }
 }

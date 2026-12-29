@@ -79,7 +79,7 @@ use crate::actions::{
 };
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Alerts, MuteNow, MuteToggled};
-use crate::aloud::{self, Aloud, Control};
+use crate::aloud::{self, AgentRead, Aloud, Control};
 use crate::answers::{self, Answer, Colours, DisableThemeChange, EnableThemeChange};
 use crate::ask::{self, Ask, AskId, Keyed};
 use crate::attached;
@@ -148,9 +148,10 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
-    MakingFocus, Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar,
-    SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, AgentVoiceTarget, Asked, FilterToggled, Floating, HereAgent, Holding, Keys,
+    MakingDisplay, MakingFirst, MakingFocus, Place, Reorder, RightTarget, Room, Seat, SeatedLayout,
+    SeatedView, Sidebar, SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey,
+    WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::source_control_drawer::{
@@ -398,6 +399,12 @@ pub enum Event {
         number: SuggestedCommandsId,
         commands: Result<Vec<SuggestedCommand>, String>,
     },
+    AgentLastRead {
+        number: AgentLastId,
+        name: String,
+        mode: AgentRead,
+        said: Result<Option<String>, String>,
+    },
     Checks {
         menu: MenuId,
         checks: Result<checks::Failing, String>,
@@ -548,6 +555,13 @@ pub enum Event {
         voiced: Voiced,
         from: u64,
         answer: String,
+    },
+    ReadAgent {
+        voiced: Voiced,
+        from: u64,
+        name: String,
+        said: String,
+        mode: AgentRead,
     },
     ControlAloud {
         voiced: Voiced,
@@ -1535,6 +1549,52 @@ impl SuggestedCommandsFlight {
     }
 
     fn take(&mut self, id: SuggestedCommandsId) -> bool {
+        match *self {
+            Self::Pending(pending) if pending == id => {
+                *self = Self::Idle(id);
+                true
+            }
+            Self::Unused | Self::Idle(_) | Self::Pending(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentLastId(NonZeroU64);
+
+impl AgentLastId {
+    fn next(previous: Option<Self>) -> Self {
+        let value = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev
+                .0
+                .checked_add(1)
+                .expect("agent last read id does not wrap"),
+        };
+        Self(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AgentLastFlight {
+    #[default]
+    Unused,
+    Idle(AgentLastId),
+    Pending(AgentLastId),
+}
+
+impl AgentLastFlight {
+    fn start(&mut self) -> AgentLastId {
+        let previous = match *self {
+            Self::Unused => None,
+            Self::Idle(id) | Self::Pending(id) => Some(id),
+        };
+        let next = AgentLastId::next(previous);
+        *self = Self::Pending(next);
+        next
+    }
+
+    fn take(&mut self, id: AgentLastId) -> bool {
         match *self {
             Self::Pending(pending) if pending == id => {
                 *self = Self::Idle(id);
@@ -3538,6 +3598,13 @@ enum Effect {
         on: Machine,
         session: SessionId,
     },
+    ReadAgentLast {
+        number: AgentLastId,
+        on: Machine,
+        name: String,
+        session: SessionId,
+        mode: AgentRead,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -4118,6 +4185,7 @@ pub struct App {
     pickers: u64,
     next_pairing: u64,
     suggested_commands: SuggestedCommandsFlight,
+    agent_last: AgentLastFlight,
     inputs: u64,
     dictations: Option<NonZeroU64>,
     image: images::Going,
@@ -5706,6 +5774,65 @@ impl Runner {
                         Err(why) => Err(why),
                     };
                     events.deliver(Event::SuggestedCommands { number, commands });
+                }));
+            }
+            Effect::ReadAgentLast {
+                number,
+                on,
+                name,
+                session,
+                mode,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::AgentLastRead {
+                                number,
+                                name,
+                                mode,
+                                said: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::AgentLastRead {
+                                number,
+                                name,
+                                mode,
+                                said: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let reading = Reading::new(vec![session.clone()], TAILS_BYTES)
+                        .expect("one full tail fits");
+                    let said = match brief::read(&luned, &on, &reading) {
+                        Ok(mut ends) => match ends.remove(&session) {
+                            Some(Ok(end)) => Ok(transcripts::Turn::of(&end)
+                                .said
+                                .map(|text| text.to_string())),
+                            Some(Err(why)) => Err(why),
+                            None => Ok(None),
+                        },
+                        Err(why) => Err(why),
+                    };
+                    events.deliver(Event::AgentLastRead {
+                        number,
+                        name,
+                        mode,
+                        said,
+                    });
                 }));
             }
             Effect::Picker { number, ask } => {
@@ -7480,6 +7607,7 @@ impl App {
             pickers: 0,
             next_pairing: 0,
             suggested_commands: SuggestedCommandsFlight::default(),
+            agent_last: AgentLastFlight::default(),
             inputs: 0,
             dictations: None,
             image: images::Going::default(),
@@ -7861,6 +7989,17 @@ impl App {
                 Event::SuggestedCommands {
                     number,
                     commands: Err(why),
+                },
+                now,
+            ),
+            Effect::ReadAgentLast {
+                number, name, mode, ..
+            } => self.apply_at(
+                Event::AgentLastRead {
+                    number,
+                    name,
+                    mode,
+                    said: Err(why),
                 },
                 now,
             ),
@@ -9600,6 +9739,41 @@ impl App {
                     false
                 }
             }
+            Event::AgentLastRead {
+                number,
+                name,
+                mode,
+                said,
+            } => {
+                if self.agent_last.take(number) {
+                    match said {
+                        Err(why) => {
+                            self.sidebar
+                                .notify(Level::Error, format!("read aloud: {why}"));
+                            true
+                        }
+                        Ok(None) => {
+                            self.sidebar
+                                .notify(Level::Info, "agent has no message to read yet".to_owned());
+                            true
+                        }
+                        Ok(Some(raw)) => {
+                            let spoken = aloud::heard_first(&raw, talk::HEARD_BYTES_MAX);
+                            if spoken.is_empty() {
+                                self.sidebar.notify(
+                                    Level::Info,
+                                    "nothing to read in agent's last message".to_owned(),
+                                );
+                                true
+                            } else {
+                                self.read_agent(&name, &spoken, mode)
+                            }
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
             Event::Heard {
                 number,
                 turn,
@@ -9974,6 +10148,13 @@ impl App {
                 from,
                 answer,
             } => self.read_for(voiced, from, |aloud| aloud.ask(&answer)),
+            Event::ReadAgent {
+                voiced,
+                from,
+                name,
+                said,
+                mode,
+            } => self.read_for(voiced, from, |aloud| aloud.agent(&name, &said, mode)),
             Event::ControlAloud {
                 voiced,
                 from,
@@ -14389,6 +14570,20 @@ impl App {
                     session,
                 });
             }
+            Asked::ReadAgentLast { on, name, session } => {
+                if let Reader::Nobody(nobody) = self.desktop.reader() {
+                    self.say_nobody(nobody);
+                } else {
+                    let number = self.agent_last.start();
+                    self.queue_effect(Effect::ReadAgentLast {
+                        number,
+                        on,
+                        name,
+                        session,
+                        mode: AgentRead::Queue,
+                    });
+                }
+            }
             Asked::Ask(context) => {
                 let number = self.next_ask();
                 let ask = Ask::new(number, &context, &self.dir);
@@ -17149,6 +17344,31 @@ impl App {
             {
                 return true;
             }
+            if self.over.is_none()
+                && self.pane.is_sidebar()
+                && !self.aloud.as_ref().is_some_and(Aloud::active)
+            {
+                let mode = if self.desktop.reads_aloud() {
+                    AgentRead::Queue
+                } else {
+                    AgentRead::OrToggle
+                };
+                match self.sidebar.focused_agent_for_voice() {
+                    AgentVoiceTarget::Read { on, name, session } => {
+                        let number = self.agent_last.start();
+                        self.queue_effect(Effect::ReadAgentLast {
+                            number,
+                            on,
+                            name,
+                            session,
+                            mode,
+                        });
+                        return true;
+                    }
+                    AgentVoiceTarget::Notified => return true,
+                    AgentVoiceTarget::NotAgent => {}
+                }
+            }
         }
         let mut dirty = false;
         let voiced = match self.desktop.reader() {
@@ -17286,6 +17506,30 @@ impl App {
                 }
             },
             Reader::Another(holder) => holder.ask(answer),
+            Reader::Nobody(nobody) => {
+                self.say_nobody(nobody);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    #[must_use]
+    fn read_agent(&mut self, name: &str, said: &str, mode: AgentRead) -> bool {
+        let mut dirty = false;
+        match self.desktop.reader() {
+            Reader::This(voiced) => match self.aloud(voiced).agent(name, said, mode) {
+                Ok(()) => {}
+                Err(aloud::Unread::Nothing(nothing)) => {
+                    self.sidebar.notify(Level::Info, nothing.to_string());
+                    dirty = true;
+                }
+                Err(aloud::Unread::Refused(why)) => {
+                    self.sidebar.notify(Level::Error, why);
+                    dirty = true;
+                }
+            },
+            Reader::Another(holder) => holder.agent(name, said, mode),
             Reader::Nobody(nobody) => {
                 self.say_nobody(nobody);
                 dirty = true;
@@ -43292,5 +43536,316 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ..
             }
         )));
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn alt_u_on_sidebar_agent_row_fetches_strips_markdown_and_forwards_to_voice_holder() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        assert!(app.desktop.reads());
+
+        let mut host = busy_host(2, "fix-voice");
+        let session_str = "00000000-0000-0000-0000-000000000042";
+        host.agents[0].session_id = Some(session_str.to_owned());
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        let agent_view = ViewKey::terminal(2);
+        for _ in 0..16 {
+            if matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view_place)) if view_place.view() == agent_view
+            ) {
+                break;
+            }
+            let down = KeyEvent::from(KeyCode::Down);
+            assert!(app.key(&down, now));
+        }
+        assert!(matches!(
+            app.sidebar.lit_place(),
+            Some(Place::View(view_place)) if view_place.view() == agent_view
+        ));
+        assert!(app.pane.is_sidebar());
+
+        let alt_u = KeyEvent::new(aloud::KEY.0, aloud::KEY.1);
+        assert!(app.key(&alt_u, now));
+        let (number, name, mode) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::ReadAgentLast {
+                    number,
+                    on,
+                    name,
+                    session,
+                    mode,
+                } => {
+                    assert_eq!(on, Machine::Local);
+                    assert_eq!(session, SessionId::parse(session_str).unwrap());
+                    Some((number, name, mode))
+                }
+                _ => None,
+            })
+            .expect("Alt u on sidebar agent row queues Effect::ReadAgentLast");
+        assert_eq!(name, "fix-voice");
+        assert_eq!(mode, AgentRead::OrToggle);
+
+        let raw_reply = "## Summary\n\
+                         - Fixed [the handler](https://github.com/lorenzolfm/lune/issues/1034) in `aloud.rs`.\n\
+                         ```rust\n\
+                         let hidden = 12345;\n\
+                         ```\n\
+                         All tests pass (commit f3ba9a55).";
+        app.handle_at(
+            Event::AgentLastRead {
+                number,
+                name,
+                mode,
+                said: Ok(Some(raw_reply.to_owned())),
+            },
+            now,
+        );
+
+        let mut received = Vec::new();
+        lune_waits::eventually("voice holder hears agent last message", || {
+            while let Ok(event) = holder_heard.try_recv() {
+                if let Event::ReadAgent {
+                    name, said, mode, ..
+                } = event
+                {
+                    received.push((name, said, mode));
+                }
+            }
+            (received.len() == 1).then_some(())
+        });
+        assert_eq!(
+            received,
+            vec![(
+                "fix-voice".to_owned(),
+                "Summary. Fixed the handler in aloud.rs. All tests pass.".to_owned(),
+                AgentRead::OrToggle,
+            )]
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn alt_u_falls_back_on_non_agent_row_and_notifies_on_missing_transcript_or_fetch_error() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        let _ = app.clip(Clip::Excerpt(cmd("copied selection").into()));
+
+        let host = busy_host(2, "no-transcript");
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        let shell_view = ViewKey::terminal(1);
+        for _ in 0..16 {
+            if matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view_place)) if view_place.view() == shell_view
+            ) {
+                break;
+            }
+            let down = KeyEvent::from(KeyCode::Down);
+            assert!(app.key(&down, now));
+        }
+        assert!(matches!(
+            app.sidebar.lit_place(),
+            Some(Place::View(view_place)) if view_place.view() == shell_view
+        ));
+
+        let alt_u = KeyEvent::new(aloud::KEY.0, aloud::KEY.1);
+        let _ = app.key(&alt_u, now);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadAgentLast { .. }))
+        );
+        lune_waits::eventually("non-agent row falls back to copied selection", || {
+            while let Ok(event) = holder_heard.try_recv() {
+                if let Event::ReadAloud { selected, .. } = event
+                    && selected == "copied selection"
+                {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        let down = KeyEvent::from(KeyCode::Down);
+        assert!(app.key(&down, now));
+        assert!(matches!(
+            app.sidebar.lit_place(),
+            Some(Place::View(view_place)) if view_place.view() == ViewKey::terminal(2)
+        ));
+        let later = Moment {
+            steady: now.steady + Duration::from_secs(1),
+            system: now.system + Duration::from_secs(1),
+        };
+        assert!(app.key(&alt_u, later));
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadAgentLast { .. }))
+        );
+        let notice = app.sidebar.notices().toasts().next().unwrap();
+        assert!(
+            notice.text().contains("agent has no transcript yet"),
+            "{}",
+            notice.text()
+        );
+
+        let session = SessionId::parse("00000000-0000-0000-0000-000000000043").unwrap();
+        app.follow(
+            Asked::ReadAgentLast {
+                on: Machine::Local,
+                name: "claude".to_owned(),
+                session: session.clone(),
+            },
+            now,
+        );
+        let (number, mode) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::ReadAgentLast { number, mode, .. } => Some((number, mode)),
+                _ => None,
+            })
+            .expect("Asked::ReadAgentLast queues Effect::ReadAgentLast");
+        assert_eq!(mode, AgentRead::Queue);
+        app.handle_at(
+            Event::AgentLastRead {
+                number,
+                name: "claude".to_owned(),
+                mode,
+                said: Err("ssh unreachable".to_owned()),
+            },
+            now,
+        );
+        let notice = app.sidebar.notices().toasts().next().unwrap();
+        assert!(
+            notice.text().contains("read aloud: ssh unreachable"),
+            "{}",
+            notice.text()
+        );
+
+        app.follow(
+            Asked::ReadAgentLast {
+                on: Machine::Local,
+                name: "claude".to_owned(),
+                session,
+            },
+            now,
+        );
+        let (number, mode) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::ReadAgentLast { number, mode, .. } => Some((number, mode)),
+                _ => None,
+            })
+            .expect("second Asked::ReadAgentLast queues Effect::ReadAgentLast");
+        app.handle_at(
+            Event::AgentLastRead {
+                number,
+                name: "claude".to_owned(),
+                mode,
+                said: Ok(Some("```rust\nfn only_code() {}\n```".to_owned())),
+            },
+            now,
+        );
+        let notice = app.sidebar.notices().toasts().next().unwrap();
+        assert!(
+            notice
+                .text()
+                .contains("nothing to read in agent's last message"),
+            "{}",
+            notice.text()
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn alt_u_pauses_active_speech_instead_of_reading_sidebar_agent_row() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        hold_voice(&mut app, &state, now);
+
+        let mut host = busy_host(2, "fix-voice");
+        host.agents[0].session_id = Some("00000000-0000-0000-0000-000000000044".to_owned());
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        let agent_view = ViewKey::terminal(2);
+        for _ in 0..16 {
+            if matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view_place)) if view_place.view() == agent_view
+            ) {
+                break;
+            }
+            let down = KeyEvent::from(KeyCode::Down);
+            assert!(app.key(&down, now));
+        }
+        assert!(matches!(
+            app.sidebar.lit_place(),
+            Some(Place::View(view_place)) if view_place.view() == agent_view
+        ));
+
+        let _quiet = app.aloud(voiced).test_reading();
+        assert!(app.aloud.as_ref().is_some_and(Aloud::active));
+        assert!(!app.aloud.as_ref().unwrap().paused());
+
+        let alt_u = KeyEvent::new(aloud::KEY.0, aloud::KEY.1);
+        let _ = app.key(&alt_u, now);
+        assert!(app.aloud.as_ref().unwrap().paused());
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadAgentLast { .. }))
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn peer_alt_u_on_sidebar_agent_pauses_active_voice_holder_instead_of_requeueing() {
+        let (mut holder, _holder_inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        hold_voice(&mut holder, &state, now);
+        let _quiet = holder.aloud(voiced).test_reading();
+        assert!(holder.aloud.as_ref().is_some_and(Aloud::active));
+        assert!(!holder.aloud.as_ref().unwrap().paused());
+
+        holder.handle_at(
+            Event::ReadAgent {
+                voiced,
+                from: 1,
+                name: "fix-voice".to_owned(),
+                said: "All tests pass.".to_owned(),
+                mode: AgentRead::OrToggle,
+            },
+            now,
+        );
+        assert!(holder.aloud.as_ref().unwrap().paused());
     }
 }
