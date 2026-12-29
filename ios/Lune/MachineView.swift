@@ -25,6 +25,7 @@ struct MachineView: View {
                         Text("Connect to your desktop")
                             .font(.headline)
                             .multilineTextAlignment(.center)
+                            .accessibilityAddTraits(.isHeader)
                         Text(
                             "Watch agents and terminals running on your computer over Tailscale. Make sure Tailscale is active on both devices, then scan a pairing QR code or add your machine's name below."
                         )
