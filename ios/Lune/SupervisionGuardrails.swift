@@ -303,6 +303,9 @@ struct InlineBusyLabel: View {
     let title: String
 
     init(_ title: String) {
+        precondition(
+            title.contains { !$0.isWhitespace },
+            "inline busy label requires visible text")
         self.title = title
     }
 
@@ -311,6 +314,7 @@ struct InlineBusyLabel: View {
             ProgressView()
                 .controlSize(.mini)
                 .tint(Palette.mute)
+                .accessibilityHidden(true)
             Text(title)
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)
