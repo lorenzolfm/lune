@@ -146,8 +146,9 @@ final class FlowControlCoordinator {
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
-        pendingHoldEdit = nil
+        guard !busy.contains(target.seat) else { return }
         guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
+        pendingHoldEdit = nil
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),

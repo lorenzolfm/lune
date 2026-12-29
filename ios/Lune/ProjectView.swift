@@ -100,7 +100,7 @@ struct ProjectView: View {
                             },
                             busy: worktreeBusy(for: worktree),
                             reached: reached,
-                            performFlow: { performFlow($0, in: worktree) },
+                            performFlow: { _ = performFlow($0, in: worktree) },
                             close: { confirmClose(worktree) })
                     }
                 }
@@ -162,9 +162,11 @@ struct ProjectView: View {
                 machine: seat.machine,
                 worktree: held.worktree,
                 start: { interactive, landHold in
-                    heldStart = nil
-                    performFlow(
+                    if performFlow(
                         .start(interactive: interactive, landHold: landHold), in: held.worktree)
+                    {
+                        heldStart = nil
+                    }
                 },
                 onCancel: { heldStart = nil }
             )
@@ -224,14 +226,16 @@ extension ProjectView {
         }
     }
 
-    private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
-        guard !closings.contains(worktree.id) else { return }
+    @discardableResult
+    private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) -> Bool {
+        guard !closings.contains(worktree.id) else { return false }
         let feedback = flowFeedback(failureTitle: action.failureTitle)
-        guard feedback.confirmReached(seat.machine, in: luned) else { return }
+        guard feedback.confirmReached(seat.machine, in: luned) else { return false }
         switch action {
         case .start(let interactive, let landHold):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
             let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+            guard !flowCoordinator.isBusy(worktreeSeat) else { return false }
             let name = worktree.name
             flowCoordinator.runBusy(
                 on: worktreeSeat,
@@ -268,6 +272,7 @@ extension ProjectView {
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.clearStartAfter(of: target, in: luned, feedback: feedback)
         }
+        return true
     }
 
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {

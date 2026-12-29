@@ -29,6 +29,22 @@ enum LandAfterChoice: Equatable {
             flows.contains { $0.worktree == worktree } ? .worktree(id: worktree) : nil
         }
     }
+
+    func validationError(among flows: [FlowEntry] = []) -> String? {
+        guard case .typed(let text) = self,
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            target(among: flows) == nil
+        else {
+            return nil
+        }
+        return "Enter a pull request like #42 or a GitHub pull request URL."
+    }
+
+    static func footerText(hasActiveFlows: Bool) -> String {
+        hasActiveFlows
+            ? "Enter #N or a GitHub pull request URL, or pick an active flow below."
+            : "Enter #N or a GitHub pull request URL."
+    }
 }
 
 extension [FlowEntry] {
@@ -110,6 +126,10 @@ struct LandHoldSheet<Options: View>: View {
         _kind = State(initialValue: initialKind)
     }
 
+    private var targetReach: MachineReach? {
+        luned.machineReaches.first { $0.name == seat.machine }
+    }
+
     private var activeFlows: [FlowEntry] {
         (luned.model?.flows ?? []).landingBefore(seat)
     }
@@ -122,8 +142,17 @@ struct LandHoldSheet<Options: View>: View {
     }
 
     var body: some View {
+        let targetReach = self.targetReach
+        let reached = luned.isMachineReached(seat.machine)
         NavigationStack {
             MoonList {
+                if let targetReach {
+                    OfflineMachinesSection(reaches: [targetReach])
+                } else if let blocked = luned.blockedReason(on: seat.machine) {
+                    Section {
+                        ErrorNotice(blocked)
+                    }
+                }
                 Section {
                     Picker("Hold type", selection: $kind) {
                         ForEach(LandHoldKind.allCases) { option in
@@ -153,9 +182,10 @@ struct LandHoldSheet<Options: View>: View {
                 ToolbarItem(placement: .confirmationAction) {
                     let hold = hold
                     Button(submitLabel) {
-                        if let hold { onSubmit(hold) }
+                        guard let hold, luned.isMachineReached(seat.machine) else { return }
+                        onSubmit(hold)
                     }
-                    .disabled(hold == nil)
+                    .disabled(hold == nil || !reached)
                 }
             }
         }
@@ -169,6 +199,7 @@ struct LandHoldSheet<Options: View>: View {
 
     @ViewBuilder
     private var landAfterSections: some View {
+        let flows = activeFlows
         Section {
             PromptedTextField("Pull request", text: $after.typedText, prompt: "PR #N or URL")
                 .textInputAutocapitalization(.never)
@@ -176,10 +207,15 @@ struct LandHoldSheet<Options: View>: View {
         } header: {
             Text("Pull request")
         } footer: {
-            Text("Enter #N or a GitHub pull request URL, or pick an active flow below.")
+            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                if let error = after.validationError(among: flows) {
+                    Text(error)
+                        .foregroundStyle(Palette.red)
+                }
+                Text(LandAfterChoice.footerText(hasActiveFlows: !flows.isEmpty))
+            }
         }
 
-        let flows = activeFlows
         if !flows.isEmpty {
             Section("Active flows") {
                 LandAfterFlowOptions(flows: flows, after: $after)

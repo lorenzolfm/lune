@@ -79,6 +79,18 @@ struct LandHoldSheetAccessibilityTests {
         }
     }
 
+    private func buttonNode(labeled label: String, in window: UIWindow) -> NSObject? {
+        accessibilityNodes(in: window).first {
+            $0.accessibilityLabel == label && $0.accessibilityTraits.contains(.button)
+        }
+    }
+
+    private func textNode(containing text: String, in window: UIWindow) -> NSObject? {
+        accessibilityNodes(in: window).first {
+            ($0.accessibilityLabel ?? "").contains(text)
+        }
+    }
+
     private func until(_ reached: () -> Bool) async throws {
         for _ in 0..<Self.waitsMax where !reached() {
             try await Task.sleep(for: .milliseconds(10))
@@ -108,14 +120,16 @@ struct LandHoldSheetAccessibilityTests {
 
     private func withSheet(
         initialKind: LandHoldKind,
+        machines: [Machine] = [emptyMachine("mac", reached: .reached)],
+        flows: [FlowEntry]? = nil,
         expectedFieldLabel: String,
         _ body: (UIWindow) async throws -> Void
     ) async throws {
-        let first = flowEntry(worktree: 2, name: "feat-other")
+        let resolvedFlows = flows ?? [flowEntry(worktree: 2, name: "feat-other")]
         try await withLuned(
             watching: "mac",
-            machines: [emptyMachine("mac", reached: .reached)],
-            flows: [first]
+            machines: machines,
+            flows: resolvedFlows
         ) { luned in
             let scene = try #require(
                 UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -153,6 +167,8 @@ struct LandHoldSheetAccessibilityTests {
             let field = try #require(fieldNode(labeled: "Hold reason", in: window))
             #expect(!field.accessibilityTraits.contains(.header))
             #expect(fieldNode(labeled: "Optional hold reason", in: window) == nil)
+            let submit = try #require(buttonNode(labeled: "Save hold", in: window))
+            #expect(!submit.accessibilityTraits.contains(.notEnabled))
         }
     }
 
@@ -164,6 +180,45 @@ struct LandHoldSheetAccessibilityTests {
             let field = try #require(fieldNode(labeled: "Pull request", in: window))
             #expect(!field.accessibilityTraits.contains(.header))
             #expect(fieldNode(labeled: "PR #N or URL", in: window) == nil)
+            let footer = LandAfterChoice.footerText(hasActiveFlows: true)
+            #expect(textNode(containing: footer, in: window) != nil)
+        }
+    }
+
+    @Test func landAfterFooterOmitsActiveFlowCopyWhenNoActiveFlowsExist() async throws {
+        try await withSheet(
+            initialKind: .landAfter,
+            flows: [],
+            expectedFieldLabel: "Pull request"
+        ) { window in
+            let footer = LandAfterChoice.footerText(hasActiveFlows: false)
+            #expect(textNode(containing: footer, in: window) != nil)
+            #expect(textNode(containing: "pick an active flow below", in: window) == nil)
+        }
+    }
+
+    @Test func offlineMachineDisablesSubmitAndShowsOfflineNotice() async throws {
+        let offline = emptyMachine("mac", reached: .unreached(why: Explained("lost"), since: nil))
+        try await withSheet(
+            initialKind: .manual,
+            machines: [offline],
+            expectedFieldLabel: "Hold reason"
+        ) { window in
+            let submit = try #require(buttonNode(labeled: "Save hold", in: window))
+            #expect(submit.accessibilityTraits.contains(.notEnabled))
+            #expect(textNode(containing: "mac", in: window) != nil)
+        }
+    }
+
+    @Test func missingMachineDisablesSubmitAndShowsBlockedReason() async throws {
+        try await withSheet(
+            initialKind: .manual,
+            machines: [],
+            expectedFieldLabel: "Hold reason"
+        ) { window in
+            let submit = try #require(buttonNode(labeled: "Save hold", in: window))
+            #expect(submit.accessibilityTraits.contains(.notEnabled))
+            #expect(textNode(containing: "The phone no longer shows mac.", in: window) != nil)
         }
     }
 
