@@ -721,134 +721,162 @@ impl Frame {
         })
     }
 
-    fn heard_with<R>(
-        terminal: Option<api::TerminalKey>,
-        size: Option<api::Size>,
-        scrollback: u32,
-        scrolled_back: u32,
-        rows: Option<R>,
-        cursor: Option<api::Cursor>,
-        mouse_tracking: bool,
-        decode_rows: impl FnOnce(R, Size) -> Result<Rows, String>,
+    fn heard_with<L, R, C>(
+        envelope: FrameEnvelope<L, R>,
+        prepare: impl FnOnce(Size) -> Result<C, String>,
+        into_row: impl FnMut(R) -> (u32, Option<L>),
+        mut decode_line: impl FnMut(Option<L>, Side, &C) -> Result<Line, String>,
     ) -> Result<Frame, String> {
-        let terminal = TerminalKey::read(terminal)?;
-        let size = size_heard("a frame", size)?;
-        if scrolled_back > scrollback {
+        let terminal = TerminalKey::read(envelope.terminal)?;
+        let size = size_heard("a frame", envelope.size)?;
+        if envelope.scrolled_back > envelope.scrollback {
             return Err(format!(
-                "a frame is {scrolled_back} lines back of the {scrollback} it keeps"
+                "a frame is {} lines back of the {} it keeps",
+                envelope.scrolled_back, envelope.scrollback
             ));
         }
-        let Some(scrollback) = Scrollback::new(scrollback, scrolled_back) else {
+        let Some(scrollback) = Scrollback::new(envelope.scrollback, envelope.scrolled_back) else {
             return Err(format!(
-                "a frame's {scrollback} scrollback lines exceed {}",
+                "a frame's {} scrollback lines exceed {}",
+                envelope.scrollback,
                 lune_protocol::MUX_SCROLLBACK_ROWS_MAX
             ));
         };
-        let raw_rows = rows.ok_or("a frame has no rows")?;
-        let rows = decode_rows(raw_rows, size)?;
-        let cursor = cursor.map(|cursor| cursor_heard(&cursor)).transpose()?;
+        assert!(scrollback.back() <= scrollback.kept());
+        assert!(scrollback.kept() <= lune_protocol::MUX_SCROLLBACK_ROWS_MAX);
+        let raw_rows = envelope.rows.ok_or("a frame has no rows")?;
+        let context = prepare(size)?;
+        let rows = rows_heard_with(raw_rows, size, into_row, |line| {
+            decode_line(line, size.columns, &context)
+        })?;
+        let cursor = envelope
+            .cursor
+            .map(|cursor| cursor_heard(&cursor))
+            .transpose()?;
         let cursor = cursor_in_bounds(cursor, size)?;
+        if let Some(cursor) = cursor {
+            assert!(cursor.row < size.rows.get());
+            assert!(cursor.column < size.columns.get());
+        }
         Ok(Frame {
             terminal,
             size,
             rows,
             cursor,
-            tracks_mouse: mouse_tracking,
+            tracks_mouse: envelope.mouse_tracking,
             scrollback,
         })
     }
 
     pub(super) fn heard(frame: api::Frame) -> Result<Frame, String> {
+        let rows = frame.rows.map(|rows| match rows {
+            api::frame::Rows::Whole(api::Whole { lines }) => RawRows::Whole(lines),
+            api::frame::Rows::Changed(api::Changed { rows }) => RawRows::Changed(rows),
+            api::frame::Rows::Scrolled(api::Scrolled { by, rows }) => {
+                RawRows::Scrolled { by, rows }
+            }
+        });
         Frame::heard_with(
-            frame.terminal,
-            frame.size,
-            frame.scrollback,
-            frame.scrolled_back,
-            frame.rows,
-            frame.cursor,
-            frame.mouse_tracking,
-            |raw_rows, size| match raw_rows {
-                api::frame::Rows::Whole(api::Whole { lines }) => {
-                    if lines.len() != usize::from(size.rows.get()) {
-                        return Err(format!("a frame of {} rows has {}", size.rows, lines.len()));
-                    }
-                    let lines = lines
-                        .into_iter()
-                        .map(|line| Line::heard(Some(line), size.columns));
-                    Ok(Rows::Whole(lines.collect::<Result<_, _>>()?))
-                }
-                api::frame::Rows::Changed(api::Changed { rows }) => {
-                    Ok(Rows::Changed(changed_rows_heard_with(
-                        rows,
-                        size,
-                        |row| (row.index, row.line),
-                        |line| Line::heard(line, size.columns),
-                    )?))
-                }
-                api::frame::Rows::Scrolled(api::Scrolled { by, rows }) => {
-                    let by = shift_within(by, size)?;
-                    let rows = changed_rows_heard_with(
-                        rows,
-                        size,
-                        |row| (row.index, row.line),
-                        |line| Line::heard(line, size.columns),
-                    )?;
-                    validate_revealed_rows(by, &rows, size)?;
-                    Ok(Rows::Scrolled { by, rows })
-                }
+            FrameEnvelope {
+                terminal: frame.terminal,
+                size: frame.size,
+                scrollback: frame.scrollback,
+                scrolled_back: frame.scrolled_back,
+                rows,
+                cursor: frame.cursor,
+                mouse_tracking: frame.mouse_tracking,
             },
+            |_| Ok(()),
+            |row| (row.index, row.line),
+            |line, columns, ()| Line::heard(line, columns),
         )
     }
 
     pub(super) fn heard_packed(frame: api::PackedFrame) -> Result<Frame, String> {
         let raw_styles = frame.styles;
+        let rows = frame.rows.map(|rows| match rows {
+            api::packed_frame::Rows::Whole(api::PackedWhole { lines }) => RawRows::Whole(lines),
+            api::packed_frame::Rows::Changed(api::PackedChanged { rows }) => RawRows::Changed(rows),
+            api::packed_frame::Rows::Scrolled(api::PackedScrolled { by, rows }) => {
+                RawRows::Scrolled { by, rows }
+            }
+        });
         Frame::heard_with(
-            frame.terminal,
-            frame.size,
-            frame.scrollback,
-            frame.scrolled_back,
-            frame.rows,
-            frame.cursor,
-            frame.mouse_tracking,
-            |raw_rows, size| {
-                let max_styles = usize::from(size.columns.get()) * usize::from(size.rows.get());
-                let styles = decode_styles_with(&raw_styles, max_styles, style_from_spec)?;
-                match raw_rows {
-                    api::packed_frame::Rows::Whole(api::PackedWhole { lines }) => {
-                        if lines.len() != usize::from(size.rows.get()) {
-                            return Err(format!(
-                                "a frame of {} rows has {}",
-                                size.rows,
-                                lines.len()
-                            ));
-                        }
-                        let lines = lines
-                            .into_iter()
-                            .map(|line| Line::heard_packed(Some(line), size.columns, &styles));
-                        Ok(Rows::Whole(lines.collect::<Result<_, _>>()?))
-                    }
-                    api::packed_frame::Rows::Changed(api::PackedChanged { rows }) => {
-                        Ok(Rows::Changed(changed_rows_heard_with(
-                            rows,
-                            size,
-                            |row| (row.index, row.line),
-                            |line| Line::heard_packed(line, size.columns, &styles),
-                        )?))
-                    }
-                    api::packed_frame::Rows::Scrolled(api::PackedScrolled { by, rows }) => {
-                        let by = shift_within(by, size)?;
-                        let rows = changed_rows_heard_with(
-                            rows,
-                            size,
-                            |row| (row.index, row.line),
-                            |line| Line::heard_packed(line, size.columns, &styles),
-                        )?;
-                        validate_revealed_rows(by, &rows, size)?;
-                        Ok(Rows::Scrolled { by, rows })
-                    }
-                }
+            FrameEnvelope {
+                terminal: frame.terminal,
+                size: frame.size,
+                scrollback: frame.scrollback,
+                scrolled_back: frame.scrolled_back,
+                rows,
+                cursor: frame.cursor,
+                mouse_tracking: frame.mouse_tracking,
             },
+            |size| {
+                let styles_max = usize::from(size.columns.get()) * usize::from(size.rows.get());
+                assert!(styles_max > 0);
+                assert!(styles_max <= PACKED_STYLES_MAX);
+                let styles = decode_styles_with(&raw_styles, styles_max, style_from_spec)?;
+                assert!(styles.len() <= styles_max);
+                Ok(styles)
+            },
+            |row| (row.index, row.line),
+            |line, columns, styles| Line::heard_packed(line, columns, styles),
         )
+    }
+}
+
+struct FrameEnvelope<L, R> {
+    terminal: Option<api::TerminalKey>,
+    size: Option<api::Size>,
+    scrollback: u32,
+    scrolled_back: u32,
+    rows: Option<RawRows<L, R>>,
+    cursor: Option<api::Cursor>,
+    mouse_tracking: bool,
+}
+
+enum RawRows<L, R> {
+    Whole(Vec<L>),
+    Changed(Vec<R>),
+    Scrolled { by: i32, rows: Vec<R> },
+}
+
+fn rows_heard_with<L, R>(
+    raw_rows: RawRows<L, R>,
+    size: Size,
+    into_row: impl FnMut(R) -> (u32, Option<L>),
+    mut decode_line: impl FnMut(Option<L>) -> Result<Line, String>,
+) -> Result<Rows, String> {
+    let rows_max = usize::from(size.rows.get());
+    assert!(rows_max > 0);
+    assert!(rows_max <= usize::from(SIDE_MAX));
+    match raw_rows {
+        RawRows::Whole(lines) => {
+            if lines.len() != rows_max {
+                return Err(format!("a frame of {} rows has {}", size.rows, lines.len()));
+            }
+            let mut decoded = Vec::with_capacity(rows_max);
+            for line in lines {
+                let line = decode_line(Some(line))?;
+                assert_eq!(line.columns(), size.columns);
+                decoded.push(line);
+            }
+            assert_eq!(decoded.len(), rows_max);
+            Ok(Rows::Whole(decoded))
+        }
+        RawRows::Changed(rows) => {
+            let rows = changed_rows_heard_with(rows, size, into_row, decode_line)?;
+            assert!(rows.len() <= rows_max);
+            Ok(Rows::Changed(rows))
+        }
+        RawRows::Scrolled { by, rows } => {
+            let by = shift_within(by, size)?;
+            let rows = changed_rows_heard_with(rows, size, into_row, decode_line)?;
+            validate_revealed_rows(by, &rows, size)?;
+            assert!(by.count() < rows_max);
+            assert!(rows.len() <= rows_max);
+            Ok(Rows::Scrolled { by, rows })
+        }
     }
 }
 
@@ -876,10 +904,13 @@ fn changed_rows_heard_with<R, L>(
             .ok()
             .filter(|it| *it < size.rows.get())
             .ok_or_else(|| format!("a frame has no row {raw_index}"))?;
+        assert!(index < size.rows.get());
         if std::mem::replace(&mut seen[usize::from(index)], true) {
             return Err(format!("a frame changes row {index} twice"));
         }
-        changed.push((index, decode_line(line)?));
+        let line = decode_line(line)?;
+        assert_eq!(line.columns(), size.columns);
+        changed.push((index, line));
     }
     assert_eq!(changed.len(), expected_count);
     assert!(changed.len() <= rows_max);
@@ -2291,6 +2322,37 @@ mod tests {
         assert_eq!(
             Frame::heard_packed(cursor_off).unwrap_err(),
             "the cursor is off the frame, at 0:1"
+        );
+
+        let too_many_styles = api::PackedFrame {
+            styles: vec![api::PackedStyle::default(); 3],
+            ..base(whole())
+        };
+        assert_eq!(
+            Frame::heard_packed(too_many_styles).unwrap_err(),
+            "a packed frame has 3 styles, over the limit of 2"
+        );
+
+        let short_whole = base(Some(api::packed_frame::Rows::Whole(api::PackedWhole {
+            lines: vec![line.clone()],
+        })));
+        assert_eq!(
+            Frame::heard_packed(short_whole).unwrap_err(),
+            "a frame of 2 rows has 1"
+        );
+
+        let missing_revealed = base(Some(api::packed_frame::Rows::Scrolled(
+            api::PackedScrolled {
+                by: 1,
+                rows: vec![api::PackedRow {
+                    index: 0,
+                    line: Some(line.clone()),
+                }],
+            },
+        )));
+        assert_eq!(
+            Frame::heard_packed(missing_revealed).unwrap_err(),
+            "a frame scrolled by 1 says 0 of the rows it reveals"
         );
 
         let cursor_unsaid = api::PackedFrame {
