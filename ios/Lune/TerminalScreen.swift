@@ -16,7 +16,7 @@ private struct Overscroll: Equatable {
 }
 
 struct TerminalScreen: View {
-    let grid: TerminalGrid
+    let store: TerminalGridStore
     let font: TerminalFont
     @Binding var textSize: TerminalTextSize
     @Binding var typing: Bool
@@ -25,8 +25,6 @@ struct TerminalScreen: View {
     let isActive: Bool
     let input: TerminalInput?
     var surface: UUID?
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
-    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var pinched: CGFloat = 1
     @State private var pulled = false
     @State private var followUntil: ContinuousClock.Instant?
@@ -50,42 +48,35 @@ struct TerminalScreen: View {
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
-                        GridCanvas(grid: grid, size: shown, cell: cell, visibleRows: visibleRows)
-                            .frame(
-                                width: cell.width * CGFloat(grid.width),
-                                height: cell.height * CGFloat(grid.rows.count))
-                        if let cursor = grid.cursor {
-                            VStack(alignment: .leading, spacing: 0) {
-                                Color.clear
-                                    .frame(width: 1, height: CGFloat(cursor.row) * cell.height)
-                                HStack(spacing: 0) {
-                                    Color.clear
-                                        .frame(
-                                            width: CGFloat(cursor.column) * cell.width, height: 1)
-                                    Color.clear
-                                        .frame(width: cell.width, height: cell.height)
-                                        .id(TerminalScreen.cursorAt)
-                                }
-                            }
-                        }
+                        GridCanvas(store: store, size: shown, cell: cell, visibleRows: visibleRows)
+                        TerminalCursorAnchor(
+                            store: store,
+                            cell: cell,
+                            cursorID: TerminalScreen.cursorAt,
+                            followUntil: followUntil,
+                            scrollToCursor: { reader.scrollTo(TerminalScreen.cursorAt) })
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         textSize = font.toggledFit(
-                            from: textSize, columns: grid.width, in: outer.size.width,
+                            from: textSize, columns: store.width, in: outer.size.width,
                             holdingSize: holdingSize)
                     }
                     .onTapGesture { typing = isActive && input != nil }
                     .accessibilityRepresentation {
-                        accessibilityContent(
-                            cell,
+                        TerminalAccessibilityContent(
+                            store: store,
+                            cell: cell,
+                            visibleRows: visibleRows,
+                            typing: $typing,
+                            input: input,
                             scrollToCursor: {
                                 reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
                             })
                     }
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
-                .background(Color(grid.background))
+                .background { TerminalBackground(store: store) }
                 .simultaneousGesture(
                     MagnifyGesture()
                         .onChanged { value in
@@ -103,7 +94,7 @@ struct TerminalScreen: View {
                     let height = TerminalScreen.visibleHeight(geometry)
                     return TerminalViewport.visibleRowRange(
                         top: top, height: height, rowHeight: cell.height,
-                        rowCount: grid.rows.count)
+                        rowCount: store.rowCount)
                 } action: { _, updated in
                     visibleRows = updated
                 }
@@ -130,11 +121,6 @@ struct TerminalScreen: View {
                 .onChange(of: input?.keystrokes) {
                     followUntil = .now + TerminalScreen.echoWait
                 }
-                .onChange(of: grid.cursor) {
-                    if let followUntil, ContinuousClock.now < followUntil {
-                        reader.scrollTo(TerminalScreen.cursorAt)
-                    }
-                }
                 .onChange(of: measured) { _, updated in
                     viewport = updated
                 }
@@ -143,20 +129,18 @@ struct TerminalScreen: View {
                     reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
                 }
             }
-            .overlay(alignment: .top) { scrolledBack }
-            .announceScrollback(
-                isActive ? Scrollback(back: grid.scrolledBack, total: grid.scrollback) : nil,
-                isActive: isActive,
-                surface: surface.map(AnnouncementSurface.borrowed) ?? .owned()
-            )
+            .overlay(alignment: .top) {
+                TerminalScrolledBackOverlay(store: store, input: input)
+            }
             .toolbar {
                 if isActive {
                     TerminalControls(
-                        grid: grid, font: font, textSize: $textSize,
+                        store: store, font: font, textSize: $textSize,
                         scroll: input?.scroll, paste: input?.pasted)
                 }
             }
             .background {
+                TerminalScrollbackAnnouncer(store: store, isActive: isActive, surface: surface)
                 if let input {
                     KeyInput(
                         typing: $typing, typed: input.typed,
@@ -170,135 +154,6 @@ struct TerminalScreen: View {
 }
 
 extension TerminalScreen {
-    @ViewBuilder
-    private func accessibilityContent(
-        _ cell: CGSize,
-        scrollToCursor: @escaping () -> Void
-    ) -> some View {
-        if voiceOverEnabled || switchControlEnabled {
-            lines(cell, scrollToCursor: scrollToCursor)
-        } else {
-            Color.clear
-                .accessibilityElement()
-                .accessibilityLabel("Terminal")
-                .accessibilityActions {
-                    terminalAccessibilityActions(scrollToCursor: scrollToCursor)
-                }
-        }
-    }
-
-    private func lines(_ cell: CGSize, scrollToCursor: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(grid.rows.indices, id: \.self) { index in
-                Text(spoken(index))
-                    .frame(
-                        width: cell.width * CGFloat(grid.width), height: cell.height,
-                        alignment: .leading
-                    )
-                    .accessibilityActions {
-                        terminalAccessibilityActions(scrollToCursor: scrollToCursor)
-                    }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Terminal")
-    }
-
-    @ViewBuilder
-    private func terminalAccessibilityActions(scrollToCursor: @escaping () -> Void) -> some View {
-        if let input {
-            Button(typing ? "Hide keyboard" : "Show keyboard") {
-                typing.toggle()
-            }
-            Button("Paste", action: input.pasted)
-            if !grid.atOldest {
-                Button("Page up") {
-                    input.scroll(grid.halfPage)
-                }
-            }
-            if grid.scrolledBack > 0 {
-                Button("Page down") {
-                    input.scroll(-grid.halfPage)
-                }
-                Button("Jump to live output") {
-                    input.scroll(grid.toNow)
-                }
-            }
-        }
-        if grid.cursor != nil {
-            Button("Jump to cursor", action: scrollToCursor)
-        }
-    }
-
-    private func spoken(_ index: Int) -> String {
-        let text = grid.rows[index].text
-        let line = text.isEmpty ? "Blank line" : text
-        guard let cursor = grid.cursor, Int(cursor.row) == index else { return line }
-        return "\(line), cursor at column \(Int(cursor.column) + 1)"
-    }
-
-    @ViewBuilder
-    private var scrolledBack: some View {
-        if grid.scrolledBack > 0 {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    scrolledBackLabel
-                        .fixedSize()
-                    if let input {
-                        scrolledBackButtons(input)
-                    }
-                }
-                VStack(spacing: 4) {
-                    scrolledBackLabel
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let input {
-                        scrolledBackButtons(input)
-                    }
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.caption)
-            .padding(.horizontal, 12)
-            .padding(.vertical, input == nil ? 6 : 4)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-            .padding(.horizontal, 8)
-            .padding(.top, 8)
-        }
-    }
-
-    private var scrolledBackLabel: some View {
-        Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
-            .font(.caption)
-    }
-
-    private func scrolledBackButtons(_ input: TerminalInput) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                input.scroll(grid.halfPage)
-            } label: {
-                Label("Page up", systemImage: "chevron.up")
-                    .labelStyle(.iconOnly)
-                    .touchTarget()
-            }
-            .disabled(grid.atOldest)
-            Button {
-                input.scroll(-grid.halfPage)
-            } label: {
-                Label("Page down", systemImage: "chevron.down")
-                    .labelStyle(.iconOnly)
-                    .touchTarget()
-            }
-            Button {
-                input.scroll(grid.toNow)
-            } label: {
-                Text("Now")
-                    .font(.caption.bold())
-                    .touchTarget()
-            }
-        }
-    }
-
     private func pulledTo(_ pull: Overscroll, scroll: (Int32) -> Void) {
         let far = TerminalScreen.pullFar
         if pull.pastTop < far / 2 && pull.pastBottom < far / 2 {
@@ -306,11 +161,11 @@ extension TerminalScreen {
             return
         }
         guard !pulled else { return }
-        let page = grid.halfPage
+        let page = store.halfPage
         if pull.pastTop >= far {
             pulled = true
             scroll(page)
-        } else if pull.pastBottom >= far && grid.scrolledBack > 0 {
+        } else if pull.pastBottom >= far && store.scrolledBack > 0 {
             pulled = true
             scroll(-page)
         }

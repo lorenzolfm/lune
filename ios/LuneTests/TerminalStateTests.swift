@@ -1,8 +1,19 @@
 import Accessibility
 import LunePhone
+import Observation
 import Testing
 
 @testable import Lune
+
+nonisolated private final class FakeTerminalView: TerminalView, @unchecked Sendable {
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+}
 
 private func sampleGrid() -> TerminalGrid {
     TerminalGrid(
@@ -14,8 +25,8 @@ private func sampleGrid() -> TerminalGrid {
 @MainActor
 struct TerminalStateTests {
     @Test func pausedTransitionsToReopeningOnResumeAndAnnouncesReconnecting() {
-        let grid = sampleGrid()
-        let paused = Seeing.paused(grid)
+        let store = TerminalGridStore(sampleGrid())
+        let paused = Seeing.paused(store)
         #expect(paused.status(failed: nil) == nil)
         #expect(paused.status(failed: "network lost") == .error("network lost"))
 
@@ -24,7 +35,7 @@ struct TerminalStateTests {
             Issue.record("expected paused to transition to reopening on resume")
             return
         }
-        #expect(reopened == grid)
+        #expect(reopened === store)
         #expect(resumed.status(failed: nil) == Spoken("Reconnecting to the terminal"))
         #expect(resumed.status(failed: "ignored") == Spoken("Reconnecting to the terminal"))
     }
@@ -39,15 +50,15 @@ struct TerminalStateTests {
     }
 
     @Test func endedNeverEntersReopeningOnResume() {
-        let grid = sampleGrid()
+        let store = TerminalGridStore(sampleGrid())
 
-        let endedWithGrid = Seeing.ended("timeout", last: grid).resumed
+        let endedWithGrid = Seeing.ended("timeout", last: store).resumed
         guard case .ended(let whyWithGrid, let lastWithGrid) = endedWithGrid else {
             Issue.record("expected ended with grid to remain ended on resume")
             return
         }
         #expect(whyWithGrid == "timeout")
-        #expect(lastWithGrid == grid)
+        #expect(lastWithGrid === store)
         #expect(endedWithGrid.status(failed: nil) == Spoken("Disconnected: timeout", .high))
 
         let endedWithoutGrid = Seeing.ended("refused", last: nil).resumed
@@ -61,7 +72,7 @@ struct TerminalStateTests {
     }
 
     @Test func openingAndReopeningStayUnchangedOnResume() {
-        let grid = sampleGrid()
+        let store = TerminalGridStore(sampleGrid())
 
         guard case .opening = Seeing.opening.resumed else {
             Issue.record("expected opening to remain opening on resume")
@@ -69,11 +80,11 @@ struct TerminalStateTests {
         }
         #expect(Seeing.opening.status(failed: nil) == nil)
 
-        guard case .reopening(let reopened) = Seeing.reopening(grid).resumed else {
+        guard case .reopening(let reopened) = Seeing.reopening(store).resumed else {
             Issue.record("expected reopening to remain reopening on resume")
             return
         }
-        #expect(reopened == grid)
+        #expect(reopened === store)
     }
 
     @Test func dismissingTakenBackSwitchesToDesktopAndKeepsFitPhoneAvailable() {
@@ -223,6 +234,98 @@ struct TerminalStateTests {
                 scrolledBack: 0,
                 scrollback: 20))
         #expect(grid.rows.map(\.text) == ["p", "q", "d", "e"])
+    }
+}
+
+extension TerminalStateTests {
+    @Test func applyingDeltasMutatesStoreRowsInPlaceWithoutBufferReallocation() throws {
+        let store = TerminalGridStore(gridWithRows(["a", "b", "c", "d"]))
+        let view = FakeTerminalView()
+        let seeing = Seeing.shown(store, through: view)
+        let initialPointer = try #require(store.withRowsUnsafeBufferPointer(\.baseAddress))
+
+        seeing.apply(
+            GridDelta(
+                scroll: nil,
+                rows: [ChangedRow(index: 1, row: Row(runs: [], text: "B"))],
+                cursor: TerminalCursor(row: 1, column: 2, shape: .block),
+                scrolledBack: 0,
+                scrollback: 0),
+            from: view)
+        #expect(store.withRowsUnsafeBufferPointer(\.baseAddress) == initialPointer)
+        #expect(store.revision == 1)
+        #expect((0..<store.rowCount).map { store.row(at: $0).text } == ["a", "B", "c", "d"])
+
+        seeing.apply(
+            GridDelta(
+                scroll: .up(rows: 1),
+                rows: [ChangedRow(index: 3, row: Row(runs: [], text: "e"))],
+                cursor: TerminalCursor(row: 3, column: 1, shape: .block),
+                scrolledBack: 0,
+                scrollback: 5),
+            from: view)
+        #expect(store.withRowsUnsafeBufferPointer(\.baseAddress) == initialPointer)
+        #expect(store.revision == 2)
+        #expect((0..<store.rowCount).map { store.row(at: $0).text } == ["B", "c", "d", "e"])
+
+        seeing.apply(
+            GridDelta(
+                scroll: .down(rows: 2),
+                rows: [
+                    ChangedRow(index: 0, row: Row(runs: [], text: "x")),
+                    ChangedRow(index: 1, row: Row(runs: [], text: "y")),
+                ],
+                cursor: nil,
+                scrolledBack: 2,
+                scrollback: 5),
+            from: view)
+        #expect(store.withRowsUnsafeBufferPointer(\.baseAddress) == initialPointer)
+        #expect(store.revision == 3)
+        #expect((0..<store.rowCount).map { store.row(at: $0).text } == ["x", "y", "B", "c"])
+    }
+
+    @Test func storeOnlyNotifiesMetadataObserversWhenValuesChange() {
+        let store = TerminalGridStore(gridWithRows(["a", "b", "c", "d"]))
+        let revisionChanges = LockedBox(0)
+        let metadataChanges = LockedBox(0)
+
+        withObservationTracking {
+            _ = store.revision
+        } onChange: {
+            revisionChanges.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = store.cursor
+            _ = store.scrolledBack
+            _ = store.scrollback
+            _ = store.width
+            _ = store.rowCount
+            _ = store.background
+            _ = store.foreground
+        } onChange: {
+            metadataChanges.withLock { $0 += 1 }
+        }
+
+        store.apply(
+            GridDelta(
+                scroll: nil,
+                rows: [ChangedRow(index: 0, row: Row(runs: [], text: "A"))],
+                cursor: nil,
+                scrolledBack: 0,
+                scrollback: 0))
+
+        #expect(revisionChanges.withLock { $0 } == 1)
+        #expect(metadataChanges.withLock { $0 } == 0)
+
+        store.apply(
+            GridDelta(
+                scroll: nil,
+                rows: [ChangedRow(index: 1, row: Row(runs: [], text: "B"))],
+                cursor: TerminalCursor(row: 1, column: 0, shape: .block),
+                scrolledBack: 0,
+                scrollback: 0))
+
+        #expect(metadataChanges.withLock { $0 } == 1)
     }
 }
 

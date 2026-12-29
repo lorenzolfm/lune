@@ -109,24 +109,17 @@ enum TerminalViewport {
 }
 
 struct GridCanvas: View {
-    let grid: TerminalGrid
+    let store: TerminalGridStore
     let size: CGFloat
     let cell: CGSize
     let visibleRows: Range<Int>?
 
-    private var drawnRows: Range<Int> {
-        guard let visibleRows else { return grid.rows.indices }
-        let lower = min(max(visibleRows.lowerBound, 0), grid.rows.count)
-        let upper = min(max(visibleRows.upperBound, lower), grid.rows.count)
-        return lower..<upper
-    }
-
     var body: some View {
         let font = Font.system(size: size, design: .monospaced)
-        let drawn = drawnRows
+        let drawn = store.drawnRows(for: visibleRows)
         Canvas { context, _ in
             for index in drawn {
-                let row = grid.rows[index]
+                let row = store.row(at: index)
                 let top = CGFloat(index) * cell.height
                 for run in row.runs {
                     let place = CGRect(
@@ -148,16 +141,20 @@ struct GridCanvas: View {
                     }
                 }
             }
-            if let cursor = grid.cursor {
+            if let cursor = store.cursor {
+                let cursorColor = Color(store.foreground)
                 context.stroke(
-                    cursorPath(cursor), with: .color(Color(grid.foreground).opacity(0.8)),
+                    cursorPath(cursor), with: .color(cursorColor.opacity(0.8)),
                     lineWidth: 1)
                 if cursor.shape != .blockHollow {
                     context.fill(
-                        cursorPath(cursor), with: .color(Color(grid.foreground).opacity(0.4)))
+                        cursorPath(cursor), with: .color(cursorColor.opacity(0.4)))
                 }
             }
         }
+        .frame(
+            width: cell.width * CGFloat(store.width),
+            height: cell.height * CGFloat(store.rowCount))
     }
 
     private func cursorPath(_ cursor: TerminalCursor) -> Path {

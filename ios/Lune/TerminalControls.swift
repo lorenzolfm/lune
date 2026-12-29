@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 struct TerminalControls: View {
-    let grid: TerminalGrid
+    let store: TerminalGridStore
     let font: TerminalFont
     @Binding var textSize: TerminalTextSize
     let scroll: ((Int32) -> Void)?
@@ -32,17 +32,17 @@ struct TerminalControls: View {
             if let scroll {
                 Section("Scrollback") {
                     Button("Page up", systemImage: "chevron.up") {
-                        scroll(grid.halfPage)
+                        scroll(store.halfPage)
                     }
-                    .disabled(grid.atOldest)
+                    .disabled(store.atOldest)
                     Button("Page down", systemImage: "chevron.down") {
-                        scroll(-grid.halfPage)
+                        scroll(-store.halfPage)
                     }
-                    .disabled(grid.scrolledBack == 0)
+                    .disabled(store.scrolledBack == 0)
                     Button("Now", systemImage: "arrow.down.to.line") {
-                        scroll(grid.toNow)
+                        scroll(store.toNow)
                     }
-                    .disabled(grid.scrolledBack == 0)
+                    .disabled(store.scrolledBack == 0)
                 }
             }
         }
