@@ -12,6 +12,7 @@ struct NewAgentView: View {
     let project: Project
     let onOpen: (NewAgentDestination) -> Void
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var launchChoices = NewAgentLaunchChoices()
@@ -48,7 +49,7 @@ struct NewAgentView: View {
             }
         }
         .refreshable { await luned.refresh() }
-        .announce(landed.map { Spoken($0.words) })
+        .announce(landed.map { Spoken($0.words) }, surface: surface)
         .announce(handoff?.settledSpoken(isRefreshing: refreshTask != nil), surface: surface)
         .announceReachability(of: targetReach, surface: surface)
         .scrollDismissesKeyboard(.immediately)
@@ -281,7 +282,7 @@ extension NewAgentView {
     private func startDictation() {
         guard launchState(for: NewAgentReach(targetReach)).canDictate else { return }
         focusedField = nil
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: announcements, surface: surface)
     }
 
     private func start() {

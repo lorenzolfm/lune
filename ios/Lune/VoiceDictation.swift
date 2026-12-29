@@ -2,7 +2,6 @@ import AVFAudio
 import Foundation
 import Observation
 import Speech
-import SwiftUI
 
 nonisolated enum DictationState: Equatable, Sendable {
     case idle, starting, listening, finishing
@@ -13,13 +12,36 @@ nonisolated struct DictationNotice: Equatable, Sendable {
     var opensSettings = false
 }
 
+private struct DictationAnnouncements {
+    let bus: AnnouncementBus
+    let surface: UUID?
+
+    func post(_ spoken: Spoken) {
+        bus.post(spoken, on: surface)
+    }
+}
+
 @Observable
 final class VoiceDictation {
     private enum Phase {
         case idle(notice: DictationNotice?)
-        case starting(id: UInt64, task: Task<Void, Never>, early: [VoiceEvent])
-        case listening(id: UInt64, baseText: String)
-        case finishing(id: UInt64, baseText: String, timeout: Task<Void, Never>)
+        case starting(
+            id: UInt64,
+            task: Task<Void, Never>,
+            early: [VoiceEvent],
+            announcements: DictationAnnouncements
+        )
+        case listening(
+            id: UInt64,
+            baseText: String,
+            announcements: DictationAnnouncements
+        )
+        case finishing(
+            id: UInt64,
+            baseText: String,
+            timeout: Task<Void, Never>,
+            announcements: DictationAnnouncements
+        )
     }
 
     private let capture: AudioCapture
@@ -56,12 +78,30 @@ final class VoiceDictation {
         if case .idle(let notice) = phase { notice } else { nil }
     }
 
-    func toggle(into outbox: Outbox) {
+    func toggle(
+        into outbox: Outbox,
+        announcements: AnnouncementBus,
+        surface: UUID? = nil
+    ) {
+        let target = DictationAnnouncements(bus: announcements, surface: surface)
         switch phase {
-        case .idle: start(into: outbox)
-        case .starting, .finishing: stop()
-        case .listening(let sessionID, let baseText):
-            beginFinish(sessionID: sessionID, baseText: baseText)
+        case .idle:
+            start(into: outbox, announcements: target)
+        case .starting, .finishing:
+            stop()
+        case .listening(let sessionID, let baseText, _):
+            beginFinish(sessionID: sessionID, baseText: baseText, announcements: target)
+        }
+    }
+
+    func finish() {
+        switch phase {
+        case .idle:
+            return
+        case .starting, .finishing:
+            stop()
+        case .listening(let sessionID, let baseText, let announcements):
+            beginFinish(sessionID: sessionID, baseText: baseText, announcements: announcements)
         }
     }
 
@@ -72,10 +112,14 @@ final class VoiceDictation {
     }
 
     private func isStarting(_ sessionID: UInt64) -> Bool {
-        if case .starting(let activeID, _, _) = phase, activeID == sessionID { true } else { false }
+        if case .starting(let activeID, _, _, _) = phase, activeID == sessionID {
+            true
+        } else {
+            false
+        }
     }
 
-    private func start(into outbox: Outbox) {
+    private func start(into outbox: Outbox, announcements: DictationAnnouncements) {
         precondition(!isActive)
         precondition(!outbox.locked)
         nextSessionID += 1
@@ -86,7 +130,7 @@ final class VoiceDictation {
             let speechNotice = await speechCheck()
             guard !Task.isCancelled, let self, self.isStarting(sessionID) else { return }
             if let speechNotice {
-                self.failStart(speechNotice)
+                self.failStart(speechNotice, announcements: announcements)
                 return
             }
             let micAllowed = await micCheck()
@@ -94,17 +138,25 @@ final class VoiceDictation {
             guard micAllowed else {
                 let message =
                     "Microphone access is turned off. Enable it in Settings or type your reply."
-                self.failStart(DictationNotice(message: message, opensSettings: true))
+                self.failStart(
+                    DictationNotice(message: message, opensSettings: true),
+                    announcements: announcements
+                )
                 return
             }
             await self.beginCapture(sessionID: sessionID, into: outbox)
         }
-        phase = .starting(id: sessionID, task: task, early: [])
+        phase = .starting(id: sessionID, task: task, early: [], announcements: announcements)
     }
 
-    private func failStart(_ notice: DictationNotice) {
+    private func failStart(
+        _ notice: DictationNotice,
+        announcements: DictationAnnouncements
+    ) {
+        precondition(isActive)
         phase = .idle(notice: notice)
-        AccessibilityNotification.Announcement(notice.message).post()
+        assert(!isActive)
+        announcements.post(Spoken(notice.message))
     }
 
     private func beginCapture(sessionID: UInt64, into outbox: Outbox) async {
@@ -117,7 +169,9 @@ final class VoiceDictation {
             try await capture.start(sessionID: sessionID) { [weak self] event in
                 self?.handle(event, sessionID: sessionID, into: outbox)
             }
-            guard !Task.isCancelled, case .starting(sessionID, _, let early) = phase else {
+            guard !Task.isCancelled,
+                case .starting(sessionID, _, let early, let announcements) = phase
+            else {
                 capture.cancel(sessionID: sessionID)
                 return
             }
@@ -125,43 +179,52 @@ final class VoiceDictation {
                 endCapture(notice: nil)
                 return
             }
-            phase = .listening(id: sessionID, baseText: outbox.typed)
+            phase = .listening(id: sessionID, baseText: outbox.typed, announcements: announcements)
             precondition(isListening)
-            AccessibilityNotification.Announcement("Dictation listening").post()
+            announcements.post(Spoken("Dictation listening"))
             for event in early { handle(event, sessionID: sessionID, into: outbox) }
         } catch {
             capture.cancel(sessionID: sessionID)
-            guard !Task.isCancelled, isStarting(sessionID) else { return }
+            guard !Task.isCancelled,
+                case .starting(sessionID, _, _, let announcements) = phase
+            else { return }
             let message =
                 (error as? VoiceStartError)?.message
                 ?? "Dictation couldn't start (\(error.localizedDescription)). You can still type your reply."
-            failStart(DictationNotice(message: message))
+            failStart(DictationNotice(message: message), announcements: announcements)
         }
     }
 
-    private func beginFinish(sessionID: UInt64, baseText: String) {
+    private func beginFinish(
+        sessionID: UInt64,
+        baseText: String,
+        announcements: DictationAnnouncements
+    ) {
+        precondition(isListening)
         let timeout = Task { [weak self, capture] in
             await capture.finish(sessionID: sessionID)
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self else { return }
-            if case .finishing(let activeID, _, _) = self.phase, activeID == sessionID {
+            if case .finishing(let activeID, _, _, _) = self.phase, activeID == sessionID {
                 self.endCapture(notice: nil)
             }
         }
-        phase = .finishing(id: sessionID, baseText: baseText, timeout: timeout)
+        phase = .finishing(
+            id: sessionID, baseText: baseText, timeout: timeout, announcements: announcements)
     }
 
     private func activeSession(_ sessionID: UInt64) -> (String, Bool)? {
         switch phase {
-        case .listening(let id, let base) where id == sessionID: (base, false)
-        case .finishing(let id, let base, _) where id == sessionID: (base, true)
+        case .listening(let id, let base, _) where id == sessionID: (base, false)
+        case .finishing(let id, let base, _, _) where id == sessionID: (base, true)
         default: nil
         }
     }
 
     private func handle(_ event: VoiceEvent, sessionID: UInt64, into outbox: Outbox) {
-        if case .starting(sessionID, let task, let early) = phase {
-            phase = .starting(id: sessionID, task: task, early: early + [event])
+        if case .starting(sessionID, let task, let early, let announcements) = phase {
+            phase = .starting(
+                id: sessionID, task: task, early: early + [event], announcements: announcements)
             return
         }
         guard let (baseText, isFinishing) = activeSession(sessionID) else { return }
@@ -184,21 +247,28 @@ final class VoiceDictation {
     }
 
     private func endCapture(notice: DictationNotice?) {
+        let announcements: DictationAnnouncements
         switch phase {
         case .idle: return
-        case .starting(let id, let task, _):
+        case .starting(let id, let task, _, let active):
             task.cancel()
             capture.cancel(sessionID: id)
-        case .listening(let id, _):
+            announcements = active
+        case .listening(let id, _, let active):
             capture.cancel(sessionID: id)
-        case .finishing(let id, _, let timeout):
+            announcements = active
+        case .finishing(let id, _, let timeout, let active):
             timeout.cancel()
             capture.cancel(sessionID: id)
+            announcements = active
         }
         phase = .idle(notice: notice)
-        AccessibilityNotification.Announcement(notice?.message ?? "Dictation stopped").post()
+        assert(!isActive)
+        announcements.post(Spoken(notice?.message ?? "Dictation stopped"))
     }
+}
 
+extension VoiceDictation {
     private static func merged(base: String, spoken: String) -> String {
         if base.isEmpty { return spoken }
         if spoken.isEmpty { return base }

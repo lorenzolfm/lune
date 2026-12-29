@@ -22,6 +22,7 @@ struct ProjectView: View {
     @State private var queuedFlow: String?
     @State private var heldStart: HeldStart?
     @State private var sensory = SensoryCue()
+    @State private var surface = UUID()
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -177,8 +178,8 @@ struct ProjectView: View {
         }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-        .announce(Self.statusAnnouncement(for: project))
-        .announceOfflineMachines(machine.map { [$0] } ?? [])
+        .announce(Self.statusAnnouncement(for: project), surface: surface)
+        .announceOfflineMachines(machine.map { [$0] } ?? [], surface: surface)
     }
 }
 

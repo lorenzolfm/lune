@@ -95,7 +95,7 @@ struct FlowRow: View {
                 .accessibilityLabel(entry.spokenHeadline)
             } trailing: {
                 if busy {
-                    InlineBusyLabel("Updating…", announces: false)
+                    InlineBusyLabel("Updating…")
                 } else if let since = flow.since {
                     let age = Duration.seconds(max(0, now.timeIntervalSince(since)))
                     Text(
@@ -140,7 +140,7 @@ struct FlowRow: View {
                     .adaptiveLineLimit(2)
             }
             if let waiting = flow.awaitingIdleText {
-                InlineBusyLabel(waiting, announces: false)
+                InlineBusyLabel(waiting)
             }
             Text(entry.placeLine)
                 .font(Palette.Typography.metadata)

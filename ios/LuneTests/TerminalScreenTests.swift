@@ -34,6 +34,7 @@ private struct Staged: View {
             stage.laidOut = $0
         }
         .frame(width: 300, height: stage.height)
+        .environment(AnnouncementBus(deliver: { _ in }))
     }
 }
 

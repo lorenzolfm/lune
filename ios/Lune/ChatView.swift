@@ -242,15 +242,19 @@ private struct ChatTranscript: View {
                 },
                 toggleDictation: {
                     typing = false
-                    dictation.toggle(into: thread.outbox)
+                    dictation.toggle(
+                        into: thread.outbox, announcements: announcements, surface: surface)
                 },
                 stop: thread.busy ? { thread.cancel() } : nil
             )
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
-        .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
+        .announce(
+            waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil,
+            surface: surface
+        )
         .announceReachability(of: activeMachine, surface: surface)
-        .announceNews(of: thread.turns.last)
+        .announceNews(of: thread.turns.last, surface: surface)
         .outboxFeedback(thread.outbox, surface: surface)
         .onDisappear {
             typing = false

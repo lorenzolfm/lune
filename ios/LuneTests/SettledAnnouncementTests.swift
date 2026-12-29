@@ -193,6 +193,107 @@ struct SettledAnnouncementTests {
         #expect(
             posted.last == Spoken("Error: Couldn’t load overnight queue on nixos: refused", .high))
     }
+
+    @Test func offlineAndReachabilityAlertsCancelPendingSettledAnnouncements() async throws {
+        var posted: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let surface = UUID()
+        let tracker = SettledAnnouncementTracker()
+        let loading = SettledSpoken(
+            Spoken("Loading issues and pull requests", .low), settles: AnnouncementBus.busySettle)
+
+        bus.uncover(surface)
+        tracker.sync(loading, isActive: true, surface: surface, in: bus)
+        await Task.yield()
+        #expect(posted.isEmpty)
+
+        let offlineAway = AwayMachine(
+            name: "mac", via: "mac", status: .unreached(why: Explained("timeout"), since: nil))
+        let reachabilityAlert = try #require(
+            AwayMachine.transition(from: nil, to: offlineAway, activeHost: "mac"))
+        bus.post(reachabilityAlert, on: surface)
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted == [reachabilityAlert])
+        #expect(bus.cue.spoken == reachabilityAlert)
+
+        let search = SettledSpoken(
+            Spoken("2 issues matching dark"), settles: AnnouncementBus.searchSettle)
+        tracker.sync(search, isActive: true, surface: surface, in: bus)
+        await Task.yield()
+
+        let offline = Reached.unreached(why: Explained("offline"), since: nil)
+        var outages = MachineOutages([
+            MachineReach(name: "mac", via: "mac", reached: offline),
+            MachineReach(name: "linux", via: "linux", reached: .reached),
+        ])
+        let pairedNews = outages.heard([
+            MachineReach(name: "mac", via: "mac", reached: .reached),
+            MachineReach(name: "linux", via: "linux", reached: offline),
+        ])
+        for spoken in pairedNews {
+            bus.post(spoken, on: surface)
+        }
+        sleeps.resumeAll()
+        await Task.yield()
+
+        let linuxOffline = Spoken("linux is offline", .high)
+        let macOnline = Spoken("mac is back online")
+        #expect(posted == [reachabilityAlert, linuxOffline, macOnline])
+        #expect(bus.cue.spoken == macOnline)
+    }
+
+    @Test func coveredSurfaceSuppressesScrollbackAndStatusUntilUncovered() async throws {
+        var posted: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let terminal = UUID()
+        let sheet = UUID()
+        let scrollbackTracker = SettledAnnouncementTracker()
+        let statusTracker = SettledAnnouncementTracker()
+        let scrolled = try #require(
+            Scrollback(back: 10, total: 100).spoken(since: Scrollback(back: 0, total: 100)))
+        let scrollbackNotice = SettledSpoken(scrolled, settles: Duration.milliseconds(400))
+        let closedStatus = SettledSpoken(Spoken("The terminal closed"))
+
+        bus.uncover(terminal)
+        scrollbackTracker.sync(scrollbackNotice, isActive: true, surface: terminal, in: bus)
+        await Task.yield()
+
+        bus.uncover(sheet)
+        statusTracker.sync(closedStatus, isActive: true, surface: terminal, in: bus)
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted.isEmpty)
+
+        bus.close(sheet)
+        scrollbackTracker.sync(scrollbackNotice, isActive: true, surface: terminal, in: bus)
+        await Task.yield()
+        sleeps.resumeAll()
+        await Task.yield()
+        statusTracker.sync(closedStatus, isActive: true, surface: terminal, in: bus)
+        #expect(posted == [scrolled, closedStatus.spoken])
+    }
+
+    @Test func announcementSurfaceSeparatesOwnedAndBorrowedLifecycles() {
+        let fallback = UUID()
+        let shared = UUID()
+
+        let standalone = AnnouncementSurface.owned()
+        #expect(standalone.managesLifecycle)
+        #expect(standalone.resolved(fallback: fallback) == fallback)
+
+        let owned = AnnouncementSurface.owned(shared)
+        #expect(owned.managesLifecycle)
+        #expect(owned.resolved(fallback: fallback) == shared)
+
+        let borrowed = AnnouncementSurface.borrowed(shared)
+        #expect(!borrowed.managesLifecycle)
+        #expect(borrowed.resolved(fallback: fallback) == shared)
+    }
 }
 
 @MainActor

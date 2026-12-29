@@ -46,6 +46,7 @@ struct TerminalContent: View {
     @State private var viewport: TerminalSize?
     @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
+    @State private var surface = UUID()
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
@@ -77,8 +78,12 @@ struct TerminalContent: View {
                 }
             }
             .safeAreaInset(edge: .top) { topBanner }
-            .announce(isActive ? status : nil)
-            .announce(isActive ? sizeMode.notice.map { Spoken($0) } : nil)
+            .announce(isActive ? status : nil, isActive: isActive, surface: surface)
+            .announce(
+                isActive ? sizeMode.notice.map { Spoken($0) } : nil,
+                isActive: isActive,
+                surface: surface
+            )
             .safeAreaInset(edge: .bottom) {
                 if case .shown(_, let view) = seeing {
                     KeyBar(
@@ -119,12 +124,14 @@ struct TerminalContent: View {
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
-                holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view))
+                holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view),
+                surface: surface)
         case .paused(let grid), .reopening(let grid), .ended(_, let grid?):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
-                holdingSize: false, isActive: isActive, input: nil)
+                holdingSize: false, isActive: isActive, input: nil,
+                surface: surface)
         case .closed:
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",

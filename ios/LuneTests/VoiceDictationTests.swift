@@ -6,6 +6,10 @@ import Testing
 
 @MainActor
 struct VoiceDictationTests {
+    private func silentBus() -> AnnouncementBus {
+        AnnouncementBus(deliver: { _ in })
+    }
+
     private func makeDictation(
         queue: DispatchQueue,
         startSession: @escaping AudioCapture.StartSession
@@ -39,7 +43,7 @@ struct VoiceDictationTests {
         let dictation = VoiceDictation(
             requestSpeech: { refusal }, requestMicrophone: { false })
 
-        dictation.toggle(into: Outbox())
+        dictation.toggle(into: Outbox(), announcements: silentBus())
         await waitUntil { dictation.notice != nil }
         #expect(!dictation.isActive)
         #expect(dictation.notice == refusal)
@@ -65,7 +69,8 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { !offMain.withLock { $0.isEmpty } }
         #expect(dictation.state == .starting)
 
@@ -111,11 +116,12 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { dictation.isListening }
 
         dictation.stop()
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: bus)
 
         await signalled(stopEntered)
         try? await Task.sleep(for: .milliseconds(30))
@@ -158,7 +164,7 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: silentBus())
         await signalled(startEntered)
         #expect(dictation.isActive)
         #expect(!dictation.isListening)
@@ -195,7 +201,7 @@ struct VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "draft"
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: silentBus())
         await signalled(startEntered)
 
         let sendTask = Task {
@@ -243,11 +249,12 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await signalled(firstEntered)
 
         dictation.stop()
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: bus)
         releaseFirst.signal()
 
         await signalled(secondStarted)
@@ -291,10 +298,11 @@ extension VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "hello"
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { dictation.isListening }
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: bus)
         #expect(dictation.state == .finishing)
 
         await signalled(finishDone)
@@ -325,7 +333,8 @@ extension VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "hello"
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { dictation.isListening }
 
         let sendEvent = emitter.withLock { $0 }
@@ -342,7 +351,7 @@ extension VoiceDictationTests {
         let failing = makeDictation(queue: queue) { _ in
             throw VoiceStartError.unavailable
         }
-        failing.toggle(into: outbox)
+        failing.toggle(into: outbox, announcements: bus)
         await waitUntil { failing.notice != nil }
         #expect(!failing.isActive)
         #expect(failing.notice == DictationNotice(message: VoiceStartError.unavailable.message))
@@ -367,7 +376,7 @@ extension VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "hello"
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: silentBus())
         await signalled(startEntered)
         let sendEvent = emitter.withLock { $0 }
         sendEvent?(.transcript("world", isFinal: false))

@@ -128,33 +128,12 @@ struct MachineProjectErrors: Equatable {
     }
 }
 
-private struct StatusAnnouncement: ViewModifier {
-    let status: Spoken?
-    let settles: Duration
-    @State private var announced: Spoken?
-
-    func body(content: Content) -> some View {
-        content.task(id: status) {
-            guard let status else {
-                announced = nil
-                return
-            }
-            guard status != announced else { return }
-            do {
-                try await Task.sleep(for: settles)
-            } catch {
-                return
-            }
-            announced = status
-            status.post()
-        }
-    }
-}
-
 private struct ScrollbackAnnouncement: ViewModifier {
     private static let settles = Duration.milliseconds(400)
 
     let scrollback: Scrollback?
+    let isActive: Bool
+    let surface: AnnouncementSurface
     @State private var status: Spoken?
 
     func body(content: Content) -> some View {
@@ -168,29 +147,37 @@ private struct ScrollbackAnnouncement: ViewModifier {
                     status = spoken
                 }
             }
-            .announce(status, settles: ScrollbackAnnouncement.settles)
+            .announce(
+                status.map { SettledSpoken($0, settles: ScrollbackAnnouncement.settles) },
+                isActive: isActive,
+                surface: surface
+            )
     }
 }
 
 private struct TurnAnnouncement: ViewModifier {
     let turn: AskTurn?
+    let surface: UUID?
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
-    @State private var isVisible = false
+    @State private var fallbackSurface = UUID()
+
+    private var activeSurface: UUID { surface ?? fallbackSurface }
 
     func body(content: Content) -> some View {
         content
-            .onAppear { isVisible = true }
-            .onDisappear { isVisible = false }
+            .onAppear { announcements.uncover(activeSurface) }
+            .onDisappear { announcements.close(activeSurface) }
             .onChange(of: TurnAnnouncementKey(turn)) { before, _ in
                 let news = before.news(
                     for: turn,
-                    isVisible: isVisible,
+                    isVisible: announcements.isFrontmost(activeSurface),
                     voiceOverEnabled: voiceOverEnabled,
                     switchControlEnabled: switchControlEnabled
                 )
                 for spoken in news {
-                    spoken.post()
+                    announcements.post(spoken, on: activeSurface)
                 }
             }
     }
@@ -223,9 +210,12 @@ private struct ReachabilityAnnouncement: ViewModifier {
                 announcements.setActive(active, surface: activeSurface)
             }
             .onChange(of: machine) { before, now in
-                guard isActive, announcements.isFrontmost(activeSurface) else { return }
-                AwayMachine.transition(
-                    from: before?.away, to: now?.away, activeHost: now?.name)?.post()
+                guard isActive else { return }
+                if let spoken = AwayMachine.transition(
+                    from: before?.away, to: now?.away, activeHost: now?.name)
+                {
+                    announcements.post(spoken, on: activeSurface)
+                }
             }
     }
 }
@@ -251,50 +241,8 @@ private struct OfflineMachinesAnnouncement: ViewModifier {
                 let news = outages.heard(now, only: only)
                 guard announcements.isFrontmost(activeSurface) else { return }
                 for spoken in news {
-                    spoken.post()
+                    announcements.post(spoken, on: activeSurface)
                 }
-            }
-    }
-}
-
-private struct SettledStatusTrigger: Equatable {
-    let status: SettledSpoken?
-    let isActive: Bool
-}
-
-private struct SettledStatusAnnouncement: ViewModifier {
-    let status: SettledSpoken?
-    let isActive: Bool
-    let surface: UUID?
-    @Environment(AnnouncementBus.self) private var announcements
-    @State private var fallbackSurface = UUID()
-    @State private var tracker = SettledAnnouncementTracker()
-
-    private var activeSurface: UUID { surface ?? fallbackSurface }
-
-    func body(content: Content) -> some View {
-        let trigger = SettledStatusTrigger(status: status, isActive: isActive)
-        content
-            .onAppear {
-                if isActive { announcements.uncover(activeSurface) }
-            }
-            .onDisappear {
-                tracker.reset(in: announcements)
-                announcements.close(activeSurface)
-            }
-            .onChange(of: isActive) { _, active in
-                announcements.setActive(active, surface: activeSurface)
-                if !active {
-                    tracker.reset(in: announcements)
-                }
-            }
-            .onChange(of: status) { _, now in
-                tracker.cancelIfChanged(now, in: announcements)
-            }
-            .task(id: trigger) {
-                guard !Task.isCancelled else { return }
-                tracker.sync(
-                    status, isActive: isActive, surface: activeSurface, in: announcements)
             }
     }
 }
@@ -326,22 +274,22 @@ private struct ProjectErrorsAnnouncement: ViewModifier {
 }
 
 extension View {
-    func announce(_ status: Spoken?, settles: Duration = .zero) -> some View {
-        modifier(StatusAnnouncement(status: status, settles: settles))
-    }
-
-    func announce(
-        _ status: SettledSpoken?, isActive: Bool = true, surface: UUID? = nil
+    func announceScrollback(
+        _ scrollback: Scrollback?,
+        isActive: Bool = true,
+        surface: AnnouncementSurface = .owned()
     ) -> some View {
-        modifier(SettledStatusAnnouncement(status: status, isActive: isActive, surface: surface))
+        modifier(
+            ScrollbackAnnouncement(
+                scrollback: scrollback,
+                isActive: isActive,
+                surface: surface
+            )
+        )
     }
 
-    func announceScrollback(_ scrollback: Scrollback?) -> some View {
-        modifier(ScrollbackAnnouncement(scrollback: scrollback))
-    }
-
-    func announceNews(of turn: AskTurn?) -> some View {
-        modifier(TurnAnnouncement(turn: turn))
+    func announceNews(of turn: AskTurn?, surface: UUID? = nil) -> some View {
+        modifier(TurnAnnouncement(turn: turn, surface: surface))
     }
 
     func announceReachability(

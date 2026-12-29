@@ -1,4 +1,24 @@
 import Foundation
+import SwiftUI
+
+enum AnnouncementSurface: Equatable {
+    case owned(UUID? = nil)
+    case borrowed(UUID)
+
+    var managesLifecycle: Bool {
+        switch self {
+        case .owned: true
+        case .borrowed: false
+        }
+    }
+
+    func resolved(fallback: UUID) -> UUID {
+        switch self {
+        case .owned(let surface): surface ?? fallback
+        case .borrowed(let surface): surface
+        }
+    }
+}
 
 final class SettledAnnouncementTracker {
     private enum Phase: Equatable {
@@ -81,5 +101,86 @@ final class SettledAnnouncementTracker {
         if case .pending(_, _, let current) = phase, current == id {
             phase = .spoken(spoken)
         }
+    }
+}
+
+private struct SettledStatusTrigger: Equatable {
+    let status: SettledSpoken?
+    let isActive: Bool
+}
+
+private struct SettledStatusAnnouncement: ViewModifier {
+    let status: SettledSpoken?
+    let isActive: Bool
+    let surface: AnnouncementSurface
+    @Environment(AnnouncementBus.self) private var announcements
+    @State private var fallbackSurface = UUID()
+    @State private var tracker = SettledAnnouncementTracker()
+
+    private var activeSurface: UUID { surface.resolved(fallback: fallbackSurface) }
+
+    func body(content: Content) -> some View {
+        let trigger = SettledStatusTrigger(status: status, isActive: isActive)
+        content
+            .onAppear {
+                if surface.managesLifecycle, isActive { announcements.uncover(activeSurface) }
+            }
+            .onDisappear {
+                tracker.reset(in: announcements)
+                if surface.managesLifecycle { announcements.close(activeSurface) }
+            }
+            .onChange(of: isActive) { _, active in
+                if surface.managesLifecycle {
+                    announcements.setActive(active, surface: activeSurface)
+                }
+                if !active {
+                    tracker.reset(in: announcements)
+                }
+            }
+            .onChange(of: status) { _, now in
+                tracker.cancelIfChanged(now, in: announcements)
+            }
+            .task(id: trigger) {
+                guard !Task.isCancelled else { return }
+                tracker.sync(
+                    status, isActive: isActive, surface: activeSurface, in: announcements)
+            }
+    }
+}
+
+extension View {
+    func announce(
+        _ status: Spoken?,
+        settles: Duration = .zero,
+        isActive: Bool = true,
+        surface: UUID? = nil
+    ) -> some View {
+        announce(
+            status.map { SettledSpoken($0, settles: settles) },
+            isActive: isActive,
+            surface: .owned(surface)
+        )
+    }
+
+    func announce(
+        _ status: SettledSpoken?,
+        isActive: Bool = true,
+        surface: UUID? = nil
+    ) -> some View {
+        announce(status, isActive: isActive, surface: .owned(surface))
+    }
+
+    func announce(
+        _ status: SettledSpoken?,
+        isActive: Bool = true,
+        surface: AnnouncementSurface
+    ) -> some View {
+        modifier(
+            SettledStatusAnnouncement(
+                status: status,
+                isActive: isActive,
+                surface: surface
+            )
+        )
     }
 }

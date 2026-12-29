@@ -112,14 +112,14 @@ struct WorktreeHeader: View {
                         .adaptiveLineLimit(2)
                 }
                 if let waiting = worktree.flow.active?.awaitingIdleText {
-                    InlineBusyLabel(waiting, announces: false)
+                    InlineBusyLabel(waiting)
                         .textCase(nil)
                 }
             }
         } trailing: {
             AdaptiveStack(spacing: Palette.Spacing.inline) {
                 if let busy {
-                    InlineBusyLabel(busy.label, announces: false)
+                    InlineBusyLabel(busy.label)
                         .textCase(nil)
                 }
                 actionsMenu

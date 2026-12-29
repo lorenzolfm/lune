@@ -9,6 +9,7 @@ struct WorkView: View {
     @State private var listing: Listing?
     @State private var request = WorkRequest.due
     @State private var tackling: Marked?
+    @State private var surface = UUID()
 
     private var hostReachability: WorkReachability {
         WorkReachability(machine: machine, in: luned.machineReaches)
@@ -77,18 +78,20 @@ struct WorkView: View {
                     onDismissSheet: { dismiss() }
                 )
             }
-            .announce(visibleError.map(Spoken.error))
-            .announceReachability(of: hostReachability.reach)
+            .announce(visibleError.map(Spoken.error), surface: surface)
+            .announceReachability(of: hostReachability.reach, surface: surface)
             .announce(
                 hostReachability.unavailableState == .removed
-                    ? Spoken("\(machine) is unavailable", .high) : nil
+                    ? Spoken("\(machine) is unavailable", .high) : nil,
+                surface: surface
             )
             .announce(
                 listing == nil && request.isLoading
                     ? Spoken("Loading issues and pull requests", .low) : nil,
-                settles: AnnouncementBus.busySettle
+                settles: AnnouncementBus.busySettle,
+                surface: surface
             )
-            .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle)
+            .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle, surface: surface)
             .refreshable {
                 if hostReachability.isReached {
                     await reload()
