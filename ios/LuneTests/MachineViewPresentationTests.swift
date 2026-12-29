@@ -210,3 +210,56 @@ struct MachineViewPresentationTests {
         #expect(condition())
     }
 }
+
+extension MachineViewPresentationTests {
+    @Test func unreachedPresentationMapsDirectReachStatesForBothRetryModes() {
+        let withRetry = ReachWords(reached: offline, via: "mac")
+        #expect(withRetry.unreachedPresentation(directReach: offline) == .retryable)
+        #expect(withRetry.unreachedPresentation(directReach: .reaching) == .retrying)
+        #expect(withRetry.unreachedPresentation(directReach: .reached) == .relayManaged)
+        #expect(withRetry.unreachedPresentation(directReach: nil) == .errorOnly)
+
+        let withoutRetry = ReachWords(reached: offline, via: "mac", showsRetry: false)
+        #expect(withoutRetry.unreachedPresentation(directReach: offline) == .errorOnly)
+        #expect(withoutRetry.unreachedPresentation(directReach: .reaching) == .retrying)
+        #expect(withoutRetry.unreachedPresentation(directReach: .reached) == .relayManaged)
+        #expect(withoutRetry.unreachedPresentation(directReach: nil) == .errorOnly)
+    }
+
+    @Test func unreachedPresentationTransitionsToRetryingAfterRetry() async throws {
+        try await withObservedLuned(hosts: ["mac", "banner"]) { luned, observers in
+            observers.value[0].lost(why: Explained("offline"))
+            observers.value[1].lost(why: Explained("offline"))
+            await waitUntil {
+                if case .unreached? = luned.directReach(via: "mac"),
+                    case .unreached? = luned.directReach(via: "banner")
+                {
+                    return true
+                }
+                return false
+            }
+
+            let inlineWords = ReachWords(reached: offline, via: "mac")
+            #expect(
+                inlineWords.unreachedPresentation(directReach: luned.directReach(via: "mac"))
+                    == .retryable
+            )
+            #expect(inlineWords.triggerInlineRetry(using: luned, sensory: SensoryBus()))
+            #expect(
+                inlineWords.unreachedPresentation(directReach: luned.directReach(via: "mac"))
+                    == .retrying
+            )
+
+            let bannerWords = ReachWords(reached: offline, via: "banner", showsRetry: false)
+            #expect(
+                bannerWords.unreachedPresentation(directReach: luned.directReach(via: "banner"))
+                    == .errorOnly
+            )
+            #expect(luned.reconnect("banner"))
+            #expect(
+                bannerWords.unreachedPresentation(directReach: luned.directReach(via: "banner"))
+                    == .retrying
+            )
+        }
+    }
+}
