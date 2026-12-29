@@ -56,10 +56,11 @@ struct AskComposerTests {
         try await body(field, window)
     }
 
-    @Test func aDraftCanBeEditedWhileSendingIsNotEnabled() async throws {
+    private func assertDraftCanBeEdited(at typeSize: DynamicTypeSize) async throws {
         let outbox = Outbox()
         outbox.typed = "draft"
-        let composer = StagedComposer(outbox: outbox, locksEverything: false)
+        let composer = StagedComposer(
+            outbox: outbox, locksEverything: false, typeSize: typeSize)
         try await withField(of: composer) { field, window in
             #expect(isTouchable(field, in: window))
             #expect(field.becomeFirstResponder())
@@ -69,6 +70,10 @@ struct AskComposerTests {
             }
             #expect(outbox.typed.contains(" reply"))
         }
+    }
+
+    @Test func aDraftCanBeEditedWhileSendingIsNotEnabled() async throws {
+        try await assertDraftCanBeEdited(at: .large)
     }
 
     @Test func aDisabledComposerTakesNoTouches() async throws {
@@ -79,18 +84,6 @@ struct AskComposerTests {
     }
 
     @Test func aDraftCanBeEditedAtAccessibilityDynamicType() async throws {
-        let outbox = Outbox()
-        outbox.typed = "draft"
-        let composer = StagedComposer(
-            outbox: outbox, locksEverything: false, typeSize: .accessibility5)
-        try await withField(of: composer) { field, window in
-            #expect(isTouchable(field, in: window))
-            #expect(field.becomeFirstResponder())
-            field.insertText(" reply")
-            for _ in 0..<Self.waitsMax where outbox.typed == "draft" {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            #expect(outbox.typed.contains(" reply"))
-        }
+        try await assertDraftCanBeEdited(at: .accessibility5)
     }
 }

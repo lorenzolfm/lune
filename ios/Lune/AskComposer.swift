@@ -289,12 +289,7 @@ struct AskComposer: View {
     let send: () -> Void
     let toggleDictation: () -> Void
     var stop: (() -> Void)?
-    var showsKeyboardDismiss = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    private var isFocused: Bool {
-        typing.wrappedValue || showsKeyboardDismiss
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -304,7 +299,7 @@ struct AskComposer: View {
                 .padding(.horizontal, 5)
                 .padding(.vertical, 4)
                 .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 26))
-                .controlBorder(cornerRadius: 26, selected: isFocused)
+                .controlBorder(cornerRadius: 26, selected: typing.wrappedValue)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -322,10 +317,11 @@ struct AskComposer: View {
         if dynamicTypeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 4) {
                 composerField
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 HStack(spacing: 8) {
-                    if isFocused {
+                    if typing.wrappedValue {
                         hideKeyboardButton
                     }
                     Spacer(minLength: 0)
@@ -335,7 +331,7 @@ struct AskComposer: View {
             }
         } else {
             HStack(alignment: .bottom, spacing: 8) {
-                if isFocused {
+                if typing.wrappedValue {
                     hideKeyboardButton
                 }
                 composerField
@@ -348,16 +344,12 @@ struct AskComposer: View {
     }
 
     private var composerField: some View {
-        TextField(
-            prompt,
-            text: $outbox.typed,
-            axis: .vertical
-        )
-        .focused(typing)
-        .lineLimit(1...6)
-        .textFieldStyle(.plain)
-        .foregroundStyle(Palette.textOnLifted)
-        .typed(into: outbox)
+        TextField(prompt, text: $outbox.typed, axis: .vertical)
+            .focused(typing)
+            .lineLimit(1...6)
+            .textFieldStyle(.plain)
+            .foregroundStyle(Palette.textOnLifted)
+            .typed(into: outbox)
     }
 
     private var hideKeyboardButton: some View {
@@ -373,10 +365,7 @@ struct AskComposer: View {
 
     private var dictationButton: some View {
         DictationButton(
-            dictation: dictation,
-            outbox: outbox,
-            enabled: access.canDictate,
-            start: toggleDictation
+            dictation: dictation, outbox: outbox, enabled: access.canDictate, start: toggleDictation
         )
     }
 

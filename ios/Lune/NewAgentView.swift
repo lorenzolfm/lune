@@ -317,36 +317,23 @@ struct NewAgentPromptRow<Field: Hashable>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 8) {
-                promptField
-                HStack {
-                    Spacer(minLength: 0)
-                    dictationButton
-                }
-            }
-        } else {
-            HStack(alignment: .bottom, spacing: 8) {
-                promptField
-                dictationButton
-            }
+        let layout =
+            dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .bottom, spacing: 8))
+        layout {
+            TextField(prompt, text: $outbox.typed, axis: .vertical)
+                .lineLimit(3...10)
+                .focused(focusedField, equals: field)
+                .opacity(outbox.locked ? 0.5 : 1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            DictationButton(
+                dictation: dictation,
+                outbox: outbox,
+                enabled: canDictate,
+                start: startDictation
+            )
         }
-    }
-
-    private var promptField: some View {
-        TextField(prompt, text: $outbox.typed, axis: .vertical)
-            .lineLimit(3...10)
-            .focused(focusedField, equals: field)
-            .opacity(outbox.locked ? 0.5 : 1)
-    }
-
-    private var dictationButton: some View {
-        DictationButton(
-            dictation: dictation,
-            outbox: outbox,
-            enabled: canDictate,
-            start: startDictation
-        )
     }
 }
 
