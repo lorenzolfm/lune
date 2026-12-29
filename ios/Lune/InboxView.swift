@@ -174,6 +174,17 @@ extension LaunchWarning {
     }
 }
 
+extension Spoken {
+    static func launchWarning(on machine: String, text: String) -> Spoken {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Spoken("Launch warning on \(machine)")
+        }
+        return Spoken("Launch warning on \(machine): \(trimmed)")
+    }
+}
+
 struct LaunchWarningDismissals: Equatable {
     private(set) var dismissed: Set<LaunchWarningID> = []
 
@@ -226,6 +237,7 @@ private struct InboxList: View {
     let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
     @Environment(Luned.self) private var luned
+    @State private var surface = UUID()
 
     var body: some View {
         let shownMachines = model.machines.filter { shows($0.name) }
@@ -294,7 +306,12 @@ private struct InboxList: View {
             }
         }
         .refreshable { await luned.refresh() }
-        .announceOfflineMachines(model.machines, only: only)
+        .announceOfflineMachines(model.machines, only: only, surface: surface)
+        .announceLaunchWarnings(
+            model.launchWarnings,
+            only: only,
+            dismissed: warningDismissals.dismissed,
+            surface: surface)
     }
 
     private func row(_ agent: Agent, showProject: Bool) -> some View {

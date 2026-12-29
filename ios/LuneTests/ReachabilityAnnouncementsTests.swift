@@ -198,3 +198,71 @@ struct ReachabilityAnnouncementsTests {
         MachineReach(name: name, via: name, reached: reached)
     }
 }
+
+@MainActor
+struct LaunchWarningAnnouncementsTests {
+    @Test func launchWarningSpokenFormatsTrimmedTextOrFallsBackWithDefaultPriority() {
+        #expect(
+            Spoken.launchWarning(on: "mac", text: "  mcp failed \n")
+                == Spoken("Launch warning on mac: mcp failed", .default))
+        #expect(
+            Spoken.launchWarning(on: "mac", text: "   \t\n ")
+                == Spoken("Launch warning on mac", .default))
+        #expect(
+            Spoken.launchWarning(on: "nixos", text: "")
+                == Spoken("Launch warning on nixos", .default))
+    }
+
+    @Test func launchWarningsSpeakOnlyUnseenMatchingUndismissedWarningsWhileFrontmost() {
+        let initial = LaunchWarning(machine: "mac", pid: 10, number: 1, text: "initial warning")
+        let macNew = LaunchWarning(machine: "mac", pid: 10, number: 2, text: "  mcp skipped ")
+        let nixosHidden = LaunchWarning(machine: "nixos", pid: 20, number: 1, text: "env missing")
+        let nixosVisible = LaunchWarning(machine: "nixos", pid: 20, number: 2, text: "   ")
+        let covered = LaunchWarning(machine: "mac", pid: 10, number: 3, text: "while covered")
+        let visible = LaunchWarning(machine: "mac", pid: 10, number: 4, text: "after close")
+
+        var tracker = LaunchWarningTracker([initial])
+        #expect(tracker.heard([initial]).isEmpty)
+        #expect(
+            tracker.heard([initial, macNew, macNew])
+                == [Spoken("Launch warning on mac: mcp skipped")])
+        #expect(tracker.heard([initial, macNew]).isEmpty)
+
+        #expect(tracker.heard([initial, macNew, nixosHidden], only: "mac").isEmpty)
+        #expect(tracker.heard([initial, macNew, nixosHidden], only: nil).isEmpty)
+        #expect(
+            tracker.heard([initial, macNew, nixosHidden, nixosVisible], only: "nixos")
+                == [Spoken("Launch warning on nixos")])
+
+        let dismissed: Set<LaunchWarningID> = [macNew.identity]
+        #expect(tracker.heard([initial, nixosHidden, nixosVisible], dismissed: dismissed).isEmpty)
+        #expect(
+            tracker.heard(
+                [initial, macNew, nixosHidden, nixosVisible],
+                dismissed: dismissed
+            ).isEmpty)
+
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let inbox = UUID()
+        let sheet = UUID()
+        bus.uncover(inbox)
+        bus.uncover(inbox)
+        #expect(bus.isFrontmost(inbox))
+
+        bus.uncover(sheet)
+        for spoken in tracker.heard([initial, macNew, covered], dismissed: dismissed)
+        where bus.isFrontmost(inbox) {
+            bus.post(spoken, on: inbox)
+        }
+        #expect(delivered.isEmpty)
+
+        bus.close(sheet)
+        #expect(bus.isFrontmost(inbox))
+        for spoken in tracker.heard([initial, macNew, covered, visible], dismissed: dismissed)
+        where bus.isFrontmost(inbox) {
+            bus.post(spoken, on: inbox)
+        }
+        #expect(delivered == [Spoken("Launch warning on mac: after close")])
+    }
+}
