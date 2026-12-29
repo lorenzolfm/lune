@@ -155,39 +155,13 @@ struct DynamicTypeTests {
         #expect(wideAccessibilityBusySize.height > wideAccessibilityIdleSize.height)
     }
 
-    private func sampleRunningFlowEntry(worktree: UInt64, name: String) -> FlowEntry {
-        let running = Flow(
-            harness: .claudeCode,
-            harnessNext: nil,
-            flowName: "pr",
-            title: nil,
-            progress: "1/3",
-            activeView: nil,
-            since: nil,
-            badge: "running",
+    @Test func landAfterFlowOptionsReflowsAtAccessibilityDynamicType() {
+        let entry = sampleFlowEntry(
+            worktree: 1,
+            worktreeName: "feature-adaptive-land-after",
             state: .running,
             detail: nil,
-            awaitingIdle: nil,
-            limitResetsAt: nil,
-            controls: [],
-            interactive: false,
-            overnight: false,
-            pendingLandHold: nil,
-            landHoldEditable: false,
-            upNext: nil,
-            startAfter: nil,
-            landAfter: nil)
-        return FlowEntry(
-            machine: "mac",
-            project: ProjectTag(id: 1, name: "lune", colour: .blue),
-            worktree: worktree,
-            worktreeName: name,
-            flow: running,
-            terminal: nil)
-    }
-
-    @Test func landAfterFlowOptionsReflowsAtAccessibilityDynamicType() {
-        let entry = sampleRunningFlowEntry(worktree: 1, name: "feature-adaptive-land-after")
+            since: nil)
         let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
         let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
         let unselectedOptions = VStack {

@@ -30,51 +30,38 @@ private struct StagedLandAfterOptions: View {
 @MainActor
 struct LandHoldSheetAccessibilityTests {
     private static let waitsMax = 200
+    private static let nodesVisitedMax = 4_096
 
     private func flowEntry(worktree: UInt64, name: String) -> FlowEntry {
-        let running = Flow(
-            harness: .claudeCode,
-            harnessNext: nil,
-            flowName: "pr",
-            title: nil,
-            progress: "1/3",
-            activeView: nil,
-            since: nil,
-            badge: "running",
-            state: .running,
-            detail: nil,
-            awaitingIdle: nil,
-            limitResetsAt: nil,
-            controls: [],
-            interactive: false,
-            overnight: false,
-            pendingLandHold: nil,
-            landHoldEditable: false,
-            upNext: nil,
-            startAfter: nil,
-            landAfter: nil)
-        return FlowEntry(
-            machine: "mac",
-            project: ProjectTag(id: 1, name: "lune", colour: .blue),
+        sampleFlowEntry(
             worktree: worktree,
             worktreeName: name,
-            flow: running,
-            terminal: nil)
+            state: .running,
+            detail: nil,
+            since: nil)
     }
 
     private func accessibilityNodes(in root: Any) -> [NSObject] {
-        guard let object = root as? NSObject else { return [] }
+        guard let initial = root as? NSObject else { return [] }
         var nodes: [NSObject] = []
-        if object.isAccessibilityElement {
-            nodes.append(object)
-        }
-        if let children = object.accessibilityElements, !children.isEmpty {
-            for child in children {
-                nodes.append(contentsOf: accessibilityNodes(in: child))
+        var stack: [NSObject] = [initial]
+        var visited = 0
+        while let object = stack.popLast() {
+            precondition(visited < Self.nodesVisitedMax, "accessibility tree exceeded visit bound")
+            visited += 1
+            if object.isAccessibilityElement {
+                nodes.append(object)
             }
-        } else if let view = object as? UIView {
-            for subview in view.subviews {
-                nodes.append(contentsOf: accessibilityNodes(in: subview))
+            if let children = object.accessibilityElements, !children.isEmpty {
+                for child in children.reversed() {
+                    if let childObject = child as? NSObject {
+                        stack.append(childObject)
+                    }
+                }
+            } else if let view = object as? UIView {
+                for subview in view.subviews.reversed() {
+                    stack.append(subview)
+                }
             }
         }
         return nodes
@@ -109,7 +96,10 @@ struct LandHoldSheetAccessibilityTests {
         window.rootViewController = UIHostingController(
             rootView: StagedLandAfterOptions(stage: stage))
         window.isHidden = false
-        defer { window.isHidden = true }
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
         try await until {
             stage.flows.allSatisfy { optionNode(named: $0.headline, in: window) != nil }
         }
@@ -144,7 +134,10 @@ struct LandHoldSheetAccessibilityTests {
                 .environment(luned)
             )
             window.isHidden = false
-            defer { window.isHidden = true }
+            defer {
+                window.rootViewController = nil
+                window.isHidden = true
+            }
             try await until {
                 fieldNode(labeled: expectedFieldLabel, in: window) != nil
             }
@@ -153,17 +146,24 @@ struct LandHoldSheetAccessibilityTests {
     }
 
     @Test func manualHoldFieldExposesExplicitPromptedTextFieldLabel() async throws {
-        try await withSheet(initialKind: .manual, expectedFieldLabel: "Hold reason") { window in
+        try await withSheet(
+            initialKind: .manual,
+            expectedFieldLabel: "Hold reason"
+        ) { window in
             let field = try #require(fieldNode(labeled: "Hold reason", in: window))
-            #expect(field.accessibilityLabel == "Hold reason")
+            #expect(!field.accessibilityTraits.contains(.header))
+            #expect(fieldNode(labeled: "Optional hold reason", in: window) == nil)
         }
     }
 
     @Test func landAfterFieldExposesExplicitPromptedTextFieldLabel() async throws {
-        try await withSheet(initialKind: .landAfter, expectedFieldLabel: "Pull request") {
-            window in
+        try await withSheet(
+            initialKind: .landAfter,
+            expectedFieldLabel: "Pull request"
+        ) { window in
             let field = try #require(fieldNode(labeled: "Pull request", in: window))
-            #expect(field.accessibilityLabel == "Pull request")
+            #expect(!field.accessibilityTraits.contains(.header))
+            #expect(fieldNode(labeled: "PR #N or URL", in: window) == nil)
         }
     }
 

@@ -61,6 +61,7 @@ struct LandAfterFlowOptions: View {
                             .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
                     }
+                    .multilineTextAlignment(.leading)
                 } trailing: {
                     if isSelected {
                         Image(systemName: "checkmark")
