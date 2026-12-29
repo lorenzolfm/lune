@@ -420,7 +420,8 @@ pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
     Ok(found)
 }
 
-pub fn latest_review_for_pull(
+#[cfg(test)]
+fn latest_review_for_pull(
     state_dir: &Path,
     pr: &GitHubPullPage,
 ) -> Result<Option<SavedReview>, String> {
@@ -583,7 +584,8 @@ fn read_real_subdirs(
     Ok(subdirs)
 }
 
-pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), String> {
+#[cfg(test)]
+fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), String> {
     commit_triage_staging_for_pull(dir, None, expected_head, ReviewMode::OthersPr)
 }
 

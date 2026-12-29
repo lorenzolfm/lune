@@ -274,13 +274,6 @@ pub fn forget_in(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn forget() -> Result<(), String> {
-    let Ok(folder) = state::folder() else {
-        return Ok(());
-    };
-    forget_in(&folder)
-}
-
 pub fn read_session_out(path: &Path) -> Result<Option<SessionId>, String> {
     let Some(text) = read_bounded(path, SESSION_ID_BYTES_MAX)? else {
         return Ok(None);
@@ -303,7 +296,8 @@ pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
         .map_err(|why| format!("{}: {why}", path.display()))
 }
 
-pub fn read_step_report(path: &Path) -> Result<Option<StepReport>, String> {
+#[cfg(test)]
+pub(super) fn read_step_report(path: &Path) -> Result<Option<StepReport>, String> {
     let Some(text) = read_bounded(path, STEP_FAILURE_BYTES_MAX)? else {
         return Ok(None);
     };
