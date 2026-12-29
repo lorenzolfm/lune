@@ -243,7 +243,6 @@ impl DiffRowMark {
 const fn stale_style() -> Style {
     Style::new()
         .fg(moonlight::MUTE)
-        .add_modifier(Modifier::DIM)
         .add_modifier(Modifier::ITALIC)
 }
 
@@ -335,7 +334,7 @@ mod tests {
         assert_eq!(stale_pending.content.as_ref(), "●~");
         for stale in [&stale_passing, &stale_failing, &stale_pending] {
             assert_eq!(stale.style.fg, Some(moonlight::MUTE));
-            assert!(stale.style.add_modifier.contains(Modifier::DIM));
+            assert!(!stale.style.add_modifier.contains(Modifier::DIM));
             assert!(stale.style.add_modifier.contains(Modifier::ITALIC));
         }
 
@@ -346,8 +345,18 @@ mod tests {
         let stale_conflict = conflict_mark(true);
         assert_eq!(stale_conflict.content.as_ref(), "≠~");
         assert_eq!(stale_conflict.style.fg, Some(moonlight::MUTE));
-        assert!(stale_conflict.style.add_modifier.contains(Modifier::DIM));
+        assert!(!stale_conflict.style.add_modifier.contains(Modifier::DIM));
         assert!(stale_conflict.style.add_modifier.contains(Modifier::ITALIC));
+
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 1));
+        let line = ratatui::text::Line::from(vec![
+            stale_passing,
+            stale_failing,
+            stale_pending,
+            stale_conflict,
+        ]);
+        buffer.set_line(0, 0, &line, 12);
+        moonlight::assert_buffer_contrast(&buffer, "stale verdict and conflict marks");
     }
 
     #[test]

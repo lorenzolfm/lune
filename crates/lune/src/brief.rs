@@ -18,7 +18,7 @@ use luned::transcripts::{Digest, Ends, IDS_MAX, Reading, SessionId, StepsMax, di
 use luned::{AnswerWith, Destination, NonEmpty, OneAnswer, one_answer};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
 
 use crate::aloud;
@@ -816,7 +816,7 @@ impl Briefing {
             return (cadence, None);
         };
         let (inner, room) = (box_room.inner(), box_room.room());
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let offers = reads && self.aloud_unasked();
         let read_key = (Hint::Alt(READ_KEY), "Read aloud");
         let box_area = match &mut self.stage {
@@ -2096,7 +2096,7 @@ Its transcript is unknown: its harness names none for it.
 
     #[test]
     fn bounded_paragraphs_matches_truncated_full_paragraphs() {
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let style = Style::new();
         let samples = [
             "",

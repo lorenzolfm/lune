@@ -864,7 +864,10 @@ impl ForwardsModal {
             hints.push((Hint::Tab, "machine"));
         }
         hints.push((Hint::Esc, "dismiss"));
-        let footer = menu::keys_line(inner_width_usize, &hints);
+        let footer = moonlight::line_on(
+            menu::keys_line(inner_width_usize, &hints),
+            moonlight::LIFTED,
+        );
         let footer_width = u16::try_from(footer.width().min(inner_width_usize))
             .expect("footer width <= inner_width <= WIDTH_MAX");
         buffer.set_line(inner_x, footer_y, &footer, footer_width);

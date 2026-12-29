@@ -144,6 +144,52 @@ pub fn paint_bg(cell: &mut Cell, ground: Color) {
     cell.set_fg(readable_on(cell.fg, ground));
 }
 
+pub fn mute_cell(cell: &mut Cell) {
+    cell.modifier.remove(Modifier::DIM | Modifier::REVERSED);
+    match cell.bg {
+        Color::Reset => {
+            cell.set_fg(MUTE);
+        }
+        Color::Rgb(red, green, blue) => {
+            let ground = rgb(red, green, blue);
+            if token_at(ground).is_some() {
+                let promoted = readable_on(MUTE, cell.bg);
+                if let Color::Rgb(fr, fg, fb) = promoted
+                    && rgb(fr, fg, fb).contrast(ground) >= moonlight::READABLE_CONTRAST_MIN
+                {
+                    cell.set_fg(promoted);
+                } else {
+                    cell.set_bg(Color::Reset);
+                    cell.set_fg(MUTE);
+                }
+            } else {
+                cell.set_fg(mute_on_foreign(ground));
+            }
+        }
+        _ => {
+            cell.set_bg(Color::Reset);
+            cell.set_fg(MUTE);
+        }
+    }
+    assert!(!cell.modifier.contains(Modifier::DIM));
+    assert!(!cell.modifier.contains(Modifier::REVERSED));
+}
+
+fn mute_on_foreign(ground: Rgb) -> Color {
+    let chosen = if FOREIGN_DARK_MUTE.contrast(ground) >= moonlight::READABLE_CONTRAST_MIN {
+        FOREIGN_DARK_MUTE
+    } else if FOREIGN_LIGHT_MUTE.contrast(ground) >= moonlight::READABLE_CONTRAST_MIN {
+        FOREIGN_LIGHT_MUTE
+    } else if PURE_WHITE.contrast(ground) >= PURE_BLACK.contrast(ground) {
+        PURE_WHITE
+    } else {
+        PURE_BLACK
+    };
+    assert!(token_at(chosen).is_none());
+    assert!(chosen.contrast(ground) >= moonlight::READABLE_CONTRAST_MIN);
+    colour_of(chosen)
+}
+
 #[must_use]
 pub fn selection_line(line: Line<'_>, state: SelectionState, ground: Color) -> Line<'_> {
     let mut line = if ground == Color::Reset {
@@ -353,8 +399,24 @@ const fn stepped(colour: Rgb) -> Rgb {
     rgb(colour.red, colour.green, blue)
 }
 
+const fn foreign_rgb(colour: Rgb) -> Rgb {
+    match token_at(colour) {
+        Some(_) => stepped(colour),
+        None => colour,
+    }
+}
+
+const FOREIGN_DARK_MUTE: Rgb = foreign_rgb(moonlight::DARK.mute);
+const FOREIGN_LIGHT_MUTE: Rgb = foreign_rgb(moonlight::LIGHT.mute);
+const PURE_BLACK: Rgb = rgb(0x00, 0x00, 0x00);
+const PURE_WHITE: Rgb = rgb(0xff, 0xff, 0xff);
+
 const _: () = {
     assert!(apart(&TOKENS));
+    assert!(token_at(FOREIGN_DARK_MUTE).is_none());
+    assert!(token_at(FOREIGN_LIGHT_MUTE).is_none());
+    assert!(token_at(PURE_BLACK).is_none());
+    assert!(token_at(PURE_WHITE).is_none());
     let schemes = [ColorScheme::Dark, ColorScheme::Light];
     let contrasts = [Contrast::Standard, Contrast::High];
     let mut scheme = 0;
@@ -382,11 +444,7 @@ const _: () = {
 
 #[must_use]
 pub const fn foreign(red: u8, green: u8, blue: u8) -> Color {
-    let colour = rgb(red, green, blue);
-    match token_at(colour) {
-        Some(_) => colour_of(stepped(colour)),
-        None => Color::Rgb(red, green, blue),
-    }
+    colour_of(foreign_rgb(rgb(red, green, blue)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,33 +461,49 @@ impl Look {
             Look::DARK => {}
             Look::Moonlight(scheme, contrast) => {
                 let to = tokens(Theme::of(scheme, contrast), Tints::of(scheme, contrast));
-                let swapped = |colour: Color| match token_of(colour) {
-                    Some(at) => colour_of(to[at]),
-                    None => colour,
-                };
                 for cell in &mut buffer.content {
-                    cell.fg = swapped(cell.fg);
-                    cell.bg = swapped(cell.bg);
-                    cell.underline_color = swapped(cell.underline_color);
+                    let fg = token_of(cell.fg);
+                    let bg = token_of(cell.bg);
+                    let underline = token_of(cell.underline_color);
+                    if let Some(at) = fg {
+                        cell.fg = colour_of(to[at]);
+                    }
+                    if let Some(at) = bg {
+                        cell.bg = colour_of(to[at]);
+                    }
+                    if let Some(at) = underline {
+                        cell.underline_color = colour_of(to[at]);
+                    }
+                    let is_moonlight = fg.is_some() || bg.is_some() || underline.is_some();
+                    if contrast == Contrast::High && is_moonlight {
+                        cell.modifier.remove(Modifier::DIM);
+                    }
                 }
             }
             Look::Colourless => {
-                let reset = |colour: Color| match token_of(colour) {
-                    Some(_) => Color::Reset,
-                    None => colour,
-                };
                 for cell in &mut buffer.content {
-                    if let Some(at) = token_of(cell.bg) {
+                    let fg = token_of(cell.fg);
+                    let bg = token_of(cell.bg);
+                    let underline = token_of(cell.underline_color);
+                    if let Some(at) = bg {
                         let ground = TOKENS[at];
                         if ground.same(DARK_TINTS.cursor) {
                             cell.modifier.insert(Modifier::BOLD | Modifier::UNDERLINED);
                         } else if REVERSED_GROUNDS.contains(&ground) {
                             cell.modifier.insert(Modifier::REVERSED);
                         }
+                        cell.bg = Color::Reset;
                     }
-                    cell.fg = reset(cell.fg);
-                    cell.bg = reset(cell.bg);
-                    cell.underline_color = reset(cell.underline_color);
+                    if fg.is_some() {
+                        cell.fg = Color::Reset;
+                    }
+                    if underline.is_some() {
+                        cell.underline_color = Color::Reset;
+                    }
+                    let is_moonlight = fg.is_some() || bg.is_some() || underline.is_some();
+                    if is_moonlight {
+                        cell.modifier.remove(Modifier::DIM);
+                    }
                 }
             }
         }
@@ -536,6 +610,59 @@ fn contrast_min_of(symbol: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
+fn dimmed(foreground: Rgb, ground: Rgb) -> Rgb {
+    rgb(
+        foreground.red.midpoint(ground.red),
+        foreground.green.midpoint(ground.green),
+        foreground.blue.midpoint(ground.blue),
+    )
+}
+
+#[cfg(test)]
+fn assert_buffer_contrast_in(
+    buffer: &Buffer,
+    scheme: ColorScheme,
+    contrast: Contrast,
+    context: &str,
+) {
+    let mut painted = buffer.clone();
+    Look::Moonlight(scheme, contrast).recolour(&mut painted);
+    let theme = Theme::of(scheme, contrast);
+    for pos in painted.area.positions() {
+        let cell = &painted[pos];
+        let symbol = cell.symbol();
+        let Some(floor) = contrast_min_of(symbol) else {
+            continue;
+        };
+        let fg = match cell.fg {
+            Color::Rgb(red, green, blue) => rgb(red, green, blue),
+            Color::Reset => theme.text,
+            _ => continue,
+        };
+        let bg = match cell.bg {
+            Color::Rgb(red, green, blue) => rgb(red, green, blue),
+            Color::Reset => theme.ink,
+            _ => continue,
+        };
+        let effective = if cell.modifier.contains(Modifier::DIM) {
+            dimmed(fg, bg)
+        } else {
+            fg
+        };
+        let ratio = effective.contrast(bg);
+        assert!(
+            ratio >= floor,
+            "{context}: cell ({}, {}) {:?} in {scheme:?} {contrast:?} has contrast \
+             {ratio:.2}:1 (fg={fg:?}, effective={effective:?}, bg={bg:?}, dim={}), below {floor}:1",
+            pos.x,
+            pos.y,
+            symbol,
+            cell.modifier.contains(Modifier::DIM),
+        );
+    }
+}
+
+#[cfg(test)]
 pub fn assert_buffer_contrast(buffer: &Buffer, context: &str) {
     let themes = [
         (ColorScheme::Dark, Contrast::Standard),
@@ -544,35 +671,7 @@ pub fn assert_buffer_contrast(buffer: &Buffer, context: &str) {
         (ColorScheme::Light, Contrast::High),
     ];
     for (scheme, contrast) in themes {
-        let mut painted = buffer.clone();
-        Look::Moonlight(scheme, contrast).recolour(&mut painted);
-        let theme = Theme::of(scheme, contrast);
-        for pos in painted.area.positions() {
-            let cell = &painted[pos];
-            let symbol = cell.symbol();
-            let Some(floor) = contrast_min_of(symbol) else {
-                continue;
-            };
-            let fg = match cell.fg {
-                Color::Rgb(red, green, blue) => rgb(red, green, blue),
-                Color::Reset => theme.text,
-                _ => continue,
-            };
-            let bg = match cell.bg {
-                Color::Rgb(red, green, blue) => rgb(red, green, blue),
-                Color::Reset => theme.ink,
-                _ => continue,
-            };
-            let ratio = fg.contrast(bg);
-            assert!(
-                ratio >= floor,
-                "{context}: cell ({}, {}) {:?} in {scheme:?} {contrast:?} has contrast \
-                 {ratio:.2}:1 (fg={fg:?}, bg={bg:?}), below {floor}:1",
-                pos.x,
-                pos.y,
-                symbol,
-            );
-        }
+        assert_buffer_contrast_in(buffer, scheme, contrast, context);
     }
 }
 
@@ -1011,5 +1110,189 @@ mod tests {
         assert!(!pane[(0, 1)].modifier.contains(Modifier::REVERSED));
         assert_eq!(pane[(0, 2)].symbol(), " ");
         assert!(!pane[(0, 2)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn recolour_strips_dim_from_moonlight_cells_in_high_contrast_and_colourless() {
+        let mut base = Buffer::empty(Rect::new(0, 0, 4, 1));
+        base[(0, 0)].set_symbol("a").set_style(
+            Style::new()
+                .fg(MUTE)
+                .add_modifier(Modifier::DIM | Modifier::ITALIC),
+        );
+        base[(1, 0)]
+            .set_symbol("b")
+            .set_style(Style::new().bg(SURFACE).add_modifier(Modifier::DIM));
+        base[(2, 0)].set_symbol("c").set_style(
+            Style::new()
+                .fg(foreign(0x96, 0x92, 0xb0))
+                .bg(Color::Indexed(4))
+                .add_modifier(Modifier::DIM),
+        );
+        base[(3, 0)]
+            .set_symbol("d")
+            .set_style(Style::new().add_modifier(Modifier::DIM));
+
+        for look in [
+            Look::Moonlight(ColorScheme::Dark, Contrast::High),
+            Look::Moonlight(ColorScheme::Light, Contrast::High),
+            Look::Colourless,
+        ] {
+            let mut buffer = base.clone();
+            look.recolour(&mut buffer);
+            assert!(
+                !buffer[(0, 0)].modifier.contains(Modifier::DIM),
+                "{look:?} strips dim on moonlight fg"
+            );
+            assert!(
+                buffer[(0, 0)].modifier.contains(Modifier::ITALIC),
+                "{look:?} keeps italic on moonlight fg"
+            );
+            assert!(
+                !buffer[(1, 0)].modifier.contains(Modifier::DIM),
+                "{look:?} strips dim on moonlight bg"
+            );
+            assert!(
+                buffer[(2, 0)].modifier.contains(Modifier::DIM),
+                "{look:?} preserves dim on foreign child terminal cell"
+            );
+            assert!(
+                buffer[(3, 0)].modifier.contains(Modifier::DIM),
+                "{look:?} preserves dim on default child terminal cell"
+            );
+        }
+
+        for look in [
+            Look::DARK,
+            Look::Moonlight(ColorScheme::Light, Contrast::Standard),
+        ] {
+            let mut buffer = base.clone();
+            look.recolour(&mut buffer);
+            assert!(buffer[(2, 0)].modifier.contains(Modifier::DIM));
+            assert!(buffer[(3, 0)].modifier.contains(Modifier::DIM));
+        }
+    }
+
+    #[test]
+    fn assert_buffer_contrast_rejects_dimmed_text_and_mute_across_themes() {
+        for fg in [TEXT, MUTE, Color::Reset] {
+            for bg in [INK, SURFACE, LIFTED, Color::Reset] {
+                let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+                buffer[(0, 0)]
+                    .set_symbol("a")
+                    .set_style(Style::new().fg(fg).bg(bg).add_modifier(Modifier::DIM));
+                let failed = std::panic::catch_unwind(|| {
+                    assert_buffer_contrast(&buffer, "dimmed cell");
+                });
+                assert!(
+                    failed.is_err(),
+                    "assert_buffer_contrast must reject dimmed fg={fg:?} on bg={bg:?}"
+                );
+            }
+        }
+
+        for (scheme, contrast) in [
+            (ColorScheme::Dark, Contrast::Standard),
+            (ColorScheme::Light, Contrast::Standard),
+            (ColorScheme::Light, Contrast::High),
+        ] {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+            buffer[(0, 0)]
+                .set_symbol("a")
+                .set_style(Style::new().add_modifier(Modifier::DIM));
+            let failed = std::panic::catch_unwind(|| {
+                assert_buffer_contrast_in(&buffer, scheme, contrast, "dimmed reset");
+            });
+            assert!(
+                failed.is_err(),
+                "dimmed default text must fail in {scheme:?} {contrast:?}"
+            );
+        }
+
+        for (scheme, contrast) in [
+            (ColorScheme::Dark, Contrast::High),
+            (ColorScheme::Light, Contrast::High),
+        ] {
+            let theme = Theme::of(scheme, contrast);
+            for bg in [theme.ink, theme.surface, theme.lifted] {
+                let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+                buffer[(0, 0)].set_symbol("a").set_style(
+                    Style::new()
+                        .fg(foreign(theme.mute.red, theme.mute.green, theme.mute.blue))
+                        .bg(foreign(bg.red, bg.green, bg.blue))
+                        .add_modifier(Modifier::DIM),
+                );
+                let failed = std::panic::catch_unwind(|| {
+                    assert_buffer_contrast_in(&buffer, scheme, contrast, "dimmed hc mute");
+                });
+                assert!(
+                    failed.is_err(),
+                    "dimmed mute must fail in {scheme:?} {contrast:?} on {bg:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mute_cell_keeps_contrast_across_moonlight_foreign_indexed_and_modified_cells() {
+        let foreign_grounds = [
+            foreign(0xff, 0xff, 0xff),
+            foreign(0x00, 0x00, 0x00),
+            foreign(0x20, 0x20, 0x20),
+            foreign(0x45, 0x45, 0x45),
+            foreign(0x80, 0x80, 0x80),
+            foreign(0xff, 0x00, 0xff),
+            foreign(0x00, 0xff, 0x00),
+        ];
+        for bg in foreign_grounds {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+            buffer[(0, 0)].set_symbol("a").set_style(
+                Style::new()
+                    .fg(foreign(0x10, 0x20, 0x30))
+                    .bg(bg)
+                    .add_modifier(Modifier::DIM | Modifier::REVERSED),
+            );
+            mute_cell(&mut buffer[(0, 0)]);
+            assert_eq!(buffer[(0, 0)].bg, bg);
+            assert!(token_of(buffer[(0, 0)].fg).is_none());
+            assert!(!buffer[(0, 0)].modifier.contains(Modifier::DIM));
+            assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+            assert_buffer_contrast(&buffer, "muted foreign rgb cell");
+            let mut colourless = buffer.clone();
+            Look::Colourless.recolour(&mut colourless);
+            assert_eq!(colourless[(0, 0)].fg, buffer[(0, 0)].fg);
+            assert_eq!(colourless[(0, 0)].bg, bg);
+        }
+
+        let mut indexed = Buffer::empty(Rect::new(0, 0, 1, 1));
+        indexed[(0, 0)].set_symbol("a").set_style(
+            Style::new()
+                .fg(Color::Indexed(0))
+                .bg(Color::Indexed(15))
+                .add_modifier(Modifier::DIM | Modifier::REVERSED),
+        );
+        mute_cell(&mut indexed[(0, 0)]);
+        assert_eq!(indexed[(0, 0)].fg, MUTE);
+        assert_eq!(indexed[(0, 0)].bg, Color::Reset);
+        assert!(!indexed[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!indexed[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert_buffer_contrast(&indexed, "muted indexed cell");
+
+        for ground in [Color::Reset].into_iter().chain(all()) {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+            buffer[(0, 0)].set_symbol("a").set_style(
+                Style::new()
+                    .fg(TEXT)
+                    .bg(ground)
+                    .add_modifier(Modifier::DIM | Modifier::REVERSED),
+            );
+            mute_cell(&mut buffer[(0, 0)]);
+            if ground != RULE && ground != EDGE {
+                assert_eq!(buffer[(0, 0)].bg, ground);
+            }
+            assert!(!buffer[(0, 0)].modifier.contains(Modifier::DIM));
+            assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+            assert_buffer_contrast(&buffer, "muted moonlight ground cell");
+        }
     }
 }

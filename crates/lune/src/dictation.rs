@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::brief;
@@ -447,7 +447,7 @@ impl Dictation {
             Stage::Naming { said, .. } => {
                 let mut lines = menu::wrap(said.trim(), inner, Style::new());
                 lines.push(Line::default());
-                let dim = Style::new().add_modifier(Modifier::DIM);
+                let dim = Style::new().fg(crate::moonlight::MUTE);
                 let start = lines.len();
                 lines.extend(menu::waiting(
                     WRITING,
@@ -506,7 +506,7 @@ impl Hearing {
     }
 
     fn lines(&self, inner: usize, now: Moment) -> (Shown, Option<usize>) {
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(crate::moonlight::MUTE);
         let frame = sidebar::frame(now.system);
         let written = written(self.words.trim(), &self.skills);
         let words = written.to_string();
@@ -645,7 +645,7 @@ fn progress(got: u64, of: u64, inner: usize) -> Line<'static> {
         Span::styled("━".repeat(full), Style::new().fg(ACCENT)),
         Span::styled(
             "━".repeat(room - full),
-            Style::new().add_modifier(Modifier::DIM),
+            Style::new().fg(crate::moonlight::MUTE),
         ),
     ])
 }

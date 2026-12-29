@@ -8436,7 +8436,7 @@ impl Picker {
         width: usize,
     ) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         match key {
             IssueProjectKey::Housed { on, dir, .. } => {
                 let away = self
@@ -8467,14 +8467,13 @@ impl Picker {
 
     fn project_row_line(&self, row: &Row<ProjectKey>, width: usize) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
         let grey = Style::new().fg(moonlight::MUTE);
         match &row.key {
             ProjectKey::Housed { on, dir, .. } => {
                 let away = self
                     .shelved(on)
                     .is_some_and(|shelved| shelved.reach.is_away());
-                place_line(row, dir.as_str(), if away { dim } else { bold }, width)
+                place_line(row, dir.as_str(), if away { grey } else { bold }, width)
             }
             ProjectKey::Repository { repository, .. } => {
                 let path = repository.path().as_str();
@@ -8539,7 +8538,6 @@ impl Picker {
         now: SystemTime,
     ) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
         let grey = Style::new().fg(moonlight::MUTE);
         let fill = match &row.key {
             Key::Worktree { on, place } if self.is_shown(on, place) => Fill::Rule,
@@ -8559,7 +8557,6 @@ impl Picker {
                 } else {
                     usable.saturating_sub(row.shown().width().min(usable / 2))
                 };
-                let style = if away.is_some() { dim } else { grey };
                 let right: Vec<Span<'static>> = worktree
                     .named
                     .apart()
@@ -8570,15 +8567,15 @@ impl Picker {
                             }
                             let cut = sidebar::cut(branch, spare);
                             let kept = !cut.is_empty() && (cut != "…" || branch.as_str() == "…");
-                            kept.then(|| Span::styled(cut, style))
+                            kept.then(|| Span::styled(cut, grey))
                         } else {
-                            Some(Span::styled(sidebar::cut(branch, spare), style))
+                            Some(Span::styled(sidebar::cut(branch, spare), grey))
                         }
                     })
                     .into_iter()
                     .collect();
                 let style = match (away, fill) {
-                    (Some(_), _) => dim,
+                    (Some(_), _) => grey,
                     (None, Fill::Rule) => Style::new().fg(NAME).add_modifier(Modifier::BOLD),
                     (None, Fill::Blank) => bold,
                 };
@@ -8615,7 +8612,7 @@ impl Picker {
                     right.push(Span::styled(lone.tag(), grey));
                     right
                 };
-                (None, if away.is_some() { dim } else { bold }, right)
+                (None, if away.is_some() { grey } else { bold }, right)
             }
             Key::Unopened { on, .. } => {
                 let away = self
@@ -8623,7 +8620,7 @@ impl Picker {
                     .and_then(|shelved| shelved.reach.away_word());
                 let mut right = self.tag(on, away);
                 right.push(Span::styled(UNOPENED, grey));
-                (None, dim, right)
+                (None, grey, right)
             }
             Key::Machine { on } => {
                 let away = self
@@ -8633,7 +8630,7 @@ impl Picker {
                     Some(word) => Span::styled(word, Style::new().fg(ERROR)),
                     None => Span::styled("no projects", grey),
                 };
-                (None, dim, vec![said])
+                (None, grey, vec![said])
             }
             Key::Agent { on, place } => {
                 let Some(seated) = self.seated(on, place) else {
@@ -8650,13 +8647,10 @@ impl Picker {
                     .map_or_default(|since| sidebar::age(since, now));
                 let mut right = Vec::new();
                 if width >= row.shown().width() + seated.dir.width() + age.width() + 10 {
-                    right.push(Span::styled(
-                        seated.dir.clone(),
-                        Style::new().fg(moonlight::MUTE),
-                    ));
+                    right.push(Span::styled(seated.dir.clone(), grey));
                     right.push(Span::raw("  "));
                 }
-                right.push(Span::styled(age, dim));
+                right.push(Span::styled(age, grey));
                 (Some(Span::styled(glyph, style)), name_style, right)
             }
             Key::New { .. } => {
@@ -8677,10 +8671,10 @@ impl Picker {
             Key::Action(action) => {
                 let key = menu::spelled(*action, self.palette.context.origin());
                 let style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-                (None, style, vec![Span::styled(key, dim)])
+                (None, style, vec![Span::styled(key, grey)])
             }
             Key::Pasted { work, .. } => {
-                let whence = vec![Span::styled(menu::whence(work), dim)];
+                let whence = vec![Span::styled(menu::whence(work), grey)];
                 let style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
                 (None, style, whence)
             }
@@ -8698,7 +8692,7 @@ impl Picker {
                 parts.push(command.mode.as_str());
                 let badge = parts.join(" · ");
                 let style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-                (None, style, vec![Span::styled(badge, dim)])
+                (None, style, vec![Span::styled(badge, grey)])
             }
         };
         let right_width: usize = right.iter().map(|span| span.content.width()).sum();
@@ -8744,7 +8738,7 @@ impl Picker {
         let machine = self.machine_name(on);
         let tag = match away {
             Some(word) => Span::styled(format!("{machine} · {word}"), Style::new().fg(ERROR)),
-            None => Span::styled(machine, Style::new().add_modifier(Modifier::DIM)),
+            None => Span::styled(machine, Style::new().fg(moonlight::MUTE)),
         };
         vec![tag, Span::raw("  ")]
     }
@@ -8855,7 +8849,6 @@ impl Picker {
         let mut cadence = Cadence::default();
         let inner = usize::from(area.width.saturating_sub(2));
         let grey = Style::new().fg(moonlight::MUTE);
-        let dim = Style::new().add_modifier(Modifier::DIM);
         let said = |caption: Vec<Span<'static>>, said: &str| {
             let mut lines = vec![Line::from(caption), Line::default()];
             lines.extend(menu::wrap(said, inner, grey));
@@ -9064,9 +9057,9 @@ impl Picker {
                     let age = seated.since.map(|since| sidebar::age(since, wall));
                     caption.extend([
                         Span::styled(seated.status.clone(), status),
-                        Span::styled(" · ", dim),
-                        Span::styled(age.unwrap_or_default(), dim),
-                        Span::styled(" · ", dim),
+                        Span::styled(" · ", grey),
+                        Span::styled(age.unwrap_or_default(), grey),
+                        Span::styled(" · ", grey),
                         Span::styled(seated.dir.clone(), grey),
                     ]);
                 }
@@ -9101,7 +9094,6 @@ impl Picker {
         let grey = Style::new().fg(moonlight::MUTE);
         let text = Style::new().fg(moonlight::TEXT);
         let heading = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
         let Some(row) = self.history.selected() else {
             let msg = match self.history_lookup {
                 HistoryLookup::Debouncing { .. } | HistoryLookup::Asking { .. } => {
@@ -9124,9 +9116,9 @@ impl Picker {
         caption.extend(machined(on, inner));
         if let Some(place) = &session.place {
             caption.push(Span::styled(place.worktree_name.clone(), text));
-            caption.push(Span::styled(" · ", dim));
+            caption.push(Span::styled(" · ", grey));
         }
-        caption.push(Span::styled(age, dim));
+        caption.push(Span::styled(age, grey));
         let mut lines = vec![Line::from(caption)];
         if let Some(cwd) = &session.cwd {
             lines.push(Line::styled(
@@ -9453,6 +9445,7 @@ impl Picker {
             return Spots::default();
         };
         let (keys, spots) = menu::keyed(usize::from(help.width), &self.keys(shortcuts));
+        let keys = moonlight::line_on(keys, moonlight::LIFTED);
         buffer.set_line(help.x, help.y, &keys, help.width);
         spots.map(Pick::Key).placed(help)
     }
@@ -10103,7 +10096,6 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
     );
     let name_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     let grey = Style::new().fg(moonlight::MUTE);
-    let dim = Style::new().add_modifier(Modifier::DIM);
     let right_width = right.width();
     let frame_width = right_width + MARGIN_WIDTH;
     let name_room = width.saturating_sub(frame_width + SUMMARY_TRAIL_GAP);
@@ -10137,7 +10129,7 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
         let gap = width.saturating_sub(frame_width + named);
         spans.push(Span::raw(" ".repeat(gap)));
     }
-    spans.push(Span::styled(right.to_owned(), dim));
+    spans.push(Span::styled(right.to_owned(), grey));
     spans.push(Span::raw(" "));
     Line::from(spans)
 }
@@ -10253,7 +10245,7 @@ fn machined(on: &Machine, width: usize) -> Vec<Span<'static>> {
         return Vec::new();
     };
     let machine = sidebar::cut(&destination.to_string(), width / 2);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     vec![
         Span::styled(machine, Style::new().fg(NAME)),
         Span::styled(" · ", dim),
@@ -10277,7 +10269,7 @@ fn here_line(name: &str, width: usize) -> Line<'static> {
 fn machine_rule(name: &str, width: usize) -> Line<'static> {
     let name = sidebar::cut(name, width.saturating_sub(4));
     let rule = width.saturating_sub(2 + name.width() + 1);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     Line::from(vec![
         Span::styled("─ ", dim),
         Span::styled(
@@ -11903,21 +11895,20 @@ mod tests {
         let buffer = drawn(&picker);
         let (results, _) = parts();
         let shown = text(&buffer, results);
-        let dimmed = |row: &str| {
+        let quiet = |row: &str| {
             let y = shown
                 .iter()
                 .position(|line| line.starts_with(row))
                 .expect("a row");
             let y = results.y + u16::try_from(y).unwrap();
-            buffer[(
+            let cell = &buffer[(
                 results.x + u16::try_from(moonlight::SELECTION_GUTTER).unwrap(),
                 y,
-            )]
-                .modifier
-                .contains(Modifier::DIM)
+            )];
+            !cell.modifier.contains(Modifier::BOLD) && !cell.modifier.contains(Modifier::DIM)
         };
-        assert!(dimmed("old › stale"));
-        assert!(!dimmed("lune › main"));
+        assert!(quiet("old › stale"));
+        assert!(!quiet("lune › main"));
         let at = shown
             .iter()
             .position(|line| line.starts_with("old › stale"))
@@ -11925,9 +11916,10 @@ mod tests {
         let last = buffer[(results.right() - 2, results.y + u16::try_from(at).unwrap())].clone();
         assert_eq!(last.symbol(), "s", "stale's branch ends its row");
         assert!(
-            last.modifier.contains(Modifier::DIM),
-            "and is dimmed with it"
+            !last.modifier.contains(Modifier::DIM),
+            "away branch uses moonlight tokens instead of Modifier::DIM"
         );
+        moonlight::assert_buffer_contrast(&buffer, "picker away worktree rows");
         assert_eq!(lit(&picker), "api › gateway");
         assert!(
             said(&picker).contains("<ENTER> Go on nixos"),

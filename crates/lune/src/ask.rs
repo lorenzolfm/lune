@@ -13,7 +13,7 @@ use luned::headless::{self, Harness};
 use luned::transcripts::SessionId;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
 
 use crate::actions::{Chord, PressedKey};
@@ -459,7 +459,7 @@ impl Body {
                 self.rows.insert(
                     0,
                     BodyRow {
-                        line: Line::styled(" …", Style::new().add_modifier(Modifier::DIM)),
+                        line: Line::styled(" …", Style::new().fg(moonlight::MUTE)),
                         join: None,
                         cut: None,
                         spinner: false,
@@ -1754,7 +1754,7 @@ fn build_body(
     if key.rows_max == 0 {
         return Body { rows: Vec::new() };
     }
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     let yours = Style::new().fg(ACCENT);
     let tail = match key.tail {
         BodyTailKey::Turning {
@@ -2173,7 +2173,10 @@ mod tests {
         let mut cells = Vec::new();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
-                if buffer[(x, y)].modifier.contains(Modifier::REVERSED) {
+                if buffer[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+                {
                     cells.push((x, y));
                 }
             }

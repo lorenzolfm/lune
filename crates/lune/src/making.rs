@@ -168,7 +168,7 @@ impl Making {
     }
 
     fn lines(&self, frame: SpinnerFrame, failed: Option<&str>) -> Vec<Line<'static>> {
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let bold = Style::new()
             .fg(moonlight::TEXT)
             .add_modifier(Modifier::BOLD);

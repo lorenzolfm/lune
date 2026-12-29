@@ -1027,11 +1027,10 @@ impl Mark {
         let glyph = indicators::agent_mark_glyph(self, spinner_frame);
         let style = match self {
             Mark::Waiting => Look::Waiting.label(),
-            Mark::Idle | Mark::Ended => style.fg(SECONDARY),
+            Mark::Idle | Mark::Ended | Mark::Shell | Mark::Unreported => style.fg(SECONDARY),
             Mark::Finished | Mark::Passed => Look::Done.label(),
             Mark::Busy => style.fg(WORKING),
             Mark::Error | Mark::Failed => Look::Failed.label(),
-            Mark::Shell | Mark::Unreported => style.add_modifier(Modifier::DIM),
             Mark::Sleeping => Look::Seen.label(),
             Mark::Other(_) => style.fg(TAG),
             Mark::Ran => style,
@@ -1089,7 +1088,7 @@ impl Look {
             Look::Done => style.fg(moonlight::GREEN).add_modifier(Modifier::BOLD),
             Look::News => style.add_modifier(Modifier::BOLD),
             Look::Working | Look::Plain => style,
-            Look::Seen => style.add_modifier(Modifier::DIM),
+            Look::Seen => style.fg(SECONDARY),
         }
     }
 
@@ -14833,17 +14832,14 @@ impl SidebarState {
             };
             lines.push(Line::styled(
                 format!(" {waiting}"),
-                Style::new().add_modifier(Modifier::DIM),
+                Style::new().fg(SECONDARY),
             ));
         } else if self.rows.is_empty() && self.showing == Showing::Work {
             assert!(
                 self.typed() || self.project_filter.is_some(),
                 "a filter or search can hide every row"
             );
-            lines.push(Line::styled(
-                " no match",
-                Style::new().add_modifier(Modifier::DIM),
-            ));
+            lines.push(Line::styled(" no match", Style::new().fg(SECONDARY)));
         }
         lines.extend(drawn);
         lines.resize(geometry.notes_from, Line::default());
@@ -15440,7 +15436,7 @@ pub fn query(term: &str, width: usize) -> (Line<'static>, u16) {
 
 fn flash_hint_line(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let room = width.saturating_sub(1);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(SECONDARY);
     let accent = Style::new().fg(ACCENT);
     let esc_event = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let candidates: [&[(&str, &str, bool)]; 4] = [
@@ -16296,7 +16292,7 @@ fn row_lines(
         Some(flash::RowLookup::Dimmed) => Some(Vec::new()),
         None => None,
     };
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(SECONDARY);
     let mut built = match row {
         Row::Machine {
             machine,
@@ -16470,8 +16466,11 @@ fn row_lines(
             let fixed = PROJECT + reserve + TRAILING;
             let room = width.saturating_sub(fixed);
             let seen = under.folded_look() == Some(Look::Seen);
-            let weight = if seen { Modifier::DIM } else { Modifier::BOLD };
-            let name_style = Style::new().fg(NAME).add_modifier(weight);
+            let name_style = if seen {
+                Style::new().fg(SECONDARY)
+            } else {
+                Style::new().fg(NAME).add_modifier(Modifier::BOLD)
+            };
             let active_hits = flash_hits.as_deref().unwrap_or(hits.as_slice());
             let (name, named) = lit(
                 session.name.as_str(),
@@ -16499,8 +16498,10 @@ fn row_lines(
             };
             let glyph_style = if *here && folded {
                 Style::new().fg(ACCENT)
+            } else if seen {
+                Style::new().fg(*colour)
             } else {
-                Style::new().fg(*colour).add_modifier(weight)
+                Style::new().fg(*colour).add_modifier(Modifier::BOLD)
             };
             let mut spans = match flash_badge {
                 Some(badge) => flash::gutter_spans(badge),
@@ -16815,7 +16816,7 @@ fn row_lines(
     if matches!(flash, Some(flash::RowLookup::Dimmed)) {
         for line in &mut built.lines {
             for span in &mut line.spans {
-                span.style = span.style.add_modifier(Modifier::DIM);
+                span.style = span.style.fg(SECONDARY);
             }
         }
     }
@@ -19259,10 +19260,13 @@ mod tests {
                 .position(|c| c == glyph)
                 .expect("on the title") as u16
         };
-        let dim = |x: u16| buffer[(x, 0)].modifier.contains(Modifier::DIM);
+        let muted = |x: u16| {
+            let cell = &buffer[(x, 0)];
+            cell.fg == SECONDARY && !cell.modifier.contains(Modifier::DIM)
+        };
         let (spinner, dollar) = (at('⠋'), at('$'));
         assert_eq!(
-            [spinner, spinner + 1, dollar, dollar + 1].map(dim),
+            [spinner, spinner + 1, dollar, dollar + 1].map(muted),
             [false, false, true, true]
         );
     }
@@ -20464,8 +20468,14 @@ mod tests {
     fn a_view_with_no_agent_in_it_is_dimmed() {
         let mut sidebar = two_sessions();
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        let dim = |y: u16| [7_u16, 9].map(|x| buffer[(x, y)].modifier.contains(Modifier::DIM));
-        assert_eq!((dim(6), dim(8)), ([false, false], [true, true]));
+        let muted = |y: u16| {
+            [7_u16, 9].map(|x| {
+                let cell = &buffer[(x, y)];
+                cell.fg == SECONDARY && !cell.modifier.contains(Modifier::DIM)
+            })
+        };
+        assert_eq!((muted(6), muted(8)), ([false, false], [true, true]));
+        moonlight::assert_buffer_contrast(&buffer, "sidebar with shell view");
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20487,13 +20497,6 @@ mod tests {
         fn bold(fg: Color) -> Self {
             Painted {
                 bold: true,
-                ..Painted::plain(fg)
-            }
-        }
-
-        fn dim(fg: Color) -> Self {
-            Painted {
-                dim: true,
                 ..Painted::plain(fg)
             }
         }
@@ -20530,17 +20533,14 @@ mod tests {
         ));
         let buffer = drawn(&mut sidebar, false, 32, 10);
         let row = |y| [7, 9, 29].map(|x| painted(&buffer, x, y));
-        let (plain, dim) = (
-            Painted::plain(moonlight::TEXT),
-            Painted::dim(moonlight::TEXT),
-        );
+        let (plain, quiet) = (Painted::plain(moonlight::TEXT), Painted::plain(SECONDARY));
         let waiting = Painted::bold(WAITING);
         let green = Painted::bold(moonlight::GREEN);
         let age = Painted::plain(SECONDARY);
         assert_eq!(row(6), [waiting, waiting, age], "waiting");
         assert_eq!(row(7), [green, green, green], "done");
         assert_eq!(row(8), [plain, plain, age], "working");
-        assert_eq!(row(9)[..2], [dim, dim], "no agent");
+        assert_eq!(row(9)[..2], [quiet, quiet], "no agent");
     }
 
     #[test]
@@ -20557,21 +20557,22 @@ mod tests {
         assert_eq!(painted(&buffer, 7, 5), Painted::bold(WAITING), "waiting");
         assert_eq!(
             painted(&buffer, 7, 6),
-            Painted::dim(moonlight::TEXT),
+            Painted::plain(SECONDARY),
             "nothing going on"
         );
         let newer = colour_of(project_named(&sidebar, "newer"));
         assert_eq!(
             painted(&buffer, 3, 8),
-            Painted::dim(newer),
+            Painted::plain(newer),
             "a folded project"
         );
         assert_eq!(
             painted(&buffer, 5, 8),
-            Painted::dim(NAME),
+            Painted::plain(SECONDARY),
             "a folded project's name"
         );
-        assert!(!painted(&buffer, 5, 4).dim, "an open project");
+        assert!(painted(&buffer, 5, 4).bold, "an open project");
+        moonlight::assert_buffer_contrast(&buffer, "folded sidebar rows");
     }
 
     #[test]
@@ -20896,7 +20897,7 @@ mod tests {
         assert_eq!(label(9), Painted::bold(moonlight::GREEN), "passed");
         assert_eq!(label(10), Painted::bold(moonlight::RED), "failed");
         assert_eq!(label(11), Painted::bold(text), "ran");
-        assert_eq!(label(12), Painted::dim(text), "back to its shell");
+        assert_eq!(label(12), Painted::plain(SECONDARY), "back to its shell");
         assert!(sidebar.turning());
     }
 
@@ -20916,7 +20917,7 @@ mod tests {
     fn quiet(sidebar: &mut Sidebar, x: u16, y: u16, now: Moment) -> bool {
         let buffer = drawn_at(sidebar, false, 32, 8, now);
         let cell = &buffer[(x, y)];
-        cell.modifier.contains(Modifier::DIM) || cell.fg == SECONDARY
+        cell.fg == SECONDARY && !cell.modifier.contains(Modifier::DIM)
     }
 
     #[test]
@@ -22589,8 +22590,10 @@ mod tests {
         assert_eq!(mark(15, "≠"), moonlight::RED);
         assert_eq!(mark(24, "✓"), moonlight::MUTE);
         assert_eq!(mark(24, "≠"), moonlight::MUTE);
-        assert!(modifier(24, "✓").contains(Modifier::DIM | Modifier::ITALIC));
-        assert!(modifier(24, "≠").contains(Modifier::DIM | Modifier::ITALIC));
+        assert!(modifier(24, "✓").contains(Modifier::ITALIC));
+        assert!(!modifier(24, "✓").contains(Modifier::DIM));
+        assert!(modifier(24, "≠").contains(Modifier::ITALIC));
+        assert!(!modifier(24, "≠").contains(Modifier::DIM));
     }
 
     #[test]
@@ -28251,8 +28254,14 @@ mod tests {
             ]
         );
         let buffer = drawn(&mut sidebar, false, 32, 17);
-        let dim = |y: u16| buffer[(5, y)].modifier.contains(Modifier::DIM);
-        assert_eq!((dim(8), dim(14)), (false, true));
+        let quiet = |y: u16| {
+            let cell = &buffer[(5, y)];
+            cell.fg == SECONDARY
+                && !cell.modifier.contains(Modifier::BOLD)
+                && !cell.modifier.contains(Modifier::DIM)
+        };
+        assert_eq!((quiet(8), quiet(14)), (false, true));
+        moonlight::assert_buffer_contrast(&buffer, "sidebar with away machines");
     }
 
     #[test]
@@ -30388,7 +30397,10 @@ mod tests {
         sit(&mut sidebar, &s(3));
         let seen = "     ✗ \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(163_000), true), seen);
-        assert!(label(&mut sidebar, moment(163_000)).dim);
+        assert_eq!(
+            label(&mut sidebar, moment(163_000)),
+            Painted::plain(SECONDARY)
+        );
     }
 
     #[test]

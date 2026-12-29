@@ -1154,7 +1154,7 @@ impl Issue {
         let Some((inner, room)) = brief::room(over) else {
             return (cadence, None);
         };
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
         let footer_lines = 2;
         let content_room = room.saturating_sub(footer_lines);
