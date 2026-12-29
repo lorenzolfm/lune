@@ -19,7 +19,7 @@ use ratatui::text::{Line, Span};
 use crate::agents::Harness;
 use crate::brief::{self, BoxRoom};
 use crate::cursor::{self, CursorPlacement, Field};
-use crate::menu::{self, Hint, PaneKey, SourceControlIntent};
+use crate::menu::{self, DiscardGuard, DiscardOutcome, Hint, PaneKey, SourceControlIntent};
 use crate::moonlight;
 use crate::notices::Level;
 use crate::reach::Luned;
@@ -303,18 +303,22 @@ impl Trouble {
 enum Modal {
     Commit {
         message: Field<String>,
+        initial_message: String,
         amend: bool,
         scroll: usize,
         trouble: Option<Trouble>,
+        discard: DiscardGuard,
     },
     CreatePull {
         title: Field<String>,
         body: Field<String>,
         base: Field<String>,
         draft: bool,
+        initial: PullDraft,
         focus: PullField,
         scroll: usize,
         trouble: Option<String>,
+        discard: DiscardGuard,
     },
     ConfirmForcePush {
         branch: ShortBranch,
@@ -358,6 +362,7 @@ impl Modal {
     }
 
     fn insert(&mut self, text: &str) -> bool {
+        self.disarm();
         let Some((slot, multiline)) = self.edited() else {
             return false;
         };
@@ -376,6 +381,64 @@ impl Modal {
             self.told(format!("the text was cut at {TEXT_BYTES_MAX} bytes"));
         }
         true
+    }
+
+    fn is_dirty(&self) -> bool {
+        match self {
+            Modal::Commit {
+                message,
+                initial_message,
+                ..
+            } => message.as_str() != initial_message,
+            Modal::CreatePull {
+                title,
+                body,
+                base,
+                draft,
+                initial,
+                ..
+            } => {
+                title.as_str() != initial.title
+                    || body.as_str() != initial.body
+                    || base.as_str() != initial.base
+                    || *draft != initial.draft
+            }
+            Modal::ConfirmForcePush { .. } => false,
+        }
+    }
+
+    fn on_esc(&mut self, kind: KeyEventKind, drafting: bool) -> DiscardOutcome {
+        let dirty = self.is_dirty() || drafting;
+        match self {
+            Modal::Commit { discard, .. } | Modal::CreatePull { discard, .. } => {
+                discard.on_esc(kind, dirty)
+            }
+            Modal::ConfirmForcePush { .. } => {
+                if kind == KeyEventKind::Press {
+                    DiscardOutcome::Close
+                } else {
+                    DiscardOutcome::Ignore
+                }
+            }
+        }
+    }
+
+    fn on_non_esc(&mut self, kind: KeyEventKind) {
+        match self {
+            Modal::Commit { discard, .. } | Modal::CreatePull { discard, .. } => {
+                discard.on_non_esc(kind);
+            }
+            Modal::ConfirmForcePush { .. } => {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        match self {
+            Modal::Commit { discard, .. } | Modal::CreatePull { discard, .. } => {
+                discard.disarm();
+            }
+            Modal::ConfirmForcePush { .. } => {}
+        }
     }
 }
 
@@ -476,13 +539,6 @@ impl SourceControlDrawer {
 
     fn close_modal(&mut self) {
         let closed = self.modal.take();
-        let submitting = matches!(
-            self.in_flight,
-            Some(SourceControlAsk::Commit { .. } | SourceControlAsk::CreatePull(_))
-        );
-        if submitting {
-            return;
-        }
         match closed {
             Some(Modal::Commit { message, amend, .. })
                 if message.as_str() != first_message(self.status.as_ref(), amend) =>
@@ -573,10 +629,12 @@ impl SourceControlDrawer {
             message = first_message(self.status.as_ref(), amend);
         }
         self.modal = Some(Modal::Commit {
+            initial_message: message.clone(),
             message: Field::new(message),
             amend,
             scroll: 0,
             trouble: None,
+            discard: DiscardGuard::new(),
         });
         if amend {
             self.read_status()
@@ -586,15 +644,25 @@ impl SourceControlDrawer {
     }
 
     fn toggle_amend(&mut self) -> DrawerAction {
-        let Some(Modal::Commit { message, amend, .. }) = &mut self.modal else {
+        let Some(Modal::Commit {
+            message,
+            initial_message,
+            amend,
+            discard,
+            ..
+        }) = &mut self.modal
+        else {
             return DrawerAction::None;
         };
         let status = self.status.as_ref();
         let untouched = message.as_str() == first_message(status, *amend);
         *amend = !*amend;
         if untouched {
-            *message = Field::new(first_message(status, *amend));
+            let next = first_message(status, *amend);
+            *message = Field::new(next.clone());
+            *initial_message = next;
         }
+        discard.disarm();
         if *amend {
             self.read_status()
         } else {
@@ -619,14 +687,22 @@ impl SourceControlDrawer {
                 .and_then(|status| status.base_branch.clone())
                 .unwrap_or_default();
         }
+        let initial = PullDraft {
+            title: title.clone(),
+            body: body.clone(),
+            base: base.clone(),
+            draft,
+        };
         self.modal = Some(Modal::CreatePull {
             title: Field::new(title),
             body: Field::new(body),
             base: Field::new(base),
             draft,
+            initial,
             focus: PullField::Title,
             scroll: 0,
             trouble: None,
+            discard: DiscardGuard::new(),
         });
     }
 
@@ -639,17 +715,29 @@ impl SourceControlDrawer {
             Ok(status) => {
                 self.reading = Reading::Idle;
                 match &mut self.modal {
-                    Some(Modal::CreatePull { base, .. })
+                    Some(Modal::CreatePull { base, initial, .. })
                         if base.is_empty()
                             && let Some(default) = &status.base_branch =>
                     {
+                        if initial.base.is_empty() {
+                            initial.base.clone_from(default);
+                        }
                         *base = Field::new(default.clone());
                     }
-                    Some(Modal::Commit { message, amend, .. }) => {
+                    Some(Modal::Commit {
+                        message,
+                        initial_message,
+                        amend,
+                        ..
+                    }) => {
                         let before = first_message(self.status.as_ref(), *amend);
                         let now = first_message(Some(&status), *amend);
                         if message.as_str() == before && before != now {
-                            *message = Field::new(now);
+                            let was_clean = message.as_str() == *initial_message;
+                            *message = Field::new(now.clone());
+                            if was_clean {
+                                *initial_message = now;
+                            }
                         }
                     }
                     Some(Modal::CreatePull { .. } | Modal::ConfirmForcePush { .. }) | None => {}
@@ -685,12 +773,14 @@ impl SourceControlDrawer {
                 let Some(SourceControlAsk::Commit { message, amend }) = asked else {
                     return false;
                 };
+                self.unsent_message.clear();
                 if committed.is_ok()
                     && let Some(status) = &mut self.status
                 {
                     status.head_message = None;
                 }
                 let failed = committed.err().map(|uncommitted| Modal::Commit {
+                    initial_message: message.clone(),
                     message: Field::new(message),
                     amend,
                     scroll: 0,
@@ -698,6 +788,7 @@ impl SourceControlDrawer {
                         Uncommitted::Rejected(why) => Trouble::Commit(why),
                         Uncommitted::Other(why) => Trouble::Other(why),
                     }),
+                    discard: DiscardGuard::new(),
                 });
                 self.show_failure(failed)
             }
@@ -734,14 +825,26 @@ impl SourceControlDrawer {
                 let Some(SourceControlAsk::CreatePull(asked)) = asked else {
                     return false;
                 };
-                let failed = created.err().map(|uncreated| Modal::CreatePull {
-                    title: Field::new(asked.title),
-                    body: Field::new(asked.body),
-                    base: Field::new(asked.base.unwrap_or_default()),
-                    draft: asked.draft,
-                    focus: PullField::Title,
-                    scroll: 0,
-                    trouble: Some(explained(&uncreated)),
+                self.unsent_pull = PullDraft::default();
+                let failed = created.err().map(|uncreated| {
+                    let base = asked.base.unwrap_or_default();
+                    let initial = PullDraft {
+                        title: asked.title.clone(),
+                        body: asked.body.clone(),
+                        base: base.clone(),
+                        draft: asked.draft,
+                    };
+                    Modal::CreatePull {
+                        title: Field::new(asked.title),
+                        body: Field::new(asked.body),
+                        base: Field::new(base),
+                        draft: asked.draft,
+                        initial,
+                        focus: PullField::Title,
+                        scroll: 0,
+                        trouble: Some(explained(&uncreated)),
+                        discard: DiscardGuard::new(),
+                    }
                 });
                 self.show_failure(failed)
             }
@@ -894,11 +997,23 @@ impl SourceControlDrawer {
     fn modal_key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> DrawerAction {
         let bare = key.modifiers.is_empty();
         let pressed = key.kind == KeyEventKind::Press;
+        let drafting = matches!(self.in_flight, Some(SourceControlAsk::Draft(_)));
         if bare && key.code == KeyCode::Esc {
-            self.close_modal();
-            self.in_flight
-                .take_if(|ask| matches!(ask, SourceControlAsk::Draft(_)));
+            let Some(modal) = self.modal.as_mut() else {
+                return DrawerAction::None;
+            };
+            match modal.on_esc(key.kind, drafting) {
+                DiscardOutcome::Close => {
+                    self.close_modal();
+                    self.in_flight
+                        .take_if(|ask| matches!(ask, SourceControlAsk::Draft(_)));
+                }
+                DiscardOutcome::Ignore | DiscardOutcome::Armed => {}
+            }
             return DrawerAction::None;
+        }
+        if let Some(modal) = self.modal.as_mut() {
+            modal.on_non_esc(key.kind);
         }
         if self.in_flight.is_some() {
             return DrawerAction::None;
@@ -1338,6 +1453,12 @@ fn modal_footer(
     ];
     let (trouble, keys): (Option<&str>, &[(Hint, &str)]) = match modal {
         Modal::Commit {
+            trouble, discard, ..
+        } if discard.is_armed() => (trouble.as_ref().map(Trouble::why), &[DiscardGuard::HINT]),
+        Modal::CreatePull {
+            trouble, discard, ..
+        } if discard.is_armed() => (trouble.as_deref(), &[DiscardGuard::HINT]),
+        Modal::Commit {
             trouble: Some(trouble @ Trouble::Commit(_)),
             ..
         } if has_free_agent => (
@@ -1604,6 +1725,8 @@ mod tests {
         assert_eq!(drawer.key(&ctrl('s'), ON), DrawerAction::None);
         typed(&mut drawer, "lost");
         drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
+        drawer.key(&press(KeyCode::Esc), ON);
         assert!(!drawer.has_modal());
         assert_eq!(
             drawer.key(&press(KeyCode::Char('p')), ON),
@@ -1699,6 +1822,9 @@ mod tests {
         drawer.key(&press(KeyCode::Char('c')), ON);
         drawer.key(&ctrl('g'), ON);
         drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(!drawer.has_modal());
         drawer.key(&press(KeyCode::Char('c')), ON);
         typed(&mut drawer, "Mine");
         let drafted = DraftedText {
@@ -1903,6 +2029,8 @@ mod tests {
         drawer.key(&press(KeyCode::Char('c')), ON);
         typed(&mut drawer, "wip commit");
         drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
+        drawer.key(&press(KeyCode::Esc), ON);
         assert!(!drawer.has_modal());
 
         drawer.key(&press(KeyCode::Char('c')), ON);
@@ -1925,6 +2053,8 @@ mod tests {
         drawer.key(&ctrl('u'), ON);
         typed(&mut drawer, "develop");
         drawer.key(&ctrl('d'), ON);
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
         drawer.key(&press(KeyCode::Esc), ON);
         assert!(!drawer.has_modal());
 
@@ -2060,6 +2190,8 @@ mod tests {
         reads(&mut drawer, "Another");
         assert_eq!(message_of(&drawer), "Mine");
         drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
+        drawer.key(&press(KeyCode::Esc), ON);
         drawer.key(&press(KeyCode::Char('A')), ON);
         assert_eq!(drawer.key(&ctrl('s'), ON), amend_of("Mine"));
 
@@ -2091,6 +2223,9 @@ mod tests {
         drawer.key(&press(KeyCode::Char('A')), ON);
         assert_eq!(drawer.key(&ctrl('g'), ON), drafts(DraftKind::Amend));
         drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(!drawer.has_modal());
         drawer.key(&press(KeyCode::Char('c')), ON);
         assert_eq!(drawer.key(&ctrl('g'), ON), drafts(DraftKind::Commit));
         assert!(drawer.answered(drafted(DraftKind::Amend, "Late")));
@@ -2531,5 +2666,140 @@ mod tests {
             push.key(&ctrl('y'), Disabled),
             DrawerAction::Ask(SourceControlAsk::Push { .. })
         ));
+    }
+
+    #[test]
+    fn commit_and_pull_modals_guard_modified_text_ai_drafts_and_esc_repeats() {
+        let area = Rect::new(0, 0, 72, 20);
+        let repeat_esc =
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let render = |drawer: &mut SourceControlDrawer| {
+            let mut buffer = Buffer::empty(area);
+            let _ = drawer.draw_modal(&mut buffer, area, true, ON);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        drawer.key(&repeat_esc, ON);
+        assert!(drawer.has_modal());
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(!drawer.has_modal());
+
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "draft commit");
+        drawer.key(&repeat_esc, ON);
+        assert!(drawer.has_modal());
+        assert!(!render(&mut drawer).contains("Press again to discard"));
+
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(drawer.has_modal());
+        assert!(render(&mut drawer).contains("Press again to discard"));
+        drawer.key(&repeat_esc, ON);
+        assert!(drawer.has_modal());
+        assert!(render(&mut drawer).contains("Press again to discard"));
+
+        assert!(drawer.paste("!"));
+        assert!(!render(&mut drawer).contains("Press again to discard"));
+
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(render(&mut drawer).contains("Press again to discard"));
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(!drawer.has_modal());
+
+        let mut pull = opened();
+        pull.key(&press(KeyCode::Char('P')), ON);
+        pull.key(&repeat_esc, ON);
+        assert!(pull.has_modal());
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(!pull.has_modal());
+
+        pull.key(&press(KeyCode::Char('P')), ON);
+        assert_eq!(
+            pull.key(&ctrl('g'), ON),
+            DrawerAction::Ask(SourceControlAsk::Draft(DraftKind::PullRequest))
+        );
+        pull.key(&repeat_esc, ON);
+        assert!(pull.has_modal());
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(pull.has_modal());
+        assert!(render(&mut pull).contains("Press again to discard"));
+        pull.key(&press(KeyCode::Char('a')), ON);
+        assert!(!render(&mut pull).contains("Press again to discard"));
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(render(&mut pull).contains("Press again to discard"));
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(!pull.has_modal());
+        assert!(pull.in_flight.is_none());
+
+        let mut force_push = opened();
+        let _ = force_push.key(&press(KeyCode::Char('p')), ON);
+        let needs = PushOutcome::NeedsForceWithLease {
+            branch: feat(),
+            local_head: oid(),
+            reason: "diverged".to_owned(),
+        };
+        assert!(force_push.answered(SourceControlAnswer::Pushed(Ok(needs))));
+        force_push.key(&repeat_esc, ON);
+        assert!(force_push.has_modal());
+        force_push.key(&press(KeyCode::Esc), ON);
+        assert!(!force_push.has_modal());
+    }
+
+    #[test]
+    fn closing_modal_while_submitting_preserves_unsent_drafts_until_settled() {
+        let mut commit = opened();
+        commit.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut commit, "Pending commit");
+        assert_eq!(commit.key(&ctrl('s'), ON), commit_of("Pending commit"));
+        commit.key(&press(KeyCode::Esc), ON);
+        assert!(commit.has_modal());
+        commit.key(&press(KeyCode::Esc), ON);
+        assert!(!commit.has_modal());
+        assert_eq!(commit.unsent_message, "Pending commit");
+
+        let committed = Committed {
+            oid: oid(),
+            summary: "Pending commit".to_owned(),
+        };
+        assert!(!commit.answered(SourceControlAnswer::Committed(Ok(committed))));
+        assert_eq!(commit.unsent_message, "");
+
+        let mut pull = opened();
+        pull.key(&press(KeyCode::Char('P')), ON);
+        typed(&mut pull, "Pending PR");
+        pull.key(&press(KeyCode::Tab), ON);
+        typed(&mut pull, "PR body");
+        assert_eq!(
+            pull.key(&ctrl('s'), ON),
+            DrawerAction::Ask(SourceControlAsk::CreatePull(NewPull {
+                title: "Pending PR".to_owned(),
+                body: "PR body".to_owned(),
+                base: Some("main".to_owned()),
+                draft: false,
+            }))
+        );
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(pull.has_modal());
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(!pull.has_modal());
+        assert_eq!(pull.unsent_pull.title, "Pending PR");
+        assert_eq!(pull.unsent_pull.body, "PR body");
+
+        let created = CreatedPullRequest {
+            url: "https://github.com/example/repo/pull/9".to_owned(),
+            title: "Pending PR".to_owned(),
+            draft: false,
+        };
+        assert!(!pull.answered(SourceControlAnswer::PullCreated(Ok(created))));
+        assert_eq!(pull.unsent_pull.title, "");
+        assert_eq!(pull.unsent_pull.body, "");
     }
 }

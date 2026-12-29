@@ -6891,4 +6891,80 @@ new mode 100755\n";
         let loaded = loaded_from(sample_patch());
         let _ = AddedAddress::new(0, 0, 0, 0).get(&loaded.patch().files[0]);
     }
+
+    #[test]
+    fn local_comment_dialog_inherits_two_press_esc_guard() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let area = Rect::new(0, 0, 72, 24);
+        panel.resize(area);
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        let _ = panel.key_with_capacity(&key(KeyCode::Down), true, SingleKeyShortcuts::Enabled);
+        let _ = panel.key_with_capacity(&key(KeyCode::Down), true, SingleKeyShortcuts::Enabled);
+
+        let render = |panel: &mut DiffPanel| {
+            let mut buffer = Buffer::empty(area);
+            let _ = panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let repeat_esc =
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::AddComment,
+                true,
+                SingleKeyShortcuts::Enabled
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys());
+        assert_eq!(
+            panel.key_with_capacity(&repeat_esc, true, SingleKeyShortcuts::Enabled),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys());
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Enabled),
+            DiffPanelAction::None
+        );
+        assert!(!panel.is_capturing_keys());
+
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::AddComment,
+                true,
+                SingleKeyShortcuts::Enabled
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys());
+        let _ =
+            panel.key_with_capacity(&key(KeyCode::Char('x')), true, SingleKeyShortcuts::Enabled);
+        let _ = panel.key_with_capacity(&repeat_esc, true, SingleKeyShortcuts::Enabled);
+        assert!(panel.is_capturing_keys());
+        assert!(!render(&mut panel).contains("Press again to discard"));
+
+        let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Enabled);
+        assert!(panel.is_capturing_keys());
+        assert!(render(&mut panel).contains("Press again to discard"));
+        let _ = panel.key_with_capacity(&repeat_esc, true, SingleKeyShortcuts::Enabled);
+        assert!(panel.is_capturing_keys());
+
+        assert!(panel.paste(" more"));
+        assert!(!render(&mut panel).contains("Press again to discard"));
+
+        let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Enabled);
+        assert!(panel.is_capturing_keys());
+        assert!(render(&mut panel).contains("Press again to discard"));
+        let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Enabled);
+        assert!(!panel.is_capturing_keys());
+    }
 }

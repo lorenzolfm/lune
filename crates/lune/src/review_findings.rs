@@ -31,7 +31,7 @@ use crate::actions::Action;
 use crate::brief::{self, BoxRoom};
 use crate::cursor::Field;
 use crate::machines::Machine;
-use crate::menu::{self, Hint, PaneKey};
+use crate::menu::{self, DiscardGuard, DiscardOutcome, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned, RemoteReviewError};
 use crate::sidebar::{self, ACCENT};
@@ -301,8 +301,10 @@ pub struct DraftEditor {
     pub location: String,
     pub summary: String,
     pub purpose: DraftPurpose,
+    initial_text: String,
     text: Field<String>,
     scroll: usize,
+    discard: DiscardGuard,
     pub error: Option<String>,
 }
 
@@ -593,8 +595,10 @@ impl DraftEditor {
             purpose: DraftPurpose::Edit {
                 requires_non_empty: true,
             },
+            initial_text: text.clone(),
             text: Field::new(text),
             scroll: 0,
+            discard: DiscardGuard::new(),
             error: None,
         }
     }
@@ -646,8 +650,10 @@ impl DraftEditor {
             purpose: DraftPurpose::Edit {
                 requires_non_empty: false,
             },
+            initial_text: text.clone(),
             text: Field::new(text),
             scroll: 0,
+            discard: DiscardGuard::new(),
             error: None,
         }
     }
@@ -661,8 +667,10 @@ impl DraftEditor {
             location: reply.location_label(),
             summary: reply.reason().as_str().to_owned(),
             purpose: DraftPurpose::PickWithDraft,
+            initial_text: text.clone(),
             text: Field::new(text),
             scroll: 0,
+            discard: DiscardGuard::new(),
             error: None,
         }
     }
@@ -678,8 +686,10 @@ impl DraftEditor {
             purpose: DraftPurpose::Edit {
                 requires_non_empty: false,
             },
+            initial_text: text.clone(),
             text: Field::new(text),
             scroll: 0,
+            discard: DiscardGuard::new(),
             error: None,
         }
     }
@@ -693,13 +703,20 @@ impl DraftEditor {
             location: finding.location_label(),
             summary: finding.summary().as_str().to_owned(),
             purpose,
+            initial_text: text.clone(),
             text: Field::new(text),
             scroll: 0,
+            discard: DiscardGuard::new(),
             error: None,
         }
     }
 
+    fn is_dirty(&self) -> bool {
+        self.text.as_str() != self.initial_text
+    }
+
     pub fn paste(&mut self, pasted: &str) -> bool {
+        self.discard.disarm();
         let max_bytes = self.target.max_bytes();
         let remaining_budget = max_bytes.saturating_sub(self.text.as_str().len());
         let (insert, truncated) =
@@ -730,8 +747,15 @@ impl DraftEditor {
         let bare = key.modifiers.is_empty();
         let shift_or_bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
 
+        if bare && key.code == KeyCode::Esc {
+            return match self.discard.on_esc(key.kind, self.is_dirty()) {
+                DiscardOutcome::Close => EditorOutcome::Cancel,
+                DiscardOutcome::Ignore | DiscardOutcome::Armed => EditorOutcome::Continue,
+            };
+        }
+        self.discard.on_non_esc(key.kind);
+
         match key.code {
-            KeyCode::Esc if bare => return EditorOutcome::Cancel,
             KeyCode::Char('s') if ctrl => return self.try_save(),
             KeyCode::Enter if ctrl || alt => return self.try_save(),
             KeyCode::Enter if shift_or_bare => {
@@ -843,14 +867,16 @@ impl DraftEditor {
             footer.extend(err_lines);
         }
         footer.push(Line::default());
-        footer.push(menu::keys_line(
-            inner,
+        let hints: &[(Hint, &str)] = if self.discard.is_armed() {
+            &[DiscardGuard::HINT]
+        } else {
             &[
                 (Hint::Ctrl('s'), "Save"),
                 (Hint::Enter, "Newline"),
                 (Hint::Esc, "Cancel"),
-            ],
-        ));
+            ]
+        };
+        footer.push(menu::keys_line(inner, hints));
 
         let chrome = header.len().saturating_add(footer.len());
         if chrome >= room {
@@ -4191,6 +4217,11 @@ mod tests {
             pane.key(&KeyEvent::from(KeyCode::Esc), SingleKeyShortcuts::Disabled),
             FindingsAction::Redraw
         ));
+        assert!(pane.is_capturing_keys());
+        assert!(matches!(
+            pane.key(&KeyEvent::from(KeyCode::Esc), SingleKeyShortcuts::Disabled),
+            FindingsAction::Redraw
+        ));
         assert!(!pane.is_capturing_keys());
         assert!(matches!(
             pane.key(
@@ -4910,5 +4941,62 @@ mod tests {
         assert_eq!(cursor_of(&pane), 1);
         assert!(pane.apply_external_update(&source, &make_report(0), None));
         assert_eq!(cursor_of(&pane), 0);
+    }
+
+    #[test]
+    fn draft_editor_esc_guard_ignores_repeats_closes_unmodified_and_confirms_modified() {
+        let render = |editor: &mut DraftEditor| {
+            let area = Rect::new(0, 0, 72, 16);
+            let mut buffer = Buffer::empty(area);
+            let _ = editor.draw(&mut buffer, area);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let repeat_esc =
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let release_esc =
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Release);
+        let press_esc = KeyEvent::from(KeyCode::Esc);
+
+        let finding = sample_finding("existing body");
+        let mut unmodified = DraftEditor::edit(&finding, ReviewMode::OthersPr);
+        assert_eq!(unmodified.key(&repeat_esc), EditorOutcome::Continue);
+        assert_eq!(unmodified.key(&release_esc), EditorOutcome::Continue);
+        assert_eq!(unmodified.key(&press_esc), EditorOutcome::Cancel);
+
+        let mut modified = DraftEditor::edit(&finding, ReviewMode::OthersPr);
+        assert_eq!(
+            modified.key(&KeyEvent::from(KeyCode::Char('!'))),
+            EditorOutcome::Continue
+        );
+        assert_eq!(modified.key(&repeat_esc), EditorOutcome::Continue);
+        assert!(!render(&mut modified).contains("Press again to discard"));
+
+        assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);
+        assert!(render(&mut modified).contains("Press again to discard"));
+        assert_eq!(modified.key(&repeat_esc), EditorOutcome::Continue);
+        assert!(render(&mut modified).contains("Press again to discard"));
+
+        assert_eq!(
+            modified.key(&KeyEvent::from(KeyCode::Char('?'))),
+            EditorOutcome::Continue
+        );
+        assert!(!render(&mut modified).contains("Press again to discard"));
+
+        assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);
+        assert!(render(&mut modified).contains("Press again to discard"));
+        assert!(modified.paste(" more"));
+        assert!(!render(&mut modified).contains("Press again to discard"));
+
+        assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);
+        assert!(render(&mut modified).contains("Press again to discard"));
+        assert_eq!(modified.key(&press_esc), EditorOutcome::Cancel);
     }
 }

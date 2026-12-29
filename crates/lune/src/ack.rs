@@ -22,7 +22,7 @@ use crate::cursor::{Field, drawn};
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
-use crate::menu::{self, Hint, PaneKey};
+use crate::menu::{self, DiscardGuard, DiscardOutcome, Hint, PaneKey};
 use crate::modal;
 use crate::reach::Luned;
 use crate::sidebar::{self, ACCENT};
@@ -326,7 +326,7 @@ enum Stage {
     Compose {
         draft: Draft,
         error: Option<String>,
-        confirm_discard: bool,
+        discard: DiscardGuard,
     },
     Posting(Draft),
     Posted {
@@ -435,7 +435,7 @@ impl Ack {
             Ok(CheckedWorktree::Matched(head)) => Stage::Compose {
                 draft: Draft::with_prefill(AckTarget::Matched(head), self.prefill.as_ref()),
                 error: None,
-                confirm_discard: false,
+                discard: DiscardGuard::new(),
             },
             Err(why) => Stage::Failed(why),
         };
@@ -473,7 +473,7 @@ impl Ack {
             Err(Unposted::Refused(why)) => Stage::Compose {
                 draft,
                 error: Some(why),
-                confirm_discard: false,
+                discard: DiscardGuard::new(),
             },
             Err(Unposted::InDoubt(why)) => {
                 Stage::Failed(format!("ACK may have been posted: {why}"))
@@ -516,7 +516,7 @@ impl Ack {
                                 self.prefill.as_ref(),
                             ),
                             error: None,
-                            confirm_discard: false,
+                            discard: DiscardGuard::new(),
                         };
                         Keyed::Nothing
                     }
@@ -527,19 +527,15 @@ impl Ack {
             Stage::Compose {
                 draft,
                 error,
-                confirm_discard,
+                discard,
             } => {
                 if key.code == KeyCode::Esc && bare {
-                    if key.kind == KeyEventKind::Repeat {
-                        return Keyed::Nothing;
-                    }
-                    if draft.note.is_empty() || *confirm_discard {
-                        return Keyed::Close;
-                    }
-                    *confirm_discard = true;
-                    return Keyed::Nothing;
+                    return match discard.on_esc(key.kind, !draft.note.is_empty()) {
+                        DiscardOutcome::Close => Keyed::Close,
+                        DiscardOutcome::Ignore | DiscardOutcome::Armed => Keyed::Nothing,
+                    };
                 }
-                *confirm_discard = false;
+                discard.on_non_esc(key.kind);
                 let exact_bare = key.modifiers.is_empty();
                 let newline_key = key.code == KeyCode::Enter
                     && (key.modifiers == KeyModifiers::SHIFT || key.modifiers == KeyModifiers::ALT);
@@ -600,12 +596,12 @@ impl Ack {
         let Stage::Compose {
             draft,
             error,
-            confirm_discard,
+            discard,
         } = &mut self.stage
         else {
             return;
         };
-        *confirm_discard = false;
+        discard.disarm();
         if draft.note.paste(text, PASTE_SCAN_BYTES_MAX) {
             *error = None;
         }
@@ -670,7 +666,7 @@ impl Ack {
             Stage::Compose {
                 draft,
                 error,
-                confirm_discard,
+                discard,
             } => {
                 let mut header = menu::wrap(
                     &format!("{}  ({})", frame.right(), short_sha(draft.head())),
@@ -713,8 +709,8 @@ impl Ack {
                 }
                 let content =
                     frame.fitted_with_cursor(header, body, wrong, caret_row, caret.column);
-                let keys = if *confirm_discard {
-                    vec![(Hint::Esc, "Press again to discard")]
+                let keys = if discard.is_armed() {
+                    vec![DiscardGuard::hint()]
                 } else {
                     vec![
                         (Hint::Tab, "ACK / utACK"),

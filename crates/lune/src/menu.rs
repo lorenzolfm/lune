@@ -10676,6 +10676,59 @@ impl Hint {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscardOutcome {
+    Ignore,
+    Armed,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiscardGuard {
+    armed: bool,
+}
+
+impl DiscardGuard {
+    pub const HINT: (Hint, &'static str) = (Hint::Esc, "Press again to discard");
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { armed: false }
+    }
+
+    #[must_use]
+    pub const fn is_armed(self) -> bool {
+        self.armed
+    }
+
+    #[must_use]
+    pub const fn hint() -> (Hint, &'static str) {
+        Self::HINT
+    }
+
+    pub fn disarm(&mut self) -> bool {
+        std::mem::replace(&mut self.armed, false)
+    }
+
+    pub fn on_esc(&mut self, kind: KeyEventKind, dirty: bool) -> DiscardOutcome {
+        if kind != KeyEventKind::Press {
+            return DiscardOutcome::Ignore;
+        }
+        if !dirty || self.armed {
+            self.armed = false;
+            return DiscardOutcome::Close;
+        }
+        self.armed = true;
+        DiscardOutcome::Armed
+    }
+
+    pub fn on_non_esc(&mut self, kind: KeyEventKind) {
+        if kind == KeyEventKind::Press {
+            self.armed = false;
+        }
+    }
+}
+
 pub fn keys_line(width: usize, keys: &[(Hint, &str)]) -> Line<'static> {
     keyed(width, keys).0
 }
@@ -20073,5 +20126,66 @@ mod tests {
         let disabled_text = text(&waiting.lines(56, 20, SpinnerFrame::REST, Disabled).0).join("\n");
         assert!(!disabled_text.contains("Alt "), "{disabled_text}");
         assert!(!disabled_text.contains(" n  New"), "{disabled_text}");
+    }
+
+    #[test]
+    fn discard_guard_closes_clean_draft_and_ignores_non_press_esc() {
+        let mut guard = DiscardGuard::new();
+        assert!(!guard.is_armed());
+        assert_eq!(DiscardGuard::hint(), (Hint::Esc, "Press again to discard"));
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Repeat, false),
+            DiscardOutcome::Ignore
+        );
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Release, false),
+            DiscardOutcome::Ignore
+        );
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Press, false),
+            DiscardOutcome::Close
+        );
+        assert!(!guard.is_armed());
+    }
+
+    #[test]
+    fn discard_guard_arms_on_dirty_esc_disarms_on_other_press_and_closes_on_second_esc() {
+        let mut guard = DiscardGuard::new();
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Press, true),
+            DiscardOutcome::Armed
+        );
+        assert!(guard.is_armed());
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Repeat, true),
+            DiscardOutcome::Ignore
+        );
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Release, true),
+            DiscardOutcome::Ignore
+        );
+        assert!(guard.is_armed());
+
+        guard.on_non_esc(KeyEventKind::Repeat);
+        assert!(guard.is_armed());
+        guard.on_non_esc(KeyEventKind::Press);
+        assert!(!guard.is_armed());
+
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Press, true),
+            DiscardOutcome::Armed
+        );
+        assert!(guard.disarm());
+        assert!(!guard.disarm());
+
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Press, true),
+            DiscardOutcome::Armed
+        );
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Press, true),
+            DiscardOutcome::Close
+        );
+        assert!(!guard.is_armed());
     }
 }
