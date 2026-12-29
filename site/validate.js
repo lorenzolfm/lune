@@ -543,14 +543,19 @@ function createCascade(blocks, viewport, state, options = {}) {
     for (const { value } of declarations) resolve(value);
   }
 
-  const read = (element, properties, pseudo = "") => {
+  const declaration = (element, properties, pseudo = "") => {
     let found = null;
     for (const { selector, declarations } of rules) {
       const wanted = declarations.filter(({ property }) => properties.includes(property));
-      if (wanted.length > 0 && matchesSelector(element, selector, state, pseudo)) found = resolve(wanted.at(-1).value);
+      if (wanted.length > 0 && matchesSelector(element, selector, state, pseudo)) {
+        const winning = wanted.at(-1);
+        found = { property: winning.property, value: resolve(winning.value) };
+      }
     }
     return found;
   };
+  const read = (element, properties, pseudo = "") => declaration(element, properties, pseudo)?.value ?? null;
+  read.declaration = declaration;
   read.resolve = resolve;
   return read;
 }
@@ -953,53 +958,173 @@ const RESIZE_VIEWPORTS = [
   { width: 1440, height: 900 },
   { width: 1280, height: 720 }
 ];
-const DISALLOWED_FONT_UNITS = /(?:^|[^\w-])(?:\d+\.?\d*|\.\d+)(?:px|vw|vh|vmin|vmax|vi|vb)\b/i;
+const ROOT_FONT_SIZE_PX_DEFAULT = 16;
+const TEXT_RESIZE_SCALE_MIN = 2;
+const TEXT_RESIZE_RATIO_EPSILON = 1e-9;
+const DOM_DEPTH_MAX = 64;
+const CSS_VAR_EXPANSION_MAX = 16;
+const FONT_SIZE_VALUE = /^(\d+\.?\d*|\.\d+)(rem|em|%)$/i;
+const FONT_SHORTHAND_VALUE =
+  /^(?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|\d{1,4})\s+)*(\d+\.?\d*|\.\d+)(rem|em|%)(?:\s*\/\s*(normal|(?:\d+\.?\d*|\.\d+)(?:rem|em|%)?))?\s+([a-zA-Z_-][\w\s,-]*)$/i;
 
-function extractFontSizeToken(value) {
-  const unquoted = value.replace(/"[^"]*"|'[^']*'/g, "").trim();
-  if (unquoted === "inherit") return { unit: "inherit", amount: 1 };
-  const match = /(?:^|\s)(\d+\.?\d*|\.\d+)(rem|em|%)(?:\/[^\s]+)?(?:\s|$)/i.exec(unquoted);
-  assert(match, "unsupported font-size declaration in site validator: " + value);
-  return { amount: Number(match[1]), unit: match[2].toLowerCase() };
+function resolveRootTokens(blocks) {
+  const tokens = new Map();
+  for (const { prelude, declarations } of blocks) {
+    for (const { property, value } of declarations) {
+      if (!property.startsWith("--")) continue;
+      assert.equal(prelude, ":root", property + " is set outside :root");
+      tokens.set(property, value);
+    }
+  }
+  return (value) => {
+    let resolved = value;
+    for (let step = 0; step < CSS_VAR_EXPANSION_MAX; step += 1) {
+      let replaced = false;
+      resolved = resolved.replace(/var\(\s*(--[\w-]+)\s*\)/g, (_, token) => {
+        assert(tokens.has(token), "undefined CSS variable: " + token);
+        replaced = true;
+        return tokens.get(token);
+      });
+      if (!replaced) return resolved;
+    }
+    assert.fail("CSS variable expansion exceeded limit for: " + value);
+  };
 }
 
-function computedFontSize(read, element, rootSize, cache) {
-  if (!element) return rootSize;
-  if (cache.has(element)) return cache.get(element);
-  const parentSize = element.tagName === "HTML"
-    ? rootSize
-    : computedFontSize(read, element.parentElement, rootSize, cache);
-  const raw = read(element, ["font", "font-size"]);
-  let size = parentSize;
-  if (raw !== null) {
-    const token = extractFontSizeToken(raw);
-    if (token.unit === "rem") size = token.amount * rootSize;
-    else if (token.unit === "em") size = token.amount * parentSize;
-    else if (token.unit === "%") size = (token.amount / 100) * parentSize;
+function parseFontSizeDeclaration(property, rawValue) {
+  assert(property === "font" || property === "font-size",
+    "unexpected font property in site validator: " + property);
+  assert(typeof rawValue === "string", "expected string value for " + property);
+  const trimmed = rawValue.trim();
+  assert(!/!\s*important\b/i.test(trimmed),
+    "styles.css must not lock " + property + " with !important: " + rawValue);
+  if (trimmed.toLowerCase() === "inherit") return Object.freeze({ unit: "inherit" });
+  if (property === "font-size") {
+    const match = FONT_SIZE_VALUE.exec(trimmed);
+    assert(match, "unsupported font-size declaration in site validator: " + rawValue);
+    const amount = Number(match[1]);
+    assert(Number.isFinite(amount), "non-finite font-size amount: " + rawValue);
+    assert(amount > 0, "non-positive font-size amount: " + rawValue);
+    return Object.freeze({ unit: match[2].toLowerCase(), amount });
   }
-  assert(Number.isFinite(size) && size > 0, "invalid computed font-size on " + element.tagName + ": " + size);
-  cache.set(element, size);
-  return size;
+  const normalized = trimmed.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "Q");
+  const match = FONT_SHORTHAND_VALUE.exec(normalized);
+  assert(match, "unsupported font declaration in site validator: " + rawValue);
+  const amount = Number(match[1]);
+  assert(Number.isFinite(amount), "non-finite font shorthand size: " + rawValue);
+  assert(amount > 0, "non-positive font shorthand size: " + rawValue);
+  if (match[3] !== undefined && match[3].toLowerCase() !== "normal") {
+    const lineHeight = Number.parseFloat(match[3]);
+    assert(Number.isFinite(lineHeight), "non-finite font shorthand line-height: " + rawValue);
+    assert(lineHeight > 0, "non-positive font shorthand line-height: " + rawValue);
+  }
+  return Object.freeze({ unit: match[2].toLowerCase(), amount });
+}
+
+function applyFontSizeToken(token, parentSizePx, rootComputedSizePx) {
+  assert(Number.isFinite(parentSizePx), "non-finite parent font-size");
+  assert(parentSizePx > 0, "non-positive parent font-size");
+  assert(Number.isFinite(rootComputedSizePx), "non-finite root font-size");
+  assert(rootComputedSizePx > 0, "non-positive root font-size");
+  if (token.unit === "inherit") return parentSizePx;
+  if (token.unit === "rem") return token.amount * rootComputedSizePx;
+  if (token.unit === "em") return token.amount * parentSizePx;
+  if (token.unit === "%") return (token.amount / 100) * parentSizePx;
+  assert.fail("unexpected font-size unit: " + token.unit);
+}
+
+function computedFontSize(read, rootElement, element, browserRootSizePx, cache) {
+  assert(rootElement && rootElement.tagName === "HTML", "expected HTML root element");
+  assert(element, "expected target element for computed font-size");
+  assert(Number.isFinite(browserRootSizePx), "non-finite browser root font-size");
+  assert(browserRootSizePx > 0, "non-positive browser root font-size");
+  if (!cache.has(rootElement)) {
+    const rootDeclaration = read.declaration(rootElement, ["font", "font-size"]);
+    const rootSizePx = rootDeclaration === null
+      ? browserRootSizePx
+      : applyFontSizeToken(
+        parseFontSizeDeclaration(rootDeclaration.property, rootDeclaration.value),
+        browserRootSizePx,
+        browserRootSizePx
+      );
+    assert(Number.isFinite(rootSizePx), "non-finite root computed font-size");
+    assert(rootSizePx > 0, "non-positive root computed font-size");
+    cache.set(rootElement, rootSizePx);
+  }
+  if (cache.has(element)) return cache.get(element);
+  const rootComputedSizePx = cache.get(rootElement);
+  const chain = [];
+  for (let node = element; node && !cache.has(node); node = node.parentElement) {
+    assert(chain.length < DOM_DEPTH_MAX, "DOM depth exceeded limit for font-size calculation");
+    chain.push(node);
+  }
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const node = chain[index];
+    assert(node.parentElement && cache.has(node.parentElement),
+      "disconnected element in font-size calculation: " + node.tagName);
+    const parentSizePx = cache.get(node.parentElement);
+    const declaration = read.declaration(node, ["font", "font-size"]);
+    const sizePx = declaration === null
+      ? parentSizePx
+      : applyFontSizeToken(
+        parseFontSizeDeclaration(declaration.property, declaration.value),
+        parentSizePx,
+        rootComputedSizePx
+      );
+    assert(Number.isFinite(sizePx), "non-finite computed font-size on " + node.tagName);
+    assert(sizePx > 0, "non-positive computed font-size on " + node.tagName);
+    cache.set(node, sizePx);
+  }
+  return cache.get(element);
 }
 
 function validateTextResize(blocks, document, elements) {
+  const resolveToken = resolveRootTokens(blocks);
   for (const { prelude, declarations } of blocks) {
     if (prelude === "@font-face") continue;
     for (const { property, value } of declarations) {
       if (property === "font" || property === "font-size") {
-        assert(!DISALLOWED_FONT_UNITS.test(value),
-          "styles.css must not use px or viewport units in " + property + " for " + prelude + ": " + value);
+        parseFontSizeDeclaration(property, resolveToken(value));
       }
     }
   }
   const body = document.body;
+  const root = document.documentElement;
+  assert(body, "missing document body for text resize check");
+  assert(root, "missing document root for text resize check");
   const readable = elements.filter((element) => element.ownText.trim() && !isHiddenFromReaders(element) &&
     hasAncestor(element, body) && element.tagName !== "SCRIPT");
   assert(readable.length > 0, "expected readable text elements for text resize check");
-  const root = document.documentElement;
+  const rootResizeViewports = [...ALL_VIEWPORTS, ...RESIZE_VIEWPORTS.filter((candidate) =>
+    !ALL_VIEWPORTS.some((existing) => existing.width === candidate.width && existing.height === candidate.height))];
+  const rootScaledPx = ROOT_FONT_SIZE_PX_DEFAULT * TEXT_RESIZE_SCALE_MIN;
   try {
+    for (const viewport of rootResizeViewports) {
+      const baseRead = createCascade(blocks, viewport, "");
+      for (const live of [false, true]) {
+        root.classList.toggle("live", live);
+        const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
+        const baseCache = new Map();
+        const root200Cache = new Map();
+        for (const element of readable) {
+          const baseSizePx = computedFontSize(baseRead, root, element, ROOT_FONT_SIZE_PX_DEFAULT, baseCache);
+          const root200SizePx = computedFontSize(baseRead, root, element, rootScaledPx, root200Cache);
+          const rootRatio = root200SizePx / baseSizePx;
+          const label = element.tagName + " \"" + element.ownText.trim().slice(0, 40) + "\" at " + mode;
+          assert(rootRatio >= TEXT_RESIZE_SCALE_MIN - TEXT_RESIZE_RATIO_EPSILON,
+            "200% root font-size scaling " + rootRatio.toFixed(2) + "x is below 2.00x for " + label);
+        }
+      }
+    }
     for (const viewport of RESIZE_VIEWPORTS) {
-      const zoomedViewport = { width: viewport.width / 2, height: viewport.height / 2 };
+      assert.equal(viewport.width % TEXT_RESIZE_SCALE_MIN, 0,
+        "resize viewport width must divide evenly by scale: " + viewport.width);
+      assert.equal(viewport.height % TEXT_RESIZE_SCALE_MIN, 0,
+        "resize viewport height must divide evenly by scale: " + viewport.height);
+      const zoomedViewport = {
+        width: viewport.width / TEXT_RESIZE_SCALE_MIN,
+        height: viewport.height / TEXT_RESIZE_SCALE_MIN
+      };
       const baseRead = createCascade(blocks, viewport, "");
       const zoomedRead = createCascade(blocks, zoomedViewport, "");
       for (const live of [false, true]) {
@@ -1007,18 +1132,13 @@ function validateTextResize(blocks, document, elements) {
         const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
         const baseCache = new Map();
         const zoomedCache = new Map();
-        const root200Cache = new Map();
         for (const element of readable) {
-          const baseSize = computedFontSize(baseRead, element, 16, baseCache);
-          const zoomedSize = computedFontSize(zoomedRead, element, 16, zoomedCache);
-          const root200Size = computedFontSize(baseRead, element, 32, root200Cache);
-          const zoomRatio = (zoomedSize * 2) / baseSize;
-          const rootRatio = root200Size / baseSize;
+          const baseSizePx = computedFontSize(baseRead, root, element, ROOT_FONT_SIZE_PX_DEFAULT, baseCache);
+          const zoomedSizePx = computedFontSize(zoomedRead, root, element, ROOT_FONT_SIZE_PX_DEFAULT, zoomedCache);
+          const zoomRatio = (zoomedSizePx * TEXT_RESIZE_SCALE_MIN) / baseSizePx;
           const label = element.tagName + " \"" + element.ownText.trim().slice(0, 40) + "\" at " + mode;
-          assert(zoomRatio >= 2 - 1e-9,
+          assert(zoomRatio >= TEXT_RESIZE_SCALE_MIN - TEXT_RESIZE_RATIO_EPSILON,
             "200% zoom scaling " + zoomRatio.toFixed(2) + "x is below 2.00x for " + label);
-          assert(rootRatio >= 2 - 1e-9,
-            "200% root font-size scaling " + rootRatio.toFixed(2) + "x is below 2.00x for " + label);
         }
       }
     }
