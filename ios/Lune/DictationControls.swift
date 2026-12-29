@@ -70,7 +70,7 @@ struct DictationStatus: View {
     }
 }
 
-private struct DictationNoticeRow: View {
+struct DictationNoticeRow: View {
     @Environment(\.openURL) private var openURL
     let notice: DictationNotice
     let dismiss: () -> Void
@@ -86,12 +86,11 @@ private struct DictationNoticeRow: View {
                 if notice.opensSettings,
                     let settingsURL = URL(string: UIApplication.openSettingsURLString)
                 {
-                    Button("Open Settings") {
+                    TouchTargetButton("Open Settings") {
                         openURL(settingsURL)
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Palette.accent)
-                    .touchTarget()
                 }
                 Button(action: dismiss) {
                     Label("Dismiss notice", systemImage: "xmark")

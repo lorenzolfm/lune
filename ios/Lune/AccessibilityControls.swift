@@ -169,6 +169,65 @@ struct DecorativeSpinner: View {
     }
 }
 
+struct TouchTargetButton<Content: View>: View {
+    let role: ButtonRole?
+    let expandedAlignment: Alignment?
+    let action: () -> Void
+    let label: () -> Content
+
+    init(
+        role: ButtonRole? = nil,
+        expandedAlignment: Alignment? = nil,
+        action: @escaping () -> Void,
+        @ViewBuilder label: @escaping () -> Content
+    ) {
+        self.role = role
+        self.expandedAlignment = expandedAlignment
+        self.action = action
+        self.label = label
+    }
+
+    var body: some View {
+        Button(role: role, action: action) {
+            if let expandedAlignment {
+                label()
+                    .frame(maxWidth: .infinity, alignment: expandedAlignment)
+                    .touchTarget()
+            } else {
+                label()
+                    .touchTarget()
+            }
+        }
+    }
+}
+
+extension TouchTargetButton where Content == Text {
+    init(
+        _ titleKey: LocalizedStringKey,
+        role: ButtonRole? = nil,
+        expandedAlignment: Alignment? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.init(role: role, expandedAlignment: expandedAlignment, action: action) {
+            Text(titleKey)
+        }
+    }
+}
+
+extension TouchTargetButton where Content == Label<Text, Image> {
+    init(
+        _ titleKey: LocalizedStringKey,
+        systemImage: String,
+        role: ButtonRole? = nil,
+        expandedAlignment: Alignment? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.init(role: role, expandedAlignment: expandedAlignment, action: action) {
+            Label(titleKey, systemImage: systemImage)
+        }
+    }
+}
+
 struct AdaptiveLineLimit: ViewModifier {
     let standard: Int
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
