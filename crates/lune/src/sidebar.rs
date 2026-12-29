@@ -10467,7 +10467,7 @@ impl SidebarState {
                     }
                     Asked::Nothing
                 }
-                (_, Menu::Interactive(_)) => self.interactive_menu_key(key, now.system),
+                (_, Menu::Interactive(_)) => self.interactive_menu_key(key, now.system, shortcuts),
             },
             Mode::Search(_) => match BareKey::parse(key) {
                 Some(bare) => self.search_key(bare, now.system),
@@ -10544,8 +10544,12 @@ impl SidebarState {
         }
     }
 
-    fn interactive_menu_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
-        let shortcuts = self.single_key_shortcuts;
+    fn interactive_menu_key(
+        &mut self,
+        key: &KeyEvent,
+        wall: SystemTime,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Asked {
         if BareKey::shortcut(key, shortcuts)
             .is_some_and(|bare| bare.code() == KeyCode::Char(menu::ALL_KEYS))
             && self.modes.open_all_keys_from_sidebar_interactive()
@@ -12470,6 +12474,10 @@ impl SidebarState {
         }
         match choice {
             Choice::Key(key) => self.key_from(&key, now, Came::Typed, menu_state),
+            Choice::AllKeys => {
+                self.modes.open_all_keys_from_sidebar_interactive();
+                Asked::Nothing
+            }
             Choice::Skill(name) => self.pick(&name, now.system),
             Choice::Flow(worktree) => {
                 let lit = self.modes.open_mut().is_some_and(|open| match open {
@@ -24294,19 +24302,38 @@ mod tests {
 
     #[test]
     fn a_list_of_keys_short_of_room_ends_in_the_key_that_lists_them_all() {
-        let mut sidebar = two_sessions();
-        sidebar.focus(Keys::Sidebar, test_wall());
         let now = moment(160_000);
         let area = Rect::new(0, 0, 32, 10);
+        for (mode, expected_line) in [
+            (SingleKeyShortcuts::Enabled, " ?  All keys"),
+            (SingleKeyShortcuts::Alt, " Alt ?  All keys"),
+            (SingleKeyShortcuts::Disabled, " off  All keys"),
+        ] {
+            let mut sidebar = two_sessions();
+            sidebar.focus(Keys::Sidebar, test_wall());
+            sidebar.set_single_key_shortcuts(mode);
+            sidebar.key(&char(' '), now);
+            let lines = screen(&mut sidebar, true, 32, 10);
+            assert_eq!(lines[8], expected_line, "{mode:?}: {lines:#?}");
+            let mut buffer = Buffer::empty(area);
+            let at = sidebar
+                .draw_rows(&mut buffer, area, now.system)
+                .at(Position::new(4, 8));
+            assert_eq!(at, Some(Hit::Menu(MenuId::of(1), Choice::AllKeys)));
+            assert_eq!(
+                sidebar.chose(MenuId::of(1), Choice::AllKeys, now),
+                Asked::Nothing
+            );
+            assert!(sidebar.open().is_none());
+            assert!(matches!(
+                sidebar.modes.mode(),
+                Mode::Pending(Pending::AllKeys(_))
+            ));
+        }
+
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.key(&char(' '), now);
-        let all = Some(on_menu(KeyCode::Char('?')));
-        let lines = screen(&mut sidebar, true, 32, 10);
-        assert_eq!(lines[8], " ?  All keys", "{lines:#?}");
-        let mut buffer = Buffer::empty(area);
-        let at = sidebar
-            .draw_rows(&mut buffer, area, now.system)
-            .at(Position::new(4, 8));
-        assert_eq!(at, all);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
         assert!(sidebar.open().is_none());
         assert!(matches!(

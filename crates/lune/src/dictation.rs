@@ -121,6 +121,16 @@ enum Stage {
     Wrong(String),
 }
 
+impl Stage {
+    const fn dismiss(&self) -> Option<menu::OverlayDismiss> {
+        match self {
+            Self::Fetching(_) => Some(menu::OverlayDismiss::ExceptEsc),
+            Self::Fetched | Self::Wrong(_) => Some(menu::OverlayDismiss::OtherKeys),
+            Self::Confirm(_) | Self::Hearing(_) | Self::Naming { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stopping {
     Writes,
@@ -231,8 +241,8 @@ impl Dictation {
     pub fn key(&mut self, key: &KeyEvent, now: Instant, shortcuts: SingleKeyShortcuts) -> Keyed {
         let pressed = key.kind == KeyEventKind::Press;
         let chord = (key.code, key.modifiers);
-        let closes = chord == (KeyCode::Esc, KeyModifiers::NONE)
-            || chord == (KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let closes = menu::closes(key);
+        let dismiss = self.stage.dismiss();
         let hearing = match &mut self.stage {
             Stage::Hearing(hearing) => hearing,
             Stage::Naming { .. } => {
@@ -254,24 +264,27 @@ impl Dictation {
                 };
             }
             Stage::Fetching(_) => {
+                let dismiss = dismiss.expect("fetching stage defines overlay dismiss policy");
                 return if !pressed {
                     Keyed::Nothing
                 } else if closes {
                     Keyed::CancelFetch
                 } else if chord == KEY {
                     Keyed::Dictate
-                } else if menu::overlay_dismisses(key, shortcuts, false) {
+                } else if dismiss.dismisses(key, shortcuts) {
                     Keyed::Close
                 } else {
                     Keyed::Nothing
                 };
             }
             Stage::Fetched | Stage::Wrong(_) => {
+                let dismiss =
+                    dismiss.expect("fetched and wrong stages define overlay dismiss policy");
                 return if !pressed {
                     Keyed::Nothing
                 } else if chord == KEY {
                     Keyed::Dictate
-                } else if menu::overlay_dismisses(key, shortcuts, true) {
+                } else if dismiss.dismisses(key, shortcuts) {
                     Keyed::Close
                 } else {
                     Keyed::Nothing
@@ -398,20 +411,38 @@ impl Dictation {
         let Some((inner, room)) = brief::room(over) else {
             return (cadence, None);
         };
+        let dismiss = self.stage.dismiss();
         let ((mut lines, keys, right), spinner) = match &self.stage {
             Stage::Confirm(_) => (confirm(inner), None),
-            Stage::Fetching(got) => (fetching(*got, inner, shortcuts), None),
+            Stage::Fetching(got) => (
+                fetching(
+                    *got,
+                    inner,
+                    shortcuts,
+                    dismiss.expect("fetching stage defines overlay dismiss policy"),
+                ),
+                None,
+            ),
             Stage::Fetched => {
                 let said = "The speech model is in. Hold Alt r and talk, or tap it to talk \
                     with your hands free.";
                 let lines = menu::wrap(said, inner, Style::new());
+                let dismiss = dismiss.expect("fetched stage defines overlay dismiss policy");
                 let keys = vec![
                     (Hint::Alt('r'), "Dictate"),
-                    (menu::dismiss_hint(shortcuts, true, true), "Close"),
+                    (dismiss.hint(shortcuts), "Close"),
                 ];
                 ((lines, keys, String::new()), None)
             }
-            Stage::Wrong(why) => (wrong(why, inner, shortcuts), None),
+            Stage::Wrong(why) => (
+                wrong(
+                    why,
+                    inner,
+                    shortcuts,
+                    dismiss.expect("wrong stage defines overlay dismiss policy"),
+                ),
+                None,
+            ),
             Stage::Hearing(hearing) => hearing.lines(inner, now),
             Stage::Naming { said, .. } => {
                 let mut lines = menu::wrap(said.trim(), inner, Style::new());
@@ -566,7 +597,12 @@ fn confirm(inner: usize) -> Shown {
     )
 }
 
-fn fetching(got: u64, inner: usize, shortcuts: SingleKeyShortcuts) -> Shown {
+fn fetching(
+    got: u64,
+    inner: usize,
+    shortcuts: SingleKeyShortcuts,
+    dismiss: menu::OverlayDismiss,
+) -> Shown {
     let said = format!(
         "lune fetches its speech model, once: {} of {} MB, from Hugging Face. It goes on \
          with this box closed. Dictate once it is in.",
@@ -579,21 +615,23 @@ fn fetching(got: u64, inner: usize, shortcuts: SingleKeyShortcuts) -> Shown {
     let percent = got.saturating_mul(100) / speech::BYTES.max(1);
     (
         lines,
-        vec![
-            (Hint::Esc, "Cancel"),
-            (menu::dismiss_hint(shortcuts, true, false), "Close"),
-        ],
+        vec![(Hint::Esc, "Cancel"), (dismiss.hint(shortcuts), "Close")],
         format!("{percent}%"),
     )
 }
 
-fn wrong(why: &str, inner: usize, shortcuts: SingleKeyShortcuts) -> Shown {
+fn wrong(
+    why: &str,
+    inner: usize,
+    shortcuts: SingleKeyShortcuts,
+    dismiss: menu::OverlayDismiss,
+) -> Shown {
     let lines = brief::paragraphs(why, inner, Style::new().fg(sidebar::ERROR));
     (
         lines,
         vec![
             (Hint::Alt('r'), "Try again"),
-            (menu::dismiss_hint(shortcuts, true, true), "Close"),
+            (dismiss.hint(shortcuts), "Close"),
         ],
         String::new(),
     )
@@ -1315,6 +1353,7 @@ mod tests {
         let enter = pressed(KeyCode::Enter, KeyModifiers::NONE);
         let space = pressed(KeyCode::Char(' '), KeyModifiers::NONE);
         let esc = pressed(KeyCode::Esc, KeyModifiers::NONE);
+        let shift_esc = pressed(KeyCode::Esc, KeyModifiers::SHIFT);
         let ctrl_c = pressed(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
         for mode in [SingleKeyShortcuts::Alt, SingleKeyShortcuts::Disabled] {
@@ -1330,6 +1369,7 @@ mod tests {
                 }
             );
             assert_eq!(fetching.key(&esc, at, mode), Keyed::CancelFetch);
+            assert_eq!(fetching.key(&shift_esc, at, mode), Keyed::CancelFetch);
             assert_eq!(fetching.key(&ctrl_c, at, mode), Keyed::CancelFetch);
             assert_eq!(fetching.key(&enter, at, mode), Keyed::Close);
             assert_eq!(fetching.key(&space, at, mode), Keyed::Close);

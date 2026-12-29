@@ -1846,11 +1846,13 @@ impl SuggestedCommandPicker {
     }
 
     fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> SuggestedCommandOutcome {
+        let len = self.len();
+        assert!(len >= 2);
+        assert!(self.cursor < len);
         if key.kind == KeyEventKind::Release {
             return SuggestedCommandOutcome::Continue;
         }
-        let len = self.len();
-        match menu::PaneKey::of(key, shortcuts) {
+        let outcome = match menu::PaneKey::of(key, shortcuts) {
             menu::PaneKey::Bare(KeyCode::Esc) | menu::PaneKey::Shortcut('q') => {
                 SuggestedCommandOutcome::Cancel
             }
@@ -1876,7 +1878,9 @@ impl SuggestedCommandPicker {
                 SuggestedCommandOutcome::Copy(self.selected().clone())
             }
             _ => SuggestedCommandOutcome::Continue,
-        }
+        };
+        assert!(self.cursor < len);
+        outcome
     }
 
     fn draw(
@@ -1891,12 +1895,19 @@ impl SuggestedCommandPicker {
         if inner < 10 || room < 5 {
             return None;
         }
-        let mut hints = vec![(menu::Hint::Enter, "Copy")];
-        if let Some(copy) = menu::pane_hint('y', shortcuts) {
-            hints.push((copy, "Copy"));
-        }
-        hints.push((menu::Hint::Esc, "Cancel"));
-        let footer = [Line::default(), menu::keys_line(inner, &hints)];
+        let hints_with_copy;
+        let hints: &[(menu::Hint, &str)] = match menu::pane_hint('y', shortcuts) {
+            Some(copy) => {
+                hints_with_copy = [
+                    (menu::Hint::Enter, "Copy"),
+                    (copy, "Copy"),
+                    (menu::Hint::Esc, "Cancel"),
+                ];
+                &hints_with_copy
+            }
+            None => &[(menu::Hint::Enter, "Copy"), (menu::Hint::Esc, "Cancel")],
+        };
+        let footer = [Line::default(), menu::keys_line(inner, hints)];
         assert!(footer.len() < room);
         let body_room = room - footer.len();
         let count = self.len();

@@ -993,48 +993,64 @@ pub(crate) fn pane_hint(plain: char, mode: SingleKeyShortcuts) -> Option<Hint> {
     }
 }
 
-pub(crate) fn overlay_dismisses(
-    key: &KeyEvent,
-    mode: SingleKeyShortcuts,
-    esc_closes: bool,
-) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayEsc {
+    Closes,
+    Reserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayDismiss {
+    AnyKey,
+    OtherKeys,
+    ExceptEsc,
+}
+
+impl OverlayDismiss {
+    pub(crate) const fn esc(self) -> OverlayEsc {
+        match self {
+            Self::AnyKey | Self::OtherKeys => OverlayEsc::Closes,
+            Self::ExceptEsc => OverlayEsc::Reserved,
+        }
+    }
+
+    pub(crate) fn dismisses(self, key: &KeyEvent, mode: SingleKeyShortcuts) -> bool {
+        overlay_dismisses(key, mode, self.esc())
+    }
+
+    pub(crate) const fn hint(self, mode: SingleKeyShortcuts) -> Hint {
+        match mode {
+            SingleKeyShortcuts::Enabled => match self {
+                Self::AnyKey => Hint::AnyKey,
+                Self::OtherKeys | Self::ExceptEsc => Hint::AnyOtherKey,
+            },
+            SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled => match self.esc() {
+                OverlayEsc::Closes => Hint::Esc,
+                OverlayEsc::Reserved => Hint::Enter,
+            },
+        }
+    }
+}
+
+pub(crate) fn overlay_dismisses(key: &KeyEvent, mode: SingleKeyShortcuts, esc: OverlayEsc) -> bool {
     if key.kind != KeyEventKind::Press || matches!(key.code, KeyCode::Modifier(_)) {
         return false;
     }
     if closes(key) {
-        return esc_closes;
+        return esc == OverlayEsc::Closes;
     }
     match mode {
         SingleKeyShortcuts::Enabled => true,
-        SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled => {
+        SingleKeyShortcuts::Alt => {
             matches!(
                 (key.code, key.modifiers),
                 (KeyCode::Enter | KeyCode::Char(' '), KeyModifiers::NONE)
             ) || matches!(PaneKey::of(key, mode), PaneKey::Shortcut('q'))
         }
-    }
-}
-
-pub(crate) fn dismiss_hint(
-    mode: SingleKeyShortcuts,
-    has_other_actions: bool,
-    esc_closes: bool,
-) -> Hint {
-    match mode {
-        SingleKeyShortcuts::Enabled => {
-            if has_other_actions {
-                Hint::AnyOtherKey
-            } else {
-                Hint::AnyKey
-            }
-        }
-        SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled => {
-            if esc_closes {
-                Hint::Esc
-            } else {
-                Hint::Enter
-            }
-        }
+        SingleKeyShortcuts::Disabled => matches!(
+            (key.code, key.modifiers),
+            (KeyCode::Enter | KeyCode::Char(' '), KeyModifiers::NONE)
+        ),
     }
 }
 
@@ -5012,6 +5028,7 @@ pub enum Briefed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Key(KeyEvent),
+    AllKeys,
     Skill(Name),
     Flow(WorktreeId),
     FlowHarness(FlowHarness),
@@ -6892,7 +6909,7 @@ impl InteractiveMenu {
         shortcuts: SingleKeyShortcuts,
     ) -> MenuLines {
         render_lines(
-            self.lists(),
+            self.lists().then_some(shortcuts),
             width,
             room,
             self.shown(width, room.saturating_sub(2), frame, shortcuts),
@@ -7368,7 +7385,7 @@ impl WaitingMenu {
     #[must_use]
     pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         render_lines(
-            false,
+            None,
             width,
             room,
             self.shown(width, room.saturating_sub(2), frame),
@@ -7824,7 +7841,7 @@ impl MakingMenu {
         let (footer, keys) = keyed(width, &[(Hint::Esc, "Close")]);
         let spinner = (!body.is_empty()).then_some(0);
         render_lines(
-            false,
+            None,
             width,
             room,
             Shown {
@@ -8069,14 +8086,23 @@ impl PullingMenu {
     }
 }
 
-fn render_lines(lists: bool, width: usize, room: usize, mut shown: Shown) -> MenuLines {
+fn render_lines(
+    all_keys: Option<SingleKeyShortcuts>,
+    width: usize,
+    room: usize,
+    mut shown: Shown,
+) -> MenuLines {
     let body = room.saturating_sub(2);
-    if lists && shown.body.len() > body && body > 0 {
+    if let Some(shortcuts) = all_keys
+        && shown.body.len() > body
+        && body > 0
+    {
         shown.body.truncate(body - 1);
         shown.spots = shown.spots.first(body - 1);
-        let all = Choice::Key(KeyEvent::from(KeyCode::Char(ALL_KEYS)));
-        shown.spots.add(body - 1, 0..width, all);
-        shown.body.push(all_keys_line(width.saturating_sub(1)));
+        shown.spots.add(body - 1, 0..width, Choice::AllKeys);
+        shown
+            .body
+            .push(all_keys_line(width.saturating_sub(1), shortcuts));
     }
     shown.lines(width, room)
 }
@@ -8683,13 +8709,7 @@ fn fitted(
             0..width,
             KeyEvent::from(KeyCode::Char(ALL_KEYS)),
         );
-        let help = single_key_label(Label::char(ALL_KEYS), mode);
-        lines.push(keys_line_of(
-            &help,
-            help.width(),
-            ALL_KEYS_DOES,
-            width.saturating_sub(1),
-        ));
+        lines.push(all_keys_line(width.saturating_sub(1), mode));
     }
     (lines, spots)
 }
@@ -9216,8 +9236,9 @@ fn muted_keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Li
     keys_line_styled(keys, column, does, inner, muted, muted)
 }
 
-fn all_keys_line(inner: usize) -> Line<'static> {
-    keys_line_of(&ALL_KEYS.to_string(), 1, ALL_KEYS_DOES, inner)
+fn all_keys_line(inner: usize, mode: SingleKeyShortcuts) -> Line<'static> {
+    let help = single_key_label(Label::char(ALL_KEYS), mode);
+    keys_line_of(&help, help.width(), ALL_KEYS_DOES, inner)
 }
 
 pub(crate) fn agent_line(agent: Picked, inner: usize) -> Line<'static> {
@@ -16352,6 +16373,7 @@ mod tests {
         const NONE: KeyModifiers = KeyModifiers::NONE;
         const ALT: KeyModifiers = KeyModifiers::ALT;
         const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+        const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
         let press = |code, modifiers| KeyEvent::new(code, modifiers);
         let release = KeyEvent::new_with_kind(KeyCode::Enter, NONE, KeyEventKind::Release);
@@ -16362,88 +16384,60 @@ mod tests {
         );
 
         for mode in [Enabled, Alt, Disabled] {
-            for esc_closes in [true, false] {
-                assert!(!overlay_dismisses(&release, mode, esc_closes));
-                assert!(!overlay_dismisses(&repeat, mode, esc_closes));
-                assert!(!overlay_dismisses(&modifier_only, mode, esc_closes));
+            for esc in [OverlayEsc::Closes, OverlayEsc::Reserved] {
+                let esc_closes = esc == OverlayEsc::Closes;
+                assert!(!overlay_dismisses(&release, mode, esc));
+                assert!(!overlay_dismisses(&repeat, mode, esc));
+                assert!(!overlay_dismisses(&modifier_only, mode, esc));
                 assert_eq!(
-                    overlay_dismisses(&press(KeyCode::Esc, NONE), mode, esc_closes),
+                    overlay_dismisses(&press(KeyCode::Esc, NONE), mode, esc),
                     esc_closes,
-                    "Esc in {mode:?} esc_closes={esc_closes}"
+                    "Esc in {mode:?} esc={esc:?}"
                 );
                 assert_eq!(
-                    overlay_dismisses(&press(KeyCode::Char('c'), CONTROL), mode, esc_closes),
+                    overlay_dismisses(&press(KeyCode::Esc, SHIFT), mode, esc),
                     esc_closes,
-                    "Ctrl+c in {mode:?} esc_closes={esc_closes}"
+                    "Shift+Esc in {mode:?} esc={esc:?}"
+                );
+                assert_eq!(
+                    overlay_dismisses(&press(KeyCode::Char('c'), CONTROL), mode, esc),
+                    esc_closes,
+                    "Ctrl+c in {mode:?} esc={esc:?}"
                 );
                 assert!(
-                    overlay_dismisses(&press(KeyCode::Enter, NONE), mode, esc_closes),
-                    "Enter in {mode:?} esc_closes={esc_closes}"
+                    overlay_dismisses(&press(KeyCode::Enter, NONE), mode, esc),
+                    "Enter in {mode:?} esc={esc:?}"
                 );
                 assert!(
-                    overlay_dismisses(&press(KeyCode::Char(' '), NONE), mode, esc_closes),
-                    "Space in {mode:?} esc_closes={esc_closes}"
+                    overlay_dismisses(&press(KeyCode::Char(' '), NONE), mode, esc),
+                    "Space in {mode:?} esc={esc:?}"
                 );
             }
         }
 
-        for esc_closes in [true, false] {
-            assert!(overlay_dismisses(
-                &press(KeyCode::Char('j'), NONE),
-                Enabled,
-                esc_closes
-            ));
-            assert!(overlay_dismisses(
-                &press(KeyCode::Char('q'), NONE),
-                Enabled,
-                esc_closes
-            ));
-            assert!(!overlay_dismisses(
-                &press(KeyCode::Char('j'), NONE),
-                Alt,
-                esc_closes
-            ));
-            assert!(!overlay_dismisses(
-                &press(KeyCode::Char('q'), NONE),
-                Alt,
-                esc_closes
-            ));
-            assert!(overlay_dismisses(
-                &press(KeyCode::Char('q'), ALT),
-                Alt,
-                esc_closes
-            ));
-            assert!(!overlay_dismisses(
-                &press(KeyCode::Char('j'), ALT),
-                Alt,
-                esc_closes
-            ));
-            assert!(!overlay_dismisses(
-                &press(KeyCode::Char('j'), NONE),
-                Disabled,
-                esc_closes
-            ));
-            assert!(!overlay_dismisses(
-                &press(KeyCode::Char('q'), NONE),
-                Disabled,
-                esc_closes
-            ));
-            assert!(!overlay_dismisses(
-                &press(KeyCode::Char('q'), ALT),
-                Disabled,
-                esc_closes
-            ));
+        for dismiss in [
+            OverlayDismiss::AnyKey,
+            OverlayDismiss::OtherKeys,
+            OverlayDismiss::ExceptEsc,
+        ] {
+            assert!(dismiss.dismisses(&press(KeyCode::Char('j'), NONE), Enabled));
+            assert!(dismiss.dismisses(&press(KeyCode::Char('q'), NONE), Enabled));
+            assert!(!dismiss.dismisses(&press(KeyCode::Char('j'), NONE), Alt));
+            assert!(!dismiss.dismisses(&press(KeyCode::Char('q'), NONE), Alt));
+            assert!(dismiss.dismisses(&press(KeyCode::Char('q'), ALT), Alt));
+            assert!(!dismiss.dismisses(&press(KeyCode::Char('j'), ALT), Alt));
+            assert!(!dismiss.dismisses(&press(KeyCode::Char('j'), NONE), Disabled));
+            assert!(!dismiss.dismisses(&press(KeyCode::Char('q'), NONE), Disabled));
+            assert!(!dismiss.dismisses(&press(KeyCode::Char('q'), ALT), Disabled));
         }
 
-        assert_eq!(dismiss_hint(Enabled, false, true), Hint::AnyKey);
-        assert_eq!(dismiss_hint(Enabled, true, true), Hint::AnyOtherKey);
-        assert_eq!(dismiss_hint(Enabled, true, false), Hint::AnyOtherKey);
-        assert_eq!(dismiss_hint(Enabled, false, false), Hint::AnyKey);
+        assert_eq!(OverlayDismiss::AnyKey.hint(Enabled), Hint::AnyKey);
+        assert_eq!(OverlayDismiss::OtherKeys.hint(Enabled), Hint::AnyOtherKey);
+        assert_eq!(OverlayDismiss::ExceptEsc.hint(Enabled), Hint::AnyOtherKey);
         for mode in [Alt, Disabled] {
-            assert_eq!(dismiss_hint(mode, false, true), Hint::Esc);
-            assert_eq!(dismiss_hint(mode, true, true), Hint::Esc);
-            assert_eq!(dismiss_hint(mode, false, false), Hint::Enter);
-            assert_eq!(dismiss_hint(mode, true, false), Hint::Enter);
+            assert_eq!(OverlayDismiss::AnyKey.hint(mode), Hint::Esc);
+            assert_eq!(OverlayDismiss::OtherKeys.hint(mode), Hint::Esc);
+            assert_eq!(OverlayDismiss::ExceptEsc.hint(mode), Hint::Enter);
         }
     }
 

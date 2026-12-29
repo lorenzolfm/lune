@@ -789,7 +789,9 @@ impl Briefing {
     pub fn closes(&self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> bool {
         match self.stage {
             Stage::Asking { .. } => key.kind == KeyEventKind::Press && menu::closes(key),
-            Stage::Written { .. } => menu::overlay_dismisses(key, shortcuts, true),
+            Stage::Written { .. } => {
+                menu::overlay_dismisses(key, shortcuts, menu::OverlayEsc::Closes)
+            }
         }
     }
 
@@ -853,7 +855,12 @@ impl Briefing {
                 layout,
                 ..
             } => {
-                let closes = menu::dismiss_hint(shortcuts, offers, true);
+                let dismiss = if offers {
+                    menu::OverlayDismiss::OtherKeys
+                } else {
+                    menu::OverlayDismiss::AnyKey
+                };
+                let closes = dismiss.hint(shortcuts);
                 let keys: &[(Hint, &str)] = if offers {
                     &[read_key, (closes, "Close")]
                 } else {
