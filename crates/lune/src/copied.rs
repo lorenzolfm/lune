@@ -1,3 +1,4 @@
+use std::fmt;
 #[cfg(test)]
 use std::io;
 use std::num::NonZeroUsize;
@@ -17,11 +18,27 @@ const SHOWN_CHARS_MAX: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Excerpt(String);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Clip {
     Link(PageLink),
     Filed(Filed),
     Excerpt(Excerpt),
+    Secret { text: String, label: &'static str },
+}
+
+impl fmt::Debug for Clip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Link(link) => f.debug_tuple("Link").field(link).finish(),
+            Self::Filed(filed) => f.debug_tuple("Filed").field(filed).finish(),
+            Self::Excerpt(excerpt) => f.debug_tuple("Excerpt").field(excerpt).finish(),
+            Self::Secret { label, .. } => f
+                .debug_struct("Secret")
+                .field("text", &"<redacted>")
+                .field("label", label)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -33,6 +50,7 @@ pub struct Copies {
 pub enum Copied {
     Link(LinkLabel),
     Text(Text),
+    Secret(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +113,12 @@ impl Copies {
                 self.excerpt = Some(excerpt);
                 (bytes, text, Some(copied))
             }
+            Clip::Secret { text, label } => {
+                assert_ne!(text, "");
+                assert_ne!(label, "");
+                let bytes = Osc52(osc52(&text));
+                (bytes, text, Some(Copied::Secret(label)))
+            }
         }
     }
 
@@ -114,6 +138,12 @@ impl Copies {
                 let copied = Copied::text(&excerpt);
                 self.excerpt = Some(excerpt);
                 Ok(Some(copied))
+            }
+            Clip::Secret { text, label } => {
+                assert_ne!(text, "");
+                assert_ne!(label, "");
+                write(out, &text)?;
+                Ok(Some(Copied::Secret(label)))
             }
         }
     }
@@ -148,6 +178,7 @@ impl Copied {
         match self {
             Copied::Link(number) => format!("copied {number}"),
             Copied::Text(text) => text.said(room),
+            Copied::Secret(label) => format!("copied {label}"),
         }
     }
 }
@@ -271,6 +302,18 @@ mod tests {
         assert_eq!(text, "hello 日本語");
         assert!(osc.as_bytes().starts_with(b"\x1b]52;c;"));
         assert_eq!(note, Some(noted("hello 日本語")));
+        assert_eq!(copies.excerpt(), Some("hello 日本語"));
+
+        let secret = Clip::Secret {
+            text: "lune://pair?host=mac.tail1.ts.net&token=secret123".to_owned(),
+            label: "pairing link",
+        };
+        assert!(!format!("{secret:?}").contains("secret123"));
+        let (osc, text, note) = copies.prepare(secret);
+        assert_eq!(text, "lune://pair?host=mac.tail1.ts.net&token=secret123");
+        assert!(osc.as_bytes().starts_with(b"\x1b]52;c;"));
+        assert_eq!(note, Some(Copied::Secret("pairing link")));
+        assert_eq!(note.unwrap().said(80), "copied pairing link");
         assert_eq!(copies.excerpt(), Some("hello 日本語"));
     }
 

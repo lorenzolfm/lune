@@ -29,7 +29,6 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use luned::Destination;
-use luned::api::PairedDevice;
 use luned::files::{
     FILE_PREVIEW_BYTES_MAX, FileBody, ListedWorktreeFiles, ReadFileContent, WORKTREE_FILES_MAX,
 };
@@ -69,6 +68,7 @@ use crate::menu::{
     WaitingWants, WorktreeTarget,
 };
 use crate::moonlight;
+use crate::pairing::{DEVICES_MAX, DeviceId, DeviceRevokeState, ListedDevice};
 use crate::printed::Printed;
 use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
@@ -835,7 +835,7 @@ pub enum Picked {
     FocusMachine(Machine),
     ReconnectMachine(Machine),
     RevokeDevice {
-        id: String,
+        id: DeviceId,
         label: String,
     },
 }
@@ -895,7 +895,7 @@ pub enum Heard {
     },
     Devices {
         ask: u64,
-        found: Result<Vec<PairedDevice>, String>,
+        found: Result<Vec<ListedDevice>, String>,
     },
 }
 
@@ -1320,7 +1320,7 @@ impl FileKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceKey {
-    pub id: String,
+    pub id: DeviceId,
     pub label: String,
 }
 
@@ -2729,7 +2729,7 @@ enum DevicesLookup {
     Asking {
         number: u64,
     },
-    Listed(Vec<PairedDevice>),
+    Listed(Vec<ListedDevice>),
     Failed(String),
 }
 
@@ -2884,6 +2884,7 @@ pub struct Picker {
     files_asks_sent: u64,
     devices_lookup: DevicesLookup,
     devices_asks_sent: u64,
+    revoking_devices: HashSet<DeviceId>,
     worktrees: Rows,
     agents: Rows,
     projects: Rows<ProjectKey>,
@@ -3006,6 +3007,7 @@ impl Picker {
             files_asks_sent: 0,
             devices_lookup: DevicesLookup::Idle,
             devices_asks_sent: 0,
+            revoking_devices: HashSet::new(),
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
@@ -3372,7 +3374,27 @@ impl Picker {
         ) {
             return;
         }
-        self.devices_asks_sent += 1;
+        match self.devices_lookup {
+            DevicesLookup::Asking { .. } | DevicesLookup::Listed(_) => return,
+            DevicesLookup::Idle | DevicesLookup::Failed(_) => {}
+        }
+        self.force_ask_devices();
+    }
+
+    fn force_ask_devices(&mut self) {
+        if !matches!(
+            self.mode,
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            }
+        ) {
+            return;
+        }
+        self.devices_asks_sent = self
+            .devices_asks_sent
+            .checked_add(1)
+            .expect("devices ask counter never overflows u64");
         let ask = self.devices_asks_sent;
         self.devices_lookup = DevicesLookup::Asking { number: ask };
         self.dirty.mark_devices(true);
@@ -3380,17 +3402,20 @@ impl Picker {
     }
 
     fn retry_devices(&mut self) {
-        self.ask_devices();
+        self.force_ask_devices();
         self.rebuild_active_if_dirty();
         self.follow();
     }
 
-    fn heard_devices(&mut self, ask: u64, found: Result<Vec<PairedDevice>, String>) {
+    fn heard_devices(&mut self, ask: u64, found: Result<Vec<ListedDevice>, String>) {
         if !matches!(self.devices_lookup, DevicesLookup::Asking { number } if number == ask) {
             return;
         }
         self.devices_lookup = match found {
-            Ok(devices) => DevicesLookup::Listed(devices),
+            Ok(devices) => {
+                assert!(devices.len() <= DEVICES_MAX);
+                DevicesLookup::Listed(devices)
+            }
             Err(why) => DevicesLookup::Failed(why),
         };
         self.dirty.mark_devices(true);
@@ -3398,9 +3423,13 @@ impl Picker {
         self.follow();
     }
 
-    pub fn heard_device_revoked(&mut self, id: &str) {
-        if let DevicesLookup::Listed(devices) = &mut self.devices_lookup {
-            devices.retain(|device| device.id != id);
+    pub fn heard_device_revoked(&mut self, id: &DeviceId, state: DeviceRevokeState) {
+        self.revoking_devices.remove(id);
+        assert!(self.revoking_devices.len() <= DEVICES_MAX);
+        if state == DeviceRevokeState::Removed
+            && let DevicesLookup::Listed(devices) = &mut self.devices_lookup
+        {
+            devices.retain(|device| &device.id != id);
             self.dirty.mark_devices(false);
             self.rebuild_active_if_dirty();
             self.follow();
@@ -7389,6 +7418,10 @@ impl Picker {
         let Some(row) = self.devices.selected() else {
             return Picked::Nothing;
         };
+        if !self.revoking_devices.insert(row.key.id.clone()) {
+            return Picked::Nothing;
+        }
+        assert!(self.revoking_devices.len() <= DEVICES_MAX);
         Picked::RevokeDevice {
             id: row.key.id.clone(),
             label: row.key.label.clone(),
@@ -7408,7 +7441,7 @@ impl Picker {
                         .iter()
                         .map(|device| {
                             let display = if device.label.is_empty() {
-                                device.id.clone()
+                                device.id.as_str().to_owned()
                             } else {
                                 format!("{} ({})", device.label, device.id)
                             };
@@ -7428,7 +7461,7 @@ impl Picker {
                             .iter()
                             .filter_map(|device| {
                                 let display = if device.label.is_empty() {
-                                    device.id.clone()
+                                    device.id.as_str().to_owned()
                                 } else {
                                     format!("{} ({})", device.label, device.id)
                                 };
@@ -8359,11 +8392,7 @@ impl Picker {
         }
         let hit_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
         let normal_style = Style::new().fg(moonlight::TEXT);
-        let text = if row.key.label.is_empty() {
-            row.key.id.clone()
-        } else {
-            format!("{} ({})", row.key.label, row.key.id)
-        };
+        let text = row.shown();
         let mut spans = vec![Span::raw(" ")];
         let max_text = width.saturating_sub(1);
         let needs_ellipsis = text.width() > max_text;
@@ -8372,6 +8401,8 @@ impl Picker {
         } else {
             max_text
         };
+        let mut current = String::new();
+        let mut current_style = normal_style;
         let mut used = 0usize;
         let mut hit_iter = row.hits.iter().copied().peekable();
         for (idx, ch) in text.chars().enumerate() {
@@ -8384,13 +8415,27 @@ impl Picker {
                 hit_iter.next();
             }
             let style = if is_hit { hit_style } else { normal_style };
-            spans.push(Span::styled(ch.to_string(), style));
+            if style != current_style {
+                if !current.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut current), current_style));
+                }
+                current_style = style;
+            }
+            current.push(ch);
             used += ch_width;
+        }
+        if !current.is_empty() {
+            spans.push(Span::styled(current, current_style));
         }
         if needs_ellipsis && max_text > 0 {
             spans.push(Span::styled("…", normal_style));
         }
-        Line::from(spans)
+        let line = Line::from(spans);
+        assert!(
+            line.width() <= width,
+            "device row line fits within its width"
+        );
+        line
     }
 
     fn machine_row_line(row: &Row<MachineKey>, width: usize) -> Line<'static> {
@@ -9723,7 +9768,11 @@ impl Picker {
             },
             ActiveList::Devices(_) => match (&self.devices_lookup, self.devices.selected()) {
                 (DevicesLookup::Failed(_), _) => PromptRight::Enter(Cow::Borrowed("Retry")),
-                (DevicesLookup::Listed(_), Some(_)) => PromptRight::Enter(Cow::Borrowed("Revoke")),
+                (DevicesLookup::Listed(_), Some(row))
+                    if !self.revoking_devices.contains(&row.key.id) =>
+                {
+                    PromptRight::Enter(Cow::Borrowed("Revoke"))
+                }
                 (
                     DevicesLookup::Idle | DevicesLookup::Asking { .. } | DevicesLookup::Listed(_),
                     _,
@@ -10016,7 +10065,9 @@ impl Picker {
                             hints.push((Hint::Enter, "Retry"));
                             hints.push((Hint::Ctrl('r'), "Retry"));
                         } else {
-                            if self.devices.selected().is_some() {
+                            if let Some(row) = self.devices.selected()
+                                && !self.revoking_devices.contains(&row.key.id)
+                            {
                                 hints.push((Hint::Enter, "Revoke"));
                             }
                             hints.push((Hint::Ctrl('r'), "Refresh"));
@@ -10033,6 +10084,7 @@ impl Picker {
         let grey = Style::new().fg(moonlight::MUTE);
         let text = Style::new().fg(moonlight::TEXT);
         let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let inner = usize::from(area.width.saturating_sub(BORDER_LINES)).max(1);
         let Some(row) = self.devices.selected() else {
             let msg = match &self.devices_lookup {
                 DevicesLookup::Asking { .. } => " loading paired devices…",
@@ -10044,7 +10096,7 @@ impl Picker {
         };
         let mut lines = vec![Line::from(vec![
             Span::styled(" StableID: ", grey),
-            Span::styled(row.key.id.clone(), accent),
+            Span::styled(row.key.id.as_str().to_owned(), accent),
         ])];
         if !row.key.label.is_empty() {
             lines.push(Line::from(vec![
@@ -10053,10 +10105,12 @@ impl Picker {
             ]));
         }
         lines.push(Line::default());
-        lines.push(Line::styled(
-            " Press Enter to revoke this device and drop its tailnet connection.",
-            grey,
-        ));
+        let note = if self.revoking_devices.contains(&row.key.id) {
+            "Revoking this device…"
+        } else {
+            "Press Enter to revoke this device and drop its tailnet connection."
+        };
+        lines.extend(menu::wrap(note, inner, grey));
         framed(buffer, area, "Device", "", lines);
     }
 }
@@ -19422,15 +19476,17 @@ mod tests {
             other => panic!("expected retry Ask::Devices on Ctrl+r, got {other:?}"),
         };
 
+        let dev1 = DeviceId::parse("dev1").unwrap();
+        let dev2 = DeviceId::parse("dev2").unwrap();
         picker.heard(Heard::Devices {
             ask: third_ask,
             found: Ok(vec![
-                luned::api::PairedDevice {
-                    id: "dev-1".to_owned(),
+                ListedDevice {
+                    id: dev1.clone(),
                     label: "Lorenzo's iPhone".to_owned(),
                 },
-                luned::api::PairedDevice {
-                    id: "dev-2".to_owned(),
+                ListedDevice {
+                    id: dev2.clone(),
                     label: "Work iPad".to_owned(),
                 },
             ]),
@@ -19438,7 +19494,15 @@ mod tests {
         let listed = said(&picker);
         assert!(listed.contains("Lorenzo's iPhone"), "{listed}");
         assert!(listed.contains("Work iPad"), "{listed}");
-        assert!(listed.contains("dev-1"), "{listed}");
+        assert!(listed.contains("dev1"), "{listed}");
+
+        assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
+        assert_eq!(press(&mut picker, KeyCode::BackTab), Picked::Nothing);
+        assert!(
+            picker.asks().is_empty(),
+            "Tab/BackTab in Devices picker must not clear the list or re-query luned"
+        );
+        assert!(said(&picker).contains("Lorenzo's iPhone"));
 
         for ch in "ipad".chars() {
             let _ = press(&mut picker, KeyCode::Char(ch));
@@ -19450,12 +19514,27 @@ mod tests {
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
             Picked::RevokeDevice {
-                id: "dev-2".to_owned(),
+                id: dev2.clone(),
                 label: "Work iPad".to_owned(),
             }
         );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Nothing,
+            "duplicate Enter while revoke is in flight must be ignored"
+        );
 
-        picker.heard_device_revoked("dev-2");
+        picker.heard_device_revoked(&dev2, DeviceRevokeState::Failed);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::RevokeDevice {
+                id: dev2.clone(),
+                label: "Work iPad".to_owned(),
+            },
+            "failed revoke clears in-flight guard so user can retry"
+        );
+
+        picker.heard_device_revoked(&dev2, DeviceRevokeState::Removed);
         let after_revoke = said(&picker);
         assert!(!after_revoke.contains("Work iPad"), "{after_revoke}");
     }

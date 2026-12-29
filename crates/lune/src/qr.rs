@@ -112,7 +112,7 @@ const VERSIONS: &[VersionSpec] = &[
     },
 ];
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct QrCode {
     size: usize,
     modules: Vec<bool>,
@@ -147,6 +147,8 @@ impl QrCode {
             }
         }
         let _ = best_mask;
+        assert!(size >= MIN_QR_SIZE);
+        assert_eq!(best_grid.modules.len(), size * size);
         Ok(Self {
             size,
             modules: best_grid.modules,
@@ -161,22 +163,31 @@ impl QrCode {
 
     #[must_use]
     pub fn rendered_width(&self) -> usize {
-        self.size + QUIET * 2
+        assert!(self.size >= MIN_QR_SIZE);
+        let width = self.size + QUIET * 2;
+        assert!(width <= RENDERED_WIDTH_MAX);
+        width
     }
 
     #[must_use]
     pub fn rendered_height(&self) -> usize {
-        self.rendered_width().div_ceil(2)
+        let width = self.rendered_width();
+        assert!(width > 0);
+        width.div_ceil(2)
     }
 
     #[must_use]
     pub fn is_dark(&self, row: usize, col: usize) -> bool {
+        assert!(row < self.size);
+        assert!(col < self.size);
         self.modules[row * self.size + col]
     }
 
     #[must_use]
     pub fn half_block_pair(&self, cell_row: usize, col: usize) -> (bool, bool) {
         let total = self.rendered_width();
+        assert!(cell_row < self.rendered_height());
+        assert!(col < total);
         let dark_at = |row: usize, c: usize| -> bool {
             if row < QUIET || c < QUIET || row >= QUIET + self.size || c >= QUIET + self.size {
                 return false;
@@ -217,7 +228,7 @@ impl QrCode {
 
     #[must_use]
     pub fn render_half_blocks_ansi(&self) -> String {
-        const BLACK_ON_WHITE: &str = "\x1b[30;107m";
+        const BLACK_ON_WHITE: &str = "\x1b[38;5;16;48;5;231m";
         const RESET: &str = "\x1b[0m";
         let total = self.rendered_width();
         let rows = self.rendered_height();
@@ -232,11 +243,20 @@ impl QrCode {
             out.push_str(RESET);
             out.push('\n');
         }
+        assert_eq!(out.lines().count(), rows);
         out
     }
 }
 
+const MIN_QR_SIZE: usize = 21;
 const QUIET: usize = 2;
+pub const RENDERED_WIDTH_MAX: usize = (10 * 4 + 17) + QUIET * 2;
+
+const _: () = {
+    assert!(MIN_QR_SIZE == 21);
+    assert!(QUIET >= 2);
+    assert!(VERSIONS[VERSIONS.len() - 1].version * 4 + 17 + QUIET * 2 == RENDERED_WIDTH_MAX);
+};
 
 #[must_use]
 pub fn half_block_char((top_dark, bottom_dark): (bool, bool)) -> char {
@@ -676,7 +696,7 @@ mod tests {
         assert_eq!(width, qr.size() + 4);
         assert_eq!(lines.len(), height);
 
-        let prefix = "\x1b[30;107m";
+        let prefix = "\x1b[38;5;16;48;5;231m";
         let suffix = "\x1b[0m";
         for (row_idx, line) in lines.iter().enumerate() {
             assert!(
