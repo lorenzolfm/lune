@@ -96,7 +96,7 @@ struct NewAgentView: View {
                 dictation.stop()
             }
         }
-        .outboxFeedback(outbox)
+        .outboxFeedback(outbox, surface: surface)
     }
 
     @ViewBuilder

@@ -49,7 +49,7 @@ struct AskView: View {
         .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
         .announceReachability(of: activeMachineReach, surface: surface)
         .announceNews(of: turns.last)
-        .outboxFeedback(outbox)
+        .outboxFeedback(outbox, surface: surface)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(

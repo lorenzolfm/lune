@@ -159,6 +159,7 @@ private struct ChatTranscript: View {
     @FocusState private var typing: Bool
     @State private var awayFromEnd = false
     @State private var pendingEdit: String?
+    @State private var surface = UUID()
 
     var body: some View {
         ScrollViewReader { reader in
@@ -248,9 +249,9 @@ private struct ChatTranscript: View {
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
         .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
-        .announceReachability(of: activeMachine)
+        .announceReachability(of: activeMachine, surface: surface)
         .announceNews(of: thread.turns.last)
-        .outboxFeedback(thread.outbox)
+        .outboxFeedback(thread.outbox, surface: surface)
         .onDisappear {
             typing = false
             dictation.stop()

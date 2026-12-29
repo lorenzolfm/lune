@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
@@ -129,12 +130,28 @@ private struct OutboxTypingModifier: ViewModifier {
 }
 
 extension Outgoing {
-    func outboxSensoryFeedback(isActive: Bool = true) -> SensoryFeedback? {
-        guard isActive else { return nil }
+    var sensoryFeedback: SensoryFeedback? {
         switch self {
-        case .sent: return .impact(weight: .light)
-        case .failed: return .error
-        case .typing, .sending: return nil
+        case .sent: .impact(weight: .light)
+        case .failed: .error
+        case .typing, .sending: nil
+        }
+    }
+}
+
+struct OutboxFeedback: Equatable {
+    let spoken: Spoken?
+    let sensory: SensoryFeedback?
+
+    static let none = OutboxFeedback(outgoing: .typing, isActive: false)
+
+    init(outgoing: Outgoing, isActive: Bool) {
+        if isActive {
+            spoken = outgoing.spoken
+            sensory = outgoing.sensoryFeedback
+        } else {
+            spoken = nil
+            sensory = nil
         }
     }
 }
@@ -142,16 +159,39 @@ extension Outgoing {
 private struct OutboxFeedbackModifier: ViewModifier {
     let outbox: Outbox
     let isActive: Bool
+    let surface: UUID
     @Environment(AnnouncementBus.self) private var announcements
+    @State private var isVisible = false
+
+    private var canEmit: Bool {
+        isVisible && isActive && announcements.isFrontmost(surface)
+    }
+
+    private func feedback(for outgoing: Outgoing) -> OutboxFeedback {
+        OutboxFeedback(outgoing: outgoing, isActive: canEmit)
+    }
 
     func body(content: Content) -> some View {
         content
+            .onAppear {
+                isVisible = true
+                if isActive {
+                    announcements.uncover(surface)
+                }
+            }
+            .onDisappear {
+                isVisible = false
+                announcements.close(surface)
+            }
+            .onChange(of: isActive) { _, active in
+                announcements.setActive(isVisible && active, surface: surface)
+            }
             .onChange(of: outbox.outgoing) { _, now in
-                guard isActive, let spoken = now.spoken else { return }
-                announcements.post(spoken)
+                guard let spoken = feedback(for: now).spoken else { return }
+                announcements.post(spoken, on: surface)
             }
             .sensoryFeedback(trigger: outbox.outgoing) { _, now in
-                now.outboxSensoryFeedback(isActive: isActive)
+                feedback(for: now).sensory
             }
     }
 }
@@ -161,8 +201,8 @@ extension View {
         modifier(OutboxTypingModifier(outbox: outbox))
     }
 
-    func outboxFeedback(_ outbox: Outbox, isActive: Bool = true) -> some View {
-        modifier(OutboxFeedbackModifier(outbox: outbox, isActive: isActive))
+    func outboxFeedback(_ outbox: Outbox, isActive: Bool = true, surface: UUID) -> some View {
+        modifier(OutboxFeedbackModifier(outbox: outbox, isActive: isActive, surface: surface))
     }
 
     func draftReplaceAlert(

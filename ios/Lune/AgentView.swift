@@ -82,7 +82,7 @@ struct AgentView: View {
         )
         .announce(screenStatus?.settledSpoken, isActive: isActive, surface: surface)
         .announceReachability(of: reach, isActive: isActive, surface: surface)
-        .outboxFeedback(outbox, isActive: isActive)
+        .outboxFeedback(outbox, isActive: isActive, surface: surface)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },
