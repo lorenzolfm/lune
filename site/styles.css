@@ -7,7 +7,7 @@
 --title:"Kaisei Tokumin",Georgia,serif;--text:"Zen Kaku Gothic New",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
 --side:max(5vw,20px);--header-h:96px;color-scheme:dark}
 *{box-sizing:border-box;min-width:0;margin:0}
-html{background:var(--night);scroll-padding-top:80px}
+html{background:var(--night);scroll-padding-top:calc(var(--header-h,96px) + 16px)}
 body{color:var(--paper);font:500 1.125rem/1.55 var(--text);overflow-x:clip}
 img{display:block;max-width:100%;height:auto}
 h1,h2,h3{font-family:var(--title);font-weight:800;line-height:1.04;text-wrap:balance;overflow-wrap:break-word}
