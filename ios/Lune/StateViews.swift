@@ -32,7 +32,7 @@ struct ErrorNotice: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Error: \(message)")
             if retry != nil || dismiss != nil {
-                HStack(spacing: 12) {
+                AdaptiveStack(spacing: 12) {
                     if let retry {
                         Button(action: retry) {
                             switch retryStatus {

@@ -199,4 +199,65 @@ struct DynamicTypeTests {
         #expect(wideStandardSelectedSize.height == wideStandardUnselectedSize.height)
         #expect(wideAccessibilitySelectedSize.height > wideAccessibilityUnselectedSize.height)
     }
+
+    @Test func errorNoticeReflowsAtAccessibilityDynamicType() {
+        assertNoticeReflowsAtAccessibilityDynamicType(
+            single: ErrorNotice("Could not load worktrees", retry: {}),
+            paired: ErrorNotice("Could not load worktrees", retry: {}, dismiss: {}))
+    }
+
+    @Test func turnStopNoticeReflowsAtAccessibilityDynamicType() {
+        assertNoticeReflowsAtAccessibilityDynamicType(
+            single: TurnStopNotice(
+                stopped: .failed("Could not finish turn"),
+                retry: {},
+                edit: nil),
+            paired: TurnStopNotice(
+                stopped: .failed("Could not finish turn"),
+                retry: {},
+                edit: {}))
+    }
+
+    private func assertNoticeReflowsAtAccessibilityDynamicType<Notice: View>(
+        single: Notice,
+        paired: Notice
+    ) {
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let standardSizes: [DynamicTypeSize] = [.large, .xxxLarge]
+        let accessibilitySizes: [DynamicTypeSize] = [.accessibility1, .accessibility5]
+
+        var standardNarrowHeightMax: CGFloat = 0
+        for typeSize in standardSizes {
+            let narrowPaired = fittedSize(of: paired, at: typeSize, in: narrowBounds)
+            let wideSingle = fittedSize(of: single, at: typeSize, in: wideBounds)
+            let widePaired = fittedSize(of: paired, at: typeSize, in: wideBounds)
+
+            #expect(narrowPaired.width <= narrowBounds.width)
+            #expect(narrowPaired.height > 0)
+            #expect(widePaired.height == wideSingle.height)
+            standardNarrowHeightMax = max(standardNarrowHeightMax, narrowPaired.height)
+        }
+
+        for typeSize in accessibilitySizes {
+            let narrowPaired = fittedSize(of: paired, at: typeSize, in: narrowBounds)
+            let wideSingle = fittedSize(of: single, at: typeSize, in: wideBounds)
+            let widePaired = fittedSize(of: paired, at: typeSize, in: wideBounds)
+
+            #expect(narrowPaired.width <= narrowBounds.width)
+            #expect(narrowPaired.height > standardNarrowHeightMax)
+            #expect(widePaired.height >= wideSingle.height + Palette.Spacing.touchTarget)
+        }
+    }
+
+    private func fittedSize<Content: View>(
+        of content: Content,
+        at typeSize: DynamicTypeSize,
+        in bounds: CGSize
+    ) -> CGSize {
+        precondition(bounds.width > 0, "bounds width must be positive")
+        precondition(bounds.height > 0, "bounds height must be positive")
+        return UIHostingController(rootView: content.dynamicTypeSize(typeSize))
+            .sizeThatFits(in: bounds)
+    }
 }
