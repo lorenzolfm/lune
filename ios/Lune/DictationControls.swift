@@ -141,10 +141,7 @@ struct DictationStatusStrip: View {
         HStack(spacing: 6) {
             switch activity {
             case .starting:
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(Palette.mute)
-                    .accessibilityHidden(true)
+                DecorativeSpinner(controlSize: .mini, tint: Palette.mute)
                 Text("Starting dictation…")
                     .font(.caption)
                     .foregroundStyle(Palette.mute)
@@ -154,10 +151,7 @@ struct DictationStatusStrip: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Palette.red)
             case .finishing:
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(Palette.mute)
-                    .accessibilityHidden(true)
+                DecorativeSpinner(controlSize: .mini, tint: Palette.mute)
                 Text("Finishing dictation…")
                     .font(.caption)
                     .foregroundStyle(Palette.mute)

@@ -43,9 +43,7 @@ struct SizeNotice: View {
 struct ReopeningNotice: View {
     var body: some View {
         HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-                .accessibilityHidden(true)
+            DecorativeSpinner(controlSize: .small)
             Text("Reconnecting to the terminal")
                 .font(.caption)
                 .foregroundStyle(Palette.mute)

@@ -88,9 +88,7 @@ struct MachineView: View {
                 .disabled(pairing.isPairing)
                 if pairing.isPairing {
                     HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                            .accessibilityHidden(true)
+                        DecorativeSpinner(controlSize: .small)
                         Text("Pairing…")
                             .foregroundStyle(Palette.mute)
                     }
@@ -281,9 +279,7 @@ struct ReachWords: View {
             Text("Reached").foregroundStyle(Palette.mute)
         case .reaching:
             HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityHidden(true)
+                DecorativeSpinner(controlSize: .small)
                 Text("Reaching…")
                     .foregroundStyle(Palette.mute)
             }

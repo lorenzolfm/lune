@@ -311,10 +311,7 @@ struct InlineBusyLabel: View {
 
     var body: some View {
         HStack(spacing: Palette.Spacing.inline) {
-            ProgressView()
-                .controlSize(.mini)
-                .tint(Palette.mute)
-                .accessibilityHidden(true)
+            DecorativeSpinner(controlSize: .mini, tint: Palette.mute)
             Text(title)
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)

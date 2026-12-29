@@ -363,8 +363,7 @@ struct NewAgentStartButtonLabel: View {
         Group {
             if isLocked {
                 HStack(spacing: 8) {
-                    ProgressView()
-                        .accessibilityHidden(true)
+                    DecorativeSpinner()
                     Text("Starting…")
                 }
             } else {
