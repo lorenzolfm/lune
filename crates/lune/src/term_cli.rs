@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_domain::rows::{self, Found, Project, Terminal};
@@ -27,18 +27,46 @@ use crate::handoff::Named;
 
 const CHORD_BYTES_MAX: usize = 64;
 
+#[derive(Args)]
+pub struct RemoteArg {
+    #[arg(
+        long,
+        value_name = "MACHINE",
+        help = "Run on this remote machine of the hosts file"
+    )]
+    on: Option<Destination>,
+}
+
+#[derive(Args)]
+pub struct TargetArgs {
+    #[arg(
+        value_name = "TERMINAL",
+        conflicts_with = "to",
+        help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
+    )]
+    target: Option<Named>,
+    #[arg(
+        long,
+        value_name = "TERMINAL",
+        help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
+    )]
+    to: Option<Named>,
+}
+
+impl TargetArgs {
+    fn resolved(&self) -> Option<Named> {
+        self.to.or(self.target)
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Action {
     #[command(
         about = "List terminals across projects and worktrees with their `<id>@<made_at>` keys"
     )]
     List {
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "List terminals on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Open a new terminal tab in a worktree and print its `<id>@<made_at>` key")]
     New {
@@ -54,12 +82,8 @@ pub enum Action {
             help = "Directory inside the target worktree (defaults to the current terminal's worktree or current directory)"
         )]
         dir: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Open the terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
         #[arg(
             last = true,
             value_name = "COMMAND",
@@ -98,12 +122,8 @@ pub enum Action {
             help = "Directory inside the target worktree when `--to` is omitted outside a lune terminal"
         )]
         dir: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Split the terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
         #[arg(
             last = true,
             value_name = "COMMAND",
@@ -113,24 +133,10 @@ pub enum Action {
     },
     #[command(about = "Close a terminal view")]
     Close {
-        #[arg(
-            value_name = "TERMINAL",
-            conflicts_with = "to",
-            help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
-        )]
-        target: Option<Named>,
-        #[arg(
-            long,
-            value_name = "TERMINAL",
-            help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
-        )]
-        to: Option<Named>,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Close the terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Rename a terminal view in the sidebar")]
     Rename {
@@ -142,33 +148,15 @@ pub enum Action {
             help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
         )]
         to: Option<Named>,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Rename the terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Focus a terminal view in the active TUI layout")]
     Focus {
-        #[arg(
-            value_name = "TERMINAL",
-            conflicts_with = "to",
-            help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
-        )]
-        target: Option<Named>,
-        #[arg(
-            long,
-            value_name = "TERMINAL",
-            help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
-        )]
-        to: Option<Named>,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Focus the terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Send literal text and/or named control keys to any running terminal")]
     Send {
@@ -191,38 +179,20 @@ pub enum Action {
             help = "Named key or chord to send, such as `Enter`, `Escape`, `Ctrl+C`, `Tab`, `Up`; repeatable"
         )]
         keys: Vec<String>,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Send input to a terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Read the current screen (or full scrollback with `--full`) of a terminal")]
     Read {
-        #[arg(
-            value_name = "TERMINAL",
-            conflicts_with = "to",
-            help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
-        )]
-        target: Option<Named>,
-        #[arg(
-            long,
-            value_name = "TERMINAL",
-            help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
-        )]
-        to: Option<Named>,
+        #[command(flatten)]
+        target: TargetArgs,
         #[arg(
             long,
             help = "Dump full scrollback text instead of only the visible screen"
         )]
         full: bool,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Read a terminal on this remote machine of the hosts file"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
 }
 
@@ -257,11 +227,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
 
 async fn execute(daemon: &Shared, action: &Action) -> Result<(), String> {
     match action {
-        Action::List { on } => run_list(daemon, on.as_ref()).await,
+        Action::List { remote } => run_list(daemon, remote.on.as_ref()).await,
         Action::New {
             name,
             dir,
-            on,
+            remote,
             command,
         } => {
             run_open(
@@ -270,7 +240,7 @@ async fn execute(daemon: &Shared, action: &Action) -> Result<(), String> {
                 None,
                 name.as_deref(),
                 dir.as_deref(),
-                on.as_ref(),
+                remote.on.as_ref(),
                 command,
             )
             .await
@@ -281,7 +251,7 @@ async fn execute(daemon: &Shared, action: &Action) -> Result<(), String> {
             to,
             name,
             dir,
-            on,
+            remote,
             command,
         } => {
             let placement = if *down {
@@ -295,27 +265,42 @@ async fn execute(daemon: &Shared, action: &Action) -> Result<(), String> {
                 *to,
                 name.as_deref(),
                 dir.as_deref(),
-                on.as_ref(),
+                remote.on.as_ref(),
                 command,
             )
             .await
         }
-        Action::Close { target, to, on } => run_close(daemon, to.or(*target), on.as_ref()).await,
-        Action::Rename { name, to, on } => run_rename(daemon, name, *to, on.as_ref()).await,
-        Action::Focus { target, to, on } => run_focus(daemon, to.or(*target), on.as_ref()).await,
+        Action::Close { target, remote } => {
+            run_close(daemon, target.resolved(), remote.on.as_ref()).await
+        }
+        Action::Rename { name, to, remote } => {
+            run_rename(daemon, name, *to, remote.on.as_ref()).await
+        }
+        Action::Focus { target, remote } => {
+            run_focus(daemon, target.resolved(), remote.on.as_ref()).await
+        }
         Action::Send {
             text,
             to,
             enter,
             keys,
-            on,
-        } => run_send(daemon, text.as_deref(), *to, *enter, keys, on.as_ref()).await,
+            remote,
+        } => {
+            run_send(
+                daemon,
+                text.as_deref(),
+                *to,
+                *enter,
+                keys,
+                remote.on.as_ref(),
+            )
+            .await
+        }
         Action::Read {
             target,
-            to,
             full,
-            on,
-        } => run_read(daemon, to.or(*target), *full, on.as_ref()).await,
+            remote,
+        } => run_read(daemon, target.resolved(), *full, remote.on.as_ref()).await,
     }
 }
 
@@ -649,18 +634,34 @@ async fn run_open(
         .map_err(|error| format!("terminal opened, writing its key failed: {error}"))
 }
 
+async fn resolve_target_key(
+    daemon: &Shared,
+    named: Named,
+    on: Option<&Destination>,
+) -> Result<TerminalKey, String> {
+    let snapshot = snapshot_for(daemon, on).await?;
+    resolve_terminal(&snapshot.projects, named).map(|resolved| resolved.key)
+}
+
+async fn resolve_default_target_key(
+    daemon: &Shared,
+    target: Option<Named>,
+    on: Option<&Destination>,
+) -> Result<TerminalKey, String> {
+    let named = default_target(target, on)?;
+    resolve_target_key(daemon, named, on).await
+}
+
 async fn run_close(
     daemon: &Shared,
     target: Option<Named>,
     on: Option<&Destination>,
 ) -> Result<(), String> {
-    let named = default_target(target, on)?;
-    let snapshot = snapshot_for(daemon, on).await?;
-    let resolved = resolve_terminal(&snapshot.projects, named)?;
+    let key = resolve_default_target_key(daemon, target, on).await?;
     let request = ChangeProjectsRequest {
         on: on_api(on),
         change: Some(Change::CloseView(CloseView {
-            terminal: Some(resolved.key.into()),
+            terminal: Some(key.into()),
             view: None,
         })),
     };
@@ -677,9 +678,7 @@ async fn run_rename(
     target: Option<Named>,
     on: Option<&Destination>,
 ) -> Result<(), String> {
-    let named = default_target(target, on)?;
-    let snapshot = snapshot_for(daemon, on).await?;
-    let resolved = resolve_terminal(&snapshot.projects, named)?;
+    let key = resolve_default_target_key(daemon, target, on).await?;
     let to_name = if name.trim().is_empty() {
         None
     } else {
@@ -688,7 +687,7 @@ async fn run_rename(
     let request = ChangeProjectsRequest {
         on: on_api(on),
         change: Some(Change::RenameByKey(RenameByKey {
-            terminal: Some(resolved.key.into()),
+            terminal: Some(key.into()),
             to: to_name,
         })),
     };
@@ -704,12 +703,10 @@ async fn run_focus(
     target: Option<Named>,
     on: Option<&Destination>,
 ) -> Result<(), String> {
-    let named = default_target(target, on)?;
-    let snapshot = snapshot_for(daemon, on).await?;
-    let resolved = resolve_terminal(&snapshot.projects, named)?;
+    let key = resolve_default_target_key(daemon, target, on).await?;
     let request = FocusViewRequest {
         on: on_api(on),
-        terminal: Some(resolved.key.into()),
+        terminal: Some(key.into()),
     };
     daemon
         .focus_view(daemon::ASKING, request)
@@ -733,11 +730,10 @@ async fn run_send(
         None
     };
     let pressed = build_pressed(text.or(stdin_text.as_deref()), keys, enter)?;
-    let snapshot = snapshot_for(daemon, on).await?;
-    let resolved = resolve_terminal(&snapshot.projects, named)?;
+    let key = resolve_target_key(daemon, named, on).await?;
     let request = SendInputRequest {
         on: on_api(on),
-        terminal: Some(resolved.key.into()),
+        terminal: Some(key.into()),
         pressed,
     };
     daemon
@@ -753,9 +749,7 @@ async fn run_read(
     full: bool,
     on: Option<&Destination>,
 ) -> Result<(), String> {
-    let named = default_target(target, on)?;
-    let snapshot = snapshot_for(daemon, on).await?;
-    let resolved = resolve_terminal(&snapshot.projects, named)?;
+    let key = resolve_default_target_key(daemon, target, on).await?;
     let dumped = if full {
         mux::Dumped::Text
     } else {
@@ -763,7 +757,7 @@ async fn run_read(
     };
     let request = DumpTerminalRequest {
         on: on_api(on),
-        terminal: Some(resolved.key.into()),
+        terminal: Some(key.into()),
         dumped: dumped.into(),
     };
     let response = daemon
@@ -967,12 +961,19 @@ fn parse_named_key(name: &str) -> Option<mux::Named> {
 mod tests {
     use std::num::NonZeroU32;
 
+    use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
     use lune_domain::mux::OwnMade;
     use lune_domain::projects::{ProjectId, ProjectName, Seen};
     use lune_domain::rows::{Holds, Told, Worktree};
     use lune_protocol::said::Said;
 
     use super::*;
+
+    #[derive(clap::Parser)]
+    struct TestTermCli {
+        #[command(subcommand)]
+        action: Action,
+    }
 
     fn sample_projects(key: TerminalKey) -> Vec<Project> {
         let dir = Dir::parse("/tmp/demo").expect("valid dir");
@@ -1154,5 +1155,103 @@ mod tests {
             list_rows(&snapshot),
             vec![r"3@42  running  demo/main  a\x0a\x1b[31m"]
         );
+    }
+
+    #[test]
+    fn cli_parses_remote_flag_and_validates_command_definition() {
+        TestTermCli::command().debug_assert();
+
+        let cases: &[&[&str]] = &[
+            &["term", "list", "--on", "box"],
+            &["term", "new", "--on", "box"],
+            &["term", "split", "--on", "box"],
+            &["term", "close", "1", "--on", "box"],
+            &["term", "rename", "dev", "--to", "1", "--on", "box"],
+            &["term", "focus", "1", "--on", "box"],
+            &["term", "send", "hi", "--to", "1", "--on", "box"],
+            &["term", "read", "1", "--on", "box"],
+        ];
+
+        for args in cases {
+            let parsed = TestTermCli::try_parse_from(*args)
+                .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            let on = match &parsed.action {
+                Action::List { remote }
+                | Action::New { remote, .. }
+                | Action::Split { remote, .. }
+                | Action::Close { remote, .. }
+                | Action::Rename { remote, .. }
+                | Action::Focus { remote, .. }
+                | Action::Send { remote, .. }
+                | Action::Read { remote, .. } => remote.on.as_ref().map(Destination::as_str),
+            };
+            assert_eq!(on, Some("box"), "args: {args:?}");
+        }
+    }
+
+    #[test]
+    fn cli_parses_positional_target_and_to_flag_and_rejects_conflicts() {
+        let id_7 = Named::Id(NonZeroU32::new(7).expect("non-zero"));
+        let key_9 = Named::Key(TerminalKey {
+            id: NonZeroU32::new(9).expect("non-zero"),
+            made: OwnMade::from_nanos(42),
+        });
+
+        let check_resolved = |args: &[&str], expected: Option<Named>| {
+            let parsed = TestTermCli::try_parse_from(args)
+                .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            let resolved = match &parsed.action {
+                Action::Close { target, .. }
+                | Action::Focus { target, .. }
+                | Action::Read { target, .. } => target.resolved(),
+                _ => panic!("unexpected action for {args:?}"),
+            };
+            assert_eq!(resolved, expected, "args: {args:?}");
+        };
+
+        for subcommand in ["close", "focus", "read"] {
+            check_resolved(&["term", subcommand], None);
+            check_resolved(&["term", subcommand, "7"], Some(id_7));
+            check_resolved(&["term", subcommand, "--to", "9@42"], Some(key_9));
+
+            let Err(error) = TestTermCli::try_parse_from(["term", subcommand, "7", "--to", "9@42"])
+            else {
+                panic!("{subcommand} should reject both positional target and --to");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn cli_enforces_split_dir_and_to_conflict() {
+        let parsed_dir = TestTermCli::try_parse_from(["term", "split", "--dir", "/tmp/demo"])
+            .expect("split --dir parses");
+        assert!(matches!(
+            parsed_dir.action,
+            Action::Split {
+                dir: Some(ref dir),
+                to: None,
+                ..
+            } if dir == Path::new("/tmp/demo")
+        ));
+
+        let parsed_to = TestTermCli::try_parse_from(["term", "split", "--to", "3", "--down"])
+            .expect("split --to parses");
+        assert!(matches!(
+            parsed_to.action,
+            Action::Split {
+                down: true,
+                to: Some(Named::Id(id)),
+                dir: None,
+                ..
+            } if id.get() == 3
+        ));
+
+        let Err(error) =
+            TestTermCli::try_parse_from(["term", "split", "--dir", "/tmp/demo", "--to", "3"])
+        else {
+            panic!("split should reject both --dir and --to");
+        };
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 }
