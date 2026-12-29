@@ -8,11 +8,13 @@ import UIKit
 @MainActor
 struct StatusSpinnerAccessibilityTests {
     private static let waitsMax = 200
+    private static let waitInterval = Duration.milliseconds(10)
+    private static let visitedNodesMax = 1024
 
     @Test func inlineBusyLabelHidesDecorativeProgressViewFromVoiceOver() async throws {
         try await expectSingleAccessibilityLabel(
             "Closing…",
-            for: InlineBusyLabel("Closing…", announces: false))
+            for: InlineBusyLabel("Closing…"))
     }
 
     @Test func dictationStartingStripHidesDecorativeProgressViewFromVoiceOver() async throws {
@@ -43,31 +45,61 @@ struct StatusSpinnerAccessibilityTests {
         _ expectedLabel: String,
         for view: Content
     ) async throws {
+        try #require(expectedLabel.contains { !$0.isWhitespace })
+
         let scene = try #require(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: view)
         window.isHidden = false
-        defer { window.isHidden = true }
-
-        for _ in 0..<Self.waitsMax where accessibilityNodes(in: window).isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
         }
 
-        let nodes = accessibilityNodes(in: window)
+        var nodes = try accessibilityNodes(in: window)
+        for _ in 0..<Self.waitsMax {
+            if !nodes.isEmpty {
+                break
+            }
+            try await Task.sleep(for: Self.waitInterval)
+            nodes = try accessibilityNodes(in: window)
+        }
+
         try #require(!nodes.isEmpty)
         #expect(nodes.count == 1)
         #expect(nodes.compactMap(\.accessibilityLabel) == [expectedLabel])
     }
 
-    private func accessibilityNodes(in root: Any) -> [NSObject] {
-        guard let object = root as? NSObject else { return [] }
-        var nodes = object.isAccessibilityElement ? [object] : []
-        if let children = object.accessibilityElements, !children.isEmpty {
-            nodes.append(contentsOf: children.flatMap(accessibilityNodes))
-        } else if let view = object as? UIView {
-            nodes.append(contentsOf: view.subviews.flatMap(accessibilityNodes))
+    private func accessibilityNodes(in root: NSObject) throws -> [NSObject] {
+        var stack: [NSObject] = [root]
+        var visited: Set<ObjectIdentifier> = []
+        var nodes: [NSObject] = []
+
+        for _ in 0..<Self.visitedNodesMax {
+            guard let object = stack.popLast() else {
+                return nodes
+            }
+            guard visited.insert(ObjectIdentifier(object)).inserted else {
+                continue
+            }
+            if object.isAccessibilityElement {
+                nodes.append(object)
+            }
+            if let children = object.accessibilityElements, !children.isEmpty {
+                for child in children.reversed() {
+                    if let childObject = child as? NSObject {
+                        stack.append(childObject)
+                    }
+                }
+            } else if let view = object as? UIView {
+                for subview in view.subviews.reversed() {
+                    stack.append(subview)
+                }
+            }
         }
+
+        try #require(stack.isEmpty)
         return nodes
     }
 }

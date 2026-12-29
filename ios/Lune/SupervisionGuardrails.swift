@@ -303,6 +303,9 @@ struct InlineBusyLabel: View {
     let title: String
 
     init(_ title: String) {
+        precondition(
+            title.contains { !$0.isWhitespace },
+            "inline busy label requires visible text")
         self.title = title
     }
 
