@@ -49,13 +49,8 @@ struct ChatView: View {
         }
         .navigationTitle("Chat")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: machines, initial: true) { _, _ in
-            if let thread = chats.current, machines.contains(where: { $0.name == thread.machine }) {
-                return
-            }
-            if let preferred = MachineReachability.defaultHost(in: machines) {
-                pick(preferred, chats.current?.harness ?? .claudeCode)
-            }
+        .onChange(of: machines, initial: true) { _, updated in
+            chats.reconcile(machines: updated)
         }
         .alert("Recent chats are full", isPresented: $chats.full) {
             if let thread = chats.current, !thread.busy,
@@ -83,8 +78,9 @@ struct ChatView: View {
 
     @ToolbarContentBuilder
     private func controls(_ current: ChatThread) -> some ToolbarContent {
+        let hostAvailable = machines.contains { $0.name == current.machine }
         ToolbarItem(placement: .topBarLeading) {
-            history(current)
+            history(current, hostAvailable: hostAvailable)
         }
         ToolbarItem(placement: .principal) {
             ChatHostMenu(current: current, machines: machines) { pick($0, $1) }
@@ -93,15 +89,16 @@ struct ChatView: View {
             Button("New chat", systemImage: "square.and.pencil") {
                 chats.show(ChatThread(machine: current.machine, harness: current.harness))
             }
-            .disabled(current.empty)
+            .disabled(current.empty || !hostAvailable)
         }
     }
 
-    private func history(_ current: ChatThread) -> some View {
+    private func history(_ current: ChatThread, hostAvailable: Bool) -> some View {
         Menu {
             Button("Talk brief · Claude", systemImage: "text.page") {
                 brief = AskPlace(machine: current.machine, target: .talk, title: "Talk")
             }
+            .disabled(!hostAvailable)
             Section("Recent chats") {
                 ForEach(chats.recent) { chat in
                     Button {
@@ -230,6 +227,19 @@ private struct ChatTranscript: View {
             switchAction: switchAction,
             retry: { luned.refresh(via: $0) }
         )
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let removedReason {
+                RemovedHostBanner(
+                    machine: thread.machine,
+                    reason: removedReason,
+                    switchAction: switchAction
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+                .background(Palette.ink)
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: thread.outbox, dictation: dictation,
@@ -273,6 +283,11 @@ private struct ChatTranscript: View {
     }
 
     private var activeMachine: MachineReach? { machines.first { $0.name == thread.machine } }
+
+    private var removedReason: String? {
+        guard activeMachine == nil, !machines.isEmpty else { return nil }
+        return MachineReachability.blockedReason(machine: thread.machine, reached: nil)
+    }
 
     private var access: ComposerAccess {
         ComposerAccess(busy: thread.busy, reach: activeMachine)
@@ -348,6 +363,7 @@ private struct ChatTranscript: View {
                             .controlBorder(cornerRadius: 16, selected: selected)
                         }
                         .buttonStyle(.plain)
+                        .disabled(activeMachine == nil)
                         .accessibilitySelected(selected)
                     }
                 }
@@ -363,36 +379,5 @@ private struct ChatTranscript: View {
             TapGesture().onEnded { _ in typing = false },
             including: typing ? .all : .subviews
         )
-    }
-}
-
-private struct ChatExchange: View {
-    let turn: AskTurn
-    let harness: Harness
-    let retry: (() -> Void)?
-    let edit: (() -> Void)?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(verbatim: turn.words)
-                .textSelection(.enabled)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 20))
-                .padding(.leading, 38)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .accessibilityLabel("You, \(turn.words)")
-            if !turn.steps.isEmpty {
-                Label(harness.title, image: "harness-\(harness.program)")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Palette.mute)
-                ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                    StepRow(step: step).lineSpacing(4)
-                }
-            }
-            if let stopped = turn.stopped {
-                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
-            }
-        }
     }
 }

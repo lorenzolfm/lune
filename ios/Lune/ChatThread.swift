@@ -165,10 +165,52 @@ final class ChatThread: Identifiable {
 }
 
 struct ChatHistory {
-    private static let recentMax = 24
+    static let recentMax = 24
     private(set) var current: ChatThread?
     private(set) var recent: [ChatThread] = []
+    private(set) var parked: ChatThread?
+    private(set) var lastHarness: Harness = .claudeCode
     var full = false
+
+    mutating func reconcile(machines: [MachineReach]) {
+        if machines.isEmpty {
+            clearForEmptyMachines()
+            return
+        }
+        if current == nil {
+            if let thread = parked, machines.contains(where: { $0.name == thread.machine }) {
+                parked = nil
+                current = thread
+                lastHarness = thread.harness
+                return
+            }
+            flushParkedIfPossible()
+            if let preferred = MachineReachability.defaultHost(in: machines) {
+                pick(preferred, lastHarness)
+            }
+            return
+        }
+        flushParkedIfPossible()
+        guard let active = current, !machines.contains(where: { $0.name == active.machine }) else {
+            return
+        }
+        lastHarness = active.harness
+        if let preferred = MachineReachability.defaultHost(in: machines) {
+            pick(preferred, active.harness)
+        }
+    }
+
+    private mutating func clearForEmptyMachines() {
+        if let active = current {
+            lastHarness = active.harness
+            if !active.empty {
+                archiveOrPark(active)
+            }
+            current = nil
+        }
+        full = false
+        assert(current == nil)
+    }
 
     mutating func pick(_ machine: String, _ harness: Harness, carryDraft: Bool = false) {
         if current?.machine == machine && current?.harness == harness { return }
@@ -186,6 +228,11 @@ struct ChatHistory {
 
     private func targetThread(for machine: String, harness: Harness) -> ChatThread {
         let freshOnly = current?.turns.isEmpty == true
+        if let parked,
+            parked.machine == machine && parked.harness == harness && (!freshOnly || parked.unsent)
+        {
+            return parked
+        }
         let existing = recent.first {
             $0.machine == machine && $0.harness == harness && (!freshOnly || $0.unsent)
         }
@@ -196,22 +243,55 @@ struct ChatHistory {
         guard current !== next else { return }
         recent.removeAll { $0 === next }
         if let current, !current.empty {
-            if recent.count == Self.recentMax {
-                guard let index = recent.lastIndex(where: { $0.canDiscard }) else {
-                    full = true
-                    return
-                }
-                recent.remove(at: index)
+            guard insertIntoRecent(current) else {
+                full = true
+                return
             }
-            recent.insert(current, at: 0)
+        }
+        if parked === next {
+            parked = nil
         }
         current = next
+        lastHarness = next.harness
+        flushParkedIfPossible()
         assert(recent.count <= Self.recentMax)
         assert(!recent.contains { $0 === next })
+        assert(parked !== next)
     }
 
     mutating func discard(_ thread: ChatThread, on machine: String) {
         guard current === thread, !thread.busy else { return }
         current = ChatThread(machine: machine, harness: thread.harness)
+        lastHarness = thread.harness
+    }
+
+    private mutating func insertIntoRecent(_ thread: ChatThread) -> Bool {
+        if recent.count == Self.recentMax {
+            guard let index = recent.lastIndex(where: { $0.canDiscard }) else {
+                return false
+            }
+            recent.remove(at: index)
+        }
+        recent.insert(thread, at: 0)
+        assert(recent.count <= Self.recentMax)
+        return true
+    }
+
+    private mutating func archiveOrPark(_ thread: ChatThread) {
+        precondition(!thread.empty)
+        flushParkedIfPossible()
+        if insertIntoRecent(thread) {
+            return
+        }
+        parked = thread
+    }
+
+    private mutating func flushParkedIfPossible() {
+        guard let thread = parked else { return }
+        if thread.empty {
+            parked = nil
+        } else if insertIntoRecent(thread) {
+            parked = nil
+        }
     }
 }
