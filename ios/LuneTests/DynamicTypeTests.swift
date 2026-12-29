@@ -201,74 +201,63 @@ struct DynamicTypeTests {
     }
 
     @Test func errorNoticeReflowsAtAccessibilityDynamicType() {
-        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
-        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
-        let singleNotice = ErrorNotice("Could not load worktrees", retry: {})
-        let pairedNotice = ErrorNotice("Could not load worktrees", retry: {}, dismiss: {})
-
-        let standardHost = UIHostingController(rootView: pairedNotice.dynamicTypeSize(.large))
-        let accessibilityHost = UIHostingController(
-            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
-        let wideStandardSingleHost = UIHostingController(
-            rootView: singleNotice.dynamicTypeSize(.large))
-        let wideStandardPairedHost = UIHostingController(
-            rootView: pairedNotice.dynamicTypeSize(.large))
-        let wideAccessibilitySingleHost = UIHostingController(
-            rootView: singleNotice.dynamicTypeSize(.accessibility5))
-        let wideAccessibilityPairedHost = UIHostingController(
-            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
-
-        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
-        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
-        let wideStandardSingleSize = wideStandardSingleHost.sizeThatFits(in: wideBounds)
-        let wideStandardPairedSize = wideStandardPairedHost.sizeThatFits(in: wideBounds)
-        let wideAccessibilitySingleSize = wideAccessibilitySingleHost.sizeThatFits(in: wideBounds)
-        let wideAccessibilityPairedSize = wideAccessibilityPairedHost.sizeThatFits(in: wideBounds)
-
-        #expect(standardSize.width <= narrowBounds.width)
-        #expect(standardSize.height > 0)
-        #expect(accessibilitySize.width <= narrowBounds.width)
-        #expect(accessibilitySize.height > standardSize.height)
-        #expect(wideStandardPairedSize.height == wideStandardSingleSize.height)
-        #expect(wideAccessibilityPairedSize.height > wideAccessibilitySingleSize.height)
+        assertNoticeReflowsAtAccessibilityDynamicType(
+            single: ErrorNotice("Could not load worktrees", retry: {}),
+            paired: ErrorNotice("Could not load worktrees", retry: {}, dismiss: {}))
     }
 
     @Test func turnStopNoticeReflowsAtAccessibilityDynamicType() {
+        assertNoticeReflowsAtAccessibilityDynamicType(
+            single: TurnStopNotice(
+                stopped: .failed("Could not finish turn"),
+                retry: {},
+                edit: nil),
+            paired: TurnStopNotice(
+                stopped: .failed("Could not finish turn"),
+                retry: {},
+                edit: {}))
+    }
+
+    private func assertNoticeReflowsAtAccessibilityDynamicType<Notice: View>(
+        single: Notice,
+        paired: Notice
+    ) {
         let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
         let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
-        let singleNotice = TurnStopNotice(
-            stopped: .failed("Could not finish turn"),
-            retry: {},
-            edit: nil)
-        let pairedNotice = TurnStopNotice(
-            stopped: .failed("Could not finish turn"),
-            retry: {},
-            edit: {})
+        let standardSizes: [DynamicTypeSize] = [.large, .xxxLarge]
+        let accessibilitySizes: [DynamicTypeSize] = [.accessibility1, .accessibility5]
 
-        let standardHost = UIHostingController(rootView: pairedNotice.dynamicTypeSize(.large))
-        let accessibilityHost = UIHostingController(
-            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
-        let wideStandardSingleHost = UIHostingController(
-            rootView: singleNotice.dynamicTypeSize(.large))
-        let wideStandardPairedHost = UIHostingController(
-            rootView: pairedNotice.dynamicTypeSize(.large))
-        let wideAccessibilitySingleHost = UIHostingController(
-            rootView: singleNotice.dynamicTypeSize(.accessibility5))
-        let wideAccessibilityPairedHost = UIHostingController(
-            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
+        var standardNarrowHeightMax: CGFloat = 0
+        for typeSize in standardSizes {
+            let narrowPaired = fittedSize(of: paired, at: typeSize, in: narrowBounds)
+            let wideSingle = fittedSize(of: single, at: typeSize, in: wideBounds)
+            let widePaired = fittedSize(of: paired, at: typeSize, in: wideBounds)
 
-        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
-        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
-        let wideStandardSingleSize = wideStandardSingleHost.sizeThatFits(in: wideBounds)
-        let wideStandardPairedSize = wideStandardPairedHost.sizeThatFits(in: wideBounds)
-        let wideAccessibilitySingleSize = wideAccessibilitySingleHost.sizeThatFits(in: wideBounds)
-        let wideAccessibilityPairedSize = wideAccessibilityPairedHost.sizeThatFits(in: wideBounds)
+            #expect(narrowPaired.width <= narrowBounds.width)
+            #expect(narrowPaired.height > 0)
+            #expect(widePaired.height == wideSingle.height)
+            standardNarrowHeightMax = max(standardNarrowHeightMax, narrowPaired.height)
+        }
 
-        #expect(standardSize.width <= narrowBounds.width)
-        #expect(standardSize.height > 0)
-        #expect(accessibilitySize.width <= narrowBounds.width)
-        #expect(accessibilitySize.height > standardSize.height)
-        #expect(wideStandardPairedSize.height == wideStandardSingleSize.height)
-        #expect(wideAccessibilityPairedSize.height > wideAccessibilitySingleSize.height)
+        for typeSize in accessibilitySizes {
+            let narrowPaired = fittedSize(of: paired, at: typeSize, in: narrowBounds)
+            let wideSingle = fittedSize(of: single, at: typeSize, in: wideBounds)
+            let widePaired = fittedSize(of: paired, at: typeSize, in: wideBounds)
+
+            #expect(narrowPaired.width <= narrowBounds.width)
+            #expect(narrowPaired.height > standardNarrowHeightMax)
+            #expect(widePaired.height >= wideSingle.height + Palette.Spacing.touchTarget)
+        }
+    }
+
+    private func fittedSize<Content: View>(
+        of content: Content,
+        at typeSize: DynamicTypeSize,
+        in bounds: CGSize
+    ) -> CGSize {
+        precondition(bounds.width > 0, "bounds width must be positive")
+        precondition(bounds.height > 0, "bounds height must be positive")
+        return UIHostingController(rootView: content.dynamicTypeSize(typeSize))
+            .sizeThatFits(in: bounds)
     }
 }
