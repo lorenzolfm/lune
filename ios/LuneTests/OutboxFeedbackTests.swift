@@ -281,3 +281,113 @@ struct OutboxFeedbackTests {
         }
     }
 }
+
+extension OutboxFeedbackTests {
+    @Test func dismissFailureClearsFailedWhilePreservingDraftAndOtherStates() async throws {
+        let outbox = Outbox()
+        outbox.dismissFailure()
+        #expect(outbox.outgoing == .typing)
+
+        let failed = try await runGatedSend(on: outbox, words: "keep me", succeeds: false)
+        #expect(failed == .failed)
+
+        outbox.dismissFailure()
+        #expect(outbox.outgoing == .typing)
+        #expect(outbox.typed == "keep me")
+        #expect(outbox.ready)
+
+        let sent = try await runGatedSend(on: outbox, words: "hello") {
+            outbox.dismissFailure()
+            #expect(outbox.locked)
+            #expect(outbox.outgoing == .sending(words: "hello"))
+        }
+        #expect(sent == .sent)
+        outbox.dismissFailure()
+        #expect(outbox.outgoing == .sent(words: "hello"))
+    }
+
+    @Test func clearingDraftClearsFailureWhileNonEmptyEditKeepsIt() async throws {
+        let outbox = Outbox()
+        let first = try await runGatedSend(on: outbox, words: "helo", succeeds: false)
+        #expect(first == .failed)
+
+        outbox.typed = "hello"
+        guard case .failed(let words, _) = outbox.outgoing else {
+            Issue.record("expected non-empty edit to preserve failure, not \(outbox.outgoing)")
+            return
+        }
+        #expect(words == "helo")
+
+        outbox.typed = ""
+        #expect(outbox.outgoing == .typing)
+
+        let second = try await runGatedSend(on: outbox, words: "again", succeeds: false)
+        #expect(second == .failed)
+
+        outbox.typed = "  \n\t "
+        #expect(outbox.outgoing == .typing)
+    }
+
+    @Test func loadingOrReplacingDraftClearsFailureWithoutClearingOnRejectedLoad() async throws {
+        let outbox = Outbox()
+        let first = try await runGatedSend(on: outbox, words: "original", succeeds: false)
+        #expect(first == .failed)
+
+        #expect(!outbox.loadDraft("other"))
+        #expect(outbox.typed == "original")
+        guard case .failed = outbox.outgoing else {
+            Issue.record("expected rejected loadDraft to preserve failure, not \(outbox.outgoing)")
+            return
+        }
+
+        #expect(outbox.loadDraft("original"))
+        #expect(outbox.typed == "original")
+        #expect(outbox.outgoing == .typing)
+
+        let second = try await runGatedSend(on: outbox, words: "stale", succeeds: false)
+        #expect(second == .failed)
+
+        outbox.replaceDraft("replacement")
+        #expect(outbox.typed == "replacement")
+        #expect(outbox.outgoing == .typing)
+    }
+
+    @Test func failedToTypingTransitionsEmitNoAnnouncementOrSensoryFeedback() async throws {
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let stage = OutboxFeedbackStage()
+        let expectedFailure = try #require(
+            Outgoing.failed(words: "hello", why: reason(OutboxSendFailureError())).spoken)
+
+        try await withProbe(stage: stage, bus: bus) {
+            try await waitUntil { stage.composerMounted }
+
+            let first = try await runGatedSend(on: stage.outbox, words: "hello", succeeds: false)
+            #expect(first == .failed)
+            try await waitUntil { delivered == [Spoken("Sending", .low), expectedFailure] }
+
+            stage.outbox.dismissFailure()
+            #expect(OutboxFeedback(outgoing: stage.outbox.outgoing, isActive: true) == .none)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(delivered == [Spoken("Sending", .low), expectedFailure])
+
+            let second = try await runGatedSend(on: stage.outbox, words: "hello", succeeds: false)
+            #expect(second == .failed)
+            try await waitUntil { delivered.count == 4 }
+
+            stage.outbox.typed = ""
+            #expect(OutboxFeedback(outgoing: stage.outbox.outgoing, isActive: true) == .none)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(delivered.count == 4)
+
+            let third = try await runGatedSend(on: stage.outbox, words: "hello", succeeds: false)
+            #expect(third == .failed)
+            try await waitUntil { delivered.count == 6 }
+
+            stage.outbox.replaceDraft("fresh")
+            #expect(OutboxFeedback(outgoing: stage.outbox.outgoing, isActive: true) == .none)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(delivered.count == 6)
+        }
+    }
+}

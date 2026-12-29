@@ -11,7 +11,13 @@ enum OutboxSendOutcome: Equatable {
 
 @Observable
 final class Outbox {
-    var typed = ""
+    var typed = "" {
+        didSet {
+            if typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                dismissFailure()
+            }
+        }
+    }
     private(set) var outgoing: Outgoing = .typing
 
     var locked: Bool { outgoing.locked() }
@@ -45,6 +51,12 @@ final class Outbox {
         return outcome
     }
 
+    func dismissFailure() {
+        if case .failed = outgoing {
+            outgoing = .typing
+        }
+    }
+
     func movedOn() {
         outgoing = outgoing.movedOn()
     }
@@ -57,10 +69,15 @@ final class Outbox {
         return draft
     }
 
+    func replaceDraft(_ words: String) {
+        typed = words
+        dismissFailure()
+    }
+
     func loadDraft(_ words: String) -> Bool {
         let existing = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         if existing.isEmpty || typed == words {
-            typed = words
+            replaceDraft(words)
             return true
         }
         return false
@@ -97,7 +114,7 @@ struct SendButton: View {
 struct OutboxNote: View {
     let outbox: Outbox
     var enabled = true
-    let retry: () -> Void
+    var retry: (() -> Void)?
 
     var body: some View {
         switch outbox.outgoing {
@@ -112,7 +129,12 @@ struct OutboxNote: View {
             }
             .accessibilityElement(children: .combine)
         case .failed(_, let why):
-            ErrorNotice(why, retry: retry, retryStatus: enabled && outbox.ready ? .ready : .blocked)
+            ErrorNotice(
+                why,
+                retry: retry,
+                retryStatus: enabled && outbox.ready ? .ready : .blocked,
+                dismiss: outbox.dismissFailure
+            )
         case .typing, .sending:
             EmptyView()
         }
@@ -219,7 +241,7 @@ extension View {
             presenting: pending.wrappedValue
         ) { words in
             Button("Replace", role: .destructive) {
-                outbox.typed = words
+                outbox.replaceDraft(words)
                 typing.wrappedValue = true
             }
             Button("Cancel", role: .cancel) {}
