@@ -42,6 +42,39 @@ struct LabeledProgressView: View {
     }
 }
 
+struct DecorativeSpinner: View {
+    let controlSize: ControlSize?
+    let tint: Color?
+
+    init(controlSize: ControlSize? = nil, tint: Color? = nil) {
+        self.controlSize = controlSize
+        self.tint = tint
+    }
+
+    var body: some View {
+        spinner
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var spinner: some View {
+        switch (controlSize, tint) {
+        case (let size?, let color?):
+            ProgressView()
+                .controlSize(size)
+                .tint(color)
+        case (let size?, nil):
+            ProgressView()
+                .controlSize(size)
+        case (nil, let color?):
+            ProgressView()
+                .tint(color)
+        case (nil, nil):
+            ProgressView()
+        }
+    }
+}
+
 struct AdaptiveLineLimit: ViewModifier {
     let standard: Int
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize

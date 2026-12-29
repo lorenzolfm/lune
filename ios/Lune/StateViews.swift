@@ -38,9 +38,7 @@ struct ErrorNotice: View {
                             switch retryStatus {
                             case .retrying:
                                 HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .accessibilityHidden(true)
+                                    DecorativeSpinner(controlSize: .small)
                                     Text("Retrying…")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(Palette.mute)
