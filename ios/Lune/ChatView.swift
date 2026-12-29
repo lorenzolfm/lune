@@ -250,6 +250,7 @@ private struct ChatTranscript: View {
         .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
         .announceReachability(of: activeMachine)
         .announceNews(of: thread.turns.last)
+        .outboxFeedback(thread.outbox)
         .onDisappear {
             typing = false
             dictation.stop()

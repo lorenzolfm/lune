@@ -125,27 +125,33 @@ private struct OutboxTypingModifier: ViewModifier {
         content
             .disabled(outbox.locked)
             .opacity(outbox.locked ? 0.5 : 1)
-            .outboxFeedback(outbox)
+    }
+}
+
+extension Outgoing {
+    func outboxSensoryFeedback(isActive: Bool = true) -> SensoryFeedback? {
+        guard isActive else { return nil }
+        switch self {
+        case .sent: return .impact(weight: .light)
+        case .failed: return .error
+        case .typing, .sending: return nil
+        }
     }
 }
 
 private struct OutboxFeedbackModifier: ViewModifier {
     let outbox: Outbox
+    let isActive: Bool
     @Environment(AnnouncementBus.self) private var announcements
 
     func body(content: Content) -> some View {
         content
             .onChange(of: outbox.outgoing) { _, now in
-                if let spoken = now.spoken {
-                    announcements.post(spoken)
-                }
+                guard isActive, let spoken = now.spoken else { return }
+                announcements.post(spoken)
             }
             .sensoryFeedback(trigger: outbox.outgoing) { _, now in
-                switch now {
-                case .sent: .impact(weight: .light)
-                case .failed: .error
-                case .typing, .sending: nil
-                }
+                now.outboxSensoryFeedback(isActive: isActive)
             }
     }
 }
@@ -155,8 +161,8 @@ extension View {
         modifier(OutboxTypingModifier(outbox: outbox))
     }
 
-    func outboxFeedback(_ outbox: Outbox) -> some View {
-        modifier(OutboxFeedbackModifier(outbox: outbox))
+    func outboxFeedback(_ outbox: Outbox, isActive: Bool = true) -> some View {
+        modifier(OutboxFeedbackModifier(outbox: outbox, isActive: isActive))
     }
 
     func draftReplaceAlert(
