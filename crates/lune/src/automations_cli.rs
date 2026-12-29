@@ -9,13 +9,15 @@ use luned::api::{
     AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationSessionMode,
     CreateAutomationRequest, ListAutomationRunsRequest, ListAutomationsRequest, On,
     RemoveAutomationRequest, RunAutomationNowRequest, ShowAutomationRequest,
-    ShowAutomationResponse, UpdateAutomationRequest,
+    ShowAutomationResponse, ShowAutomationRunRequest, ShowAutomationRunResponse,
+    UpdateAutomationRequest,
 };
 use luned::automations::schedule::{
     CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
 };
-use luned::{Destination, log, tz};
+use luned::{Destination, Unasked, log, tz};
 use serde::Serialize;
+use tonic::Code;
 
 use crate::agreed;
 use crate::daemon;
@@ -1054,30 +1056,106 @@ fn progress_of(run_id: &str, shown: ShowAutomationResponse) -> RunProgress {
     }
 }
 
+trait RunLookup {
+    fn show_automation_run(
+        &self,
+        tasks: &tokio::runtime::Handle,
+        request: ShowAutomationRunRequest,
+    ) -> Result<ShowAutomationRunResponse, Unasked>;
+
+    fn list_automation_runs(
+        &self,
+        tasks: &tokio::runtime::Handle,
+        request: ListAutomationRunsRequest,
+    ) -> Result<luned::api::ListAutomationRunsResponse, Unasked>;
+
+    fn list_automations(
+        &self,
+        tasks: &tokio::runtime::Handle,
+        request: ListAutomationsRequest,
+    ) -> Result<luned::api::ListAutomationsResponse, Unasked>;
+}
+
+impl RunLookup for luned::Shared {
+    fn show_automation_run(
+        &self,
+        tasks: &tokio::runtime::Handle,
+        request: ShowAutomationRunRequest,
+    ) -> Result<ShowAutomationRunResponse, Unasked> {
+        tasks.block_on(luned::Shared::show_automation_run(
+            self,
+            daemon::ASKING,
+            request,
+        ))
+    }
+
+    fn list_automation_runs(
+        &self,
+        tasks: &tokio::runtime::Handle,
+        request: ListAutomationRunsRequest,
+    ) -> Result<luned::api::ListAutomationRunsResponse, Unasked> {
+        tasks.block_on(luned::Shared::list_automation_runs(
+            self,
+            daemon::ASKING,
+            request,
+        ))
+    }
+
+    fn list_automations(
+        &self,
+        tasks: &tokio::runtime::Handle,
+        request: ListAutomationsRequest,
+    ) -> Result<luned::api::ListAutomationsResponse, Unasked> {
+        tasks.block_on(luned::Shared::list_automations(
+            self,
+            daemon::ASKING,
+            request,
+        ))
+    }
+}
+
 fn find_run_by_id(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
     run_id: &str,
     on: Option<&Destination>,
 ) -> Result<Option<AutomationRun>, String> {
+    find_run_by_id_with(tasks, daemon, run_id, on)
+}
+
+fn find_run_by_id_with<D: RunLookup>(
+    tasks: &tokio::runtime::Handle,
+    daemon: &D,
+    run_id: &str,
+    on: Option<&Destination>,
+) -> Result<Option<AutomationRun>, String> {
+    let direct = ShowAutomationRunRequest {
+        on: on_of(on.cloned()),
+        run_id: run_id.to_owned(),
+    };
+    match daemon.show_automation_run(tasks, direct) {
+        Ok(response) => return Ok(response.run),
+        Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {}
+        Err(unasked) => return Err(unasked.said(None)),
+    }
     let request = ListAutomationRunsRequest {
         on: on_of(on.cloned()),
         target: None,
         limit: EVERY_KEPT_RUN,
     };
-    let response = tasks
-        .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+    let response = daemon
+        .list_automation_runs(tasks, request)
         .map_err(|unasked| unasked.said(None))?;
     if let Some(found) = response.runs.into_iter().find(|run| run.id == run_id) {
         return Ok(Some(found));
     }
-    let jobs = tasks
-        .block_on(daemon.list_automations(
-            daemon::ASKING,
+    let jobs = daemon
+        .list_automations(
+            tasks,
             ListAutomationsRequest {
                 on: on_of(on.cloned()),
             },
-        ))
+        )
         .map_err(|unasked| unasked.said(None))?
         .jobs;
     for job in jobs {
@@ -1086,8 +1164,8 @@ fn find_run_by_id(
             target: Some(job.id),
             limit: EVERY_KEPT_RUN,
         };
-        let runs = tasks
-            .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+        let runs = daemon
+            .list_automation_runs(tasks, request)
             .map_err(|unasked| unasked.said(None))?
             .runs;
         if let Some(found) = runs.into_iter().find(|run| run.id == run_id) {
@@ -1804,5 +1882,277 @@ mod tests {
         let remote_dest: Destination = "build-box".parse().unwrap();
         let remote = format_run_started(&running, Some(&remote_dest));
         assert!(remote.contains("lune automations run-show run-async-7 --on build-box"));
+    }
+
+    struct MockRunLookup {
+        jobs: Vec<AutomationJob>,
+        runs_by_job: std::collections::BTreeMap<String, Vec<AutomationRun>>,
+        show_behavior: MockShowBehavior,
+        show_calls: std::cell::Cell<usize>,
+        list_runs_calls: std::cell::Cell<usize>,
+        list_jobs_calls: std::cell::Cell<usize>,
+        transferred_runs: std::cell::Cell<usize>,
+        last_on: std::cell::RefCell<Option<String>>,
+    }
+
+    enum MockShowBehavior {
+        Direct,
+        Unimplemented,
+        Error(Code, &'static str),
+    }
+
+    impl MockRunLookup {
+        fn with_jobs_and_runs(
+            job_count: usize,
+            runs_per_job: usize,
+            show_behavior: MockShowBehavior,
+        ) -> Self {
+            let mut jobs = Vec::with_capacity(job_count);
+            let mut runs_by_job = std::collections::BTreeMap::new();
+            let mut seconds = 1_770_000_000_i64;
+            for job_idx in 0..job_count {
+                let job_id = format!("job-{job_idx:03}");
+                let job_name = format!("auto-{job_idx:03}");
+                let timezone = if job_idx % 2 == 0 {
+                    "America/New_York"
+                } else {
+                    "Europe/Berlin"
+                };
+                jobs.push(AutomationJob {
+                    id: job_id.clone(),
+                    name: job_name.clone(),
+                    timezone: timezone.to_owned(),
+                    ..AutomationJob::default()
+                });
+                let mut runs = Vec::with_capacity(runs_per_job);
+                for run_idx in 0..runs_per_job {
+                    seconds += 1;
+                    runs.push(AutomationRun {
+                        id: format!("run-{job_idx:03}-{run_idx:03}"),
+                        job_id: job_id.clone(),
+                        job_name: job_name.clone(),
+                        trigger: "scheduled".to_owned(),
+                        status: AutomationRunStatus::Succeeded as i32,
+                        started_at: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                        timezone: Some(timezone.to_owned()),
+                        ..AutomationRun::default()
+                    });
+                }
+                runs.reverse();
+                runs_by_job.insert(job_id, runs);
+            }
+            Self {
+                jobs,
+                runs_by_job,
+                show_behavior,
+                show_calls: std::cell::Cell::new(0),
+                list_runs_calls: std::cell::Cell::new(0),
+                list_jobs_calls: std::cell::Cell::new(0),
+                transferred_runs: std::cell::Cell::new(0),
+                last_on: std::cell::RefCell::new(None),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.show_calls.set(0);
+            self.list_runs_calls.set(0);
+            self.list_jobs_calls.set(0);
+            self.transferred_runs.set(0);
+        }
+
+        fn total_rpcs(&self) -> usize {
+            self.show_calls.get() + self.list_runs_calls.get() + self.list_jobs_calls.get()
+        }
+    }
+
+    impl RunLookup for MockRunLookup {
+        fn show_automation_run(
+            &self,
+            _tasks: &tokio::runtime::Handle,
+            request: ShowAutomationRunRequest,
+        ) -> Result<ShowAutomationRunResponse, Unasked> {
+            self.show_calls.set(self.show_calls.get() + 1);
+            *self.last_on.borrow_mut() = request.on.map(|on| on.destination);
+            match self.show_behavior {
+                MockShowBehavior::Direct => {
+                    let run = self
+                        .runs_by_job
+                        .values()
+                        .flatten()
+                        .find(|run| run.id == request.run_id)
+                        .cloned();
+                    if run.is_some() {
+                        self.transferred_runs.set(self.transferred_runs.get() + 1);
+                    }
+                    Ok(ShowAutomationRunResponse { run })
+                }
+                MockShowBehavior::Unimplemented => Err(Unasked::Asked(
+                    tonic::Status::unimplemented("ShowAutomationRun is not implemented"),
+                )),
+                MockShowBehavior::Error(code, message) => {
+                    Err(Unasked::Asked(tonic::Status::new(code, message)))
+                }
+            }
+        }
+
+        fn list_automation_runs(
+            &self,
+            _tasks: &tokio::runtime::Handle,
+            request: ListAutomationRunsRequest,
+        ) -> Result<luned::api::ListAutomationRunsResponse, Unasked> {
+            self.list_runs_calls.set(self.list_runs_calls.get() + 1);
+            let cap = usize::try_from(request.limit).unwrap_or(200).min(200);
+            let runs = if let Some(target) = request.target {
+                self.runs_by_job
+                    .get(&target)
+                    .map(|runs| runs.iter().take(cap).cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                let mut all: Vec<AutomationRun> =
+                    self.runs_by_job.values().flatten().cloned().collect();
+                all.sort_by_key(|run| {
+                    std::cmp::Reverse(run.started_at.as_ref().map_or(0, |ts| ts.seconds))
+                });
+                all.truncate(cap);
+                all
+            };
+            self.transferred_runs
+                .set(self.transferred_runs.get() + runs.len());
+            Ok(luned::api::ListAutomationRunsResponse { runs })
+        }
+
+        fn list_automations(
+            &self,
+            _tasks: &tokio::runtime::Handle,
+            _request: ListAutomationsRequest,
+        ) -> Result<luned::api::ListAutomationsResponse, Unasked> {
+            self.list_jobs_calls.set(self.list_jobs_calls.get() + 1);
+            Ok(luned::api::ListAutomationsResponse {
+                jobs: self.jobs.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn find_run_by_id_uses_single_show_automation_run_rpc_for_older_and_missing_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let daemon = MockRunLookup::with_jobs_and_runs(3, 100, MockShowBehavior::Direct);
+        let remote: Destination = "build-box".parse().unwrap();
+
+        let older = find_run_by_id_with(runtime.handle(), &daemon, "run-000-000", Some(&remote))
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.id, "run-000-000");
+        assert_eq!(older.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(daemon.last_on.borrow().as_deref(), Some("build-box"));
+        assert_eq!(daemon.show_calls.get(), 1);
+        assert_eq!(daemon.list_runs_calls.get(), 0);
+        assert_eq!(daemon.list_jobs_calls.get(), 0);
+        assert_eq!(daemon.total_rpcs(), 1);
+
+        let missing =
+            find_run_by_id_with(runtime.handle(), &daemon, "run-missing-999", None).unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(daemon.show_calls.get(), 2);
+        assert_eq!(daemon.list_runs_calls.get(), 0);
+        assert_eq!(daemon.list_jobs_calls.get(), 0);
+    }
+
+    #[test]
+    fn find_run_by_id_falls_back_to_legacy_scan_on_unimplemented() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let daemon = MockRunLookup::with_jobs_and_runs(3, 100, MockShowBehavior::Unimplemented);
+
+        let older = find_run_by_id_with(runtime.handle(), &daemon, "run-000-000", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.id, "run-000-000");
+        assert_eq!(older.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(daemon.show_calls.get(), 1);
+        assert_eq!(daemon.list_jobs_calls.get(), 1);
+        assert_eq!(daemon.list_runs_calls.get(), 2);
+    }
+
+    #[test]
+    fn find_run_by_id_does_not_fall_back_on_non_unimplemented_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let daemon = MockRunLookup::with_jobs_and_runs(
+            3,
+            100,
+            MockShowBehavior::Error(Code::InvalidArgument, "automation run_id is blank"),
+        );
+
+        let err = find_run_by_id_with(runtime.handle(), &daemon, "", None).unwrap_err();
+        assert!(err.contains("automation run_id is blank"), "{err}");
+        assert_eq!(daemon.show_calls.get(), 1);
+        assert_eq!(daemon.list_runs_calls.get(), 0);
+        assert_eq!(daemon.list_jobs_calls.get(), 0);
+    }
+
+    #[test]
+    fn find_run_by_id_full_capacity_256_jobs_by_200_runs_direct_vs_legacy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let direct = MockRunLookup::with_jobs_and_runs(256, 200, MockShowBehavior::Direct);
+        let legacy = MockRunLookup::with_jobs_and_runs(256, 200, MockShowBehavior::Unimplemented);
+
+        let older_id = "run-254-000";
+        let missing_id = "run-missing-never";
+
+        let start = std::time::Instant::now();
+        let found_direct = find_run_by_id_with(runtime.handle(), &direct, older_id, None)
+            .unwrap()
+            .unwrap();
+        let direct_older_elapsed = start.elapsed();
+        assert_eq!(found_direct.id, older_id);
+        assert_eq!(direct.total_rpcs(), 1);
+        assert_eq!(direct.transferred_runs.get(), 1);
+
+        direct.reset_counts();
+        let start = std::time::Instant::now();
+        let missing_direct =
+            find_run_by_id_with(runtime.handle(), &direct, missing_id, None).unwrap();
+        let direct_missing_elapsed = start.elapsed();
+        assert_eq!(missing_direct, None);
+        assert_eq!(direct.total_rpcs(), 1);
+        assert_eq!(direct.transferred_runs.get(), 0);
+
+        let start = std::time::Instant::now();
+        let found_legacy = find_run_by_id_with(runtime.handle(), &legacy, older_id, None)
+            .unwrap()
+            .unwrap();
+        let legacy_older_elapsed = start.elapsed();
+        assert_eq!(found_legacy.id, older_id);
+        let legacy_older_scan_rpcs = legacy.list_runs_calls.get() + legacy.list_jobs_calls.get();
+        let legacy_older_runs = legacy.transferred_runs.get();
+        assert_eq!(legacy_older_scan_rpcs, 257);
+        assert_eq!(legacy_older_runs, 51_200);
+
+        legacy.reset_counts();
+        let start = std::time::Instant::now();
+        let missing_legacy =
+            find_run_by_id_with(runtime.handle(), &legacy, missing_id, None).unwrap();
+        let legacy_missing_elapsed = start.elapsed();
+        assert_eq!(missing_legacy, None);
+        let legacy_missing_scan_rpcs = legacy.list_runs_calls.get() + legacy.list_jobs_calls.get();
+        let legacy_missing_runs = legacy.transferred_runs.get();
+        assert_eq!(legacy_missing_scan_rpcs, 258);
+        assert_eq!(legacy_missing_runs, 51_400);
+
+        eprintln!(
+            "older run: direct={{rpcs: 1, runs: 1, latency: {direct_older_elapsed:?}}} \
+             legacy={{scan_rpcs: {legacy_older_scan_rpcs}, runs: {legacy_older_runs}, latency: {legacy_older_elapsed:?}}}"
+        );
+        eprintln!(
+            "missing run: direct={{rpcs: 1, runs: 0, latency: {direct_missing_elapsed:?}}} \
+             legacy={{scan_rpcs: {legacy_missing_scan_rpcs}, runs: {legacy_missing_runs}, latency: {legacy_missing_elapsed:?}}}"
+        );
     }
 }

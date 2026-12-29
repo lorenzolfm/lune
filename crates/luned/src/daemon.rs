@@ -3910,6 +3910,20 @@ impl Daemon for Host {
         .await
     }
 
+    async fn show_automation_run(
+        &self,
+        request: Request<api::ShowAutomationRunRequest>,
+    ) -> Result<Response<api::ShowAutomationRunResponse>, Status> {
+        let api::ShowAutomationRunRequest { on, run_id } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .show_automation_run(api::ShowAutomationRunRequest { on: None, run_id })
+                .await;
+        }
+        self.ask_automations(move |answer| crate::automations::Command::ShowRun { run_id, answer })
+            .await
+    }
+
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
 
     type ShowStream = Counted<Result<ShowResponse, Status>>;
@@ -7468,6 +7482,44 @@ mod tests {
             assert_eq!(precondition.code(), Code::FailedPrecondition);
             assert_eq!(precondition.message(), "automation not found");
         });
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn show_automation_run_forwards_command_to_automations_actor() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let expected_run = api::AutomationRun {
+            id: "run-old-42".to_owned(),
+            job_id: "job-1".to_owned(),
+            job_name: "daily".to_owned(),
+            timezone: Some("America/New_York".to_owned()),
+            ..api::AutomationRun::default()
+        };
+        let reply_run = expected_run.clone();
+        let responder = std::thread::spawn(move || match rx.recv().unwrap() {
+            crate::automations::Command::ShowRun { run_id, answer } => {
+                assert_eq!(run_id, "run-old-42");
+                let _ = answer.send(Ok(api::ShowAutomationRunResponse {
+                    run: Some(reply_run),
+                }));
+            }
+            _ => panic!("expected ShowRun command"),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let response = runtime
+            .block_on(super::Daemon::show_automation_run(
+                &host,
+                Request::new(api::ShowAutomationRunRequest {
+                    on: None,
+                    run_id: "run-old-42".to_owned(),
+                }),
+            ))
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.run, Some(expected_run));
         responder.join().unwrap();
     }
 

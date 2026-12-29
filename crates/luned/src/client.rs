@@ -1477,6 +1477,17 @@ impl Shared {
         .await
     }
 
+    pub async fn show_automation_run(
+        &self,
+        answer: Answer,
+        request: api::ShowAutomationRunRequest,
+    ) -> Result<api::ShowAutomationRunResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.show_automation_run(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -3535,6 +3546,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::ListAutomationRunsRequest>,
         ) -> Result<GrpcResponse<api::ListAutomationRunsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn show_automation_run(
+            &self,
+            _: GrpcRequest<api::ShowAutomationRunRequest>,
+        ) -> Result<GrpcResponse<api::ShowAutomationRunResponse>, Status> {
             Err(unserved())
         }
 

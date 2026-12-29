@@ -1394,6 +1394,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in lists no automation runs"))
     }
 
+    async fn show_automation_run(
+        &self,
+        _: Request<api::ShowAutomationRunRequest>,
+    ) -> Result<Response<api::ShowAutomationRunResponse>, Status> {
+        Err(Status::unimplemented("a stand-in shows no automation run"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,
