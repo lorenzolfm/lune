@@ -69,7 +69,7 @@ struct TurnStopNotice: View {
                     .foregroundStyle(Palette.mute)
             }
             if retry != nil || edit != nil {
-                HStack(spacing: 12) {
+                AdaptiveStack(spacing: 12) {
                     if let retry {
                         button("Retry", "arrow.clockwise", Palette.accent, retry)
                     }

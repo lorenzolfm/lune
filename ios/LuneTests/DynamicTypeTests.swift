@@ -199,4 +199,76 @@ struct DynamicTypeTests {
         #expect(wideStandardSelectedSize.height == wideStandardUnselectedSize.height)
         #expect(wideAccessibilitySelectedSize.height > wideAccessibilityUnselectedSize.height)
     }
+
+    @Test func errorNoticeReflowsAtAccessibilityDynamicType() {
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let singleNotice = ErrorNotice("Could not load worktrees", retry: {})
+        let pairedNotice = ErrorNotice("Could not load worktrees", retry: {}, dismiss: {})
+
+        let standardHost = UIHostingController(rootView: pairedNotice.dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
+        let wideStandardSingleHost = UIHostingController(
+            rootView: singleNotice.dynamicTypeSize(.large))
+        let wideStandardPairedHost = UIHostingController(
+            rootView: pairedNotice.dynamicTypeSize(.large))
+        let wideAccessibilitySingleHost = UIHostingController(
+            rootView: singleNotice.dynamicTypeSize(.accessibility5))
+        let wideAccessibilityPairedHost = UIHostingController(
+            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
+        let wideStandardSingleSize = wideStandardSingleHost.sizeThatFits(in: wideBounds)
+        let wideStandardPairedSize = wideStandardPairedHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilitySingleSize = wideAccessibilitySingleHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilityPairedSize = wideAccessibilityPairedHost.sizeThatFits(in: wideBounds)
+
+        #expect(standardSize.width <= narrowBounds.width)
+        #expect(standardSize.height > 0)
+        #expect(accessibilitySize.width <= narrowBounds.width)
+        #expect(accessibilitySize.height > standardSize.height)
+        #expect(wideStandardPairedSize.height == wideStandardSingleSize.height)
+        #expect(wideAccessibilityPairedSize.height > wideAccessibilitySingleSize.height)
+    }
+
+    @Test func turnStopNoticeReflowsAtAccessibilityDynamicType() {
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let singleNotice = TurnStopNotice(
+            stopped: .failed("Could not finish turn"),
+            retry: {},
+            edit: nil)
+        let pairedNotice = TurnStopNotice(
+            stopped: .failed("Could not finish turn"),
+            retry: {},
+            edit: {})
+
+        let standardHost = UIHostingController(rootView: pairedNotice.dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
+        let wideStandardSingleHost = UIHostingController(
+            rootView: singleNotice.dynamicTypeSize(.large))
+        let wideStandardPairedHost = UIHostingController(
+            rootView: pairedNotice.dynamicTypeSize(.large))
+        let wideAccessibilitySingleHost = UIHostingController(
+            rootView: singleNotice.dynamicTypeSize(.accessibility5))
+        let wideAccessibilityPairedHost = UIHostingController(
+            rootView: pairedNotice.dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
+        let wideStandardSingleSize = wideStandardSingleHost.sizeThatFits(in: wideBounds)
+        let wideStandardPairedSize = wideStandardPairedHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilitySingleSize = wideAccessibilitySingleHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilityPairedSize = wideAccessibilityPairedHost.sizeThatFits(in: wideBounds)
+
+        #expect(standardSize.width <= narrowBounds.width)
+        #expect(standardSize.height > 0)
+        #expect(accessibilitySize.width <= narrowBounds.width)
+        #expect(accessibilitySize.height > standardSize.height)
+        #expect(wideStandardPairedSize.height == wideStandardSingleSize.height)
+        #expect(wideAccessibilityPairedSize.height > wideAccessibilitySingleSize.height)
+    }
 }
