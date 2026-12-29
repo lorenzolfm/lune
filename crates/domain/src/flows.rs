@@ -6758,6 +6758,8 @@ pub struct Handoff {
     from: FlowHarness,
     stage_index: u32,
     detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<SessionId>,
 }
 
 impl Handoff {
@@ -6784,6 +6786,11 @@ impl Handoff {
     #[must_use]
     pub const fn from(&self) -> FlowHarness {
         self.from
+    }
+
+    #[must_use]
+    pub const fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
     }
 
     #[must_use]
@@ -9864,15 +9871,23 @@ impl FlowRun {
         if let FlowPhase::Paused(paused) = &mut self.phase {
             let detail = paused.detail().map(clamp_reason);
             let held = paused.let_go_of_session();
+            let held_session = held.as_ref().map(|(_, session_id)| session_id.clone());
             if let Some((name, session_id)) = held {
                 self.remember_past_step(&name, session_id, from);
             }
+            let session_id = held_session.or_else(|| {
+                self.past_steps
+                    .last()
+                    .filter(|step| step.ran_on(from) == from)
+                    .map(|step| step.session_id.clone())
+            });
             let handoff = match self.handoff.take() {
                 Some(earlier) if earlier.stage_index == self.stage_index => earlier,
                 _ => Handoff {
                     from,
                     stage_index: self.stage_index,
                     detail,
+                    session_id,
                 },
             };
             self.handoff = Some(handoff);
@@ -30054,5 +30069,44 @@ mod tests {
             "waiting its turn to land: next in line"
         );
         assert_eq!(only_ask(&registry).base, "release");
+    }
+
+    #[test]
+    fn handoff_deserializes_without_session_id_and_preserves_session_id_when_present() {
+        let legacy = r#"{"from":"claude","stage_index":0,"detail":null}"#;
+        let parsed: Handoff = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.from(), FlowHarness::ClaudeCode);
+        assert_eq!(parsed.session_id(), None);
+
+        let with_session = Handoff {
+            from: FlowHarness::Codex,
+            stage_index: 1,
+            detail: Some("quota".to_owned()),
+            session_id: Some(SessionId::parse("12345678-1234-1234-1234-1234567890ab").unwrap()),
+        };
+        let json = serde_json::to_string(&with_session).unwrap();
+        let roundtrip: Handoff = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, with_session);
+        assert_eq!(
+            roundtrip.session_id().map(SessionId::as_str),
+            Some("12345678-1234-1234-1234-1234567890ab")
+        );
+    }
+
+    #[test]
+    fn settle_harness_captures_paused_session_id_into_handoff() {
+        let mut run = failed_on_agy(Some("agy-1"));
+        let switch = run.switch_harness(FlowHarness::ClaudeCode).unwrap();
+        assert_eq!(
+            switch,
+            HarnessSwitch::Now {
+                from: FlowHarness::Antigravity
+            }
+        );
+        let handoff = run
+            .handoff()
+            .expect("switching harness should create handoff");
+        assert_eq!(handoff.from(), FlowHarness::Antigravity);
+        assert_eq!(handoff.session_id().map(SessionId::as_str), Some("agy-1"));
     }
 }

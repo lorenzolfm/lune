@@ -22,22 +22,22 @@ use crate::api::{
     ControlFlowRequest, CreateIssueRequest, DraftIssueRequest, FileIssueRequest, FlowStateResponse,
     FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, InfoResponse,
     InspectPullAckRequest, InspectReviewPostRequest, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
-    ListGithubRepositoriesRequest, ListListeningPortsRequest, ListListeningPortsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListWorkRequest, MakeWorktreeRequest, NoteInputRequest, OpenForwardRequest,
-    OpenForwardResponse, PasteRequest, PostPullAckRequest, PostReviewCommentsRequest, PruneRequest,
-    PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
-    SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest,
-    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest,
-    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepHandoffRequest, KeepHandoffResponse,
+    KeepImageRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
+    ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSessionsRequest,
+    ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    MakeWorktreeRequest, NoteInputRequest, OpenForwardRequest, OpenForwardResponse, PasteRequest,
+    PostPullAckRequest, PostReviewCommentsRequest, PruneRequest, PrunesRequest, ReadDiffRequest,
+    RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
+    ReportFlowStepResponse, SayRequest, SearchSessionsRequest, SearchSessionsResponse,
+    SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse,
+    SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest, StartFlowRequest,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest,
+    UnwatchReviewResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
@@ -858,6 +858,13 @@ impl Daemon for OverTailnet {
         Err(unserved("KeepPrinted").into())
     }
 
+    async fn keep_handoff(
+        &self,
+        _: Request<KeepHandoffRequest>,
+    ) -> Result<Response<KeepHandoffResponse>, Status> {
+        Err(unserved("KeepHandoff").into())
+    }
+
     async fn list_repositories(
         &self,
         _: Request<ListRepositoriesRequest>,
@@ -1542,6 +1549,13 @@ mod tests {
                             .map(drop),
                     ),
                     (
+                        "KeepHandoff",
+                        device
+                            .keep_handoff(api::KeepHandoffRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
                         "ListRepositories",
                         device
                             .list_repositories(api::ListRepositoriesRequest::default())
@@ -2023,13 +2037,14 @@ mod tests {
             ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, CreateIssueRequest,
             DraftIssueRequest, FileIssueRequest, FlowStateResponse, HardwareRequest,
             HardwareResponse, InfoResponse, InspectPullAckRequest, IssueRepositoriesRequest,
-            IssueRepositoriesResponse, KeepChecksRequest, KeepPrintedRequest, KeepPrintedResponse,
-            ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
-            ListFlowsResponse, ListGithubRepositoriesRequest, ListRepositoriesRequest,
-            ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSessionsRequest,
-            ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-            MakeWorktreeRequest, PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest,
-            ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
+            IssueRepositoriesResponse, KeepChecksRequest, KeepHandoffRequest, KeepHandoffResponse,
+            KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
+            ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+            ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
+            ListResumeRequest, ListResumeResponse, ListSessionsRequest, ListSessionsResponse,
+            ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest,
+            PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest, ReadDiffRequest,
+            RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
             SearchSessionsRequest, SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse,
             SetFlowLimitsRequest, SetFlowLimitsResponse, StartFlowRequest,
             StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
@@ -2558,6 +2573,12 @@ mod tests {
                 &self,
                 _: Request<KeepPrintedRequest>,
             ) -> Result<Response<KeepPrintedResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn keep_handoff(
+                &self,
+                _: Request<KeepHandoffRequest>,
+            ) -> Result<Response<KeepHandoffResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_repositories(

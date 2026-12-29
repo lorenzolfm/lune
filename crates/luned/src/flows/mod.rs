@@ -700,6 +700,7 @@ pub(crate) fn start(
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
     overnight: Arc<AtomicBool>,
+    folders: crate::transcripts::Folders,
 ) -> io::Result<(SyncSender<Command>, Wake)> {
     let (send, commands) = mpsc::sync_channel(COMMANDS_MAX);
     let watched = Arc::new(Mutex::new(Vec::new()));
@@ -732,6 +733,7 @@ pub(crate) fn start(
     }
     let restarted = restart.changed;
     let mut actor = Actor::new(registry, store, stamped_config, core, layouts, wake_github);
+    actor.folders = folders;
     if let Err(why) = actor.ship_logs.void_all() {
         log::say(&format!("ships' logs keep earlier orders: {why}"));
     }
@@ -837,6 +839,7 @@ impl Actor {
         Actor {
             registry: Tracked::of(registry),
             store,
+            folders: crate::transcripts::Folders::default(),
             config: config.loaded,
             config_stamp: config.stamp,
             #[cfg(test)]
@@ -1033,6 +1036,7 @@ fn push_watch_notice(queue: &mut Vec<PendingWatchNotice>, notice: PendingWatchNo
 struct Actor {
     registry: Tracked<FlowRegistry>,
     store: FlowStore,
+    folders: crate::transcripts::Folders,
     config: LoadedFlows,
     config_stamp: Option<config::ConfigStamp>,
     #[cfg(test)]
@@ -1322,11 +1326,23 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
+    #[cfg(test)]
     fn text(
         self,
         harness: FlowHarness,
         limits: StepLimits,
         handoff: Option<&Handoff>,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<StepPromptText, String> {
+        self.text_with_handoff(harness, limits, handoff, None, now)
+    }
+
+    fn text_with_handoff(
+        self,
+        harness: FlowHarness,
+        limits: StepLimits,
+        handoff: Option<&Handoff>,
+        handoff_context: Option<&str>,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<StepPromptText, String> {
         assert!(
@@ -1380,7 +1396,44 @@ impl StepPrompt {
         };
         let raw = match handoff {
             Some(handoff) => {
-                StepPromptText::parse(format!("{}\n\n{}", handoff.lead(), raw.as_str()))?
+                let lead = handoff.lead();
+                let max_before_suffix = lune_domain::flows::STEP_PROMPT_BYTES_MAX
+                    .saturating_sub(ops::STEP_PROMPT_SUFFIX_BYTES_MAX);
+                let base_bytes = lead
+                    .len()
+                    .saturating_add(raw.as_str().len())
+                    .saturating_add(4);
+                let bundle_budget = max_before_suffix.saturating_sub(base_bytes);
+                let fitted_bundle = handoff_context.and_then(|bundle| {
+                    const ELLIPSIS: &str = "…";
+                    const HANDOFF_INLINE_MIN_BYTES: usize = 64;
+                    let cleaned = if bundle.as_bytes().contains(&0) {
+                        bundle.replace('\0', "")
+                    } else {
+                        bundle.to_owned()
+                    };
+                    let trimmed = cleaned.trim();
+                    if trimmed.is_empty() || bundle_budget == 0 {
+                        return None;
+                    }
+                    if trimmed.len() <= bundle_budget {
+                        return Some(trimmed.to_owned());
+                    }
+                    if bundle_budget < HANDOFF_INLINE_MIN_BYTES {
+                        return None;
+                    }
+                    let limit = bundle_budget.saturating_sub(ELLIPSIS.len());
+                    let cut = trimmed.floor_char_boundary(limit);
+                    let mut out = trimmed[..cut].to_owned();
+                    out.push_str(ELLIPSIS);
+                    assert!(out.len() <= bundle_budget);
+                    Some(out)
+                });
+                let combined = match fitted_bundle {
+                    Some(bundle) => format!("{lead}\n\n{bundle}\n\n{}", raw.as_str()),
+                    None => format!("{lead}\n\n{}", raw.as_str()),
+                };
+                StepPromptText::parse(combined)?
             }
             None => raw,
         };
@@ -6138,8 +6191,50 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let effort = self.current_effort(worktree);
         let stop = files.stop.clone();
+        let folders = self.folders.clone();
+        let state_dir = self.store.state_dir();
+        let handoff_cwd = self.worktrees.folder(worktree).cloned();
+        let handoff_pr = match &prompt {
+            StepPrompt::ShipStage { pr_url, .. } => pr_url
+                .as_ref()
+                .and_then(|page| GitHubPullPage::parse(page.url()).ok()),
+            StepPrompt::ReviewStage { review, .. } => Some(review.0.pr().clone()),
+            StepPrompt::ReviewFixStage { fix, .. } => Some(fix.0.pr().clone()),
+            StepPrompt::Helper(_) | StepPrompt::Continue(_) => None,
+        };
         let argv = move || -> Result<Argv, String> {
-            let prompt = prompt.text(harness, limits, handoff.as_ref(), SystemTime::now)?;
+            let handoff_markdown = handoff.as_ref().and_then(|handoff| {
+                let cwd = handoff_cwd.as_ref()?;
+                let findings = handoff_pr
+                    .as_ref()
+                    .and_then(|pr| {
+                        state_dir
+                            .as_deref()
+                            .map(|dir| crate::review_findings::open_handoff_findings(dir, pr))
+                    })
+                    .unwrap_or_default();
+                let runs_in = crate::transcripts::RunsIn::default();
+                let session_id = handoff
+                    .session_id()
+                    .and_then(|id| crate::transcripts::SessionId::parse(id.as_str()));
+                let bundle = crate::transcripts::build_session_handoff(
+                    &folders,
+                    &runs_in,
+                    Some(handoff.from().harness()),
+                    session_id.as_ref(),
+                    cwd,
+                    &findings,
+                    crate::transcripts::HandoffBudget::DEFAULT,
+                );
+                Some(bundle.markdown)
+            });
+            let prompt = prompt.text_with_handoff(
+                harness,
+                limits,
+                handoff.as_ref(),
+                handoff_markdown.as_deref(),
+                SystemTime::now,
+            )?;
             ops::write_step_prompt(&files.prompt, &prompt)?;
             ops::unattended_step_argv(
                 &lune_bin,
@@ -13885,5 +13980,50 @@ mod tests {
             h.actor.registry.repositories_sharing_turns(),
             &BTreeSet::from([SharedRepository::parse("github.com/acme/widget").unwrap()])
         );
+    }
+
+    #[test]
+    fn step_prompt_text_with_handoff_includes_lead_and_budgeted_bundle() {
+        let handoff: lune_domain::flows::Handoff = serde_json::from_str(
+            r#"{"from":"claude","stage_index":0,"detail":null,"session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        )
+        .unwrap();
+        let prompt = StepPrompt::Helper("Fix merge conflicts".to_owned());
+        let text = prompt
+            .text_with_handoff(
+                FlowHarness::Codex,
+                FlowPolicy::default_policy().step_limits(),
+                Some(&handoff),
+                Some("# Session Handoff\n\n## Original Request\nKeep auth working"),
+                || std::time::SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(text.as_str().contains(handoff.lead().as_str()));
+        assert!(text.as_str().contains("# Session Handoff"));
+        assert!(text.as_str().contains("Keep auth working"));
+    }
+
+    #[test]
+    fn step_prompt_text_with_handoff_sanitizes_nul_and_fits_near_byte_limit() {
+        let handoff: lune_domain::flows::Handoff = serde_json::from_str(
+            r#"{"from":"claude","stage_index":0,"detail":null,"session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        )
+        .unwrap();
+        let base_prompt = "a".repeat(
+            lune_domain::flows::STEP_PROMPT_BYTES_MAX - ops::STEP_PROMPT_SUFFIX_BYTES_MAX - 2048,
+        );
+        let huge_handoff = format!("# Session Handoff\0\n\n{}", "b".repeat(16_384));
+        let text = StepPrompt::Helper(base_prompt)
+            .text_with_handoff(
+                FlowHarness::Codex,
+                FlowPolicy::default_policy().step_limits(),
+                Some(&handoff),
+                Some(&huge_handoff),
+                || std::time::SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(text.as_str().len() <= lune_domain::flows::STEP_PROMPT_BYTES_MAX);
+        assert!(!text.as_str().as_bytes().contains(&0));
+        assert!(text.as_str().contains(handoff.lead().as_str()));
     }
 }

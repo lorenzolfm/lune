@@ -102,6 +102,7 @@ mod statusbar;
 pub mod step;
 mod subscriptions;
 mod sweep;
+mod switch_handoff;
 mod talk;
 mod term_cli;
 mod terminal;

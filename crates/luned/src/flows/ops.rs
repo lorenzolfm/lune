@@ -57,6 +57,11 @@ pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 const TRIAGE_PROMPT_ARGV_BYTES_MAX: usize = 32 * 1024;
 const STEP_LIMITS_SEPARATOR: &str = "\n\n";
 const STEP_LIMITS_NOTICE_BYTES_MAX: usize = 512;
+
+pub(crate) const STEP_PROMPT_SUFFIX_BYTES_MAX: usize = "\n\n".len()
+    + REPORT_BLOCKER_CLAUSE.len()
+    + STEP_LIMITS_SEPARATOR.len()
+    + STEP_LIMITS_NOTICE_BYTES_MAX;
 const UNTRUSTED_PR_OPEN_TAG: &str = "<untrusted-pr-data>";
 const UNTRUSTED_PR_CLOSE_TAG: &str = "</untrusted-pr-data>";
 

@@ -470,6 +470,7 @@ actions! {
     FileIssue,
     IssueFromLink,
     NewAgent,
+    SwitchHarness,
     SleepAgent,
     WakeAgent,
     Agents,
@@ -1396,6 +1397,14 @@ impl Action {
                 'n',
                 "New",
                 &["bare", "plain", "session", "claude", "pi", "agy", "codex"],
+            ),
+            Action::SwitchHarness => sub(
+                Domain::Agent,
+                'H',
+                "Switch harness…",
+                &[
+                    "handoff", "provider", "swap", "claude", "pi", "agy", "codex",
+                ],
             ),
             Action::SleepAgent => sub(
                 Domain::Agent,

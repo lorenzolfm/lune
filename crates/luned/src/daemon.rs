@@ -65,17 +65,18 @@ use crate::api::{
     HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse, InspectPullAckRequest,
     InspectPullAckResponse, InspectReviewPostRequest, InspectReviewPostResponse,
     IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest, JournalResponse,
-    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
-    ListQuickCommandsRequest, ListQuickCommandsResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListScratchRequest,
-    ListScratchResponse, ListSessionsRequest, ListSessionsResponse, ListSkillsRequest,
-    ListSkillsResponse, ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest,
-    ListWorktreeFilesResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
-    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    KeepChecksRequest, KeepChecksResponse, KeepHandoffRequest, KeepHandoffResponse,
+    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
+    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
+    ListFlowsResponse, ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
+    ListGithubRepositoriesResponse, ListListeningPortsRequest, ListListeningPortsResponse,
+    ListOrchestratorsRequest, ListOrchestratorsResponse, ListQuickCommandsRequest,
+    ListQuickCommandsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListScratchRequest, ListScratchResponse,
+    ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
+    ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest, ListWorktreeFilesResponse,
+    MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest, MoveFlowResponse,
+    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
     OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
     PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
     PromoteScratchRequest, PromoteScratchResponse, PruneRequest, PruneResponse, PrunesRequest,
@@ -391,6 +392,7 @@ pub async fn serve(
         layouts.clone(),
         wake_github_flows,
         overnight,
+        folders.clone(),
     )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
@@ -604,6 +606,7 @@ async fn sweep_keeps(folder: PathBuf) -> Infallible {
             keeps::sweep_kind(&folder, images::FOLDER, now);
             keeps::sweep_kind(&folder, printed::FOLDER, now);
             keeps::sweep_kind(&folder, checks::FOLDER, now);
+            keeps::sweep_kind(&folder, transcripts::HANDOFF_KEPT_KIND, now);
         });
         if let Err(error) = swept.await
             && !error.is_cancelled()
@@ -1179,6 +1182,120 @@ impl Daemon for Host {
             .await?
             .map_err(PreconditionFailed::new)?;
         Ok(Response::new(kept.to_api()))
+    }
+
+    async fn keep_handoff(
+        &self,
+        request: Request<KeepHandoffRequest>,
+    ) -> Result<Response<KeepHandoffResponse>, Status> {
+        let KeepHandoffRequest {
+            on,
+            source_harness,
+            session_id,
+            cwd,
+            budget_tokens,
+            pr_url,
+        } = request.into_inner();
+        let cwd = Dir::parse(&cwd).map_err(|why| InvalidRequest::new(format!("cwd: {why}")))?;
+        let session_id = match session_id {
+            Some(raw) => Some(
+                SessionId::parse(&raw)
+                    .ok_or_else(|| InvalidRequest::new("session_id: invalid session id"))?,
+            ),
+            None => None,
+        };
+        let parsed_harness = match source_harness {
+            Some(raw) => match api::Harness::try_from(raw) {
+                Ok(api::Harness::ClaudeCode) => Some(Harness::ClaudeCode),
+                Ok(api::Harness::Pi) => Some(Harness::Pi),
+                Ok(api::Harness::Antigravity) => Some(Harness::Antigravity),
+                Ok(api::Harness::Codex) => Some(Harness::Codex),
+                Ok(api::Harness::Custom) => None,
+                Ok(api::Harness::Unspecified) => {
+                    return Err(InvalidRequest::new(
+                        "source_harness: unspecified harness is not valid",
+                    )
+                    .into());
+                }
+                Err(_) => {
+                    return Err(InvalidRequest::new(format!(
+                        "source_harness: unknown harness {raw}"
+                    ))
+                    .into());
+                }
+            },
+            None => None,
+        };
+        let budget = match budget_tokens {
+            Some(tokens) => transcripts::HandoffBudget::parse(tokens)
+                .map_err(|why| InvalidRequest::new(format!("budget_tokens: {why}")))?,
+            None => transcripts::HandoffBudget::DEFAULT,
+        };
+        let pr = pr_url
+            .as_deref()
+            .map(|raw| {
+                lune_protocol::github::GitHubPullPage::parse(raw)
+                    .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))
+            })
+            .transpose()?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .keep_handoff(KeepHandoffRequest {
+                    on: None,
+                    source_harness,
+                    session_id: session_id.map(|id| id.as_str().to_owned()),
+                    cwd: cwd.as_str().to_owned(),
+                    budget_tokens: budget_tokens.map(|_| budget.tokens_u32()),
+                    pr_url: pr.map(|page| page.url().to_owned()),
+                })
+                .await;
+        }
+        let folders = self.folders.clone();
+        let agents = self.ask(Command::AllAgents).await?;
+        let runs_in = transcripts::RunsIn::of(&agents);
+        let kept = blocking(move || -> Result<_, PreconditionFailed> {
+            let runtime =
+                folder::find().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
+            let findings = match pr.as_ref() {
+                Some(page) => match state::folder() {
+                    Ok(state_dir) => {
+                        crate::review_findings::open_handoff_findings(&state_dir, page)
+                    }
+                    Err(why) => {
+                        log::say(&format!(
+                            "handoff review findings skipped because state folder is unset: {why}"
+                        ));
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
+            let bundle = transcripts::build_session_handoff(
+                &folders,
+                &runs_in,
+                parsed_harness,
+                session_id.as_ref(),
+                &cwd,
+                &findings,
+                budget,
+            );
+            transcripts::write_handoff_bundle(&runtime, bundle, SystemTime::now())
+                .map_err(PreconditionFailed::new)
+        })
+        .await??;
+        let has_transcript = kept.bundle.has_transcript();
+        let turns_included = u32::try_from(kept.bundle.turns_included()).unwrap_or(u32::MAX);
+        let turns_omitted = u32::try_from(kept.bundle.turns_omitted()).unwrap_or(u32::MAX);
+        let notice = kept.bundle.notice().map(str::to_owned);
+        Ok(Response::new(KeepHandoffResponse {
+            path: kept.path,
+            estimated_tokens: u32::try_from(kept.bundle.estimated_tokens).unwrap_or(u32::MAX),
+            turns_included,
+            turns_omitted,
+            findings_included: u32::try_from(kept.bundle.findings_included).unwrap_or(u32::MAX),
+            has_transcript,
+            notice,
+        }))
     }
 
     async fn list_repositories(

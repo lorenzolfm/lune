@@ -399,6 +399,10 @@ pub enum Event {
         menu: MenuId,
         checks: Result<checks::Failing, String>,
     },
+    Handoff {
+        menu: MenuId,
+        handoff: Result<crate::switch_handoff::KeptHandoff, String>,
+    },
     Hardware {
         on: Machine,
         used: Result<luned::hardware::Use, String>,
@@ -3466,6 +3470,14 @@ enum Effect {
         on: Machine,
         page: PullPage,
     },
+    Handoff {
+        menu: MenuId,
+        on: Machine,
+        source_harness: Option<lune_domain::agent::Harness>,
+        session_id: Option<SessionId>,
+        cwd: Dir,
+        pr_page: Option<PullPage>,
+    },
     Brief {
         number: BriefId,
         brief: brief::Brief,
@@ -5014,6 +5026,48 @@ impl Runner {
                         Event::Checks {
                             menu,
                             checks: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Handoff {
+                menu,
+                on,
+                source_harness,
+                session_id,
+                cwd,
+                pr_page,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Handoff {
+                                menu,
+                                handoff: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = crate::switch_handoff::keep(
+                    crate::switch_handoff::HandoffRequest {
+                        menu,
+                        on,
+                        source_harness,
+                        session_id,
+                        cwd,
+                        pr_page,
+                    },
+                    luned,
+                    &self.events,
+                ) {
+                    app.apply_at(
+                        Event::Handoff {
+                            menu,
+                            handoff: Err(busy.to_string()),
                         },
                         now,
                     );
@@ -7698,6 +7752,13 @@ impl App {
                 },
                 now,
             ),
+            Effect::Handoff { menu, .. } => self.apply_at(
+                Event::Handoff {
+                    menu,
+                    handoff: Err(why),
+                },
+                now,
+            ),
             Effect::Brief { number, .. } => self.apply_at(
                 Event::Briefed {
                     number,
@@ -9138,6 +9199,11 @@ impl App {
                         self.follow(asked, now);
                     }
                 }
+                true
+            }
+            Event::Handoff { menu, handoff } => {
+                let asked = self.sidebar.handoff(menu, handoff);
+                self.follow(asked, now);
                 true
             }
             Event::Hardware { on, used } => {
@@ -14063,6 +14129,23 @@ impl App {
             }
             Asked::Checks { menu, on, page } => {
                 self.queue_effect(Effect::Checks { menu, on, page });
+            }
+            Asked::Handoff {
+                menu,
+                on,
+                terminal,
+                cwd,
+                pr_page,
+            } => {
+                let (source_harness, session_id) = self.sidebar.seated_agent(&on, terminal);
+                self.queue_effect(Effect::Handoff {
+                    menu,
+                    on,
+                    source_harness,
+                    session_id,
+                    cwd,
+                    pr_page,
+                });
             }
             Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, now),
