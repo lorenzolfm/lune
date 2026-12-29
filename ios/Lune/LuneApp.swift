@@ -112,6 +112,7 @@ struct LuneApp: App {
 private struct MainTabs: View {
     @Environment(Luned.self) private var luned
     @Environment(PushRouter.self) private var pushRouter
+    @Environment(PairingCoordinator.self) private var pairing
     @State private var asking = false
     @State private var machines = false
     @State private var chats = ChatHistory()
@@ -144,6 +145,11 @@ private struct MainTabs: View {
             asking = false
             machines = false
             chats.full = false
+        }
+        .overlay(alignment: .top) {
+            if pairing.isPairing && !machines {
+                PairingProgressOverlay()
+            }
         }
         .sheet(isPresented: $asking) {
             AskSheet(asking: $asking, chats: $chats)
@@ -255,6 +261,29 @@ private struct UsageTab: View {
         if let model = luned.model {
             UsageView(model: model)
         }
+    }
+}
+
+private struct PairingProgressOverlay: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityHidden(true)
+            Text("Pairing…")
+                .font(Palette.Typography.rowSubtitle.weight(.medium))
+                .foregroundStyle(Palette.text)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Palette.surface, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Palette.border, lineWidth: 1)
+        }
+        .padding(.top, 8)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
     }
 }
 

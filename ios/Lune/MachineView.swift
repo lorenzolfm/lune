@@ -11,6 +11,7 @@ struct MachineView: View {
     @State private var refused: String?
     @State private var confirmation: DestructiveConfirmation?
     @State private var scanning = false
+    @State private var isVisible = false
 
     var body: some View {
         MoonList {
@@ -25,7 +26,7 @@ struct MachineView: View {
                             .font(.headline)
                             .multilineTextAlignment(.center)
                         Text(
-                            "Watch agents and terminals running on your computer over Tailscale. Make sure Tailscale is active on both devices, then add your machine's name below."
+                            "Watch agents and terminals running on your computer over Tailscale. Make sure Tailscale is active on both devices, then scan a pairing QR code or add your machine's name below."
                         )
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
@@ -127,9 +128,11 @@ struct MachineView: View {
             }
         }
         .destructiveConfirmation($confirmation)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .sheet(isPresented: $scanning) {
-            QRScannerSheet { payload in
-                pairScanned(payload)
+            QRScannerSheet { link in
+                pairScanned(link)
             }
         }
     }
@@ -177,14 +180,7 @@ struct MachineView: View {
         }
     }
 
-    private func pairScanned(_ payload: String) {
-        guard let link = PairingLink(code: payload) else {
-            let why = "That QR code is not a valid Lune pairing link."
-            refused = why
-            announcements.post(Spoken.error(why))
-            sensory.fire(.error)
-            return
-        }
+    private func pairScanned(_ link: PairingLink) {
         refused = nil
         Task {
             let result = await pairing.pair(
@@ -194,7 +190,11 @@ struct MachineView: View {
                 announcements: announcements
             )
             if case .failure(let failure) = result {
-                refused = failure.message
+                if isVisible {
+                    refused = failure.message
+                } else {
+                    pairing.alertMessage = failure.message
+                }
             }
         }
     }

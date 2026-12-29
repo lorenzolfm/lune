@@ -2,8 +2,6 @@ import Foundation
 import LunePhone
 import Observation
 import SwiftUI
-import UIKit
-import Vision
 import VisionKit
 
 struct PairingLink: Equatable, Sendable {
@@ -103,163 +101,200 @@ struct PairingFailure: Error, Equatable {
     let message: String
 }
 
-struct QRScannerSheet: View {
-    let onScan: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var failure: String?
+struct QRScannerUnavailable: Equatable, Sendable {
+    private enum Kind: Equatable, Sendable {
+        case unsupported
+        case cameraRestricted
+        case startFailed(String)
+    }
 
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let failure {
-                    ContentUnavailableView(
-                        "Camera unavailable",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text(failure)
-                    )
-                } else if DataScannerViewController.isSupported
-                    && DataScannerViewController.isAvailable
-                {
-                    QRDataScannerView(
-                        onCode: { payload in
-                            dismiss()
-                            onScan(payload)
-                        },
-                        onFailure: { message in
-                            failure = message
-                        }
-                    )
-                    .ignoresSafeArea()
-                } else {
-                    ContentUnavailableView(
-                        "Camera unavailable",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text(
-                            "Allow camera access in Settings or enter your machine's Tailscale name manually."
-                        )
-                    )
-                }
-            }
-            .navigationTitle("Scan QR code")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
+    private let kind: Kind
+
+    private init(kind: Kind) {
+        if case .startFailed(let message) = kind {
+            assert(!message.isEmpty)
+            assert(message == message.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        self.kind = kind
+    }
+
+    var message: String {
+        switch kind {
+        case .unsupported:
+            "This device does not support QR scanning. Enter your machine's Tailscale name manually."
+        case .cameraRestricted:
+            "Allow camera access in Settings or enter your machine's Tailscale name manually."
+        case .startFailed(let message):
+            message
+        }
+    }
+
+    var canOpenSettings: Bool {
+        switch kind {
+        case .unsupported: false
+        case .cameraRestricted, .startFailed: true
+        }
+    }
+
+    static let unsupported = QRScannerUnavailable(kind: .unsupported)
+    static let cameraRestricted = QRScannerUnavailable(kind: .cameraRestricted)
+
+    static func initial(isSupported: Bool, isAvailable: Bool) -> QRScannerUnavailable? {
+        guard isSupported else { return .unsupported }
+        guard isAvailable else { return .cameraRestricted }
+        return nil
+    }
+
+    static func from(_ reason: DataScannerViewController.ScanningUnavailable)
+        -> QRScannerUnavailable
+    {
+        switch reason {
+        case .unsupported: .unsupported
+        case .cameraRestricted: .cameraRestricted
+        @unknown default: .cameraRestricted
+        }
+    }
+
+    static func from(startError error: any Error) -> QRScannerUnavailable {
+        if let unavailable = error as? DataScannerViewController.ScanningUnavailable {
+            return from(unavailable)
+        }
+        let description = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !description.isEmpty else { return .cameraRestricted }
+        let mapped = QRScannerUnavailable(kind: .startFailed(description))
+        assert(!mapped.message.isEmpty)
+        return mapped
     }
 }
 
-private struct QRDataScannerView: UIViewControllerRepresentable {
-    let onCode: (String) -> Void
-    let onFailure: (String) -> Void
-
-    func makeUIViewController(context: Context) -> QRScannerHostController {
-        QRScannerHostController(onCode: onCode, onFailure: onFailure)
-    }
-
-    func updateUIViewController(_ uiViewController: QRScannerHostController, context: Context) {}
-
-    static func dismantleUIViewController(
-        _ uiViewController: QRScannerHostController,
-        coordinator: ()
-    ) {
-        uiViewController.stop()
-    }
+enum QRScanOutcome: Equatable, Sendable {
+    case accepted(PairingLink)
+    case invalid(String)
+    case ignored
 }
 
-private final class QRScannerHostController: UIViewController, DataScannerViewControllerDelegate {
-    private let onCode: (String) -> Void
-    private let onFailure: (String) -> Void
-    private let scanner: DataScannerViewController
-    private var handled = false
+struct QRScannerState: Equatable, Sendable {
+    static let invalidLinkMessage = "That QR code is not a valid Lune pairing link."
+    static let batchPayloadsMax = 32
 
-    init(onCode: @escaping (String) -> Void, onFailure: @escaping (String) -> Void) {
-        self.onCode = onCode
-        self.onFailure = onFailure
-        self.scanner = DataScannerViewController(
-            recognizedDataTypes: [.barcode(symbologies: [.qr])],
-            qualityLevel: .balanced,
-            recognizesMultipleItems: false,
-            isHighFrameRateTrackingEnabled: false,
-            isPinchToZoomEnabled: true,
-            isGuidanceEnabled: true,
-            isHighlightingEnabled: true
-        )
-        super.init(nibName: nil, bundle: nil)
+    private enum Phase: Equatable, Sendable {
+        case ready
+        case invalid(lastPayload: String, showingNotice: Bool)
+        case accepted(PairingLink)
+        case unavailable(QRScannerUnavailable)
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    private var phase: Phase
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        scanner.delegate = self
-        addChild(scanner)
-        scanner.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(scanner.view)
-        NSLayoutConstraint.activate([
-            scanner.view.topAnchor.constraint(equalTo: view.topAnchor),
-            scanner.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            scanner.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scanner.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-        ])
-        scanner.didMove(toParent: self)
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        guard !handled, !scanner.isScanning else { return }
-        do {
-            try scanner.startScanning()
-        } catch {
-            onFailure(error.localizedDescription)
+    init(initialUnavailable: QRScannerUnavailable? = nil) {
+        if let initialUnavailable {
+            self.phase = .unavailable(initialUnavailable)
+        } else {
+            self.phase = .ready
         }
     }
 
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        stop()
+    var hasAccepted: Bool {
+        if case .accepted = phase { true } else { false }
     }
 
-    func stop() {
-        if scanner.isScanning {
-            scanner.stopScanning()
+    var unavailable: QRScannerUnavailable? {
+        if case .unavailable(let reason) = phase { reason } else { nil }
+    }
+
+    var invalidNotice: String? {
+        if case .invalid(_, showingNotice: true) = phase { Self.invalidLinkMessage } else { nil }
+    }
+
+    var isScanning: Bool {
+        switch phase {
+        case .ready, .invalid: true
+        case .accepted, .unavailable: false
         }
     }
 
-    func dataScanner(
-        _ dataScanner: DataScannerViewController,
-        didAdd addedItems: [RecognizedItem],
-        allItems: [RecognizedItem]
-    ) {
-        handle(addedItems, from: dataScanner)
+    mutating func receive(payload: String) -> QRScanOutcome {
+        guard isScanning else { return .ignored }
+        if let link = PairingLink(code: payload) {
+            phase = .accepted(link)
+            assert(hasAccepted)
+            assert(unavailable == nil)
+            assert(invalidNotice == nil)
+            return .accepted(link)
+        }
+        let normalized = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if case .invalid(let lastPayload, _) = phase, normalized == lastPayload {
+            return .ignored
+        }
+        phase = .invalid(lastPayload: normalized, showingNotice: true)
+        assert(invalidNotice == Self.invalidLinkMessage)
+        assert(!hasAccepted)
+        return .invalid(Self.invalidLinkMessage)
     }
 
-    func dataScanner(
-        _ dataScanner: DataScannerViewController,
-        didTapOn item: RecognizedItem
-    ) {
-        handle([item], from: dataScanner)
-    }
-
-    private func handle(
-        _ items: [RecognizedItem],
-        from scanner: DataScannerViewController
-    ) {
-        guard !handled else { return }
-        for item in items {
-            if case .barcode(let barcode) = item,
-                let payload = barcode.payloadStringValue
-            {
-                handled = true
-                scanner.stopScanning()
-                onCode(payload)
-                return
+    mutating func receive(payloads: [String]) -> QRScanOutcome {
+        assert(Self.batchPayloadsMax > 0)
+        guard isScanning else { return .ignored }
+        let bounded = payloads.prefix(Self.batchPayloadsMax)
+        for payload in bounded {
+            if let link = PairingLink(code: payload) {
+                phase = .accepted(link)
+                assert(hasAccepted)
+                assert(invalidNotice == nil)
+                return .accepted(link)
             }
+        }
+        for payload in bounded {
+            let outcome = receive(payload: payload)
+            switch outcome {
+            case .invalid:
+                assert(invalidNotice == Self.invalidLinkMessage)
+                return outcome
+            case .ignored:
+                continue
+            case .accepted:
+                assertionFailure("valid pairing link should have been accepted in the first pass")
+                return outcome
+            }
+        }
+        return .ignored
+    }
+
+    mutating func dismissInvalidNotice() {
+        if case .invalid(let lastPayload, showingNotice: true) = phase {
+            phase = .invalid(lastPayload: lastPayload, showingNotice: false)
+        }
+        assert(invalidNotice == nil)
+    }
+
+    @discardableResult
+    mutating func markUnavailable(_ reason: QRScannerUnavailable) -> Bool {
+        switch phase {
+        case .accepted:
+            return false
+        case .unavailable(let existing) where existing == reason:
+            return false
+        case .ready, .invalid, .unavailable:
+            phase = .unavailable(reason)
+            assert(unavailable == reason)
+            assert(invalidNotice == nil)
+            assert(!hasAccepted)
+            return true
+        }
+    }
+
+    mutating func refreshAvailability(isSupported: Bool, isAvailable: Bool) {
+        if case .accepted = phase { return }
+        if let reason = QRScannerUnavailable.initial(
+            isSupported: isSupported, isAvailable: isAvailable)
+        {
+            phase = .unavailable(reason)
+            assert(unavailable == reason)
+            assert(invalidNotice == nil)
+        } else if case .unavailable = phase {
+            phase = .ready
+            assert(isScanning)
+            assert(unavailable == nil)
         }
     }
 }
