@@ -8,10 +8,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use luned::headless::{self, Harness};
+use luned::keys::SingleKeyShortcuts;
 use luned::program::{self, Cancel, Ran, Wanted};
 use luned::transcripts::{Digest, Ends, IDS_MAX, Reading, SessionId, StepsMax, digest_end};
 use luned::{AnswerWith, Destination, NonEmpty, OneAnswer, one_answer};
@@ -785,13 +786,13 @@ impl Briefing {
         }
     }
 
-    pub fn closes(&self, key: &KeyEvent) -> bool {
-        let gives_up = match key.code {
-            KeyCode::Esc => key.modifiers.is_empty(),
-            KeyCode::Char('c') => key.modifiers == KeyModifiers::CONTROL,
-            _ => false,
-        };
-        matches!(self.stage, Stage::Written { .. }) || gives_up
+    pub fn closes(&self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> bool {
+        match self.stage {
+            Stage::Asking { .. } => key.kind == KeyEventKind::Press && menu::closes(key),
+            Stage::Written { .. } => {
+                menu::overlay_dismisses(key, shortcuts, menu::OverlayEsc::Closes)
+            }
+        }
     }
 
     pub fn clicked(&self) -> bool {
@@ -808,6 +809,7 @@ impl Briefing {
         over: Rect,
         wall: SystemTime,
         reads: bool,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some(box_room) = BoxRoom::of(over) else {
@@ -853,11 +855,12 @@ impl Briefing {
                 layout,
                 ..
             } => {
-                let closes = if offers {
-                    Hint::AnyOtherKey
+                let dismiss = if offers {
+                    menu::OverlayDismiss::OtherKeys
                 } else {
-                    Hint::AnyKey
+                    menu::OverlayDismiss::AnyKey
                 };
+                let closes = dismiss.hint(shortcuts);
                 let keys: &[(Hint, &str)] = if offers {
                     &[read_key, (closes, "Close")]
                 } else {
@@ -1719,12 +1722,21 @@ Its transcript is unknown: its harness names none for it.
     }
 
     fn shown(briefing: &mut Briefing, width: u16, height: u16) -> Vec<String> {
+        shown_with(briefing, width, height, SingleKeyShortcuts::Enabled)
+    }
+
+    fn shown_with(
+        briefing: &mut Briefing,
+        width: u16,
+        height: u16,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Vec<String> {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
         for row in area.rows() {
             buffer.set_string(row.x, row.y, "z".repeat(usize::from(width)), Style::new());
         }
-        briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, false);
+        briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, false, shortcuts);
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != "z") {
             assert!(
                 moonlight::all().contains(&cell.fg),
@@ -1763,9 +1775,9 @@ Its transcript is unknown: its harness names none for it.
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
             ]
         );
-        assert!(!briefing.closes(&key(KeyCode::Char('j'))));
+        assert!(!briefing.closes(&key(KeyCode::Char('j')), SingleKeyShortcuts::Enabled));
         assert!(!briefing.clicked());
-        assert!(briefing.closes(&key(KeyCode::Esc)));
+        assert!(briefing.closes(&key(KeyCode::Esc), SingleKeyShortcuts::Enabled));
         assert!(briefing.turning());
 
         let said =
@@ -1787,7 +1799,7 @@ Its transcript is unknown: its harness names none for it.
                 "zzz╰──────────────────────────────────────────────────────────╯zzz",
             ]
         );
-        assert!(briefing.closes(&key(KeyCode::Char('j'))));
+        assert!(briefing.closes(&key(KeyCode::Char('j')), SingleKeyShortcuts::Enabled));
         assert!(briefing.clicked());
         assert!(!briefing.turning());
 
@@ -1827,7 +1839,13 @@ Its transcript is unknown: its harness names none for it.
         let footer = |briefing: &mut Briefing, reads: bool| {
             let area = Rect::new(0, 0, 66, 9);
             let mut buffer = Buffer::empty(area);
-            briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, reads);
+            briefing.draw(
+                &mut buffer,
+                area,
+                SystemTime::UNIX_EPOCH,
+                reads,
+                SingleKeyShortcuts::Enabled,
+            );
             (0..area.height)
                 .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
                 .filter(|row: &String| row.contains("Close"))
@@ -1863,7 +1881,13 @@ Its transcript is unknown: its harness names none for it.
         let _ = briefing.read_aloud();
         let area = Rect::new(0, 0, 66, 9);
         let mut buffer = Buffer::empty(area);
-        briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, true);
+        briefing.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            true,
+            SingleKeyShortcuts::Enabled,
+        );
         let rows: Vec<String> = (0..area.height)
             .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
@@ -1920,7 +1944,13 @@ Its transcript is unknown: its harness names none for it.
         let mut paint = |width: u16, height: u16| {
             let area = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);
-            briefing.draw(&mut buffer, area, drawn.system, false)
+            briefing.draw(
+                &mut buffer,
+                area,
+                drawn.system,
+                false,
+                SingleKeyShortcuts::Enabled,
+            )
         };
         assert_eq!(
             paint(40, 4).0.wait(drawn, drawn),
@@ -1957,13 +1987,13 @@ Its transcript is unknown: its harness names none for it.
         let area = Rect::new(0, 0, 100, 14);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut first = Buffer::empty(area);
-        briefing.draw(&mut first, area, t0, true);
+        briefing.draw(&mut first, area, t0, true, SingleKeyShortcuts::Enabled);
         assert_eq!(briefing.stats.wraps, 1);
 
         for frame in 1..=10u64 {
             let wall = t0 + Duration::from_millis(frame * 100);
             let mut next = Buffer::empty(area);
-            briefing.draw(&mut next, area, wall, true);
+            briefing.draw(&mut next, area, wall, true, SingleKeyShortcuts::Enabled);
             assert_eq!(next, first);
         }
         assert_eq!(
@@ -1972,9 +2002,9 @@ Its transcript is unknown: its harness names none for it.
         );
 
         let mut no_read = Buffer::empty(area);
-        briefing.draw(&mut no_read, area, t0, false);
+        briefing.draw(&mut no_read, area, t0, false, SingleKeyShortcuts::Enabled);
         let _ = briefing.read_aloud();
-        briefing.draw(&mut no_read, area, t0, true);
+        briefing.draw(&mut no_read, area, t0, true, SingleKeyShortcuts::Enabled);
         assert_eq!(
             briefing.stats.wraps, 1,
             "footer changes do not rewrap written brief lines"
@@ -1982,17 +2012,86 @@ Its transcript is unknown: its harness names none for it.
 
         let narrower = Rect::new(0, 0, 64, 14);
         let mut narrower_buf = Buffer::empty(narrower);
-        briefing.draw(&mut narrower_buf, narrower, t0, true);
+        briefing.draw(
+            &mut narrower_buf,
+            narrower,
+            t0,
+            true,
+            SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(briefing.stats.wraps, 2);
-        briefing.draw(&mut narrower_buf, narrower, t0, true);
+        briefing.draw(
+            &mut narrower_buf,
+            narrower,
+            t0,
+            true,
+            SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(briefing.stats.wraps, 2);
 
         let taller = Rect::new(0, 0, 64, 18);
         let mut taller_buf = Buffer::empty(taller);
-        briefing.draw(&mut taller_buf, taller, t0, true);
+        briefing.draw(
+            &mut taller_buf,
+            taller,
+            t0,
+            true,
+            SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(briefing.stats.wraps, 3);
-        briefing.draw(&mut taller_buf, taller, t0, true);
+        briefing.draw(
+            &mut taller_buf,
+            taller,
+            t0,
+            true,
+            SingleKeyShortcuts::Enabled,
+        );
         assert_eq!(briefing.stats.wraps, 3);
+    }
+
+    #[test]
+    fn written_brief_respects_single_key_shortcut_modes() {
+        let mut briefing = asked(1, "Brief of lune");
+        briefing.written(Written {
+            at: None,
+            said: Ok("- lune: done".to_owned()),
+        });
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let alt_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
+
+        for mode in [SingleKeyShortcuts::Alt, SingleKeyShortcuts::Disabled] {
+            assert!(!briefing.closes(&key(KeyCode::Char('j')), mode));
+            assert!(!briefing.closes(&key(KeyCode::Char('q')), mode));
+            assert!(briefing.closes(&key(KeyCode::Esc), mode));
+            assert!(briefing.closes(&ctrl_c, mode));
+            assert!(briefing.closes(&key(KeyCode::Enter), mode));
+            assert!(briefing.closes(&key(KeyCode::Char(' ')), mode));
+            assert_eq!(
+                briefing.closes(&alt_q, mode),
+                mode == SingleKeyShortcuts::Alt
+            );
+
+            let rendered = shown_with(&mut briefing, 66, 9, mode).join("\n");
+            assert!(rendered.contains("<ESC> - Close"), "{rendered}");
+            assert!(!rendered.contains("<any key>"), "{rendered}");
+            assert!(!rendered.contains("<any other key>"), "{rendered}");
+
+            let area = Rect::new(0, 0, 66, 9);
+            let mut buffer = Buffer::empty(area);
+            briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, true, mode);
+            let with_read: String = (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                with_read.contains("<Alt u> - Read aloud, <ESC> - Close"),
+                "{with_read}"
+            );
+        }
     }
 
     #[test]
