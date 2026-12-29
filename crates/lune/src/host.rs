@@ -336,8 +336,8 @@ pub enum Event {
     },
     WelcomeLoaded {
         on: Machine,
-        repositories: Option<Vec<luned::repositories::Repository>>,
-        scratch: Option<Vec<luned::repositories::scratch::ScratchFolder>>,
+        repositories: Result<Vec<luned::repositories::Repository>, String>,
+        scratch: Result<Vec<luned::repositories::scratch::ScratchFolder>, String>,
     },
     Unclosed {
         on: Machine,
@@ -4939,13 +4939,13 @@ impl Runner {
     }
 
     fn load_welcome_if_needed(&mut self, app: &mut App) {
-        if app.pane.right().is_some() || !app.welcome.needs_load() {
+        if app.pane.right().is_some() {
             return;
         }
-        app.welcome.mark_loading();
-        self.perform_load_welcome(app, Machine::Local);
-        for remote in app.configured_remotes.iter().cloned().collect::<Vec<_>>() {
-            self.perform_load_welcome(app, Machine::Remote(remote));
+        let machines = app.welcome.machines_needing_load(&app.configured_remotes);
+        for on in machines {
+            app.welcome.mark_loading(&on);
+            self.perform_load_welcome(app, on);
         }
     }
 
@@ -7433,26 +7433,29 @@ impl Runner {
     }
 
     fn perform_load_welcome(&mut self, app: &mut App, on: Machine) {
-        let Ok(luned) = self.luned().map(Path::to_owned) else {
-            app.welcome.invalidate();
-            return;
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.welcome.mark_failed(&on, why);
+                return;
+            }
         };
-        let Ok(slot) = jobs::try_slot() else {
-            app.welcome.invalidate();
-            return;
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.welcome.mark_failed(&on, busy.to_string());
+                return;
+            }
         };
         let events = self.events.to_loop();
         self.keep_change(slot.run(move || {
-            let mut repositories = None;
-            let mut scratch = None;
-            if let Ok(mut client) = Luned::at(&luned, &on, reach::ANSWER) {
-                if let Ok(found) = client.repositories() {
-                    repositories = Some(found.repositories);
-                }
-                if let Ok(folders) = client.scratch_folders() {
-                    scratch = Some(folders);
-                }
-            }
+            let (repositories, scratch) = match Luned::at(&luned, &on, reach::ANSWER) {
+                Ok(mut client) => (
+                    client.repositories().map(|found| found.repositories),
+                    client.scratch_folders(),
+                ),
+                Err(why) => (Err(why.clone()), Err(why)),
+            };
             events.deliver(Event::WelcomeLoaded {
                 on,
                 repositories,
@@ -9264,7 +9267,6 @@ impl App {
                     .into_iter()
                     .flatten()
                     .collect();
-                let remotes_changed = self.configured_remotes != configured;
                 let removed = self
                     .configured_remotes
                     .iter()
@@ -9292,8 +9294,11 @@ impl App {
                     })
                     .cloned()
                     .collect();
-                if remotes_changed || !reconnected_remotes.is_empty() {
-                    self.welcome.invalidate();
+                if !reconnected_remotes.is_empty() {
+                    for dest in &reconnected_remotes {
+                        self.welcome
+                            .invalidate_machine(&Machine::Remote(dest.clone()));
+                    }
                 }
                 let still_waiting_remotes: HashSet<Destination> = host
                     .remotes
@@ -9541,7 +9546,13 @@ impl App {
                 repositories,
                 scratch,
             } => {
-                self.welcome.apply_loaded(&on, repositories, scratch);
+                let keep = match &on {
+                    Machine::Local => true,
+                    Machine::Remote(dest) => self.configured_remotes.contains(dest),
+                };
+                if keep {
+                    self.welcome.apply_loaded(&on, repositories, scratch);
+                }
                 true
             }
             #[cfg(not(target_os = "macos"))]
@@ -12611,6 +12622,10 @@ impl App {
         match action {
             crate::welcome::WelcomeAction::None => false,
             crate::welcome::WelcomeAction::Changed => true,
+            crate::welcome::WelcomeAction::RetryLoad => {
+                self.welcome.retry_load();
+                true
+            }
             crate::welcome::WelcomeAction::StartScratch { on, prompt } => {
                 let opens = if prompt.trim().is_empty() {
                     self.first_agent()
@@ -43225,6 +43240,116 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+    }
+
+    #[test]
+    fn welcome_tracks_load_errors_retries_and_auto_selects_matching_repository() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        let _ = app.take_effects();
+
+        let remote: Destination = "dev@box".parse().unwrap();
+        let remote_machine = Machine::Remote(remote.clone());
+        app.configured_remotes.insert(remote);
+        assert_eq!(
+            app.welcome.machines_needing_load(&app.configured_remotes),
+            vec![Machine::Local, remote_machine.clone()]
+        );
+
+        app.welcome.mark_loading(&Machine::Local);
+        app.welcome.mark_loading(&remote_machine);
+        assert_eq!(
+            app.welcome.machines_needing_load(&app.configured_remotes),
+            Vec::<Machine>::new()
+        );
+
+        let repo_dir = Dir::parse("/tmp/projects/lune").unwrap();
+        let repo = luned::repositories::Repository::at(repo_dir.clone()).unwrap();
+        app.handle_at(
+            Event::WelcomeLoaded {
+                on: Machine::Local,
+                repositories: Ok(vec![repo]),
+                scratch: Ok(Vec::new()),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::WelcomeLoaded {
+                on: remote_machine.clone(),
+                repositories: Err("remote unreachable".to_owned()),
+                scratch: Err("remote unreachable".to_owned()),
+            },
+            now,
+        );
+        assert_eq!(
+            app.welcome.load_state(&Machine::Local),
+            Some(&crate::welcome::MachineLoad::Loaded)
+        );
+        assert_eq!(
+            app.welcome.load_state(&remote_machine),
+            Some(&crate::welcome::MachineLoad::Failed(
+                "remote unreachable".to_owned()
+            ))
+        );
+        assert_eq!(
+            app.welcome.machines_needing_load(&app.configured_remotes),
+            Vec::<Machine>::new()
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        assert_eq!(
+            app.welcome.machines_needing_load(&app.configured_remotes),
+            vec![remote_machine.clone()]
+        );
+
+        app.welcome.mark_loading(&remote_machine);
+        app.handle_at(
+            Event::WelcomeLoaded {
+                on: remote_machine.clone(),
+                repositories: Ok(Vec::new()),
+                scratch: Ok(Vec::new()),
+            },
+            now,
+        );
+        assert_eq!(
+            app.welcome.load_state(&remote_machine),
+            Some(&crate::welcome::MachineLoad::Loaded)
+        );
+
+        for ch in "lune".chars() {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(ch)))),
+                now,
+            );
+        }
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::At {
+                    on: Machine::Local,
+                    folder,
+                }) if folder == &crate::worktrees::Folder::from(&repo_dir)
+            )),
+            "Enter on matching repository opens repository instead of scratch: {effects:?}"
+        );
     }
 
     fn cmd(raw: &str) -> SuggestedCommand {
