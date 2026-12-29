@@ -104,12 +104,48 @@ const WAITING: usize = 16;
 
 const SHOWN_CHARS: usize = 200;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentRead {
+    Queue,
+    OrToggle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentName(String);
+
+impl AgentName {
+    #[must_use]
+    pub fn of(name: &str) -> Self {
+        let cleaned: String = name
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let label = one_line(&cleaned, SHOWN_CHARS);
+        let label = if label.is_empty() {
+            "agent".to_owned()
+        } else {
+            label
+        };
+        assert!(!label.is_empty(), "agent voice label is non-empty");
+        assert!(
+            !label.chars().any(char::is_control),
+            "agent voice label has no control characters"
+        );
+        Self(label)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Whose {
     Selection,
     Brief,
     Ask,
-    Agent(String),
+    Agent(AgentName),
     Said { on: Machine },
 }
 
@@ -188,7 +224,7 @@ impl Shown {
                     Whose::Selection => "selection".to_owned(),
                     Whose::Brief => "brief".to_owned(),
                     Whose::Ask => "ask".to_owned(),
-                    Whose::Agent(name) => name.clone(),
+                    Whose::Agent(name) => name.as_str().to_owned(),
                     Whose::Said { on: Machine::Local } => machines::local_name(),
                     Whose::Said {
                         on: Machine::Remote(on),
@@ -474,43 +510,82 @@ const LONG_WORD_CHARS_MIN: usize = 20;
 
 const WRAPS: &[char] = &['(', ')', '[', ']', '<', '>', '"', '\'', '`', '*', '_'];
 
-const _: () = assert!(LONG_WORD_CHARS_MIN > ID_CHARS_MIN);
+const FENCE_CHARS_MIN: usize = 3;
 
-fn opening_fence(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
-    let marker = trimmed.chars().next()?;
-    if !matches!(marker, '`' | '~') {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|c| *c == marker).count();
-    if count < 3 {
-        return None;
-    }
-    let rest = &trimmed[count..];
-    if marker == '`' && rest.contains('`') {
-        return None;
-    }
-    Some((marker, count))
+const _: () = assert!(LONG_WORD_CHARS_MIN > ID_CHARS_MIN);
+const _: () = assert!(FENCE_CHARS_MIN >= 3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceKind {
+    Backtick,
+    Tilde,
 }
 
-fn closes_fence(line: &str, marker: char, min_count: usize) -> bool {
-    let trimmed = line.trim();
-    trimmed.len() >= min_count && trimmed.chars().all(|c| c == marker)
+impl FenceKind {
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            b'`' => Some(Self::Backtick),
+            b'~' => Some(Self::Tilde),
+            _ => None,
+        }
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            Self::Backtick => b'`',
+            Self::Tilde => b'~',
+        }
+    }
+
+    fn char(self) -> char {
+        char::from(self.byte())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fence {
+    kind: FenceKind,
+    count: usize,
+}
+
+impl Fence {
+    fn open(line: &str) -> Option<Self> {
+        let trimmed = line.trim_start();
+        let kind = FenceKind::from_byte(*trimmed.as_bytes().first()?)?;
+        let marker = kind.char();
+        let rest = trimmed.trim_start_matches(marker);
+        let count = trimmed.len() - rest.len();
+        if count < FENCE_CHARS_MIN {
+            return None;
+        }
+        if kind == FenceKind::Backtick && rest.contains(marker) {
+            return None;
+        }
+        assert!(count >= FENCE_CHARS_MIN);
+        Some(Self { kind, count })
+    }
+
+    fn closed_by(self, line: &str) -> bool {
+        assert!(self.count >= FENCE_CHARS_MIN);
+        let trimmed = line.trim();
+        let marker = self.kind.byte();
+        trimmed.len() >= self.count && trimmed.bytes().all(|byte| byte == marker)
+    }
 }
 
 pub fn heard(written: &str, bytes_max: usize) -> String {
     assert!(bytes_max > 0, "something may be said");
     let mut kept = String::with_capacity(written.len());
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<Fence> = None;
     for line in written.lines() {
-        if let Some((marker, count)) = fence {
-            if closes_fence(line, marker, count) {
+        if let Some(open) = fence {
+            if open.closed_by(line) {
                 fence = None;
             }
             continue;
         }
-        if let Some(opened) = opening_fence(line) {
-            fence = Some(opened);
+        if let Some(open) = Fence::open(line) {
+            fence = Some(open);
             continue;
         }
         let line = unlinked(line);
@@ -745,14 +820,12 @@ impl Aloud {
         self.read_written(Whose::Ask, written)
     }
 
-    pub fn agent(&mut self, name: &str, written: &str) -> Result<(), Unread> {
-        let label = name.trim();
-        let whose = Whose::Agent(if label.is_empty() {
-            "agent".to_owned()
-        } else {
-            label.to_owned()
-        });
-        self.read_written(whose, written)
+    pub fn agent(&mut self, name: &str, written: &str, mode: AgentRead) -> Result<(), Unread> {
+        if mode == AgentRead::OrToggle && self.queue.busy() {
+            self.toggle();
+            return Ok(());
+        }
+        self.read_written(Whose::Agent(AgentName::of(name)), written)
     }
 
     fn read_written(&mut self, whose: Whose, written: &str) -> Result<(), Unread> {
@@ -1744,8 +1817,22 @@ mod tests {
         assert_eq!(line(Whose::Brief), format!("{MARK} brief · the tests pass"));
         assert_eq!(line(Whose::Ask), format!("{MARK} ask · the tests pass"));
         assert_eq!(
-            line(Whose::Agent("claude".to_owned())),
+            line(Whose::Agent(AgentName::of("claude"))),
             format!("{MARK} claude · the tests pass")
+        );
+    }
+
+    #[test]
+    fn agent_name_normalizes_whitespace_control_chars_and_empty_input() {
+        assert_eq!(AgentName::of("  claude · fix  ").as_str(), "claude · fix");
+        assert_eq!(AgentName::of("foo\nbar\t\x1b[31m").as_str(), "foo bar [31m");
+        assert_eq!(AgentName::of(" \n\t ").as_str(), "agent");
+        assert_eq!(
+            AgentName::of(&"a".repeat(SHOWN_CHARS + 20))
+                .as_str()
+                .chars()
+                .count(),
+            SHOWN_CHARS
         );
     }
 
@@ -1759,6 +1846,11 @@ mod tests {
                      ~~~\n\
                      echo skipped\n\
                      ~~~\n\
+                     ````markdown\n\
+                     ```rust\n\
+                     nested\n\
+                     ```\n\
+                     ````\n\
                      Inline ```code``` stays.";
         assert_eq!(
             heard(reply, 4096),
@@ -1771,14 +1863,31 @@ mod tests {
     #[test]
     fn an_agent_reply_waits_with_its_name_and_empty_name_falls_back() {
         let (mut aloud, _quiet) = aloud_reading();
-        assert_eq!(aloud.agent("claude", "All checks passed."), Ok(()));
+        assert_eq!(
+            aloud.agent("claude", "All checks passed.", AgentRead::Queue),
+            Ok(())
+        );
         let next = aloud.queue.next(Instant::now()).expect("agent waits");
-        assert_eq!(next.whose, Whose::Agent("claude".to_owned()));
+        assert_eq!(next.whose, Whose::Agent(AgentName::of("claude")));
         assert_eq!(next.spoken, "All checks passed.");
-        assert_eq!(aloud.agent("   ", "Done."), Ok(()));
+        assert_eq!(aloud.agent("   ", "Done.", AgentRead::Queue), Ok(()));
         let next = aloud.queue.next(Instant::now()).expect("fallback waits");
-        assert_eq!(next.whose, Whose::Agent("agent".to_owned()));
+        assert_eq!(next.whose, Whose::Agent(AgentName::of("agent")));
         assert_eq!(next.spoken, "Done.");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn agent_or_toggle_pauses_active_speech_instead_of_queueing() {
+        let (mut aloud, quiet) = aloud_reading();
+        assert!(!aloud.paused());
+        assert_eq!(
+            aloud.agent("claude", "Should not queue.", AgentRead::OrToggle),
+            Ok(())
+        );
+        assert!(aloud.paused());
+        assert!(quiet.held.load(Ordering::Relaxed));
+        assert!(!aloud.queue.waits());
     }
 
     #[test]
