@@ -292,6 +292,7 @@ impl Typed {
 struct BodyVersion {
     talk: u64,
     turning: bool,
+    scroll: usize,
 }
 
 #[derive(Debug, Default)]
@@ -422,6 +423,7 @@ enum DrawnAsk {
         footer_spots: Spots<KeyEvent>,
     },
     Shown {
+        box_area: Rect,
         body: Box<ShownBody>,
         selecting: Selecting,
         footer_spots: Spots<KeyEvent>,
@@ -442,41 +444,196 @@ struct BodyRow {
     spinner: bool,
 }
 
-struct Body {
-    rows: Vec<BodyRow>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Viewport {
+    max_scroll: usize,
+    page_rows: usize,
 }
 
-impl Body {
-    fn truncate(&mut self, rows_max: usize) -> bool {
-        if self.rows.len() > rows_max {
-            let kept = rows_max.saturating_sub(1);
-            let drained = self.rows.len() - kept;
-            self.rows.drain(..drained);
-            if rows_max > 0 {
-                if let Some(first_kept) = self.rows.first_mut() {
-                    first_kept.join = None;
-                }
-                self.rows.insert(
-                    0,
-                    BodyRow {
-                        line: Line::styled(" …", Style::new().fg(moonlight::MUTE)),
-                        join: None,
-                        cut: None,
-                        spinner: false,
-                    },
-                );
-            }
-        }
-        assert!(
-            self.rows.len() <= rows_max,
-            "truncated body fits its row budget"
+struct WindowedBody {
+    rows: Vec<BodyRow>,
+    kept_spinner: bool,
+    viewport: Viewport,
+}
+
+fn top_cue_text(hidden: usize) -> String {
+    let unit = if hidden == 1 { "line" } else { "lines" };
+    format!("↑ {hidden} {unit} above")
+}
+
+fn bottom_cue_text(hidden: usize) -> String {
+    let unit = if hidden == 1 { "line" } else { "lines" };
+    format!("↓ {hidden} {unit} below")
+}
+
+fn overflow_cue_row(text: &str, inner: usize) -> BodyRow {
+    let shown = if inner <= 1 {
+        " ".to_owned()
+    } else {
+        format!(" {}", sidebar::cut(text, inner - 1))
+    };
+    BodyRow {
+        line: Line::styled(shown, Style::new().fg(moonlight::MUTE)),
+        join: None,
+        cut: None,
+        spinner: false,
+    }
+}
+
+fn window_body(
+    talk_rows: &[BodyRow],
+    tail_rows: Vec<BodyRow>,
+    inner: usize,
+    rows_max: usize,
+    scroll: usize,
+) -> (WindowedBody, usize) {
+    if rows_max == 0 {
+        return (
+            WindowedBody {
+                rows: Vec::new(),
+                kept_spinner: false,
+                viewport: Viewport::default(),
+            },
+            0,
         );
+    }
+    let total = talk_rows.len() + tail_rows.len();
+    if total <= rows_max {
+        let mut rows = Vec::with_capacity(total);
+        rows.extend(talk_rows.iter().cloned());
+        rows.extend(tail_rows);
+        let kept_spinner = rows.iter().any(|row| row.spinner);
+        return (
+            WindowedBody {
+                rows,
+                kept_spinner,
+                viewport: Viewport {
+                    max_scroll: 0,
+                    page_rows: rows_max.saturating_sub(total).max(1),
+                },
+            },
+            0,
+        );
+    }
+    if tail_rows.len() >= rows_max {
+        let kept = rows_max.saturating_sub(1);
+        let drained_tail = tail_rows.len() - kept;
+        let hidden_above = talk_rows.len() + drained_tail;
+        let mut rows = Vec::with_capacity(rows_max);
+        rows.push(overflow_cue_row(&top_cue_text(hidden_above), inner));
+        rows.extend(tail_rows.into_iter().skip(drained_tail));
+        if let Some(first_kept) = rows.get_mut(1) {
+            first_kept.join = None;
+        }
+        assert!(rows.len() <= rows_max, "truncated body fits its row budget");
         assert!(
-            self.rows.first().is_none_or(|row| row.join.is_none()),
+            rows.first().is_none_or(|row| row.join.is_none()),
             "the first visible body row never joins upward"
         );
-        self.rows.iter().any(|row| row.spinner)
+        let kept_spinner = rows.iter().any(|row| row.spinner);
+        return (
+            WindowedBody {
+                rows,
+                kept_spinner,
+                viewport: Viewport {
+                    max_scroll: 0,
+                    page_rows: 1,
+                },
+            },
+            0,
+        );
     }
+    let talk_budget = rows_max - tail_rows.len();
+    let talk_len = talk_rows.len();
+    assert!(
+        talk_len > talk_budget,
+        "overflowing body with room above tail overflows talk rows"
+    );
+    let mut rows = Vec::with_capacity(rows_max);
+    let (clamped, viewport) = if talk_budget == 1 {
+        rows.push(overflow_cue_row(&top_cue_text(talk_len), inner));
+        (
+            0,
+            Viewport {
+                max_scroll: 0,
+                page_rows: 1,
+            },
+        )
+    } else if talk_budget == 2 {
+        let max_scroll = talk_len - 1;
+        let clamped = scroll.min(max_scroll);
+        let below = clamped;
+        let visible_index = talk_len - 1 - below;
+        let above = visible_index;
+        if below == 0 {
+            rows.push(overflow_cue_row(&top_cue_text(above), inner));
+            let mut row = talk_rows[visible_index].clone();
+            row.join = None;
+            rows.push(row);
+        } else if above == 0 {
+            rows.push(talk_rows[0].clone());
+            rows.push(overflow_cue_row(&bottom_cue_text(below), inner));
+        } else {
+            rows.push(overflow_cue_row(&format!("↑ {above} · ↓ {below}"), inner));
+            let mut row = talk_rows[visible_index].clone();
+            row.join = None;
+            rows.push(row);
+        }
+        (
+            clamped,
+            Viewport {
+                max_scroll,
+                page_rows: 1,
+            },
+        )
+    } else {
+        let max_scroll = talk_len - (talk_budget - 1);
+        let clamped = scroll.min(max_scroll);
+        let below = clamped;
+        let end = talk_len - below;
+        let page_rows = talk_budget - 2;
+        if below == 0 {
+            let start = talk_len - (talk_budget - 1);
+            rows.push(overflow_cue_row(&top_cue_text(start), inner));
+            rows.extend(talk_rows[start..talk_len].iter().cloned());
+            if let Some(first_kept) = rows.get_mut(1) {
+                first_kept.join = None;
+            }
+        } else if end < talk_budget {
+            rows.extend(talk_rows[..end].iter().cloned());
+            rows.push(overflow_cue_row(&bottom_cue_text(below), inner));
+        } else {
+            let start = end - page_rows;
+            rows.push(overflow_cue_row(&top_cue_text(start), inner));
+            rows.extend(talk_rows[start..end].iter().cloned());
+            if let Some(first_kept) = rows.get_mut(1) {
+                first_kept.join = None;
+            }
+            rows.push(overflow_cue_row(&bottom_cue_text(below), inner));
+        }
+        (
+            clamped,
+            Viewport {
+                max_scroll,
+                page_rows,
+            },
+        )
+    };
+    rows.extend(tail_rows);
+    assert!(rows.len() <= rows_max, "truncated body fits its row budget");
+    assert!(
+        rows.first().is_none_or(|row| row.join.is_none()),
+        "the first visible body row never joins upward"
+    );
+    let kept_spinner = rows.iter().any(|row| row.spinner);
+    (
+        WindowedBody {
+            rows,
+            kept_spinner,
+            viewport,
+        },
+        clamped,
+    )
 }
 
 fn page_from_rows(rows: &[BodyRow], text: NonEmptyRect) -> Page {
@@ -504,7 +661,6 @@ fn page_from_rows(rows: &[BodyRow], text: NonEmptyRect) -> Page {
 struct TalkCacheKey {
     talk_version: u64,
     inner: usize,
-    rows_max: usize,
 }
 
 #[derive(Debug)]
@@ -532,6 +688,7 @@ struct BodyCacheKey {
     tail: BodyTailKey,
     inner: usize,
     rows_max: usize,
+    scroll: usize,
 }
 
 impl BodyCacheKey {
@@ -539,6 +696,7 @@ impl BodyCacheKey {
         BodyVersion {
             talk: self.talk_version,
             turning: matches!(self.tail, BodyTailKey::Turning { .. }),
+            scroll: self.scroll,
         }
     }
 }
@@ -548,6 +706,13 @@ struct BodyCache {
     key: BodyCacheKey,
     rows: Vec<BodyRow>,
     kept_spinner: bool,
+    viewport: Viewport,
+}
+
+impl BodyCache {
+    const fn scrollable(&self) -> bool {
+        self.viewport.max_scroll > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -611,6 +776,7 @@ impl LayoutCache {
         tail: Tail,
         inner: usize,
         rows_max: usize,
+        scroll: &mut usize,
         wall: SystemTime,
     ) -> &BodyCache {
         let tail = match tail {
@@ -627,34 +793,56 @@ impl LayoutCache {
                 rows_below,
             },
         };
-        let key = BodyCacheKey {
-            talk_version: talk.version(),
-            tail,
-            inner,
-            rows_max,
-        };
-        if self.body.as_ref().is_some_and(|cached| cached.key != key) {
-            self.body = None;
+        let talk_version = talk.version();
+        let reuse = self.body.as_ref().is_some_and(|cached| {
+            cached.key.talk_version == talk_version
+                && cached.key.tail == tail
+                && cached.key.inner == inner
+                && cached.key.rows_max == rows_max
+                && (*scroll).min(cached.viewport.max_scroll) == cached.key.scroll
+        });
+        if reuse {
+            let cached = self.body.as_ref().expect("reused body cache is present");
+            *scroll = cached.key.scroll;
+            return cached;
         }
-        let cached = self.body.get_or_insert_with(|| {
-            let mut body = build_body(
+        let (windowed, clamped) = if rows_max == 0 {
+            window_body(&[], Vec::new(), inner, 0, 0)
+        } else {
+            let dim = Style::new().fg(moonlight::MUTE);
+            let yours = Style::new().fg(ACCENT);
+            let (talk_rows, added_rows) = cached_talk_rows(
                 &mut self.talk,
                 #[cfg(test)]
                 &mut self.stats,
                 talk,
-                typed,
-                key,
+                inner,
+                dim,
+                yours,
             );
-            let kept_spinner = body.truncate(rows_max);
-            #[cfg(test)]
-            {
-                self.stats.body_rebuilds += 1;
+            if *scroll > 0 && added_rows > 0 {
+                *scroll = scroll.saturating_add(added_rows);
             }
-            BodyCache {
-                key,
-                rows: body.rows,
-                kept_spinner,
-            }
+            let tail_rows = build_tail(talk, typed, tail, inner, dim, yours);
+            window_body(talk_rows, tail_rows, inner, rows_max, *scroll)
+        };
+        *scroll = clamped;
+        let key = BodyCacheKey {
+            talk_version,
+            tail,
+            inner,
+            rows_max,
+            scroll: clamped,
+        };
+        #[cfg(test)]
+        {
+            self.stats.body_rebuilds += 1;
+        }
+        let cached = self.body.insert(BodyCache {
+            key,
+            rows: windowed.rows,
+            kept_spinner: windowed.kept_spinner,
+            viewport: windowed.viewport,
         });
         assert!(
             cached.rows.len() <= rows_max,
@@ -793,6 +981,7 @@ pub struct Ask {
     typed: Typed,
     readable: Readable,
     confirm_discard: bool,
+    scroll: usize,
     layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
 }
@@ -822,6 +1011,7 @@ impl Ask {
             typed: Typed::default(),
             readable: Readable::Nothing,
             confirm_discard: false,
+            scroll: 0,
             layout: None,
             drawn: DrawnAsk::Unshown,
         }
@@ -854,6 +1044,7 @@ impl Ask {
             typed: Typed::default(),
             readable: Readable::Nothing,
             confirm_discard: false,
+            scroll: 0,
             layout: None,
             drawn: DrawnAsk::Unshown,
         }
@@ -919,6 +1110,7 @@ impl Ask {
             typed: Typed::new(initial),
             readable: Readable::Nothing,
             confirm_discard: false,
+            scroll: 0,
             layout: None,
             drawn: DrawnAsk::Unshown,
         }
@@ -999,6 +1191,52 @@ impl Ask {
         }
     }
 
+    fn scroll_limit(&self) -> Option<usize> {
+        let body = self.layout.as_deref()?.body.as_ref()?;
+        (body.key.talk_version == self.talk.version()).then_some(body.viewport.max_scroll)
+    }
+
+    fn page_step(&self) -> usize {
+        self.layout
+            .as_deref()
+            .and_then(|layout| layout.body.as_ref())
+            .map_or(1, |body| body.viewport.page_rows.max(1))
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        let next = match self.scroll_limit() {
+            Some(max_scroll) => self.scroll.saturating_add(lines).min(max_scroll),
+            None => self.scroll.saturating_add(lines),
+        };
+        if next != self.scroll {
+            self.scroll = next;
+            self.clear_selection();
+        }
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        let next = self.scroll.saturating_sub(lines);
+        if next != self.scroll {
+            self.scroll = next;
+            self.clear_selection();
+        }
+    }
+
+    pub fn scroll(&mut self, by: isize) {
+        if by < 0 {
+            self.scroll_up(by.unsigned_abs());
+        } else if by > 0 {
+            self.scroll_down(by.unsigned_abs());
+        }
+    }
+
+    fn reset_scroll(&mut self) {
+        if self.scroll != 0 {
+            self.scroll = 0;
+            self.clear_selection();
+        }
+    }
+
     fn edit_key(&mut self, key: &PressedKey) -> Edited {
         if key.is_press() && key.chord() == COPY_KEY {
             return self.latest_reply().map_or(Edited::Ignored, Edited::Copy);
@@ -1013,60 +1251,72 @@ impl Ask {
             KeyCode::Enter
                 if shift_or_bare && key.is_press() && !self.typed.as_str().trim().is_empty() =>
             {
+                self.reset_scroll();
                 self.clear_selection();
                 Edited::Send
             }
             KeyCode::Backspace if shift_or_bare => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.edit(Field::backspace);
                 Edited::Changed
             }
             KeyCode::Delete if bare => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.edit(Field::delete);
                 Edited::Changed
             }
             KeyCode::Left if bare => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.step(Field::move_left);
                 Edited::Changed
             }
             KeyCode::Right if bare => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.step(Field::move_right);
                 Edited::Changed
             }
             KeyCode::Home if bare => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.step(Field::move_home);
                 Edited::Changed
             }
             KeyCode::End if bare => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.step(Field::move_end);
                 Edited::Changed
             }
             KeyCode::Char('a') if control => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.step(Field::move_home);
                 Edited::Changed
             }
             KeyCode::Char('e') if control => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.step(Field::move_end);
                 Edited::Changed
             }
             KeyCode::Char('u') if control => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.edit(Field::delete_to_line_start);
                 Edited::Changed
             }
             KeyCode::Char('w') if control => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.edit(Field::delete_prev_word);
                 Edited::Changed
             }
             KeyCode::Char(c) if shift_or_bare && !c.is_control() => {
+                self.reset_scroll();
                 self.clear_selection();
                 self.typed.edit(|field| field.insert_char(c));
                 Edited::Changed
@@ -1102,6 +1352,27 @@ impl Ask {
         if key.is_press() {
             self.confirm_discard = false;
         }
+        if bare {
+            match key.code() {
+                KeyCode::Up => {
+                    self.scroll_up(1);
+                    return Keyed::Nothing;
+                }
+                KeyCode::Down => {
+                    self.scroll_down(1);
+                    return Keyed::Nothing;
+                }
+                KeyCode::PageUp => {
+                    self.scroll_up(self.page_step());
+                    return Keyed::Nothing;
+                }
+                KeyCode::PageDown => {
+                    self.scroll_down(self.page_step());
+                    return Keyed::Nothing;
+                }
+                _ => {}
+            }
+        }
         if key.is_press() && key.code() == KeyCode::Tab && bare && self.switches_agent() {
             self.clear_selection();
             return Keyed::SwitchAgent;
@@ -1124,6 +1395,27 @@ impl Ask {
         if key.is_press() {
             self.confirm_discard = false;
         }
+        let bare = key.modifiers().is_empty();
+        let shift = key.modifiers() == KeyModifiers::SHIFT;
+        match key.code() {
+            KeyCode::Up if shift => {
+                self.scroll_up(1);
+                return DockedKeyed::Changed;
+            }
+            KeyCode::Down if shift => {
+                self.scroll_down(1);
+                return DockedKeyed::Changed;
+            }
+            KeyCode::PageUp if bare => {
+                self.scroll_up(self.page_step());
+                return DockedKeyed::Changed;
+            }
+            KeyCode::PageDown if bare => {
+                self.scroll_down(self.page_step());
+                return DockedKeyed::Changed;
+            }
+            _ => {}
+        }
         match self.edit_key(key) {
             Edited::Ignored => DockedKeyed::Ignored,
             Edited::Changed => DockedKeyed::Changed,
@@ -1136,6 +1428,7 @@ impl Ask {
         self.clear_selection();
         self.confirm_discard = false;
         if !self.turning() {
+            self.reset_scroll();
             self.typed.edit(|field| field.insert_str(&plain(text)));
         }
     }
@@ -1146,6 +1439,7 @@ impl Ask {
         if self.turning() {
             return;
         }
+        self.reset_scroll();
         self.typed.edit(|field| field.insert_dictated(&plain(text)));
     }
 
@@ -1211,6 +1505,8 @@ impl Ask {
                 None,
             ),
         };
+        self.reset_scroll();
+        self.clear_selection();
         self.talk.push(Said::You(words));
         let asked = match asked {
             Ok(asked) => asked,
@@ -1383,6 +1679,25 @@ impl Ask {
                 };
             }
         }
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            let over_box = matches!(
+                &self.drawn,
+                DrawnAsk::Shown { box_area, .. } if box_area.contains(at)
+            );
+            if !over_box {
+                return Mouse::Ignored;
+            }
+            let by = match mouse.kind {
+                MouseEventKind::ScrollUp => -1,
+                MouseEventKind::ScrollDown => 1,
+                _ => unreachable!("matched scroll mouse events above"),
+            };
+            self.scroll(by);
+            return Mouse::Active;
+        }
         let DrawnAsk::Shown {
             body, selecting, ..
         } = &mut self.drawn
@@ -1534,18 +1849,11 @@ impl Ask {
                 (Hint::Esc, "Close"),
             ]
         };
-        if self.has_reply() && !self.confirm_discard {
-            keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
-        }
-        if reads && self.offers_read_aloud() && !self.confirm_discard {
-            keys.insert(keys.len() - 1, (Hint::Alt(READ_KEY), "Read aloud"));
-        }
         if switches && (unsupported.is_some() || room >= AGENT_ROOM_MIN) {
             footer.push(menu::agent_line(agents::Picked::ByYou(picked), inner));
         }
-        let (keys_line, spots) = menu::keyed(inner, &keys);
-        footer.push(keys_line);
-        let body_rows_max = room.saturating_sub(footer.len());
+        let footer_len = footer.len() + 1;
+        let body_rows_max = room.saturating_sub(footer_len);
         let right = match &self.works {
             Works::Here(cwd) => sidebar::short_cwd(&cwd.to_string_lossy()),
             Works::There { on, cwd: Some(cwd) } => {
@@ -1561,8 +1869,36 @@ impl Ask {
             body_rows_max,
         );
         let layout = self.layout.get_or_insert_default();
-        let body = layout.prepare_body(&self.talk, &self.typed, tail, inner, body_rows_max, wall);
+        let body = layout.prepare_body(
+            &self.talk,
+            &self.typed,
+            tail,
+            inner,
+            body_rows_max,
+            &mut self.scroll,
+            wall,
+        );
+        let scrollable = body.scrollable();
         let kept_spinner = body.kept_spinner && inner > 0;
+        let has_reply = self.has_reply();
+        let offers_read_aloud = self.offers_read_aloud();
+        if scrollable && !self.confirm_discard {
+            keys.insert(keys.len() - 1, (Hint::Moves, "Scroll"));
+        }
+        if has_reply && !self.confirm_discard {
+            keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
+        }
+        if reads && offers_read_aloud && !self.confirm_discard {
+            keys.insert(keys.len() - 1, (Hint::Alt(READ_KEY), "Read aloud"));
+        }
+        let (keys_line, spots) = menu::keyed(inner, &keys);
+        footer.push(keys_line);
+        assert_eq!(footer.len(), footer_len, "keys line adds one footer row");
+        let body = self
+            .layout
+            .as_deref()
+            .and_then(|layout| layout.body.as_ref())
+            .expect("body cache was prepared");
         if room >= footer.len() {
             assert!(
                 body.rows.len() + footer.len() <= room,
@@ -1580,7 +1916,7 @@ impl Ask {
         let cursor = cursor_placement(buffer, box_area, body, tail);
         if finish_draw(&mut self.drawn, buffer, box_area, body, footer.len(), spots) {
             #[cfg(test)]
-            {
+            if let Some(layout) = self.layout.as_deref_mut() {
                 layout.stats.page_rebuilds += 1;
             }
         }
@@ -1623,9 +1959,24 @@ impl Ask {
             body_rows_max,
         );
         let layout = self.layout.get_or_insert_default();
-        let body = layout.prepare_body(&self.talk, &self.typed, tail, inner, body_rows_max, wall);
+        let body = layout.prepare_body(
+            &self.talk,
+            &self.typed,
+            tail,
+            inner,
+            body_rows_max,
+            &mut self.scroll,
+            wall,
+        );
         let kept_spinner = body.kept_spinner;
-        let (keys_line, spots) = menu::keyed(inner, hints);
+        let (keys_line, spots) = if body.scrollable() && !hints.is_empty() {
+            let mut docked_hints = Vec::with_capacity(hints.len() + 1);
+            docked_hints.extend_from_slice(hints);
+            docked_hints.push((Hint::Pages, "Scroll"));
+            menu::keyed(inner, &docked_hints)
+        } else {
+            menu::keyed(inner, hints)
+        };
         let footer = [keys_line];
         let total_lines = body.rows.len() + footer.len();
         let rows = u16::try_from(total_lines + 2).map_or(most, |rows| rows.min(most));
@@ -1737,6 +2088,7 @@ fn finish_draw(
         sweep.draw(buffer, shown.text());
     }
     *drawn = DrawnAsk::Shown {
+        box_area,
         body: shown,
         selecting,
         footer_spots,
@@ -1744,19 +2096,15 @@ fn finish_draw(
     rebuilt
 }
 
-fn build_body(
-    talk_cache: &mut Option<TalkCache>,
-    #[cfg(test)] stats: &mut LayoutStats,
+fn build_tail(
     talk: &Talk,
     typed: &Typed,
-    key: BodyCacheKey,
-) -> Body {
-    if key.rows_max == 0 {
-        return Body { rows: Vec::new() };
-    }
-    let dim = Style::new().fg(moonlight::MUTE);
-    let yours = Style::new().fg(ACCENT);
-    let tail = match key.tail {
+    tail: BodyTailKey,
+    inner: usize,
+    dim: Style,
+    yours: Style,
+) -> Vec<BodyRow> {
+    match tail {
         BodyTailKey::Turning {
             harness,
             read_once_written,
@@ -1766,7 +2114,7 @@ fn build_body(
             if read_once_written {
                 asking.push_str(" It is read aloud once written.");
             }
-            menu::waiting(&asking, key.inner, dim, frame)
+            menu::waiting(&asking, inner, dim, frame)
                 .into_iter()
                 .enumerate()
                 .map(|(index, line)| BodyRow {
@@ -1778,31 +2126,11 @@ fn build_body(
                 .collect()
         }
         BodyTailKey::Prompt { rows_below, .. } => {
-            let mut rows = prompt_rows(typed.as_str(), !talk.is_empty(), key.inner, yours);
+            let mut rows = prompt_rows(typed.as_str(), !talk.is_empty(), inner, yours);
             rows.truncate(rows.len() - rows_below);
             rows
         }
-    };
-    let talk_rows = cached_talk_rows(
-        talk_cache,
-        #[cfg(test)]
-        stats,
-        talk,
-        key.inner,
-        key.rows_max,
-        dim,
-        yours,
-    );
-    let expected_len = talk_rows.len() + tail.len();
-    let mut rows = Vec::with_capacity(expected_len);
-    rows.extend(talk_rows.iter().cloned());
-    rows.extend(tail);
-    assert_eq!(
-        rows.len(),
-        expected_len,
-        "built ask body combines talk and tail rows"
-    );
-    Body { rows }
+    }
 }
 
 fn cached_talk_rows<'a>(
@@ -1810,58 +2138,45 @@ fn cached_talk_rows<'a>(
     #[cfg(test)] stats: &mut LayoutStats,
     talk: &Talk,
     inner: usize,
-    rows_max: usize,
     dim: Style,
     yours: Style,
-) -> &'a [BodyRow] {
-    assert!(
-        rows_max > 0,
-        "talk cache is only populated for a non-zero row budget"
-    );
+) -> (&'a [BodyRow], usize) {
     let key = TalkCacheKey {
         talk_version: talk.version(),
         inner,
-        rows_max,
     };
-    let kept_max = rows_max.saturating_add(1);
+    let mut added_rows = 0usize;
     if cache.as_ref().is_some_and(|cached| cached.key != key) {
-        *cache = None;
-    }
-    let cached = cache.get_or_insert_with(|| {
-        let mut total_rows = 0usize;
-        let mut chunks = Vec::new();
-        for (at, said) in talk.iter().enumerate().rev() {
-            if total_rows > rows_max {
-                break;
-            }
-            let chunk = said_rows(at, said, inner, dim, yours);
-            total_rows += chunk.len();
-            chunks.push(chunk);
+        let prev = cache.take();
+        let prev_same_width = prev
+            .as_ref()
+            .filter(|cached| cached.key.inner == inner)
+            .map(|cached| cached.rows.len());
+        let mut rows = Vec::new();
+        for (at, said) in talk.iter().enumerate() {
+            rows.extend(said_rows(at, said, inner, dim, yours));
         }
-        let mut rows = Vec::with_capacity(total_rows);
-        for chunk in chunks.into_iter().rev() {
-            rows.extend(chunk);
-        }
-        assert_eq!(
-            rows.len(),
-            total_rows,
-            "assembled talk rows match chunk total"
-        );
-        if rows.len() > kept_max {
-            let drained = rows.len() - kept_max;
-            rows.drain(..drained);
+        if let Some(prev_len) = prev_same_width {
+            added_rows = rows.len().saturating_sub(prev_len);
         }
         #[cfg(test)]
         {
             stats.talk_wraps += 1;
         }
-        TalkCache { key, rows }
-    });
-    assert!(
-        cached.rows.len() <= kept_max,
-        "cached talk rows stay bounded by box height"
-    );
-    &cached.rows
+        *cache = Some(TalkCache { key, rows });
+    } else if cache.is_none() {
+        let mut rows = Vec::new();
+        for (at, said) in talk.iter().enumerate() {
+            rows.extend(said_rows(at, said, inner, dim, yours));
+        }
+        #[cfg(test)]
+        {
+            stats.talk_wraps += 1;
+        }
+        *cache = Some(TalkCache { key, rows });
+    }
+    let cached = cache.as_ref().expect("talk cache was populated");
+    (&cached.rows, added_rows)
 }
 
 fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec<BodyRow> {
@@ -2384,14 +2699,14 @@ mod tests {
             shown(&mut ask, 40, 10),
             [
                 "╭─ Ask ──────────────────── lune/main ─╮",
-                "│ …                                    │",
+                "│ ↑ 6 lines above                      │",
                 "│   $ lune open tab 6                  │",
                 "│ Opened six tabs.                     │",
                 "│                                      │",
                 "│ ›                                    │",
                 "│                                      │",
                 "│ \u{ec82} claude  <TAB> another agent        │",
-                "│ <ENTER>/<Alt r>/<Alt y>/<ESC>        │",
+                "│ <ENTER>/<Alt r>/<↓↑>/<Alt y>/<ESC>   │",
                 "╰──────────────────────────────────────╯",
             ]
         );
@@ -2930,13 +3245,13 @@ mod tests {
             false,
         );
         let text = drawn_body(&ask).text().rect();
-        assert_eq!(buffer[(text.x, text.y)].symbol(), "…");
+        assert_eq!(buffer[(text.x, text.y)].symbol(), "↑");
         assert_eq!(
             sweep(&mut ask, (text.x, text.y), (text.right() - 1, text.y + 1))
                 .as_deref()
-                .map(|excerpt| excerpt.starts_with("…\n")),
+                .map(|excerpt| excerpt.starts_with("↑ ") && excerpt.contains(" above\n")),
             Some(true),
-            "first kept line after top ellipsis starts on a new line"
+            "first kept line after top overflow cue starts on a new line"
         );
         let ran_y = (text.y..text.bottom())
             .find(|&y| buffer[(text.x + 2, y)].symbol() == "$")
@@ -3528,7 +3843,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 2,
+                talk_wraps: 1,
                 body_rebuilds: 6,
                 page_rebuilds: 6,
             }
@@ -3537,7 +3852,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 2,
+                talk_wraps: 1,
                 body_rebuilds: 6,
                 page_rebuilds: 6,
             },
@@ -3550,7 +3865,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 2,
+                talk_wraps: 1,
                 body_rebuilds: 11,
                 page_rebuilds: 11,
             },
@@ -3571,7 +3886,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 2,
+                talk_wraps: 1,
                 body_rebuilds: 12,
                 page_rebuilds: 12,
             },
@@ -3589,7 +3904,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 3,
+                talk_wraps: 2,
                 body_rebuilds: 13,
                 page_rebuilds: 13,
             },
@@ -3603,7 +3918,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 3,
+                talk_wraps: 2,
                 body_rebuilds: 13,
                 page_rebuilds: 14,
             },
@@ -3620,7 +3935,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 3,
+                talk_wraps: 2,
                 body_rebuilds: 13,
                 page_rebuilds: 15,
             },
@@ -3633,7 +3948,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 4,
+                talk_wraps: 3,
                 body_rebuilds: 14,
                 page_rebuilds: 16,
             },
@@ -3643,7 +3958,7 @@ mod tests {
         assert_eq!(
             ask.layout_stats(),
             LayoutStats {
-                talk_wraps: 4,
+                talk_wraps: 3,
                 body_rebuilds: 14,
                 page_rebuilds: 16,
             }
@@ -3700,15 +4015,16 @@ mod tests {
             .and_then(|layout| layout.talk.as_ref())
             .expect("talk cache was populated");
         assert!(
-            talk_cache.rows.len() <= talk_cache.key.rows_max + 1,
-            "talk cache stores at most rows_max + 1 trailing rows, got {} for rows_max={}",
+            talk_cache.rows.len() >= 120,
+            "talk cache retains full wrapped history for scrollback, got {}",
             talk_cache.rows.len(),
-            talk_cache.key.rows_max
         );
         let lines = shown(&mut ask, 64, 12);
         assert!(
-            lines.iter().any(|line| line.contains("…")),
-            "long reply shows top ellipsis: {lines:#?}"
+            lines
+                .iter()
+                .any(|line| line.contains("↑ ") && line.contains(" lines above")),
+            "long reply shows top overflow cue with count: {lines:#?}"
         );
         assert!(
             lines.iter().any(|line| line.contains("line 120:")),
@@ -4090,6 +4406,307 @@ mod tests {
             !footer(&mut ask, true)
                 .iter()
                 .any(|row| row.contains("Read aloud"))
+        );
+    }
+
+    #[test]
+    fn floating_ask_scrollback_overflow_cues_clamping_and_snap_to_bottom() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let long_reply = (1..=20)
+            .map(|n| format!("reply line {n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ask.talk.push(Said::Agent(long_reply));
+        typed(&mut ask, "draft");
+
+        let area = Rect::new(0, 0, 64, 12);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let render = |ask: &mut Ask| {
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
+            let rows: Vec<String> = (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect()
+                })
+                .collect();
+            (buffer, rows, cursor)
+        };
+
+        let (_, bottom_rows, bottom_cursor) = render(&mut ask);
+        let bottom_cursor = bottom_cursor.expect("prompt reports cursor at bottom");
+        assert!(
+            bottom_rows
+                .iter()
+                .any(|row| row.contains("↑ ") && row.contains(" lines above")),
+            "{bottom_rows:#?}"
+        );
+        assert!(
+            !bottom_rows.iter().any(|row| row.contains("below")),
+            "{bottom_rows:#?}"
+        );
+        assert!(
+            bottom_rows.iter().any(|row| row.contains("<↓↑>")),
+            "floating Ask footer shows scroll hint when overflowing: {bottom_rows:#?}"
+        );
+        assert!(
+            bottom_rows.iter().any(|row| row.contains("reply line 20")),
+            "{bottom_rows:#?}"
+        );
+        assert!(
+            bottom_rows.iter().any(|row| row.contains("› draft")),
+            "{bottom_rows:#?}"
+        );
+
+        assert_eq!(ask.key(&key(KeyCode::PageUp)), Keyed::Nothing);
+        let (_, mid_rows, mid_cursor) = render(&mut ask);
+        assert_eq!(
+            mid_cursor.expect("prompt cursor stays pinned").position,
+            bottom_cursor.position
+        );
+        assert!(
+            mid_rows.iter().any(|row| row.contains(" above")),
+            "{mid_rows:#?}"
+        );
+        assert!(
+            mid_rows.iter().any(|row| row.contains(" below")),
+            "{mid_rows:#?}"
+        );
+
+        let text = drawn_body(&ask).text().rect();
+        let visible_reply_y = (text.y..text.bottom())
+            .find(|&y| {
+                let row = &mid_rows[usize::from(y - area.y)];
+                row.contains("reply line ")
+            })
+            .expect("a scrolled reply line is visible");
+        let expected_line = mid_rows[usize::from(visible_reply_y - area.y)]
+            .trim_matches(['│', ' '])
+            .to_owned();
+        assert_eq!(
+            sweep(
+                &mut ask,
+                (text.x, visible_reply_y),
+                (text.right() - 1, visible_reply_y)
+            )
+            .as_deref(),
+            Some(expected_line.as_str()),
+            "drag-to-copy selects exact visible text at non-zero scroll offset"
+        );
+        assert_ne!(reversed_cells(&mut ask, area, t0), []);
+
+        assert_eq!(ask.key(&key(KeyCode::Up)), Keyed::Nothing);
+        assert_eq!(
+            reversed_cells(&mut ask, area, t0),
+            [],
+            "scrolling clears active text selection"
+        );
+
+        for _ in 0..40 {
+            assert_eq!(ask.key(&key(KeyCode::PageUp)), Keyed::Nothing);
+        }
+        let (_, top_rows, _) = render(&mut ask);
+        assert!(
+            top_rows.iter().any(|row| row.contains("reply line 01")),
+            "scrolling to top reveals the first line: {top_rows:#?}"
+        );
+        assert!(
+            !top_rows.iter().any(|row| row.contains("above")),
+            "top overflow cue disappears at the top: {top_rows:#?}"
+        );
+        assert!(
+            top_rows.iter().any(|row| row.contains(" below")),
+            "bottom overflow cue shows hidden lines below: {top_rows:#?}"
+        );
+
+        let top_scroll = ask.scroll;
+        assert!(top_scroll > 0);
+        assert_eq!(ask.key(&key(KeyCode::Down)), Keyed::Nothing);
+        assert_eq!(
+            ask.scroll,
+            top_scroll - 1,
+            "clamped top scroll moves down immediately on a single Down press"
+        );
+
+        assert_eq!(
+            ask.key(&key_event(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                crossterm::event::KeyEventKind::Press,
+            )),
+            Keyed::Nothing
+        );
+        assert_eq!(ask.typed.as_str(), "");
+        assert_eq!(ask.scroll, 0, "Ctrl+U clears prompt and snaps to bottom");
+
+        assert_eq!(ask.key(&key(KeyCode::Up)), Keyed::Nothing);
+        assert!(ask.scroll > 0);
+        assert_eq!(ask.key(&key(KeyCode::Char('x'))), Keyed::Nothing);
+        assert_eq!(ask.scroll, 0, "typing snaps scroll back to bottom");
+    }
+
+    #[test]
+    fn docked_ask_scrollback_uses_shift_arrows_page_keys_and_wheel_while_leaving_bare_arrows() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let long_reply = (1..=18)
+            .map(|n| format!("docked line {n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ask.talk.push(Said::Agent(long_reply));
+
+        let area = Rect::new(0, 0, 72, 16);
+        let most = 9;
+        let hints = [(Hint::Moves, "Move"), (Hint::Enter, "Send")];
+        let t0 = SystemTime::UNIX_EPOCH;
+        let render = |ask: &mut Ask| {
+            let mut buffer = Buffer::empty(area);
+            ask.draw_docked(&mut buffer, area, most, "home", &hints, true, t0);
+            (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let initial = render(&mut ask);
+        assert!(
+            initial
+                .iter()
+                .any(|row| row.contains("<Pg↑↓>") && row.contains("Scroll")),
+            "docked footer shows scroll hint when overflowing: {initial:#?}"
+        );
+        assert_eq!(ask.key_docked(&key(KeyCode::Up)), DockedKeyed::Ignored);
+        assert_eq!(ask.key_docked(&key(KeyCode::Down)), DockedKeyed::Ignored);
+        assert_eq!(ask.scroll, 0);
+
+        let shift_up = key_event(
+            KeyCode::Up,
+            KeyModifiers::SHIFT,
+            crossterm::event::KeyEventKind::Press,
+        );
+        let shift_down = key_event(
+            KeyCode::Down,
+            KeyModifiers::SHIFT,
+            crossterm::event::KeyEventKind::Press,
+        );
+        assert_eq!(ask.key_docked(&shift_up), DockedKeyed::Changed);
+        assert_eq!(ask.scroll, 1);
+        assert_eq!(ask.key_docked(&key(KeyCode::PageUp)), DockedKeyed::Changed);
+        assert!(ask.scroll > 1);
+        assert_eq!(ask.key_docked(&shift_down), DockedKeyed::Changed);
+        let after_shift_down = ask.scroll;
+        assert_eq!(
+            ask.key_docked(&key(KeyCode::PageDown)),
+            DockedKeyed::Changed
+        );
+        assert!(ask.scroll < after_shift_down);
+
+        let _ = render(&mut ask);
+        let box_y = area.bottom() - 2;
+        assert_eq!(
+            ask.mouse(mouse(MouseEventKind::ScrollUp, area.x + 2, 0)),
+            Mouse::Ignored,
+            "wheel outside docked ask box is ignored"
+        );
+        let before_wheel = ask.scroll;
+        assert_eq!(
+            ask.mouse(mouse(MouseEventKind::ScrollUp, area.x + 2, box_y)),
+            Mouse::Active
+        );
+        assert_eq!(ask.scroll, before_wheel + 1);
+        assert_eq!(
+            ask.mouse(mouse(MouseEventKind::ScrollDown, area.x + 2, box_y)),
+            Mouse::Active
+        );
+        assert_eq!(ask.scroll, before_wheel);
+    }
+
+    #[test]
+    fn streaming_while_scrolled_up_keeps_viewport_anchored_and_resize_clamps_scroll() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
+        for n in 1..=12 {
+            ask.heard(turn, Heard::Step(Step::Said(format!("stream line {n:02}"))));
+        }
+        let small = Rect::new(0, 0, 56, 10);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let render_at = |ask: &mut Ask, area: Rect| {
+            let mut buffer = Buffer::empty(area);
+            ask.draw(&mut buffer, area, Harness::ClaudeCode, t0, false);
+            (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let at_bottom = render_at(&mut ask, small);
+        assert!(at_bottom.iter().any(|row| row.contains("stream line 12")));
+
+        ask.heard(turn, Heard::Step(Step::Said("stream line 13".to_owned())));
+        let still_bottom = render_at(&mut ask, small);
+        assert!(
+            still_bottom
+                .iter()
+                .any(|row| row.contains("stream line 13")),
+            "at scroll 0, live streaming follows the bottom: {still_bottom:#?}"
+        );
+
+        assert_eq!(ask.key(&key(KeyCode::PageUp)), Keyed::Nothing);
+        assert_eq!(ask.key(&key(KeyCode::PageUp)), Keyed::Nothing);
+        let scrolled_before = render_at(&mut ask, small);
+        let visible_before: Vec<String> = scrolled_before
+            .iter()
+            .filter(|row| row.contains("stream line "))
+            .cloned()
+            .collect();
+        assert_ne!(visible_before.len(), 0);
+        let scroll_before = ask.scroll;
+
+        ask.heard(turn, Heard::Step(Step::Said("stream line 14".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Said("stream line 15".to_owned())));
+        let scrolled_after = render_at(&mut ask, small);
+        let visible_after: Vec<String> = scrolled_after
+            .iter()
+            .filter(|row| row.contains("stream line "))
+            .cloned()
+            .collect();
+        assert_eq!(
+            visible_after, visible_before,
+            "streaming while scrolled up keeps the viewport anchored on the lines being read"
+        );
+        assert_eq!(
+            ask.scroll,
+            scroll_before + 2,
+            "bottom hidden count advances by the newly streamed lines"
+        );
+
+        let tall = Rect::new(0, 0, 56, 30);
+        let after_resize = render_at(&mut ask, tall);
+        assert_eq!(
+            ask.scroll, 0,
+            "resizing taller so all lines fit clamps scroll to 0"
+        );
+        assert!(
+            after_resize
+                .iter()
+                .any(|row| row.contains("stream line 01"))
+        );
+        assert!(
+            after_resize
+                .iter()
+                .any(|row| row.contains("stream line 15"))
+        );
+        assert!(
+            !after_resize
+                .iter()
+                .any(|row| row.contains("above") || row.contains("below")),
+            "{after_resize:#?}"
         );
     }
 }
