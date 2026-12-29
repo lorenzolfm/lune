@@ -3386,6 +3386,13 @@ pub enum Asked {
         on: Machine,
         page: checks::PullPage,
     },
+    Handoff {
+        menu: MenuId,
+        on: Machine,
+        terminal: TerminalKey,
+        cwd: Dir,
+        pr_url: Option<String>,
+    },
     Shortcut(Shortcut),
     Brief(Brief),
     Ask(Box<Context>),
@@ -5962,6 +5969,42 @@ impl Sidebar {
 
     pub fn checks(&mut self, menu: MenuId, checks: Result<checks::Failing, String>) -> Asked {
         self.edit(|state| state.checks(menu, checks))
+    }
+
+    pub fn handoff(
+        &mut self,
+        menu: MenuId,
+        handoff: Result<crate::switch_handoff::KeptHandoff, String>,
+    ) -> Asked {
+        self.edit(|state| state.handoff(menu, handoff))
+    }
+
+    #[must_use]
+    pub fn seated_agent(
+        &self,
+        on: &Machine,
+        terminal: TerminalKey,
+    ) -> (Option<lune_domain::agent::Harness>, Option<String>) {
+        let Some(seen) = self.state().seen(on) else {
+            return (None, None);
+        };
+        let Some(agent) = seen.seated().get(&terminal).copied() else {
+            return (None, None);
+        };
+        let harness = agent
+            .harness
+            .and_then(|raw| match luned::api::Harness::try_from(raw) {
+                Ok(luned::api::Harness::ClaudeCode) => {
+                    Some(lune_domain::agent::Harness::ClaudeCode)
+                }
+                Ok(luned::api::Harness::Pi) => Some(lune_domain::agent::Harness::Pi),
+                Ok(luned::api::Harness::Antigravity) => {
+                    Some(lune_domain::agent::Harness::Antigravity)
+                }
+                Ok(luned::api::Harness::Codex) => Some(lune_domain::agent::Harness::Codex),
+                _ => None,
+            });
+        (harness, agent.session_id.clone())
     }
 
     pub fn rebased(&mut self, menu: MenuId, rebased: Result<Rebased, Unrebased>) -> Asked {
@@ -12934,6 +12977,17 @@ impl SidebarState {
                 on,
                 page,
             },
+            WaitingWants::Handoff {
+                terminal,
+                cwd,
+                pr_url,
+            } => Asked::Handoff {
+                menu: number,
+                on,
+                terminal,
+                cwd,
+                pr_url,
+            },
             WaitingWants::Prunes { dir } => Asked::Prunes {
                 menu: number,
                 on,
@@ -13154,6 +13208,21 @@ impl SidebarState {
             return Asked::Nothing;
         };
         let done = fetching.checked(checks);
+        self.menu_closed(taken.taken(), done)
+    }
+
+    fn handoff(
+        &mut self,
+        menu: MenuId,
+        handoff: Result<crate::switch_handoff::KeptHandoff, String>,
+    ) -> Asked {
+        let Some((switching, taken)) = self
+            .modes
+            .take_waiting_into(menu, WaitingMenu::into_handoff)
+        else {
+            return Asked::Nothing;
+        };
+        let done = switching.handed_off(handoff);
         self.menu_closed(taken.taken(), done)
     }
 

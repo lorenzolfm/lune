@@ -306,6 +306,21 @@ pub fn read_request(
     }
 }
 
+pub fn open_handoff_findings(
+    state_dir: &Path,
+    pr: &GitHubPullPage,
+) -> Vec<crate::transcripts::HandoffFinding> {
+    let Ok(Some((_, report, _))) = review_store::latest_loaded_review_for_pull(state_dir, pr)
+    else {
+        return Vec::new();
+    };
+    report
+        .findings()
+        .iter()
+        .filter_map(crate::transcripts::HandoffFinding::from_review_finding)
+        .collect()
+}
+
 pub fn parse_read_request(raw: ReadReviewFindingsRequest) -> Result<ParsedReadRequest, String> {
     let pr = GitHubPullPage::parse(&raw.pr_url).map_err(|why| format!("pr_url: {why}"))?;
     let target = raw

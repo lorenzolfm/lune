@@ -496,6 +496,26 @@ impl Luned {
         Printed::of_api(kept).map_err(|why| told_by(self.on.destination(), &why))
     }
 
+    pub fn keep_handoff(
+        &mut self,
+        source_harness: Option<lune_domain::agent::Harness>,
+        session_id: Option<String>,
+        cwd: &Dir,
+        pr_url: Option<String>,
+    ) -> Result<crate::switch_handoff::KeptHandoff, String> {
+        let request = luned::api::KeepHandoffRequest {
+            on: self.asked_on(),
+            source_harness: source_harness.map(|harness| harness.to_api().into()),
+            session_id,
+            cwd: cwd.as_str().to_owned(),
+            budget_tokens: None,
+            pr_url,
+        };
+        let kept = self
+            .ask(|daemon, patience| async move { daemon.keep_handoff(patience, request).await })?;
+        Ok(crate::switch_handoff::KeptHandoff::of_api(kept))
+    }
+
     pub fn talk(
         &mut self,
         asked: &Asked,

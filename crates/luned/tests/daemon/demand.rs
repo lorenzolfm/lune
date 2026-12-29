@@ -16,13 +16,14 @@ use luned::api::daemon_server::{Daemon, DaemonServer};
 use luned::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ClientWaiter, FileIssueRequest,
     FileIssueResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest, ListSessionsResponse,
-    ListSkillsRequest, ListSkillsResponse, PasteRequest, PasteResponse, PruneRequest,
-    PruneResponse, PrunesRequest, PrunesResponse, RebaseRequest, RebaseResponse,
-    SearchSessionsRequest, SearchSessionsResponse, TranscriptEndsRequest, TranscriptEndsResponse,
-    WaitingRequest, WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
+    KeepChecksRequest, KeepChecksResponse, KeepHandoffRequest, KeepHandoffResponse,
+    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
+    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListSessionsRequest, ListSessionsResponse, ListSkillsRequest,
+    ListSkillsResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, RebaseRequest, RebaseResponse, SearchSessionsRequest, SearchSessionsResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
 };
 use luned::program;
 use luned::{ALONE, Claim, DRAIN, SWEEP, folder, release};
@@ -1481,6 +1482,13 @@ impl Daemon for StandIn {
         _: Request<KeepPrintedRequest>,
     ) -> Result<Response<KeepPrintedResponse>, Status> {
         Err(Status::unimplemented("a stand-in keeps nothing printed"))
+    }
+
+    async fn keep_handoff(
+        &self,
+        _: Request<KeepHandoffRequest>,
+    ) -> Result<Response<KeepHandoffResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no handoff"))
     }
 
     async fn list_contents(

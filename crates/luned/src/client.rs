@@ -1006,6 +1006,17 @@ impl Shared {
         .await
     }
 
+    pub async fn keep_handoff(
+        &self,
+        answer: Answer,
+        request: api::KeepHandoffRequest,
+    ) -> Result<api::KeepHandoffResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.keep_handoff(request).await
+        })
+        .await
+    }
+
     pub async fn issue_repositories(
         &self,
         answer: Answer,
@@ -2634,17 +2645,18 @@ mod tests {
         CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueRequest,
         FileIssueResponse, FramesRequest, InfoResponse, InspectPullAckRequest,
         InspectPullAckResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-        KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
-        KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-        ListContentsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-        ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest,
-        ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-        ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
-        PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
-        PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-        SayRequest, SearchSessionsRequest, SearchSessionsResponse, ShowRequest, ShowResponse,
-        TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
-        WatchChangesRequest, WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
+        KeepChecksRequest, KeepChecksResponse, KeepHandoffRequest, KeepHandoffResponse,
+        KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
+        ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+        ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
+        ListRepositoriesResponse, ListSessionsRequest, ListSessionsResponse, ListSkillsRequest,
+        ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+        MakeWorktreeResponse, PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+        PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest,
+        ReadDiffResponse, RebaseRequest, RebaseResponse, SayRequest, SearchSessionsRequest,
+        SearchSessionsResponse, ShowRequest, ShowResponse, TranscriptEndsRequest,
+        TranscriptEndsResponse, WaitingRequest, WaitingResponse, WatchChangesRequest,
+        WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
     };
     use crate::changes::Unchanged;
     use crate::folder::{self, Folder};
@@ -3034,6 +3046,13 @@ mod tests {
             &self,
             _: GrpcRequest<KeepPrintedRequest>,
         ) -> Result<GrpcResponse<KeepPrintedResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn keep_handoff(
+            &self,
+            _: GrpcRequest<KeepHandoffRequest>,
+        ) -> Result<GrpcResponse<KeepHandoffResponse>, Status> {
             Err(unserved())
         }
 

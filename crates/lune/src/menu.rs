@@ -1827,6 +1827,13 @@ enum StartWaitKind {
         dir: Dir,
         branch: Said,
     },
+    Handoff {
+        beside: Beside,
+        dir: Dir,
+        pr_url: Option<String>,
+        harness: Harness,
+        options: LaunchOptions,
+    },
 }
 
 impl StartWait {
@@ -1885,6 +1892,27 @@ impl StartWait {
                 };
                 (Wait(WaitKind::Rebasing { resolves, branch }), wants)
             }
+            StartWaitKind::Handoff {
+                beside,
+                dir,
+                pr_url,
+                harness,
+                options,
+            } => {
+                let wants = WaitingWants::Handoff {
+                    terminal: beside.view.key(),
+                    cwd: dir,
+                    pr_url,
+                };
+                (
+                    Wait(WaitKind::Handoff {
+                        beside,
+                        harness,
+                        options,
+                    }),
+                    wants,
+                )
+            }
         }
     }
 }
@@ -1915,6 +1943,11 @@ enum WaitKind {
         resolves: Resolves,
         branch: Said,
     },
+    Handoff {
+        beside: Beside,
+        harness: Harness,
+        options: LaunchOptions,
+    },
 }
 
 impl Wait {
@@ -1931,6 +1964,7 @@ impl Wait {
             } => "Explain last",
             WaitKind::Fetching { .. } => "Fix checks",
             WaitKind::Rebasing { .. } => "Rebase",
+            WaitKind::Handoff { .. } => "Switch harness",
         }
     }
 
@@ -1942,6 +1976,9 @@ impl Wait {
             WaitKind::Reading { ended, .. } => reading(ended),
             WaitKind::Fetching { page, .. } => fetching(page),
             WaitKind::Rebasing { branch, .. } => rebasing(branch),
+            WaitKind::Handoff { harness, .. } => {
+                format!("Building handoff for {}…", agents::name(*harness))
+            }
         }
     }
 
@@ -1950,9 +1987,10 @@ impl Wait {
         match &self.0 {
             WaitKind::Sweeping { .. } => Some(context.repository_name()),
             WaitKind::Pruning { repository, .. } => Some(repository.as_str()),
-            WaitKind::Reading { .. } | WaitKind::Fetching { .. } | WaitKind::Rebasing { .. } => {
-                None
-            }
+            WaitKind::Reading { .. }
+            | WaitKind::Fetching { .. }
+            | WaitKind::Rebasing { .. }
+            | WaitKind::Handoff { .. } => None,
         }
     }
 
@@ -2053,6 +2091,23 @@ impl Wait {
             unreachable!("rebased event routed to a non-rebasing wait");
         };
         finish_rebased(on, harness, resolves, &branch, rebased)
+    }
+
+    #[must_use]
+    pub fn finish_handoff(
+        self,
+        handoff: Result<crate::switch_handoff::KeptHandoff, String>,
+        on: &Machine,
+    ) -> Done {
+        let WaitKind::Handoff {
+            beside,
+            harness,
+            options,
+        } = self.0
+        else {
+            unreachable!("handoff event routed to a non-handoff wait");
+        };
+        finish_handoff(on, beside, harness, &options, handoff)
     }
 }
 
@@ -2493,6 +2548,7 @@ impl Chain {
             | Offer::Skill(..)
             | Offer::OpenTerminal(..)
             | Offer::NewAgent(_)
+            | Offer::SwitchHarness(..)
             | Offer::SleepView(_)
             | Offer::WakeView(_)
             | Offer::NewWelcome(..)
@@ -2951,6 +3007,7 @@ enum Offer<'t> {
     FixChecks(ChecksIn<'t>),
     OpenTerminal(OpenPlace<'t>, Placing),
     NewAgent(OpenPlace<'t>),
+    SwitchHarness(Beside, Dir, Option<String>),
     SleepView(ViewId),
     WakeView(ViewId),
     NewWelcome(WorktreeId, Option<ViewKey>),
@@ -4047,6 +4104,27 @@ impl Context {
                 from: self.link_dir(),
             }),
             Action::NewAgent => Offer::NewAgent(self.open_place()?),
+            Action::SwitchHarness => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    let shelved = view.shelved.as_ref().filter(|shelved| shelved.has_agent)?;
+                    let pr_url = shelved
+                        .folder
+                        .pull_request
+                        .as_ref()
+                        .or(worktree.pull_request.as_ref())
+                        .map(|pr| pr.page.url().to_owned());
+                    Offer::SwitchHarness(
+                        ViewAt { worktree, view }.beside(),
+                        shelved.folder.dir.clone(),
+                        pr_url,
+                    )
+                }
+                Focus::Machine
+                | Focus::Project(_)
+                | Focus::Worktree { .. }
+                | Focus::Sleeping { .. }
+                | Focus::NonTerminal { .. } => return None,
+            },
             Action::SleepAgent => match self.view_row() {
                 Some(ViewRow {
                     shelved: Some(shelved),
@@ -4836,6 +4914,11 @@ pub enum WaitingWants {
     Checks {
         page: PullPage,
     },
+    Handoff {
+        terminal: TerminalKey,
+        cwd: Dir,
+        pr_url: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5191,6 +5274,13 @@ pub struct RebasingMenu {
     keys: Keys,
     resolves: Resolves,
     branch: Said,
+}
+
+pub struct HandoffMenu {
+    context: Context,
+    beside: Beside,
+    harness: Harness,
+    options: LaunchOptions,
 }
 
 pub struct ResolvingIssueMenu {
@@ -5641,6 +5731,12 @@ enum InteractiveStage {
         keys: Keys,
         resolves: Resolves,
     },
+    SwitchHarness {
+        keys: Keys,
+        beside: Beside,
+        dir: Dir,
+        pr_url: Option<String>,
+    },
     Asking {
         keys: Keys,
         close: Close,
@@ -5961,6 +6057,7 @@ impl InteractiveMenu {
             InteractiveStage::PullChoosing { wrong: None, .. }
             | InteractiveStage::Choosing(_)
             | InteractiveStage::NewAgent { .. }
+            | InteractiveStage::SwitchHarness { .. }
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Typing { .. }
             | InteractiveStage::Skills { .. }
@@ -5976,6 +6073,7 @@ impl InteractiveMenu {
             InteractiveStage::PullChoosing { wrong, .. } => wrong.as_deref(),
             InteractiveStage::Choosing(_)
             | InteractiveStage::NewAgent { .. }
+            | InteractiveStage::SwitchHarness { .. }
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
             | InteractiveStage::Typing { .. }
@@ -6004,7 +6102,8 @@ impl InteractiveMenu {
                 skills.paste(text);
                 true
             }
-            InteractiveStage::NewAgent { keys, .. } => keys.launch.paste(text),
+            InteractiveStage::NewAgent { keys, .. }
+            | InteractiveStage::SwitchHarness { keys, .. } => keys.launch.paste(text),
             InteractiveStage::PullChoosing { launch, .. } => launch.paste(text),
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
@@ -6120,6 +6219,16 @@ impl InteractiveMenu {
                     skills_asked,
                 )
             }
+            Offer::SwitchHarness(beside, dir, pr_url) => stays(
+                InteractiveStage::SwitchHarness {
+                    keys,
+                    beside,
+                    dir,
+                    pr_url,
+                },
+                InteractiveWants::Nothing,
+                skills_asked,
+            ),
             Offer::SleepView(view) => {
                 InteractiveDid::Closed(Done::SleepView(context.machine().clone(), view))
             }
@@ -6546,6 +6655,55 @@ impl InteractiveMenu {
                     skills_asked,
                 )
             }
+            InteractiveStage::SwitchHarness {
+                mut keys,
+                beside,
+                dir,
+                pr_url,
+            } => {
+                let harness = keys.agent.harness();
+                let wants = if let Some(wants) = keys.launch.key(harness, key) {
+                    wants
+                } else if closes(key) {
+                    return InteractiveDid::Closed(Done::Nothing);
+                } else if !bare(key) {
+                    InteractiveWants::Nothing
+                } else if key.code == KeyCode::Backspace {
+                    return stays(
+                        InteractiveStage::Choosing(keys),
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    );
+                } else if key.code == KeyCode::Tab {
+                    keys.agent = keys.agent.next();
+                    InteractiveWants::Keep(keys.agent.harness())
+                } else if key.code == KeyCode::Enter {
+                    let options = keys.launch.choices.resolved(harness);
+                    return pending(
+                        keys,
+                        StartWait(StartWaitKind::Handoff {
+                            beside,
+                            dir,
+                            pr_url,
+                            harness,
+                            options,
+                        }),
+                        skills_asked,
+                    );
+                } else {
+                    InteractiveWants::Nothing
+                };
+                stays(
+                    InteractiveStage::SwitchHarness {
+                        keys,
+                        beside,
+                        dir,
+                        pr_url,
+                    },
+                    wants,
+                    skills_asked,
+                )
+            }
             InteractiveStage::PullChoosing {
                 work,
                 agent,
@@ -6941,7 +7099,8 @@ impl InteractiveMenu {
     fn searching(&self) -> bool {
         match &self.stage {
             InteractiveStage::Typing { .. } | InteractiveStage::Skills { .. } => true,
-            InteractiveStage::NewAgent { keys, .. } => keys.launch.editing(),
+            InteractiveStage::NewAgent { keys, .. }
+            | InteractiveStage::SwitchHarness { keys, .. } => keys.launch.editing(),
             InteractiveStage::PullChoosing { launch, .. } => launch.editing(),
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
@@ -6996,6 +7155,34 @@ impl InteractiveMenu {
                     ]
                 };
                 ("New agent".to_owned(), right, body, keyed(width, hints))
+            }
+            InteractiveStage::SwitchHarness { keys, .. } => {
+                let mut body = Vec::new();
+                spots.add(
+                    body.len(),
+                    0..width,
+                    Choice::Key(KeyEvent::from(KeyCode::Tab)),
+                );
+                body.push(agent_line(keys.agent, inner));
+                let harness = keys.agent.harness();
+                text_cursor = keys
+                    .launch
+                    .render_lines(harness, inner, width, &mut body, &mut spots);
+                let hints: &[(Hint, &str)] = if keys.launch.editing() {
+                    &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
+                } else {
+                    &[
+                        (Hint::Enter, "Switch"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Close"),
+                    ]
+                };
+                (
+                    "Switch harness".to_owned(),
+                    right,
+                    body,
+                    keyed(width, hints),
+                )
             }
             InteractiveStage::PullChoosing {
                 work,
@@ -7372,6 +7559,25 @@ impl WaitingMenu {
         }
     }
 
+    pub fn into_handoff(self) -> Result<HandoffMenu, Self> {
+        match self.wait.0 {
+            WaitKind::Handoff {
+                beside,
+                harness,
+                options,
+            } => Ok(HandoffMenu {
+                context: self.context,
+                beside,
+                harness,
+                options,
+            }),
+            kind => Err(WaitingMenu {
+                wait: Wait(kind),
+                ..self
+            }),
+        }
+    }
+
     #[must_use]
     pub fn doing(&self) -> String {
         self.wait.doing(&self.context)
@@ -7426,7 +7632,7 @@ impl WaitingMenu {
                     keyed(width, &[(Hint::Esc, "Close")]),
                 )
             }
-            WaitKind::Fetching { .. } | WaitKind::Rebasing { .. } => {
+            WaitKind::Fetching { .. } | WaitKind::Rebasing { .. } | WaitKind::Handoff { .. } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
                     title(&self.keys),
@@ -7544,6 +7750,19 @@ impl FetchingMenu {
     }
 }
 
+impl HandoffMenu {
+    #[must_use]
+    pub fn handed_off(self, handoff: Result<crate::switch_handoff::KeptHandoff, String>) -> Done {
+        let HandoffMenu {
+            context,
+            beside,
+            harness,
+            options,
+        } = self;
+        finish_handoff(context.machine(), beside, harness, &options, handoff)
+    }
+}
+
 impl RebasingMenu {
     #[must_use]
     pub fn rebased(self, rebased: Result<Rebased, Unrebased>) -> Done {
@@ -7560,6 +7779,34 @@ impl RebasingMenu {
             &branch,
             rebased,
         )
+    }
+}
+
+fn finish_handoff(
+    on: &Machine,
+    Beside { session, view, .. }: Beside,
+    harness: Harness,
+    options: &LaunchOptions,
+    handoff: Result<crate::switch_handoff::KeptHandoff, String>,
+) -> Done {
+    let kept = match handoff {
+        Ok(kept) => kept,
+        Err(why) => {
+            return Done::Wrong(format!("menu: handoff for terminal {view}: {why}"));
+        }
+    };
+    let prompt = crate::switch_handoff::prompt(&kept);
+    let files = [kept.path.as_str()];
+    let opens = match Argv::launch_with_files(harness, options, Some(prompt), &files) {
+        Ok(argv) => Opens::Command(argv),
+        Err(why) => return unstarted(format!("switch harness from terminal {view}"), &why),
+    };
+    Done::Open {
+        on: on.clone(),
+        placing: Placing::Tab,
+        session,
+        view,
+        opens,
     }
 }
 
@@ -15411,7 +15658,7 @@ mod tests {
             for action in Action::ALL {
                 if !context.fits(action)
                     || action.shortcut().is_some()
-                    || action == Action::NewAgent
+                    || matches!(action, Action::NewAgent | Action::SwitchHarness)
                 {
                     continue;
                 }
@@ -17656,5 +17903,80 @@ mod tests {
             ),
             InteractiveDid::CycleInboxActivityFilter
         ));
+    }
+
+    #[test]
+    fn switch_harness_is_offered_only_on_agent_views_and_launches_with_handoff_file() {
+        let shell_view = view_row();
+        assert!(!shell_view.fits(Action::SwitchHarness));
+        assert!(!worktree_on(Machine::Local).fits(Action::SwitchHarness));
+
+        let mut agent_row = row();
+        agent_row.shelved.as_mut().unwrap().has_agent = true;
+        let agent_view = Context::of_view(
+            Machine::Local,
+            directory("/w/lune"),
+            worktree_row_data(),
+            agent_row,
+            Origin::Sidebar,
+        );
+        assert!(agent_view.fits(Action::SwitchHarness));
+
+        let InteractiveDid::Interactive(mut menu, _) = Menu::acting(
+            MenuId::first(),
+            &agent_view,
+            Action::SwitchHarness,
+            PICKED,
+            Begun::Menu,
+        ) else {
+            panic!("expected SwitchHarness to open harness picker");
+        };
+
+        let InteractiveDid::Interactive(next, _) = menu.key(
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        ) else {
+            panic!("expected Tab to cycle target harness");
+        };
+        menu = next;
+
+        let InteractiveDid::Waiting(waiting, wants) = menu.key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        ) else {
+            panic!("expected Enter to request handoff bundle");
+        };
+        assert!(matches!(wants, WaitingWants::Handoff { .. }));
+        let Ok(handoff_menu) = waiting.into_handoff() else {
+            panic!("waiting menu should convert into HandoffMenu");
+        };
+
+        let kept = crate::switch_handoff::KeptHandoff {
+            path: "/tmp/lune/handoffs/test-handoff.md".to_owned(),
+            estimated_tokens: 512,
+            turns_included: 4,
+            turns_omitted: 1,
+            findings_included: 0,
+            has_transcript: true,
+            notice: None,
+        };
+        let done = handoff_menu.handed_off(Ok(kept));
+        let Done::Open {
+            opens: Opens::Command(argv),
+            ..
+        } = done
+        else {
+            panic!("expected Done::Open with launched harness command");
+        };
+        assert!(
+            argv.args()
+                .iter()
+                .any(|arg| arg.contains("/tmp/lune/handoffs/test-handoff.md"))
+        );
+        assert!(
+            argv.args()
+                .iter()
+                .all(|arg| arg.len() <= lune_domain::projects::LINE_BYTES_MAX)
+        );
     }
 }

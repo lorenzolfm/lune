@@ -19,6 +19,7 @@ service Daemon {
   rpc ListQuickCommands(ListQuickCommandsRequest) returns (ListQuickCommandsResponse);
   rpc KeepChecks(KeepChecksRequest) returns (stream KeepChecksResponse);
   rpc KeepPrinted(KeepPrintedRequest) returns (KeepPrintedResponse);
+  rpc KeepHandoff(KeepHandoffRequest) returns (KeepHandoffResponse);
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
   rpc ListGithubRepositories(ListGithubRepositoriesRequest) returns (stream ListGithubRepositoriesResponse);
   rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
@@ -174,6 +175,25 @@ message KeepPrintedResponse {
   message Top {
     optional PrintedFile kept = 1;
   }
+}
+
+message KeepHandoffRequest {
+  On on = 1;
+  optional Harness source_harness = 2;
+  optional string session_id = 3;
+  string cwd = 4;
+  optional uint32 budget_tokens = 5;
+  optional string pr_url = 6;
+}
+
+message KeepHandoffResponse {
+  string path = 1;
+  uint32 estimated_tokens = 2;
+  uint32 turns_included = 3;
+  uint32 turns_omitted = 4;
+  uint32 findings_included = 5;
+  bool has_transcript = 6;
+  optional string notice = 7;
 }
 
 message KeepChecksRequest {

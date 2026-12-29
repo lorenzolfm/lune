@@ -4833,6 +4833,19 @@ impl Picker {
         Ok((slot, self.finish_wait(done)))
     }
 
+    pub fn handoff(
+        &mut self,
+        menu: MenuId,
+        handoff: Result<crate::switch_handoff::KeptHandoff, String>,
+    ) -> Result<(WaitSlot, Picked), Result<crate::switch_handoff::KeptHandoff, String>> {
+        let Some((slot, wait)) = self.take_wait(menu) else {
+            return Err(handoff);
+        };
+        let on = self.palette.context.machine();
+        let done = wait.finish_handoff(handoff, on);
+        Ok((slot, self.finish_wait(done)))
+    }
+
     pub fn rebased(
         &mut self,
         menu: MenuId,
