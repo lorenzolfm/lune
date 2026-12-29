@@ -30,6 +30,10 @@ pub const REFRESH: char = 'r';
 pub const TOGGLE_ACTIVITY: char = 't';
 pub const CYCLE_FILTER: char = 'c';
 pub const ENDED_MAX: usize = 256;
+pub const NO_INBOX: &str = "inbox clear";
+pub const NO_ACTIVITY: &str = "no recent activity";
+pub const NO_FILTERED_INBOX: &str = "no inbox items in filtered project";
+pub const NO_FILTERED_ACTIVITY: &str = "no activity in filtered project";
 
 const AGE_BUDGET: usize = 4;
 const MIN_ACTIVITY_PREVIEW_CELLS: usize = 8;
@@ -505,6 +509,7 @@ enum InboxKind {
         ordinal: usize,
         worktree: Option<String>,
         agent: Option<String>,
+        link: Option<PageLink>,
     },
     Activity {
         at: SystemTime,
@@ -512,7 +517,14 @@ enum InboxKind {
         kind: EventKind,
         worktree: Option<String>,
         agent: Option<String>,
+        link: Option<PageLink>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTarget<'a> {
+    Place(&'a Place),
+    Link(&'a PageLink),
 }
 
 #[derive(Clone, Debug)]
@@ -522,7 +534,6 @@ pub struct InboxEntry {
     project: String,
     preview: String,
     place: Option<Place>,
-    link: Option<PageLink>,
     kind: InboxKind,
 }
 
@@ -556,7 +567,23 @@ impl InboxEntry {
 
     #[must_use]
     pub fn link(&self) -> Option<&PageLink> {
-        self.link.as_ref()
+        match &self.kind {
+            InboxKind::FinishedEnded { link, .. } | InboxKind::Activity { link, .. } => {
+                link.as_ref()
+            }
+            InboxKind::Need { .. } | InboxKind::Waiting { .. } | InboxKind::FinishedView { .. } => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn open_target(&self) -> Option<OpenTarget<'_>> {
+        if let Some(place) = self.place.as_ref() {
+            Some(OpenTarget::Place(place))
+        } else {
+            self.link().map(OpenTarget::Link)
+        }
     }
 
     #[must_use]
@@ -993,7 +1020,6 @@ pub fn assemble(
                 project,
                 preview,
                 place: input.place,
-                link: None,
                 kind: InboxKind::Need {
                     id: input.id,
                     since,
@@ -1049,7 +1075,6 @@ pub fn assemble(
                     project,
                     preview,
                     place: input.place,
-                    link: None,
                     kind: InboxKind::Waiting {
                         identity,
                         ordinal,
@@ -1078,7 +1103,6 @@ pub fn assemble(
                     project,
                     preview,
                     place: input.place,
-                    link: None,
                     kind: InboxKind::Waiting {
                         identity,
                         ordinal,
@@ -1112,7 +1136,6 @@ pub fn assemble(
                     project,
                     preview,
                     place: input.place,
-                    link: None,
                     kind: InboxKind::FinishedView {
                         identity,
                         ordinal,
@@ -1161,12 +1184,12 @@ pub fn assemble(
             project,
             preview: input.event.preview.clone(),
             place: input.place,
-            link: input.event.link.clone(),
             kind: InboxKind::FinishedEnded {
                 at: input.event.at,
                 ordinal,
                 worktree,
                 agent: input.event.agent.clone(),
+                link: input.event.link.clone(),
             },
         });
     }
@@ -1242,13 +1265,13 @@ pub fn assemble_activity(
             project,
             preview: input.event.preview.clone(),
             place: input.place,
-            link: input.event.link.clone(),
             kind: InboxKind::Activity {
                 at: input.event.at,
                 ordinal,
                 kind: input.event.kind.clone(),
                 worktree,
                 agent: input.event.agent.clone(),
+                link: input.event.link.clone(),
             },
         });
     }
@@ -1258,25 +1281,55 @@ pub fn assemble_activity(
 }
 
 #[must_use]
-pub(crate) fn cycle_filter_key(shortcuts: SingleKeyShortcuts) -> String {
-    match shortcuts {
+fn shortcut_key(
+    plain: char,
+    action: crate::actions::Action,
+    shortcuts: SingleKeyShortcuts,
+) -> String {
+    let label = match shortcuts {
         SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
-            crate::menu::single_key_label(crate::menu::Label::char(CYCLE_FILTER), shortcuts)
+            crate::menu::single_key_label(crate::menu::Label::char(plain), shortcuts)
         }
-        SingleKeyShortcuts::Disabled => {
-            crate::menu::space_keys(crate::actions::Action::InboxCycleActivityFilter)
-        }
-    }
+        SingleKeyShortcuts::Disabled => crate::menu::space_keys(action),
+    };
+    assert_ne!(label, "", "shortcut key hint is never empty");
+    label
 }
 
 #[must_use]
-fn toggle_activity_key(shortcuts: SingleKeyShortcuts) -> String {
-    match shortcuts {
-        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
-            crate::menu::single_key_label(crate::menu::Label::char(TOGGLE_ACTIVITY), shortcuts)
-        }
-        SingleKeyShortcuts::Disabled => {
-            crate::menu::space_keys(crate::actions::Action::InboxToggleActivity)
+pub fn empty_message(
+    mode: InboxMode,
+    filtered: bool,
+    shortcuts: SingleKeyShortcuts,
+) -> Cow<'static, str> {
+    match mode {
+        InboxMode::Inbox => Cow::Borrowed(if filtered {
+            NO_FILTERED_INBOX
+        } else {
+            NO_INBOX
+        }),
+        InboxMode::Activity(ActivityFilter::All) => Cow::Borrowed(if filtered {
+            NO_FILTERED_ACTIVITY
+        } else {
+            NO_ACTIVITY
+        }),
+        InboxMode::Activity(filter) => {
+            let cycle = shortcut_key(
+                CYCLE_FILTER,
+                crate::actions::Action::InboxCycleActivityFilter,
+                shortcuts,
+            );
+            if filtered {
+                Cow::Owned(format!(
+                    "no {} activity in filtered project · press {cycle} to switch filter",
+                    filter.name()
+                ))
+            } else {
+                Cow::Owned(format!(
+                    "no {} activity · press {cycle} to switch filter",
+                    filter.name()
+                ))
+            }
         }
     }
 }
@@ -1288,8 +1341,16 @@ pub fn activity_headers(
     offline: &[String],
     journal_errors: &[(String, String)],
 ) -> Vec<String> {
-    let cycle = cycle_filter_key(shortcuts);
-    let toggle = toggle_activity_key(shortcuts);
+    let cycle = shortcut_key(
+        CYCLE_FILTER,
+        crate::actions::Action::InboxCycleActivityFilter,
+        shortcuts,
+    );
+    let toggle = shortcut_key(
+        TOGGLE_ACTIVITY,
+        crate::actions::Action::InboxToggleActivity,
+        shortcuts,
+    );
     let mut lines = vec![format!(
         "Activity · {} · {cycle} filter · {toggle} inbox",
         filter.name()
@@ -2356,6 +2417,19 @@ mod tests {
         );
         assert_eq!(entries.len(), 4);
         assert_eq!(
+            entries[0].open_target(),
+            events[0].link.as_ref().map(OpenTarget::Link)
+        );
+        assert_eq!(
+            entries[1].open_target(),
+            events[1].link.as_ref().map(OpenTarget::Link)
+        );
+        assert_eq!(
+            entries[2].open_target(),
+            events[2].link.as_ref().map(OpenTarget::Link)
+        );
+        assert_eq!(entries[3].open_target(), None);
+        assert_eq!(
             entries[0].link().map(PageLink::url).as_deref(),
             Some(pr_url)
         );
@@ -2407,6 +2481,46 @@ mod tests {
         assert_eq!(
             disabled,
             vec![format!("Activity · All · {cycle} filter · {toggle} inbox")]
+        );
+        assert_eq!(
+            empty_message(InboxMode::Inbox, false, SingleKeyShortcuts::Enabled),
+            NO_INBOX
+        );
+        assert_eq!(
+            empty_message(InboxMode::Inbox, true, SingleKeyShortcuts::Enabled),
+            NO_FILTERED_INBOX
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::All),
+                false,
+                SingleKeyShortcuts::Enabled
+            ),
+            NO_ACTIVITY
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::All),
+                true,
+                SingleKeyShortcuts::Enabled
+            ),
+            NO_FILTERED_ACTIVITY
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::Flows),
+                false,
+                SingleKeyShortcuts::Disabled
+            ),
+            format!("no Flows activity · press {cycle} to switch filter")
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::Reviews),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            "no Reviews activity in filtered project · press Alt c to switch filter"
         );
     }
 }
