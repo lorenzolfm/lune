@@ -1,24 +1,96 @@
 import SwiftUI
+import UIKit
+
+enum TextFieldPromptGround: Equatable {
+    case surface
+    case lifted
+
+    var color: Color {
+        switch self {
+        case .surface:
+            Palette.mute
+        case .lifted:
+            Self.liftedColor
+        }
+    }
+
+    private static let liftedColor: Color = {
+        let mute = UIColor(Palette.mute)
+        let text = UIColor(Palette.text)
+        return Color(
+            uiColor: UIColor { traits in
+                let base = mute.resolvedColor(with: traits)
+                guard traits.userInterfaceStyle != .light,
+                    traits.accessibilityContrast != .high
+                else {
+                    return base
+                }
+                return Self.blend(
+                    base, toward: text.resolvedColor(with: traits), fraction: 0.25)
+            }
+        )
+    }()
+
+    nonisolated private static func blend(
+        _ base: UIColor, toward target: UIColor, fraction: CGFloat
+    ) -> UIColor {
+        var baseRed: CGFloat = 0
+        var baseGreen: CGFloat = 0
+        var baseBlue: CGFloat = 0
+        var baseAlpha: CGFloat = 0
+        var targetRed: CGFloat = 0
+        var targetGreen: CGFloat = 0
+        var targetBlue: CGFloat = 0
+        var targetAlpha: CGFloat = 0
+        guard
+            base.getRed(&baseRed, green: &baseGreen, blue: &baseBlue, alpha: &baseAlpha),
+            target.getRed(&targetRed, green: &targetGreen, blue: &targetBlue, alpha: &targetAlpha)
+        else {
+            return base
+        }
+        return UIColor(
+            red: baseRed + (targetRed - baseRed) * fraction,
+            green: baseGreen + (targetGreen - baseGreen) * fraction,
+            blue: baseBlue + (targetBlue - baseBlue) * fraction,
+            alpha: baseAlpha + (targetAlpha - baseAlpha) * fraction
+        )
+    }
+}
+
+enum TextFieldPrompt {
+    static func styled(_ prompt: LocalizedStringKey, on ground: TextFieldPromptGround) -> Text {
+        Text(prompt).foregroundStyle(ground.color)
+    }
+
+    static func styled(_ prompt: String, on ground: TextFieldPromptGround) -> Text {
+        Text(prompt).foregroundStyle(ground.color)
+    }
+}
 
 struct PromptedTextField: View {
     let label: LocalizedStringKey
     @Binding var text: String
     let prompt: LocalizedStringKey?
     let axis: Axis
+    let ground: TextFieldPromptGround
 
     init(
         _ label: LocalizedStringKey, text: Binding<String>, prompt: LocalizedStringKey? = nil,
-        axis: Axis = .horizontal
+        axis: Axis = .horizontal, ground: TextFieldPromptGround = .surface
     ) {
         self.label = label
         self._text = text
         self.prompt = prompt
         self.axis = axis
+        self.ground = ground
     }
 
     var body: some View {
-        TextField(label, text: $text, prompt: prompt.map { Text($0) }, axis: axis)
-            .accessibilityLabel(label)
+        TextField(
+            label, text: $text, prompt: TextFieldPrompt.styled(prompt ?? label, on: ground),
+            axis: axis
+        )
+        .accessibilityLabel(label)
     }
 }
 

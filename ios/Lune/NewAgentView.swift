@@ -308,6 +308,8 @@ extension NewAgentView {
 }
 
 struct NewAgentPromptRow<Field: Hashable>: View {
+    static let promptGround: TextFieldPromptGround = .surface
+
     let prompt: String
     @Bindable var outbox: Outbox
     let dictation: VoiceDictation
@@ -323,11 +325,14 @@ struct NewAgentPromptRow<Field: Hashable>: View {
             ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .bottom, spacing: 8))
         layout {
-            TextField(prompt, text: $outbox.typed, axis: .vertical)
-                .lineLimit(3...10)
-                .focused(focusedField, equals: field)
-                .opacity(outbox.locked ? 0.5 : 1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            TextField(
+                prompt, text: $outbox.typed,
+                prompt: TextFieldPrompt.styled(prompt, on: Self.promptGround), axis: .vertical
+            )
+            .lineLimit(3...10)
+            .focused(focusedField, equals: field)
+            .opacity(outbox.locked ? 0.5 : 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
             DictationButton(
                 dictation: dictation,
                 outbox: outbox,
