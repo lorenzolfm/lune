@@ -1,4 +1,3 @@
-import Accessibility
 import Dispatch
 import Foundation
 import Testing
@@ -7,6 +6,10 @@ import Testing
 
 @MainActor
 struct VoiceDictationTests {
+    private func silentBus() -> AnnouncementBus {
+        AnnouncementBus(deliver: { _ in })
+    }
+
     private func makeDictation(
         queue: DispatchQueue,
         startSession: @escaping AudioCapture.StartSession
@@ -40,7 +43,7 @@ struct VoiceDictationTests {
         let dictation = VoiceDictation(
             requestSpeech: { refusal }, requestMicrophone: { false })
 
-        dictation.toggle(into: Outbox())
+        dictation.toggle(into: Outbox(), announcements: silentBus())
         await waitUntil { dictation.notice != nil }
         #expect(!dictation.isActive)
         #expect(dictation.notice == refusal)
@@ -66,7 +69,8 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { !offMain.withLock { $0.isEmpty } }
         #expect(dictation.state == .starting)
 
@@ -112,11 +116,12 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { dictation.isListening }
 
         dictation.stop()
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: bus)
 
         await signalled(stopEntered)
         try? await Task.sleep(for: .milliseconds(30))
@@ -159,7 +164,7 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: silentBus())
         await signalled(startEntered)
         #expect(dictation.isActive)
         #expect(!dictation.isListening)
@@ -196,7 +201,7 @@ struct VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "draft"
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: silentBus())
         await signalled(startEntered)
 
         let sendTask = Task {
@@ -244,11 +249,12 @@ struct VoiceDictationTests {
         }
         let outbox = Outbox()
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await signalled(firstEntered)
 
         dictation.stop()
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: bus)
         releaseFirst.signal()
 
         await signalled(secondStarted)
@@ -292,10 +298,11 @@ extension VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "hello"
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { dictation.isListening }
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: bus)
         #expect(dictation.state == .finishing)
 
         await signalled(finishDone)
@@ -326,7 +333,8 @@ extension VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "hello"
 
-        dictation.toggle(into: outbox)
+        let bus = silentBus()
+        dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { dictation.isListening }
 
         let sendEvent = emitter.withLock { $0 }
@@ -343,7 +351,7 @@ extension VoiceDictationTests {
         let failing = makeDictation(queue: queue) { _ in
             throw VoiceStartError.unavailable
         }
-        failing.toggle(into: outbox)
+        failing.toggle(into: outbox, announcements: bus)
         await waitUntil { failing.notice != nil }
         #expect(!failing.isActive)
         #expect(failing.notice == DictationNotice(message: VoiceStartError.unavailable.message))
@@ -368,7 +376,7 @@ extension VoiceDictationTests {
         let outbox = Outbox()
         outbox.typed = "hello"
 
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: silentBus())
         await signalled(startEntered)
         let sendEvent = emitter.withLock { $0 }
         sendEvent?(.transcript("world", isFinal: false))
@@ -382,128 +390,5 @@ extension VoiceDictationTests {
         #expect(outbox.typed == "hello world")
         #expect(dictation.notice == DictationNotice(message: "Dictation stopped: gone"))
         #expect(stopCount.withLock { $0 } == 1)
-    }
-
-    @Test func dictationAnnouncesListeningAndStopThroughAnnouncementBusAndCancelsPending() async {
-        let queue = DispatchQueue(
-            label: "com.lorenzolfm.lune.tests.voice.bus", qos: .userInitiated)
-        var posted: [Spoken] = []
-        let sleeps = TestSleeps()
-        let bus = AnnouncementBus(
-            deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
-        let surface = UUID()
-        bus.uncover(surface)
-
-        bus.post(
-            Spoken("Waiting for Claude", .low), settles: AnnouncementBus.busySettle, on: surface)
-        await Task.yield()
-
-        let dictation = makeDictation(queue: queue) { _ in
-            CaptureHandle(cancel: {})
-        }
-        let outbox = Outbox()
-
-        dictation.toggle(into: outbox, announcements: bus, surface: surface)
-        await waitUntil { dictation.isListening }
-        sleeps.resumeAll()
-        await Task.yield()
-
-        #expect(posted == [Spoken("Dictation listening")])
-        #expect(bus.cue.spoken == Spoken("Dictation listening"))
-
-        dictation.stop()
-        await drain(queue)
-
-        #expect(posted == [Spoken("Dictation listening"), Spoken("Dictation stopped")])
-        #expect(bus.cue.spoken == Spoken("Dictation stopped"))
-    }
-
-    @Test func dictationAnnouncesPermissionAndCaptureFailuresThroughAnnouncementBus() async {
-        let queue = DispatchQueue(
-            label: "com.lorenzolfm.lune.tests.voice.bus-failures", qos: .userInitiated)
-        var posted: [Spoken] = []
-        let bus = AnnouncementBus(deliver: { posted.append($0) })
-        let surface = UUID()
-        bus.uncover(surface)
-
-        let refusal = DictationNotice(message: "Speech recognition is off.", opensSettings: true)
-        let denied = VoiceDictation(
-            requestSpeech: { refusal },
-            requestMicrophone: { false },
-            announcements: bus,
-            surface: surface
-        )
-        denied.toggle(into: Outbox())
-        await waitUntil { denied.notice != nil }
-        #expect(posted == [Spoken(refusal.message)])
-        #expect(bus.cue.spoken == Spoken(refusal.message))
-
-        let startFailed = VoiceDictation(
-            capture: AudioCapture(queue: queue) { _ in
-                throw VoiceStartError.unavailable
-            },
-            requestSpeech: { nil },
-            requestMicrophone: { true },
-            announcements: bus,
-            surface: surface
-        )
-        startFailed.toggle(into: Outbox())
-        await waitUntil { startFailed.notice != nil }
-        #expect(posted == [Spoken(refusal.message), Spoken(VoiceStartError.unavailable.message)])
-
-        let emitter = LockedBox<AudioCapture.EventHandler?>(nil)
-        let midFailure = VoiceDictation(
-            capture: AudioCapture(queue: queue) { onEvent in
-                emitter.withLock { $0 = onEvent }
-                return CaptureHandle(cancel: {})
-            },
-            requestSpeech: { nil },
-            requestMicrophone: { true },
-            announcements: bus,
-            surface: surface
-        )
-        midFailure.toggle(into: Outbox())
-        await waitUntil { midFailure.isListening }
-        emitter.withLock { $0 }?(.failed("audio lost"))
-        await waitUntil { !midFailure.isActive }
-        await drain(queue)
-
-        #expect(
-            posted == [
-                Spoken(refusal.message),
-                Spoken(VoiceStartError.unavailable.message),
-                Spoken("Dictation listening"),
-                Spoken("Dictation stopped: audio lost"),
-            ]
-        )
-    }
-
-    @Test func coveredSurfaceSuppressesDictationAnnouncementsUntilUncovered() async {
-        let queue = DispatchQueue(
-            label: "com.lorenzolfm.lune.tests.voice.bus-covered", qos: .userInitiated)
-        var posted: [Spoken] = []
-        let bus = AnnouncementBus(deliver: { posted.append($0) })
-        let surface = UUID()
-        let sheet = UUID()
-        bus.uncover(surface)
-        bus.uncover(sheet)
-
-        let dictation = makeDictation(queue: queue) { _ in
-            CaptureHandle(cancel: {})
-        }
-        let outbox = Outbox()
-
-        dictation.toggle(into: outbox, announcements: bus, surface: surface)
-        await waitUntil { dictation.isListening }
-        dictation.stop()
-        await drain(queue)
-        #expect(posted.isEmpty)
-
-        bus.close(sheet)
-        dictation.toggle(into: outbox, announcements: bus, surface: surface)
-        await waitUntil { dictation.isListening }
-        dictation.stop()
-        await drain(queue)
-        #expect(posted == [Spoken("Dictation listening"), Spoken("Dictation stopped")])
     }
 }

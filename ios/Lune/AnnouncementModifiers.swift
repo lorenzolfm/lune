@@ -133,8 +133,7 @@ private struct ScrollbackAnnouncement: ViewModifier {
 
     let scrollback: Scrollback?
     let isActive: Bool
-    let surface: UUID?
-    let managesSurface: Bool
+    let surface: AnnouncementSurface
     @State private var status: Spoken?
 
     func body(content: Content) -> some View {
@@ -151,8 +150,7 @@ private struct ScrollbackAnnouncement: ViewModifier {
             .announce(
                 status.map { SettledSpoken($0, settles: ScrollbackAnnouncement.settles) },
                 isActive: isActive,
-                surface: surface,
-                managesSurface: managesSurface
+                surface: surface
             )
     }
 }
@@ -249,51 +247,6 @@ private struct OfflineMachinesAnnouncement: ViewModifier {
     }
 }
 
-private struct SettledStatusTrigger: Equatable {
-    let status: SettledSpoken?
-    let isActive: Bool
-}
-
-private struct SettledStatusAnnouncement: ViewModifier {
-    let status: SettledSpoken?
-    let isActive: Bool
-    let surface: UUID?
-    var managesSurface = true
-    @Environment(AnnouncementBus.self) private var announcements
-    @State private var fallbackSurface = UUID()
-    @State private var tracker = SettledAnnouncementTracker()
-
-    private var activeSurface: UUID { surface ?? fallbackSurface }
-
-    func body(content: Content) -> some View {
-        let trigger = SettledStatusTrigger(status: status, isActive: isActive)
-        content
-            .onAppear {
-                if managesSurface, isActive { announcements.uncover(activeSurface) }
-            }
-            .onDisappear {
-                tracker.reset(in: announcements)
-                if managesSurface { announcements.close(activeSurface) }
-            }
-            .onChange(of: isActive) { _, active in
-                if managesSurface {
-                    announcements.setActive(active, surface: activeSurface)
-                }
-                if !active {
-                    tracker.reset(in: announcements)
-                }
-            }
-            .onChange(of: status) { _, now in
-                tracker.cancelIfChanged(now, in: announcements)
-            }
-            .task(id: trigger) {
-                guard !Task.isCancelled else { return }
-                tracker.sync(
-                    status, isActive: isActive, surface: activeSurface, in: announcements)
-            }
-    }
-}
-
 private struct ProjectErrorsAnnouncement: ViewModifier {
     let machines: [MachineProjectError]
     let surface: UUID?
@@ -321,47 +274,16 @@ private struct ProjectErrorsAnnouncement: ViewModifier {
 }
 
 extension View {
-    func announce(
-        _ status: Spoken?,
-        settles: Duration = .zero,
-        isActive: Bool = true,
-        surface: UUID? = nil
-    ) -> some View {
-        announce(
-            status.map { SettledSpoken($0, settles: settles) },
-            isActive: isActive,
-            surface: surface
-        )
-    }
-
-    func announce(
-        _ status: SettledSpoken?,
-        isActive: Bool = true,
-        surface: UUID? = nil,
-        managesSurface: Bool = true
-    ) -> some View {
-        modifier(
-            SettledStatusAnnouncement(
-                status: status,
-                isActive: isActive,
-                surface: surface,
-                managesSurface: managesSurface
-            )
-        )
-    }
-
     func announceScrollback(
         _ scrollback: Scrollback?,
         isActive: Bool = true,
-        surface: UUID? = nil,
-        managesSurface: Bool = true
+        surface: AnnouncementSurface = .owned()
     ) -> some View {
         modifier(
             ScrollbackAnnouncement(
                 scrollback: scrollback,
                 isActive: isActive,
-                surface: surface,
-                managesSurface: managesSurface
+                surface: surface
             )
         )
     }

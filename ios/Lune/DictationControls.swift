@@ -52,7 +52,7 @@ struct DictationButton: View {
         case .idle:
             start()
         case .starting, .listening, .finishing:
-            dictation.toggle(into: outbox)
+            dictation.finish()
         }
     }
 }

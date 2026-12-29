@@ -115,7 +115,7 @@ struct ViewRow: View {
                     }
                 } trailing: {
                     if closing {
-                        InlineBusyLabel("Closing…", announces: false)
+                        InlineBusyLabel("Closing…")
                     } else if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(Palette.Typography.metadata)

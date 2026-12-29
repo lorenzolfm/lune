@@ -222,7 +222,7 @@ struct NeedRow: View {
             .accessibilityLabel("Mark done: \(need.what)")
             .disabledWithoutOpeningRow(!canResolve)
         case .marking:
-            InlineBusyLabel("Marking done…", announces: false)
+            InlineBusyLabel("Marking done…")
         case .done:
             Label("Marked done", systemImage: "checkmark.circle.fill")
                 .font(.subheadline.weight(.medium))

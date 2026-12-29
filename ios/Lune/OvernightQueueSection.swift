@@ -136,7 +136,7 @@ struct OvernightQueueSection: View {
                 let needsYouCount = entry.needsYouCount
                 if needsYouCount > 0 {
                     if pruningMachines.contains(entry.machine) {
-                        InlineBusyLabel("Clearing orders…", announces: false)
+                        InlineBusyLabel("Clearing orders…")
                     } else {
                         Button(role: .destructive) {
                             onPrune(entry.machine, needsYouCount)
@@ -284,7 +284,7 @@ private struct OvernightOrderRow: View {
                 .font(Palette.Typography.rowTitle)
             } trailing: {
                 if busy {
-                    InlineBusyLabel("Updating…", announces: false)
+                    InlineBusyLabel("Updating…")
                 } else {
                     Text(order.night)
                         .font(Palette.Typography.metadata)

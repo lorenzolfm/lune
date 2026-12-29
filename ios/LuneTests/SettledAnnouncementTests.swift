@@ -277,6 +277,23 @@ struct SettledAnnouncementTests {
         statusTracker.sync(closedStatus, isActive: true, surface: terminal, in: bus)
         #expect(posted == [scrolled, closedStatus.spoken])
     }
+
+    @Test func announcementSurfaceSeparatesOwnedAndBorrowedLifecycles() {
+        let fallback = UUID()
+        let shared = UUID()
+
+        let standalone = AnnouncementSurface.owned()
+        #expect(standalone.managesLifecycle)
+        #expect(standalone.resolved(fallback: fallback) == fallback)
+
+        let owned = AnnouncementSurface.owned(shared)
+        #expect(owned.managesLifecycle)
+        #expect(owned.resolved(fallback: fallback) == shared)
+
+        let borrowed = AnnouncementSurface.borrowed(shared)
+        #expect(!borrowed.managesLifecycle)
+        #expect(borrowed.resolved(fallback: fallback) == shared)
+    }
 }
 
 @MainActor

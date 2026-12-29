@@ -147,8 +147,7 @@ struct TerminalScreen: View {
             .announceScrollback(
                 isActive ? Scrollback(back: grid.scrolledBack, total: grid.scrollback) : nil,
                 isActive: isActive,
-                surface: surface,
-                managesSurface: surface == nil
+                surface: surface.map(AnnouncementSurface.borrowed) ?? .owned()
             )
             .toolbar {
                 if isActive {
