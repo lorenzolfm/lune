@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,6 +13,12 @@ use crate::prunes::{self, BranchError};
 use crate::{core, layouts, panics};
 
 const CLEANUP_WORKERS_MAX: usize = 4;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveCleanups {
+    pub(crate) common_dirs: BTreeSet<crate::git::OsDir>,
+    pub(crate) folders: Vec<Dir>,
+}
 
 enum CleanupJob {
     Confirm {
@@ -93,6 +99,18 @@ impl Cleanups {
     pub(super) fn holds(&self, id: WorktreeId, folder: &Dir) -> bool {
         self.workers.contains_key(&id)
             || self.workers.values().any(|worker| worker.folder == *folder)
+    }
+
+    pub(super) fn active(&self) -> ActiveCleanups {
+        let mut active = ActiveCleanups::default();
+        for worker in self.workers.values() {
+            if let Some(common_dir) = &worker.writing_common_dir {
+                active.common_dirs.insert(common_dir.clone());
+            } else {
+                active.folders.push(worker.folder.clone());
+            }
+        }
+        active
     }
 
     pub(super) fn forget_retry(&mut self, id: WorktreeId) {

@@ -451,6 +451,13 @@ pub async fn serve(
     )?;
     publish_needs(&core);
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
+    let _cleanup = projects_kept.then(|| {
+        AbortOnDrop::new(tokio::spawn(sweep_cleanup(
+            core.clone(),
+            flows.clone(),
+            prunes::config::config_path(),
+        )))
+    });
     log::say(&format!("listening on {}", claim.socket().display()));
     if let Some(why) = unkept {
         log::say(&format!("what goes wrong is kept in no log: {why}"));
@@ -619,6 +626,209 @@ async fn sweep_keeps(folder: PathBuf) -> Infallible {
             log::say(&format!("sweeping kept files failed: {error}"));
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CleanupCycleSummary {
+    pruned: usize,
+    stripped_entries: usize,
+    reclaimed_bytes: u64,
+    skipped: usize,
+    rate_limited: bool,
+}
+
+async fn sweep_cleanup(
+    core: SyncSender<Command>,
+    flows: SyncSender<flows::Command>,
+    config_path: Option<PathBuf>,
+) -> Infallible {
+    let mut cache = prunes::config::CleanupConfigCache::new(config_path);
+    let mut current_period = prunes::config::CleanupInterval::DEFAULT.duration();
+    let mut ticks = tokio::time::interval(current_period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let (next_period, _) =
+            sweep_cleanup_tick(&mut cache, current_period, &core, &flows, SystemTime::now()).await;
+        if let Some(next_period) = next_period {
+            current_period = next_period;
+            ticks = tokio::time::interval_at(
+                tokio::time::Instant::now() + current_period,
+                current_period,
+            );
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        }
+    }
+}
+
+async fn sweep_cleanup_tick(
+    cache: &mut prunes::config::CleanupConfigCache,
+    current_period: Duration,
+    core: &SyncSender<Command>,
+    flows: &SyncSender<flows::Command>,
+    now: SystemTime,
+) -> (Option<Duration>, Option<CleanupCycleSummary>) {
+    let config_path = cache.path().map(Path::to_path_buf);
+    let (config, warning) = cache.refresh();
+    if let Some(warning) = warning {
+        log::say(&format!("config.toml: {warning}"));
+    }
+    if let Some(settings) = config.enabled() {
+        let next_period = settings.interval.duration();
+        let updated = (next_period != current_period).then_some(next_period);
+        let summary = run_cleanup_cycle(core, flows, config_path, settings, now).await;
+        (updated, summary)
+    } else {
+        let default_period = prunes::config::CleanupInterval::DEFAULT.duration();
+        let updated = (current_period != default_period).then_some(default_period);
+        (updated, None)
+    }
+}
+
+async fn active_flow_cleanups(flows: &SyncSender<flows::Command>) -> Option<flows::ActiveCleanups> {
+    let (answer, answered) = oneshot::channel();
+    flows.send(flows::Command::ActiveCleanups { answer }).ok()?;
+    timeout(flows::ASK_PATIENCE, answered).await.ok()?.ok()
+}
+
+async fn run_cleanup_cycle(
+    core: &SyncSender<Command>,
+    flows: &SyncSender<flows::Command>,
+    config_path: Option<PathBuf>,
+    settings: prunes::config::CleanupSettings,
+    now: SystemTime,
+) -> Option<CleanupCycleSummary> {
+    let active = active_flow_cleanups(flows).await?;
+    let core = core.clone();
+    let swept = task::spawn_blocking(move || {
+        crate::panics::contained(|| {
+            sweep_cleanup_blocking(&core, &active, config_path.as_deref(), settings, now)
+        })
+    });
+    match swept.await {
+        Ok(Ok(summary)) => Some(summary),
+        Ok(Err(_)) => {
+            log::say("cleanup sweep panicked");
+            None
+        }
+        Err(error) => {
+            if !error.is_cancelled() {
+                log::say(&format!("cleanup sweep failed: {error}"));
+            }
+            None
+        }
+    }
+}
+
+fn sweep_cleanup_blocking(
+    core: &SyncSender<Command>,
+    active: &flows::ActiveCleanups,
+    config_path: Option<&Path>,
+    settings: prunes::config::CleanupSettings,
+    now: SystemTime,
+) -> CleanupCycleSummary {
+    let prune_config = match config_path {
+        Some(path) => {
+            let loaded = crate::prune_config::load_from(path);
+            for warning in &loaded.warnings {
+                log::say(&format!("config.toml: {warning}"));
+            }
+            loaded.config
+        }
+        None => crate::prune_config::PruneConfig::default(),
+    };
+    let Some(local) = core::ask(core, Command::HostLocal) else {
+        return CleanupCycleSummary::default();
+    };
+    let local = local.into_local();
+    let Ok(held) = holders(&local.projects) else {
+        return CleanupCycleSummary::default();
+    };
+    let mut active_common = active.common_dirs.clone();
+    for folder in &active.folders {
+        if let Ok(common) = git::common_dir(folder) {
+            active_common.insert(common);
+        }
+    }
+    let mut seen_common = BTreeSet::new();
+    let mut repos = Vec::new();
+    for dir in held
+        .clones
+        .into_iter()
+        .chain(held.plain.into_iter().map(|plain| plain.dir))
+    {
+        let Ok(common) = git::common_dir(&dir) else {
+            continue;
+        };
+        if active_common.contains(&common) {
+            continue;
+        }
+        if seen_common.insert(common) {
+            repos.push(dir);
+        }
+    }
+    let mut summary = CleanupCycleSummary::default();
+    let occupied = || {
+        let local = core::ask(core, Command::HostLocal)
+            .ok_or("luned's core did not say")?
+            .into_local();
+        Occupied::of(&local, Lunes::running()?)
+    };
+    for dir in repos {
+        if settings.prune_merged && !summary.rate_limited {
+            match prunes::sweep_merged(&dir, occupied, &prune_config) {
+                Ok(report) => {
+                    summary.pruned = summary.pruned.saturating_add(report.pruned);
+                    summary.reclaimed_bytes = summary
+                        .reclaimed_bytes
+                        .saturating_add(report.reclaimed_bytes);
+                    summary.skipped = summary.skipped.saturating_add(report.skipped);
+                    if report.rate_limited {
+                        summary.rate_limited = true;
+                        log::say(
+                            "cleanup: GitHub rate limit reached; deferring merged-worktree \
+                             pruning for this cycle",
+                        );
+                    }
+                }
+                Err(why) => {
+                    log::say(&format!(
+                        "cleanup: merged-worktree sweep failed for {dir}: {why}"
+                    ));
+                }
+            }
+        }
+        if settings.strip_caches {
+            match prunes::strip_idle_caches(
+                &dir,
+                settings.idle_days.duration(),
+                now,
+                occupied,
+                &prune_config,
+            ) {
+                Ok(report) => {
+                    summary.stripped_entries = summary
+                        .stripped_entries
+                        .saturating_add(report.stripped_entries);
+                    summary.reclaimed_bytes = summary
+                        .reclaimed_bytes
+                        .saturating_add(report.reclaimed_bytes);
+                    summary.skipped = summary.skipped.saturating_add(report.skipped_worktrees);
+                }
+                Err(why) => {
+                    log::say(&format!("cleanup: cache strip failed for {dir}: {why}"));
+                }
+            }
+        }
+    }
+    if summary.pruned > 0 || summary.stripped_entries > 0 || summary.skipped > 0 {
+        log::say(&format!(
+            "cleanup: pruned {} worktree(s), stripped {} cache(s), reclaimed {} bytes, skipped {} \
+             worktree(s)",
+            summary.pruned, summary.stripped_entries, summary.reclaimed_bytes, summary.skipped
+        ));
+    }
+    summary
 }
 
 #[derive(Default)]
@@ -7744,5 +7954,155 @@ mod tests {
                 stream_err.message()
             );
         });
+    }
+
+    #[test]
+    fn cleanup_tick_runs_on_startup_and_periodic_ticks_reloads_config_and_skips_active_cleanups() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use std::sync::Mutex;
+        use std::time::{Duration, SystemTime};
+
+        use lune_domain::projects::Dir;
+
+        use super::{Command, LocalSnapshot, sweep_cleanup_tick};
+        use crate::{api, flows, git, prunes};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch_path = scratch.path().canonicalize().unwrap();
+        let repo = scratch_path.join("repo");
+        let wt = scratch_path.join("wt-idle");
+        let config_path = scratch_path.join("config.toml");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = git::scratch(cwd, args);
+            assert!(output.is_ok(), "git {args:?}: {output:?}");
+        };
+        run_git(
+            &scratch_path,
+            &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+        );
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        run_git(&repo, &["add", ".gitignore"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/idle",
+                wt.to_str().unwrap(),
+            ],
+        );
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), "1\n").unwrap();
+
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        let repo_common = git::common_dir(&repo_dir).unwrap();
+
+        let (core_tx, core_rx) = mpsc::sync_channel::<Command>(8);
+        let core_repo = repo.to_str().unwrap().to_owned();
+        let core_thread = std::thread::spawn(move || {
+            while let Ok(command) = core_rx.recv() {
+                if let Command::HostLocal(answer) = command {
+                    let project = api::Project {
+                        id: 1,
+                        name: "repo".to_owned(),
+                        dir: core_repo.clone(),
+                        holds: Some(api::project::Holds::Clone(api::project::Clone::default())),
+                        ..api::Project::default()
+                    };
+                    let projects = api::projects::Held::Kept(api::projects::Kept {
+                        projects: vec![project],
+                        ..api::projects::Kept::default()
+                    });
+                    let _ = answer.send(LocalSnapshot::for_test_projects(projects));
+                }
+            }
+        });
+
+        let active_state = Arc::new(Mutex::new(flows::ActiveCleanups::default()));
+        let active_for_flows = Arc::clone(&active_state);
+        let (flows_tx, flows_rx) = mpsc::sync_channel::<flows::Command>(8);
+        let flows_thread = std::thread::spawn(move || {
+            while let Ok(command) = flows_rx.recv() {
+                if let flows::Command::ActiveCleanups { answer } = command {
+                    let snapshot = active_for_flows.lock().unwrap().clone();
+                    let _ = answer.send(snapshot);
+                }
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let default_period = prunes::config::CleanupInterval::DEFAULT.duration();
+
+        runtime.block_on(async {
+            let mut cache = prunes::config::CleanupConfigCache::new(Some(config_path.clone()));
+            let mut period = default_period;
+
+            let (updated, summary) =
+                sweep_cleanup_tick(&mut cache, period, &core_tx, &flows_tx, future_now).await;
+            assert_eq!(updated, None);
+            assert_eq!(summary, None);
+            assert!(wt.join("node_modules").exists());
+
+            fs::write(
+                &config_path,
+                "[cleanup]\nenabled = true\ninterval_secs = 120\nidle_days = 7\n\
+                 prune_merged = false\nstrip_caches = true\n",
+            )
+            .unwrap();
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+            active_state
+                .lock()
+                .unwrap()
+                .common_dirs
+                .insert(repo_common.clone());
+
+            let (updated, summary) =
+                sweep_cleanup_tick(&mut cache, period, &core_tx, &flows_tx, future_now).await;
+            assert_eq!(updated, Some(Duration::from_secs(120)));
+            period = updated.unwrap();
+            assert_eq!(summary.unwrap().stripped_entries, 0);
+            assert!(wt.join("node_modules").exists());
+
+            active_state.lock().unwrap().common_dirs.clear();
+            let (updated, summary) =
+                sweep_cleanup_tick(&mut cache, period, &core_tx, &flows_tx, future_now).await;
+            assert_eq!(updated, None);
+            assert_eq!(summary.unwrap().stripped_entries, 1);
+            assert!(!wt.join("node_modules").exists());
+
+            fs::create_dir_all(wt.join("node_modules/pkg2")).unwrap();
+            fs::write(wt.join("node_modules/pkg2/index.js"), "2\n").unwrap();
+            let (updated, summary) =
+                sweep_cleanup_tick(&mut cache, period, &core_tx, &flows_tx, future_now).await;
+            assert_eq!(updated, None);
+            assert_eq!(summary.unwrap().stripped_entries, 1);
+            assert!(!wt.join("node_modules").exists());
+
+            fs::write(&config_path, "[cleanup]\nenabled = false\n").unwrap();
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::create_dir_all(wt.join("node_modules/pkg3")).unwrap();
+            fs::write(wt.join("node_modules/pkg3/index.js"), "3\n").unwrap();
+            let (updated, summary) =
+                sweep_cleanup_tick(&mut cache, period, &core_tx, &flows_tx, future_now).await;
+            assert_eq!(updated, Some(default_period));
+            assert_eq!(summary, None);
+            assert!(wt.join("node_modules").exists());
+        });
+
+        drop(core_tx);
+        drop(flows_tx);
+        core_thread.join().unwrap();
+        flows_thread.join().unwrap();
     }
 }

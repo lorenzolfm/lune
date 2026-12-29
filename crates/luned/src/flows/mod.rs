@@ -56,6 +56,7 @@ use crate::panics::{self, Panicked};
 use crate::projects::Revision;
 use crate::restart::{RestartFailure, SideOutcome};
 
+pub use self::cleanup::ActiveCleanups;
 use self::config::{LoadedFlows, StampedConfig};
 use self::ship_log::{ShipLogs, StepOrder};
 use self::store::FlowStore;
@@ -374,6 +375,9 @@ pub enum Command {
     },
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
+    },
+    ActiveCleanups {
+        answer: oneshot::Sender<ActiveCleanups>,
     },
     ShipUnstarted {
         worktree: WorktreeId,
@@ -3515,6 +3519,9 @@ impl Actor {
                     github_budget: Some(github::client().snapshot().to_api()),
                 };
                 let _ = answer.send(response);
+            }
+            Command::ActiveCleanups { answer } => {
+                let _ = answer.send(self.cleaning.active());
             }
             Command::TerminalExited { view, exit } => {
                 if self.ship_log_exited(view, exit) {
