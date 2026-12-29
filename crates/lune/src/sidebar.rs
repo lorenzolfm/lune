@@ -3144,6 +3144,17 @@ impl MakingDisplay {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentVoiceTarget {
+    NotAgent,
+    Notified,
+    Read {
+        on: Machine,
+        name: String,
+        session: SessionId,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Nothing,
@@ -3193,6 +3204,11 @@ pub enum Asked {
     CopyText(Excerpt),
     CopySuggestedCommand {
         on: Machine,
+        session: SessionId,
+    },
+    ReadAgentLast {
+        on: Machine,
+        name: String,
         session: SessionId,
     },
     Log(LogCommand),
@@ -5548,6 +5564,15 @@ impl Sidebar {
 
     pub fn lit_machine(&self) -> Option<Machine> {
         self.state().lit_machine()
+    }
+
+    pub fn focused_agent_for_voice(&mut self) -> AgentVoiceTarget {
+        let mut target = AgentVoiceTarget::NotAgent;
+        self.edit_if(|state| {
+            target = state.focused_agent_for_voice();
+            matches!(target, AgentVoiceTarget::Notified)
+        });
+        target
     }
 
     pub fn listing(&self) -> Listing {
@@ -12909,6 +12934,7 @@ impl SidebarState {
             Done::Act(on, act) => self.close(on, act),
             Done::Brief(briefed) => self.brief(briefed),
             Done::CopySuggestedCommand(on, view) => self.copy_suggested_command(on, view),
+            Done::ReadAgentLast(on, view) => self.read_agent_last(on, view),
             Done::Ask(context) => Asked::Ask(context),
             Done::PairPhone => Asked::PairPhone,
             Done::PairedDevices => Asked::PairedDevices,
@@ -13484,6 +13510,91 @@ impl SidebarState {
                 self.notify(Level::Info, format!("cannot read transcript: {why}"));
                 Asked::Nothing
             }
+        }
+    }
+
+    fn resolve_agent_for_voice(
+        &mut self,
+        on: Machine,
+        view: TerminalKey,
+        notify_non_agent: bool,
+    ) -> AgentVoiceTarget {
+        let Some(host) = &self.host else {
+            return AgentVoiceTarget::NotAgent;
+        };
+        let machines = machines(host, &self.shelves);
+        let seen = match &on {
+            Machine::Local => machines.here,
+            Machine::Remote(destination) => {
+                match machines
+                    .others
+                    .into_iter()
+                    .find(|(there, _)| there == destination)
+                {
+                    Some((_, Ok(seen))) => seen,
+                    Some((_, Err(_))) | None => {
+                        self.notify(
+                            Level::Error,
+                            format!("read aloud: luned does not reach {destination} now"),
+                        );
+                        return AgentVoiceTarget::Notified;
+                    }
+                }
+            }
+        };
+        let agents = seen.seated();
+        let Some(agent) = agents.get(&view).copied() else {
+            if notify_non_agent {
+                self.notify(Level::Info, "focused view is not an agent".to_owned());
+                return AgentVoiceTarget::Notified;
+            }
+            return AgentVoiceTarget::NotAgent;
+        };
+        let name = seen
+            .projects
+            .iter()
+            .find_map(|known| known.terminal(view))
+            .map_or_else(
+                || {
+                    given_name(agent)
+                        .or_else(|| agent.live_topic())
+                        .or_else(|| auto_name(agent))
+                        .unwrap_or("agent")
+                        .to_owned()
+                },
+                |terminal| label(Some(agent), terminal),
+            );
+        match transcript(agent) {
+            Transcript::Named(session) => AgentVoiceTarget::Read { on, name, session },
+            Transcript::Unnamed => {
+                self.notify(Level::Info, "agent has no transcript yet".to_owned());
+                AgentVoiceTarget::Notified
+            }
+            Transcript::NotRead(why) => {
+                self.notify(Level::Info, format!("cannot read transcript: {why}"));
+                AgentVoiceTarget::Notified
+            }
+        }
+    }
+
+    fn focused_agent_for_voice(&mut self) -> AgentVoiceTarget {
+        let Some(spot) = self.lit_spot() else {
+            return AgentVoiceTarget::NotAgent;
+        };
+        let Some(Place::View(view_place)) = spot.place() else {
+            return AgentVoiceTarget::NotAgent;
+        };
+        let on = spot.machine();
+        let view = view_place.view.key();
+        self.resolve_agent_for_voice(on, view, false)
+    }
+
+    fn read_agent_last(&mut self, on: Machine, view: TerminalKey) -> Asked {
+        match self.resolve_agent_for_voice(on, view, true) {
+            AgentVoiceTarget::Read { on, name, session } => {
+                Asked::ReadAgentLast { on, name, session }
+            }
+            AgentVoiceTarget::NotAgent | AgentVoiceTarget::Notified => Asked::Nothing,
         }
     }
 

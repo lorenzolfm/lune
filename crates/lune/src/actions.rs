@@ -506,6 +506,7 @@ actions! {
     YankIssue,
     FixChecks,
     ReadAloud,
+    ReadAgentLast,
     PauseAloud,
     StopAloud,
     ReadFaster,
@@ -1594,6 +1595,12 @@ impl Action {
                 ChordScope::Unlocked,
                 "Read aloud",
                 &["speak", "selection", "tts"],
+            ),
+            Action::ReadAgentLast => sub(
+                Domain::Voice,
+                'a',
+                "Read agent's last message",
+                &["speak", "reply", "aloud", "tts"],
             ),
             Action::PauseAloud => sub_chord(
                 Domain::Voice,

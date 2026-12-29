@@ -2577,6 +2577,7 @@ impl Chain {
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::CopySuggestedCommand(_)
+            | Offer::ReadAgentLast(_)
             | Offer::Ask
             | Offer::PairPhone
             | Offer::PairedDevices
@@ -3058,6 +3059,7 @@ enum Offer<'t> {
     FlowControlHarness(WorktreeId, FlowHarnessAction, FlowHarnessState),
     Brief(Briefed),
     CopySuggestedCommand(TerminalKey),
+    ReadAgentLast(TerminalKey),
     Shortcut(Shortcut),
     Ask,
     PairPhone,
@@ -4238,6 +4240,17 @@ impl Context {
             Action::ReadAloud | Action::ReadFaster | Action::ReadSlower | Action::NormalSpeed => {
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
+            Action::ReadAgentLast => match &self.focus {
+                Focus::View { view, .. }
+                    if view
+                        .shelved
+                        .as_ref()
+                        .is_some_and(|shelved| shelved.has_agent) =>
+                {
+                    Offer::ReadAgentLast(view.key)
+                }
+                _ => return None,
+            },
             Action::PauseAloud | Action::StopAloud => {
                 if !self.aloud_active {
                     return None;
@@ -4936,6 +4949,7 @@ pub enum Done {
     Act(Machine, Act),
     Brief(Briefed),
     CopySuggestedCommand(Machine, TerminalKey),
+    ReadAgentLast(Machine, TerminalKey),
     Ask(Box<Context>),
     FileIssue(Machine),
     AckPull {
@@ -6472,6 +6486,9 @@ impl InteractiveMenu {
             Offer::CopySuggestedCommand(terminal) => InteractiveDid::Closed(
                 Done::CopySuggestedCommand(context.machine().clone(), terminal),
             ),
+            Offer::ReadAgentLast(terminal) => {
+                InteractiveDid::Closed(Done::ReadAgentLast(context.machine().clone(), terminal))
+            }
             Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::PairPhone => InteractiveDid::Closed(Done::PairPhone),
             Offer::PairedDevices => InteractiveDid::Closed(Done::PairedDevices),
@@ -10916,6 +10933,24 @@ mod tests {
         );
         assert!(!worktree_on(Machine::Local).fits(Action::CopySuggestedCommand));
         assert!(!project_on(Machine::Local).fits(Action::CopySuggestedCommand));
+    }
+
+    #[test]
+    fn read_agent_last_is_offered_only_on_agent_rows_and_emits_done() {
+        let mut agent_row = view_row();
+        assert!(!agent_row.fits(Action::ReadAgentLast));
+        let Focus::View { view, .. } = &mut agent_row.focus else {
+            panic!("view_row focuses a view");
+        };
+        view.shelved.as_mut().unwrap().has_agent = true;
+        assert!(agent_row.fits(Action::ReadAgentLast));
+        let (menu, _) = stays(opened(agent_row, Some('v')));
+        assert_eq!(
+            closed(menu.key(&char('a'), luned::keys::SingleKeyShortcuts::Enabled)),
+            Done::ReadAgentLast(Machine::Local, ViewKey::terminal(4).key())
+        );
+        assert!(!worktree_on(Machine::Local).fits(Action::ReadAgentLast));
+        assert!(!project_on(Machine::Local).fits(Action::ReadAgentLast));
     }
 
     #[test]

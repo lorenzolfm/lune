@@ -109,6 +109,7 @@ pub enum Whose {
     Selection,
     Brief,
     Ask,
+    Agent(String),
     Said { on: Machine },
 }
 
@@ -187,6 +188,7 @@ impl Shown {
                     Whose::Selection => "selection".to_owned(),
                     Whose::Brief => "brief".to_owned(),
                     Whose::Ask => "ask".to_owned(),
+                    Whose::Agent(name) => name.clone(),
                     Whose::Said { on: Machine::Local } => machines::local_name(),
                     Whose::Said {
                         on: Machine::Remote(on),
@@ -474,10 +476,43 @@ const WRAPS: &[char] = &['(', ')', '[', ']', '<', '>', '"', '\'', '`', '*', '_']
 
 const _: () = assert!(LONG_WORD_CHARS_MIN > ID_CHARS_MIN);
 
+fn opening_fence(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|c| *c == marker).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if marker == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((marker, count))
+}
+
+fn closes_fence(line: &str, marker: char, min_count: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= min_count && trimmed.chars().all(|c| c == marker)
+}
+
 pub fn heard(written: &str, bytes_max: usize) -> String {
     assert!(bytes_max > 0, "something may be said");
     let mut kept = String::with_capacity(written.len());
+    let mut fence: Option<(char, usize)> = None;
     for line in written.lines() {
+        if let Some((marker, count)) = fence {
+            if closes_fence(line, marker, count) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(line) {
+            fence = Some(opened);
+            continue;
+        }
         let line = unlinked(line);
         let mut said = String::with_capacity(line.len());
         for word in line.split_whitespace() {
@@ -708,6 +743,16 @@ impl Aloud {
 
     pub fn ask(&mut self, written: &str) -> Result<(), Unread> {
         self.read_written(Whose::Ask, written)
+    }
+
+    pub fn agent(&mut self, name: &str, written: &str) -> Result<(), Unread> {
+        let label = name.trim();
+        let whose = Whose::Agent(if label.is_empty() {
+            "agent".to_owned()
+        } else {
+            label.to_owned()
+        });
+        self.read_written(whose, written)
     }
 
     fn read_written(&mut self, whose: Whose, written: &str) -> Result<(), Unread> {
@@ -1698,6 +1743,42 @@ mod tests {
         );
         assert_eq!(line(Whose::Brief), format!("{MARK} brief · the tests pass"));
         assert_eq!(line(Whose::Ask), format!("{MARK} ask · the tests pass"));
+        assert_eq!(
+            line(Whose::Agent("claude".to_owned())),
+            format!("{MARK} claude · the tests pass")
+        );
+    }
+
+    #[test]
+    fn fenced_code_blocks_are_skipped_by_heard() {
+        let reply = "Fixed the issue:\n\
+                     ```rust\n\
+                     fn main() { println!(\"debug\"); }\n\
+                     ```\n\
+                     All tests pass.\n\
+                     ~~~\n\
+                     echo skipped\n\
+                     ~~~\n\
+                     Inline ```code``` stays.";
+        assert_eq!(
+            heard(reply, 4096),
+            "Fixed the issue: All tests pass. Inline code stays."
+        );
+        assert_eq!(heard("```rust\nlet x = 1;\n```\n", 4096), "");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn an_agent_reply_waits_with_its_name_and_empty_name_falls_back() {
+        let (mut aloud, _quiet) = aloud_reading();
+        assert_eq!(aloud.agent("claude", "All checks passed."), Ok(()));
+        let next = aloud.queue.next(Instant::now()).expect("agent waits");
+        assert_eq!(next.whose, Whose::Agent("claude".to_owned()));
+        assert_eq!(next.spoken, "All checks passed.");
+        assert_eq!(aloud.agent("   ", "Done."), Ok(()));
+        let next = aloud.queue.next(Instant::now()).expect("fallback waits");
+        assert_eq!(next.whose, Whose::Agent("agent".to_owned()));
+        assert_eq!(next.spoken, "Done.");
     }
 
     #[test]

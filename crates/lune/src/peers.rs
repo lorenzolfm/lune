@@ -104,6 +104,7 @@ enum ToVoiceHolder {
     Selected(String),
     Brief(String),
     Ask(String),
+    Agent { name: String, said: String },
     Control(Control),
     Dictating(bool),
 }
@@ -221,15 +222,36 @@ impl ToVoiceHolder {
     fn decoder() -> impl FnMut(&str) -> Option<Self> {
         let mut feedback = false;
         let mut ask = false;
+        let mut agent = None;
         move |text| {
             let trimmed = text.trim();
             let requested = std::mem::replace(&mut feedback, trimmed == "stop-with-feedback");
             let for_ask = std::mem::replace(&mut ask, trimmed == "ask-next");
-            Self::parse(text, requested, for_ask)
+            let next_agent = Self::parse_agent_prefix(trimmed);
+            let for_agent = std::mem::replace(&mut agent, next_agent);
+            Self::parse(text, requested, for_ask, for_agent)
         }
     }
 
-    fn parse(text: &str, feedback: bool, ask: bool) -> Option<ToVoiceHolder> {
+    fn parse_agent_prefix(trimmed: &str) -> Option<String> {
+        let mut words = trimmed.split_whitespace();
+        if words.next()? != "agent-next" {
+            return None;
+        }
+        let encoded = words.next().unwrap_or_default();
+        if words.next().is_some() {
+            return None;
+        }
+        let name = SELECTION.decode(encoded).ok()?;
+        String::from_utf8(name).ok()
+    }
+
+    fn parse(
+        text: &str,
+        feedback: bool,
+        ask: bool,
+        agent: Option<String>,
+    ) -> Option<ToVoiceHolder> {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "selected" => {
@@ -239,7 +261,12 @@ impl ToVoiceHolder {
             "brief" => {
                 let written = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
                 let written = String::from_utf8(written).ok()?;
-                if ask {
+                if let Some(name) = agent {
+                    ToVoiceHolder::Agent {
+                        name,
+                        said: written,
+                    }
+                } else if ask {
                     ToVoiceHolder::Ask(written)
                 } else {
                     ToVoiceHolder::Brief(written)
@@ -266,6 +293,13 @@ impl ToVoiceHolder {
             ToVoiceHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
             ToVoiceHolder::Ask(answer) => {
                 format!("ask-next\nbrief {}\n", SELECTION.encode(answer))
+            }
+            ToVoiceHolder::Agent { name, said } => {
+                format!(
+                    "agent-next {}\nbrief {}\n",
+                    SELECTION.encode(name),
+                    SELECTION.encode(said)
+                )
             }
             ToVoiceHolder::Control(control) => match control {
                 Control::Toggle => "toggle\n",
@@ -562,6 +596,12 @@ fn hear_voice(voiced: Voiced, number: u64, stream: UnixStream, events: &ToLoop) 
                 from: number,
                 answer,
             },
+            ToVoiceHolder::Agent { name, said } => Event::ReadAgent {
+                voiced,
+                from: number,
+                name,
+                said,
+            },
             ToVoiceHolder::Control(control) => Event::ControlAloud {
                 voiced,
                 from: number,
@@ -845,6 +885,15 @@ impl VoiceReaching {
     pub fn ask(&self, answer: &str) {
         let end = answer.floor_char_boundary(SELECTED_BYTES);
         let _ = self.told.send(ToVoiceHolder::Ask(answer[..end].to_owned()));
+    }
+
+    pub fn agent(&self, name: &str, said: &str) {
+        let name_end = name.floor_char_boundary(SELECTED_BYTES);
+        let said_end = said.floor_char_boundary(SELECTED_BYTES);
+        let _ = self.told.send(ToVoiceHolder::Agent {
+            name: name[..name_end].to_owned(),
+            said: said[..said_end].to_owned(),
+        });
     }
 
     pub fn control(&self, control: Control) {
@@ -1154,6 +1203,14 @@ mod tests {
             ToVoiceHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
             ToVoiceHolder::Ask(String::new()),
             ToVoiceHolder::Ask("Answer:\n- ready é".to_owned()),
+            ToVoiceHolder::Agent {
+                name: String::new(),
+                said: String::new(),
+            },
+            ToVoiceHolder::Agent {
+                name: "claude · fix".to_owned(),
+                said: "All tests pass é.".to_owned(),
+            },
             ToVoiceHolder::Control(Control::Toggle),
             ToVoiceHolder::Control(Control::Hush),
             ToVoiceHolder::Control(Control::Stop),
@@ -1204,9 +1261,28 @@ mod tests {
         let older_lines: Vec<_> = ToVoiceHolder::Ask("fallback".to_owned())
             .said()
             .lines()
-            .filter_map(|line| ToVoiceHolder::parse(line, false, false))
+            .filter_map(|line| ToVoiceHolder::parse(line, false, false, None))
             .collect();
         assert_eq!(older_lines, [ToVoiceHolder::Brief("fallback".to_owned())]);
+        let older_agent_lines: Vec<_> = ToVoiceHolder::Agent {
+            name: "claude".to_owned(),
+            said: "agent fallback".to_owned(),
+        }
+        .said()
+        .lines()
+        .filter_map(|line| ToVoiceHolder::parse(line, false, false, None))
+        .collect();
+        assert_eq!(
+            older_agent_lines,
+            [ToVoiceHolder::Brief("agent fallback".to_owned())]
+        );
+        let agent_prefix = format!("agent-next {}", SELECTION.encode("claude"));
+        assert_eq!(decode(&agent_prefix), None);
+        assert_eq!(decode("invalid"), None);
+        assert_eq!(
+            decode(&brief_line),
+            Some(ToVoiceHolder::Brief("summary".to_owned()))
+        );
         for text in ["", "hello", "brief !!", "focused", "nothing-to-read"] {
             assert_eq!(ToVoiceHolder::decoder()(text), None, "{text:?}");
         }
