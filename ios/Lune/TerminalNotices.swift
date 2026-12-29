@@ -45,6 +45,7 @@ struct ReopeningNotice: View {
         HStack(spacing: 8) {
             ProgressView()
                 .controlSize(.small)
+                .accessibilityHidden(true)
             Text("Reconnecting to the terminal")
                 .font(.caption)
                 .foregroundStyle(Palette.mute)

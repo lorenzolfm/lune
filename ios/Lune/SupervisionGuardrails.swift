@@ -311,6 +311,7 @@ struct InlineBusyLabel: View {
             ProgressView()
                 .controlSize(.mini)
                 .tint(Palette.mute)
+                .accessibilityHidden(true)
             Text(title)
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)
