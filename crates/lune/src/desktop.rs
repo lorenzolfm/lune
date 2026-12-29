@@ -41,6 +41,13 @@ pub struct Told {
     pub title: String,
     pub body: String,
     pub came: Came,
+    pub scope: Scope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Local,
+    Shared,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,12 +87,14 @@ impl Told {
             title,
             body: format!("{why}; {then}"),
             came: Came::Unfiled,
+            scope: Scope::Local,
         };
         match filed {
             Ok(filed) => Told {
                 title: format!("Filed {} in {repository}", filed.number()),
                 body: filed.title().to_owned(),
                 came: Came::Filed(filed.link()),
+                scope: Scope::Local,
             },
             Err(Unfiled::Refused(why)) => unfiled(
                 format!("No issue filed in {repository}"),
@@ -111,6 +120,7 @@ impl Told {
             title,
             body,
             came: Came::Unfiled,
+            scope: Scope::Shared,
         }
     }
 }
@@ -280,6 +290,9 @@ impl Desktop {
     }
 
     pub fn tell(&self, told: Told) {
+        if told.scope == Scope::Shared && !matches!(self.role, Role::Holder(_)) {
+            return;
+        }
         self.order(Order::Tell(told));
     }
 
@@ -709,7 +722,7 @@ mod freedesktop {
 
     use luned::notifications::{NotificationVolume, NotificationsConfig};
 
-    use super::{AudioWarn, Came, Order, SoundTheme, Sounds, Told, home_dir, say};
+    use super::{AudioWarn, Came, Order, Scope, SoundTheme, Sounds, Told, home_dir, say};
     use crate::alerts::{Alert, Key, Kind, Sound};
     use crate::host::{Event, ToLoop};
 
@@ -773,16 +786,21 @@ mod freedesktop {
                         Err(error) => say(events, &mut said, &why(&error)),
                     }
                 }
-                Heard::Order(Order::Tell(telling)) => match tell(&proxy, &telling).await {
-                    Ok(posted) => {
-                        told.retain(|(was, _)| was.by == posted.by);
-                        if let Some(sound) = telling.came.sound() {
-                            play(sound, &mut sounds, events, &audio_warn);
-                        }
-                        told.push((posted, telling.came));
+                Heard::Order(Order::Tell(telling)) => {
+                    if telling.scope == Scope::Shared && !holding {
+                        continue;
                     }
-                    Err(error) => say(events, &mut said, &why(&error)),
-                },
+                    match tell(&proxy, &telling).await {
+                        Ok(posted) => {
+                            told.retain(|(was, _)| was.by == posted.by);
+                            if let Some(sound) = telling.came.sound() {
+                                play(sound, &mut sounds, events, &audio_warn);
+                            }
+                            told.push((posted, telling.came));
+                        }
+                        Err(error) => say(events, &mut said, &why(&error)),
+                    }
+                }
                 Heard::Order(Order::Close(key)) => {
                     if let Some(posted) = up.remove(&key) {
                         let _ = close(proxy.connection(), &posted).await;
@@ -1982,6 +2000,8 @@ mod notifier {
 
     use luned::notifications::{CustomSound, NotificationVolume, NotificationsConfig};
 
+    #[cfg(any(target_os = "macos", test))]
+    use super::Scope;
     #[cfg(target_os = "macos")]
     use super::{AudioWarn, home_dir};
     use super::{Came, SoundTheme, Sounds, Told};
@@ -2221,6 +2241,9 @@ mod notifier {
                     }
                 }
                 Order::Tell(told) => {
+                    if told.scope == Scope::Shared && held.is_none() {
+                        continue;
+                    }
                     let bundle = crate::terminal::macos_bundle_id();
                     let sounding = Sounding::of(told.came.sound(), &mut sounds, events);
                     let args = telling(&told, &bundle, sounding.notifier());
@@ -2327,6 +2350,7 @@ mod notifier {
                 title: "Filed #362 in owner/repo".to_owned(),
                 body: "[wip] a red button".to_owned(),
                 came: Came::Filed(link),
+                scope: Scope::Local,
             };
             let pairs = |told: &Told, sound: Option<&str>| -> Vec<(String, String)> {
                 let args = telling(told, TERMINAL, sound);
@@ -2536,6 +2560,7 @@ mod tests {
             title: "Filed #362 in owner/repo".to_owned(),
             body: "A red button".to_owned(),
             came: open,
+            scope: Scope::Local,
         };
         assert_eq!(told, said);
 
@@ -2544,6 +2569,7 @@ mod tests {
             title: "No issue filed in lune".to_owned(),
             body: "gh: no labels; i has your words again".to_owned(),
             came: Came::Unfiled,
+            scope: Scope::Local,
         };
         assert_eq!(refused, said);
 
@@ -2555,6 +2581,75 @@ mod tests {
             "gh: it did not answer in time; i has your words, look first"
         );
         assert_eq!(doubted.came, Came::Unfiled);
+        assert_eq!(doubted.scope, Scope::Local);
+    }
+
+    #[test]
+    fn shared_desktop_tells_wait_for_the_lock_holder_while_local_issues_go_through() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (events, _heard) = crate::host::events();
+        let (orders, mut taken) = channel::unbounded_channel();
+        let mut desktop = Desktop {
+            serving: Some((orders, thread::spawn(|| {}))),
+            role: Role::Undecided,
+            voice: Voice::Unavailable(Unavailable::NoVoice),
+            events,
+        };
+
+        let flow = Told::flow(
+            "Flow ready to merge — main".to_owned(),
+            "All checks passed".to_owned(),
+        );
+        assert_eq!(flow.scope, Scope::Shared);
+
+        let url = "https://github.com/owner/repo/issues/362";
+        let filed = Filed::page(url, "A red button").expect("an issue");
+        let issue = Told::issue("owner/repo", &Ok(filed.clone()));
+        assert_eq!(issue.scope, Scope::Local);
+
+        let finding = lune_domain::reviews::FindingId::parse("f1").expect("a finding id");
+        let followup = Told::followup_issue("owner/repo", &finding, &Ok(filed));
+        assert_eq!(followup.scope, Scope::Local);
+
+        desktop.tell(flow.clone());
+        assert!(taken.try_recv().is_err());
+
+        desktop.tell(issue.clone());
+        assert!(matches!(taken.try_recv(), Ok(Order::Tell(told)) if told == issue));
+        desktop.tell(followup.clone());
+        assert!(matches!(taken.try_recv(), Ok(Order::Tell(told)) if told == followup));
+
+        let peer_socket = folder.path().join("peer.sock");
+        assert!(matches!(
+            desktop.heard(Heard::Peering(peer_socket), false),
+            Taken::Unchanged
+        ));
+        assert!(matches!(desktop.role, Role::Peer(_)));
+
+        desktop.tell(flow.clone());
+        assert!(taken.try_recv().is_err());
+
+        desktop.tell(issue.clone());
+        assert!(matches!(taken.try_recv(), Ok(Order::Tell(told)) if told == issue));
+        desktop.tell(followup.clone());
+        assert!(matches!(taken.try_recv(), Ok(Order::Tell(told)) if told == followup));
+
+        let lock = File::create(folder.path().join("alerts.lock")).expect("a lock");
+        let refusal = luned::folder::Refusal::Open(folder.path().to_owned());
+        assert!(matches!(
+            desktop.heard(
+                Heard::Holding(Held::Refused {
+                    lock: Some(lock),
+                    refusal,
+                }),
+                false,
+            ),
+            Taken::Holding { clicks: Err(_) }
+        ));
+        assert!(matches!(taken.try_recv(), Ok(Order::Hold(None))));
+
+        desktop.tell(flow.clone());
+        assert!(matches!(taken.try_recv(), Ok(Order::Tell(told)) if told == flow));
     }
 
     #[cfg(feature = "voice")]
