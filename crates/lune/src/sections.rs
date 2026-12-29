@@ -960,7 +960,7 @@ fn header_lines(header: &[String], width: usize) -> Vec<Line<'static>> {
 }
 
 fn empty_lines(empty: &str, width: usize) -> Vec<Line<'static>> {
-    let style = Style::new().add_modifier(Modifier::DIM);
+    let style = Style::new().fg(moonlight::MUTE);
     pieced(
         vec![Piece::kept(empty.to_owned(), style)],
         "",

@@ -3238,7 +3238,7 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
         for y in seen.top()..seen.bottom() {
             for x in seen.left()..seen.right() {
                 if let Some(cell) = buffer.cell_mut((x, y)) {
-                    cell.set_style(cell.style().add_modifier(Modifier::DIM));
+                    cell.set_fg(moonlight::readable_on(moonlight::MUTE, cell.bg));
                 }
             }
         }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use lune_domain::flows::{AskedDependency, StartLandHold};
 use lune_domain::projects::WorktreeId;
 use luned::api::SetFlowHoldRequest;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -234,7 +234,7 @@ fn picked_lines(flow: &ActiveFlow, lit: bool, width: usize) -> Vec<Line<'static>
         && only.width() + GAP + flow.place.width() <= inner
     {
         only.push_span(Span::raw(" ".repeat(GAP)));
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         only.push_span(Span::styled(flow.place.clone(), dim));
     }
     moonlight::selection_lines(lines, state, state.box_ground()).collect()

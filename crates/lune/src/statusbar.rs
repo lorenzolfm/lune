@@ -3041,7 +3041,7 @@ mod tests {
             let col = u16::try_from(row[..idx].width()).unwrap();
             let style = buffer[(col, 0)].style();
             assert_eq!(style.fg, Some(moonlight::MUTE));
-            assert!(style.add_modifier.contains(Modifier::DIM));
+            assert!(!style.add_modifier.contains(Modifier::DIM));
             assert!(style.add_modifier.contains(Modifier::ITALIC));
         }
     }

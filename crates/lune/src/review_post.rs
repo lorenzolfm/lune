@@ -426,7 +426,7 @@ impl ReviewPost {
         let Some((inner, room)) = brief::room(over) else {
             return (cadence, None);
         };
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
         let warn_style = Style::new().fg(moonlight::YELLOW);
         let ok_style = Style::new().fg(moonlight::GREEN);

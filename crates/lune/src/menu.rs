@@ -8822,7 +8822,7 @@ pub fn sidebar_hint(
         assert!(ALL_KEYS == '?');
     }
     let room = width.saturating_sub(1);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     let accent = Style::new().fg(ACCENT);
     let candidates: [(&str, [Option<&str>; 3]); 3] = [
         (
@@ -9374,7 +9374,10 @@ pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
     ];
     if fits {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(right.to_owned(), Style::new().fg(TAG)));
+        spans.push(Span::styled(
+            right.to_owned(),
+            Style::new().fg(moonlight::readable_on(TAG, moonlight::LIFTED)),
+        ));
         spans.push(Span::raw(" "));
         spans.push(Span::styled("─", dim));
     }
@@ -9584,7 +9587,7 @@ pub fn keyed(width: usize, keys: &[(Hint, &str)]) -> (Line<'static>, Spots<KeyEv
         .into_iter()
         .find(fits)
         .unwrap_or_else(|| (labels.clone(), ""));
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     let mut spans = vec![Span::raw(" ")];
     let mut spots = Spots::default();
     let mut column = 1;
@@ -9635,7 +9638,7 @@ fn skill_rows(
     if rows_max == 0 {
         return (Vec::new(), spots);
     }
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     let note_line = |note: &str, style: Style| {
         let inner = width.saturating_sub(1);
         let note = Line::styled(format!(" {}", sidebar::cut(note, inner)), style);
@@ -9689,7 +9692,7 @@ fn skill_row(
                 .fg(moonlight::GREEN)
                 .add_modifier(Modifier::BOLD),
         ),
-        Some(false) => ("[ ] ", Style::new().add_modifier(Modifier::DIM)),
+        Some(false) => ("[ ] ", Style::new().fg(moonlight::MUTE)),
     };
     let inner = width
         .saturating_sub(moonlight::SELECTION_GUTTER)
@@ -9710,7 +9713,7 @@ fn skill_row(
     let room = inner.saturating_sub(name.width() + GAP);
     if room > 0 && !description.is_empty() {
         spans.push(Span::raw(" ".repeat(GAP)));
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         spans.push(Span::styled(sidebar::cut(description, room), dim));
     }
     let state = moonlight::SelectionState::focused_if(selected);
@@ -16125,7 +16128,7 @@ mod tests {
     #[test]
     fn skill_list_and_checklist_render_all_non_matched_listing_states() {
         let checked = [lune_domain::flows::SkillName::parse("review").unwrap()];
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let red = Style::new().fg(moonlight::RED);
 
         let ask = skills::AskId::first();
@@ -16205,7 +16208,7 @@ mod tests {
         assert_eq!(check_lines[0].style.bg, None);
         assert_eq!(
             check_lines[1].spans[1].style,
-            Style::new().add_modifier(Modifier::DIM)
+            Style::new().fg(moonlight::MUTE)
         );
         assert_eq!(check_lines[1].style.bg, Some(BOX_HIGHLIGHT));
         assert_eq!(

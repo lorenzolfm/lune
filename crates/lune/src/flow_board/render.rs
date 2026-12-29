@@ -955,7 +955,7 @@ fn draw_card_row(
             style = style.add_modifier(Modifier::BOLD);
         }
         if look.dragged == Some(at) {
-            style = style.add_modifier(Modifier::DIM);
+            style = style.fg(moonlight::MUTE);
         }
         Span::styled(span.content, style)
     }));

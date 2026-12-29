@@ -19249,7 +19249,7 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
             }
         }
     }
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(crate::moonlight::MUTE);
     let (heading, hint) = if no_projects {
         let (code, modifiers) = crate::actions::LEADER;
         let leader = menu::Label::Key(code, modifiers);

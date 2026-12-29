@@ -535,7 +535,7 @@ mod list_state {
             let top = window.top;
             let below = window.rows.get();
             let end = top.saturating_add(below);
-            let dim = Style::new().add_modifier(Modifier::DIM);
+            let dim = Style::new().fg(moonlight::MUTE);
             let shown = match &self.listing {
                 Listing::Asking => {
                     let lines = if top == 0 {
@@ -1074,7 +1074,7 @@ impl Home {
             return None;
         }
         let width = usize::from(area.width);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let head = match &self.named {
             Named::As { name, dir, .. } => Line::from(vec![
                 Span::raw(" "),
@@ -1241,7 +1241,7 @@ fn row(
     title: &str,
     side: Side<'_>,
 ) -> Line<'static> {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     let margin = if here {
         Span::styled(" › ", Style::new().fg(ACCENT))
     } else {
@@ -1992,7 +1992,7 @@ mod tests {
         let start = u16::try_from(start.expect("conflicts")).unwrap();
         assert_eq!(buffer[(start, 3)].fg, moonlight::RED);
         let dot = start + u16::try_from("conflicts".len()).unwrap();
-        assert_eq!(buffer[(dot, 3)].fg, ratatui::style::Color::Reset);
+        assert_eq!(buffer[(dot, 3)].fg, moonlight::MUTE);
         assert!(
             shown(&mut home, 60, 10)[3].ends_with("conflicts · i…"),
             "{:?}",
@@ -2032,10 +2032,7 @@ mod tests {
         assert!(tight_line.ends_with("conflicts…"), "{tight_line:?}");
         let tight_ellipsis_x = tight.width - 2;
         assert_eq!(tight_buffer[(tight_ellipsis_x, 3)].symbol(), "…");
-        assert_eq!(
-            tight_buffer[(tight_ellipsis_x, 3)].fg,
-            ratatui::style::Color::Reset
-        );
+        assert_eq!(tight_buffer[(tight_ellipsis_x, 3)].fg, moonlight::MUTE);
         assert_eq!(tight_buffer[(tight_ellipsis_x - 1, 3)].fg, moonlight::RED);
     }
 
@@ -2123,7 +2120,7 @@ mod tests {
 
     fn reference_draw_lists(home: &Home, buffer: &mut Buffer, area: Rect) {
         let width = usize::from(area.width);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let head_line = match &home.named {
             Named::As { name, dir, .. } => Line::from(vec![
                 Span::raw(" "),
@@ -2170,7 +2167,7 @@ mod tests {
     }
 
     fn reference_list_lines(home: &Home, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let shown = match home.list.listing() {
             Listing::Asking => return (vec![Line::styled(format!("   {ASKING}"), dim)], None),
             Listing::Came { shown, .. } => shown,

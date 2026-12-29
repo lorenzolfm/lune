@@ -11,7 +11,7 @@ use luned::sayings::STALE;
 use luned::transcripts::one_line;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
@@ -175,7 +175,7 @@ impl Shown {
     fn said(&self, width: usize) -> Line<'static> {
         let mark = Span::styled(MARK, Style::new().fg(ACCENT));
         let room = width.saturating_sub(2);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(crate::moonlight::MUTE);
         match self {
             Shown::Fetching { got, .. } => {
                 let (got, of) = (got / 1_000_000, voice::BYTES / 1_000_000);

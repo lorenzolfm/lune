@@ -2410,7 +2410,7 @@ pub(crate) fn draw_text_flash_cropped(
             let cell = buffer
                 .cell_mut((x, y))
                 .expect("dimmed cell lies inside buffer");
-            cell.set_style(cell.style().add_modifier(Modifier::DIM));
+            cell.set_fg(moonlight::readable_on(moonlight::MUTE, cell.bg));
         }
     }
     let match_style = Style::new()

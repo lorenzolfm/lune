@@ -8436,7 +8436,7 @@ impl Picker {
         width: usize,
     ) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         match key {
             IssueProjectKey::Housed { on, dir, .. } => {
                 let away = self
@@ -8467,7 +8467,7 @@ impl Picker {
 
     fn project_row_line(&self, row: &Row<ProjectKey>, width: usize) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let grey = Style::new().fg(moonlight::MUTE);
         match &row.key {
             ProjectKey::Housed { on, dir, .. } => {
@@ -8539,7 +8539,7 @@ impl Picker {
         now: SystemTime,
     ) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let grey = Style::new().fg(moonlight::MUTE);
         let fill = match &row.key {
             Key::Worktree { on, place } if self.is_shown(on, place) => Fill::Rule,
@@ -8744,7 +8744,7 @@ impl Picker {
         let machine = self.machine_name(on);
         let tag = match away {
             Some(word) => Span::styled(format!("{machine} · {word}"), Style::new().fg(ERROR)),
-            None => Span::styled(machine, Style::new().add_modifier(Modifier::DIM)),
+            None => Span::styled(machine, Style::new().fg(moonlight::MUTE)),
         };
         vec![tag, Span::raw("  ")]
     }
@@ -8855,7 +8855,7 @@ impl Picker {
         let mut cadence = Cadence::default();
         let inner = usize::from(area.width.saturating_sub(2));
         let grey = Style::new().fg(moonlight::MUTE);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let said = |caption: Vec<Span<'static>>, said: &str| {
             let mut lines = vec![Line::from(caption), Line::default()];
             lines.extend(menu::wrap(said, inner, grey));
@@ -9101,7 +9101,7 @@ impl Picker {
         let grey = Style::new().fg(moonlight::MUTE);
         let text = Style::new().fg(moonlight::TEXT);
         let heading = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = Style::new().fg(moonlight::MUTE);
         let Some(row) = self.history.selected() else {
             let msg = match self.history_lookup {
                 HistoryLookup::Debouncing { .. } | HistoryLookup::Asking { .. } => {
@@ -9453,6 +9453,7 @@ impl Picker {
             return Spots::default();
         };
         let (keys, spots) = menu::keyed(usize::from(help.width), &self.keys(shortcuts));
+        let keys = moonlight::line_on(keys, moonlight::LIFTED);
         buffer.set_line(help.x, help.y, &keys, help.width);
         spots.map(Pick::Key).placed(help)
     }
@@ -10103,7 +10104,7 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
     );
     let name_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     let grey = Style::new().fg(moonlight::MUTE);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     let right_width = right.width();
     let frame_width = right_width + MARGIN_WIDTH;
     let name_room = width.saturating_sub(frame_width + SUMMARY_TRAIL_GAP);
@@ -10253,7 +10254,7 @@ fn machined(on: &Machine, width: usize) -> Vec<Span<'static>> {
         return Vec::new();
     };
     let machine = sidebar::cut(&destination.to_string(), width / 2);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     vec![
         Span::styled(machine, Style::new().fg(NAME)),
         Span::styled(" · ", dim),
@@ -10277,7 +10278,7 @@ fn here_line(name: &str, width: usize) -> Line<'static> {
 fn machine_rule(name: &str, width: usize) -> Line<'static> {
     let name = sidebar::cut(name, width.saturating_sub(4));
     let rule = width.saturating_sub(2 + name.width() + 1);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = Style::new().fg(moonlight::MUTE);
     Line::from(vec![
         Span::styled("─ ", dim),
         Span::styled(
@@ -11903,21 +11904,20 @@ mod tests {
         let buffer = drawn(&picker);
         let (results, _) = parts();
         let shown = text(&buffer, results);
-        let dimmed = |row: &str| {
+        let quiet = |row: &str| {
             let y = shown
                 .iter()
                 .position(|line| line.starts_with(row))
                 .expect("a row");
             let y = results.y + u16::try_from(y).unwrap();
-            buffer[(
+            let cell = &buffer[(
                 results.x + u16::try_from(moonlight::SELECTION_GUTTER).unwrap(),
                 y,
-            )]
-                .modifier
-                .contains(Modifier::DIM)
+            )];
+            !cell.modifier.contains(Modifier::BOLD) && !cell.modifier.contains(Modifier::DIM)
         };
-        assert!(dimmed("old › stale"));
-        assert!(!dimmed("lune › main"));
+        assert!(quiet("old › stale"));
+        assert!(!quiet("lune › main"));
         let at = shown
             .iter()
             .position(|line| line.starts_with("old › stale"))
@@ -11925,9 +11925,10 @@ mod tests {
         let last = buffer[(results.right() - 2, results.y + u16::try_from(at).unwrap())].clone();
         assert_eq!(last.symbol(), "s", "stale's branch ends its row");
         assert!(
-            last.modifier.contains(Modifier::DIM),
-            "and is dimmed with it"
+            !last.modifier.contains(Modifier::DIM),
+            "away branch uses moonlight tokens instead of Modifier::DIM"
         );
+        moonlight::assert_buffer_contrast(&buffer, "picker away worktree rows");
         assert_eq!(lit(&picker), "api › gateway");
         assert!(
             said(&picker).contains("<ENTER> Go on nixos"),
