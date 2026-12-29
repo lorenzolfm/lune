@@ -3238,7 +3238,7 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
         for y in seen.top()..seen.bottom() {
             for x in seen.left()..seen.right() {
                 if let Some(cell) = buffer.cell_mut((x, y)) {
-                    cell.set_fg(moonlight::readable_on(moonlight::MUTE, cell.bg));
+                    moonlight::mute_cell(cell);
                 }
             }
         }
@@ -8059,6 +8059,29 @@ diff --git a/src/lib.rs b/src/lib.rs
     fn unfocused_phone_card_keeps_its_title_readable_and_button_distinct() {
         let area = Rect::new(0, 0, 60, 12);
         let mut buffer = Buffer::empty(area);
+        buffer[(0, 0)].set_symbol("w").set_style(
+            Style::new()
+                .fg(moonlight::foreign(0x10, 0x10, 0x10))
+                .bg(moonlight::foreign(0xff, 0xff, 0xff))
+                .add_modifier(Modifier::DIM),
+        );
+        buffer[(1, 0)].set_symbol("d").set_style(
+            Style::new()
+                .fg(moonlight::foreign(0xf0, 0xf0, 0xf0))
+                .bg(moonlight::foreign(0x20, 0x20, 0x20))
+                .add_modifier(Modifier::REVERSED),
+        );
+        buffer[(2, 0)].set_symbol("m").set_style(
+            Style::new()
+                .fg(moonlight::foreign(0xff, 0xff, 0xff))
+                .bg(moonlight::foreign(0x80, 0x80, 0x80)),
+        );
+        buffer[(3, 0)].set_symbol("i").set_style(
+            Style::new()
+                .fg(Color::Indexed(0))
+                .bg(Color::Indexed(15))
+                .add_modifier(Modifier::DIM),
+        );
         draw_phone_overlay(&mut buffer, area, Size::of(30, 15).unwrap(), false);
         let button = phone_take_back_area(area).unwrap();
         moonlight::assert_buffer_contrast(&buffer, "unfocused phone card");

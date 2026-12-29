@@ -2410,7 +2410,7 @@ pub(crate) fn draw_text_flash_cropped(
             let cell = buffer
                 .cell_mut((x, y))
                 .expect("dimmed cell lies inside buffer");
-            cell.set_fg(moonlight::readable_on(moonlight::MUTE, cell.bg));
+            moonlight::mute_cell(cell);
         }
     }
     let match_style = Style::new()
@@ -3629,5 +3629,42 @@ mod tests {
             " ",
             "scroll indicator does not collide with left prompt without a 1-cell gap"
         );
+    }
+
+    #[test]
+    fn draw_text_flash_keeps_muted_child_cells_readable_across_themes() {
+        use ratatui::style::{Color, Style as RatatuiStyle};
+
+        let screen = screen_from_lines(8, &["abcd xy "], 0, 0);
+        let area = Rect::new(0, 0, 8, 1);
+        let mut buffer = Buffer::empty(area);
+        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, ScreenHighlight::None);
+        buffer[(0, 0)].set_style(
+            RatatuiStyle::new()
+                .fg(moonlight::foreign(0x10, 0x10, 0x10))
+                .bg(moonlight::foreign(0xff, 0xff, 0xff))
+                .add_modifier(Modifier::DIM),
+        );
+        buffer[(1, 0)].set_style(
+            RatatuiStyle::new()
+                .fg(moonlight::foreign(0xf0, 0xf0, 0xf0))
+                .bg(moonlight::foreign(0x20, 0x20, 0x20))
+                .add_modifier(Modifier::REVERSED),
+        );
+        buffer[(2, 0)].set_style(
+            RatatuiStyle::new()
+                .fg(moonlight::foreign(0xff, 0xff, 0xff))
+                .bg(moonlight::foreign(0x80, 0x80, 0x80)),
+        );
+        buffer[(3, 0)].set_style(
+            RatatuiStyle::new()
+                .fg(Color::Indexed(0))
+                .bg(Color::Indexed(15))
+                .add_modifier(Modifier::DIM),
+        );
+        let mut flash = TextFlash::from_screen(&screen, ScreenPos::new(0, 0));
+        assert_eq!(flash.push_char('x'), FlashOutcome::Stay);
+        draw_text_flash(&mut buffer, area, &flash);
+        moonlight::assert_buffer_contrast(&buffer, "text flash over styled child pane");
     }
 }
