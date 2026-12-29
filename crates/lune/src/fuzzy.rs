@@ -109,35 +109,40 @@ impl<const BYTES_MAX: usize> SingleLine<BYTES_MAX> {
 
     #[must_use]
     pub fn viewport(&self, width: usize) -> SingleLineViewport<'_> {
-        let (before, after) = self.0.split_at_cursor();
-        let under_cursor = after.graphemes(true).next().map_or(1, cells).max(1);
-        let room = width.saturating_sub(under_cursor);
+        field_viewport(&self.0, width)
+    }
+}
 
-        let mut start = before.len();
-        let mut cursor_col = 0;
-        for (at, grapheme) in before.grapheme_indices(true).rev() {
-            let col = cursor_col + cells(grapheme);
-            if col > room {
-                break;
-            }
-            start = at;
-            cursor_col = col;
-        }
+#[must_use]
+pub(crate) fn field_viewport(field: &Field<String>, width: usize) -> SingleLineViewport<'_> {
+    let (before, after) = field.split_at_cursor();
+    let under_cursor = after.graphemes(true).next().map_or(1, cells).max(1);
+    let room = width.saturating_sub(under_cursor);
 
-        let mut end = before.len();
-        let mut shown = cursor_col;
-        for grapheme in after.graphemes(true) {
-            shown += cells(grapheme);
-            if shown > width {
-                break;
-            }
-            end += grapheme.len();
+    let mut start = before.len();
+    let mut cursor_col = 0;
+    for (at, grapheme) in before.grapheme_indices(true).rev() {
+        let col = cursor_col + cells(grapheme);
+        if col > room {
+            break;
         }
+        start = at;
+        cursor_col = col;
+    }
 
-        SingleLineViewport {
-            text: &self.as_str()[start..end],
-            cursor_col: u16::try_from(cursor_col).unwrap_or(u16::MAX),
+    let mut end = before.len();
+    let mut shown = cursor_col;
+    for grapheme in after.graphemes(true) {
+        shown += cells(grapheme);
+        if shown > width {
+            break;
         }
+        end += grapheme.len();
+    }
+
+    SingleLineViewport {
+        text: &field.as_str()[start..end],
+        cursor_col: u16::try_from(cursor_col).unwrap_or(u16::MAX),
     }
 }
 
