@@ -11,6 +11,7 @@ struct MachineView: View {
     @State private var refused: String?
     @State private var confirmation: DestructiveConfirmation?
     @State private var scanning = false
+    @State private var isVisible = false
 
     var body: some View {
         MoonList {
@@ -127,6 +128,8 @@ struct MachineView: View {
             }
         }
         .destructiveConfirmation($confirmation)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .sheet(isPresented: $scanning) {
             QRScannerSheet { link in
                 pairScanned(link)
@@ -187,7 +190,11 @@ struct MachineView: View {
                 announcements: announcements
             )
             if case .failure(let failure) = result {
-                refused = failure.message
+                if isVisible {
+                    refused = failure.message
+                } else {
+                    pairing.alertMessage = failure.message
+                }
             }
         }
     }

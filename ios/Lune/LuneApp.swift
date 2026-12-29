@@ -282,6 +282,7 @@ private struct PairingProgressOverlay: View {
                 .strokeBorder(Palette.border, lineWidth: 1)
         }
         .padding(.top, 8)
+        .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
     }
 }
