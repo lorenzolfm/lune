@@ -973,7 +973,7 @@ pub enum Command {
     },
     #[command(
         about = "Pair a phone over Tailscale with a one-time QR code or link, list paired \
-                 devices, or revoke a device. Exits 5 where no luned runs"
+                 devices, or revoke a device (starts luned automatically if needed)"
     )]
     Devices(devices_cli::DevicesArgs),
 }

@@ -2578,6 +2578,9 @@ impl Chain {
             | Offer::Brief(_)
             | Offer::CopySuggestedCommand(_)
             | Offer::Ask
+            | Offer::PairPhone
+            | Offer::PairedDevices
+            | Offer::RevokeDevice
             | Offer::Forward
             | Offer::Update
             | Offer::Log(_)
@@ -3057,6 +3060,9 @@ enum Offer<'t> {
     CopySuggestedCommand(TerminalKey),
     Shortcut(Shortcut),
     Ask,
+    PairPhone,
+    PairedDevices,
+    RevokeDevice,
     Forward,
     Update,
     FileIssue,
@@ -4168,6 +4174,9 @@ impl Context {
                 Machine::Remote(destination) => Offer::ForgetMachine(destination),
                 Machine::Local => return None,
             },
+            Action::PairPhone => Offer::PairPhone,
+            Action::PairedDevices => Offer::PairedDevices,
+            Action::RevokeDevice => Offer::RevokeDevice,
             Action::Forward => Offer::Forward,
             Action::Update => Offer::Update,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
@@ -5078,6 +5087,9 @@ pub enum Done {
     SleepView(Machine, ViewId),
     WakeView(Machine, ViewId),
     Log(LogCommand),
+    PairPhone,
+    PairedDevices,
+    RevokeDevice,
     Forward,
     Update,
     Quit,
@@ -6461,6 +6473,9 @@ impl InteractiveMenu {
                 Done::CopySuggestedCommand(context.machine().clone(), terminal),
             ),
             Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
+            Offer::PairPhone => InteractiveDid::Closed(Done::PairPhone),
+            Offer::PairedDevices => InteractiveDid::Closed(Done::PairedDevices),
+            Offer::RevokeDevice => InteractiveDid::Closed(Done::RevokeDevice),
             Offer::Forward => InteractiveDid::Closed(Done::Forward),
             Offer::Update => InteractiveDid::Closed(Done::Update),
             Offer::FileIssue => InteractiveDid::Closed(Done::FileIssue(context.machine().clone())),
@@ -12201,6 +12216,9 @@ mod tests {
                 " s  Switch…",
                 " a  Add…",
                 " d  Forget",
+                " p  Pair phone…",
+                " l  Paired devices…",
+                " r  Revoke device…",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
@@ -12283,7 +12301,14 @@ mod tests {
         );
         assert_eq!(
             at(local_header(), Some('m')),
-            [" s  Switch…", " a  Add…", " <BS> - Back, <ESC> - Close"]
+            [
+                " s  Switch…",
+                " a  Add…",
+                " p  Pair phone…",
+                " l  Paired devices…",
+                " r  Revoke device…",
+                " <BS> - Back, <ESC> - Close",
+            ]
         );
         assert!(!local_header().fits(Action::ForgetMachine));
         assert!(!local_header().fits(Action::NewWorktree));

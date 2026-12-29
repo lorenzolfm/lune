@@ -124,6 +124,7 @@ use crate::mutes::{self, Mutes, Within};
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
+use crate::pairing::{self, PairingId, PairingModal, PairingUpdate};
 use crate::peers;
 use crate::picker::{
     self, List, Palette, Picked, Picker, QuickCommandCall, QuickCommandPick, QuickCommandRun,
@@ -603,6 +604,15 @@ pub enum Event {
     IssueClicked(desktop::Came),
     Peers(peers::Heard),
     VoicePeers(peers::VoiceHeard),
+    Pairing {
+        id: PairingId,
+        update: PairingUpdate,
+    },
+    DeviceRevoked {
+        id: String,
+        label: String,
+        result: Result<bool, String>,
+    },
 }
 
 const HANDS_FREE_LOOK: Duration = Duration::from_secs(1);
@@ -1415,6 +1425,7 @@ mod pane {
                         | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
+                        | Over::Pairing(_)
                         | Over::Update(_)
                         | Over::Dictation(..),
                     ),
@@ -1438,6 +1449,7 @@ mod pane {
                         | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
+                        | Over::Pairing(_)
                         | Over::Update(_)
                         | Over::Dictation(..),
                     ),
@@ -1464,6 +1476,7 @@ enum Over {
     QuitConfirm(QuitConfirm),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
+    Pairing(PairingModal),
     Update(update::Modal),
     Dictation(Dictation, Where),
 }
@@ -3680,6 +3693,16 @@ enum Effect {
         destination: Destination,
         id: luned::forwards::ForwardId,
     },
+    StartPairing {
+        id: PairingId,
+    },
+    CancelPairing {
+        id: PairingId,
+    },
+    RevokeDevice {
+        id: String,
+        label: String,
+    },
     KeepWidth,
     KeepSection,
     ListReviews(PathBuf),
@@ -4058,6 +4081,7 @@ pub struct App {
     review_posts: Option<ReviewPostId>,
     unfiled: issue::Kept,
     pickers: u64,
+    next_pairing: u64,
     suggested_commands: SuggestedCommandsFlight,
     inputs: u64,
     dictations: Option<NonZeroU64>,
@@ -4543,6 +4567,7 @@ struct Runner {
     reconnects: HashMap<Destination, RemoteReconnect>,
     _watching: Vec<folder_watch::Watch>,
     diff_panel_watch: Option<WorktreeWatch>,
+    pairing_cancel: Option<(PairingId, tokio::sync::oneshot::Sender<()>)>,
     last_input_noted: Option<Instant>,
 }
 
@@ -4571,6 +4596,7 @@ impl Runner {
             reconnects: HashMap::new(),
             _watching: watching,
             diff_panel_watch: None,
+            pairing_cancel: None,
             last_input_noted: None,
         }
     }
@@ -5969,6 +5995,63 @@ impl Runner {
                     );
                 }
             }
+            Effect::StartPairing { id } => {
+                if let Some((_, cancel)) = self.pairing_cancel.take() {
+                    let _ = cancel.send(());
+                }
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Pairing {
+                                id,
+                                update: PairingUpdate::Failed(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let cancel = pairing::start_pairing(luned, id, &self.events);
+                self.pairing_cancel = Some((id, cancel));
+            }
+            Effect::CancelPairing { id } => {
+                if let Some((active, cancel)) = self.pairing_cancel.take() {
+                    if active == id {
+                        let _ = cancel.send(());
+                    } else {
+                        self.pairing_cancel = Some((active, cancel));
+                    }
+                }
+            }
+            Effect::RevokeDevice { id, label } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::DeviceRevoked {
+                                id,
+                                label,
+                                result: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) =
+                    pairing::revoke_device(luned, id.clone(), label.clone(), &self.events)
+                {
+                    app.apply_at(
+                        Event::DeviceRevoked {
+                            id,
+                            label,
+                            result: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
             Effect::CloseForward { destination, id } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned,
@@ -7360,6 +7443,7 @@ impl App {
             review_posts: None,
             unfiled: issue::Kept::default(),
             pickers: 0,
+            next_pairing: 0,
             suggested_commands: SuggestedCommandsFlight::default(),
             inputs: 0,
             dictations: None,
@@ -7951,7 +8035,10 @@ impl App {
             | Effect::BrowseUrl(_)
             | Effect::FetchPorts { .. }
             | Effect::OpenForward { .. }
-            | Effect::CloseForward { .. } => {
+            | Effect::CloseForward { .. }
+            | Effect::StartPairing { .. }
+            | Effect::CancelPairing { .. }
+            | Effect::RevokeDevice { .. } => {
                 self.notice_at(Level::Error, why, now);
             }
             Effect::CancelBrief(number) => self.effects.cancel_brief(number),
@@ -9260,6 +9347,40 @@ impl App {
                     false
                 }
             }
+            Event::Pairing { id, update } => {
+                if let Some(Over::Pairing(modal)) = &mut self.over {
+                    modal.apply_update(id, update, now.steady)
+                } else {
+                    false
+                }
+            }
+            Event::DeviceRevoked { id, label, result } => {
+                match result {
+                    Ok(true) => {
+                        if let Some(Over::Picker(picker)) = &mut self.over {
+                            picker.heard_device_revoked(&id);
+                        }
+                        let note = if label.is_empty() {
+                            format!("Revoked {id}.")
+                        } else {
+                            format!("Revoked {id} ({label}).")
+                        };
+                        self.sidebar.notify(Level::Info, note);
+                    }
+                    Ok(false) => {
+                        if let Some(Over::Picker(picker)) = &mut self.over {
+                            picker.heard_device_revoked(&id);
+                        }
+                        self.sidebar
+                            .notify(Level::Info, format!("{id} was not paired."));
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("revoke device: {why}"));
+                    }
+                }
+                true
+            }
             Event::ForwardOpened { opened, then } => {
                 match opened {
                     Ok(opened) => {
@@ -9926,6 +10047,7 @@ impl App {
                 | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
+                | Over::Pairing(_)
                 | Over::Update(_)
                 | Over::Dictation(..),
             ) => Reported::Unfocused,
@@ -10893,6 +11015,7 @@ impl App {
                     | Over::SuggestedCommands(_)
                     | Over::QuitConfirm(_)
                     | Over::Forwards(_)
+                    | Over::Pairing(_)
                     | Over::Update(_)
                     | Over::Dictation(..),
                 ) => false,
@@ -11181,6 +11304,11 @@ impl App {
                 Some(Over::Forwards(modal)) => {
                     let keyed = modal.key(key);
                     self.forwarded(keyed, now.system);
+                    return true;
+                }
+                Some(Over::Pairing(modal)) => {
+                    let keyed = modal.key(*key);
+                    self.pairing_keyed(keyed, now.system);
                     return true;
                 }
                 Some(Over::Update(modal)) => {
@@ -12952,6 +13080,39 @@ impl App {
         self.queue_effect(Effect::FetchPorts { on, token });
     }
 
+    fn open_pairing(&mut self, wall: SystemTime) {
+        let id = PairingId::next(&mut self.next_pairing);
+        let modal = PairingModal::open(id);
+        self.give(self.pane.side(), Some(Over::Pairing(modal)), wall);
+        self.queue_effect(Effect::StartPairing { id });
+    }
+
+    fn pairing_keyed(&mut self, keyed: pairing::Keyed, wall: SystemTime) {
+        match keyed {
+            pairing::Keyed::Nothing => {}
+            pairing::Keyed::Close => {
+                self.give(self.pane.side(), None, wall);
+            }
+            pairing::Keyed::Retry => {
+                let id = PairingId::next(&mut self.next_pairing);
+                let old_id = if let Some(Over::Pairing(modal)) = &mut self.over {
+                    let old_id = modal.id();
+                    modal.restart(id);
+                    Some(old_id)
+                } else {
+                    None
+                };
+                if let Some(old_id) = old_id {
+                    self.queue_effect(Effect::CancelPairing { id: old_id });
+                    self.queue_effect(Effect::StartPairing { id });
+                }
+            }
+            pairing::Keyed::YankUrl(url) => {
+                self.yank(Some(url));
+            }
+        }
+    }
+
     fn forwarded(&mut self, keyed: forwards::Keyed, wall: SystemTime) {
         match keyed {
             forwards::Keyed::Nothing => {}
@@ -13304,6 +13465,7 @@ impl App {
                 | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
+                | Over::Pairing(_)
                 | Over::Update(_)
                 | Over::Dictation(..),
             ) => {
@@ -14173,6 +14335,8 @@ impl App {
                 let ask = Ask::new(number, &context, &self.dir);
                 self.give(self.pane.side(), Some(Over::Ask(ask)), wall);
             }
+            Asked::PairPhone => self.open_pairing(wall),
+            Asked::PairedDevices | Asked::RevokeDevice => self.open_picker(List::Devices, wall),
             Asked::Forward => self.open_forwards(wall),
             Asked::Update => self.open_update(wall),
             Asked::FileIssue { on } => self.open_file_issue(on, wall),
@@ -16385,6 +16549,9 @@ impl App {
                 self.give(self.pane.side(), None, wall);
                 self.queue_effect(Effect::ReconnectMachine(machine));
             }
+            Picked::RevokeDevice { id, label } => {
+                self.queue_effect(Effect::RevokeDevice { id, label });
+            }
             Picked::Go { on, place } => match self.go(&on, &place, wall) {
                 Navigated::Shown => {
                     self.give(self.pane.side().session(ViewMode::Insert), None, wall);
@@ -18476,6 +18643,9 @@ impl App {
             Some(Over::Dictation(_, Where::Issue(issue))) => {
                 issue.close(&mut self.unfiled);
             }
+            Some(Over::Pairing(modal)) => {
+                self.queue_effect(Effect::CancelPairing { id: modal.id() });
+            }
             Some(
                 Over::Brief(_)
                 | Over::PastReviews(_)
@@ -19105,6 +19275,11 @@ impl App {
                 let (modal_cadence, cursor) = modal.draw(buffer, right, now.system);
                 cadence.merge(modal_cadence);
                 (Drawn::Nothing, cursor, None)
+            }
+            Some(Over::Pairing(modal)) => {
+                let modal_cadence = modal.draw(buffer, right, now.steady, now.system);
+                cadence.merge(modal_cadence);
+                (Drawn::Nothing, None, None)
             }
             Some(Over::Update(modal)) => {
                 let cursor = modal.draw(buffer, right, shortcuts);
@@ -42804,5 +42979,153 @@ diff --git a/src/lib.rs b/src/lib.rs
             "{}",
             newest.text()
         );
+    }
+
+    #[test]
+    fn pairing_modal_streams_updates_and_cancels_on_dismiss() {
+        let (mut app, _inbox, _state) = test_app(120, 40);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        let _ = app.take_effects();
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Char(' ')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('m')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('p')), now));
+        assert!(matches!(app.over, Some(Over::Pairing(_))));
+        let effects = app.take_effects();
+        let started_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartPairing { id } => Some(*id),
+                _ => None,
+            })
+            .expect("opening pairing modal queues Effect::StartPairing");
+
+        app.handle_at(
+            Event::Pairing {
+                id: started_id,
+                update: pairing::PairingUpdate::Started {
+                    host: "mac.tail1234.ts.net".to_owned(),
+                    token: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
+                    ttl_seconds: 300,
+                },
+            },
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Pairing(_))));
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Esc), now));
+        assert!(app.over.is_none());
+        let cancel_effects = app.take_effects();
+        assert!(
+            cancel_effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CancelPairing { id } if *id == started_id)),
+            "dismissing pairing modal queues Effect::CancelPairing: {cancel_effects:?}"
+        );
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Char(' ')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('m')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('p')), now));
+        let retry_id = app
+            .take_effects()
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartPairing { id } => Some(*id),
+                _ => None,
+            })
+            .expect("second pairing open queues Effect::StartPairing");
+        app.handle_at(
+            Event::Pairing {
+                id: retry_id,
+                update: pairing::PairingUpdate::Claimed {
+                    id: "dev-9".to_owned(),
+                    label: "My Phone".to_owned(),
+                },
+            },
+            now,
+        );
+        let rendered = painted_text(&painted_buffer(&mut app, 120, 40, now)).join("\n");
+        assert!(rendered.contains("Paired dev-9 (My Phone)."), "{rendered}");
+    }
+
+    #[test]
+    fn paired_devices_and_revoke_actions_open_picker_and_dispatch_revoke() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        let _ = app.take_effects();
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Char(' ')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('m')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('l')), now));
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        let _ = app.ask_picker();
+        let effects = app.take_effects();
+        let (picker_number, devices_ask) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Picker {
+                    number,
+                    ask: picker::Ask::Devices { ask },
+                } => Some((*number, *ask)),
+                _ => None,
+            })
+            .expect("PairedDevices queues Ask::Devices");
+
+        app.handle_at(
+            Event::Picker {
+                number: picker_number,
+                heard: picker::Heard::Devices {
+                    ask: devices_ask,
+                    found: Ok(vec![luned::api::PairedDevice {
+                        id: "dev-1".to_owned(),
+                        label: "Test Phone".to_owned(),
+                    }]),
+                },
+            },
+            now,
+        );
+        assert!(app.key(&KeyEvent::from(KeyCode::Enter), now));
+        let revoke_effects = app.take_effects();
+        assert!(
+            revoke_effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RevokeDevice { id, label } if id == "dev-1" && label == "Test Phone"
+            )),
+            "Enter on paired device queues Effect::RevokeDevice: {revoke_effects:?}"
+        );
+
+        app.handle_at(
+            Event::DeviceRevoked {
+                id: "dev-1".to_owned(),
+                label: "Test Phone".to_owned(),
+                result: Ok(true),
+            },
+            now,
+        );
+        let toast = app.sidebar.notices().toasts().next().unwrap();
+        assert!(
+            toast.text().contains("Revoked dev-1 (Test Phone)."),
+            "{}",
+            toast.text()
+        );
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        let _ = app.take_effects();
+        assert!(app.key(&KeyEvent::from(KeyCode::Char(' ')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('m')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('r')), now));
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        let _ = app.ask_picker();
+        assert!(app.take_effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Picker {
+                ask: picker::Ask::Devices { .. },
+                ..
+            }
+        )));
     }
 }

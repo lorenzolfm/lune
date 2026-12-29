@@ -112,6 +112,7 @@ const VERSIONS: &[VersionSpec] = &[
     },
 ];
 
+#[derive(Debug)]
 pub struct QrCode {
     size: usize,
     modules: Vec<bool>,
@@ -159,31 +160,49 @@ impl QrCode {
     }
 
     #[must_use]
+    pub fn rendered_width(&self) -> usize {
+        self.size + QUIET * 2
+    }
+
+    #[must_use]
+    pub fn rendered_height(&self) -> usize {
+        self.rendered_width().div_ceil(2)
+    }
+
+    #[must_use]
     pub fn is_dark(&self, row: usize, col: usize) -> bool {
         self.modules[row * self.size + col]
     }
 
     #[must_use]
-    pub fn render_half_blocks(&self) -> String {
-        const QUIET: usize = 2;
-        let total = self.size + QUIET * 2;
-        let light = |row: usize, col: usize| -> bool {
-            if row < QUIET || col < QUIET || row >= QUIET + self.size || col >= QUIET + self.size {
-                return true;
+    pub fn half_block_pair(&self, cell_row: usize, col: usize) -> (bool, bool) {
+        let total = self.rendered_width();
+        let dark_at = |row: usize, c: usize| -> bool {
+            if row < QUIET || c < QUIET || row >= QUIET + self.size || c >= QUIET + self.size {
+                return false;
             }
-            !self.is_dark(row - QUIET, col - QUIET)
+            self.is_dark(row - QUIET, c - QUIET)
         };
+        let top_row = cell_row * 2;
+        let top = dark_at(top_row, col);
+        let bottom = if top_row + 1 < total {
+            dark_at(top_row + 1, col)
+        } else {
+            false
+        };
+        (top, bottom)
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub fn render_half_blocks(&self) -> String {
+        let total = self.rendered_width();
+        let rows = self.rendered_height();
         let mut out = String::new();
-        let mut row = 0;
-        while row < total {
+        for cell_row in 0..rows {
             for col in 0..total {
-                let top = light(row, col);
-                let bottom = if row + 1 < total {
-                    light(row + 1, col)
-                } else {
-                    true
-                };
-                let ch = match (top, bottom) {
+                let (top_dark, bottom_dark) = self.half_block_pair(cell_row, col);
+                let ch = match (!top_dark, !bottom_dark) {
                     (true, true) => '█',
                     (true, false) => '▀',
                     (false, true) => '▄',
@@ -192,9 +211,40 @@ impl QrCode {
                 out.push(ch);
             }
             out.push('\n');
-            row += 2;
         }
         out
+    }
+
+    #[must_use]
+    pub fn render_half_blocks_ansi(&self) -> String {
+        const BLACK_ON_WHITE: &str = "\x1b[30;107m";
+        const RESET: &str = "\x1b[0m";
+        let total = self.rendered_width();
+        let rows = self.rendered_height();
+        let mut out =
+            String::with_capacity(rows * (total * 3 + BLACK_ON_WHITE.len() + RESET.len() + 1));
+        for cell_row in 0..rows {
+            out.push_str(BLACK_ON_WHITE);
+            for col in 0..total {
+                let ch = half_block_char(self.half_block_pair(cell_row, col));
+                out.push(ch);
+            }
+            out.push_str(RESET);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+const QUIET: usize = 2;
+
+#[must_use]
+pub fn half_block_char((top_dark, bottom_dark): (bool, bool)) -> char {
+    match (top_dark, bottom_dark) {
+        (true, true) => '█',
+        (true, false) => '▀',
+        (false, true) => '▄',
+        (false, false) => ' ',
     }
 }
 
@@ -613,5 +663,59 @@ mod tests {
     fn rejects_payload_larger_than_supported_versions() {
         let huge = vec![b'a'; 300];
         assert!(QrCode::encode(&huge).is_err());
+    }
+
+    #[test]
+    fn ansi_half_blocks_set_explicit_black_and_white_reset_per_line_and_preserve_quiet_zone() {
+        let url = "lune://pair?host=mac.tail1234.ts.net&token=abcdefghijklmnopqrstuvwxyz012345";
+        let qr = QrCode::encode(url.as_bytes()).unwrap();
+        let rendered = qr.render_half_blocks_ansi();
+        let lines: Vec<&str> = rendered.lines().collect();
+        let width = qr.rendered_width();
+        let height = qr.rendered_height();
+        assert_eq!(width, qr.size() + 4);
+        assert_eq!(lines.len(), height);
+
+        let prefix = "\x1b[30;107m";
+        let suffix = "\x1b[0m";
+        for (row_idx, line) in lines.iter().enumerate() {
+            assert!(
+                line.starts_with(prefix),
+                "row {row_idx} must set explicit black-on-white ANSI colors"
+            );
+            assert!(
+                line.ends_with(suffix),
+                "row {row_idx} must reset ANSI styling before newline"
+            );
+            let body = &line[prefix.len()..line.len() - suffix.len()];
+            let cells: Vec<char> = body.chars().collect();
+            assert_eq!(cells.len(), width);
+            assert!(
+                cells.iter().all(|ch| matches!(ch, '█' | '▀' | '▄' | ' ')),
+                "row {row_idx} must contain only half-block glyphs"
+            );
+            assert_eq!(cells[0], ' ', "left quiet zone col 0 must be white");
+            assert_eq!(cells[1], ' ', "left quiet zone col 1 must be white");
+            assert_eq!(cells[width - 2], ' ', "right quiet zone must be white");
+            assert_eq!(cells[width - 1], ' ', "right quiet zone must be white");
+        }
+
+        let top_body = &lines[0][prefix.len()..lines[0].len() - suffix.len()];
+        assert!(
+            top_body.chars().all(|ch| ch == ' '),
+            "top 2-module quiet zone row must be solid white"
+        );
+        let bottom_body = &lines[height - 1][prefix.len()..lines[height - 1].len() - suffix.len()];
+        assert!(
+            bottom_body.chars().all(|ch| ch == ' '),
+            "bottom quiet zone row must be solid white"
+        );
+
+        let finder_row = &lines[1][prefix.len()..lines[1].len() - suffix.len()];
+        let finder_cells: Vec<char> = finder_row.chars().collect();
+        assert_eq!(
+            finder_cells[2],
+            half_block_char((qr.is_dark(0, 0), qr.is_dark(1, 0)))
+        );
     }
 }

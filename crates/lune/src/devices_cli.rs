@@ -1,4 +1,6 @@
+use std::env;
 use std::fmt::Write as _;
+use std::io::{self, IsTerminal as _};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -57,23 +59,111 @@ fn percent_encode_query(input: &str) -> String {
     encoded
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QrDisplay {
+    Render,
+    NotTty,
+    NoColor,
+    TooNarrow { columns: u16, needed: usize },
+    UnknownWidth { needed: usize },
+}
+
+fn no_color_enabled() -> bool {
+    env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+fn decide_qr_display(
+    is_tty: bool,
+    no_color: bool,
+    terminal_columns: Option<u16>,
+    qr_width: usize,
+) -> QrDisplay {
+    if !is_tty {
+        return QrDisplay::NotTty;
+    }
+    if no_color {
+        return QrDisplay::NoColor;
+    }
+    match terminal_columns {
+        Some(columns) if usize::from(columns) < qr_width => QrDisplay::TooNarrow {
+            columns,
+            needed: qr_width,
+        },
+        Some(_) => QrDisplay::Render,
+        None => QrDisplay::UnknownWidth { needed: qr_width },
+    }
+}
+
+fn format_pair_banner(
+    qr: Option<&QrCode>,
+    url: &str,
+    ttl_seconds: u32,
+    display: QrDisplay,
+) -> String {
+    let mut out = String::new();
+    match (qr, display) {
+        (Some(qr), QrDisplay::Render) => {
+            out.push_str(&qr.render_half_blocks_ansi());
+            let _ = writeln!(
+                out,
+                "Scan the QR code in the Lune iOS app, or open this one-time link:"
+            );
+        }
+        (Some(_), QrDisplay::NotTty) => {
+            let _ = writeln!(
+                out,
+                "QR code omitted because stdout is not a terminal. Open this one-time link in the Lune iOS app:"
+            );
+        }
+        (Some(_), QrDisplay::NoColor) => {
+            let _ = writeln!(
+                out,
+                "QR code omitted because NO_COLOR is set. Open this one-time link in the Lune iOS app:"
+            );
+        }
+        (Some(_), QrDisplay::TooNarrow { columns, needed }) => {
+            let _ = writeln!(
+                out,
+                "Terminal is too narrow for the QR code ({columns} columns; need at least {needed}). Widen the terminal or open this one-time link:"
+            );
+        }
+        (Some(_), QrDisplay::UnknownWidth { needed }) => {
+            let _ = writeln!(
+                out,
+                "Could not determine terminal width (need at least {needed} columns for the QR code). Open this one-time link:"
+            );
+        }
+        (None, _) => {
+            let _ = writeln!(out, "Open this one-time link in the Lune iOS app:");
+        }
+    }
+    let minutes = ttl_seconds / 60;
+    let seconds = ttl_seconds % 60;
+    let _ = writeln!(out, "{url}");
+    let _ = writeln!(
+        out,
+        "Expires in {minutes}m {seconds:02}s. Waiting for phone to pair (Ctrl-C to cancel)..."
+    );
+    out
+}
+
 pub fn run(args: &DevicesArgs, folder: &Path) -> ExitCode {
     luned::tasks::shared().block_on(run_async(&args.action, folder))
 }
 
 async fn run_async(action: &Action, folder: &Path) -> ExitCode {
-    let daemon = match daemon::running(folder).await {
-        Ok(daemon) => daemon,
-        Err(unreached) => {
-            eprintln!("lune: {unreached}");
-            return unreached.exit_code();
+    let current = match daemon::current(folder).await {
+        Ok(current) => current,
+        Err(error) => {
+            eprintln!("lune: {error}");
+            return ExitCode::FAILURE;
         }
     };
 
     match action {
-        Action::Pair => pair(&daemon).await,
-        Action::List => list(&daemon).await,
-        Action::Revoke { id } => revoke(&daemon, id).await,
+        Action::Pair => pair(&current.daemon).await,
+        Action::List => list(&current.daemon).await,
+        Action::Revoke { id } => revoke(&current.daemon, id).await,
     }
 }
 
@@ -107,16 +197,28 @@ async fn pair(daemon: &luned::Shared) -> ExitCode {
     };
 
     let url = pairing_url(&started.host, &started.token);
-    match QrCode::encode(url.as_bytes()) {
-        Ok(qr) => print!("{}", qr.render_half_blocks()),
-        Err(why) => eprintln!("lune: could not render QR code: {why}"),
-    }
-    let minutes = started.ttl_seconds / 60;
-    let seconds = started.ttl_seconds % 60;
-    println!("Scan the QR code in the Lune iOS app, or open this one-time link:");
-    println!("{url}");
-    println!(
-        "Expires in {minutes}m {seconds:02}s. Waiting for phone to pair (Ctrl-C to cancel)..."
+    let qr = match QrCode::encode(url.as_bytes()) {
+        Ok(qr) => Some(qr),
+        Err(why) => {
+            eprintln!("lune: could not render QR code: {why}");
+            None
+        }
+    };
+    let display = match &qr {
+        Some(qr) => {
+            let is_tty = io::stdout().is_terminal();
+            let columns = if is_tty {
+                crossterm::terminal::size().ok().map(|(cols, _)| cols)
+            } else {
+                None
+            };
+            decide_qr_display(is_tty, no_color_enabled(), columns, qr.rendered_width())
+        }
+        None => QrDisplay::NotTty,
+    };
+    print!(
+        "{}",
+        format_pair_banner(qr.as_ref(), &url, started.ttl_seconds, display)
     );
 
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -241,5 +343,62 @@ mod tests {
             pairing_url("fd7a:115c:a1e0::1", "tok+en"),
             "lune://pair?host=fd7a%3A115c%3Aa1e0%3A%3A1&token=tok%2Ben"
         );
+    }
+
+    #[test]
+    fn skips_qr_grid_when_not_tty_no_color_or_too_narrow() {
+        let url = pairing_url("mac.tail1234.ts.net", "abcdefghijklmnopqrstuvwxyz012345");
+        let qr = QrCode::encode(url.as_bytes()).unwrap();
+        let width = qr.rendered_width();
+
+        assert_eq!(
+            decide_qr_display(false, false, Some(120), width),
+            QrDisplay::NotTty
+        );
+        let non_tty = format_pair_banner(Some(&qr), &url, 300, QrDisplay::NotTty);
+        assert!(!non_tty.contains('\x1b'));
+        assert!(!non_tty.contains('█'));
+        assert!(non_tty.contains(&url));
+
+        assert_eq!(
+            decide_qr_display(true, true, Some(120), width),
+            QrDisplay::NoColor
+        );
+        let no_color = format_pair_banner(Some(&qr), &url, 300, QrDisplay::NoColor);
+        assert!(!no_color.contains('\x1b'));
+        assert!(!no_color.contains('█'));
+        assert!(no_color.contains("NO_COLOR"));
+        assert!(no_color.contains(&url));
+
+        let narrow_cols = (width - 1) as u16;
+        assert_eq!(
+            decide_qr_display(true, false, Some(narrow_cols), width),
+            QrDisplay::TooNarrow {
+                columns: narrow_cols,
+                needed: width,
+            }
+        );
+        let narrow = format_pair_banner(
+            Some(&qr),
+            &url,
+            300,
+            QrDisplay::TooNarrow {
+                columns: narrow_cols,
+                needed: width,
+            },
+        );
+        assert!(!narrow.contains('\x1b'));
+        assert!(!narrow.contains('█'));
+        assert!(narrow.contains("narrow"));
+        assert!(narrow.contains(&url));
+
+        assert_eq!(
+            decide_qr_display(true, false, Some(width as u16), width),
+            QrDisplay::Render
+        );
+        let rendered = format_pair_banner(Some(&qr), &url, 300, QrDisplay::Render);
+        assert!(rendered.contains("\x1b[30;107m"));
+        assert!(rendered.contains("\x1b[0m"));
+        assert!(rendered.contains(&url));
     }
 }
