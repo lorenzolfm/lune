@@ -1974,11 +1974,6 @@ impl ThreadReply {
     }
 
     #[must_use]
-    pub fn thread_id(&self) -> Option<&str> {
-        self.thread_id.as_deref()
-    }
-
-    #[must_use]
     pub fn path(&self) -> &ReviewPath {
         &self.path
     }
