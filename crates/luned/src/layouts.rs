@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process;
 use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -52,16 +52,17 @@ use crate::projects::{self, Changed, Failed, Outcome, Store};
 use crate::restart::{RestartFailure, SideOutcome};
 use crate::resume::config::{self as resume_config, ConfigState};
 use crate::resume::store::{
-    OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
+    BatchChange, OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
 };
 use crate::resume::synthesize::{
-    LiveTerminal, SweepIndex, SynthesizedResume, Synthesizer, agent_owns_foreground,
-    is_agent_in_foreground, primary_agent_among, terminal_agents,
+    LiveTerminal, ProbeCache, SweepIndex, SynthesizedProbe, SynthesizedResume, Synthesizer,
+    agent_owns_foreground, is_agent_in_foreground, primary_agent_among, probe_synthesized,
+    terminal_agents,
 };
 use crate::resume::{self, trust};
 use crate::shells::Shell;
 use crate::shows::{AskNumber, direction_said};
-use crate::sleep::{self, Asleep, IdleTracker, SleepConfig, SleepStore};
+use crate::sleep::{self, Asleep, IdleProbeSnapshot, IdleTracker, SleepConfig, SleepStore};
 #[cfg(test)]
 use crate::sleep::{NEGATIVE_SESSION_COOLDOWN, SleepBlocker};
 use crate::statuses::ActiveStatus;
@@ -324,6 +325,48 @@ pub enum Command {
         key: TerminalKey,
         outcome: Result<(), crate::answers::ContinueSkip>,
     },
+    SweepFinished(SweepWorkerOutcome),
+}
+
+pub enum SweepWorkerOutcome {
+    MissingFacts,
+    Ready(Box<SweepProbeSnapshot>),
+}
+
+pub struct SweepProbeSnapshot {
+    facts: SleepFacts,
+    synthesized: SynthesizedProbe,
+    terminals: BTreeMap<TerminalViewId, ProbedTerminal>,
+    missed_lookups: Vec<(TerminalViewId, TerminalKey, sleep::SessionLookup)>,
+}
+
+struct ProbedSleep {
+    agent_pid: crate::process::AgentPid,
+    harness: Harness,
+    status: Option<ActiveStatus>,
+    probe_blocker: Option<sleep::SleepBlocker>,
+    has_saved_session: bool,
+}
+
+struct ProbedTerminal {
+    key: TerminalKey,
+    was_working: bool,
+    sleep: Option<ProbedSleep>,
+}
+
+struct SweepTerminalInput {
+    live: LiveTerminal,
+    shell_doing: bool,
+    blocked_in_osc: bool,
+    sleep_candidate: bool,
+}
+
+struct SweepProbeInput {
+    terminals: Vec<SweepTerminalInput>,
+    resume_config: ConfigState,
+    probe_cache: ProbeCache,
+    idle_snapshot: IdleProbeSnapshot,
+    projects_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -992,6 +1035,7 @@ pub fn start(
         pending_continues: BTreeMap::new(),
         agent_restart_wave,
         continue_workers: Arc::new(AtomicUsize::new(0)),
+        sweep_in_flight: Arc::new(AtomicBool::new(false)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
         ship_logs_wanted: BTreeSet::new(),
         closing_asks: BTreeMap::new(),
@@ -1047,6 +1091,7 @@ struct Layouts {
     pending_continues: BTreeMap<TerminalViewId, PendingContinue>,
     agent_restart_wave: Option<AgentRestartWave>,
     continue_workers: Arc<AtomicUsize>,
+    sweep_in_flight: Arc<AtomicBool>,
     closed_views: VecDeque<ClosedView>,
     ship_logs_wanted: BTreeSet<WorktreeId>,
     closing_asks: BTreeMap<ViewId, Instant>,
@@ -1119,6 +1164,34 @@ impl Drop for ContinueWorkerGuard {
                 "continue worker ended unexpectedly".to_owned(),
             )),
         });
+    }
+}
+
+struct SweepWorkerGuard {
+    in_flight: Arc<AtomicBool>,
+    tx: SyncSender<Command>,
+    finished: bool,
+}
+
+impl SweepWorkerGuard {
+    fn finish(mut self, outcome: SweepWorkerOutcome) {
+        self.finished = true;
+        let was_running = self.in_flight.swap(false, Ordering::AcqRel);
+        assert!(was_running, "sweep worker flag never clears twice");
+        let _ = self.tx.send(Command::SweepFinished(outcome));
+    }
+}
+
+impl Drop for SweepWorkerGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let was_running = self.in_flight.swap(false, Ordering::AcqRel);
+        assert!(was_running, "sweep worker flag never clears twice");
+        let _ = self
+            .tx
+            .send(Command::SweepFinished(SweepWorkerOutcome::MissingFacts));
     }
 }
 
@@ -2302,6 +2375,9 @@ impl Layouts {
                 outcome,
             } => {
                 self.finish_continue(terminal, key, outcome);
+            }
+            Command::SweepFinished(outcome) => {
+                self.finish_sweep(outcome);
             }
         }
     }
@@ -3840,7 +3916,7 @@ impl Layouts {
         let terminals = self.seen_worktree(worktree, seen)?;
         let shuts = self.prepare_shut(&terminals)?;
         if !shuts.is_empty() {
-            self.read_runs();
+            self.read_runs_for(&terminals);
         }
         let snapshots = {
             let projects = self.kept().map_err(Failed::NotKept)?;
@@ -6981,7 +7057,7 @@ impl Layouts {
             Holding::Unkept(why) => return Err(Failed::NotKept(why)),
         }
         if self.known.contains_key(&terminal) {
-            self.read_runs();
+            self.read_runs_for(&[terminal]);
         }
         let recalled = self.recalled(view, recall)?;
         let call = self.calls.close(self.shut_of(terminal));
@@ -8075,16 +8151,423 @@ impl Layouts {
     }
 
     fn sweep_runs_and_sleep(&mut self) {
-        let Some(facts) = core::ask(&self.core, Core::SleepFacts) else {
+        if self
+            .sweep_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let input = self.build_sweep_probe_input();
+        let core = self.core.clone();
+        let tx = self.self_tx.clone();
+        let in_flight = Arc::clone(&self.sweep_in_flight);
+        let spawned = thread::Builder::new()
+            .name("sweep-probes".to_owned())
+            .spawn(move || {
+                let guard = SweepWorkerGuard {
+                    in_flight,
+                    tx,
+                    finished: false,
+                };
+                let Some(facts) = core::ask(&core, Core::SleepFacts) else {
+                    guard.finish(SweepWorkerOutcome::MissingFacts);
+                    return;
+                };
+                let now = Instant::now();
+                let snapshot = run_sweep_probes(
+                    input,
+                    facts,
+                    now,
+                    crate::process::parent,
+                    transcripts::claude_project_dirs,
+                );
+                guard.finish(SweepWorkerOutcome::Ready(Box::new(snapshot)));
+            });
+        if let Err(error) = spawned {
+            let was_running = self.sweep_in_flight.swap(false, Ordering::AcqRel);
+            assert!(was_running, "sweep worker flag never clears twice");
             self.troubles
-                .say("core did not answer sleep facts; skipping idle sleep sweep".to_owned());
+                .say(format!("could not spawn sweep probe worker: {error}"));
+        }
+    }
+
+    fn build_sweep_probe_input(&self) -> SweepProbeInput {
+        let projects = self.store.projects();
+        let held_set: BTreeSet<ViewId> = projects
+            .into_iter()
+            .flat_map(Projects::terminals)
+            .map(|(_, terminal)| terminal.id().view())
+            .collect();
+        let ship_logs: BTreeSet<TerminalViewId> = projects
+            .into_iter()
+            .flat_map(Projects::terminals)
+            .filter(|(_, terminal)| terminal.is_ship_log())
+            .map(|(_, terminal)| terminal.id())
+            .collect();
+        let terminals: Vec<SweepTerminalInput> = self
+            .known
+            .iter()
+            .filter(|(terminal, _)| !ship_logs.contains(terminal))
+            .filter_map(|(&terminal, known)| {
+                let listed = self.listed.get(&known.key)?;
+                let Is::Running {
+                    root,
+                    front,
+                    doing,
+                    statuses,
+                    resumes,
+                    ..
+                } = &listed.is
+                else {
+                    return None;
+                };
+                let shell_doing = crate::answers::is_shell_doing(doing.as_ref());
+                let blocked_in_osc = statuses.children().iter().any(|child| {
+                    matches!(
+                        child.status.phase,
+                        lune_protocol::program_status::ProgramPhase::Blocked { .. }
+                    )
+                }) || matches!(
+                    statuses.root.as_ref().map(|root| &root.phase),
+                    Some(lune_protocol::program_status::ProgramPhase::Blocked { .. })
+                );
+                let sleep_candidate = held_set.contains(&terminal.view())
+                    && !self.sleep_store.contains(terminal.view())
+                    && !self.awaiting.closes(terminal)
+                    && !self.awaiting.makes(terminal)
+                    && !self.awaiting.sleeps(terminal);
+                Some(SweepTerminalInput {
+                    live: LiveTerminal {
+                        terminal,
+                        key: known.key,
+                        root_pid: root.get(),
+                        front_pid: front.as_ref().map(|f| f.pid.get()),
+                        has_osc_7577: resumes.is_some(),
+                    },
+                    shell_doing,
+                    blocked_in_osc,
+                    sleep_candidate,
+                })
+            })
+            .collect();
+        let projects_dir = claude::folder().map(|folder| folder.as_path().join("projects"));
+        SweepProbeInput {
+            terminals,
+            resume_config: self.resume_config.clone(),
+            probe_cache: self.resume_synth.probe_cache(),
+            idle_snapshot: self.idle_tracker.probe_snapshot(),
+            projects_dir,
+        }
+    }
+
+    fn finish_sweep(&mut self, outcome: SweepWorkerOutcome) {
+        match outcome {
+            SweepWorkerOutcome::MissingFacts => {
+                self.troubles
+                    .say("core did not answer sleep facts; skipping idle sleep sweep".to_owned());
+            }
+            SweepWorkerOutcome::Ready(snapshot) => {
+                self.apply_sweep_snapshot(*snapshot, Instant::now());
+            }
+        }
+    }
+
+    fn apply_sweep_snapshot(&mut self, snapshot: SweepProbeSnapshot, now: Instant) {
+        assert!(snapshot.facts.agents.len() <= crate::statuses::AGENTS_MAX);
+        let ship_logs: BTreeSet<TerminalViewId> = self
+            .store
+            .projects()
+            .into_iter()
+            .flat_map(Projects::terminals)
+            .filter(|(_, terminal)| terminal.is_ship_log())
+            .map(|(_, terminal)| terminal.id())
+            .collect();
+        let live_terminals: BTreeMap<TerminalViewId, (TerminalKey, bool)> = self
+            .known
+            .iter()
+            .filter(|(terminal, _)| !ship_logs.contains(terminal))
+            .filter_map(|(&terminal, known)| {
+                let listed = self.listed.get(&known.key)?;
+                let Is::Running { resumes, .. } = &listed.is else {
+                    return None;
+                };
+                Some((terminal, (known.key, resumes.is_some())))
+            })
+            .collect();
+        if !self.listed.is_empty() || !self.resume_synth.is_empty() {
+            self.resume_synth
+                .apply_probe(&live_terminals, snapshot.synthesized, now);
+            self.apply_probed_runs(&snapshot.terminals, now);
+        }
+        self.apply_probed_sleep(
+            &snapshot.facts,
+            &snapshot.terminals,
+            &snapshot.missed_lookups,
+            now,
+        );
+    }
+
+    fn apply_probed_runs(
+        &mut self,
+        probed: &BTreeMap<TerminalViewId, ProbedTerminal>,
+        now: Instant,
+    ) {
+        if self.listed.is_empty() {
+            return;
+        }
+        let Layouts {
+            store,
+            known,
+            listed,
+            shell,
+            resume_store,
+            resume_synth,
+            troubles,
+            ..
+        } = self;
+        let Some(projects) = store.projects() else {
             return;
         };
+        let held_terminals = held_terminals(projects);
+        let mut batch = Vec::new();
+        let mut batch_terminals = Vec::new();
+        let mut ran = Vec::new();
+        let mut elsewhere = Vec::new();
+        for (terminal, known) in known.iter_mut() {
+            let Some(probed_terminal) = probed.get(terminal) else {
+                continue;
+            };
+            if probed_terminal.key != known.key {
+                continue;
+            }
+            let Some(listed) = listed.get(&known.key) else {
+                continue;
+            };
+            let Some(&held) = held_terminals.get(&terminal.view()) else {
+                continue;
+            };
+            if held.is_ship_log() {
+                continue;
+            }
+            let chosen = match &listed.is {
+                Is::Running {
+                    resumes: Some(resumes),
+                    ..
+                } => Some((RecordSource::Osc7577, resumes.chosen())),
+                Is::Running { resumes: None, .. } | Is::Ended { .. } => resume_synth
+                    .get(*terminal)
+                    .map(|owned| (RecordSource::Synthesized, owned.as_record())),
+            };
+            if let Some(remade) = &mut known.remade
+                && let Some(Restored::Resuming { deadline }) = &remade.restored
+                && (chosen.is_some() || now >= *deadline)
+            {
+                remade.restored = None;
+            }
+            let still_resuming = matches!(
+                known
+                    .remade
+                    .as_ref()
+                    .and_then(|remade| remade.restored.as_ref()),
+                Some(Restored::Resuming { .. })
+            );
+            let was_working =
+                matches!(listed.is, Is::Running { .. }) && probed_terminal.was_working;
+            let view = terminal.view();
+            match chosen {
+                Some((source, record))
+                    if resume_store.matches_pending(view, source, record, was_working) => {}
+                Some((source, record)) => {
+                    match OwnedResumeRecord::try_for_current_user(record.clone()) {
+                        Some(owned) => {
+                            batch.push(BatchChange::Upsert {
+                                terminal: view,
+                                source,
+                                record: owned,
+                                was_working,
+                            });
+                            batch_terminals.push(*terminal);
+                        }
+                        None => troubles.say(format!(
+                            "terminal {terminal}'s resume record is not kept: resume record uid does not match current user"
+                        )),
+                    }
+                }
+                None if still_resuming => {}
+                None => {
+                    if resume_store.get(view).is_some() || resume_store.unkept().is_some() {
+                        batch.push(BatchChange::Remove(view));
+                        batch_terminals.push(*terminal);
+                    }
+                }
+            }
+            let restored = known
+                .remade
+                .as_ref()
+                .and_then(|remade| remade.restored.as_ref());
+            let TerminalSnapshot {
+                folder,
+                runs,
+                keeps_restored,
+            } = terminal_runs_snapshot(held, restored, Some(listed), shell);
+            if !keeps_restored && let Some(remade) = &mut known.remade {
+                remade.restored = None;
+            }
+            if folder != *held.folder() {
+                elsewhere.push(*terminal);
+            }
+            if folder != *held.folder() || runs != *held.runs() {
+                ran.push(Ran {
+                    terminal: *terminal,
+                    folder,
+                    runs,
+                });
+            }
+        }
+        if !batch.is_empty()
+            && let Err(why) = resume_store.apply_batch(batch)
+        {
+            for terminal in batch_terminals {
+                troubles.say(format!(
+                    "terminal {terminal}'s resume record is not kept: {why}"
+                ));
+            }
+        }
+        assert!(
+            ran.len() <= VIEWS_MAX,
+            "a read runs no more terminals than are held"
+        );
+        if ran.is_empty() {
+            return;
+        }
+        if let Err(why) = self.changed(Change::Ran(ran)) {
+            self.troubles
+                .say(format!("what the terminals run is not kept: {why}"));
+            return;
+        }
+        for terminal in elsewhere {
+            self.homes.mark(terminal);
+        }
+    }
+
+    fn apply_probed_sleep(
+        &mut self,
+        facts: &SleepFacts,
+        probed: &BTreeMap<TerminalViewId, ProbedTerminal>,
+        missed_lookups: &[(TerminalViewId, TerminalKey, sleep::SessionLookup)],
+        now: Instant,
+    ) {
         assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
-        let now = Instant::now();
-        let mut index = self.build_sweep_index(&facts.agents);
-        self.read_runs_with_index(&mut index, now);
-        self.check_sleep(&facts, &mut index, now);
+        assert!(self.known.len() <= VIEWS_MAX);
+        self.idle_tracker
+            .retain(|terminal| self.known.contains_key(&terminal));
+        for (terminal, key, lookup) in missed_lookups {
+            if self
+                .known
+                .get(terminal)
+                .is_some_and(|known| known.key == *key)
+            {
+                self.idle_tracker.missed(*terminal, lookup.clone(), now);
+            }
+        }
+        let Some(projects) = self.store.projects() else {
+            return;
+        };
+        let in_view = self.views_in_view(projects);
+        let held_terminals = held_terminals(projects);
+        let host_keys: BTreeSet<TerminalKey> = self
+            .clients
+            .values()
+            .filter_map(|client| client.runs_in)
+            .collect();
+        let mut observations = Vec::new();
+        for (&terminal, known) in &self.known {
+            assert!(!self.sleep_store.contains(terminal.view()));
+            if self.awaiting.closes(terminal)
+                || self.awaiting.makes(terminal)
+                || self.awaiting.sleeps(terminal)
+            {
+                continue;
+            }
+            let Some(probed_terminal) = probed.get(&terminal) else {
+                continue;
+            };
+            if probed_terminal.key != known.key {
+                continue;
+            }
+            let Some(probed_sleep) = &probed_terminal.sleep else {
+                continue;
+            };
+            let Some(&held) = held_terminals.get(&terminal.view()) else {
+                continue;
+            };
+            let Some(listed) = self.listed.get(&known.key) else {
+                continue;
+            };
+            let Is::Running {
+                viewers,
+                last_input_at,
+                ..
+            } = &listed.is
+            else {
+                continue;
+            };
+            let can_resume = self.resume_store.unkept().is_none()
+                && self.sleep_store.unkept().is_none()
+                && self
+                    .resume_store
+                    .get(terminal.view())
+                    .is_some_and(|stored| {
+                        matches!(
+                            decide_saved_resume(
+                                stored,
+                                &self.resume_config,
+                                &self.shell,
+                                held.folder()
+                            ),
+                            SavedChoice::Resume { .. }
+                        )
+                    });
+            let blocker = if host_keys.contains(&known.key) {
+                Some(sleep::SleepBlocker::HostTerminal)
+            } else if facts.flow_views.contains(&terminal.view()) {
+                Some(sleep::SleepBlocker::FlowOwned)
+            } else if facts.orchestrator_views.contains(&terminal.view()) {
+                Some(sleep::SleepBlocker::Orchestrator)
+            } else if !can_resume {
+                Some(sleep::SleepBlocker::NotResumable)
+            } else {
+                probed_sleep.probe_blocker
+            };
+            let viewed =
+                in_view.contains(&terminal.view()) || known.phone_hold().is_some() || *viewers > 0;
+            observations.push(sleep::Observation {
+                terminal,
+                key: known.key,
+                harness: probed_sleep.harness,
+                agent_pid: probed_sleep.agent_pid,
+                status: probed_sleep.status.clone(),
+                blocker,
+                has_saved_session: probed_sleep.has_saved_session,
+                in_view: viewed,
+                last_input_at: *last_input_at,
+            });
+        }
+        assert!(observations.len() <= VIEWS_MAX);
+        let due: Vec<(TerminalViewId, Harness, crate::process::AgentPid)> = self
+            .idle_tracker
+            .check(&self.sleep_config, &observations, now)
+            .into_iter()
+            .map(|obs| (obs.terminal, obs.harness, obs.agent_pid))
+            .collect();
+        for (terminal, harness, agent_pid) in due {
+            let topic = facts.topics.get(&agent_pid).cloned();
+            if let Err(why) = self.put_to_sleep(terminal, harness, topic) {
+                self.troubles
+                    .say(format!("terminal {terminal} did not sleep: {why}"));
+            }
+        }
     }
 
     fn build_sweep_index<'a>(&self, agents: &'a [crate::agent::Agent]) -> SweepIndex<'a> {
@@ -8094,6 +8577,15 @@ impl Layouts {
     fn build_sweep_index_with_parent<'a>(
         &self,
         agents: &'a [crate::agent::Agent],
+        parent_lookup: impl FnMut(u32) -> Option<u32>,
+    ) -> SweepIndex<'a> {
+        self.build_sweep_index_scoped(agents, None, parent_lookup)
+    }
+
+    fn build_sweep_index_scoped<'a>(
+        &self,
+        agents: &'a [crate::agent::Agent],
+        only: Option<&BTreeSet<TerminalViewId>>,
         parent_lookup: impl FnMut(u32) -> Option<u32>,
     ) -> SweepIndex<'a> {
         let ship_logs: BTreeSet<TerminalViewId> = self
@@ -8107,7 +8599,9 @@ impl Layouts {
         let live_terminals: Vec<LiveTerminal> = self
             .known
             .iter()
-            .filter(|(terminal, _)| !ship_logs.contains(terminal))
+            .filter(|(terminal, _)| {
+                !ship_logs.contains(terminal) && only.is_none_or(|set| set.contains(terminal))
+            })
             .filter_map(|(&terminal, known)| {
                 let listed = self.listed.get(&known.key)?;
                 let Is::Running {
@@ -8136,6 +8630,18 @@ impl Layouts {
         self.read_runs_with_agents(&agents);
     }
 
+    fn read_runs_for(&mut self, only: &[TerminalViewId]) {
+        if only.is_empty() {
+            return;
+        }
+        let agents = core::ask(&self.core, Core::AllAgents).unwrap_or_default();
+        let only_set: BTreeSet<TerminalViewId> = only.iter().copied().collect();
+        let now = Instant::now();
+        let mut index =
+            self.build_sweep_index_scoped(&agents, Some(&only_set), crate::process::parent);
+        self.read_runs_with_index_scoped(&mut index, Some(&only_set), now);
+    }
+
     fn read_runs_with_agents(&mut self, agents: &[crate::agent::Agent]) {
         let now = Instant::now();
         let mut index = self.build_sweep_index(agents);
@@ -8143,10 +8649,24 @@ impl Layouts {
     }
 
     fn read_runs_with_index(&mut self, index: &mut SweepIndex<'_>, now: Instant) {
+        self.read_runs_with_index_scoped(index, None, now);
+    }
+
+    fn read_runs_with_index_scoped(
+        &mut self,
+        index: &mut SweepIndex<'_>,
+        only: Option<&BTreeSet<TerminalViewId>>,
+        now: Instant,
+    ) {
         if self.listed.is_empty() && self.resume_synth.is_empty() {
             return;
         }
-        self.resume_synth.refresh(index, &self.resume_config, now);
+        if only.is_some() {
+            self.resume_synth
+                .refresh_scoped(index, &self.resume_config, now);
+        } else {
+            self.resume_synth.refresh(index, &self.resume_config, now);
+        }
         if self.listed.is_empty() {
             return;
         }
@@ -8164,9 +8684,14 @@ impl Layouts {
             return;
         };
         let held_terminals = held_terminals(projects);
+        let mut batch = Vec::new();
+        let mut batch_terminals = Vec::new();
         let mut ran = Vec::new();
         let mut elsewhere = Vec::new();
         for (terminal, known) in known.iter_mut() {
+            if only.is_some_and(|set| !set.contains(terminal)) {
+                continue;
+            }
             let Some(listed) = listed.get(&known.key) else {
                 continue;
             };
@@ -8201,27 +8726,32 @@ impl Layouts {
             let (terminal_agents, parent_cache) = index.agents_and_parent_cache(*terminal);
             let was_working = terminal_is_working_agent(listed, terminal_agents, parent_cache);
             let view = terminal.view();
-            let store_result = match chosen {
+            match chosen {
                 Some((source, record))
-                    if resume_store.matches_pending(view, source, record, was_working) =>
-                {
-                    Ok(())
-                }
+                    if resume_store.matches_pending(view, source, record, was_working) => {}
                 Some((source, record)) => {
                     match OwnedResumeRecord::try_for_current_user(record.clone()) {
                         Some(owned) => {
-                            resume_store.upsert_working(view, source, owned, was_working)
+                            batch.push(BatchChange::Upsert {
+                                terminal: view,
+                                source,
+                                record: owned,
+                                was_working,
+                            });
+                            batch_terminals.push(*terminal);
                         }
-                        None => Err("resume record uid does not match current user".to_owned()),
+                        None => troubles.say(format!(
+                            "terminal {terminal}'s resume record is not kept: resume record uid does not match current user"
+                        )),
                     }
                 }
-                None if still_resuming => Ok(()),
-                None => resume_store.remove(view),
-            };
-            if let Err(why) = store_result {
-                troubles.say(format!(
-                    "terminal {terminal}'s resume record is not kept: {why}"
-                ));
+                None if still_resuming => {}
+                None => {
+                    if resume_store.get(view).is_some() || resume_store.unkept().is_some() {
+                        batch.push(BatchChange::Remove(view));
+                        batch_terminals.push(*terminal);
+                    }
+                }
             }
             let restored = known
                 .remade
@@ -8244,6 +8774,15 @@ impl Layouts {
                     folder,
                     runs,
                 });
+            }
+        }
+        if !batch.is_empty()
+            && let Err(why) = resume_store.apply_batch(batch)
+        {
+            for terminal in batch_terminals {
+                troubles.say(format!(
+                    "terminal {terminal}'s resume record is not kept: {why}"
+                ));
             }
         }
         assert!(
@@ -8276,30 +8815,6 @@ impl Layouts {
             log::say(&format!("sleep config: {warning}"));
         }
         response
-    }
-
-    fn check_sleep(&mut self, facts: &SleepFacts, index: &mut SweepIndex<'_>, now: Instant) {
-        assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
-        let projects_dir = claude::folder().map(|folder| folder.as_path().join("projects"));
-        let mut sessions = ClaudeSessions::new(
-            projects_dir.as_deref(),
-            Rescans::AfterCooldown,
-            transcripts::claude_project_dirs,
-        );
-        let observations = self.sleep_observations(facts, index, &mut sessions, now);
-        let due: Vec<(TerminalViewId, Harness, crate::process::AgentPid)> = self
-            .idle_tracker
-            .check(&self.sleep_config, &observations, now)
-            .into_iter()
-            .map(|obs| (obs.terminal, obs.harness, obs.agent_pid))
-            .collect();
-        for (terminal, harness, agent_pid) in due {
-            let topic = facts.topics.get(&agent_pid).cloned();
-            if let Err(why) = self.put_to_sleep(terminal, harness, topic) {
-                self.troubles
-                    .say(format!("terminal {terminal} did not sleep: {why}"));
-            }
-        }
     }
 
     fn sleep_observations<Scan: FnMut(&Path) -> Vec<std::path::PathBuf>>(
@@ -9554,6 +10069,197 @@ impl<'a, Scan: FnMut(&Path) -> Vec<std::path::PathBuf>> ClaudeSessions<'a, Scan>
                 .is_some_and(|transcript| transcript.path().is_file()),
             Harness::Antigravity | Harness::Codex => agent.session_id.is_some(),
         }
+    }
+
+    fn probe_saved(
+        &mut self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        agent: &crate::agent::Agent,
+        idle_snapshot: &IdleProbeSnapshot,
+        now: Instant,
+    ) -> (bool, Option<sleep::SessionLookup>) {
+        match agent.harness {
+            Harness::ClaudeCode => {
+                let Some(folder) = self.folder else {
+                    return (false, None);
+                };
+                let Some(session_id) = agent
+                    .session_id
+                    .as_ref()
+                    .and_then(|session| SessionId::parse(session.as_str()))
+                else {
+                    return (false, None);
+                };
+                if transcripts::find_in_expected_dir(folder, &agent.cwd, &session_id).is_some() {
+                    return (true, None);
+                }
+                let read = self.read.get_or_insert_with(|| ClaudeProjects {
+                    modified_at: std::fs::metadata(folder)
+                        .and_then(|meta| meta.modified())
+                        .ok(),
+                    dirs: None,
+                });
+                let lookup = sleep::SessionLookup {
+                    key,
+                    agent_pid: agent.pid,
+                    session_id,
+                    projects_modified_at: read.modified_at,
+                };
+                if self.rescans == Rescans::AfterCooldown
+                    && idle_snapshot.missed_lately(terminal, &lookup, now)
+                {
+                    return (false, None);
+                }
+                let dirs = read.dirs.get_or_insert_with(|| (self.scan)(folder));
+                let found = transcripts::find_in(dirs, &lookup.session_id).is_some();
+                if found {
+                    (true, None)
+                } else {
+                    (false, Some(lookup))
+                }
+            }
+            Harness::Pi => (
+                agent
+                    .transcript
+                    .as_ref()
+                    .is_some_and(|transcript| transcript.path().is_file()),
+                None,
+            ),
+            Harness::Antigravity | Harness::Codex => (agent.session_id.is_some(), None),
+        }
+    }
+}
+
+fn run_sweep_probes(
+    input: SweepProbeInput,
+    facts: SleepFacts,
+    now: Instant,
+    parent_lookup: impl FnMut(u32) -> Option<u32>,
+    scan: impl FnMut(&Path) -> Vec<std::path::PathBuf>,
+) -> SweepProbeSnapshot {
+    assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
+    let live_terminals: Vec<LiveTerminal> = input.terminals.iter().map(|item| item.live).collect();
+    let mut index = SweepIndex::build(live_terminals, &facts.agents, parent_lookup);
+    let synthesized = probe_synthesized(&index, &input.resume_config, input.probe_cache);
+    let mut sessions =
+        ClaudeSessions::new(input.projects_dir.as_deref(), Rescans::AfterCooldown, scan);
+    let mut missed_lookups = Vec::new();
+    let mut terminals = BTreeMap::new();
+    for item in &input.terminals {
+        let (candidates, parent_cache) = index.agents_and_parent_cache(item.live.terminal);
+        let was_working = !item.shell_doing
+            && !item.blocked_in_osc
+            && !candidates.is_empty()
+            && !candidates
+                .iter()
+                .any(|agent| matches!(agent.status.status(), Some(ActiveStatus::Blocked { .. })))
+            && candidates.iter().any(|agent| {
+                agent.is_working()
+                    && agent_owns_foreground(
+                        agent.pid.get(),
+                        item.live.root_pid,
+                        item.live.front_pid,
+                        parent_cache,
+                    )
+            });
+        let sleep = if item.sleep_candidate {
+            primary_agent_among(
+                item.live.root_pid,
+                item.live.front_pid,
+                candidates,
+                parent_cache,
+            )
+            .map(|agent| {
+                let in_foreground = is_agent_in_foreground(
+                    agent.pid.get(),
+                    item.live.root_pid,
+                    item.live.front_pid,
+                    parent_cache,
+                );
+                let sibling_active = candidates.iter().copied().any(|other| {
+                    other.pid != agent.pid
+                        && (!matches!(
+                            other.status.status(),
+                            Some(
+                                ActiveStatus::Done { .. }
+                                    | ActiveStatus::Idle
+                                    | ActiveStatus::Stopped
+                            )
+                        ) || other
+                            .status
+                            .subagents()
+                            .iter()
+                            .any(sleep::is_subagent_active))
+                });
+                let subagents_active = agent
+                    .status
+                    .subagents()
+                    .iter()
+                    .any(sleep::is_subagent_active);
+                let probe_blocker = if !in_foreground {
+                    Some(sleep::SleepBlocker::NotForeground)
+                } else if sibling_active {
+                    Some(sleep::SleepBlocker::SiblingAgentActive)
+                } else if subagents_active {
+                    Some(sleep::SleepBlocker::SubagentsActive)
+                } else {
+                    None
+                };
+                let status = agent.status.status().cloned();
+                let cached_saved = input.idle_snapshot.has_saved_session(
+                    item.live.terminal,
+                    item.live.key,
+                    agent.pid,
+                );
+                let saw_working =
+                    input
+                        .idle_snapshot
+                        .saw_working(item.live.terminal, item.live.key, agent.pid);
+                let has_saved_session = if cached_saved {
+                    true
+                } else if matches!(status, Some(ActiveStatus::Idle | ActiveStatus::Stopped))
+                    && !saw_working
+                {
+                    let (found, missed) = sessions.probe_saved(
+                        item.live.terminal,
+                        item.live.key,
+                        agent,
+                        &input.idle_snapshot,
+                        now,
+                    );
+                    if let Some(lookup) = missed {
+                        missed_lookups.push((item.live.terminal, item.live.key, lookup));
+                    }
+                    found
+                } else {
+                    false
+                };
+                ProbedSleep {
+                    agent_pid: agent.pid,
+                    harness: agent.harness,
+                    status,
+                    probe_blocker,
+                    has_saved_session,
+                }
+            })
+        } else {
+            None
+        };
+        terminals.insert(
+            item.live.terminal,
+            ProbedTerminal {
+                key: item.live.key,
+                was_working,
+                sleep,
+            },
+        );
+    }
+    SweepProbeSnapshot {
+        facts,
+        synthesized,
+        terminals,
+        missed_lookups,
     }
 }
 
@@ -11733,6 +12439,7 @@ mod tests {
             pending_continues: BTreeMap::new(),
             agent_restart_wave: None,
             continue_workers: Arc::new(AtomicUsize::new(0)),
+            sweep_in_flight: Arc::new(AtomicBool::new(false)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
             ship_logs_wanted: BTreeSet::new(),
             closing_asks: BTreeMap::new(),
@@ -16489,5 +17196,291 @@ mod tests {
             since,
         });
         assert!(flows_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn read_runs_with_index_batches_32_changed_terminals_out_of_256_and_preserves_unkept() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, terminals, _told) =
+            kept_layouts_with_terminals(scratch.path(), 32, &home);
+        let resume_file = scratch.path().join("resume").join("records.json");
+        let (mut resume_store, warning) = ResumeStore::open_at(resume_file.clone());
+        assert_eq!(warning, None);
+
+        let uid = rustix::process::getuid().as_raw();
+        let mut seed_batch = Vec::with_capacity(256);
+        for (idx, &(terminal, key)) in terminals.iter().enumerate() {
+            let pid = u32::try_from(1000 + idx).unwrap();
+            let sid = format!("00000000-0000-0000-0000-{idx:012}");
+            let record = OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+                lune_protocol::program_resume::ProcessPid::new(pid).unwrap(),
+                lune_protocol::program_resume::ProcStart::parse("1".to_owned()).unwrap(),
+                uid,
+                lune_protocol::program_resume::ProcessName::from_os("claude"),
+                None,
+                None,
+                lune_protocol::program_resume::ProcessPlacement::ShellHosted,
+                ResumeArgv::parse(vec!["claude".to_owned(), "--resume".to_owned(), sid]).unwrap(),
+                Some(ResumeCwdSource::Explicit(
+                    lune_protocol::program_resume::ResumeCwd::parse(work_dir.to_str().unwrap())
+                        .unwrap(),
+                )),
+                ReportedAt::from_parts(1_800_000_000 + u64::try_from(idx).unwrap(), 0).unwrap(),
+            ))
+            .unwrap();
+            seed_batch.push(BatchChange::Upsert {
+                terminal: terminal.view(),
+                source: RecordSource::Osc7577,
+                record,
+                was_working: false,
+            });
+            let next_sid = format!("11111111-1111-1111-1111-{idx:012}");
+            layouts.listed.insert(
+                key,
+                running_with_pids(
+                    pid,
+                    pid,
+                    &["claude"],
+                    work_dir.to_str().unwrap(),
+                    Some(osc_resumes(pid, work_dir.to_str().unwrap(), &next_sid)),
+                ),
+            );
+        }
+        for idx in 32u64..256u64 {
+            let raw_id = 10_000 + idx;
+            let sid = format!("22222222-2222-2222-2222-{idx:012}");
+            let record = OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+                lune_protocol::program_resume::ProcessPid::new(5000).unwrap(),
+                lune_protocol::program_resume::ProcStart::parse("1".to_owned()).unwrap(),
+                uid,
+                lune_protocol::program_resume::ProcessName::from_os("claude"),
+                None,
+                None,
+                lune_protocol::program_resume::ProcessPlacement::ShellHosted,
+                ResumeArgv::parse(vec!["claude".to_owned(), "--resume".to_owned(), sid]).unwrap(),
+                Some(ResumeCwdSource::Explicit(
+                    lune_protocol::program_resume::ResumeCwd::parse(work_dir.to_str().unwrap())
+                        .unwrap(),
+                )),
+                ReportedAt::from_parts(1_800_000_000 + idx, 0).unwrap(),
+            ))
+            .unwrap();
+            seed_batch.push(BatchChange::Upsert {
+                terminal: ViewId::of(raw_id).unwrap(),
+                source: RecordSource::Osc7577,
+                record,
+                was_working: false,
+            });
+        }
+        resume_store.apply_batch(seed_batch).unwrap();
+        assert_eq!(resume_store.all().unwrap().len(), 256);
+        layouts.resume_store = resume_store;
+
+        let now = Instant::now();
+        let mut index = layouts.build_sweep_index_with_parent(&[], |_| None);
+        layouts.read_runs_with_index(&mut index, now);
+
+        let (reloaded, warning) = ResumeStore::open_at(resume_file.clone());
+        assert_eq!(warning, None);
+        assert_eq!(reloaded.all().unwrap().len(), 256);
+        for (idx, &(terminal, _)) in terminals.iter().enumerate() {
+            let expected_sid = format!("11111111-1111-1111-1111-{idx:012}");
+            let stored = reloaded.get(terminal.view()).unwrap();
+            assert_eq!(
+                stored.record.as_record().argv().words(),
+                ["claude", "--resume", expected_sid.as_str()]
+            );
+        }
+
+        let external = br#"{"version":1,"records":{}}"#;
+        fs::write(&resume_file, external).unwrap();
+        layouts.read_runs_with_index(&mut index, now);
+        assert_eq!(layouts.resume_store.unkept(), None);
+
+        let (t0, k0) = terminals[0];
+        layouts.listed.insert(
+            k0,
+            running_with_pids(
+                1000,
+                1000,
+                &["claude"],
+                work_dir.to_str().unwrap(),
+                Some(osc_resumes(
+                    1000,
+                    work_dir.to_str().unwrap(),
+                    "33333333-3333-3333-3333-000000000000",
+                )),
+            ),
+        );
+        layouts.read_runs_with_index(&mut index, now);
+        assert!(layouts.resume_store.unkept().is_some());
+        assert_eq!(fs::read(&resume_file).unwrap(), external);
+        assert!(layouts.resume_store.get(t0.view()).is_none());
+    }
+
+    #[test]
+    fn stale_sweep_snapshot_is_rejected_after_terminal_closes_or_rekeys() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        let moved_dir = scratch.path().join("moved");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&moved_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, terminals, _told) = kept_layouts_with_terminals(scratch.path(), 2, &home);
+
+        let (t1, k1) = terminals[0];
+        let (t2, k2) = terminals[1];
+        let sid1 = "11111111-1111-1111-1111-111111111111";
+        let sid2 = "22222222-2222-2222-2222-222222222222";
+
+        layouts.listed.insert(
+            k1,
+            running_with_pids(
+                1000,
+                1001,
+                &["claude"],
+                moved_dir.to_str().unwrap(),
+                Some(osc_resumes(1001, work_dir.to_str().unwrap(), sid1)),
+            ),
+        );
+        layouts.listed.insert(
+            k2,
+            running_with_pids(
+                2000,
+                2001,
+                &["claude"],
+                moved_dir.to_str().unwrap(),
+                Some(osc_resumes(2001, work_dir.to_str().unwrap(), sid2)),
+            ),
+        );
+
+        let facts = SleepFacts {
+            agents: vec![
+                test_agent(
+                    1001,
+                    Harness::Codex,
+                    sid1,
+                    work_dir.to_str().unwrap(),
+                    ActiveStatus::Done { message: None },
+                    None,
+                ),
+                test_agent(
+                    2001,
+                    Harness::Codex,
+                    sid2,
+                    work_dir.to_str().unwrap(),
+                    ActiveStatus::Done { message: None },
+                    None,
+                ),
+            ],
+            topics: BTreeMap::new(),
+            flow_views: BTreeSet::new(),
+            orchestrator_views: BTreeSet::new(),
+        };
+        let parents = HashMap::from([
+            (1001, Some(1000)),
+            (1000, Some(1)),
+            (2001, Some(2000)),
+            (2000, Some(1)),
+        ]);
+
+        let now = Instant::now();
+        let input = layouts.build_sweep_probe_input();
+        let snapshot = run_sweep_probes(
+            input,
+            facts,
+            now,
+            |pid| parents.get(&pid).copied().flatten(),
+            |_| Vec::new(),
+        );
+
+        layouts.known.remove(&t1);
+        layouts.listed.remove(&k1);
+
+        let k2_new = TerminalKey {
+            id: 99.try_into().unwrap(),
+            made: OwnMade::from_nanos(99),
+        };
+        layouts.known.get_mut(&t2).unwrap().key = k2_new;
+        layouts.listed.remove(&k2);
+        layouts.listed.insert(
+            k2_new,
+            running_with_pids(2000, 2000, &["bash"], work_dir.to_str().unwrap(), None),
+        );
+
+        layouts.apply_sweep_snapshot(snapshot, now);
+
+        assert!(layouts.resume_store.get(t1.view()).is_none());
+        assert!(layouts.resume_store.get(t2.view()).is_none());
+        assert!(!layouts.sleep_store.contains(t1.view()));
+        assert!(!layouts.sleep_store.contains(t2.view()));
+        let projects = layouts.kept().unwrap();
+        let (_, held2) = projects.holding_terminal(t2.view()).unwrap();
+        assert_eq!(held2.folder().as_str(), work_dir.to_str().unwrap());
+    }
+
+    #[test]
+    fn periodic_sweep_skips_when_worker_is_already_in_flight() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, _terminals, told) = kept_layouts_with_terminals(scratch.path(), 1, &home);
+        while told.try_recv().is_ok() {}
+
+        layouts.sweep_in_flight.store(true, Ordering::Release);
+        layouts.sweep_runs_and_sleep();
+        assert!(told.try_recv().is_err());
+        assert!(layouts.sweep_in_flight.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn read_runs_for_scopes_synchronous_lookup_to_closing_terminals() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, terminals, _told) = kept_layouts_with_terminals(scratch.path(), 2, &home);
+        let (t1, k1) = terminals[0];
+        let (t2, k2) = terminals[1];
+        layouts.listed.insert(
+            k1,
+            running_with_pids(
+                1000,
+                1001,
+                &["claude"],
+                work_dir.to_str().unwrap(),
+                Some(osc_resumes(
+                    1001,
+                    work_dir.to_str().unwrap(),
+                    "11111111-1111-1111-1111-111111111111",
+                )),
+            ),
+        );
+        layouts.listed.insert(
+            k2,
+            running_with_pids(
+                2000,
+                2001,
+                &["claude"],
+                work_dir.to_str().unwrap(),
+                Some(osc_resumes(
+                    2001,
+                    work_dir.to_str().unwrap(),
+                    "22222222-2222-2222-2222-222222222222",
+                )),
+            ),
+        );
+
+        let only = BTreeSet::from([t1]);
+        let now = Instant::now();
+        let mut index = layouts.build_sweep_index_scoped(&[], Some(&only), |_| None);
+        layouts.read_runs_with_index_scoped(&mut index, Some(&only), now);
+
+        assert!(layouts.resume_store.get(t1.view()).is_some());
+        assert!(layouts.resume_store.get(t2.view()).is_none());
     }
 }

@@ -125,11 +125,13 @@ pub struct SessionLookup {
     pub projects_modified_at: Option<SystemTime>,
 }
 
+#[derive(Clone)]
 struct MissedLookup {
     lookup: SessionLookup,
     missed_at: Instant,
 }
 
+#[derive(Clone)]
 struct Tracked {
     key: TerminalKey,
     agent_pid: AgentPid,
@@ -139,6 +141,46 @@ struct Tracked {
     eligible_since: Option<Instant>,
 }
 
+#[derive(Clone, Default)]
+pub struct IdleProbeSnapshot {
+    tracked: BTreeMap<TerminalViewId, Tracked>,
+    missed_lookups: BTreeMap<TerminalViewId, MissedLookup>,
+}
+
+impl IdleProbeSnapshot {
+    #[must_use]
+    pub fn missed_lately(
+        &self,
+        terminal: TerminalViewId,
+        lookup: &SessionLookup,
+        now: Instant,
+    ) -> bool {
+        self.missed_lookups.get(&terminal).is_some_and(|missed| {
+            missed.lookup == *lookup
+                && now.saturating_duration_since(missed.missed_at) < NEGATIVE_SESSION_COOLDOWN
+        })
+    }
+
+    #[must_use]
+    pub fn saw_working(&self, terminal: TerminalViewId, key: TerminalKey, pid: AgentPid) -> bool {
+        self.tracked
+            .get(&terminal)
+            .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saw_working)
+    }
+
+    #[must_use]
+    pub fn has_saved_session(
+        &self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        pid: AgentPid,
+    ) -> bool {
+        self.tracked
+            .get(&terminal)
+            .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saved_session)
+    }
+}
+
 #[derive(Default)]
 pub struct IdleTracker {
     tracked: BTreeMap<TerminalViewId, Tracked>,
@@ -146,6 +188,14 @@ pub struct IdleTracker {
 }
 
 impl IdleTracker {
+    #[must_use]
+    pub fn probe_snapshot(&self) -> IdleProbeSnapshot {
+        IdleProbeSnapshot {
+            tracked: self.tracked.clone(),
+            missed_lookups: self.missed_lookups.clone(),
+        }
+    }
+
     pub fn remove(&mut self, terminal: TerminalViewId) {
         self.tracked.remove(&terminal);
         self.missed_lookups.remove(&terminal);

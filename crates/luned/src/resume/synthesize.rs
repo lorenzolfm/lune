@@ -138,6 +138,7 @@ impl<'a> SweepIndex<'a> {
     }
 }
 
+#[derive(Clone)]
 struct CachedRecord {
     meta: ProcessMeta,
     root_pid: u32,
@@ -173,8 +174,60 @@ impl CachedRecord {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RecordCache(HashMap<AgentPid, CachedRecord>);
+
+#[derive(Clone, Default)]
+pub struct ProbeCache(RecordCache);
+
+pub struct SynthesizedProbe {
+    records: BTreeMap<TerminalViewId, (TerminalKey, OwnedResumeRecord)>,
+    cache: ProbeCache,
+}
+
+#[must_use]
+pub fn probe_synthesized(
+    index: &SweepIndex<'_>,
+    config: &ConfigState,
+    mut cache: ProbeCache,
+) -> SynthesizedProbe {
+    let terminals = index.live_terminals();
+    assert!(terminals.len() <= VIEWS_MAX);
+    let mut live_pids = Vec::new();
+    let mut records = BTreeMap::new();
+    for item in terminals {
+        if item.has_osc_7577 {
+            continue;
+        }
+        let Some(agent) = select_synthesized_agent(index, item) else {
+            continue;
+        };
+        let Some(record) = cache.0.record_of(agent, item.root_pid, config) else {
+            continue;
+        };
+        live_pids.push(agent.pid);
+        records.insert(item.terminal, (item.key, record.clone()));
+    }
+    cache.0.0.retain(|pid, _| live_pids.contains(pid));
+    assert!(records.len() <= VIEWS_MAX);
+    SynthesizedProbe { records, cache }
+}
+
+fn select_synthesized_agent<'a>(index: &SweepIndex<'a>, item: &LiveTerminal) -> Option<&'a Agent> {
+    index
+        .agents_for(item.terminal)
+        .iter()
+        .copied()
+        .filter(|agent| synthesized_builtin(agent.harness).is_some() && agent.session_id.is_some())
+        .min_by_key(|agent| {
+            let is_front = item.front_pid == Some(agent.pid.get());
+            let is_sdk = agent
+                .entrypoint
+                .as_ref()
+                .is_some_and(|e| e.as_str().to_ascii_lowercase().starts_with("sdk-"));
+            (!is_front, is_sdk, agent.pid.get())
+        })
+}
 
 impl RecordCache {
     fn record_of(
@@ -293,21 +346,7 @@ impl Synthesizer {
                 self.active.remove(&item.terminal);
                 continue;
             }
-            let Some(&agent) = index
-                .agents_for(item.terminal)
-                .iter()
-                .filter(|agent| {
-                    synthesized_builtin(agent.harness).is_some() && agent.session_id.is_some()
-                })
-                .min_by_key(|agent| {
-                    let is_front = item.front_pid == Some(agent.pid.get());
-                    let is_sdk = agent
-                        .entrypoint
-                        .as_ref()
-                        .is_some_and(|e| e.as_str().to_ascii_lowercase().starts_with("sdk-"));
-                    (!is_front, is_sdk, agent.pid.get())
-                })
-            else {
+            let Some(agent) = select_synthesized_agent(index, item) else {
                 continue;
             };
             let Some(record) = self.cache.record_of(agent, item.root_pid, config) else {
@@ -357,6 +396,126 @@ impl Synthesizer {
         });
 
         self.cache.0.retain(|pid, _| live_pids.contains(pid));
+        assert!(self.active.len() <= VIEWS_MAX);
+    }
+
+    pub fn refresh_scoped(&mut self, index: &SweepIndex<'_>, config: &ConfigState, now: Instant) {
+        let terminals = index.live_terminals();
+        assert!(terminals.len() <= VIEWS_MAX);
+        let mut refreshed = BTreeSet::new();
+
+        for item in terminals {
+            if item.has_osc_7577 {
+                self.active.remove(&item.terminal);
+                continue;
+            }
+            let Some(agent) = select_synthesized_agent(index, item) else {
+                continue;
+            };
+            let Some(record) = self.cache.record_of(agent, item.root_pid, config) else {
+                continue;
+            };
+            refreshed.insert(item.terminal);
+            match self.active.get_mut(&item.terminal) {
+                Some(entry) if entry.record == *record => {
+                    entry.phase = ActivePhase::Live;
+                }
+                _ => {
+                    self.active.insert(
+                        item.terminal,
+                        ActiveSynthesized {
+                            record: record.clone(),
+                            phase: ActivePhase::Live,
+                        },
+                    );
+                }
+            }
+        }
+
+        let scoped_terminals: BTreeMap<TerminalViewId, bool> = terminals
+            .iter()
+            .map(|item| (item.terminal, item.has_osc_7577))
+            .collect();
+        self.active.retain(|terminal, entry| {
+            let Some(&has_osc) = scoped_terminals.get(terminal) else {
+                return true;
+            };
+            if has_osc {
+                return false;
+            }
+            if refreshed.contains(terminal) {
+                return true;
+            }
+            match entry.phase {
+                ActivePhase::Live => {
+                    entry.phase = ActivePhase::Grace { exited_at: now };
+                    true
+                }
+                ActivePhase::Grace { exited_at } => {
+                    now.saturating_duration_since(exited_at) < EXIT_GRACE
+                }
+            }
+        });
+        assert!(self.active.len() <= VIEWS_MAX);
+    }
+
+    #[must_use]
+    pub fn probe_cache(&self) -> ProbeCache {
+        ProbeCache(self.cache.clone())
+    }
+
+    pub fn apply_probe(
+        &mut self,
+        live_terminals: &BTreeMap<TerminalViewId, (TerminalKey, bool)>,
+        probe: SynthesizedProbe,
+        now: Instant,
+    ) {
+        assert!(live_terminals.len() <= VIEWS_MAX);
+        self.cache.0 = probe.cache.0.0;
+        let mut refreshed = BTreeSet::new();
+        for (terminal, (probed_key, record)) in probe.records {
+            let Some(&(current_key, has_osc)) = live_terminals.get(&terminal) else {
+                continue;
+            };
+            if current_key != probed_key || has_osc {
+                continue;
+            }
+            refreshed.insert(terminal);
+            match self.active.get_mut(&terminal) {
+                Some(entry) if entry.record == record => {
+                    entry.phase = ActivePhase::Live;
+                }
+                _ => {
+                    self.active.insert(
+                        terminal,
+                        ActiveSynthesized {
+                            record,
+                            phase: ActivePhase::Live,
+                        },
+                    );
+                }
+            }
+        }
+        self.active.retain(|terminal, entry| {
+            let Some(&(_, has_osc)) = live_terminals.get(terminal) else {
+                return false;
+            };
+            if has_osc {
+                return false;
+            }
+            if refreshed.contains(terminal) {
+                return true;
+            }
+            match entry.phase {
+                ActivePhase::Live => {
+                    entry.phase = ActivePhase::Grace { exited_at: now };
+                    true
+                }
+                ActivePhase::Grace { exited_at } => {
+                    now.saturating_duration_since(exited_at) < EXIT_GRACE
+                }
+            }
+        });
         assert!(self.active.len() <= VIEWS_MAX);
     }
 

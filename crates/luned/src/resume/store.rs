@@ -454,6 +454,81 @@ impl ResumeStore {
         self.persist(next).map_err(PrivateFileError::into_string)
     }
 
+    pub fn apply_batch(&mut self, changes: Vec<BatchChange>) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let next = match &mut self.state {
+            StoreState::Unkept(why) => return Err(why.clone()),
+            #[cfg(test)]
+            StoreState::Memory(records) => {
+                for change in changes {
+                    match change {
+                        BatchChange::Upsert {
+                            terminal,
+                            source,
+                            record,
+                            was_working,
+                        } => {
+                            if is_same_pending(
+                                records.get(&terminal),
+                                source,
+                                record.as_record(),
+                                was_working,
+                            ) {
+                                continue;
+                            }
+                            insert_bounded(records, terminal, source, record, was_working);
+                        }
+                        BatchChange::Remove(terminal) => {
+                            records.remove(&terminal);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            StoreState::Kept { records, .. } => {
+                let mut next: Option<BTreeMap<ViewId, StoredResume>> = None;
+                for change in changes {
+                    match change {
+                        BatchChange::Upsert {
+                            terminal,
+                            source,
+                            record,
+                            was_working,
+                        } => {
+                            let current = next.as_ref().unwrap_or(records);
+                            if is_same_pending(
+                                current.get(&terminal),
+                                source,
+                                record.as_record(),
+                                was_working,
+                            ) {
+                                continue;
+                            }
+                            let target = next.get_or_insert_with(|| records.clone());
+                            insert_bounded(target, terminal, source, record, was_working);
+                        }
+                        BatchChange::Remove(terminal) => {
+                            let current = next.as_ref().unwrap_or(records);
+                            if !current.contains_key(&terminal) {
+                                continue;
+                            }
+                            let target = next.get_or_insert_with(|| records.clone());
+                            let removed = target.remove(&terminal);
+                            assert!(removed.is_some());
+                        }
+                    }
+                }
+                let Some(next) = next else {
+                    return Ok(());
+                };
+                next
+            }
+        };
+        self.persist(next).map_err(PrivateFileError::into_string)
+    }
+
     pub fn retain_views(&mut self, live: &BTreeSet<ViewId>) -> Result<usize, String> {
         let (next, removed) = match &mut self.state {
             StoreState::Unkept(why) => return Err(why.clone()),
@@ -476,6 +551,16 @@ impl ResumeStore {
         self.persist(next).map_err(PrivateFileError::into_string)?;
         Ok(removed)
     }
+}
+
+pub enum BatchChange {
+    Upsert {
+        terminal: ViewId,
+        source: RecordSource,
+        record: OwnedResumeRecord,
+        was_working: bool,
+    },
+    Remove(ViewId),
 }
 
 fn is_same_pending(
@@ -961,5 +1046,85 @@ mod tests {
         let (loaded, warning) = ResumeStore::open_at(file);
         assert!(loaded.all().unwrap().is_empty());
         assert!(warning.unwrap().contains("discarded 3"));
+    }
+
+    #[test]
+    fn apply_batch_persists_mixed_upserts_and_removals_and_skips_noop_batches() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("resume").join("records.json");
+        let (mut store, warning) = ResumeStore::open_at(file.clone());
+        assert_eq!(warning, None);
+
+        let initial: Vec<BatchChange> = (1..=32)
+            .map(|raw_id| BatchChange::Upsert {
+                terminal: terminal_id(raw_id),
+                source: RecordSource::Osc7577,
+                record: owned_record_at("claude", 1_800_000_000 + raw_id),
+                was_working: raw_id % 2 == 0,
+            })
+            .collect();
+        store.apply_batch(initial).unwrap();
+        assert_eq!(store.all().unwrap().len(), 32);
+
+        let mixed = vec![
+            BatchChange::Upsert {
+                terminal: terminal_id(1),
+                source: RecordSource::Osc7577,
+                record: owned_record_at("codex", 1_800_000_500),
+                was_working: true,
+            },
+            BatchChange::Remove(terminal_id(2)),
+            BatchChange::Remove(terminal_id(999)),
+            BatchChange::Upsert {
+                terminal: terminal_id(33),
+                source: RecordSource::Synthesized,
+                record: owned_record_at("claude", 1_800_000_501),
+                was_working: false,
+            },
+        ];
+        store.apply_batch(mixed).unwrap();
+        assert_eq!(store.all().unwrap().len(), 32);
+        assert_eq!(
+            store
+                .get(terminal_id(1))
+                .unwrap()
+                .record
+                .as_record()
+                .argv()
+                .program(),
+            "codex"
+        );
+        assert!(store.get(terminal_id(1)).unwrap().was_working);
+        assert!(store.get(terminal_id(2)).is_none());
+        assert_eq!(
+            store.get(terminal_id(33)).unwrap().source,
+            RecordSource::Synthesized
+        );
+
+        let external = br#"{"version":1,"records":{}}"#;
+        fs::write(&file, external).unwrap();
+        let noop = vec![
+            BatchChange::Upsert {
+                terminal: terminal_id(1),
+                source: RecordSource::Osc7577,
+                record: owned_record_at("codex", 1_800_000_500),
+                was_working: true,
+            },
+            BatchChange::Remove(terminal_id(2)),
+        ];
+        store.apply_batch(noop).unwrap();
+        assert_eq!(store.unkept(), None);
+
+        let err = store
+            .apply_batch(vec![BatchChange::Upsert {
+                terminal: terminal_id(34),
+                source: RecordSource::Osc7577,
+                record: owned_record_at("nvim", 1_800_000_600),
+                was_working: false,
+            }])
+            .unwrap_err();
+        assert!(err.contains("changed"));
+        assert!(store.unkept().is_some());
+        assert_eq!(fs::read(&file).unwrap(), external);
     }
 }
