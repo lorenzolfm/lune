@@ -118,12 +118,28 @@ enum Backing {
 pub struct LaunchChoices {
     picks: LaunchPresets,
     defaults: LaunchPresets,
+    prompt_runner: Option<Harness>,
 }
 
 impl LaunchChoices {
     #[must_use]
     pub const fn new(picks: LaunchPresets, defaults: LaunchPresets) -> Self {
-        LaunchChoices { picks, defaults }
+        LaunchChoices {
+            picks,
+            defaults,
+            prompt_runner: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_prompt_runner(mut self, prompt_runner: Option<Harness>) -> Self {
+        self.prompt_runner = prompt_runner;
+        self
+    }
+
+    #[must_use]
+    pub const fn prompt_runner(&self) -> Option<Harness> {
+        self.prompt_runner
     }
 
     #[must_use]
@@ -146,10 +162,12 @@ impl LaunchChoices {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DefaultsFrom {
     Nowhere,
     Config,
+    #[cfg(test)]
+    File(PathBuf),
 }
 
 #[derive(Debug)]
@@ -213,15 +231,28 @@ impl Kept {
         self.harness
     }
 
+    #[cfg(test)]
+    pub fn with_config_file(mut self, path: PathBuf) -> Self {
+        self.defaults_from = DefaultsFrom::File(path);
+        self
+    }
+
     #[must_use]
     pub fn launch_choices(&self) -> (LaunchChoices, Vec<String>) {
         let AgentDefaults {
-            presets, warnings, ..
-        } = match self.defaults_from {
+            presets,
+            prompt_runner,
+            warnings,
+        } = match &self.defaults_from {
             DefaultsFrom::Nowhere => AgentDefaults::default(),
             DefaultsFrom::Config => luned::agent_defaults::load(),
+            #[cfg(test)]
+            DefaultsFrom::File(path) => luned::agent_defaults::load_from(path),
         };
-        (LaunchChoices::new(self.launch.clone(), presets), warnings)
+        (
+            LaunchChoices::new(self.launch.clone(), presets).with_prompt_runner(prompt_runner),
+            warnings,
+        )
     }
 
     pub fn file(&self) -> Option<&Path> {
@@ -543,6 +574,24 @@ mod tests {
         let resolved = choices.resolved(Harness::ClaudeCode);
         assert_eq!(resolved.permission_mode, Some(PermissionMode::Supervised));
         assert_eq!(resolved.model, Some("opus".parse().unwrap()));
+    }
+
+    #[test]
+    fn kept_launch_choices_retains_prompt_runner_and_surfaces_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+
+        fs::write(&config, "[agents]\nprompt_runner = \"pi\"\n").unwrap();
+        let kept = Kept::default().with_config_file(config.clone());
+        let (choices, warnings) = kept.launch_choices();
+        assert_eq!(choices.prompt_runner(), Some(Harness::Pi));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        fs::write(&config, "[agents]\nprompt_runner = \"codex\"\n").unwrap();
+        let (choices, warnings) = kept.launch_choices();
+        assert_eq!(choices.prompt_runner(), Some(Harness::Codex));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Talk") && warnings[0].contains("codex"));
     }
 
     #[test]

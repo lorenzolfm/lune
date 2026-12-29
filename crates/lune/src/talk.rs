@@ -8,12 +8,13 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::telemetry::UsedPermille;
+use luned::asks::CommandHarness;
 use luned::changes::Unchanged;
 use luned::log;
 use luned::sayings::BYTES_MAX;
 #[cfg(test)]
-use luned::talk::{AWAY, BRIEF, SKILL, Session, Starts, resolved, transcript_in};
-pub use luned::talk::{Asked, FOLDER, Folder, dir, folder, transcript};
+use luned::talk::{AWAY, BRIEF, SKILL, Session, Starts, pi_transcript_in, resolved, transcript_in};
+pub use luned::talk::{Asked, FOLDER, Folder, dir, folder, harness_for, transcript_for};
 use serde::Deserialize;
 
 use crate::aloud;
@@ -88,13 +89,16 @@ pub fn opened(
     at: &Dir,
     asked: Asked,
     held: Option<&Held>,
+    harness: CommandHarness,
     now: SystemTime,
 ) -> Result<Landing, String> {
     let folder = Folder::at(PathBuf::from(at.as_str()));
     let failed = |error: io::Error| format!("Talk's folder {at}: {error}");
     folder.prepare().map_err(failed)?;
-    let opening = folder.opening(asked, now, transcript).map_err(failed)?;
-    let opens = Opens::Command(opening.argv());
+    let opening = folder
+        .opening(asked, now, |session| transcript_for(harness, session))
+        .map_err(failed)?;
+    let opens = Opens::Command(opening.argv(harness));
     let Some(held) = held else {
         let landed = worktrees::joined_as(luned, at, FOLDER, &opens)?;
         if let Landed::Made(_) = landed
@@ -317,7 +321,12 @@ fn cli_opened(asked: Asked, path: &Path) -> Result<bool, String> {
     let worktree = match found(&projects, &at, asked) {
         Found::Shown { worktree, .. } => worktree,
         Found::Opens(held) => {
-            let opened = opened(path, &at, asked, held.as_ref(), SystemTime::now())?;
+            let defaults = luned::agent_defaults::load();
+            for warning in &defaults.warnings {
+                eprintln!("lune: config.toml: {warning}");
+            }
+            let harness = harness_for(defaults.prompt_runner)?;
+            let opened = opened(path, &at, asked, held.as_ref(), harness, SystemTime::now())?;
             let Landing::Worktree(landed) = opened else {
                 return Err(format!(
                     "luned made a project of {at}, and opened no Talk in it"
@@ -403,8 +412,12 @@ mod tests {
         let again = folder.opening(Asked::Open, now, there).unwrap();
         assert_eq!(again.starts, Starts::Resumed(session.clone()));
         assert_eq!(
-            again.argv().words(),
+            again.argv(CommandHarness::ClaudeCode).words(),
             ["claude", "--resume", session.as_str()]
+        );
+        assert_eq!(
+            again.argv(CommandHarness::Pi).words(),
+            ["pi", "--session", session.as_str()]
         );
         let later = folder.opening(Asked::Open, now, there).unwrap();
         assert_eq!(
@@ -437,7 +450,7 @@ mod tests {
         assert_ne!(*session, old);
         assert_eq!(seed.session, old);
         assert_eq!(folder.session().unwrap().as_ref(), Some(session));
-        let words = fresh.argv();
+        let words = fresh.argv(CommandHarness::ClaudeCode);
         let words = words.words();
         assert_eq!(&words[..3], ["claude", "--session-id", session.as_str()]);
         assert_eq!(words[3], "--");
@@ -449,6 +462,14 @@ mod tests {
             !words[4].contains(BRIEF),
             "no brief an hour after the last: {words:?}"
         );
+        let pi_words = fresh.argv(CommandHarness::Pi);
+        let pi_words = pi_words.words();
+        assert_eq!(&pi_words[..3], ["pi", "--session-id", session.as_str()]);
+        assert_eq!(pi_words[3], "--");
+        assert!(
+            pi_words[4].contains("/claude/projects/talk/old.jsonl"),
+            "{pi_words:?}"
+        );
     }
 
     #[test]
@@ -458,7 +479,14 @@ mod tests {
         let now = SystemTime::now();
         let never = folder.opening(Asked::Open, now, |_| None).unwrap();
         assert!(never.brief, "a Talk never briefed briefs");
-        assert_eq!(never.argv().words().last().map(String::as_str), Some(BRIEF));
+        assert_eq!(
+            never
+                .argv(CommandHarness::ClaudeCode)
+                .words()
+                .last()
+                .map(String::as_str),
+            Some(BRIEF)
+        );
         let there = |_: &Session| Some(PathBuf::from("/t.jsonl"));
         folder
             .briefed(now - AWAY + Duration::from_secs(60))
@@ -467,8 +495,10 @@ mod tests {
         folder.briefed(now - AWAY).unwrap();
         let away = folder.opening(Asked::Open, now, there).unwrap();
         assert!(away.brief);
-        let words = away.argv();
+        let words = away.argv(CommandHarness::ClaudeCode);
         assert_eq!(&words.words()[3..], ["--", BRIEF]);
+        let pi_words = away.argv(CommandHarness::Pi);
+        assert_eq!(&pi_words.words()[3..], ["--", BRIEF]);
     }
 
     #[test]
@@ -494,6 +524,9 @@ mod tests {
              --asked, whose usage error exits 2, does not block the prompt"
         );
         assert!(read("CLAUDE.md").contains("lune-talk"));
+        assert_eq!(read(".pi/skills/lune-talk/SKILL.md"), SKILL);
+        assert_eq!(read(".pi/skills/lune/SKILL.md"), luned::asks::SKILL);
+        assert!(read("AGENTS.md").contains("lune-talk"));
         assert!(SKILL.starts_with("---\nname: lune-talk\n"));
         assert_eq!(folder.last_talk().unwrap(), None);
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
@@ -617,5 +650,14 @@ mod tests {
         assert_eq!(transcript_in(&projects, &session), None);
         fs::write(&path, "{}\n").unwrap();
         assert_eq!(transcript_in(&projects, &session), Some(path));
+
+        let pi_sessions = root.path().join("sessions");
+        assert_eq!(pi_transcript_in(&pi_sessions, &session), None);
+        fs::create_dir_all(pi_sessions.join("--state-lune-Talk--")).unwrap();
+        let pi_path = pi_sessions
+            .join("--state-lune-Talk--")
+            .join(format!("20261220_{session}.jsonl"));
+        fs::write(&pi_path, "{}\n").unwrap();
+        assert_eq!(pi_transcript_in(&pi_sessions, &session), Some(pi_path));
     }
 }

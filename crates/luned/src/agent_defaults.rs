@@ -43,7 +43,8 @@ pub(crate) fn prompt_runner() -> Option<Harness> {
     loaded.prompt_runner
 }
 
-fn load_from(path: &Path) -> AgentDefaults {
+#[must_use]
+pub fn load_from(path: &Path) -> AgentDefaults {
     match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(content)) => parse(&content),
         Ok(None) => AgentDefaults::default(),
@@ -84,7 +85,16 @@ fn parse(content: &str) -> AgentDefaults {
     };
     if let Some(runner) = agents.get("prompt_runner") {
         match parse_prompt_runner("agents.prompt_runner", runner) {
-            Ok(harness) => loaded.prompt_runner = Some(harness),
+            Ok(harness) => {
+                loaded.prompt_runner = Some(harness);
+                if matches!(harness, Harness::Antigravity | Harness::Codex) {
+                    loaded.warnings.push(format!(
+                        "agents.prompt_runner: {} is not supported by Talk or general Ask, \
+                         which require claude or pi",
+                        harness.program()
+                    ));
+                }
+            }
             Err(why) => loaded.warnings.push(why),
         }
     }
@@ -276,15 +286,24 @@ permission_mode = "full-access"
 
     #[test]
     fn parses_prompt_runner_override_in_agents() {
-        for (name, expected) in [
-            ("claude", Harness::ClaudeCode),
-            ("pi", Harness::Pi),
-            ("agy", Harness::Antigravity),
-            ("codex", Harness::Codex),
-        ] {
+        for (name, expected) in [("claude", Harness::ClaudeCode), ("pi", Harness::Pi)] {
             let in_agents = parse(&format!("[agents]\nprompt_runner = {name:?}\n"));
             assert!(in_agents.warnings.is_empty(), "{:?}", in_agents.warnings);
             assert_eq!(in_agents.prompt_runner, Some(expected));
+        }
+
+        for (name, expected) in [("agy", Harness::Antigravity), ("codex", Harness::Codex)] {
+            let in_agents = parse(&format!("[agents]\nprompt_runner = {name:?}\n"));
+            assert_eq!(in_agents.prompt_runner, Some(expected));
+            assert_eq!(in_agents.warnings.len(), 1, "{:?}", in_agents.warnings);
+            assert!(
+                in_agents.warnings[0].contains("Talk")
+                    && in_agents.warnings[0].contains("general Ask")
+                    && in_agents.warnings[0].contains("claude")
+                    && in_agents.warnings[0].contains("pi"),
+                "{:?}",
+                in_agents.warnings
+            );
         }
 
         let in_defaults = parse("[agents.defaults]\nprompt_runner = \"codex\"\n");

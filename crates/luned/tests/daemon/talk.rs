@@ -828,3 +828,52 @@ fn overnight_queue_starts_a_flow_leaves_closed_issues_and_briefs_from_the_journa
         "{read}"
     );
 }
+
+#[test]
+fn proactive_brief_surfaces_error_for_unsupported_prompt_runner_without_running_claude() {
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+
+    let host = Host::new();
+    let home = host.home.path().to_owned();
+    let claude_marker = home.join("claude-should-not-run");
+    script(
+        &host.bin().join("claude"),
+        &format!("touch {}\nexit 1\n", claude_marker.display()),
+    );
+
+    schedule_brief_now(&home);
+    let config_path = home.join(".config/lune/config.toml");
+    let mut existing = fs::read_to_string(&config_path).unwrap();
+    existing.push_str("\n[agents]\nprompt_runner = \"codex\"\n");
+    fs::write(&config_path, existing).unwrap();
+
+    let _daemon = start(host.vars()).unwrap();
+    let sock = folder_in(host.runtime.path()).unwrap().socket();
+    let patience = NonZeroDuration::new(PATIENCE).unwrap();
+    let core = Core::over_socket("here", sock, patience, waits::again).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let failed = eventually(
+        "luned reports BriefError for unsupported prompt_runner",
+        || {
+            let fetched = runtime
+                .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+                .ok()?;
+            fetched.error.is_some().then_some(fetched)
+        },
+    );
+    let error = failed.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("codex") && error.contains("claude") && error.contains("pi"),
+        "{error}"
+    );
+    assert!(
+        !claude_marker.exists(),
+        "unsupported prompt_runner must not silently invoke claude"
+    );
+}

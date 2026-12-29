@@ -1744,7 +1744,7 @@ impl Asked {
                 };
                 folder.prepare().map_err(failed)?;
                 let session = folder
-                    .resolve_headless_session(talk::transcript)
+                    .resolve_headless_session(|session| talk::transcript_for(*harness, session))
                     .map_err(failed)?;
                 talk_run(
                     *harness,
@@ -2033,7 +2033,7 @@ impl Asked {
     }
 }
 
-fn pi_sessions_folder() -> Result<PathBuf, String> {
+pub(crate) fn pi_sessions_folder() -> Result<PathBuf, String> {
     headless::runtime_subfolder(PI_SESSIONS_FOLDER)
         .map_err(|error| format!("pi's session folder could not be made: {error}"))
 }
@@ -2198,7 +2198,7 @@ pub(crate) fn run_talk_brief_with(
     let failed = |error: io::Error| format!("Talk's folder {}: {error}", folder.root().display());
     folder.prepare().map_err(failed)?;
     let resolved = folder
-        .resolve_headless_session(talk::transcript)
+        .resolve_headless_session(|session| talk::transcript_for(harness, session))
         .map_err(failed)?;
     let session = resolved.session().clone();
     let Run {

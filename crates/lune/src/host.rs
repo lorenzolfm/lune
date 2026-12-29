@@ -49,7 +49,7 @@ use lune_protocol::github::{
 use lune_protocol::said::Said;
 use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
-use luned::asks::Marked;
+use luned::asks::{CommandHarness, Marked};
 use luned::changes::Unchanged;
 use luned::issues::{DraftIssue, ListedRemotes, OnGitHub};
 use luned::keys::SingleKeyShortcuts;
@@ -3431,6 +3431,7 @@ enum MakeWorktree {
         asked: talk::Asked,
         folder: Dir,
         held: Option<talk::Held>,
+        harness: CommandHarness,
         at: SystemTime,
     },
 }
@@ -6994,11 +6995,12 @@ impl Runner {
                     asked,
                     folder,
                     held,
+                    harness,
                     at,
                 } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "Talk view");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
-                        talk::opened(&luned, &folder, asked, held.as_ref(), at)
+                        talk::opened(&luned, &folder, asked, held.as_ref(), harness, at)
                     });
                     Made::Worktree {
                         on: Machine::Local,
@@ -16203,10 +16205,18 @@ impl App {
                 self.offer_fresh_talk(worktree, view);
             }
             talk::Found::Opens(held) => {
+                let prompt_runner = self.sidebar.launch_choices().prompt_runner();
+                let harness = match talk::harness_for(prompt_runner) {
+                    Ok(harness) => harness,
+                    Err(why) => {
+                        return self.sidebar.notify(Level::Warn, format!("talk: {why}"));
+                    }
+                };
                 self.make_worktree(MakeWorktree::Talk {
                     asked,
                     folder: at,
                     held,
+                    harness,
                     at: wall,
                 });
             }
@@ -33263,6 +33273,65 @@ diff --git a/src/two.rs b/src/two.rs\n\
             )),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn open_talk_uses_configured_prompt_runner_and_warns_on_unsupported() {
+        use crate::actions::Action;
+
+        const TALK: &str = "/s/lune/Talk";
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse(TALK).unwrap());
+        app.sidebar.agent_config_at(config.clone());
+
+        std::fs::write(&config, "[agents]\nprompt_runner = \"pi\"\n").unwrap();
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        app.follow(asked, now);
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Talk {
+                    asked: talk::Asked::Open,
+                    harness: CommandHarness::Pi,
+                    ..
+                })
+            )),
+            "{effects:?}"
+        );
+
+        for unsupported in ["codex", "agy"] {
+            std::fs::write(
+                &config,
+                format!("[agents]\nprompt_runner = {unsupported:?}\n"),
+            )
+            .unwrap();
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+            app.follow(asked, now);
+            let effects = app.take_effects();
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Make(MakeWorktree::Talk { .. }))),
+                "{unsupported} must not launch Talk: {effects:?}"
+            );
+            let newest = app.sidebar.notices().newest().unwrap_or_default();
+            assert!(
+                newest.contains(unsupported) && newest.contains("claude") && newest.contains("pi"),
+                "{newest}"
+            );
+        }
     }
 
     fn dashboard_laid() -> luned::Laid {

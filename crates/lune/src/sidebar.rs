@@ -5940,6 +5940,10 @@ impl Sidebar {
         self.edit(|state| state.keep_agent(harness));
     }
 
+    pub fn launch_choices(&mut self) -> agents::LaunchChoices {
+        self.edit(SidebarState::launch_choices)
+    }
+
     pub fn bare_agent(&mut self) -> Argv {
         self.edit(|state| {
             let harness = state.agent.harness();
@@ -6115,6 +6119,14 @@ impl Sidebar {
 
     pub fn talk_at(&mut self, at: Dir) {
         self.edit(|state| state.talk = Ok(at));
+    }
+
+    #[cfg(test)]
+    pub fn agent_config_at(&mut self, path: std::path::PathBuf) {
+        self.edit(|state| {
+            let kept = std::mem::take(&mut state.agent);
+            state.agent = kept.with_config_file(path);
+        });
     }
 
     pub fn finish_making(&mut self, menu: MenuId) -> Option<String> {

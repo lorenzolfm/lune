@@ -282,22 +282,32 @@ pub struct Opening {
     pub brief: bool,
 }
 
+pub fn harness_for(override_runner: Option<Harness>) -> Result<CommandHarness, String> {
+    match override_runner {
+        None => Ok(CommandHarness::ClaudeCode),
+        Some(harness) => CommandHarness::for_talk(harness),
+    }
+}
+
 impl Opening {
     #[must_use]
-    pub fn argv(&self) -> Argv {
-        let mut words = vec!["claude".to_owned()];
-        match &self.starts {
-            Starts::Resumed(session) => {
+    pub fn argv(&self, harness: CommandHarness) -> Argv {
+        let mut words = vec![harness.harness().program().to_owned()];
+        match (harness, &self.starts) {
+            (CommandHarness::ClaudeCode, Starts::Resumed(session)) => {
                 words.extend(["--resume".to_owned(), session.to_string()]);
             }
-            Starts::Fresh { session, .. } => {
+            (CommandHarness::Pi, Starts::Resumed(session)) => {
+                words.extend(["--session".to_owned(), session.to_string()]);
+            }
+            (CommandHarness::ClaudeCode | CommandHarness::Pi, Starts::Fresh { session, .. }) => {
                 words.extend(["--session-id".to_owned(), session.to_string()]);
             }
         }
         if let Some(prompt) = self.prompt() {
             words.extend(["--".to_owned(), prompt]);
         }
-        Argv::parse(words).expect("Talk's claude command is a command line")
+        Argv::parse(words).expect("Talk's command is a command line")
     }
 
     fn prompt(&self) -> Option<String> {
@@ -351,11 +361,18 @@ impl Folder {
     }
 
     pub fn prepare(&self) -> io::Result<()> {
-        let skills = self.root.join(".claude").join("skills");
-        written(&skills.join("lune-talk").join("SKILL.md"), SKILL)?;
-        written(&skills.join("lune").join("SKILL.md"), crate::asks::SKILL)?;
+        let claude_skills = self.root.join(".claude").join("skills");
+        written(&claude_skills.join("lune-talk").join("SKILL.md"), SKILL)?;
+        written(
+            &claude_skills.join("lune").join("SKILL.md"),
+            crate::asks::SKILL,
+        )?;
         written(&self.root.join(".claude").join("settings.json"), SETTINGS)?;
         written(&self.root.join("CLAUDE.md"), MEMORY)?;
+        let pi_skills = self.root.join(".pi").join("skills");
+        written(&pi_skills.join("lune-talk").join("SKILL.md"), SKILL)?;
+        written(&pi_skills.join("lune").join("SKILL.md"), crate::asks::SKILL)?;
+        written(&self.root.join("AGENTS.md"), MEMORY)?;
         Ok(())
     }
 
@@ -503,8 +520,27 @@ fn kept(path: &Path) -> io::Result<Option<String>> {
 
 #[must_use]
 pub fn transcript(session: &Session) -> Option<PathBuf> {
-    let claude = crate::claude::folder()?;
-    transcript_in(&claude.as_path().join("projects"), session)
+    transcript_for(CommandHarness::ClaudeCode, session)
+        .or_else(|| transcript_for(CommandHarness::Pi, session))
+}
+
+#[must_use]
+pub fn transcript_for(harness: CommandHarness, session: &Session) -> Option<PathBuf> {
+    match harness {
+        CommandHarness::ClaudeCode => {
+            let claude = crate::claude::folder()?;
+            transcript_in(&claude.as_path().join("projects"), session)
+        }
+        CommandHarness::Pi => {
+            if let Some(pi) = crate::pi::folder()
+                && let Some(found) = pi_transcript_in(&pi.as_path().join("sessions"), session)
+            {
+                return Some(found);
+            }
+            let sessions = crate::asks::pi_sessions_folder().ok()?;
+            pi_transcript_in(&sessions, session)
+        }
+    }
 }
 
 #[must_use]
@@ -516,6 +552,56 @@ pub fn transcript_in(projects: &Path, session: &Session) -> Option<PathBuf> {
         .filter_map(Result::ok)
         .map(|entry| entry.path().join(&file))
         .find(|path| path.is_file())
+}
+
+#[must_use]
+pub fn pi_transcript_in(sessions: &Path, session: &Session) -> Option<PathBuf> {
+    let entries = fs::read_dir(sessions).ok()?;
+    let mut looked = 0usize;
+    for entry in entries.filter_map(Result::ok) {
+        if looked >= PROJECTS_LOOKED_MAX {
+            break;
+        }
+        looked += 1;
+        let path = entry.path();
+        if path.is_file() {
+            if is_pi_session_file(&path, session) {
+                return Some(path);
+            }
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&path) else {
+            continue;
+        };
+        for child in children.filter_map(Result::ok) {
+            if looked >= PROJECTS_LOOKED_MAX {
+                return None;
+            }
+            looked += 1;
+            let file = child.path();
+            if file.is_file() && is_pi_session_file(&file, session) {
+                return Some(file);
+            }
+        }
+    }
+    None
+}
+
+fn is_pi_session_file(path: &Path, session: &Session) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    if stem == session.as_str() {
+        return true;
+    }
+    stem.rsplit_once('_')
+        .is_some_and(|(stamp, id)| !stamp.is_empty() && id == session.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1175,17 +1261,8 @@ fn wall_now(utc: SystemTime) -> Now {
     }
 }
 
-fn brief_harness_for(override_runner: Option<Harness>) -> CommandHarness {
-    let Some(harness) = override_runner else {
-        return CommandHarness::ClaudeCode;
-    };
-    match CommandHarness::for_talk(harness) {
-        Ok(command_harness) => command_harness,
-        Err(why) => {
-            log::say(&format!("talk: brief falling back to claude: {why}"));
-            CommandHarness::ClaudeCode
-        }
-    }
+fn brief_harness_for(override_runner: Option<Harness>) -> Result<CommandHarness, String> {
+    harness_for(override_runner)
 }
 
 fn prepare_brief(
@@ -1194,7 +1271,7 @@ fn prepare_brief(
     ask_sessions: &SessionModes,
     root_override: Option<&Path>,
 ) -> Result<BriefOutcome, String> {
-    let brief_harness = brief_harness_for(crate::agent_defaults::prompt_runner());
+    let brief_harness = brief_harness_for(crate::agent_defaults::prompt_runner())?;
     prepare_brief_with(
         core,
         turn_gate,
@@ -1754,20 +1831,17 @@ mod tests {
 
     #[test]
     fn prepare_brief_runs_headless_brief_with_configured_harness() {
-        assert_eq!(brief_harness_for(None), CommandHarness::ClaudeCode);
+        assert_eq!(brief_harness_for(None), Ok(CommandHarness::ClaudeCode));
         assert_eq!(
             brief_harness_for(Some(Harness::ClaudeCode)),
-            CommandHarness::ClaudeCode
+            Ok(CommandHarness::ClaudeCode)
         );
-        assert_eq!(brief_harness_for(Some(Harness::Pi)), CommandHarness::Pi);
-        assert_eq!(
-            brief_harness_for(Some(Harness::Codex)),
-            CommandHarness::ClaudeCode
-        );
-        assert_eq!(
-            brief_harness_for(Some(Harness::Antigravity)),
-            CommandHarness::ClaudeCode
-        );
+        assert_eq!(brief_harness_for(Some(Harness::Pi)), Ok(CommandHarness::Pi));
+        for unsupported in [Harness::Codex, Harness::Antigravity] {
+            let err = brief_harness_for(Some(unsupported)).unwrap_err();
+            assert!(err.contains(unsupported.program()), "{err}");
+            assert!(err.contains("claude") && err.contains("pi"), "{err}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let (core_tx, core_rx) = mpsc::sync_channel::<core::Command>(4);
@@ -1800,5 +1874,58 @@ mod tests {
         let saved = load_brief(dir.path()).unwrap().unwrap();
         assert_eq!(saved.session, expected_session);
         assert_eq!(saved.text, "Morning brief ready.");
+    }
+
+    #[test]
+    fn opening_argv_dispatches_claude_and_pi_sessions() {
+        let session = Session::of_bytes([0x42; 16]);
+        let resumed = Opening {
+            starts: Starts::Resumed(session.clone()),
+            brief: false,
+        };
+        assert_eq!(
+            resumed.argv(CommandHarness::ClaudeCode).words(),
+            ["claude", "--resume", session.as_str()]
+        );
+        assert_eq!(
+            resumed.argv(CommandHarness::Pi).words(),
+            ["pi", "--session", session.as_str()]
+        );
+
+        let fresh = Opening {
+            starts: Starts::Fresh {
+                session: session.clone(),
+                before: Some(Seed {
+                    session: Session::of_bytes([0x11; 16]),
+                    transcript: PathBuf::from("/pi/sessions/talk/20261220_old.jsonl"),
+                }),
+            },
+            brief: true,
+        };
+        let pi_words = fresh.argv(CommandHarness::Pi);
+        let pi_words = pi_words.words();
+        assert_eq!(&pi_words[..3], ["pi", "--session-id", session.as_str()]);
+        assert_eq!(pi_words[3], "--");
+        assert!(pi_words[4].contains("/pi/sessions/talk/20261220_old.jsonl"));
+        assert!(pi_words[4].contains(BRIEF));
+    }
+
+    #[test]
+    fn pi_transcript_lookup_finds_timestamped_and_direct_session_files() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let session = Session::of_bytes([0x77; 16]);
+        assert_eq!(pi_transcript_in(&sessions, &session), None);
+
+        let nested = sessions.join("--state-lune-Talk--");
+        fs::create_dir_all(&nested).unwrap();
+        let stamped = nested.join(format!("20261220_{session}.jsonl"));
+        fs::write(&stamped, "{}\n").unwrap();
+        assert_eq!(pi_transcript_in(&sessions, &session), Some(stamped));
+
+        let flat_root = tempfile::tempdir().unwrap();
+        let direct = flat_root.path().join(format!("{session}.jsonl"));
+        fs::write(&direct, "{}\n").unwrap();
+        assert_eq!(pi_transcript_in(flat_root.path(), &session), Some(direct));
     }
 }
