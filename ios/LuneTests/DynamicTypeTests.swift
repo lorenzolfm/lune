@@ -1,3 +1,4 @@
+import LunePhone
 import SwiftUI
 import Testing
 import UIKit
@@ -152,5 +153,50 @@ struct DynamicTypeTests {
         #expect(accessibilitySize.height > standardSize.height)
         #expect(wideStandardBusySize.height == wideStandardIdleSize.height)
         #expect(wideAccessibilityBusySize.height > wideAccessibilityIdleSize.height)
+    }
+
+    @Test func landAfterFlowOptionsReflowsAtAccessibilityDynamicType() {
+        let entry = sampleFlowEntry(
+            worktree: 1,
+            worktreeName: "feature-adaptive-land-after",
+            state: .running,
+            detail: nil,
+            since: nil)
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let unselectedOptions = VStack {
+            LandAfterFlowOptions(flows: [entry], after: .constant(.typed("")))
+        }
+        let selectedOptions = VStack {
+            LandAfterFlowOptions(flows: [entry], after: .constant(.flow(worktree: 1)))
+        }
+
+        let standardHost = UIHostingController(rootView: selectedOptions.dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: selectedOptions.dynamicTypeSize(.accessibility5))
+        let wideStandardUnselectedHost = UIHostingController(
+            rootView: unselectedOptions.dynamicTypeSize(.large))
+        let wideStandardSelectedHost = UIHostingController(
+            rootView: selectedOptions.dynamicTypeSize(.large))
+        let wideAccessibilityUnselectedHost = UIHostingController(
+            rootView: unselectedOptions.dynamicTypeSize(.accessibility5))
+        let wideAccessibilitySelectedHost = UIHostingController(
+            rootView: selectedOptions.dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: narrowBounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: narrowBounds)
+        let wideStandardUnselectedSize = wideStandardUnselectedHost.sizeThatFits(in: wideBounds)
+        let wideStandardSelectedSize = wideStandardSelectedHost.sizeThatFits(in: wideBounds)
+        let wideAccessibilityUnselectedSize = wideAccessibilityUnselectedHost.sizeThatFits(
+            in: wideBounds)
+        let wideAccessibilitySelectedSize = wideAccessibilitySelectedHost.sizeThatFits(
+            in: wideBounds)
+
+        #expect(standardSize.width <= narrowBounds.width)
+        #expect(standardSize.height > 0)
+        #expect(accessibilitySize.width <= narrowBounds.width)
+        #expect(accessibilitySize.height > standardSize.height)
+        #expect(wideStandardSelectedSize.height == wideStandardUnselectedSize.height)
+        #expect(wideAccessibilitySelectedSize.height > wideAccessibilityUnselectedSize.height)
     }
 }

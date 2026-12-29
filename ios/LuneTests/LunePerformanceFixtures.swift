@@ -86,6 +86,7 @@ nonisolated func sampleFlowEntry(
     machine: String = "mac",
     projectID: UInt64 = 1,
     worktree: UInt64 = 10,
+    worktreeName: String = "feature",
     title: String? = nil,
     state: FlowState = .waitingInteractive,
     detail: String? = "step 1",
@@ -97,7 +98,7 @@ nonisolated func sampleFlowEntry(
         machine: machine,
         project: sampleProjectTag(id: projectID),
         worktree: worktree,
-        worktreeName: "feature",
+        worktreeName: worktreeName,
         flow: Flow(
             harness: .claudeCode,
             harnessNext: nil,
