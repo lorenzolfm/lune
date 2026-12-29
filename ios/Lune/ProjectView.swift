@@ -44,6 +44,34 @@ struct ProjectView: View {
                             why: why, machine: machine, kind: .worktrees(project.tag))
                     }
                 }
+                if let emptyState = Self.emptyState(for: project, reached: reached) {
+                    Section {
+                        ContentUnavailableView {
+                            Label(emptyState.title, systemImage: emptyState.systemImage)
+                        } description: {
+                            Text(emptyState.description)
+                        } actions: {
+                            if emptyState.allowsStartActions {
+                                VStack(spacing: 8) {
+                                    Button {
+                                        startingAgent = true
+                                    } label: {
+                                        Label("New agent", systemImage: "sparkles")
+                                            .touchTarget()
+                                    }
+                                    .prominentAction()
+                                    Button {
+                                        tackling = Tackling(project: project)
+                                    } label: {
+                                        Label("Tackle issues and pulls", systemImage: "checklist")
+                                            .touchTarget()
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                    }
+                }
                 if let orchestrator = project.orchestrator {
                     Section {
                         ViewRow(view: orchestrator.view, failed: $failed)
@@ -269,6 +297,38 @@ extension ProjectView {
         return project.holds.unlisted.map(Spoken.error)
     }
 
+    static func emptyState(for project: Project, reached: Bool) -> ProjectEmptyState? {
+        guard reached, project.orchestrator == nil else {
+            return nil
+        }
+        let state: ProjectEmptyState
+        switch project.holds {
+        case .folder, .untold, .clone(_, .unlisted):
+            return nil
+        case .clone(let worktrees, .listed(let subfolders)):
+            guard worktrees.isEmpty else {
+                return nil
+            }
+            if project.missing {
+                state = .missingFolder
+            } else {
+                state = subfolders.isEmpty ? .noWorktrees : .noOpenWorktrees
+            }
+        case .clone(let worktrees, .untold):
+            guard worktrees.isEmpty else {
+                return nil
+            }
+            state = project.missing ? .missingFolder : .noWorktrees
+        }
+        assert(
+            project.holds.unlisted == nil,
+            "empty state must not coexist with an unlisted worktree notice")
+        assert(
+            project.holds.worktrees.isEmpty,
+            "empty state must not render when worktrees are present")
+        return state
+    }
+
     static func worktreeBusy(closing: Bool, flowBusy: Bool) -> WorktreeBusy? {
         if closing {
             return .closing
@@ -292,6 +352,42 @@ enum WorktreeBusy: Equatable {
         switch self {
         case .closing: "Closing…"
         case .updatingFlow: "Updating…"
+        }
+    }
+}
+
+enum ProjectEmptyState: Equatable {
+    case noWorktrees
+    case noOpenWorktrees
+    case missingFolder
+
+    var title: String {
+        switch self {
+        case .noWorktrees: "No worktrees yet"
+        case .noOpenWorktrees: "No open worktrees"
+        case .missingFolder: "Project folder missing"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .noWorktrees, .noOpenWorktrees: "arrow.triangle.branch"
+        case .missingFolder: "folder.badge.questionmark"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .noWorktrees, .noOpenWorktrees:
+            "Start a new agent or tackle open issues and pull requests."
+        case .missingFolder: "The project folder is missing on this machine."
+        }
+    }
+
+    var allowsStartActions: Bool {
+        switch self {
+        case .noWorktrees, .noOpenWorktrees: true
+        case .missingFolder: false
         }
     }
 }
