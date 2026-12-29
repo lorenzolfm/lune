@@ -993,6 +993,51 @@ pub(crate) fn pane_hint(plain: char, mode: SingleKeyShortcuts) -> Option<Hint> {
     }
 }
 
+pub(crate) fn overlay_dismisses(
+    key: &KeyEvent,
+    mode: SingleKeyShortcuts,
+    esc_closes: bool,
+) -> bool {
+    if key.kind != KeyEventKind::Press || matches!(key.code, KeyCode::Modifier(_)) {
+        return false;
+    }
+    if closes(key) {
+        return esc_closes;
+    }
+    match mode {
+        SingleKeyShortcuts::Enabled => true,
+        SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled => {
+            matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Enter | KeyCode::Char(' '), KeyModifiers::NONE)
+            ) || matches!(PaneKey::of(key, mode), PaneKey::Shortcut('q'))
+        }
+    }
+}
+
+pub(crate) fn dismiss_hint(
+    mode: SingleKeyShortcuts,
+    has_other_actions: bool,
+    esc_closes: bool,
+) -> Hint {
+    match mode {
+        SingleKeyShortcuts::Enabled => {
+            if has_other_actions {
+                Hint::AnyOtherKey
+            } else {
+                Hint::AnyKey
+            }
+        }
+        SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled => {
+            if esc_closes {
+                Hint::Esc
+            } else {
+                Hint::Enter
+            }
+        }
+    }
+}
+
 pub(crate) fn pane_key_label(plain: char, mode: SingleKeyShortcuts) -> Option<String> {
     shortcut_modifiers(mode)?;
     Some(pane_single_key_label(Label::char(plain), mode))
@@ -16298,6 +16343,107 @@ mod tests {
                 crate::review_findings::comment_deleted_notice(mode),
                 format!("comment deleted{}", press_hint(&[('u', "to undo")], mode))
             );
+        }
+    }
+
+    #[test]
+    fn overlay_dismisses_and_dismiss_hint_follow_shortcut_mode() {
+        use SingleKeyShortcuts::{Alt, Disabled, Enabled};
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+        let release = KeyEvent::new_with_kind(KeyCode::Enter, NONE, KeyEventKind::Release);
+        let repeat = KeyEvent::new_with_kind(KeyCode::Enter, NONE, KeyEventKind::Repeat);
+        let modifier_only = KeyEvent::new(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftAlt),
+            NONE,
+        );
+
+        for mode in [Enabled, Alt, Disabled] {
+            for esc_closes in [true, false] {
+                assert!(!overlay_dismisses(&release, mode, esc_closes));
+                assert!(!overlay_dismisses(&repeat, mode, esc_closes));
+                assert!(!overlay_dismisses(&modifier_only, mode, esc_closes));
+                assert_eq!(
+                    overlay_dismisses(&press(KeyCode::Esc, NONE), mode, esc_closes),
+                    esc_closes,
+                    "Esc in {mode:?} esc_closes={esc_closes}"
+                );
+                assert_eq!(
+                    overlay_dismisses(&press(KeyCode::Char('c'), CONTROL), mode, esc_closes),
+                    esc_closes,
+                    "Ctrl+c in {mode:?} esc_closes={esc_closes}"
+                );
+                assert!(
+                    overlay_dismisses(&press(KeyCode::Enter, NONE), mode, esc_closes),
+                    "Enter in {mode:?} esc_closes={esc_closes}"
+                );
+                assert!(
+                    overlay_dismisses(&press(KeyCode::Char(' '), NONE), mode, esc_closes),
+                    "Space in {mode:?} esc_closes={esc_closes}"
+                );
+            }
+        }
+
+        for esc_closes in [true, false] {
+            assert!(overlay_dismisses(
+                &press(KeyCode::Char('j'), NONE),
+                Enabled,
+                esc_closes
+            ));
+            assert!(overlay_dismisses(
+                &press(KeyCode::Char('q'), NONE),
+                Enabled,
+                esc_closes
+            ));
+            assert!(!overlay_dismisses(
+                &press(KeyCode::Char('j'), NONE),
+                Alt,
+                esc_closes
+            ));
+            assert!(!overlay_dismisses(
+                &press(KeyCode::Char('q'), NONE),
+                Alt,
+                esc_closes
+            ));
+            assert!(overlay_dismisses(
+                &press(KeyCode::Char('q'), ALT),
+                Alt,
+                esc_closes
+            ));
+            assert!(!overlay_dismisses(
+                &press(KeyCode::Char('j'), ALT),
+                Alt,
+                esc_closes
+            ));
+            assert!(!overlay_dismisses(
+                &press(KeyCode::Char('j'), NONE),
+                Disabled,
+                esc_closes
+            ));
+            assert!(!overlay_dismisses(
+                &press(KeyCode::Char('q'), NONE),
+                Disabled,
+                esc_closes
+            ));
+            assert!(!overlay_dismisses(
+                &press(KeyCode::Char('q'), ALT),
+                Disabled,
+                esc_closes
+            ));
+        }
+
+        assert_eq!(dismiss_hint(Enabled, false, true), Hint::AnyKey);
+        assert_eq!(dismiss_hint(Enabled, true, true), Hint::AnyOtherKey);
+        assert_eq!(dismiss_hint(Enabled, true, false), Hint::AnyOtherKey);
+        assert_eq!(dismiss_hint(Enabled, false, false), Hint::AnyKey);
+        for mode in [Alt, Disabled] {
+            assert_eq!(dismiss_hint(mode, false, true), Hint::Esc);
+            assert_eq!(dismiss_hint(mode, true, true), Hint::Esc);
+            assert_eq!(dismiss_hint(mode, false, false), Hint::Enter);
+            assert_eq!(dismiss_hint(mode, true, false), Hint::Enter);
         }
     }
 

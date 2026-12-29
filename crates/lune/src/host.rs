@@ -1845,62 +1845,58 @@ impl SuggestedCommandPicker {
         }
     }
 
-    fn key(&mut self, key: &KeyEvent) -> SuggestedCommandOutcome {
+    fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> SuggestedCommandOutcome {
         if key.kind == KeyEventKind::Release {
             return SuggestedCommandOutcome::Continue;
         }
-        let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
         let len = self.len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if bare => SuggestedCommandOutcome::Cancel,
-            KeyCode::Char('j') | KeyCode::Down if bare => {
+        match menu::PaneKey::of(key, shortcuts) {
+            menu::PaneKey::Bare(KeyCode::Esc) | menu::PaneKey::Shortcut('q') => {
+                SuggestedCommandOutcome::Cancel
+            }
+            menu::PaneKey::Shortcut('j') | menu::PaneKey::Bare(KeyCode::Down) => {
                 if self.cursor + 1 < len {
                     self.cursor += 1;
                 }
                 SuggestedCommandOutcome::Continue
             }
-            KeyCode::Char('k') | KeyCode::Up if bare => {
+            menu::PaneKey::Shortcut('k') | menu::PaneKey::Bare(KeyCode::Up) => {
                 self.cursor = self.cursor.saturating_sub(1);
                 SuggestedCommandOutcome::Continue
             }
-            KeyCode::Char('g') | KeyCode::Home if bare => {
+            menu::PaneKey::Shortcut('g') | menu::PaneKey::Bare(KeyCode::Home) => {
                 self.cursor = 0;
                 SuggestedCommandOutcome::Continue
             }
-            KeyCode::Char('G') if shift || bare => {
+            menu::PaneKey::Shortcut('G') | menu::PaneKey::Bare(KeyCode::End) => {
                 self.cursor = len - 1;
                 SuggestedCommandOutcome::Continue
             }
-            KeyCode::End if bare => {
-                self.cursor = len - 1;
-                SuggestedCommandOutcome::Continue
-            }
-            KeyCode::Enter | KeyCode::Char('y') if bare => {
+            menu::PaneKey::Bare(KeyCode::Enter) | menu::PaneKey::Shortcut('y') => {
                 SuggestedCommandOutcome::Copy(self.selected().clone())
             }
             _ => SuggestedCommandOutcome::Continue,
         }
     }
 
-    fn draw(&mut self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+    fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
         let box_room = brief::BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 5 {
             return None;
         }
-        let footer = [
-            Line::default(),
-            menu::keys_line(
-                inner,
-                &[
-                    (menu::Hint::Enter, "Copy"),
-                    (menu::Hint::Char('y'), "Copy"),
-                    (menu::Hint::Esc, "Cancel"),
-                ],
-            ),
-        ];
+        let mut hints = vec![(menu::Hint::Enter, "Copy")];
+        if let Some(copy) = menu::pane_hint('y', shortcuts) {
+            hints.push((copy, "Copy"));
+        }
+        hints.push((menu::Hint::Esc, "Cancel"));
+        let footer = [Line::default(), menu::keys_line(inner, &hints)];
         assert!(footer.len() < room);
         let body_room = room - footer.len();
         let count = self.len();
@@ -10902,7 +10898,8 @@ impl App {
         if let Some(Over::Dictation(dictation, under)) = &mut self.over {
             let hands_free = matches!(under, Where::HandsFree);
             let number = dictation.number();
-            return match dictation.key(key, now.steady) {
+            let shortcuts = self.sidebar.single_key_shortcuts();
+            return match dictation.key(key, now.steady, shortcuts) {
                 dictation::Keyed::Nothing => false,
                 dictation::Keyed::Changed => true,
                 dictation::Keyed::Close => {
@@ -11070,7 +11067,8 @@ impl App {
                     return true;
                 }
                 Some(Over::SuggestedCommands(picker)) => {
-                    match picker.key(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match picker.key(key, shortcuts) {
                         SuggestedCommandOutcome::Continue => {}
                         SuggestedCommandOutcome::Cancel => {
                             self.give(self.pane.side(), None, now.system);
@@ -11115,7 +11113,8 @@ impl App {
                     return true;
                 }
                 Some(Over::Brief(briefing)) => {
-                    if briefing.closes(key) {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    if briefing.closes(key, shortcuts) {
                         self.give(self.pane.side(), None, now.system);
                         return true;
                     }
@@ -18955,7 +18954,8 @@ impl App {
         };
         let (drawn, over_cursor, floating_cursor) = match &mut self.over {
             Some(Over::Brief(briefing)) => {
-                let (brief_cadence, cursor) = briefing.draw(buffer, right, now.system, reads);
+                let (brief_cadence, cursor) =
+                    briefing.draw(buffer, right, now.system, reads, shortcuts);
                 cadence.merge(brief_cadence);
                 (Drawn::Nothing, cursor, None)
             }
@@ -18994,7 +18994,7 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::SuggestedCommands(picker)) => {
-                let cursor = picker.draw(buffer, right);
+                let cursor = picker.draw(buffer, right, shortcuts);
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::QuitConfirm(confirm)) => {
@@ -19034,7 +19034,7 @@ impl App {
                     }
                     Where::Session(_) | Where::HandsFree => {}
                 }
-                let (dictation_cadence, cursor) = dictation.draw(buffer, right, now);
+                let (dictation_cadence, cursor) = dictation.draw(buffer, right, now, shortcuts);
                 cadence.merge(dictation_cadence);
                 (Drawn::Nothing, cursor, None)
             }
@@ -41995,6 +41995,210 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         assert!(app.over.is_none());
         assert_eq!(app.copies.excerpt(), Some("cargo clippy\ncargo test"));
+    }
+
+    #[test]
+    fn suggested_command_picker_respects_single_key_shortcut_modes() {
+        let make_picker = || {
+            SuggestedCommandPicker::new(
+                cmd("cargo fmt --all"),
+                cmd("cargo clippy"),
+                vec![cmd("cargo test")],
+            )
+        };
+        let render = |picker: &mut SuggestedCommandPicker, mode: SingleKeyShortcuts| {
+            let area = Rect::new(0, 0, 80, 12);
+            let mut buffer = Buffer::empty(area);
+            picker.draw(&mut buffer, area, mode);
+            painted_text(&buffer).join("\n")
+        };
+
+        let mut enabled = make_picker();
+        let enabled_screen = render(&mut enabled, SingleKeyShortcuts::Enabled);
+        assert!(
+            enabled_screen.contains("<ENTER> - Copy, <y> - Copy, <ESC> - Cancel"),
+            "{enabled_screen}"
+        );
+        assert_eq!(
+            enabled.key(
+                &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(enabled.cursor, 1);
+        assert_eq!(
+            enabled.key(
+                &KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Enabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(enabled.cursor, 2);
+        assert_eq!(
+            enabled.key(
+                &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(enabled.cursor, 0);
+        assert_eq!(
+            enabled.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            SuggestedCommandOutcome::Copy(cmd("cargo fmt --all"))
+        );
+        assert_eq!(
+            enabled.key(
+                &KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            SuggestedCommandOutcome::Cancel
+        );
+
+        let mut alt = make_picker();
+        let alt_screen = render(&mut alt, SingleKeyShortcuts::Alt);
+        assert!(
+            alt_screen.contains("<ENTER> - Copy, <Alt y> - Copy, <ESC> - Cancel"),
+            "{alt_screen}"
+        );
+        for (code, modifiers) in [
+            (KeyCode::Char('q'), KeyModifiers::NONE),
+            (KeyCode::Char('j'), KeyModifiers::NONE),
+            (KeyCode::Char('k'), KeyModifiers::NONE),
+            (KeyCode::Char('g'), KeyModifiers::NONE),
+            (KeyCode::Char('G'), KeyModifiers::SHIFT),
+            (KeyCode::Char('y'), KeyModifiers::NONE),
+        ] {
+            assert_eq!(
+                alt.key(&KeyEvent::new(code, modifiers), SingleKeyShortcuts::Alt),
+                SuggestedCommandOutcome::Continue
+            );
+            assert_eq!(alt.cursor, 0);
+        }
+        assert_eq!(
+            alt.key(
+                &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(alt.cursor, 1);
+        assert_eq!(
+            alt.key(
+                &KeyEvent::new(KeyCode::Char('G'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Alt
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(alt.cursor, 2);
+        assert_eq!(
+            alt.key(
+                &KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(alt.cursor, 1);
+        assert_eq!(
+            alt.key(
+                &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(alt.cursor, 0);
+        assert_eq!(
+            alt.key(
+                &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            SuggestedCommandOutcome::Copy(cmd("cargo fmt --all"))
+        );
+        assert_eq!(
+            alt.key(
+                &KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            SuggestedCommandOutcome::Cancel
+        );
+
+        let mut disabled = make_picker();
+        let disabled_screen = render(&mut disabled, SingleKeyShortcuts::Disabled);
+        assert!(
+            disabled_screen.contains("<ENTER> - Copy, <ESC> - Cancel"),
+            "{disabled_screen}"
+        );
+        assert!(!disabled_screen.contains("<y>"), "{disabled_screen}");
+        assert!(!disabled_screen.contains("<Alt y>"), "{disabled_screen}");
+        for (code, modifiers) in [
+            (KeyCode::Char('q'), KeyModifiers::NONE),
+            (KeyCode::Char('j'), KeyModifiers::NONE),
+            (KeyCode::Char('k'), KeyModifiers::NONE),
+            (KeyCode::Char('g'), KeyModifiers::NONE),
+            (KeyCode::Char('G'), KeyModifiers::SHIFT),
+            (KeyCode::Char('y'), KeyModifiers::NONE),
+            (KeyCode::Char('q'), KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::ALT),
+            (KeyCode::Char('y'), KeyModifiers::ALT),
+        ] {
+            assert_eq!(
+                disabled.key(
+                    &KeyEvent::new(code, modifiers),
+                    SingleKeyShortcuts::Disabled
+                ),
+                SuggestedCommandOutcome::Continue
+            );
+            assert_eq!(disabled.cursor, 0);
+        }
+        assert_eq!(
+            disabled.key(
+                &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(disabled.cursor, 1);
+        assert_eq!(
+            disabled.key(
+                &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(disabled.cursor, 2);
+        assert_eq!(
+            disabled.key(
+                &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(disabled.cursor, 1);
+        assert_eq!(
+            disabled.key(
+                &KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled
+            ),
+            SuggestedCommandOutcome::Continue
+        );
+        assert_eq!(disabled.cursor, 0);
+        assert_eq!(
+            disabled.key(
+                &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled
+            ),
+            SuggestedCommandOutcome::Copy(cmd("cargo fmt --all"))
+        );
+        assert_eq!(
+            disabled.key(
+                &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled
+            ),
+            SuggestedCommandOutcome::Cancel
+        );
     }
 
     #[test]

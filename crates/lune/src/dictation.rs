@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -227,7 +228,7 @@ impl Dictation {
         matches!(self.stage, Stage::Hearing(_))
     }
 
-    pub fn key(&mut self, key: &KeyEvent, now: Instant) -> Keyed {
+    pub fn key(&mut self, key: &KeyEvent, now: Instant, shortcuts: SingleKeyShortcuts) -> Keyed {
         let pressed = key.kind == KeyEventKind::Press;
         let chord = (key.code, key.modifiers);
         let closes = chord == (KeyCode::Esc, KeyModifiers::NONE)
@@ -259,15 +260,21 @@ impl Dictation {
                     Keyed::CancelFetch
                 } else if chord == KEY {
                     Keyed::Dictate
-                } else {
+                } else if menu::overlay_dismisses(key, shortcuts, false) {
                     Keyed::Close
+                } else {
+                    Keyed::Nothing
                 };
             }
             Stage::Fetched | Stage::Wrong(_) => {
-                return match (pressed, chord == KEY) {
-                    (true, true) => Keyed::Dictate,
-                    (true, false) => Keyed::Close,
-                    (false, _) => Keyed::Nothing,
+                return if !pressed {
+                    Keyed::Nothing
+                } else if chord == KEY {
+                    Keyed::Dictate
+                } else if menu::overlay_dismisses(key, shortcuts, true) {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
                 };
             }
         };
@@ -385,6 +392,7 @@ impl Dictation {
         buffer: &mut Buffer,
         over: Rect,
         now: Moment,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
@@ -392,15 +400,18 @@ impl Dictation {
         };
         let ((mut lines, keys, right), spinner) = match &self.stage {
             Stage::Confirm(_) => (confirm(inner), None),
-            Stage::Fetching(got) => (fetching(*got, inner), None),
+            Stage::Fetching(got) => (fetching(*got, inner, shortcuts), None),
             Stage::Fetched => {
                 let said = "The speech model is in. Hold Alt r and talk, or tap it to talk \
                     with your hands free.";
                 let lines = menu::wrap(said, inner, Style::new());
-                let keys = vec![(Hint::Alt('r'), "Dictate"), (Hint::AnyOtherKey, "Close")];
+                let keys = vec![
+                    (Hint::Alt('r'), "Dictate"),
+                    (menu::dismiss_hint(shortcuts, true, true), "Close"),
+                ];
                 ((lines, keys, String::new()), None)
             }
-            Stage::Wrong(why) => (wrong(why, inner), None),
+            Stage::Wrong(why) => (wrong(why, inner, shortcuts), None),
             Stage::Hearing(hearing) => hearing.lines(inner, now),
             Stage::Naming { said, .. } => {
                 let mut lines = menu::wrap(said.trim(), inner, Style::new());
@@ -555,7 +566,7 @@ fn confirm(inner: usize) -> Shown {
     )
 }
 
-fn fetching(got: u64, inner: usize) -> Shown {
+fn fetching(got: u64, inner: usize, shortcuts: SingleKeyShortcuts) -> Shown {
     let said = format!(
         "lune fetches its speech model, once: {} of {} MB, from Hugging Face. It goes on \
          with this box closed. Dictate once it is in.",
@@ -568,16 +579,22 @@ fn fetching(got: u64, inner: usize) -> Shown {
     let percent = got.saturating_mul(100) / speech::BYTES.max(1);
     (
         lines,
-        vec![(Hint::Esc, "Cancel"), (Hint::AnyOtherKey, "Close")],
+        vec![
+            (Hint::Esc, "Cancel"),
+            (menu::dismiss_hint(shortcuts, true, false), "Close"),
+        ],
         format!("{percent}%"),
     )
 }
 
-fn wrong(why: &str, inner: usize) -> Shown {
+fn wrong(why: &str, inner: usize, shortcuts: SingleKeyShortcuts) -> Shown {
     let lines = brief::paragraphs(why, inner, Style::new().fg(sidebar::ERROR));
     (
         lines,
-        vec![(Hint::Alt('r'), "Try again"), (Hint::AnyOtherKey, "Close")],
+        vec![
+            (Hint::Alt('r'), "Try again"),
+            (menu::dismiss_hint(shortcuts, true, true), "Close"),
+        ],
         String::new(),
     )
 }
@@ -684,7 +701,11 @@ mod tests {
         let (mut dictation, stop) = hearing(true, at);
         let held = at + Duration::from_millis(100);
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Repeat), held),
+            dictation.key(
+                &alt_r(KeyEventKind::Repeat),
+                held,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
@@ -694,7 +715,11 @@ mod tests {
             KeyEventKind::Release,
         );
         assert_eq!(
-            dictation.key(&let_go, at + Duration::from_secs(2)),
+            dictation.key(
+                &let_go,
+                at + Duration::from_secs(2),
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Changed
         );
         assert_eq!(stop.try_recv(), Ok(()));
@@ -710,18 +735,30 @@ mod tests {
         let (mut dictation, stop) = hearing(true, at);
         let tapped = at + Duration::from_millis(150);
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Release), tapped),
+            dictation.key(
+                &alt_r(KeyEventKind::Release),
+                tapped,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Changed
         );
         let typed = pressed(KeyCode::Char('x'), KeyModifiers::NONE);
         assert_eq!(
-            dictation.key(&typed, at + Duration::from_secs(1)),
+            dictation.key(
+                &typed,
+                at + Duration::from_secs(1),
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
         let again = at + Duration::from_secs(9);
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Press), again),
+            dictation.key(
+                &alt_r(KeyEventKind::Press),
+                again,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Changed
         );
         assert_eq!(stop.try_recv(), Ok(()));
@@ -734,7 +771,7 @@ mod tests {
         assert!(!dictation.unfocused());
         assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Press), at),
+            dictation.key(&alt_r(KeyEventKind::Press), at, SingleKeyShortcuts::Enabled),
             Keyed::Changed
         );
         assert_eq!(stop.try_recv(), Ok(()));
@@ -766,7 +803,10 @@ mod tests {
         let at = Instant::now();
         let (mut dictation, stop) = hearing(false, at);
         let enter = pressed(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(dictation.key(&enter, at), Keyed::Changed);
+        assert_eq!(
+            dictation.key(&enter, at, SingleKeyShortcuts::Enabled),
+            Keyed::Changed
+        );
         assert_eq!(stop.try_recv(), Ok(()));
         assert_eq!(
             ended(&mut dictation, "Run the tests."),
@@ -781,7 +821,10 @@ mod tests {
         let held = at + Duration::from_secs(2);
         let (mut let_go, _stop) = stopping_by(Stopping::Sends, found(), true, at);
         let release = alt_r(KeyEventKind::Release);
-        assert_eq!(let_go.key(&release, held), Keyed::Changed);
+        assert_eq!(
+            let_go.key(&release, held, SingleKeyShortcuts::Enabled),
+            Keyed::Changed
+        );
         assert_eq!(
             ended(&mut let_go, "Brief me."),
             Some(written("Brief me.", true)),
@@ -789,7 +832,11 @@ mod tests {
         );
         let (mut tapped, stop) = stopping_by(Stopping::Sends, found(), false, at);
         assert_eq!(
-            tapped.key(&alt_r(KeyEventKind::Press), held),
+            tapped.key(
+                &alt_r(KeyEventKind::Press),
+                held,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Changed
         );
         assert_eq!(stop.try_recv(), Ok(()));
@@ -806,7 +853,10 @@ mod tests {
         );
         let (mut cancelled, _stop) = stopping_by(Stopping::Sends, found(), true, at);
         let esc = pressed(KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(cancelled.key(&esc, at), Keyed::Close);
+        assert_eq!(
+            cancelled.key(&esc, at, SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -831,7 +881,10 @@ mod tests {
             } else {
                 KeyModifiers::CONTROL
             };
-            assert_eq!(dictation.key(&pressed(key, modifiers), at), Keyed::Close);
+            assert_eq!(
+                dictation.key(&pressed(key, modifiers), at, SingleKeyShortcuts::Enabled),
+                Keyed::Close
+            );
             drop(dictation);
             assert_eq!(stop.try_recv(), Err(TryRecvError::Disconnected));
         }
@@ -858,11 +911,18 @@ mod tests {
         );
         assert!(!dictation.turning());
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Release), at),
+            dictation.key(
+                &alt_r(KeyEventKind::Release),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         let typed = pressed(KeyCode::Char('x'), KeyModifiers::NONE);
-        assert_eq!(dictation.key(&typed, at), Keyed::Close);
+        assert_eq!(
+            dictation.key(&typed, at, SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -871,11 +931,15 @@ mod tests {
         let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
         dictation.fetched(&Fetched::Ended(Ok(())));
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Release), at),
+            dictation.key(
+                &alt_r(KeyEventKind::Release),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Press), at),
+            dictation.key(&alt_r(KeyEventKind::Press), at, SingleKeyShortcuts::Enabled),
             Keyed::Dictate
         );
     }
@@ -883,6 +947,16 @@ mod tests {
     const Z: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
 
     fn shown(dictation: &Dictation, width: u16, height: u16, now: Instant) -> Vec<String> {
+        shown_with(dictation, width, height, now, SingleKeyShortcuts::Enabled)
+    }
+
+    fn shown_with(
+        dictation: &Dictation,
+        width: u16,
+        height: u16,
+        now: Instant,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Vec<String> {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
         for row in area.rows() {
@@ -895,6 +969,7 @@ mod tests {
                 system: SystemTime::UNIX_EPOCH,
                 steady: now,
             },
+            shortcuts,
         );
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != "z") {
             assert!(
@@ -953,7 +1028,10 @@ mod tests {
             "│ /thermo-nuclear-review review this                       │"
         );
         let enter = pressed(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(dictation.key(&enter, at), Keyed::Changed);
+        assert_eq!(
+            dictation.key(&enter, at, SingleKeyShortcuts::Enabled),
+            Keyed::Changed
+        );
         assert_eq!(stop.try_recv(), Ok(()));
         let said = "Review this with the thermonuclear review skill.";
         assert_eq!(
@@ -986,7 +1064,7 @@ mod tests {
             let named = Skills::Found(skills(&["tigerstyle"]));
             let (mut dictation, _stop) = hearing_of(named, false, at);
             dictation.spoken(Spoken::Words(shown.to_owned()), at);
-            dictation.key(&enter, at);
+            dictation.key(&enter, at, SingleKeyShortcuts::Enabled);
             let said = sent.said.clone();
             assert_eq!(ended(&mut dictation, &said), Some(sent), "{shown:?}");
         }
@@ -1030,7 +1108,7 @@ mod tests {
         let at = Instant::now();
         let (mut dictation, _stop) = hearing_of(Skills::Finding, false, at);
         let enter = pressed(KeyCode::Enter, KeyModifiers::NONE);
-        dictation.key(&enter, at);
+        dictation.key(&enter, at, SingleKeyShortcuts::Enabled);
         assert_eq!(ended(&mut dictation, "Slash hand off."), None);
         assert!(dictation.turning());
         let lines = shown(&dictation, 60, 9, at);
@@ -1039,9 +1117,12 @@ mod tests {
             "│ Slash hand off.                                          │"
         );
         assert!(lines[4].contains("Writing what you said…"), "{lines:?}");
-        assert_eq!(dictation.key(&enter, at), Keyed::Nothing);
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Press), at),
+            dictation.key(&enter, at, SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            dictation.key(&alt_r(KeyEventKind::Press), at, SingleKeyShortcuts::Enabled),
             Keyed::Nothing
         );
         let found = dictation.found(Ok(skills(&["handoff"])));
@@ -1050,7 +1131,10 @@ mod tests {
         let (mut dictation, _stop) = hearing_of(Skills::Finding, true, at);
         assert_eq!(ended(&mut dictation, "Slash hand off."), None);
         let esc = pressed(KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(dictation.key(&esc, at), Keyed::Close);
+        assert_eq!(
+            dictation.key(&esc, at, SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
     }
 
     #[test]
@@ -1117,26 +1201,43 @@ mod tests {
         assert!(drawn.contains("<ESC> - Cancel"), "{drawn}");
 
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            dictation.key(
+                &pressed(KeyCode::Char('x'), KeyModifiers::NONE),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert_eq!(
             dictation.key(
                 &KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
-                at
+                at,
+                SingleKeyShortcuts::Enabled
             ),
             Keyed::Nothing
         );
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Enter, KeyModifiers::NONE), at),
+            dictation.key(
+                &pressed(KeyCode::Enter, KeyModifiers::NONE),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Download(voiced)
         );
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Esc, KeyModifiers::NONE), at),
+            dictation.key(
+                &pressed(KeyCode::Esc, KeyModifiers::NONE),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Char('c'), KeyModifiers::CONTROL), at),
+            dictation.key(
+                &pressed(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
     }
@@ -1146,19 +1247,31 @@ mod tests {
         let at = Instant::now();
         let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Esc, KeyModifiers::NONE), at),
+            dictation.key(
+                &pressed(KeyCode::Esc, KeyModifiers::NONE),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::CancelFetch
         );
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Char('c'), KeyModifiers::CONTROL), at),
+            dictation.key(
+                &pressed(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::CancelFetch
         );
         assert_eq!(
-            dictation.key(&pressed(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            dictation.key(
+                &pressed(KeyCode::Char('x'), KeyModifiers::NONE),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Press), at),
+            dictation.key(&alt_r(KeyEventKind::Press), at, SingleKeyShortcuts::Enabled),
             Keyed::Dictate
         );
     }
@@ -1176,13 +1289,111 @@ mod tests {
         );
         let at = Instant::now();
         assert_eq!(
-            dictation.key(&KeyEvent::new(KEY.0, KEY.1), at),
+            dictation.key(
+                &KeyEvent::new(KEY.0, KEY.1),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Dictate
         );
         assert_eq!(
-            dictation.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            dictation.key(
+                &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                at,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Close
         );
+    }
+
+    #[test]
+    fn dictation_overlays_respect_single_key_shortcut_modes() {
+        let at = Instant::now();
+        let bare_x = pressed(KeyCode::Char('x'), KeyModifiers::NONE);
+        let bare_q = pressed(KeyCode::Char('q'), KeyModifiers::NONE);
+        let alt_q = pressed(KeyCode::Char('q'), KeyModifiers::ALT);
+        let enter = pressed(KeyCode::Enter, KeyModifiers::NONE);
+        let space = pressed(KeyCode::Char(' '), KeyModifiers::NONE);
+        let esc = pressed(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_c = pressed(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        for mode in [SingleKeyShortcuts::Alt, SingleKeyShortcuts::Disabled] {
+            let mut fetching = Dictation::fetching(NonZeroU64::MIN, 0);
+            assert_eq!(fetching.key(&bare_x, at, mode), Keyed::Nothing);
+            assert_eq!(fetching.key(&bare_q, at, mode), Keyed::Nothing);
+            assert_eq!(
+                fetching.key(&alt_q, at, mode),
+                if mode == SingleKeyShortcuts::Alt {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
+                }
+            );
+            assert_eq!(fetching.key(&esc, at, mode), Keyed::CancelFetch);
+            assert_eq!(fetching.key(&ctrl_c, at, mode), Keyed::CancelFetch);
+            assert_eq!(fetching.key(&enter, at, mode), Keyed::Close);
+            assert_eq!(fetching.key(&space, at, mode), Keyed::Close);
+            assert_eq!(
+                fetching.key(&alt_r(KeyEventKind::Press), at, mode),
+                Keyed::Dictate
+            );
+            let fetching_drawn = shown_with(&fetching, 60, 10, at, mode).join("\n");
+            assert!(
+                fetching_drawn.contains("<ESC> - Cancel, <ENTER> - Close"),
+                "{fetching_drawn}"
+            );
+
+            let mut fetched = Dictation::fetching(NonZeroU64::MIN, 0);
+            fetched.fetched(&Fetched::Ended(Ok(())));
+            assert_eq!(fetched.key(&bare_x, at, mode), Keyed::Nothing);
+            assert_eq!(fetched.key(&bare_q, at, mode), Keyed::Nothing);
+            assert_eq!(
+                fetched.key(&alt_q, at, mode),
+                if mode == SingleKeyShortcuts::Alt {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
+                }
+            );
+            assert_eq!(fetched.key(&esc, at, mode), Keyed::Close);
+            assert_eq!(fetched.key(&ctrl_c, at, mode), Keyed::Close);
+            assert_eq!(fetched.key(&enter, at, mode), Keyed::Close);
+            assert_eq!(fetched.key(&space, at, mode), Keyed::Close);
+            assert_eq!(
+                fetched.key(&alt_r(KeyEventKind::Press), at, mode),
+                Keyed::Dictate
+            );
+            let fetched_drawn = shown_with(&fetched, 60, 10, at, mode).join("\n");
+            assert!(
+                fetched_drawn.contains("<Alt r> - Dictate, <ESC> - Close"),
+                "{fetched_drawn}"
+            );
+
+            let mut wrong = Dictation::wrong(NonZeroU64::MIN, "no voice");
+            assert_eq!(wrong.key(&bare_x, at, mode), Keyed::Nothing);
+            assert_eq!(wrong.key(&bare_q, at, mode), Keyed::Nothing);
+            assert_eq!(
+                wrong.key(&alt_q, at, mode),
+                if mode == SingleKeyShortcuts::Alt {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
+                }
+            );
+            assert_eq!(wrong.key(&esc, at, mode), Keyed::Close);
+            assert_eq!(wrong.key(&ctrl_c, at, mode), Keyed::Close);
+            assert_eq!(wrong.key(&enter, at, mode), Keyed::Close);
+            assert_eq!(wrong.key(&space, at, mode), Keyed::Close);
+            assert_eq!(
+                wrong.key(&alt_r(KeyEventKind::Press), at, mode),
+                Keyed::Dictate
+            );
+            let wrong_drawn = shown_with(&wrong, 60, 10, at, mode).join("\n");
+            assert!(
+                wrong_drawn.contains("<Alt r> - Try again, <ESC> - Close"),
+                "{wrong_drawn}"
+            );
+        }
     }
 
     #[test]
@@ -1199,7 +1410,11 @@ mod tests {
         );
         dictation.spoken(Spoken::Listening, at);
         assert_eq!(
-            dictation.key(&alt_r(KeyEventKind::Release), at + TAP + TAP),
+            dictation.key(
+                &alt_r(KeyEventKind::Release),
+                at + TAP + TAP,
+                SingleKeyShortcuts::Enabled
+            ),
             Keyed::Nothing
         );
         assert!(stop.try_recv().is_err());

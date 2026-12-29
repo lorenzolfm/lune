@@ -10545,12 +10545,13 @@ impl SidebarState {
     }
 
     fn interactive_menu_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
-        if key.code == KeyCode::Char(menu::ALL_KEYS)
+        let shortcuts = self.single_key_shortcuts;
+        if BareKey::shortcut(key, shortcuts)
+            .is_some_and(|bare| bare.code() == KeyCode::Char(menu::ALL_KEYS))
             && self.modes.open_all_keys_from_sidebar_interactive()
         {
             return Asked::Nothing;
         }
-        let shortcuts = self.single_key_shortcuts;
         self.drive_open_interactive(wall, |menu| menu.key(key, shortcuts))
     }
 
@@ -24119,6 +24120,43 @@ mod tests {
             "{unfocused:#?}"
         );
         assert!(!shows_at(&mut sidebar, now, header));
+    }
+
+    #[test]
+    fn interactive_menu_question_mark_respects_single_key_shortcut_modes() {
+        let header = "─ All keys ─";
+        let now = moment(160_000);
+        let open_sidebar_menu = |mode: SingleKeyShortcuts| {
+            let mut sidebar = two_sessions();
+            sidebar.focus(Keys::Sidebar, test_wall());
+            sidebar.set_single_key_shortcuts(mode);
+            assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
+            assert!(!shows_at(&mut sidebar, now, header));
+            sidebar
+        };
+
+        let mut enabled = open_sidebar_menu(SingleKeyShortcuts::Enabled);
+        assert_eq!(enabled.key(&char('?'), now), Asked::Nothing);
+        assert!(shows_at(&mut enabled, now, header));
+
+        let mut disabled = open_sidebar_menu(SingleKeyShortcuts::Disabled);
+        assert_eq!(disabled.key(&char('?'), now), Asked::Nothing);
+        assert!(!shows_at(&mut disabled, now, header));
+        let alt_q = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT);
+        assert_eq!(disabled.key(&alt_q, now), Asked::Nothing);
+        assert!(!shows_at(&mut disabled, now, header));
+
+        let mut alt = open_sidebar_menu(SingleKeyShortcuts::Alt);
+        assert_eq!(alt.key(&char('?'), now), Asked::Nothing);
+        assert!(!shows_at(&mut alt, now, header));
+        assert_eq!(alt.key(&alt_q, now), Asked::Nothing);
+        assert!(shows_at(&mut alt, now, header));
+
+        let mut alt_shift = open_sidebar_menu(SingleKeyShortcuts::Alt);
+        let alt_shift_q =
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(alt_shift.key(&alt_shift_q, now), Asked::Nothing);
+        assert!(shows_at(&mut alt_shift, now, header));
     }
 
     #[test]
