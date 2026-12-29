@@ -1,4 +1,3 @@
-import Foundation
 import SwiftUI
 import Testing
 import UIKit
@@ -9,6 +8,26 @@ import UIKit
 @MainActor
 struct DecorativeSpinnerAccessibilityTests {
     private static let waitsMax = 200
+    private static let visitedNodesMax = 1_024
+
+    @Test func decorativeSpinnerHidesEveryConfigurationFromVoiceOver() async throws {
+        let configurations: [(ControlSize?, Color?)] = [
+            (nil, nil),
+            (.small, nil),
+            (nil, Palette.mute),
+            (.mini, Palette.mute),
+        ]
+        for (controlSize, tint) in configurations {
+            let nodes = try await mountedAccessibilityNodes(
+                HStack(spacing: 8) {
+                    DecorativeSpinner(controlSize: controlSize, tint: tint)
+                    Text("Working…")
+                }
+            )
+            #expect(nodes.count == 1)
+            #expect(nodes.compactMap(\.accessibilityLabel) == ["Working…"])
+        }
+    }
 
     @Test func inlineBusyLabelHidesDecorativeSpinnerFromVoiceOver() async throws {
         let nodes = try await mountedAccessibilityNodes(
@@ -44,6 +63,13 @@ struct DecorativeSpinnerAccessibilityTests {
         #expect(nodes.compactMap(\.accessibilityLabel) == ["Reconnecting to the terminal"])
     }
 
+    @Test func errorNoticeRetryingHidesDecorativeSpinnerFromVoiceOver() async throws {
+        let nodes = try await mountedAccessibilityNodes(
+            ErrorNotice("Request failed", retry: {}, retryStatus: .retrying))
+        #expect(nodes.count == 2)
+        #expect(nodes.compactMap(\.accessibilityLabel) == ["Error: Request failed", "Retrying…"])
+    }
+
     private func mountedAccessibilityNodes<Content: View>(
         _ content: Content
     ) async throws -> [NSObject] {
@@ -52,9 +78,16 @@ struct DecorativeSpinnerAccessibilityTests {
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: content)
         window.isHidden = false
-        defer { window.isHidden = true }
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
 
-        for _ in 0..<Self.waitsMax where accessibilityNodes(in: window).isEmpty {
+        for _ in 0..<Self.waitsMax {
+            let nodes = accessibilityNodes(in: window)
+            if !nodes.isEmpty {
+                return nodes
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
 
@@ -63,14 +96,32 @@ struct DecorativeSpinnerAccessibilityTests {
         return nodes
     }
 
-    private func accessibilityNodes(in root: Any) -> [NSObject] {
-        guard let object = root as? NSObject else { return [] }
-        var nodes = object.isAccessibilityElement ? [object] : []
-        if let children = object.accessibilityElements, !children.isEmpty {
-            nodes.append(contentsOf: children.flatMap(accessibilityNodes))
-        } else if let view = object as? UIView {
-            nodes.append(contentsOf: view.subviews.flatMap(accessibilityNodes))
+    private func accessibilityNodes(in root: NSObject) -> [NSObject] {
+        var stack: [NSObject] = [root]
+        var nodes: [NSObject] = []
+        var visitedCount = 0
+
+        while let object = stack.popLast() {
+            precondition(
+                visitedCount < Self.visitedNodesMax,
+                "accessibility hierarchy exceeded traversal bound"
+            )
+            visitedCount += 1
+
+            if object.isAccessibilityElement {
+                nodes.append(object)
+            }
+            if let children = object.accessibilityElements, !children.isEmpty {
+                for case let element as NSObject in children.reversed() {
+                    stack.append(element)
+                }
+            } else if let view = object as? UIView {
+                for subview in view.subviews.reversed() {
+                    stack.append(subview)
+                }
+            }
         }
+        assert(nodes.count <= visitedCount)
         return nodes
     }
 }
