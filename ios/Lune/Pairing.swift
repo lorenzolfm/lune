@@ -68,14 +68,19 @@ final class PairingCoordinator {
         announcements: AnnouncementBus,
         presentAlertOnError: Bool = false
     ) async -> Result<String, PairingFailure> {
+        assert(!link.host.isEmpty)
+        assert(!link.token.isEmpty)
         guard !isPairing else {
             return .failure(PairingFailure(message: "Pairing is already in progress."))
         }
         isPairing = true
         let pending = announcements.post(
             Spoken.pairingMachine, settles: AnnouncementBus.busySettle)
+        assert(announcements.isPending(pending))
         defer {
+            assert(isPairing)
             announcements.cancel(pending)
+            assert(!announcements.isPending(pending))
             isPairing = false
         }
         do {
@@ -109,12 +114,10 @@ struct PairingFailure: Error, Equatable {
 extension Spoken {
     static let pairingMachine = Spoken("Pairing…", .low)
 
-    static func cameraUnavailable(_ reason: String) -> Spoken {
-        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return Spoken.error("Camera unavailable")
-        }
-        return Spoken.error("Camera unavailable: \(trimmed)")
+    static func cameraUnavailable(_ reason: QRScannerUnavailable) -> Spoken {
+        assert(!reason.message.isEmpty)
+        assert(reason.message == reason.message.trimmingCharacters(in: .whitespacesAndNewlines))
+        return Spoken.error("Camera unavailable: \(reason.message)")
     }
 }
 
@@ -305,7 +308,7 @@ struct QRScannerState: Equatable, Sendable {
         if let reason = QRScannerUnavailable.initial(
             isSupported: isSupported, isAvailable: isAvailable)
         {
-            phase = .unavailable(reason)
+            markUnavailable(reason)
             assert(unavailable == reason)
             assert(invalidNotice == nil)
         } else if case .unavailable = phase {

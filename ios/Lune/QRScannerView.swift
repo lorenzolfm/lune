@@ -52,8 +52,7 @@ struct QRScannerSheet: View {
                 }
             }
         }
-        .onAppear { announcements.uncover(surface) }
-        .onDisappear { announcements.close(surface) }
+        .announce(state.unavailable.map(Spoken.cameraUnavailable), surface: surface)
     }
 
     private func handlePayloads(_ payloads: [String]) -> Bool {
@@ -73,9 +72,7 @@ struct QRScannerSheet: View {
     }
 
     private func handleUnavailable(_ reason: QRScannerUnavailable) {
-        if state.markUnavailable(reason) {
-            announcements.post(Spoken.cameraUnavailable(reason.message), on: surface)
-        }
+        state.markUnavailable(reason)
     }
 
     private func unavailableView(_ reason: QRScannerUnavailable) -> some View {
