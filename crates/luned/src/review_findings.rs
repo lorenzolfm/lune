@@ -310,9 +310,16 @@ pub fn open_handoff_findings(
     state_dir: &Path,
     pr: &GitHubPullPage,
 ) -> Vec<crate::transcripts::HandoffFinding> {
-    let Ok(Some((_, report, _))) = review_store::latest_loaded_review_for_pull(state_dir, pr)
-    else {
-        return Vec::new();
+    let report = match review_store::latest_loaded_review_for_pull(state_dir, pr) {
+        Ok(Some((_, report, _))) => report,
+        Ok(None) => return Vec::new(),
+        Err(why) => {
+            crate::log::say(&format!(
+                "handoff review findings for {} could not be read: {why}",
+                pr.url()
+            ));
+            return Vec::new();
+        }
     };
     report
         .findings()

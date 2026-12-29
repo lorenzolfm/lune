@@ -3391,7 +3391,7 @@ pub enum Asked {
         on: Machine,
         terminal: TerminalKey,
         cwd: Dir,
-        pr_url: Option<String>,
+        pr_page: Option<checks::PullPage>,
     },
     Shortcut(Shortcut),
     Brief(Brief),
@@ -5984,7 +5984,10 @@ impl Sidebar {
         &self,
         on: &Machine,
         terminal: TerminalKey,
-    ) -> (Option<lune_domain::agent::Harness>, Option<String>) {
+    ) -> (
+        Option<lune_domain::agent::Harness>,
+        Option<luned::transcripts::SessionId>,
+    ) {
         let Some(seen) = self.state().seen(on) else {
             return (None, None);
         };
@@ -5993,18 +5996,12 @@ impl Sidebar {
         };
         let harness = agent
             .harness
-            .and_then(|raw| match luned::api::Harness::try_from(raw) {
-                Ok(luned::api::Harness::ClaudeCode) => {
-                    Some(lune_domain::agent::Harness::ClaudeCode)
-                }
-                Ok(luned::api::Harness::Pi) => Some(lune_domain::agent::Harness::Pi),
-                Ok(luned::api::Harness::Antigravity) => {
-                    Some(lune_domain::agent::Harness::Antigravity)
-                }
-                Ok(luned::api::Harness::Codex) => Some(lune_domain::agent::Harness::Codex),
-                _ => None,
-            });
-        (harness, agent.session_id.clone())
+            .and_then(|raw| lune_domain::agent::Harness::said(Some(raw)).ok());
+        let session_id = agent
+            .session_id
+            .as_deref()
+            .and_then(luned::transcripts::SessionId::parse);
+        (harness, session_id)
     }
 
     pub fn rebased(&mut self, menu: MenuId, rebased: Result<Rebased, Unrebased>) -> Asked {
@@ -12980,13 +12977,13 @@ impl SidebarState {
             WaitingWants::Handoff {
                 terminal,
                 cwd,
-                pr_url,
+                pr_page,
             } => Asked::Handoff {
                 menu: number,
                 on,
                 terminal,
                 cwd,
-                pr_url,
+                pr_page,
             },
             WaitingWants::Prunes { dir } => Asked::Prunes {
                 menu: number,

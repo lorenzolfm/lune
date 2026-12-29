@@ -3474,9 +3474,9 @@ enum Effect {
         menu: MenuId,
         on: Machine,
         source_harness: Option<lune_domain::agent::Harness>,
-        session_id: Option<String>,
+        session_id: Option<SessionId>,
         cwd: Dir,
-        pr_url: Option<String>,
+        pr_page: Option<PullPage>,
     },
     Brief {
         number: BriefId,
@@ -5037,7 +5037,7 @@ impl Runner {
                 source_harness,
                 session_id,
                 cwd,
-                pr_url,
+                pr_page,
             } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned,
@@ -5053,12 +5053,14 @@ impl Runner {
                     }
                 };
                 if let Err(busy) = crate::switch_handoff::keep(
-                    menu,
-                    on,
-                    source_harness,
-                    session_id,
-                    cwd,
-                    pr_url,
+                    crate::switch_handoff::HandoffRequest {
+                        menu,
+                        on,
+                        source_harness,
+                        session_id,
+                        cwd,
+                        pr_page,
+                    },
                     luned,
                     &self.events,
                 ) {
@@ -9200,20 +9202,8 @@ impl App {
                 true
             }
             Event::Handoff { menu, handoff } => {
-                let handed = match &mut self.over {
-                    Some(Over::Picker(picker)) => picker.handoff(menu, handoff),
-                    _ => Err(handoff),
-                };
-                match handed {
-                    Ok((slot, did)) => {
-                        self.sidebar.release_wait(slot);
-                        self.picked(did, now);
-                    }
-                    Err(handoff) => {
-                        let asked = self.sidebar.handoff(menu, handoff);
-                        self.follow(asked, now);
-                    }
-                }
+                let asked = self.sidebar.handoff(menu, handoff);
+                self.follow(asked, now);
                 true
             }
             Event::Hardware { on, used } => {
@@ -14145,7 +14135,7 @@ impl App {
                 on,
                 terminal,
                 cwd,
-                pr_url,
+                pr_page,
             } => {
                 let (source_harness, session_id) = self.sidebar.seated_agent(&on, terminal);
                 self.queue_effect(Effect::Handoff {
@@ -14154,7 +14144,7 @@ impl App {
                     source_harness,
                     session_id,
                     cwd,
-                    pr_url,
+                    pr_page,
                 });
             }
             Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),

@@ -1830,7 +1830,7 @@ enum StartWaitKind {
     Handoff {
         beside: Beside,
         dir: Dir,
-        pr_url: Option<String>,
+        pr_page: Option<PullPage>,
         harness: Harness,
         options: LaunchOptions,
     },
@@ -1895,14 +1895,14 @@ impl StartWait {
             StartWaitKind::Handoff {
                 beside,
                 dir,
-                pr_url,
+                pr_page,
                 harness,
                 options,
             } => {
                 let wants = WaitingWants::Handoff {
                     terminal: beside.view.key(),
                     cwd: dir,
-                    pr_url,
+                    pr_page,
                 };
                 (
                     Wait(WaitKind::Handoff {
@@ -2091,23 +2091,6 @@ impl Wait {
             unreachable!("rebased event routed to a non-rebasing wait");
         };
         finish_rebased(on, harness, resolves, &branch, rebased)
-    }
-
-    #[must_use]
-    pub fn finish_handoff(
-        self,
-        handoff: Result<crate::switch_handoff::KeptHandoff, String>,
-        on: &Machine,
-    ) -> Done {
-        let WaitKind::Handoff {
-            beside,
-            harness,
-            options,
-        } = self.0
-        else {
-            unreachable!("handoff event routed to a non-handoff wait");
-        };
-        finish_handoff(on, beside, harness, &options, handoff)
     }
 }
 
@@ -3007,7 +2990,7 @@ enum Offer<'t> {
     FixChecks(ChecksIn<'t>),
     OpenTerminal(OpenPlace<'t>, Placing),
     NewAgent(OpenPlace<'t>),
-    SwitchHarness(Beside, Dir, Option<String>),
+    SwitchHarness(Beside, Dir, Option<PullPage>),
     SleepView(ViewId),
     WakeView(ViewId),
     NewWelcome(WorktreeId, Option<ViewKey>),
@@ -4107,16 +4090,16 @@ impl Context {
             Action::SwitchHarness => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     let shelved = view.shelved.as_ref().filter(|shelved| shelved.has_agent)?;
-                    let pr_url = shelved
+                    let pr_page = shelved
                         .folder
                         .pull_request
                         .as_ref()
                         .or(worktree.pull_request.as_ref())
-                        .map(|pr| pr.page.url().to_owned());
+                        .map(|pr| pr.page.clone());
                     Offer::SwitchHarness(
                         ViewAt { worktree, view }.beside(),
                         shelved.folder.dir.clone(),
-                        pr_url,
+                        pr_page,
                     )
                 }
                 Focus::Machine
@@ -4917,7 +4900,7 @@ pub enum WaitingWants {
     Handoff {
         terminal: TerminalKey,
         cwd: Dir,
-        pr_url: Option<String>,
+        pr_page: Option<PullPage>,
     },
 }
 
@@ -5735,7 +5718,7 @@ enum InteractiveStage {
         keys: Keys,
         beside: Beside,
         dir: Dir,
-        pr_url: Option<String>,
+        pr_page: Option<PullPage>,
     },
     Asking {
         keys: Keys,
@@ -6219,12 +6202,12 @@ impl InteractiveMenu {
                     skills_asked,
                 )
             }
-            Offer::SwitchHarness(beside, dir, pr_url) => stays(
+            Offer::SwitchHarness(beside, dir, pr_page) => stays(
                 InteractiveStage::SwitchHarness {
                     keys,
                     beside,
                     dir,
-                    pr_url,
+                    pr_page,
                 },
                 InteractiveWants::Nothing,
                 skills_asked,
@@ -6659,7 +6642,7 @@ impl InteractiveMenu {
                 mut keys,
                 beside,
                 dir,
-                pr_url,
+                pr_page,
             } => {
                 let harness = keys.agent.harness();
                 let wants = if let Some(wants) = keys.launch.key(harness, key) {
@@ -6684,7 +6667,7 @@ impl InteractiveMenu {
                         StartWait(StartWaitKind::Handoff {
                             beside,
                             dir,
-                            pr_url,
+                            pr_page,
                             harness,
                             options,
                         }),
@@ -6698,7 +6681,7 @@ impl InteractiveMenu {
                         keys,
                         beside,
                         dir,
-                        pr_url,
+                        pr_page,
                     },
                     wants,
                     skills_asked,
@@ -7795,12 +7778,16 @@ fn finish_handoff(
             return Done::Wrong(format!("menu: handoff for terminal {view}: {why}"));
         }
     };
+    let files = [kept.path()];
     let prompt = crate::switch_handoff::prompt(&kept);
-    let files = [kept.path.as_str()];
-    let opens = match Argv::launch_with_files(harness, options, Some(prompt), &files) {
-        Ok(argv) => Opens::Command(argv),
-        Err(why) => return unstarted(format!("switch harness from terminal {view}"), &why),
-    };
+    let opens =
+        match Argv::launch_with_files(harness, options, Some(prompt), &files).or_else(|_| {
+            let compact = crate::switch_handoff::compact_prompt(&kept);
+            Argv::launch_with_files(harness, options, Some(compact), &files)
+        }) {
+            Ok(argv) => Opens::Command(argv),
+            Err(why) => return unstarted(format!("switch harness from terminal {view}"), &why),
+        };
     Done::Open {
         on: on.clone(),
         placing: Placing::Tab,
@@ -17951,7 +17938,7 @@ mod tests {
             panic!("waiting menu should convert into HandoffMenu");
         };
 
-        let kept = crate::switch_handoff::KeptHandoff {
+        let kept = crate::switch_handoff::KeptHandoff::of_api(luned::api::KeepHandoffResponse {
             path: "/tmp/lune/handoffs/test-handoff.md".to_owned(),
             estimated_tokens: 512,
             turns_included: 4,
@@ -17959,7 +17946,8 @@ mod tests {
             findings_included: 0,
             has_transcript: true,
             notice: None,
-        };
+        })
+        .unwrap();
         let done = handoff_menu.handed_off(Ok(kept));
         let Done::Open {
             opens: Opens::Command(argv),
@@ -17978,5 +17966,58 @@ mod tests {
                 .iter()
                 .all(|arg| arg.len() <= lune_domain::projects::LINE_BYTES_MAX)
         );
+    }
+
+    #[test]
+    fn finish_handoff_falls_back_to_compact_prompt_when_full_argv_exceeds_line_limit() {
+        let mut agent_row = row();
+        agent_row.shelved.as_mut().unwrap().has_agent = true;
+        let agent_view = Context::of_view(
+            Machine::Local,
+            directory("/w/lune"),
+            worktree_row_data(),
+            agent_row,
+            Origin::Sidebar,
+        );
+        let InteractiveDid::Interactive(menu, _) = Menu::acting(
+            MenuId::first(),
+            &agent_view,
+            Action::SwitchHarness,
+            PICKED,
+            Begun::Menu,
+        ) else {
+            panic!("expected SwitchHarness to open harness picker");
+        };
+        let InteractiveDid::Waiting(waiting, _) = menu.key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            SingleKeyShortcuts::Enabled,
+        ) else {
+            panic!("expected Enter to request handoff bundle");
+        };
+        let Ok(handoff_menu) = waiting.into_handoff() else {
+            panic!("waiting menu should convert into HandoffMenu");
+        };
+
+        let long_path = format!("/tmp/{}/handoff.md", "segment/".repeat(25));
+        let quoted_notice = "'".repeat(220);
+        let kept = crate::switch_handoff::KeptHandoff::of_api(luned::api::KeepHandoffResponse {
+            path: long_path.clone(),
+            estimated_tokens: 40,
+            turns_included: 0,
+            turns_omitted: 0,
+            findings_included: 0,
+            has_transcript: false,
+            notice: Some(quoted_notice),
+        })
+        .unwrap();
+        let done = handoff_menu.handed_off(Ok(kept));
+        let Done::Open {
+            opens: Opens::Command(argv),
+            ..
+        } = done
+        else {
+            panic!("expected compact-prompt fallback to succeed");
+        };
+        assert!(argv.args().iter().any(|arg| arg.contains(&long_path)));
     }
 }

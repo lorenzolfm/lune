@@ -1396,16 +1396,42 @@ impl StepPrompt {
         };
         let raw = match handoff {
             Some(handoff) => {
-                let combined = match handoff_context {
-                    Some(bundle) if !bundle.trim().is_empty() => {
-                        format!(
-                            "{}\n\n{}\n\n{}",
-                            handoff.lead(),
-                            bundle.trim(),
-                            raw.as_str()
-                        )
+                let lead = handoff.lead();
+                let max_before_suffix = lune_domain::flows::STEP_PROMPT_BYTES_MAX
+                    .saturating_sub(ops::STEP_PROMPT_SUFFIX_BYTES_MAX);
+                let base_bytes = lead
+                    .len()
+                    .saturating_add(raw.as_str().len())
+                    .saturating_add(4);
+                let bundle_budget = max_before_suffix.saturating_sub(base_bytes);
+                let fitted_bundle = handoff_context.and_then(|bundle| {
+                    const ELLIPSIS: &str = "…";
+                    const HANDOFF_INLINE_MIN_BYTES: usize = 64;
+                    let cleaned = if bundle.as_bytes().contains(&0) {
+                        bundle.replace('\0', "")
+                    } else {
+                        bundle.to_owned()
+                    };
+                    let trimmed = cleaned.trim();
+                    if trimmed.is_empty() || bundle_budget == 0 {
+                        return None;
                     }
-                    _ => format!("{}\n\n{}", handoff.lead(), raw.as_str()),
+                    if trimmed.len() <= bundle_budget {
+                        return Some(trimmed.to_owned());
+                    }
+                    if bundle_budget < HANDOFF_INLINE_MIN_BYTES {
+                        return None;
+                    }
+                    let limit = bundle_budget.saturating_sub(ELLIPSIS.len());
+                    let cut = trimmed.floor_char_boundary(limit);
+                    let mut out = trimmed[..cut].to_owned();
+                    out.push_str(ELLIPSIS);
+                    assert!(out.len() <= bundle_budget);
+                    Some(out)
+                });
+                let combined = match fitted_bundle {
+                    Some(bundle) => format!("{lead}\n\n{bundle}\n\n{}", raw.as_str()),
+                    None => format!("{lead}\n\n{}", raw.as_str()),
                 };
                 StepPromptText::parse(combined)?
             }
@@ -6198,7 +6224,7 @@ impl Actor {
                     session_id.as_ref(),
                     cwd,
                     &findings,
-                    crate::transcripts::HANDOFF_TOKENS_DEFAULT,
+                    crate::transcripts::HandoffBudget::DEFAULT,
                 );
                 Some(bundle.markdown)
             });
@@ -13975,5 +14001,29 @@ mod tests {
         assert!(text.as_str().contains(handoff.lead().as_str()));
         assert!(text.as_str().contains("# Session Handoff"));
         assert!(text.as_str().contains("Keep auth working"));
+    }
+
+    #[test]
+    fn step_prompt_text_with_handoff_sanitizes_nul_and_fits_near_byte_limit() {
+        let handoff: lune_domain::flows::Handoff = serde_json::from_str(
+            r#"{"from":"claude","stage_index":0,"detail":null,"session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        )
+        .unwrap();
+        let base_prompt = "a".repeat(
+            lune_domain::flows::STEP_PROMPT_BYTES_MAX - ops::STEP_PROMPT_SUFFIX_BYTES_MAX - 2048,
+        );
+        let huge_handoff = format!("# Session Handoff\0\n\n{}", "b".repeat(16_384));
+        let text = StepPrompt::Helper(base_prompt)
+            .text_with_handoff(
+                FlowHarness::Codex,
+                FlowPolicy::default_policy().step_limits(),
+                Some(&handoff),
+                Some(&huge_handoff),
+                || std::time::SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(text.as_str().len() <= lune_domain::flows::STEP_PROMPT_BYTES_MAX);
+        assert!(!text.as_str().as_bytes().contains(&0));
+        assert!(text.as_str().contains(handoff.lead().as_str()));
     }
 }

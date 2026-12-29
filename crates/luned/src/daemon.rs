@@ -606,6 +606,7 @@ async fn sweep_keeps(folder: PathBuf) -> Infallible {
             keeps::sweep_kind(&folder, images::FOLDER, now);
             keeps::sweep_kind(&folder, printed::FOLDER, now);
             keeps::sweep_kind(&folder, checks::FOLDER, now);
+            keeps::sweep_kind(&folder, transcripts::HANDOFF_KEPT_KIND, now);
         });
         if let Err(error) = swept.await
             && !error.is_cancelled()
@@ -1209,7 +1210,13 @@ impl Daemon for Host {
                 Ok(api::Harness::Pi) => Some(Harness::Pi),
                 Ok(api::Harness::Antigravity) => Some(Harness::Antigravity),
                 Ok(api::Harness::Codex) => Some(Harness::Codex),
-                Ok(api::Harness::Custom | api::Harness::Unspecified) => None,
+                Ok(api::Harness::Custom) => None,
+                Ok(api::Harness::Unspecified) => {
+                    return Err(InvalidRequest::new(
+                        "source_harness: unspecified harness is not valid",
+                    )
+                    .into());
+                }
                 Err(_) => {
                     return Err(InvalidRequest::new(format!(
                         "source_harness: unknown harness {raw}"
@@ -1220,29 +1227,17 @@ impl Daemon for Host {
             None => None,
         };
         let budget = match budget_tokens {
-            Some(tokens) => {
-                let tokens = usize::try_from(tokens).unwrap_or(transcripts::HANDOFF_TOKENS_MAX);
-                if !(transcripts::HANDOFF_TOKENS_MIN..=transcripts::HANDOFF_TOKENS_MAX)
-                    .contains(&tokens)
-                {
-                    return Err(InvalidRequest::new(format!(
-                        "budget_tokens: must be in {}..={}",
-                        transcripts::HANDOFF_TOKENS_MIN,
-                        transcripts::HANDOFF_TOKENS_MAX
-                    ))
-                    .into());
-                }
-                tokens
-            }
-            None => transcripts::HANDOFF_TOKENS_DEFAULT,
+            Some(tokens) => transcripts::HandoffBudget::parse(tokens)
+                .map_err(|why| InvalidRequest::new(format!("budget_tokens: {why}")))?,
+            None => transcripts::HandoffBudget::DEFAULT,
         };
-        let pr = match pr_url.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => Some(
+        let pr = pr_url
+            .as_deref()
+            .map(|raw| {
                 lune_protocol::github::GitHubPullPage::parse(raw)
-                    .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))?,
-            ),
-            _ => None,
-        };
+                    .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))
+            })
+            .transpose()?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .keep_handoff(KeepHandoffRequest {
@@ -1250,8 +1245,8 @@ impl Daemon for Host {
                     source_harness,
                     session_id: session_id.map(|id| id.as_str().to_owned()),
                     cwd: cwd.as_str().to_owned(),
-                    budget_tokens,
-                    pr_url,
+                    budget_tokens: budget_tokens.map(|_| budget.tokens_u32()),
+                    pr_url: pr.map(|page| page.url().to_owned()),
                 })
                 .await;
         }
@@ -1261,14 +1256,20 @@ impl Daemon for Host {
         let kept = blocking(move || -> Result<_, PreconditionFailed> {
             let runtime =
                 folder::find().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
-            let findings = pr
-                .as_ref()
-                .and_then(|page| {
-                    state::folder().ok().map(|state_dir| {
+            let findings = match pr.as_ref() {
+                Some(page) => match state::folder() {
+                    Ok(state_dir) => {
                         crate::review_findings::open_handoff_findings(&state_dir, page)
-                    })
-                })
-                .unwrap_or_default();
+                    }
+                    Err(why) => {
+                        log::say(&format!(
+                            "handoff review findings skipped because state folder is unset: {why}"
+                        ));
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
             let bundle = transcripts::build_session_handoff(
                 &folders,
                 &runs_in,
@@ -1282,14 +1283,18 @@ impl Daemon for Host {
                 .map_err(PreconditionFailed::new)
         })
         .await??;
+        let has_transcript = kept.bundle.has_transcript();
+        let turns_included = u32::try_from(kept.bundle.turns_included()).unwrap_or(u32::MAX);
+        let turns_omitted = u32::try_from(kept.bundle.turns_omitted()).unwrap_or(u32::MAX);
+        let notice = kept.bundle.notice().map(str::to_owned);
         Ok(Response::new(KeepHandoffResponse {
             path: kept.path,
             estimated_tokens: u32::try_from(kept.bundle.estimated_tokens).unwrap_or(u32::MAX),
-            turns_included: u32::try_from(kept.bundle.turns_included).unwrap_or(u32::MAX),
-            turns_omitted: u32::try_from(kept.bundle.turns_omitted).unwrap_or(u32::MAX),
+            turns_included,
+            turns_omitted,
             findings_included: u32::try_from(kept.bundle.findings_included).unwrap_or(u32::MAX),
-            has_transcript: kept.bundle.has_transcript,
-            notice: kept.bundle.notice,
+            has_transcript,
+            notice,
         }))
     }
 

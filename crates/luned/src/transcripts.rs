@@ -3589,22 +3589,62 @@ fn spaced(text: &str) -> String {
     words.join(" ")
 }
 
-pub const HANDOFF_TOKENS_DEFAULT: usize = 16_000;
+pub const HANDOFF_TOKENS_DEFAULT: u32 = 16_000;
 
-pub const HANDOFF_TOKENS_MIN: usize = 64;
+pub const HANDOFF_TOKENS_MIN: u32 = 64;
 
-pub const HANDOFF_TOKENS_MAX: usize = 64_000;
+pub const HANDOFF_TOKENS_MAX: u32 = 64_000;
 
 pub const HANDOFF_CHARS_PER_TOKEN: usize = 4;
 
 pub const HANDOFF_KEPT_KIND: &str = "handoffs";
 
+pub const HANDOFF_FOLDER_BYTES_MAX: u64 = 64 * 1024 * 1024;
+
 const HANDOFF_TOOL_SUMMARY_CHARS: usize = 200;
 
+const HANDOFF_TURNS_MAX: usize = 256;
+
+const HANDOFF_TOOLS_PER_TURN_MAX: usize = 32;
+
+const HANDOFF_TRUNCATED_TURN_TOKENS_MIN: usize = 16;
+
+const _: () = assert!(size_of::<usize>() >= size_of::<u32>());
 const _: () = assert!(HANDOFF_TOKENS_MIN > 0);
 const _: () = assert!(HANDOFF_TOKENS_DEFAULT >= HANDOFF_TOKENS_MIN);
 const _: () = assert!(HANDOFF_TOKENS_DEFAULT <= HANDOFF_TOKENS_MAX);
 const _: () = assert!(HANDOFF_CHARS_PER_TOKEN > 0);
+const _: () = assert!(HANDOFF_FOLDER_BYTES_MAX > 0);
+const _: () = assert!(HANDOFF_TURNS_MAX > 0);
+const _: () = assert!(HANDOFF_TOOLS_PER_TURN_MAX > 0);
+const _: () = assert!(HANDOFF_TRUNCATED_TURN_TOKENS_MIN > 0);
+const _: () = assert!(HANDOFF_TRUNCATED_TURN_TOKENS_MIN < HANDOFF_TOKENS_MIN as usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffBudget(u32);
+
+impl HandoffBudget {
+    pub const DEFAULT: Self = Self(HANDOFF_TOKENS_DEFAULT);
+
+    pub fn parse(tokens: u32) -> Result<Self, String> {
+        if !(HANDOFF_TOKENS_MIN..=HANDOFF_TOKENS_MAX).contains(&tokens) {
+            return Err(format!(
+                "must be in {HANDOFF_TOKENS_MIN}..={HANDOFF_TOKENS_MAX}"
+            ));
+        }
+        Ok(Self(tokens))
+    }
+
+    #[must_use]
+    pub const fn tokens(self) -> usize {
+        self.0 as usize
+    }
+
+    #[must_use]
+    pub const fn tokens_u32(self) -> u32 {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoffRole {
@@ -3662,14 +3702,59 @@ impl HandoffFinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffContent {
+    Transcript {
+        turns_included: usize,
+        turns_omitted: usize,
+    },
+    Fallback {
+        notice: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandoffBundle {
     pub markdown: String,
     pub estimated_tokens: usize,
-    pub turns_included: usize,
-    pub turns_omitted: usize,
     pub findings_included: usize,
-    pub has_transcript: bool,
-    pub notice: Option<String>,
+    pub content: HandoffContent,
+}
+
+impl HandoffBundle {
+    #[must_use]
+    pub const fn has_transcript(&self) -> bool {
+        matches!(self.content, HandoffContent::Transcript { .. })
+    }
+
+    #[must_use]
+    pub const fn turns_included(&self) -> usize {
+        match self.content {
+            HandoffContent::Transcript { turns_included, .. } => turns_included,
+            HandoffContent::Fallback { .. } => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn turns_omitted(&self) -> usize {
+        match self.content {
+            HandoffContent::Transcript { turns_omitted, .. } => turns_omitted,
+            HandoffContent::Fallback { .. } => 0,
+        }
+    }
+
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        match &self.content {
+            HandoffContent::Transcript { .. } => None,
+            HandoffContent::Fallback { notice } => Some(notice.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum HandoffSource<'a> {
+    Transcript(&'a ExtractedTranscript),
+    Fallback(&'a str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3684,12 +3769,31 @@ pub struct ExtractedTranscript {
     pub turns: Vec<HandoffTurn>,
 }
 
+fn strip_nul(text: &str) -> String {
+    let cleaned = if text.as_bytes().contains(&0) {
+        text.replace('\0', "")
+    } else {
+        text.to_owned()
+    };
+    assert!(!cleaned.as_bytes().contains(&0));
+    cleaned
+}
+
+fn already_recorded_paragraph(existing: &str, candidate: &str) -> bool {
+    existing == candidate
+        || existing
+            .strip_suffix(candidate)
+            .is_some_and(|prefix| prefix.ends_with("\n\n"))
+}
+
 #[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    text.chars().count().div_ceil(HANDOFF_CHARS_PER_TOKEN)
+    let tokens = text.chars().count().div_ceil(HANDOFF_CHARS_PER_TOKEN);
+    assert!(tokens > 0);
+    tokens
 }
 
 fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
@@ -3702,6 +3806,10 @@ fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     }
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
+    assert!(out.chars().count() <= max_chars);
+    if !text.is_empty() {
+        assert_ne!(out, "");
+    }
     out
 }
 
@@ -3712,7 +3820,7 @@ fn extract_turn_parts(
     if record["isSidechain"].as_bool() == Some(true) {
         return (None, None, Vec::new());
     }
-    match harness {
+    let (user, assistant, tools) = match harness {
         TranscriptHarness::Claude => match record["type"].as_str() {
             Some("user") => {
                 if record["isMeta"].as_bool() == Some(true)
@@ -3859,50 +3967,81 @@ fn extract_turn_parts(
             )
             | None => (None, None, Vec::new()),
         },
+    };
+    let clean_opt = |opt: Option<String>| {
+        opt.map(|text| strip_nul(&text))
+            .filter(|text| !text.trim().is_empty())
+    };
+    let tools = tools
+        .into_iter()
+        .map(|tool| strip_nul(&tool))
+        .filter(|tool| !tool.trim().is_empty())
+        .collect();
+    (clean_opt(user), clean_opt(assistant), tools)
+}
+
+fn push_bounded_tools(target: &mut Vec<String>, incoming: Vec<String>) {
+    assert!(target.len() <= HANDOFF_TOOLS_PER_TURN_MAX);
+    target.extend(incoming);
+    if target.len() > HANDOFF_TOOLS_PER_TURN_MAX {
+        let drop_count = target.len() - HANDOFF_TOOLS_PER_TURN_MAX;
+        target.drain(0..drop_count);
     }
+    assert!(target.len() <= HANDOFF_TOOLS_PER_TURN_MAX);
 }
 
 fn push_handoff_record(
-    turns: &mut Vec<HandoffTurn>,
+    turns: &mut VecDeque<HandoffTurn>,
     user: Option<String>,
     assistant: Option<String>,
     tools: Vec<String>,
 ) {
+    assert!(turns.len() <= HANDOFF_TURNS_MAX);
     if let Some(text) = user {
-        turns.push(HandoffTurn {
+        if turns.len() == HANDOFF_TURNS_MAX {
+            turns.pop_front();
+        }
+        turns.push_back(HandoffTurn {
             role: HandoffRole::User,
             text,
             tools: Vec::new(),
         });
+        assert!(turns.len() <= HANDOFF_TURNS_MAX);
         return;
     }
     if assistant.is_none() && tools.is_empty() {
         return;
     }
-    if let Some(last) = turns.last_mut()
+    if let Some(last) = turns.back_mut()
         && last.role == HandoffRole::Assistant
     {
         if let Some(text) = assistant
-            && last.text != text
+            && !already_recorded_paragraph(&last.text, &text)
         {
             if !last.text.is_empty() {
                 last.text.push_str("\n\n");
             }
             last.text.push_str(&text);
         }
-        last.tools.extend(tools);
+        push_bounded_tools(&mut last.tools, tools);
         return;
     }
-    turns.push(HandoffTurn {
+    let mut bounded_tools = Vec::new();
+    push_bounded_tools(&mut bounded_tools, tools);
+    if turns.len() == HANDOFF_TURNS_MAX {
+        turns.pop_front();
+    }
+    turns.push_back(HandoffTurn {
         role: HandoffRole::Assistant,
         text: assistant.unwrap_or_default(),
-        tools,
+        tools: bounded_tools,
     });
+    assert!(turns.len() <= HANDOFF_TURNS_MAX);
 }
 
 fn extract_turns_from_lines(harness: TranscriptHarness, lines: &str) -> ExtractedTranscript {
     let mut original_prompt = None;
-    let mut turns = Vec::new();
+    let mut turns = VecDeque::new();
     for line in lines.lines() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -3915,9 +4054,10 @@ fn extract_turns_from_lines(harness: TranscriptHarness, lines: &str) -> Extracte
         }
         push_handoff_record(&mut turns, user, assistant, tools);
     }
+    assert!(turns.len() <= HANDOFF_TURNS_MAX);
     ExtractedTranscript {
         original_prompt,
-        turns,
+        turns: turns.into_iter().collect(),
     }
 }
 
@@ -3965,12 +4105,13 @@ fn format_handoff_turn(turn: &HandoffTurn) -> String {
     match turn.role {
         HandoffRole::User => {
             out.push_str("### User\n\n");
-            out.push_str(turn.text.trim());
+            out.push_str(strip_nul(&turn.text).trim());
             out.push('\n');
         }
         HandoffRole::Assistant => {
             out.push_str("### Assistant\n\n");
-            let trimmed = turn.text.trim();
+            let cleaned = strip_nul(&turn.text);
+            let trimmed = cleaned.trim();
             if !trimmed.is_empty() {
                 out.push_str(trimmed);
                 out.push('\n');
@@ -3981,26 +4122,39 @@ fn format_handoff_turn(turn: &HandoffTurn) -> String {
                 }
                 out.push_str("Tools:\n");
                 for tool in &turn.tools {
-                    let _ = writeln!(out, "- {tool}");
+                    let tool = strip_nul(tool);
+                    writeln!(out, "- {tool}").expect("writing to String is infallible");
                 }
             }
         }
     }
+    assert!(!out.as_bytes().contains(&0));
     out
 }
 
 fn format_handoff_finding(finding: &HandoffFinding) -> String {
     let mut out = format!(
         "- [{}] `{}:{}` ({}): {}\n",
-        finding.id, finding.path, finding.lines, finding.tag, finding.summary
+        strip_nul(&finding.id),
+        strip_nul(&finding.path),
+        strip_nul(&finding.lines),
+        strip_nul(&finding.tag),
+        strip_nul(&finding.summary),
     );
     if let Some(body) = &finding.body {
-        let trimmed = body.trim();
+        let cleaned = strip_nul(body);
+        let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
-            let _ = writeln!(out, "  {}", one_line(trimmed, 240));
+            writeln!(out, "  {}", one_line(trimmed, 240)).expect("writing to String is infallible");
         }
     }
+    assert!(!out.as_bytes().contains(&0));
     out
+}
+
+fn omission_notice(turns_omitted: usize, budget: usize) -> String {
+    assert!(turns_omitted > 0);
+    format!("_({turns_omitted} earlier turn(s) omitted to fit the {budget}-token budget.)_\n\n")
 }
 
 #[must_use]
@@ -4008,54 +4162,102 @@ pub fn build_handoff_bundle(
     source_harness: Option<Harness>,
     session_id: Option<&SessionId>,
     cwd: &Dir,
-    extracted: Option<&ExtractedTranscript>,
+    source: HandoffSource<'_>,
     findings: &[HandoffFinding],
-    budget_tokens: usize,
-    notice: Option<String>,
+    budget: HandoffBudget,
 ) -> HandoffBundle {
-    let budget = budget_tokens.clamp(HANDOFF_TOKENS_MIN, HANDOFF_TOKENS_MAX);
+    let budget_tokens = budget.tokens();
+    assert!(budget_tokens >= HANDOFF_TOKENS_MIN as usize);
+    assert!(budget_tokens <= HANDOFF_TOKENS_MAX as usize);
+
+    let (extracted, notice) = match source {
+        HandoffSource::Transcript(extracted) => {
+            assert!(
+                extracted.original_prompt.is_some() || !extracted.turns.is_empty(),
+                "transcript handoff source must hold a prompt or turn"
+            );
+            (Some(extracted), None)
+        }
+        HandoffSource::Fallback(notice) => {
+            let notice = strip_nul(notice);
+            assert!(
+                !notice.trim().is_empty(),
+                "fallback notice must be non-empty"
+            );
+            (None, Some(notice))
+        }
+    };
+
     let mut markdown = String::from("# Session Handoff\n\n");
     if let Some(harness) = source_harness {
-        let _ = writeln!(markdown, "- Source harness: {}", harness.program());
+        writeln!(markdown, "- Source harness: {}", harness.program())
+            .expect("writing to String is infallible");
     }
     if let Some(id) = session_id {
-        let _ = writeln!(markdown, "- Source session: {}", id.as_str());
+        writeln!(markdown, "- Source session: {}", id.as_str())
+            .expect("writing to String is infallible");
     }
-    let _ = writeln!(markdown, "- Worktree: {}", cwd.as_str());
+    writeln!(markdown, "- Worktree: {}", strip_nul(cwd.as_str()))
+        .expect("writing to String is infallible");
     if let Some(note) = &notice {
-        let _ = writeln!(markdown, "- Note: {note}");
+        writeln!(markdown, "- Note: {note}").expect("writing to String is infallible");
     }
     markdown.push('\n');
 
     let mut used = estimate_tokens(&markdown);
-    let has_transcript =
-        extracted.is_some_and(|t| t.original_prompt.is_some() || !t.turns.is_empty());
+
+    let recent_turns: &[HandoffTurn] = match extracted {
+        Some(extracted) => {
+            if extracted.turns.first().is_some_and(|first| {
+                first.role == HandoffRole::User
+                    && extracted.original_prompt.as_deref() == Some(first.text.as_str())
+            }) {
+                &extracted.turns[1..]
+            } else {
+                &extracted.turns
+            }
+        }
+        None => &[],
+    };
 
     if let Some(original) = extracted.and_then(|t| t.original_prompt.as_deref()) {
+        let original = strip_nul(original);
         let heading = "## Original Request\n\n";
-        let remaining = budget.saturating_sub(used + estimate_tokens(heading) + 2);
-        let body = if estimate_tokens(original) <= remaining {
-            original.to_owned()
-        } else {
-            truncate_to_tokens(original, remaining.max(16))
-        };
-        markdown.push_str(heading);
-        markdown.push_str(&body);
-        markdown.push_str("\n\n");
-        used = estimate_tokens(&markdown);
+        let overhead = estimate_tokens(heading) + 1;
+        let remaining = budget_tokens.saturating_sub(used.saturating_add(overhead));
+        if remaining > 0 {
+            let cap = if !findings.is_empty() || !recent_turns.is_empty() {
+                (remaining / 2)
+                    .max(HANDOFF_TRUNCATED_TURN_TOKENS_MIN)
+                    .min(remaining)
+            } else {
+                remaining
+            };
+            let body = if estimate_tokens(&original) <= cap {
+                original
+            } else {
+                truncate_to_tokens(&original, cap)
+            };
+            if !body.is_empty() {
+                markdown.push_str(heading);
+                markdown.push_str(&body);
+                markdown.push_str("\n\n");
+                used = estimate_tokens(&markdown);
+            }
+        }
     }
 
     let mut findings_included = 0usize;
     if !findings.is_empty() {
         let heading = "## Open Review Findings\n\n";
         let heading_tokens = estimate_tokens(heading);
-        if used + heading_tokens < budget {
+        if used.saturating_add(heading_tokens) < budget_tokens {
             let mut section = String::from(heading);
             let mut section_tokens = heading_tokens;
             for finding in findings {
                 let formatted = format_handoff_finding(finding);
                 let cost = estimate_tokens(&formatted);
-                if used + section_tokens + cost > budget {
+                if used.saturating_add(section_tokens).saturating_add(cost) > budget_tokens {
                     break;
                 }
                 section.push_str(&formatted);
@@ -4072,59 +4274,117 @@ pub fn build_handoff_bundle(
 
     let mut turns_included = 0usize;
     let mut turns_omitted = 0usize;
-    if let Some(extracted) = extracted {
-        let recent_turns: &[HandoffTurn] = if extracted.turns.first().is_some_and(|first| {
-            first.role == HandoffRole::User
-                && extracted.original_prompt.as_deref() == Some(first.text.as_str())
-        }) {
-            &extracted.turns[1..]
+    if !recent_turns.is_empty() {
+        let heading = "## Recent Conversation\n\n";
+        let heading_tokens = estimate_tokens(heading);
+        let max_notice_tokens = if recent_turns.len() > 1 {
+            estimate_tokens(&omission_notice(recent_turns.len(), budget_tokens))
         } else {
-            &extracted.turns
+            0
         };
-
-        if !recent_turns.is_empty() {
-            let heading = "## Recent Conversation\n\n";
-            let heading_tokens = estimate_tokens(heading);
-            let mut selected_rev = Vec::new();
-            let mut turns_tokens = 0usize;
-            for turn in recent_turns.iter().rev() {
-                let formatted = format_handoff_turn(turn);
-                let cost = estimate_tokens(&formatted) + 1;
-                if used + heading_tokens + turns_tokens + cost <= budget {
-                    selected_rev.push(formatted);
-                    turns_tokens += cost;
-                } else {
-                    break;
-                }
+        let mut selected_rev = Vec::new();
+        let mut turns_tokens = 0usize;
+        for (idx, turn) in recent_turns.iter().rev().enumerate() {
+            let formatted = format_handoff_turn(turn);
+            let cost = estimate_tokens(&formatted) + 1;
+            let earlier_remaining = recent_turns.len() - (idx + 1);
+            let reserved_notice = if earlier_remaining > 0 {
+                max_notice_tokens
+            } else {
+                0
+            };
+            if used
+                .saturating_add(heading_tokens)
+                .saturating_add(reserved_notice)
+                .saturating_add(turns_tokens)
+                .saturating_add(cost)
+                <= budget_tokens
+            {
+                selected_rev.push(formatted);
+                turns_tokens += cost;
+            } else {
+                break;
             }
-            turns_included = selected_rev.len();
-            turns_omitted = recent_turns.len().saturating_sub(turns_included);
-            if turns_included > 0 {
-                markdown.push_str(heading);
-                if turns_omitted > 0 {
-                    let _ = writeln!(
-                        markdown,
-                        "_({turns_omitted} earlier turn(s) omitted to fit the {budget}-token budget.)_\n"
-                    );
-                }
-                for formatted in selected_rev.into_iter().rev() {
-                    markdown.push_str(&formatted);
-                    markdown.push('\n');
-                }
+        }
+        if selected_rev.is_empty()
+            && let Some(newest) = recent_turns.last()
+        {
+            let earlier_remaining = recent_turns.len() - 1;
+            let reserved_notice = if earlier_remaining > 0 {
+                max_notice_tokens
+            } else {
+                0
+            };
+            let avail = budget_tokens.saturating_sub(
+                used.saturating_add(heading_tokens)
+                    .saturating_add(reserved_notice)
+                    .saturating_add(1),
+            );
+            if avail >= HANDOFF_TRUNCATED_TURN_TOKENS_MIN {
+                let formatted = format_handoff_turn(newest);
+                selected_rev.push(truncate_to_tokens(&formatted, avail));
+            }
+        }
+        turns_included = selected_rev.len();
+        turns_omitted = recent_turns.len() - turns_included;
+        if turns_included > 0 {
+            markdown.push_str(heading);
+            if turns_omitted > 0 {
+                markdown.push_str(&omission_notice(turns_omitted, budget_tokens));
+            }
+            for formatted in selected_rev.into_iter().rev() {
+                markdown.push_str(&formatted);
+                markdown.push('\n');
             }
         }
     }
 
+    assert!(!markdown.as_bytes().contains(&0));
+    assert!(findings_included <= findings.len());
     let estimated_tokens = estimate_tokens(&markdown);
+    let content = if let Some(notice) = notice {
+        assert_eq!(turns_included, 0);
+        assert_eq!(turns_omitted, 0);
+        HandoffContent::Fallback { notice }
+    } else {
+        assert_eq!(turns_included + turns_omitted, recent_turns.len());
+        HandoffContent::Transcript {
+            turns_included,
+            turns_omitted,
+        }
+    };
     HandoffBundle {
         markdown,
         estimated_tokens,
-        turns_included,
-        turns_omitted,
         findings_included,
-        has_transcript,
-        notice,
+        content,
     }
+}
+
+fn fallback_tail(findings: &[HandoffFinding]) -> &'static str {
+    if findings.is_empty() {
+        "starting with worktree metadata only."
+    } else {
+        "starting with worktree metadata and open review findings."
+    }
+}
+
+fn find_handoff_transcript(
+    folders: &Folders,
+    runs_in: &RunsIn,
+    reader: TranscriptHarness,
+    id: &SessionId,
+    cwd: &Dir,
+) -> io::Result<Option<PathBuf>> {
+    if reader == TranscriptHarness::Claude
+        && runs_in.claude_cwds(id).is_empty()
+        && let Some(root) = folders.folder(TranscriptHarness::Claude)
+        && let Some(found) =
+            find_in_expected_dir(&root.join("projects"), &Cwd::Folder(cwd.clone()), id)
+    {
+        return Ok(Some(found));
+    }
+    folders.find(reader, id, runs_in)
 }
 
 #[must_use]
@@ -4135,113 +4395,121 @@ pub fn build_session_handoff(
     session_id: Option<&SessionId>,
     cwd: &Dir,
     findings: &[HandoffFinding],
-    budget_tokens: usize,
+    budget: HandoffBudget,
 ) -> HandoffBundle {
+    let tail = fallback_tail(findings);
     let Some(harness) = source_harness else {
+        let notice = format!("Source agent has no readable transcript harness; {tail}");
         return build_handoff_bundle(
             None,
             session_id,
             cwd,
-            None,
+            HandoffSource::Fallback(&notice),
             findings,
-            budget_tokens,
-            Some("Source agent has no readable transcript harness; starting with worktree metadata only.".to_owned()),
+            budget,
         );
     };
     let Some(reader) = TranscriptHarness::of(harness) else {
+        let notice = format!(
+            "Source harness {} does not expose a transcript reader; {tail}",
+            harness.program()
+        );
         return build_handoff_bundle(
             Some(harness),
             session_id,
             cwd,
-            None,
+            HandoffSource::Fallback(&notice),
             findings,
-            budget_tokens,
-            Some(format!(
-                "Source harness {} does not expose a transcript reader; starting with worktree metadata only.",
-                harness.program()
-            )),
+            budget,
         );
     };
     let Some(id) = session_id else {
+        let notice = format!(
+            "Source {} agent has no recorded session id yet; {tail}",
+            harness.program()
+        );
         return build_handoff_bundle(
             Some(harness),
             None,
             cwd,
-            None,
+            HandoffSource::Fallback(&notice),
             findings,
-            budget_tokens,
-            Some(format!(
-                "Source {} agent has no recorded session id yet; starting with worktree metadata only.",
-                harness.program()
-            )),
+            budget,
         );
     };
-    match folders.find(reader, id, runs_in) {
+    match find_handoff_transcript(folders, runs_in, reader, id, cwd) {
         Ok(Some(path)) => match extract_transcript(&path, reader) {
             Ok(extracted) if extracted.original_prompt.is_some() || !extracted.turns.is_empty() => {
                 build_handoff_bundle(
                     Some(harness),
                     Some(id),
                     cwd,
-                    Some(&extracted),
+                    HandoffSource::Transcript(&extracted),
                     findings,
-                    budget_tokens,
-                    None,
+                    budget,
                 )
             }
-            Ok(_) => build_handoff_bundle(
-                Some(harness),
-                Some(id),
-                cwd,
-                None,
-                findings,
-                budget_tokens,
-                Some(format!(
-                    "Transcript for {} session {} had no readable turns yet; starting with worktree metadata only.",
+            Ok(_) => {
+                let notice = format!(
+                    "Transcript for {} session {} had no readable turns yet; {tail}",
                     harness.program(),
                     id.as_str()
-                )),
-            ),
-            Err(error) => build_handoff_bundle(
-                Some(harness),
-                Some(id),
-                cwd,
-                None,
-                findings,
-                budget_tokens,
-                Some(format!(
-                    "Could not read transcript for {} session {} ({error}); starting with worktree metadata only.",
+                );
+                build_handoff_bundle(
+                    Some(harness),
+                    Some(id),
+                    cwd,
+                    HandoffSource::Fallback(&notice),
+                    findings,
+                    budget,
+                )
+            }
+            Err(error) => {
+                let notice = format!(
+                    "Could not read transcript for {} session {} ({error}); {tail}",
                     harness.program(),
                     id.as_str()
-                )),
-            ),
+                );
+                build_handoff_bundle(
+                    Some(harness),
+                    Some(id),
+                    cwd,
+                    HandoffSource::Fallback(&notice),
+                    findings,
+                    budget,
+                )
+            }
         },
-        Ok(None) => build_handoff_bundle(
-            Some(harness),
-            Some(id),
-            cwd,
-            None,
-            findings,
-            budget_tokens,
-            Some(format!(
-                "No transcript file found for {} session {}; starting with worktree metadata only.",
+        Ok(None) => {
+            let notice = format!(
+                "No transcript file found for {} session {}; {tail}",
                 harness.program(),
                 id.as_str()
-            )),
-        ),
-        Err(error) => build_handoff_bundle(
-            Some(harness),
-            Some(id),
-            cwd,
-            None,
-            findings,
-            budget_tokens,
-            Some(format!(
-                "Could not locate transcript for {} session {} ({error}); starting with worktree metadata only.",
+            );
+            build_handoff_bundle(
+                Some(harness),
+                Some(id),
+                cwd,
+                HandoffSource::Fallback(&notice),
+                findings,
+                budget,
+            )
+        }
+        Err(error) => {
+            let notice = format!(
+                "Could not locate transcript for {} session {} ({error}); {tail}",
                 harness.program(),
                 id.as_str()
-            )),
-        ),
+            );
+            build_handoff_bundle(
+                Some(harness),
+                Some(id),
+                cwd,
+                HandoffSource::Fallback(&notice),
+                findings,
+                budget,
+            )
+        }
     }
 }
 
@@ -4250,9 +4518,15 @@ pub fn write_handoff_bundle(
     bundle: HandoffBundle,
     now: SystemTime,
 ) -> Result<KeptHandoff, String> {
+    assert!(runtime.is_absolute(), "runtime folder must be absolute");
+    assert_ne!(bundle.markdown, "", "handoff bundle is non-empty");
+    assert!(!bundle.markdown.as_bytes().contains(&0));
     let mut draft = keeps::Draft::new(runtime, HANDOFF_KEPT_KIND, "md", now)?;
-    draft.write(bundle.markdown.as_bytes())?;
+    let bytes = bundle.markdown.as_bytes();
+    draft.make_room(bytes.len() as u64, HANDOFF_FOLDER_BYTES_MAX);
+    draft.write(bytes)?;
     let path = draft.keep()?;
+    assert!(path.starts_with('/'), "kept handoff path is absolute");
     Ok(KeptHandoff { path, bundle })
 }
 
@@ -6705,9 +6979,9 @@ mod tests {
             Some(&claude_id),
             &cwd,
             &[],
-            HANDOFF_TOKENS_DEFAULT,
+            HandoffBudget::DEFAULT,
         );
-        assert!(claude.has_transcript);
+        assert!(claude.has_transcript());
         assert!(claude.markdown.contains("Implement daemon handoff builder"));
         assert!(
             claude
@@ -6715,7 +6989,7 @@ mod tests {
                 .contains("Added budget enforcement and tests.")
         );
         assert!(claude.markdown.contains("Read"));
-        assert_eq!(claude.turns_omitted, 0);
+        assert_eq!(claude.turns_omitted(), 0);
 
         let pi = build_session_handoff(
             &folders,
@@ -6724,9 +6998,9 @@ mod tests {
             Some(&pi_id),
             &cwd,
             &[],
-            HANDOFF_TOKENS_DEFAULT,
+            HandoffBudget::DEFAULT,
         );
-        assert!(pi.has_transcript);
+        assert!(pi.has_transcript());
         assert!(pi.markdown.contains("Fix the sidebar layout"));
         assert!(pi.markdown.contains("Checking sidebar.rs"));
         assert!(pi.markdown.contains("Bash"));
@@ -6738,9 +7012,9 @@ mod tests {
             Some(&anti_id),
             &cwd,
             &[],
-            HANDOFF_TOKENS_DEFAULT,
+            HandoffBudget::DEFAULT,
         );
-        assert!(anti.has_transcript);
+        assert!(anti.has_transcript());
         assert!(anti.markdown.contains("Refactor retry loop"));
         assert!(anti.markdown.contains("Updated retry backoff."));
         assert!(anti.markdown.contains("run_command"));
@@ -6752,9 +7026,9 @@ mod tests {
             Some(&codex_id),
             &cwd,
             &[],
-            HANDOFF_TOKENS_DEFAULT,
+            HandoffBudget::DEFAULT,
         );
-        assert!(codex.has_transcript);
+        assert!(codex.has_transcript());
         assert!(codex.markdown.contains("Add KeepHandoff RPC"));
         assert!(codex.markdown.contains("Wired KeepHandoff in daemon.rs."));
         assert!(codex.markdown.contains("exec_command"));
@@ -6791,17 +7065,18 @@ mod tests {
             summary: "Validate token budget bounds".to_owned(),
             body: None,
         }];
+        let budget = HandoffBudget::parse(180).unwrap();
 
         let bundle = build_handoff_bundle(
             Some(Harness::ClaudeCode),
             None,
             &cwd,
-            Some(&extracted),
+            HandoffSource::Transcript(&extracted),
             &findings,
-            180,
-            None,
+            budget,
         );
-        assert!(bundle.has_transcript);
+        assert!(bundle.has_transcript());
+        assert!(bundle.estimated_tokens <= budget.tokens());
         assert!(
             bundle
                 .markdown
@@ -6810,7 +7085,7 @@ mod tests {
         assert!(bundle.markdown.contains("Validate token budget bounds"));
         assert!(bundle.markdown.contains("newest-turn-marker final status"));
         assert!(!bundle.markdown.contains("oldest-turn-marker"));
-        assert!(bundle.turns_omitted >= 1);
+        assert!(bundle.turns_omitted() >= 1);
         assert_eq!(bundle.findings_included, 1);
     }
 
@@ -6827,10 +7102,10 @@ mod tests {
             None,
             &cwd,
             &[],
-            HANDOFF_TOKENS_DEFAULT,
+            HandoffBudget::DEFAULT,
         );
-        assert!(!custom.has_transcript);
-        assert!(custom.notice.is_some());
+        assert!(!custom.has_transcript());
+        assert!(custom.notice().is_some());
         assert!(custom.markdown.contains("/tmp/fallback-repo"));
 
         let missing_id = SessionId::parse("55555555-5555-5555-5555-555555555555").unwrap();
@@ -6841,10 +7116,10 @@ mod tests {
             Some(&missing_id),
             &cwd,
             &[],
-            HANDOFF_TOKENS_DEFAULT,
+            HandoffBudget::DEFAULT,
         );
-        assert!(!missing.has_transcript);
-        assert!(missing.notice.is_some());
+        assert!(!missing.has_transcript());
+        assert!(missing.notice().is_some());
         assert!(
             missing
                 .markdown
@@ -6863,15 +7138,15 @@ mod tests {
             Some(Harness::Codex),
             None,
             &cwd,
-            None,
+            HandoffSource::Fallback("fallback test notice"),
             &[],
-            HANDOFF_TOKENS_DEFAULT,
-            Some("fallback test notice".to_owned()),
+            HandoffBudget::DEFAULT,
         );
         let expected_markdown = bundle.markdown.clone();
         let kept = write_handoff_bundle(runtime.path(), bundle, SystemTime::UNIX_EPOCH).unwrap();
         let kept_path = Path::new(&kept.path);
-        assert!(kept_path.starts_with(runtime.path().join(HANDOFF_KEPT_KIND)));
+        let expected_dir = fs::canonicalize(runtime.path().join(HANDOFF_KEPT_KIND)).unwrap();
+        assert!(kept_path.starts_with(&expected_dir));
         assert_eq!(
             kept_path.extension().and_then(|ext| ext.to_str()),
             Some("md")
@@ -6880,5 +7155,51 @@ mod tests {
         assert_eq!(mode, 0o600);
         let body = fs::read_to_string(kept_path).unwrap();
         assert_eq!(body, expected_markdown);
+    }
+
+    #[test]
+    fn handoff_deduplicates_codex_task_complete_strips_nul_and_truncates_oversized_newest_turn() {
+        let lines = format!(
+            "{}\n{}\n{}\n{}\n",
+            codex_user("Fix auth\0bug"),
+            codex_assistant(Some("commentary"), "Checking auth.rs"),
+            codex_assistant(Some("final_answer"), "Done fixing auth."),
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done fixing auth."}}"#,
+        );
+        let extracted = extract_turns_from_lines(TranscriptHarness::Codex, &lines);
+        assert_eq!(extracted.original_prompt.as_deref(), Some("Fix authbug"));
+        assert_eq!(extracted.turns.len(), 2);
+        assert_eq!(
+            extracted.turns[1].text.matches("Done fixing auth.").count(),
+            1
+        );
+
+        let cwd = Dir::parse("/tmp/oversized-turn-repo").unwrap();
+        let huge = ExtractedTranscript {
+            original_prompt: Some("p".repeat(4000)),
+            turns: vec![HandoffTurn {
+                role: HandoffRole::Assistant,
+                text: format!("latest-progress {}", "z".repeat(4000)),
+                tools: (0..(HANDOFF_TOOLS_PER_TURN_MAX + 5))
+                    .map(|idx| format!("ran tool-{idx}"))
+                    .collect(),
+            }],
+        };
+        let budget = HandoffBudget::parse(200).unwrap();
+        let bundle = build_handoff_bundle(
+            Some(Harness::Codex),
+            None,
+            &cwd,
+            HandoffSource::Transcript(&huge),
+            &[],
+            budget,
+        );
+        assert!(bundle.has_transcript());
+        assert_eq!(bundle.turns_included(), 1);
+        assert!(bundle.markdown.contains("latest-progress"));
+        assert!(bundle.estimated_tokens <= budget.tokens());
+        assert!(!bundle.markdown.as_bytes().contains(&0));
+        assert!(HandoffBudget::parse(HANDOFF_TOKENS_MIN - 1).is_err());
+        assert!(HandoffBudget::parse(HANDOFF_TOKENS_MAX + 1).is_err());
     }
 }
