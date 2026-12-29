@@ -52,16 +52,22 @@ struct ProjectView: View {
                             Text(emptyState.description)
                         } actions: {
                             if emptyState.allowsStartActions {
-                                Button("New agent", systemImage: "sparkles") {
-                                    startingAgent = true
+                                VStack(spacing: 8) {
+                                    Button {
+                                        startingAgent = true
+                                    } label: {
+                                        Label("New agent", systemImage: "sparkles")
+                                            .touchTarget()
+                                    }
+                                    .prominentAction()
+                                    Button {
+                                        tackling = Tackling(project: project)
+                                    } label: {
+                                        Label("Tackle issues and pulls", systemImage: "checklist")
+                                            .touchTarget()
+                                    }
+                                    .buttonStyle(.bordered)
                                 }
-                                .prominentAction()
-                                .touchTarget()
-                                Button("Tackle issues and pulls", systemImage: "checklist") {
-                                    tackling = Tackling(project: project)
-                                }
-                                .buttonStyle(.bordered)
-                                .touchTarget()
                             }
                         }
                     }
@@ -292,14 +298,35 @@ extension ProjectView {
     }
 
     static func emptyState(for project: Project, reached: Bool) -> ProjectEmptyState? {
-        guard reached,
-            project.holds.unlisted == nil,
-            project.orchestrator == nil,
-            project.holds.worktrees.isEmpty
-        else {
+        guard reached, project.orchestrator == nil else {
             return nil
         }
-        return project.missing ? .missingFolder : .noWorktrees
+        let state: ProjectEmptyState
+        switch project.holds {
+        case .folder, .untold, .clone(_, .unlisted):
+            return nil
+        case .clone(let worktrees, .listed(let subfolders)):
+            guard worktrees.isEmpty else {
+                return nil
+            }
+            if project.missing {
+                state = .missingFolder
+            } else {
+                state = subfolders.isEmpty ? .noWorktrees : .noOpenWorktrees
+            }
+        case .clone(let worktrees, .untold):
+            guard worktrees.isEmpty else {
+                return nil
+            }
+            state = project.missing ? .missingFolder : .noWorktrees
+        }
+        assert(
+            project.holds.unlisted == nil,
+            "empty state must not coexist with an unlisted worktree notice")
+        assert(
+            project.holds.worktrees.isEmpty,
+            "empty state must not render when worktrees are present")
+        return state
     }
 
     static func worktreeBusy(closing: Bool, flowBusy: Bool) -> WorktreeBusy? {
@@ -331,32 +358,35 @@ enum WorktreeBusy: Equatable {
 
 enum ProjectEmptyState: Equatable {
     case noWorktrees
+    case noOpenWorktrees
     case missingFolder
 
     var title: String {
         switch self {
         case .noWorktrees: "No worktrees yet"
+        case .noOpenWorktrees: "No open worktrees"
         case .missingFolder: "Project folder missing"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .noWorktrees: "arrow.triangle.branch"
+        case .noWorktrees, .noOpenWorktrees: "arrow.triangle.branch"
         case .missingFolder: "folder.badge.questionmark"
         }
     }
 
     var description: String {
         switch self {
-        case .noWorktrees: "Start a new agent or tackle open issues and pull requests."
+        case .noWorktrees, .noOpenWorktrees:
+            "Start a new agent or tackle open issues and pull requests."
         case .missingFolder: "The project folder is missing on this machine."
         }
     }
 
     var allowsStartActions: Bool {
         switch self {
-        case .noWorktrees: true
+        case .noWorktrees, .noOpenWorktrees: true
         case .missingFolder: false
         }
     }
