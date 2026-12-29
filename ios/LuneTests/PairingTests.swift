@@ -1,6 +1,7 @@
 import Foundation
 import LunePhone
 import Testing
+import VisionKit
 
 @testable import Lune
 
@@ -168,5 +169,103 @@ struct PairingTests {
         #expect(failure.message.contains("invalid or expired"))
         #expect(coordinator.alertMessage == failure.message)
         #expect(luned.hosts.isEmpty)
+    }
+
+    @Test func scannerMapsCameraUnavailabilityReasons() {
+        #expect(
+            QRScannerUnavailable.initial(isSupported: false, isAvailable: false) == .unsupported
+        )
+        #expect(
+            QRScannerUnavailable.initial(isSupported: false, isAvailable: true) == .unsupported
+        )
+        #expect(!QRScannerUnavailable.unsupported.canOpenSettings)
+
+        #expect(
+            QRScannerUnavailable.initial(isSupported: true, isAvailable: false) == .cameraRestricted
+        )
+        #expect(QRScannerUnavailable.cameraRestricted.canOpenSettings)
+        #expect(QRScannerUnavailable.initial(isSupported: true, isAvailable: true) == nil)
+
+        #expect(QRScannerUnavailable.from(.unsupported) == .unsupported)
+        #expect(QRScannerUnavailable.from(.cameraRestricted) == .cameraRestricted)
+        #expect(
+            QRScannerUnavailable.from(
+                startError: DataScannerViewController.ScanningUnavailable.unsupported
+            ) == .unsupported
+        )
+        #expect(
+            QRScannerUnavailable.from(
+                startError: DataScannerViewController.ScanningUnavailable.cameraRestricted
+            ) == .cameraRestricted
+        )
+
+        let startError = NSError(
+            domain: "LuneTests",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Camera hardware is busy."]
+        )
+        let mapped = QRScannerUnavailable.from(startError: startError)
+        #expect(mapped.message == "Camera hardware is busy.")
+        #expect(mapped.canOpenSettings)
+
+        var state = QRScannerState()
+        _ = state.receive(payload: "https://example.com")
+        #expect(state.invalidNotice != nil)
+        state.markUnavailable(.cameraRestricted)
+        #expect(state.unavailable == .cameraRestricted)
+        #expect(state.invalidNotice == nil)
+        #expect(state.receive(payload: "lune://pair?host=desktop&token=tok") == .ignored)
+    }
+
+    @Test func scannerAcceptsValidPairingLinkOnce() throws {
+        var state = QRScannerState()
+        let expected = try #require(
+            PairingLink(code: "lune://pair?host=desktop.tail1.ts.net&token=tok_1")
+        )
+
+        let outcome = state.receive(payload: "  lune://pair?host=desktop.tail1.ts.net&token=tok_1 ")
+        #expect(outcome == .accepted(expected))
+        #expect(state.hasAccepted)
+        #expect(state.invalidNotice == nil)
+        #expect(
+            state.receive(payload: "lune://pair?host=other&token=tok_2") == .ignored
+        )
+        #expect(state.receive(payload: "https://example.com/stray") == .ignored)
+    }
+
+    @Test func scannerRetainsSessionOnInvalidQRAndAcceptsLaterValidLink() throws {
+        var state = QRScannerState()
+        let invalidOutcome = state.receive(payload: "https://example.com/not-lune")
+        #expect(invalidOutcome == .invalid(QRScannerState.invalidLinkMessage))
+        #expect(!state.hasAccepted)
+        #expect(state.invalidNotice == QRScannerState.invalidLinkMessage)
+
+        let expected = try #require(PairingLink(code: "lune://pair?host=desktop&token=tok_2"))
+        let accepted = state.receive(payload: "lune://pair?host=desktop&token=tok_2")
+        #expect(accepted == .accepted(expected))
+        #expect(state.hasAccepted)
+        #expect(state.invalidNotice == nil)
+    }
+
+    @Test func scannerSuppressesDuplicateStrayPayloads() {
+        var state = QRScannerState()
+        #expect(
+            state.receive(payload: "https://example.com/stray")
+                == .invalid(QRScannerState.invalidLinkMessage)
+        )
+        #expect(state.receive(payload: "https://example.com/stray") == .ignored)
+        #expect(state.receive(payload: "  https://example.com/stray \n") == .ignored)
+
+        #expect(
+            state.receive(payload: "wifi:S:Home;T:WPA;P:secret;;")
+                == .invalid(QRScannerState.invalidLinkMessage)
+        )
+        state.dismissInvalidNotice()
+        #expect(state.invalidNotice == nil)
+        #expect(state.receive(payload: "wifi:S:Home;T:WPA;P:secret;;") == .ignored)
+        #expect(
+            state.receive(payload: "https://example.com/another-stray")
+                == .invalid(QRScannerState.invalidLinkMessage)
+        )
     }
 }

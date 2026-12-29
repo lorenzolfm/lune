@@ -103,41 +103,130 @@ struct PairingFailure: Error, Equatable {
     let message: String
 }
 
+struct QRScannerUnavailable: Equatable, Sendable {
+    let message: String
+    let canOpenSettings: Bool
+
+    static let unsupported = QRScannerUnavailable(
+        message:
+            "This device does not support QR scanning. Enter your machine's Tailscale name manually.",
+        canOpenSettings: false
+    )
+
+    static let cameraRestricted = QRScannerUnavailable(
+        message:
+            "Allow camera access in Settings or enter your machine's Tailscale name manually.",
+        canOpenSettings: true
+    )
+
+    static func initial(isSupported: Bool, isAvailable: Bool) -> QRScannerUnavailable? {
+        guard isSupported else { return .unsupported }
+        guard isAvailable else { return .cameraRestricted }
+        return nil
+    }
+
+    static func from(_ reason: DataScannerViewController.ScanningUnavailable)
+        -> QRScannerUnavailable
+    {
+        switch reason {
+        case .unsupported: .unsupported
+        case .cameraRestricted: .cameraRestricted
+        @unknown default: .cameraRestricted
+        }
+    }
+
+    static func from(startError error: any Error) -> QRScannerUnavailable {
+        if let unavailable = error as? DataScannerViewController.ScanningUnavailable {
+            return from(unavailable)
+        }
+        let description = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = description.isEmpty ? Self.cameraRestricted.message : description
+        return QRScannerUnavailable(message: message, canOpenSettings: true)
+    }
+}
+
+enum QRScanOutcome: Equatable, Sendable {
+    case accepted(PairingLink)
+    case invalid(String)
+    case ignored
+}
+
+struct QRScannerState: Equatable, Sendable {
+    static let invalidLinkMessage = "That QR code is not a valid Lune pairing link."
+
+    private(set) var hasAccepted = false
+    private(set) var unavailable: QRScannerUnavailable?
+    private(set) var invalidNotice: String?
+    private var lastInvalidPayload: String?
+
+    mutating func receive(payload: String) -> QRScanOutcome {
+        guard !hasAccepted, unavailable == nil else { return .ignored }
+        if let link = PairingLink(code: payload) {
+            hasAccepted = true
+            invalidNotice = nil
+            lastInvalidPayload = nil
+            return .accepted(link)
+        }
+        let normalized = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized != lastInvalidPayload else { return .ignored }
+        lastInvalidPayload = normalized
+        invalidNotice = Self.invalidLinkMessage
+        return .invalid(Self.invalidLinkMessage)
+    }
+
+    mutating func dismissInvalidNotice() { invalidNotice = nil }
+
+    mutating func markUnavailable(_ reason: QRScannerUnavailable) {
+        unavailable = reason
+        invalidNotice = nil
+    }
+}
+
 struct QRScannerSheet: View {
-    let onScan: (String) -> Void
+    let onScan: (PairingLink) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var failure: String?
+    @Environment(\.openURL) private var openURL
+    @Environment(SensoryBus.self) private var sensory
+    @Environment(AnnouncementBus.self) private var announcements
+    @State private var unavailable: QRScannerUnavailable?
+    @State private var invalidNotice: String?
+
+    private var activeUnavailable: QRScannerUnavailable? {
+        unavailable
+            ?? QRScannerUnavailable.initial(
+                isSupported: DataScannerViewController.isSupported,
+                isAvailable: DataScannerViewController.isAvailable
+            )
+    }
 
     var body: some View {
         NavigationStack {
             Group {
-                if let failure {
-                    ContentUnavailableView(
-                        "Camera unavailable",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text(failure)
-                    )
-                } else if DataScannerViewController.isSupported
-                    && DataScannerViewController.isAvailable
-                {
+                if let activeUnavailable {
+                    unavailableView(activeUnavailable)
+                } else {
                     QRDataScannerView(
-                        onCode: { payload in
+                        onLink: { link in
+                            invalidNotice = nil
                             dismiss()
-                            onScan(payload)
+                            onScan(link)
                         },
-                        onFailure: { message in
-                            failure = message
+                        onInvalidCode: { message in
+                            invalidNotice = message
+                            announcements.post(Spoken.error(message))
+                            sensory.fire(.error)
+                        },
+                        onUnavailable: { reason in
+                            invalidNotice = nil
+                            unavailable = reason
                         }
                     )
                     .ignoresSafeArea()
-                } else {
-                    ContentUnavailableView(
-                        "Camera unavailable",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text(
-                            "Allow camera access in Settings or enter your machine's Tailscale name manually."
-                        )
-                    )
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if let invalidNotice {
+                            ErrorBanner(invalidNotice) { self.invalidNotice = nil }
+                        }
+                    }
                 }
             }
             .navigationTitle("Scan QR code")
@@ -149,35 +238,61 @@ struct QRScannerSheet: View {
             }
         }
     }
+
+    private func unavailableView(_ reason: QRScannerUnavailable) -> some View {
+        ContentUnavailableView {
+            Label("Camera unavailable", systemImage: "qrcode.viewfinder")
+        } description: {
+            Text(reason.message)
+        } actions: {
+            if reason.canOpenSettings,
+                let settingsURL = URL(string: UIApplication.openSettingsURLString)
+            {
+                Button("Open Settings") { openURL(settingsURL) }
+                    .prominentAction()
+                    .touchTarget()
+            }
+            Button("Enter manually") { dismiss() }
+                .touchTarget()
+        }
+        .moonlit()
+    }
 }
 
 private struct QRDataScannerView: UIViewControllerRepresentable {
-    let onCode: (String) -> Void
-    let onFailure: (String) -> Void
+    let onLink: (PairingLink) -> Void
+    let onInvalidCode: (String) -> Void
+    let onUnavailable: (QRScannerUnavailable) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerHostController {
-        QRScannerHostController(onCode: onCode, onFailure: onFailure)
+        QRScannerHostController(
+            onLink: onLink, onInvalidCode: onInvalidCode, onUnavailable: onUnavailable)
     }
 
     func updateUIViewController(_ uiViewController: QRScannerHostController, context: Context) {}
 
     static func dismantleUIViewController(
-        _ uiViewController: QRScannerHostController,
-        coordinator: ()
+        _ uiViewController: QRScannerHostController, coordinator: ()
     ) {
         uiViewController.stop()
     }
 }
 
 private final class QRScannerHostController: UIViewController, DataScannerViewControllerDelegate {
-    private let onCode: (String) -> Void
-    private let onFailure: (String) -> Void
+    private let onLink: (PairingLink) -> Void
+    private let onInvalidCode: (String) -> Void
+    private let onUnavailable: (QRScannerUnavailable) -> Void
     private let scanner: DataScannerViewController
-    private var handled = false
+    private var state = QRScannerState()
 
-    init(onCode: @escaping (String) -> Void, onFailure: @escaping (String) -> Void) {
-        self.onCode = onCode
-        self.onFailure = onFailure
+    init(
+        onLink: @escaping (PairingLink) -> Void,
+        onInvalidCode: @escaping (String) -> Void,
+        onUnavailable: @escaping (QRScannerUnavailable) -> Void
+    ) {
+        self.onLink = onLink
+        self.onInvalidCode = onInvalidCode
+        self.onUnavailable = onUnavailable
         self.scanner = DataScannerViewController(
             recognizedDataTypes: [.barcode(symbologies: [.qr])],
             qualityLevel: .balanced,
@@ -191,9 +306,7 @@ private final class QRScannerHostController: UIViewController, DataScannerViewCo
     }
 
     @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -212,11 +325,11 @@ private final class QRScannerHostController: UIViewController, DataScannerViewCo
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard !handled, !scanner.isScanning else { return }
+        guard !state.hasAccepted, state.unavailable == nil, !scanner.isScanning else { return }
         do {
             try scanner.startScanning()
         } catch {
-            onFailure(error.localizedDescription)
+            reportUnavailable(QRScannerUnavailable.from(startError: error))
         }
     }
 
@@ -226,39 +339,46 @@ private final class QRScannerHostController: UIViewController, DataScannerViewCo
     }
 
     func stop() {
-        if scanner.isScanning {
-            scanner.stopScanning()
-        }
+        if scanner.isScanning { scanner.stopScanning() }
     }
 
     func dataScanner(
         _ dataScanner: DataScannerViewController,
         didAdd addedItems: [RecognizedItem],
         allItems: [RecognizedItem]
-    ) {
-        handle(addedItems, from: dataScanner)
+    ) { handle(addedItems, from: dataScanner) }
+
+    func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
+        handle([item], from: dataScanner)
     }
 
     func dataScanner(
         _ dataScanner: DataScannerViewController,
-        didTapOn item: RecognizedItem
-    ) {
-        handle([item], from: dataScanner)
+        becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable
+    ) { reportUnavailable(QRScannerUnavailable.from(error)) }
+
+    private func reportUnavailable(_ reason: QRScannerUnavailable) {
+        stop()
+        state.markUnavailable(reason)
+        onUnavailable(reason)
     }
 
-    private func handle(
-        _ items: [RecognizedItem],
-        from scanner: DataScannerViewController
-    ) {
-        guard !handled else { return }
+    private func handle(_ items: [RecognizedItem], from scanner: DataScannerViewController) {
+        guard !state.hasAccepted else { return }
         for item in items {
             if case .barcode(let barcode) = item,
                 let payload = barcode.payloadStringValue
             {
-                handled = true
-                scanner.stopScanning()
-                onCode(payload)
-                return
+                switch state.receive(payload: payload) {
+                case .accepted(let link):
+                    scanner.stopScanning()
+                    onLink(link)
+                    return
+                case .invalid(let message):
+                    onInvalidCode(message)
+                case .ignored:
+                    break
+                }
             }
         }
     }
