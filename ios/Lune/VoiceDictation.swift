@@ -2,7 +2,6 @@ import AVFAudio
 import Foundation
 import Observation
 import Speech
-import SwiftUI
 
 nonisolated enum DictationState: Equatable, Sendable {
     case idle, starting, listening, finishing
@@ -25,6 +24,8 @@ final class VoiceDictation {
     private let capture: AudioCapture
     private let requestSpeech: @Sendable () async -> DictationNotice?
     private let requestMicrophone: @Sendable () async -> Bool
+    private var announcements: AnnouncementBus?
+    private var surface: UUID?
     private var phase: Phase = .idle(notice: nil)
     private var nextSessionID: UInt64 = 0
 
@@ -33,11 +34,15 @@ final class VoiceDictation {
         requestSpeech: @escaping @Sendable () async -> DictationNotice? =
             VoiceDictation.ensureSpeechAuthorization,
         requestMicrophone: @escaping @Sendable () async -> Bool =
-            VoiceDictation.ensureMicrophonePermission
+            VoiceDictation.ensureMicrophonePermission,
+        announcements: AnnouncementBus? = nil,
+        surface: UUID? = nil
     ) {
         self.capture = capture
         self.requestSpeech = requestSpeech
         self.requestMicrophone = requestMicrophone
+        self.announcements = announcements
+        self.surface = surface
     }
 
     var state: DictationState {
@@ -56,7 +61,15 @@ final class VoiceDictation {
         if case .idle(let notice) = phase { notice } else { nil }
     }
 
-    func toggle(into outbox: Outbox) {
+    func toggle(
+        into outbox: Outbox,
+        announcements: AnnouncementBus? = nil,
+        surface: UUID? = nil
+    ) {
+        if let announcements {
+            self.announcements = announcements
+            self.surface = surface
+        }
         switch phase {
         case .idle: start(into: outbox)
         case .starting, .finishing: stop()
@@ -104,7 +117,7 @@ final class VoiceDictation {
 
     private func failStart(_ notice: DictationNotice) {
         phase = .idle(notice: notice)
-        AccessibilityNotification.Announcement(notice.message).post()
+        announce(Spoken(notice.message))
     }
 
     private func beginCapture(sessionID: UInt64, into outbox: Outbox) async {
@@ -127,7 +140,7 @@ final class VoiceDictation {
             }
             phase = .listening(id: sessionID, baseText: outbox.typed)
             precondition(isListening)
-            AccessibilityNotification.Announcement("Dictation listening").post()
+            announce(Spoken("Dictation listening"))
             for event in early { handle(event, sessionID: sessionID, into: outbox) }
         } catch {
             capture.cancel(sessionID: sessionID)
@@ -196,7 +209,11 @@ final class VoiceDictation {
             capture.cancel(sessionID: id)
         }
         phase = .idle(notice: notice)
-        AccessibilityNotification.Announcement(notice?.message ?? "Dictation stopped").post()
+        announce(Spoken(notice?.message ?? "Dictation stopped"))
+    }
+
+    private func announce(_ spoken: Spoken) {
+        announcements?.post(spoken, on: surface)
     }
 
     private static func merged(base: String, spoken: String) -> String {

@@ -46,9 +46,12 @@ struct AskView: View {
             briefStatus, gate: briefAnnouncement, isTalk: place.isTalk,
             isReached: activeMachineIsReached, surface: surface
         )
-        .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
+        .announce(
+            asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil,
+            surface: surface
+        )
         .announceReachability(of: activeMachineReach, surface: surface)
-        .announceNews(of: turns.last)
+        .announceNews(of: turns.last, surface: surface)
         .outboxFeedback(outbox, surface: surface)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)
@@ -216,7 +219,7 @@ extension AskView {
         }
         guard !busy else { return }
         typing = false
-        dictation.toggle(into: outbox)
+        dictation.toggle(into: outbox, announcements: announcements, surface: surface)
     }
 
     private func cancelTurn() {

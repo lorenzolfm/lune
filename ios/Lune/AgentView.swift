@@ -22,6 +22,7 @@ struct AgentView: View {
     let terminal: TerminalKey
     let isActive: Bool
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.scenePhase) private var scenePhase
     @State private var screenState = AgentScreen<Waiting>.empty
     @State private var unanswered: String?
@@ -74,11 +75,13 @@ struct AgentView: View {
                 waitingSections(availability: availability)
             }
         }
-        .announce(shows ? unanswered.map(Spoken.error) : nil)
-        .announce(shows ? unread.map(Spoken.error) : nil)
+        .announce(shows ? unanswered.map(Spoken.error) : nil, isActive: isActive, surface: surface)
+        .announce(shows ? unread.map(Spoken.error) : nil, isActive: isActive, surface: surface)
         .announce(
             shows && answering ? Spoken("Sending response…", .low) : nil,
-            settles: AnnouncementBus.busySettle
+            settles: AnnouncementBus.busySettle,
+            isActive: isActive,
+            surface: surface
         )
         .announce(screenStatus?.settledSpoken, isActive: isActive, surface: surface)
         .announceReachability(of: reach, isActive: isActive, surface: surface)
@@ -99,7 +102,8 @@ struct AgentView: View {
                     send: { send(on: waiting.at) },
                     toggleDictation: {
                         typing = false
-                        dictation.toggle(into: outbox)
+                        dictation.toggle(
+                            into: outbox, announcements: announcements, surface: surface)
                     }
                 )
             }

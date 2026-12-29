@@ -20,7 +20,7 @@ struct Spoken: Equatable {
         Spoken("Error: \(why)", .high)
     }
 
-    func post() {
+    fileprivate func post() {
         var words = AttributedString(text)
         words.accessibilitySpeechAnnouncementPriority = priority
         AccessibilityNotification.Announcement(words).post()

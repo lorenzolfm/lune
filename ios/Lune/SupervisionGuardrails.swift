@@ -309,7 +309,7 @@ struct InlineBusyLabel: View {
     }
 
     var body: some View {
-        HStack(spacing: Palette.Spacing.inline) {
+        let label = HStack(spacing: Palette.Spacing.inline) {
             ProgressView()
                 .controlSize(.mini)
                 .tint(Palette.mute)
@@ -318,7 +318,11 @@ struct InlineBusyLabel: View {
                 .foregroundStyle(Palette.mute)
         }
         .accessibilityElement(children: .combine)
-        .announce(announces ? Spoken(title, .low) : nil, settles: AnnouncementBus.busySettle)
+        if announces {
+            label.announce(Spoken(title, .low), settles: AnnouncementBus.busySettle)
+        } else {
+            label
+        }
     }
 }
 

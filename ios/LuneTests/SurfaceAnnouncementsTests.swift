@@ -391,6 +391,89 @@ struct ReachabilityAnnouncementsTests {
         #expect(delivered == [Spoken("Error: Couldn’t load projects on mac: visible", .high)])
     }
 
+    @Test func coveredSurfaceSuppressesTurnAnnouncementsUntilUncovered() {
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let chat = UUID()
+        let briefSheet = UUID()
+        var before = TurnAnnouncementKey(nil)
+        var turn = AskTurn(words: "check", steps: [.said(text: "First")])
+
+        bus.uncover(chat)
+        for spoken in before.news(
+            for: turn,
+            isVisible: bus.isFrontmost(chat),
+            voiceOverEnabled: true,
+            switchControlEnabled: false
+        ) {
+            bus.post(spoken, on: chat)
+        }
+        #expect(delivered == [Spoken("First", .low)])
+        #expect(bus.cue.spoken == Spoken("First", .low))
+        before = TurnAnnouncementKey(turn)
+
+        bus.uncover(briefSheet)
+        turn.steps.append(.said(text: "Hidden behind sheet"))
+        let hiddenNews = before.news(
+            for: turn,
+            isVisible: bus.isFrontmost(chat),
+            voiceOverEnabled: true,
+            switchControlEnabled: false
+        )
+        #expect(hiddenNews.isEmpty)
+        bus.post(Spoken("Hidden behind sheet", .low), on: chat)
+        #expect(delivered == [Spoken("First", .low)])
+        before = TurnAnnouncementKey(turn)
+
+        bus.close(briefSheet)
+        turn.steps.append(.said(text: "After sheet"))
+        for spoken in before.news(
+            for: turn,
+            isVisible: bus.isFrontmost(chat),
+            voiceOverEnabled: true,
+            switchControlEnabled: false
+        ) {
+            bus.post(spoken, on: chat)
+        }
+        #expect(delivered == [Spoken("First", .low), Spoken("After sheet", .low)])
+        #expect(bus.cue.spoken == Spoken("After sheet", .low))
+    }
+
+    @Test func coveredReachabilityAndOfflineAlertsDoNotCancelSheetPending() async throws {
+        var delivered: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { delivered.append($0) }, sleep: { try await sleeps.wait(for: $0) })
+        let background = UUID()
+        let sheet = UUID()
+        let sheetPending = Spoken("Loading brief…", .low)
+
+        bus.uncover(background)
+        bus.uncover(sheet)
+        bus.post(sheetPending, settles: AnnouncementBus.busySettle, on: sheet)
+        await Task.yield()
+
+        let away = AwayMachine(
+            name: "mac", via: "mac", status: .unreached(why: Explained("timeout"), since: nil))
+        let reachability = try #require(
+            AwayMachine.transition(from: nil, to: away, activeHost: "mac"))
+        bus.post(reachability, on: background)
+        var outages = MachineOutages([reach("mac", .reached)])
+        for spoken in outages.heard([reach("mac", offline)]) {
+            bus.post(spoken, on: background)
+        }
+
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(delivered == [sheetPending])
+
+        bus.close(sheet)
+        for spoken in outages.heard([reach("mac", .reached)]) {
+            bus.post(spoken, on: background)
+        }
+        #expect(delivered == [sheetPending, Spoken("mac is back online")])
+    }
+
     private let offline = Reached.unreached(why: Explained("offline"), since: nil)
 
     private func reach(_ name: String, _ reached: Reached) -> MachineReach {

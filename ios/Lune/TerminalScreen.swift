@@ -24,6 +24,7 @@ struct TerminalScreen: View {
     let holdingSize: Bool
     let isActive: Bool
     let input: TerminalInput?
+    var surface: UUID?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var pinched: CGFloat = 1
@@ -144,7 +145,10 @@ struct TerminalScreen: View {
             }
             .overlay(alignment: .top) { scrolledBack }
             .announceScrollback(
-                isActive ? Scrollback(back: grid.scrolledBack, total: grid.scrollback) : nil
+                isActive ? Scrollback(back: grid.scrolledBack, total: grid.scrollback) : nil,
+                isActive: isActive,
+                surface: surface,
+                managesSurface: surface == nil
             )
             .toolbar {
                 if isActive {
