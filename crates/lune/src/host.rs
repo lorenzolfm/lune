@@ -132,7 +132,8 @@ use crate::pairing::{
 };
 use crate::peers;
 use crate::picker::{
-    self, List, Palette, Picked, Picker, QuickCommandCall, QuickCommandPick, QuickCommandRun,
+    self, List, MachineReach, Palette, Picked, Picker, QuickCommandCall, QuickCommandPick,
+    QuickCommandRun,
 };
 use crate::printed::{self, Printed};
 use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
@@ -318,6 +319,10 @@ pub enum Event {
         read: VisualReadDone,
     },
     Daemon(Result<Host, String>),
+    RemoteReconnected {
+        destination: Destination,
+        result: Result<(), String>,
+    },
     Notice(Level, Said),
     Standing(Standing),
     Revived {
@@ -4240,6 +4245,7 @@ pub struct App {
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
     unreached_remotes: HashSet<Destination>,
+    reconnecting_remotes: HashSet<Destination>,
     comments_store: comments::Kept,
     worktree_comments: HashMap<comments::Key, WorktreeComments>,
     quit_asked: bool,
@@ -6127,30 +6133,52 @@ impl Runner {
             Effect::ReconnectMachine(Machine::Remote(destination)) => {
                 self.reconnects.retain(|_, running| !running.is_finished());
                 if self.reconnects.contains_key(&destination) {
+                    app.notice_at(
+                        Level::Info,
+                        format!("already reconnecting {destination}…"),
+                        now,
+                    );
                     return Ok(());
                 }
                 match self.luned() {
                     Ok(luned) => {
                         let luned = luned.to_path_buf();
+                        let events = self.events.to_loop();
                         let target = destination.to_string();
+                        let notify_destination = destination.clone();
                         let task = luned::tasks::shared().spawn(async move {
-                            if let Ok(current) = crate::daemon::current(&luned).await {
-                                let request = luned::api::ListOrchestratorsRequest {
-                                    on: Some(luned::api::On {
-                                        destination: target,
-                                    }),
-                                };
-                                let _ = current
-                                    .daemon
-                                    .list_orchestrators(crate::daemon::ASKING, request)
-                                    .await;
-                            }
+                            let result = match crate::daemon::current(&luned).await {
+                                Ok(current) => {
+                                    let request = luned::api::ListOrchestratorsRequest {
+                                        on: Some(luned::api::On {
+                                            destination: target,
+                                        }),
+                                    };
+                                    current
+                                        .daemon
+                                        .list_orchestrators(crate::daemon::ASKING, request)
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|unasked| unasked.said(None))
+                                }
+                                Err(why) => Err(why),
+                            };
+                            events.deliver(Event::RemoteReconnected {
+                                destination: notify_destination,
+                                result,
+                            });
                         });
                         self.reconnects
                             .insert(destination, RemoteReconnect { task });
                     }
                     Err(why) => {
-                        app.notice_at(Level::Error, format!("reconnect {destination}: {why}"), now);
+                        app.apply_at(
+                            Event::RemoteReconnected {
+                                destination,
+                                result: Err(why),
+                            },
+                            now,
+                        );
                     }
                 }
             }
@@ -7712,6 +7740,7 @@ impl App {
             past_reviews_token: None,
             review_mutations: ReviewMutationQueues::default(),
             unreached_remotes: HashSet::new(),
+            reconnecting_remotes: HashSet::new(),
             comments_store,
             worktree_comments,
             quit_asked: false,
@@ -8922,7 +8951,9 @@ impl App {
         self.sidebar.clock(now);
         let relists = matches!(
             event,
-            Event::Daemon(_) | Event::Shown(_, luned::Heard::Laid { .. })
+            Event::Daemon(_)
+                | Event::RemoteReconnected { .. }
+                | Event::Shown(_, luned::Heard::Laid { .. })
         );
         let mut dirty = match event {
             Event::Input(input) => self.input(input, now),
@@ -9225,6 +9256,9 @@ impl App {
                 if remotes_changed || !reconnected_remotes.is_empty() {
                     self.welcome.invalidate();
                 }
+                self.reconnecting_remotes.retain(|dest| {
+                    self.configured_remotes.contains(dest) && now_unreached.contains(dest)
+                });
                 self.unreached_remotes = now_unreached;
                 let configured_remotes = &self.configured_remotes;
                 self.overnight_listings.retain(|on, listing| {
@@ -9338,6 +9372,26 @@ impl App {
                     || self.chrome_changed(now.system)
             }
             Event::Daemon(Err(why)) => self.sidebar.lost(why),
+            Event::RemoteReconnected {
+                destination,
+                result,
+            } => {
+                let was_reconnecting = self.reconnecting_remotes.remove(&destination);
+                match result {
+                    Ok(()) => {
+                        if was_reconnecting {
+                            self.sidebar
+                                .notify(Level::Info, format!("reconnected {destination}"));
+                        }
+                        true
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("reconnect {destination}: {why}"));
+                        true
+                    }
+                }
+            }
             Event::Notice(level, notice) => {
                 self.sidebar.notify_said(level, notice);
                 true
@@ -10511,12 +10565,28 @@ impl App {
             || painted.status_bar != self.status_bar_snapshot(wall)
     }
 
+    fn picker_listing(&self) -> picker::Listing {
+        let mut listing = self.sidebar.listing();
+        if !self.reconnecting_remotes.is_empty() {
+            for shelved in &mut listing.shelves {
+                if let Machine::Remote(destination) = &shelved.on
+                    && self.reconnecting_remotes.contains(destination)
+                    && !matches!(shelved.reach, MachineReach::Reachable)
+                {
+                    shelved.reach = MachineReach::Reconnecting;
+                }
+            }
+        }
+        listing
+    }
+
     fn relist(&mut self) {
+        let listing = self.picker_listing();
         let Some(Over::Picker(picker)) = &mut self.over else {
             return;
         };
         picker.refresh_ran(|on, session, key| self.sidebar.ran_in(on, session, key));
-        picker.listed(self.sidebar.listing());
+        picker.listed(listing);
     }
 
     fn wait(&self, now: Moment) -> Duration {
@@ -12131,7 +12201,7 @@ impl App {
             _ => None,
         };
         let aim = aim.unwrap_or_default();
-        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let (listing, palette) = (self.picker_listing(), self.palette());
         let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
         self.give(self.pane.side(), Some(Over::Picker(picker)), now);
     }
@@ -16828,7 +16898,7 @@ impl App {
 
     fn open_worktree(&mut self, on: Machine, project: ProjectId, now: SystemTime) {
         self.pickers += 1;
-        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let (listing, palette) = (self.picker_listing(), self.palette());
         let picker = Box::new(Picker::opening(
             self.pickers,
             listing,
@@ -16840,14 +16910,14 @@ impl App {
 
     fn open_new_worktree_in(&mut self, on: Machine, now: SystemTime) {
         self.pickers += 1;
-        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let (listing, palette) = (self.picker_listing(), self.palette());
         let picker = Box::new(Picker::new_worktree_in(self.pickers, listing, on, palette));
         self.give(self.pane.side(), Some(Over::Picker(picker)), now);
     }
 
     fn open_file_issue(&mut self, on: Machine, now: SystemTime) {
         self.pickers += 1;
-        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let (listing, palette) = (self.picker_listing(), self.palette());
         let picker = Box::new(Picker::file_issue(self.pickers, listing, on, palette));
         self.give(self.pane.side(), Some(Over::Picker(picker)), now);
     }
@@ -16883,10 +16953,25 @@ impl App {
                 );
                 self.sidebar.focus_machine(machine, wall);
             }
-            Picked::ReconnectMachine(machine) => {
-                self.give(self.pane.side(), None, wall);
-                self.queue_effect(Effect::ReconnectMachine(machine));
-            }
+            Picked::ReconnectMachine(machine) => match machine {
+                Machine::Local => {
+                    self.sidebar
+                        .notify(Level::Info, "reconnecting local daemon…".to_owned());
+                    self.queue_effect(Effect::ReconnectMachine(Machine::Local));
+                }
+                Machine::Remote(destination) => {
+                    if self.reconnecting_remotes.contains(&destination) {
+                        self.sidebar
+                            .notify(Level::Info, format!("already reconnecting {destination}…"));
+                    } else {
+                        self.reconnecting_remotes.insert(destination.clone());
+                        self.sidebar
+                            .notify(Level::Info, format!("reconnecting {destination}…"));
+                        self.queue_effect(Effect::ReconnectMachine(Machine::Remote(destination)));
+                        self.relist();
+                    }
+                }
+            },
             Picked::RevokeDevice { id, label } => {
                 self.queue_effect(Effect::RevokeDevice { id, label });
             }
@@ -43854,7 +43939,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
             now
         ));
-        assert!(app.over.is_none());
+        assert!(matches!(app.over, Some(Over::Picker(_))));
         let effects = app.take_effects();
         assert!(
             effects
@@ -43863,8 +43948,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             "Ctrl+r on away remote queues Effect::ReconnectMachine: {effects:?}"
         );
 
-        app.run_shortcut(crate::actions::Shortcut::Machines, now);
-        assert!(app.key(&KeyEvent::from(KeyCode::Down), now));
         assert!(app.key(&KeyEvent::from(KeyCode::Delete), now));
         assert!(app.over.is_none());
         let effects = app.take_effects();
@@ -44462,6 +44545,183 @@ diff --git a/src/lib.rs b/src/lib.rs
             notice
                 .text()
                 .contains("nothing to read in agent's last message"),
+            "{}",
+            notice.text()
+        );
+    }
+
+    #[test]
+    fn machines_picker_keeps_open_shows_reconnecting_dedupes_and_updates_live() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        let dest: Destination = "dev@box".parse().unwrap();
+        let remote = Machine::Remote(dest.clone());
+
+        let mut offline_host = two_project_host();
+        offline_host.remotes.push(luned::api::Remote {
+            destination: dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Unreached(
+                luned::api::remote::Unreached {
+                    since: None,
+                    why: "ssh exited with 255".to_owned(),
+                    stopped: Some(luned::api::remote::unreached::Stopped::Ended(
+                        luned::api::remote::unreached::Ended { code: Some(255) },
+                    )),
+                    projects: None,
+                    ssh_said: Some("Connection refused".to_owned()),
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(offline_host)), now);
+        let _ = app.take_effects();
+
+        app.run_shortcut(crate::actions::Shortcut::Machines, now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('b')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('o')), now));
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('x')), now));
+
+        assert!(app.key(
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            now
+        ));
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        let first_effects = app.take_effects();
+        assert_eq!(
+            first_effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::ReconnectMachine(on) if *on == remote))
+                .count(),
+            1
+        );
+        let start_notice = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(start_notice.level(), Level::Info);
+        assert!(
+            start_notice.text().contains("reconnecting dev@box"),
+            "{}",
+            start_notice.text()
+        );
+        assert!(app.reconnecting_remotes.contains(&dest));
+
+        assert!(app.key(
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            now
+        ));
+        let duplicate_effects = app.take_effects();
+        assert!(
+            !duplicate_effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReconnectMachine(_))),
+            "duplicate Ctrl+r must not queue another Effect::ReconnectMachine: {duplicate_effects:?}"
+        );
+        let duplicate_notice = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(duplicate_notice.level(), Level::Info);
+        assert!(
+            duplicate_notice
+                .text()
+                .contains("already reconnecting dev@box"),
+            "{}",
+            duplicate_notice.text()
+        );
+
+        app.handle_at(
+            Event::RemoteReconnected {
+                destination: dest.clone(),
+                result: Err("ssh handshake timed out".to_owned()),
+            },
+            now,
+        );
+        assert!(!app.reconnecting_remotes.contains(&dest));
+        let error_notice = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(error_notice.level(), Level::Error);
+        assert!(
+            error_notice
+                .text()
+                .contains("reconnect dev@box: ssh handshake timed out"),
+            "{}",
+            error_notice.text()
+        );
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+
+        let mut online_host = two_project_host();
+        let remote_project = luned::api::Project {
+            id: 99,
+            name: "remote-api".to_owned(),
+            dir: "/srv/remote-api".to_owned(),
+            missing: false,
+            holds: Some(luned::api::project::Holds::Clone(
+                luned::api::project::Clone {
+                    worktrees: vec![luned::api::Worktree {
+                        id: 901,
+                        name: "main".to_owned(),
+                        folder: "/srv/remote-api".to_owned(),
+                        seen: Some(luned::api::worktree::Seen::Unread(())),
+                        terminals: Vec::new(),
+                        tabs: Vec::new(),
+                        ..luned::api::Worktree::default()
+                    }],
+                    listing: None,
+                },
+            )),
+        };
+        online_host.remotes.push(luned::api::Remote {
+            destination: dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: Some(luned::api::Projects {
+                        held: Some(luned::api::projects::Held::Kept(
+                            luned::api::projects::Kept {
+                                projects: vec![remote_project],
+                                ..luned::api::projects::Kept::default()
+                            },
+                        )),
+                    }),
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(online_host)), now);
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+
+        let buffer = painted_buffer(&mut app, 120, 24, now);
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("box"), "{screen}");
+        assert!(screen.contains("reachable"), "{screen}");
+        assert!(screen.contains("remote-api"), "{screen}");
+        assert!(screen.contains("1 project"), "{screen}");
+    }
+
+    #[test]
+    fn runner_deduplicates_in_flight_remote_reconnect_with_info_notice() {
+        let mut app = App::new(100, 24);
+        let (events, _inbox) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let now = Moment::now();
+        let dest: Destination = "dev@box".parse().unwrap();
+
+        let task = luned::tasks::shared().spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        runner
+            .reconnects
+            .insert(dest.clone(), RemoteReconnect { task });
+
+        app.queue_effect(Effect::ReconnectMachine(Machine::Remote(dest.clone())));
+        runner.perform(&mut app, &mut out, now).unwrap();
+
+        let notice = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(notice.level(), Level::Info);
+        assert!(
+            notice
+                .text()
+                .contains(&format!("already reconnecting {dest}")),
             "{}",
             notice.text()
         );

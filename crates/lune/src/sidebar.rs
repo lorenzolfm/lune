@@ -110,7 +110,10 @@ use crate::mutes::Within;
 use crate::news::{Dwell, Forgot, News};
 use crate::notices::{Fading, Level, NOTHING_TO_DISMISS, Notices, Standing};
 use crate::peers::Goes;
-use crate::picker::{Here, Holds, Housed, Listing, MachineReach, Runs, Seated, Shelved, Worktree};
+use crate::picker::{
+    Here, Holds, Housed, Listing, MachineReach, Runs, Seated, Shelved, UnreachedDetail,
+    UnreachedReason, Worktree,
+};
 use crate::printed::Printed;
 use crate::prune;
 use crate::pull::{
@@ -2155,7 +2158,7 @@ enum Away {
     Here,
     Unreached {
         since: Option<SystemTime>,
-        word: &'static str,
+        reason: UnreachedReason,
         why: String,
         ssh_said: Option<String>,
     },
@@ -2163,24 +2166,30 @@ enum Away {
 
 impl Away {
     fn of(unreached: &remote::Unreached) -> Away {
-        let word = match unreached.stopped {
-            Some(Stopped::Ended(remote::unreached::Ended { code: Some(255) })) => "unreachable",
-            Some(Stopped::Ended(remote::unreached::Ended { code: Some(127) })) => "no lune there",
-            Some(Stopped::Ended(remote::unreached::Ended { code: Some(1) })) => "lune there failed",
-            Some(Stopped::Ended(_)) => "ssh ended",
-            Some(Stopped::Unstarted(())) => "ssh did not start",
-            Some(Stopped::Said(())) => "its login prints",
-            Some(Stopped::Silent(())) => "no answer",
-            Some(Stopped::Lost(())) => "lost",
-            Some(Stopped::Unwatched(())) => "not watched",
-            Some(Stopped::Incompatible(())) => "incompatible",
-            None => "unreached",
+        let reason = match unreached.stopped {
+            Some(Stopped::Ended(remote::unreached::Ended { code: Some(255) })) => {
+                UnreachedReason::Unreachable
+            }
+            Some(Stopped::Ended(remote::unreached::Ended { code: Some(127) })) => {
+                UnreachedReason::NoLuneThere
+            }
+            Some(Stopped::Ended(remote::unreached::Ended { code: Some(1) })) => {
+                UnreachedReason::LuneFailed
+            }
+            Some(Stopped::Ended(_)) => UnreachedReason::SshEnded,
+            Some(Stopped::Unstarted(())) => UnreachedReason::SshUnstarted,
+            Some(Stopped::Said(())) => UnreachedReason::LoginPrints,
+            Some(Stopped::Silent(())) => UnreachedReason::Silent,
+            Some(Stopped::Lost(())) => UnreachedReason::Lost,
+            Some(Stopped::Unwatched(())) => UnreachedReason::Unwatched,
+            Some(Stopped::Incompatible(())) => UnreachedReason::Incompatible,
+            None => UnreachedReason::Other,
         };
         let since = unreached.since.and_then(|at| SystemTime::try_from(at).ok());
         let ssh_said = unreached.ssh_said.clone();
         Away::Unreached {
             since,
-            word,
+            reason,
             why: unreached.why.clone(),
             ssh_said,
         }
@@ -2190,7 +2199,7 @@ impl Away {
         match self {
             Away::Reaching => ("reaching…", None),
             Away::Here => ("this machine", None),
-            Away::Unreached { since, word, .. } => (word, *since),
+            Away::Unreached { since, reason, .. } => (reason.word(), *since),
         }
     }
 
@@ -2198,7 +2207,16 @@ impl Away {
         match self {
             Away::Reaching => MachineReach::Reaching,
             Away::Here => MachineReach::Here,
-            Away::Unreached { word, .. } => MachineReach::Unreached(word),
+            Away::Unreached {
+                reason,
+                why,
+                ssh_said,
+                ..
+            } => MachineReach::Unreached(UnreachedDetail::new(
+                *reason,
+                why.clone(),
+                ssh_said.clone(),
+            )),
         }
     }
 }
@@ -3156,7 +3174,7 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
             Some(Reached::Unreached(unreached)) => Err(Away::of(unreached)),
             None => Err(Away::Unreached {
                 since: None,
-                word: "unreached",
+                reason: UnreachedReason::Other,
                 why: "luned says how it stands in words this lune cannot read, as a newer \
                       luned's"
                     .to_owned(),
@@ -29519,7 +29537,7 @@ mod tests {
                 .map(|housed| housed.project.listed().name());
             (
                 shelved.on.clone(),
-                shelved.reach,
+                shelved.reach.clone(),
                 projects.map(ToString::to_string).collect(),
             )
         });
@@ -29533,7 +29551,11 @@ mod tests {
                 (Machine::Remote(nixos()), MachineReach::Reachable, main()),
                 (
                     far("me@vps"),
-                    MachineReach::Unreached("unreachable"),
+                    MachineReach::unreached(
+                        UnreachedReason::Unreachable,
+                        "it ended before it reached luned (exit status: 255)".to_owned(),
+                        Some("ssh: Could not resolve hostname vps".to_owned()),
+                    ),
                     Vec::new()
                 ),
                 (far("pi"), MachineReach::Reaching, Vec::new()),
@@ -38906,5 +38928,79 @@ mod tests {
             Asked::Take
         );
         assert_eq!(sidebar.notices.newest(), Some(INBOX_NO_VIEW));
+    }
+
+    #[test]
+    fn away_preserves_why_ssh_said_and_stop_reason_in_machine_reach() {
+        let cases = [
+            (
+                Some(remote::unreached::Stopped::Ended(
+                    remote::unreached::Ended { code: Some(255) },
+                )),
+                UnreachedReason::Unreachable,
+            ),
+            (
+                Some(remote::unreached::Stopped::Ended(
+                    remote::unreached::Ended { code: Some(127) },
+                )),
+                UnreachedReason::NoLuneThere,
+            ),
+            (
+                Some(remote::unreached::Stopped::Ended(
+                    remote::unreached::Ended { code: Some(1) },
+                )),
+                UnreachedReason::LuneFailed,
+            ),
+            (
+                Some(remote::unreached::Stopped::Ended(
+                    remote::unreached::Ended { code: Some(42) },
+                )),
+                UnreachedReason::SshEnded,
+            ),
+            (
+                Some(remote::unreached::Stopped::Unstarted(())),
+                UnreachedReason::SshUnstarted,
+            ),
+            (
+                Some(remote::unreached::Stopped::Said(())),
+                UnreachedReason::LoginPrints,
+            ),
+            (
+                Some(remote::unreached::Stopped::Silent(())),
+                UnreachedReason::Silent,
+            ),
+            (
+                Some(remote::unreached::Stopped::Lost(())),
+                UnreachedReason::Lost,
+            ),
+            (
+                Some(remote::unreached::Stopped::Unwatched(())),
+                UnreachedReason::Unwatched,
+            ),
+            (
+                Some(remote::unreached::Stopped::Incompatible(())),
+                UnreachedReason::Incompatible,
+            ),
+            (None, UnreachedReason::Other),
+        ];
+        for (stopped, expected_reason) in cases {
+            let unreached = remote::Unreached {
+                since: None,
+                why: format!("failed: {}", expected_reason.word()),
+                stopped,
+                projects: None,
+                ssh_said: Some("Permission denied (publickey)".to_owned()),
+            };
+            let away = Away::of(&unreached);
+            assert_eq!(away.said().0, expected_reason.word());
+            assert_eq!(
+                away.to_machine_reach(),
+                MachineReach::unreached(
+                    expected_reason,
+                    format!("failed: {}", expected_reason.word()),
+                    Some("Permission denied (publickey)".to_owned()),
+                )
+            );
+        }
     }
 }
