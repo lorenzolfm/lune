@@ -949,6 +949,84 @@ function validateTextSpacing(blocks, document, elements) {
   }
 }
 
+const RESIZE_VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 1280, height: 720 }
+];
+const DISALLOWED_FONT_UNITS = /(?:^|[^\w-])(?:\d+\.?\d*|\.\d+)(?:px|vw|vh|vmin|vmax|vi|vb)\b/i;
+
+function extractFontSizeToken(value) {
+  const unquoted = value.replace(/"[^"]*"|'[^']*'/g, "").trim();
+  if (unquoted === "inherit") return { unit: "inherit", amount: 1 };
+  const match = /(?:^|\s)(\d+\.?\d*|\.\d+)(rem|em|%)(?:\/[^\s]+)?(?:\s|$)/i.exec(unquoted);
+  assert(match, "unsupported font-size declaration in site validator: " + value);
+  return { amount: Number(match[1]), unit: match[2].toLowerCase() };
+}
+
+function computedFontSize(read, element, rootSize, cache) {
+  if (!element) return rootSize;
+  if (cache.has(element)) return cache.get(element);
+  const parentSize = element.tagName === "HTML"
+    ? rootSize
+    : computedFontSize(read, element.parentElement, rootSize, cache);
+  const raw = read(element, ["font", "font-size"]);
+  let size = parentSize;
+  if (raw !== null) {
+    const token = extractFontSizeToken(raw);
+    if (token.unit === "rem") size = token.amount * rootSize;
+    else if (token.unit === "em") size = token.amount * parentSize;
+    else if (token.unit === "%") size = (token.amount / 100) * parentSize;
+  }
+  assert(Number.isFinite(size) && size > 0, "invalid computed font-size on " + element.tagName + ": " + size);
+  cache.set(element, size);
+  return size;
+}
+
+function validateTextResize(blocks, document, elements) {
+  for (const { prelude, declarations } of blocks) {
+    if (prelude === "@font-face") continue;
+    for (const { property, value } of declarations) {
+      if (property === "font" || property === "font-size") {
+        assert(!DISALLOWED_FONT_UNITS.test(value),
+          "styles.css must not use px or viewport units in " + property + " for " + prelude + ": " + value);
+      }
+    }
+  }
+  const body = document.body;
+  const readable = elements.filter((element) => element.ownText.trim() && !isHiddenFromReaders(element) &&
+    hasAncestor(element, body) && element.tagName !== "SCRIPT");
+  assert(readable.length > 0, "expected readable text elements for text resize check");
+  const root = document.documentElement;
+  try {
+    for (const viewport of RESIZE_VIEWPORTS) {
+      const zoomedViewport = { width: viewport.width / 2, height: viewport.height / 2 };
+      const baseRead = createCascade(blocks, viewport, "");
+      const zoomedRead = createCascade(blocks, zoomedViewport, "");
+      for (const live of [false, true]) {
+        root.classList.toggle("live", live);
+        const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
+        const baseCache = new Map();
+        const zoomedCache = new Map();
+        const root200Cache = new Map();
+        for (const element of readable) {
+          const baseSize = computedFontSize(baseRead, element, 16, baseCache);
+          const zoomedSize = computedFontSize(zoomedRead, element, 16, zoomedCache);
+          const root200Size = computedFontSize(baseRead, element, 32, root200Cache);
+          const zoomRatio = (zoomedSize * 2) / baseSize;
+          const rootRatio = root200Size / baseSize;
+          const label = element.tagName + " \"" + element.ownText.trim().slice(0, 40) + "\" at " + mode;
+          assert(zoomRatio >= 2 - 1e-9,
+            "200% zoom scaling " + zoomRatio.toFixed(2) + "x is below 2.00x for " + label);
+          assert(rootRatio >= 2 - 1e-9,
+            "200% root font-size scaling " + rootRatio.toFixed(2) + "x is below 2.00x for " + label);
+        }
+      }
+    }
+  } finally {
+    root.classList.remove("live");
+  }
+}
+
 function validateFonts(root, blocks, preloads) {
   const faces = blocks.filter(({ prelude }) => prelude === "@font-face");
   const styles = blocks.filter(({ prelude }) => prelude !== "@font-face");
@@ -1053,6 +1131,7 @@ function validateCss(root, document, elements) {
   validateStaticVisibility(blocks, elements);
   validateReflow(blocks, document);
   validateTextSpacing(blocks, document, elements);
+  validateTextResize(blocks, document, elements);
   return blocks;
 }
 
