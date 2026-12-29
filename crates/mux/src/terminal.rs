@@ -658,10 +658,12 @@ enum Back {
 
 impl Back {
     fn view(&self) -> &View {
+        self.scrolled().view()
+    }
+
+    fn scrolled(&self) -> &ScrolledView {
         match self {
-            Back::Fresh(scrolled) | Back::Stale(scrolled) | Back::Invalidated(scrolled) => {
-                scrolled.view()
-            }
+            Back::Fresh(scrolled) | Back::Stale(scrolled) | Back::Invalidated(scrolled) => scrolled,
         }
     }
 }
@@ -2016,7 +2018,7 @@ impl Thread {
                 let Some(since) = back_since(
                     watcher.shown.as_ref(),
                     flags,
-                    scrolled.view(),
+                    &scrolled,
                     watcher.viewer.scroll_frames,
                 ) else {
                     watcher.freshen_back(scrolled);
@@ -2445,7 +2447,7 @@ fn bottom_since(
 fn back_since(
     shown: Option<&Shown>,
     flags: Flags,
-    view: &View,
+    scrolled: &ScrolledView,
     scroll_frames: bool,
 ) -> Option<Since> {
     assert!(flags.scrollback.back() > 0);
@@ -2454,13 +2456,13 @@ fn back_since(
     };
     match &shown.at {
         At::Back(before) => {
-            if shown.flags == flags && before.view() == view {
+            if shown.flags == flags && before.view() == scrolled.view() {
                 return None;
             }
             Some(if scroll_frames {
-                view.since(before.view())
+                scrolled.since(before.scrolled())
             } else {
-                view.since_changed(before.view())
+                scrolled.since_changed(before.scrolled())
             })
         }
         At::Bottom(_) => Some(Since::Whole),

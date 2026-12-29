@@ -656,7 +656,7 @@ fn check_scrolled_frame(
     };
     let (since, previous_frame) = match watcher.as_ref() {
         None => (Since::Whole, None),
-        Some(before) => (view.since(before.scrolled.view()), Some(&before.frame)),
+        Some(before) => (scrolled.since(&before.scrolled), Some(&before.frame)),
     };
     let incremental = frame::said(key, view, &since, flags);
     let expected_wire = frame::said(key, view, &Since::Whole, flags);

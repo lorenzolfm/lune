@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -108,10 +109,17 @@ pub enum Ending {
     WrapsWide,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Line {
-    cells: Vec<Cell>,
+    cells: Arc<[Cell]>,
     ending: Ending,
+}
+
+impl PartialEq for Line {
+    fn eq(&self, other: &Self) -> bool {
+        self.ending == other.ending
+            && (Arc::ptr_eq(&self.cells, &other.cells) || self.cells == other.cells)
+    }
 }
 
 impl Line {
@@ -291,6 +299,60 @@ impl ScrolledView {
     pub fn anchor(&self) -> ScrolledAnchor {
         self.anchor
     }
+
+    #[must_use]
+    pub fn since(&self, before: &ScrolledView) -> Since {
+        self.since_with(before, true)
+    }
+
+    #[must_use]
+    pub fn since_changed(&self, before: &ScrolledView) -> Since {
+        self.since_with(before, false)
+    }
+
+    fn since_with(&self, before: &ScrolledView, allow_scroll: bool) -> Since {
+        if before.view.size != self.view.size {
+            return Since::Whole;
+        }
+        assert_eq!(self.view.lines.len(), before.view.lines.len());
+        let row_count = self.view.lines.len();
+        assert_eq!(row_count, usize::from(self.view.size.get().1));
+        if !allow_scroll
+            || self.screen_id != before.screen_id
+            || self.generation != before.generation
+        {
+            return self.view.since_with(&before.view, allow_scroll);
+        }
+        let delta = self.anchor.top.abs_diff(before.anchor.top);
+        if delta == 0 || delta >= row_count {
+            return self.view.since_with(&before.view, true);
+        }
+        let count = NonZeroU16::new(row_index(delta))
+            .expect("an anchor shift between 1 and row_count - 1 is non-zero");
+        let shift = if self.anchor.top > before.anchor.top {
+            RowShift::Up(count)
+        } else {
+            RowShift::Down(count)
+        };
+        let rows: Vec<u16> = (0..row_count)
+            .filter(|&row| {
+                shift
+                    .source(row, row_count)
+                    .is_none_or(|source| self.view.lines[row] != before.view.lines[source])
+            })
+            .map(row_index)
+            .collect();
+        let mut changed = Vec::new();
+        for (row, (after, before)) in self.view.lines.iter().zip(&before.view.lines).enumerate() {
+            if after != before {
+                changed.push(row_index(row));
+                if changed.len() > rows.len() {
+                    return Since::Scrolled { by: shift, rows };
+                }
+            }
+        }
+        Since::Changed(changed)
+    }
 }
 
 struct Kept {
@@ -416,7 +478,7 @@ fn line_hash(line: &Line) -> u64 {
         Ending::WrapsWide => 2u8.hash(&mut hasher),
     }
     line.cells.len().hash(&mut hasher);
-    for cell in &line.cells {
+    for cell in line.cells() {
         match &cell.glyph {
             Glyph::Blank => 0u8.hash(&mut hasher),
             Glyph::Narrow(grapheme) => {
@@ -841,8 +903,8 @@ impl Screen {
                     &mut self.scratch_cells,
                 )?;
                 let existing = &kept.view.lines[y];
-                if existing.ending != ending || existing.cells != self.scratch_cells {
-                    let cells = std::mem::take(&mut self.scratch_cells);
+                if existing.ending != ending || existing.cells() != self.scratch_cells.as_slice() {
+                    let cells = Arc::from(std::mem::take(&mut self.scratch_cells));
                     updates.push((y, Line { cells, ending }));
                     changed = true;
                 }
@@ -1263,7 +1325,7 @@ fn lines(
             &mut kept,
         )?;
         lines.push(Line {
-            cells: kept,
+            cells: Arc::from(kept),
             ending,
         });
     }
@@ -1371,7 +1433,7 @@ fn finish_line(
 ) -> Line {
     let ending = finish_ending(&kept, column, column_count, wraps, padded);
     Line {
-        cells: kept,
+        cells: Arc::from(kept),
         ending,
     }
 }
@@ -2951,5 +3013,187 @@ mod tests {
 
         let drawn = screen.drawn().unwrap();
         assert_eq!(drawn.since(first_draw), Since::Changed(vec![3]));
+    }
+
+    #[test]
+    fn scrolled_from_shares_cell_buffers_with_arc_for_reused_scrollback_and_active_rows() {
+        let mut screen = scrolling(20, 6);
+        for index in 0..16 {
+            let line = if index == 0 {
+                format!("line-{index:02}")
+            } else {
+                format!("\r\nline-{index:02}")
+            };
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+        }
+        let first = screen.scrolled_from(2, None).unwrap();
+        let second = screen.scrolled_from(4, Some(&first)).unwrap();
+        assert!(Arc::ptr_eq(
+            &second.view().lines()[2].cells,
+            &first.view().lines()[0].cells
+        ));
+        assert!(Arc::ptr_eq(
+            &second.view().lines()[3].cells,
+            &first.view().lines()[1].cells
+        ));
+        assert!(Arc::ptr_eq(
+            &second.view().lines()[4].cells,
+            &first.view().lines()[2].cells
+        ));
+        assert!(Arc::ptr_eq(
+            &second.view().lines()[5].cells,
+            &first.view().lines()[3].cells
+        ));
+
+        let third = screen.scrolled_from(2, Some(&second)).unwrap();
+        assert!(Arc::ptr_eq(
+            &third.view().lines()[0].cells,
+            &second.view().lines()[2].cells
+        ));
+        assert!(Arc::ptr_eq(
+            &third.view().lines()[1].cells,
+            &second.view().lines()[3].cells
+        ));
+        let drawn = screen.drawn().unwrap();
+        assert!(Arc::ptr_eq(
+            &third.view().lines()[2].cells,
+            &drawn.view().lines()[0].cells
+        ));
+        assert!(Arc::ptr_eq(
+            &third.view().lines()[5].cells,
+            &drawn.view().lines()[3].cells
+        ));
+    }
+
+    #[test]
+    fn scrolled_view_since_matches_view_since_and_legacy_since_changed() {
+        let mut screen = scrolling(20, 6);
+        for index in 0..20 {
+            let line = if index == 0 {
+                format!("line-{index:02}")
+            } else {
+                format!("\r\nline-{index:02}")
+            };
+            assert_eq!(answered(&mut screen, line.as_bytes()), b"");
+        }
+
+        let at_back_4 = screen.scrolled_from(4, None).unwrap();
+        let at_back_6 = screen.scrolled_from(6, Some(&at_back_4)).unwrap();
+        let at_back_12 = screen.scrolled_from(12, Some(&at_back_6)).unwrap();
+        let at_back_4_again = screen.scrolled_from(4, Some(&at_back_6)).unwrap();
+
+        assert_eq!(
+            at_back_6.since(&at_back_4),
+            Since::Scrolled {
+                by: shifted(-2, 6),
+                rows: vec![0, 1],
+            }
+        );
+        assert_eq!(
+            at_back_6.since(&at_back_4),
+            at_back_6.view().since(at_back_4.view())
+        );
+        assert_eq!(
+            at_back_4_again.since(&at_back_6),
+            Since::Scrolled {
+                by: shifted(2, 6),
+                rows: vec![4, 5],
+            }
+        );
+        assert_eq!(
+            at_back_4_again.since(&at_back_6),
+            at_back_4_again.view().since(at_back_6.view())
+        );
+        assert_eq!(
+            at_back_6.since_changed(&at_back_4),
+            at_back_6.view().since_changed(at_back_4.view())
+        );
+        assert!(matches!(
+            at_back_6.since_changed(&at_back_4),
+            Since::Changed(_)
+        ));
+        assert_eq!(
+            at_back_4_again.since(&at_back_4),
+            at_back_4_again.view().since(at_back_4.view())
+        );
+        assert_eq!(
+            at_back_12.since(&at_back_4),
+            at_back_12.view().since(at_back_4.view())
+        );
+
+        let partial_before = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(answered(&mut screen, b"\x1b[1;1HEDITED"), b"");
+        let partial_after = screen.scrolled_from(4, Some(&partial_before)).unwrap();
+        assert_eq!(
+            partial_after.since(&partial_before),
+            Since::Scrolled {
+                by: shifted(-2, 6),
+                rows: vec![0, 1, 4],
+            }
+        );
+        assert_eq!(
+            partial_after.since(&partial_before),
+            partial_after.view().since(partial_before.view())
+        );
+
+        let mut blank = scrolling(20, 6);
+        for _ in 0..16 {
+            assert_eq!(answered(&mut blank, b"\r\n"), b"");
+        }
+        let blank_4 = blank.scrolled_from(4, None).unwrap();
+        let blank_6 = blank.scrolled_from(6, Some(&blank_4)).unwrap();
+        assert_eq!(blank_6.since(&blank_4), Since::Changed(Vec::new()));
+        assert_eq!(
+            blank_6.since(&blank_4),
+            blank_6.view().since(blank_4.view())
+        );
+    }
+
+    #[test]
+    fn scrolled_view_since_falls_back_on_generation_screen_and_size_mismatch() {
+        let mut screen = scrolling(14, 4);
+        assert_eq!(
+            answered(&mut screen, b"a0\r\na1\r\na2\r\na3\r\na4\r\na5\r\na6\r\na7"),
+            b""
+        );
+        let before_clear = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(
+            answered(
+                &mut screen,
+                b"\x1b[3Jb0\r\nb1\r\nb2\r\nb3\r\nb4\r\nb5\r\nb6\r\nb7"
+            ),
+            b""
+        );
+        let after_clear = screen.scrolled_from(3, Some(&before_clear)).unwrap();
+        assert_ne!(after_clear.generation, before_clear.generation);
+        assert_eq!(
+            after_clear.since(&before_clear),
+            after_clear.view().since(before_clear.view())
+        );
+
+        let before_resize = screen.scrolled_from(2, None).unwrap();
+        let _ = screen.resize(size(10, 4)).unwrap();
+        let smaller = screen.scrolled_from(2, None).unwrap();
+        assert_eq!(smaller.since(&before_resize), Since::Whole);
+
+        let _ = screen.resize(size(14, 4)).unwrap();
+        let after_roundtrip = screen.scrolled_from(3, Some(&before_resize)).unwrap();
+        assert_ne!(after_roundtrip.generation, before_resize.generation);
+        assert_eq!(
+            after_roundtrip.since(&before_resize),
+            after_roundtrip.view().since(before_resize.view())
+        );
+
+        let mut other = scrolling(14, 4);
+        assert_eq!(
+            answered(&mut other, b"o0\r\no1\r\no2\r\no3\r\no4\r\no5\r\no6\r\no7"),
+            b""
+        );
+        let foreign = other.scrolled_from(3, None).unwrap();
+        assert_ne!(foreign.screen_id, after_roundtrip.screen_id);
+        assert_eq!(
+            foreign.since(&after_roundtrip),
+            foreign.view().since(after_roundtrip.view())
+        );
     }
 }
