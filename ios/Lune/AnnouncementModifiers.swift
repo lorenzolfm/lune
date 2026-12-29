@@ -128,33 +128,6 @@ struct MachineProjectErrors: Equatable {
     }
 }
 
-struct LaunchWarningTracker: Equatable {
-    private var active: Set<LaunchWarningID> = []
-
-    init(_ warnings: [LaunchWarning]) {
-        _ = heard(warnings)
-    }
-
-    mutating func heard(
-        _ warnings: [LaunchWarning],
-        only: String? = nil,
-        dismissed: Set<LaunchWarningID> = []
-    ) -> [Spoken] {
-        var next: Set<LaunchWarningID> = []
-        var news: [Spoken] = []
-        for warning in warnings {
-            let id = warning.identity
-            guard next.insert(id).inserted else { continue }
-            guard !active.contains(id) else { continue }
-            let speaks = (only == nil || only == warning.machine) && !dismissed.contains(id)
-            if speaks {
-                news.append(Spoken.launchWarning(on: warning.machine, text: warning.text))
-            }
-        }
-        active = next
-        return news
-    }
-}
 private struct ScrollbackAnnouncement: ViewModifier {
     private static let settles = Duration.milliseconds(400)
 
@@ -300,34 +273,6 @@ private struct ProjectErrorsAnnouncement: ViewModifier {
     }
 }
 
-private struct LaunchWarningsAnnouncement: ViewModifier {
-    let warnings: [LaunchWarning]
-    let only: String?
-    let dismissed: Set<LaunchWarningID>
-    let surface: UUID?
-    @Environment(AnnouncementBus.self) private var announcements
-    @State private var fallbackSurface = UUID()
-    @State private var tracker = LaunchWarningTracker([])
-
-    private var activeSurface: UUID { surface ?? fallbackSurface }
-
-    func body(content: Content) -> some View {
-        content
-            .onAppear {
-                tracker = LaunchWarningTracker(warnings)
-                announcements.uncover(activeSurface)
-            }
-            .onDisappear { announcements.close(activeSurface) }
-            .onChange(of: warnings) { _, now in
-                let news = tracker.heard(now, only: only, dismissed: dismissed)
-                guard announcements.isFrontmost(activeSurface) else { return }
-                for spoken in news {
-                    announcements.post(spoken, on: activeSurface)
-                }
-            }
-    }
-}
-
 extension View {
     func announceScrollback(
         _ scrollback: Scrollback?,
@@ -373,16 +318,5 @@ extension View {
         of machines: [MachineProjectError], surface: UUID? = nil
     ) -> some View {
         modifier(ProjectErrorsAnnouncement(machines: machines, surface: surface))
-    }
-
-    func announceLaunchWarnings(
-        _ warnings: [LaunchWarning],
-        only: String? = nil,
-        dismissed: Set<LaunchWarningID> = [],
-        surface: UUID? = nil
-    ) -> some View {
-        modifier(
-            LaunchWarningsAnnouncement(
-                warnings: warnings, only: only, dismissed: dismissed, surface: surface))
     }
 }

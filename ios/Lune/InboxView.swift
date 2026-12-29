@@ -174,17 +174,6 @@ extension LaunchWarning {
     }
 }
 
-extension Spoken {
-    static func launchWarning(on machine: String, text: String) -> Spoken {
-        precondition(!machine.isEmpty, "machine name must not be empty")
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return Spoken("Launch warning on \(machine)")
-        }
-        return Spoken("Launch warning on \(machine): \(trimmed)")
-    }
-}
-
 struct LaunchWarningDismissals: Equatable {
     private(set) var dismissed: Set<LaunchWarningID> = []
 
@@ -311,7 +300,7 @@ private struct InboxList: View {
             model.launchWarnings,
             only: only,
             dismissed: warningDismissals.dismissed,
-            surface: surface)
+            surface: .borrowed(surface))
     }
 
     private func row(_ agent: Agent, showProject: Bool) -> some View {

@@ -203,7 +203,7 @@ struct ReachabilityAnnouncementsTests {
 struct LaunchWarningAnnouncementsTests {
     @Test func launchWarningSpokenFormatsTrimmedTextOrFallsBackWithDefaultPriority() {
         #expect(
-            Spoken.launchWarning(on: "mac", text: "  mcp failed \n")
+            Spoken.launchWarning(on: " mac ", text: "  mcp failed \n")
                 == Spoken("Launch warning on mac: mcp failed", .default))
         #expect(
             Spoken.launchWarning(on: "mac", text: "   \t\n ")
@@ -216,10 +216,11 @@ struct LaunchWarningAnnouncementsTests {
     @Test func launchWarningsSpeakOnlyUnseenMatchingUndismissedWarningsWhileFrontmost() {
         let initial = LaunchWarning(machine: "mac", pid: 10, number: 1, text: "initial warning")
         let macNew = LaunchWarning(machine: "mac", pid: 10, number: 2, text: "  mcp skipped ")
+        let macRestarted = LaunchWarning(machine: "mac", pid: 11, number: 1, text: "restarted")
         let nixosHidden = LaunchWarning(machine: "nixos", pid: 20, number: 1, text: "env missing")
         let nixosVisible = LaunchWarning(machine: "nixos", pid: 20, number: 2, text: "   ")
-        let covered = LaunchWarning(machine: "mac", pid: 10, number: 3, text: "while covered")
-        let visible = LaunchWarning(machine: "mac", pid: 10, number: 4, text: "after close")
+        let covered = LaunchWarning(machine: "mac", pid: 11, number: 2, text: "while covered")
+        let visible = LaunchWarning(machine: "mac", pid: 11, number: 3, text: "after close")
 
         var tracker = LaunchWarningTracker([initial])
         #expect(tracker.heard([initial]).isEmpty)
@@ -234,24 +235,26 @@ struct LaunchWarningAnnouncementsTests {
             tracker.heard([initial, macNew, nixosHidden, nixosVisible], only: "nixos")
                 == [Spoken("Launch warning on nixos")])
 
-        let dismissed: Set<LaunchWarningID> = [macNew.identity]
-        #expect(tracker.heard([initial, nixosHidden, nixosVisible], dismissed: dismissed).isEmpty)
+        #expect(tracker.heard([nixosHidden, nixosVisible]).isEmpty)
+        #expect(tracker.heard([initial, macNew, nixosHidden, nixosVisible]).isEmpty)
         #expect(
-            tracker.heard(
-                [initial, macNew, nixosHidden, nixosVisible],
-                dismissed: dismissed
-            ).isEmpty)
+            tracker.heard([macRestarted, nixosHidden, nixosVisible])
+                == [Spoken("Launch warning on mac: restarted")])
+
+        var freshTracker = LaunchWarningTracker([])
+        let dismissed: Set<LaunchWarningID> = [macNew.identity]
+        #expect(freshTracker.heard([macNew], dismissed: dismissed).isEmpty)
+        #expect(freshTracker.heard([macNew]).isEmpty)
 
         var delivered: [Spoken] = []
         let bus = AnnouncementBus(deliver: { delivered.append($0) })
         let inbox = UUID()
         let sheet = UUID()
         bus.uncover(inbox)
-        bus.uncover(inbox)
         #expect(bus.isFrontmost(inbox))
 
         bus.uncover(sheet)
-        for spoken in tracker.heard([initial, macNew, covered], dismissed: dismissed)
+        for spoken in tracker.heard([macRestarted, covered], dismissed: dismissed)
         where bus.isFrontmost(inbox) {
             bus.post(spoken, on: inbox)
         }
@@ -259,10 +262,74 @@ struct LaunchWarningAnnouncementsTests {
 
         bus.close(sheet)
         #expect(bus.isFrontmost(inbox))
-        for spoken in tracker.heard([initial, macNew, covered, visible], dismissed: dismissed)
+        for spoken in tracker.heard([macRestarted, covered, visible], dismissed: dismissed)
         where bus.isFrontmost(inbox) {
             bus.post(spoken, on: inbox)
         }
         #expect(delivered == [Spoken("Launch warning on mac: after close")])
+    }
+
+    @Test func launchWarningTrackerIgnoresInvalidRecordsAndBoundsTrackedScopes() {
+        let blankMachine = LaunchWarning(machine: "   ", pid: 10, number: 1, text: "ignored")
+        let zeroPid = LaunchWarning(machine: "mac", pid: 0, number: 1, text: "ignored")
+        let zeroNumber = LaunchWarning(machine: "mac", pid: 10, number: 0, text: "ignored")
+        let valid = LaunchWarning(machine: "mac", pid: 10, number: 1, text: "real warning")
+
+        var tracker = LaunchWarningTracker([blankMachine, zeroPid, zeroNumber])
+        #expect(
+            tracker.heard([blankMachine, zeroPid, zeroNumber, valid])
+                == [Spoken("Launch warning on mac: real warning")])
+
+        let fullBatch = (1...LaunchWarningTracker.scopesMax).map { index in
+            LaunchWarning(
+                machine: "host-\(index)",
+                pid: 1,
+                number: 1,
+                text: "warning \(index)"
+            )
+        }
+        let nextHost = LaunchWarning(
+            machine: "host-next",
+            pid: 1,
+            number: 1,
+            text: "warning next"
+        )
+        var bounded = LaunchWarningTracker(fullBatch)
+        #expect(
+            bounded.heard([nextHost]) == [Spoken("Launch warning on host-next: warning next")])
+        #expect(bounded.heard([nextHost]).isEmpty)
+    }
+
+    @Test func borrowedLaunchWarningSurfaceDoesNotManageLifecycleOrCancelSheetPending()
+        async throws
+    {
+        let inbox = UUID()
+        let borrowed = AnnouncementSurface.borrowed(inbox)
+        #expect(!borrowed.managesLifecycle)
+        #expect(borrowed.resolved(fallback: UUID()) == inbox)
+
+        var delivered: [Spoken] = []
+        let sleeps = TestSleeps()
+        let bus = AnnouncementBus(
+            deliver: { delivered.append($0) },
+            sleep: { try await sleeps.wait(for: $0) }
+        )
+        let sheet = UUID()
+        let sheetPending = Spoken("Loading brief…", .low)
+
+        bus.uncover(inbox)
+        bus.uncover(sheet)
+        bus.post(sheetPending, settles: AnnouncementBus.busySettle, on: sheet)
+        await Task.yield()
+
+        var tracker = LaunchWarningTracker([])
+        let covered = LaunchWarning(machine: "mac", pid: 10, number: 1, text: "covered")
+        for spoken in tracker.heard([covered]) {
+            bus.post(spoken, on: inbox)
+        }
+
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(delivered == [sheetPending])
     }
 }
