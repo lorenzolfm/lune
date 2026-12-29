@@ -884,7 +884,7 @@ async fn agent_in(daemon: &Shared, to: Named) -> Result<(api::Agent, TerminalKey
     }))
 }
 
-async fn projects_of(daemon: &Shared) -> Result<Vec<Project>, String> {
+async fn projects_of(daemon: &Shared) -> Result<rows::Listed, String> {
     let host = daemon
         .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
@@ -893,7 +893,7 @@ async fn projects_of(daemon: &Shared) -> Result<Vec<Project>, String> {
     kept(&host)?.ok_or_else(|| "luned keeps no projects".to_owned())
 }
 
-fn kept(host: &api::Host) -> Result<Option<Vec<Project>>, String> {
+fn kept(host: &api::Host) -> Result<Option<rows::Listed>, String> {
     match host
         .projects
         .as_ref()
@@ -904,8 +904,8 @@ fn kept(host: &api::Host) -> Result<Option<Vec<Project>>, String> {
     }
 }
 
-fn worktree_of(projects: &[Project], here: TerminalKey) -> Result<WorktreeId, String> {
-    let held = projects.iter().find_map(|project| project.view_of(here));
+fn worktree_of(projects: &rows::Listed, here: TerminalKey) -> Result<WorktreeId, String> {
+    let held = projects.view_of(here);
     let (worktree, _) = held.ok_or_else(|| {
         format!(
             "terminal {} is in no worktree luned keeps, so lune ask has nowhere to open its view",
@@ -974,7 +974,7 @@ async fn ready_in(
         let opened = projects
             .iter()
             .flat_map(Project::worktrees)
-            .find(|it| it.id == worktree);
+            .find(|it| it.id() == worktree);
         let Some(opened) = opened else {
             return Err(Untyped::Refused(format!(
                 "the worktree closed before {program} was asked"

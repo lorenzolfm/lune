@@ -134,7 +134,7 @@ fn in_kept<T>(path: &Path, project: ProjectId, made: Result<T, String>) -> Resul
         Ok(made) => return Ok(made),
         Err(why) => why,
     };
-    let went = kept(path)?.iter().all(|it| it.id != project);
+    let went = kept(path)?.iter().all(|it| it.id() != project);
     Err(if went {
         Tried::Went(why)
     } else {
@@ -235,7 +235,7 @@ async fn streamed_unready<M, P>(
     })
 }
 
-pub fn kept(path: &Path) -> Result<Vec<Project>, String> {
+pub fn kept(path: &Path) -> Result<rows::Listed, String> {
     rows::listed(&kept_as_said(path)?)
 }
 
@@ -617,10 +617,10 @@ fn holds(dir: &Dir, folder: &Path) -> bool {
 }
 
 fn at_folder(path: &Path, project: &Project, folder: &Dir) -> Result<Landing, Tried> {
-    let dir = &project.dir;
+    let dir = project.dir();
     assert!(dir.below(folder).is_some(), "{folder} is in {dir}");
-    let started = in_kept(path, project.id, started_at(path, folder.as_str()))?;
-    Ok(started.map_or(Landing::Unopened(project.id), Landing::Worktree))
+    let started = in_kept(path, project.id(), started_at(path, folder.as_str()))?;
+    Ok(started.map_or(Landing::Unopened(project.id()), Landing::Worktree))
 }
 
 fn chosen(
@@ -633,11 +633,11 @@ fn chosen(
     if let Some(name) = name
         && let Some(named) = projects
             .iter()
-            .find(|project| project.name.as_str() == name)
+            .find(|project| project.name().as_str() == name)
     {
-        return Some(Ok(Arrival::Home(named.id)));
+        return Some(Ok(Arrival::Home(named.id())));
     }
-    let holding = projects.iter().find(|project| holds(&project.dir, cwd))?;
+    let holding = projects.iter().find(|project| holds(project.dir(), cwd))?;
     let landed = match name {
         Some(name) => branched_in(path, holding, name),
         None => match Dir::parse_normalized(folder) {
@@ -650,19 +650,19 @@ fn chosen(
 
 fn branched_in(path: &Path, holding: &Project, name: &str) -> Result<Landing, Tried> {
     assert_ne!(
-        holding.name.as_str(),
+        holding.name().as_str(),
         name,
         "a name a project has goes to that project"
     );
-    match holding.holds {
+    match holding.holds() {
         Holds::Clone { .. } => {}
         Holds::Folder(_) | Holds::Scratch(_) | Holds::Visit(_) => {
-            let one = projects::folder_has_one_worktree(&holding.name);
+            let one = projects::folder_has_one_worktree(holding.name());
             return Err(Tried::Failed(format!("{name} names no project, and {one}")));
         }
     }
     let branch = Branch::parse(name).map_err(|why| format!("no worktree made: {why}"))?;
-    let made = branched(path, &Machine::Local, holding.id, &branch);
+    let made = branched(path, &Machine::Local, holding.id(), &branch);
     made.map(Landing::Worktree).map_err(Tried::Failed)
 }
 
@@ -706,7 +706,7 @@ fn started(
         return chosen.map(Some);
     }
     let Some(name) = name else {
-        let last = |project: &&Project| seen(project.id);
+        let last = |project: &&Project| seen(project.id());
         let held = projects
             .iter()
             .filter(|project| !project.worktrees().is_empty());
@@ -1107,16 +1107,16 @@ fn joined(path: &Path, folder: &Dir, opens: &Opens) -> Result<Landed, Unchanged>
 pub fn dirs(path: &Path) -> Result<Vec<Dir>, String> {
     Ok(kept(path)?
         .iter()
-        .map(|project| project.dir.clone())
+        .map(|project| project.dir().clone())
         .collect())
 }
 
 pub fn folder_of(path: &Path, worktree: WorktreeId) -> Result<PathBuf, String> {
     let projects = kept(path)?;
     let mut worktrees = projects.iter().flat_map(Project::worktrees);
-    let found = worktrees.find(|it| it.id == worktree);
+    let found = worktrees.find(|it| it.id() == worktree);
     let found = found.ok_or_else(|| format!("luned keeps no worktree {worktree}"))?;
-    Ok(PathBuf::from(found.folder.as_str()))
+    Ok(PathBuf::from(found.folder().as_str()))
 }
 
 pub enum Went {

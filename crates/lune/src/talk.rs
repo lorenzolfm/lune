@@ -59,18 +59,18 @@ pub enum Found {
 
 #[must_use]
 pub fn found(projects: &[rows::Project], at: &Dir, asked: Asked) -> Found {
-    let project = projects.iter().find(|project| project.dir == *at);
+    let project = projects.iter().find(|project| project.dir() == at);
     let Some(worktree) = project.and_then(|project| project.worktrees().first()) else {
         return Found::Opens(None);
     };
-    let live = |terminal: &&rows::Terminal| match terminal.found {
+    let live = |terminal: &&rows::Terminal| match terminal.found() {
         rows::Found::Running { .. } | rows::Found::Sleeping { .. } | rows::Found::Looking => true,
         rows::Found::Ended { .. } | rows::Found::Unlisted(_) | rows::Found::Lost => false,
     };
-    let shown = worktree.terminals().find(live).map(|terminal| terminal.id);
+    let shown = worktree.terminals().find(live).map(rows::Terminal::id);
     if let (Asked::Open, Some(view)) = (asked, shown) {
         return Found::Shown {
-            worktree: worktree.id,
+            worktree: worktree.id(),
             view,
         };
     }
@@ -79,7 +79,7 @@ pub fn found(projects: &[rows::Project], at: &Dir, asked: Asked) -> Found {
         Asked::Open => !live(terminal),
     });
     Found::Opens(Some(Held {
-        worktree: worktree.id,
+        worktree: worktree.id(),
         closing: closing.filter_map(rows::Terminal::key).collect(),
     }))
 }
@@ -122,10 +122,10 @@ pub fn opened(
 
 fn listed_first(luned: &Path, at: &Dir) -> Result<(), String> {
     let projects = worktrees::kept(luned)?;
-    let seen: Vec<ProjectId> = projects.iter().map(|project| project.id).collect();
-    let talk = projects.iter().find(|project| project.dir == *at);
+    let seen: Vec<ProjectId> = projects.iter().map(rows::Project::id).collect();
+    let talk = projects.iter().find(|project| project.dir() == at);
     let talk = talk.ok_or_else(|| format!("luned keeps no project at {at}"))?;
-    let Some(wanted) = first(&seen, talk.id) else {
+    let Some(wanted) = first(&seen, talk.id()) else {
         return Ok(());
     };
     let order = Reorder::Projects { seen, wanted };

@@ -2389,23 +2389,23 @@ impl KnownTerminal {
         flow: Option<&FlowRow>,
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
-        let orchestrator = terminal.orchestrator;
-        let ask = terminal.ask.clone();
-        let ship_log = terminal.ship_log;
+        let orchestrator = terminal.orchestrator();
+        let ask = terminal.ask().cloned();
+        let ship_log = terminal.ship_log();
         let ship_title = flow
             .filter(|_| terminal.shows_ship_title())
             .and_then(|flow| flow.title.clone());
-        match &terminal.found {
+        match terminal.found() {
             rows::Found::Running {
                 key,
                 command,
                 titled,
                 told,
             } => KnownTerminal::Found(Box::new(FoundTerminal {
-                id: terminal.id,
+                id: terminal.id(),
                 key: *key,
-                name: terminal.name.clone(),
-                cwd: terminal.cwd.clone(),
+                name: terminal.name().cloned(),
+                cwd: terminal.cwd().clone(),
                 command: command.as_ref().map(|said| said.as_str().to_owned()),
                 topic: titled
                     .as_ref()
@@ -2419,10 +2419,10 @@ impl KnownTerminal {
                 ship_title,
             })),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
-                id: terminal.id,
+                id: terminal.id(),
                 key: *key,
-                name: terminal.name.clone(),
-                cwd: terminal.cwd.clone(),
+                name: terminal.name().cloned(),
+                cwd: terminal.cwd().clone(),
                 command: None,
                 topic: titled
                     .as_ref()
@@ -2436,10 +2436,10 @@ impl KnownTerminal {
                 ship_title,
             })),
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
-                id: terminal.id,
+                id: terminal.id(),
                 key: *key,
-                name: terminal.name.clone(),
-                cwd: terminal.cwd.clone(),
+                name: terminal.name().cloned(),
+                cwd: terminal.cwd().clone(),
                 command: None,
                 topic: None,
                 told: Told::Unhooked,
@@ -2454,17 +2454,17 @@ impl KnownTerminal {
                 topic,
                 since,
             } => KnownTerminal::Sleeping(SleepingTerminal {
-                id: terminal.id,
-                cwd: terminal.cwd.clone(),
+                id: terminal.id(),
+                cwd: terminal.cwd().clone(),
                 harness: *harness,
                 topic: topic.clone(),
                 since: *since,
                 rest: Rest::Asleep,
                 orchestrator,
             }),
-            rows::Found::Looking => match was_asleep(terminal.id) {
+            rows::Found::Looking => match was_asleep(terminal.id()) {
                 Some(was) => {
-                    assert_eq!(was.id, terminal.id, "a view wakes under its own id");
+                    assert_eq!(was.id, terminal.id(), "a view wakes under its own id");
                     KnownTerminal::Sleeping(SleepingTerminal {
                         rest: Rest::Waking,
                         orchestrator,
@@ -2472,12 +2472,12 @@ impl KnownTerminal {
                     })
                 }
                 None => KnownTerminal::Unfound {
-                    id: terminal.id,
+                    id: terminal.id(),
                     orchestrator,
                 },
             },
             rows::Found::Lost => KnownTerminal::Unfound {
-                id: terminal.id,
+                id: terminal.id(),
                 orchestrator,
             },
         }
@@ -2570,35 +2570,35 @@ struct FoundTerminal {
 
 impl Known {
     fn of(said: &rows::Project, before: &[Known]) -> Known {
-        let was = before.iter().find(|known| known.project.id() == said.id);
+        let was = before.iter().find(|known| known.project.id() == said.id());
         let was_asleep = |id: ViewId| {
             let worktrees = was.map_or_default(Known::worktrees).iter();
             let mut sleeping = worktrees.flat_map(KnownWorktree::sleeping);
             sleeping.find(|sleeping| sleeping.id == id)
         };
         let listed = Listed {
-            name: said.name.clone(),
-            kept: ledger::Session::Project(said.id),
+            name: said.name().clone(),
+            kept: ledger::Session::Project(said.id()),
         };
         let project = ProjectRow::with_scratch(listed, said.is_scratch());
         let known_worktree = |worktree: &rows::Worktree| KnownWorktree {
             place: WorktreePlace {
                 project: project.clone(),
-                worktree: worktree.id,
+                worktree: worktree.id(),
             },
-            name: worktree.name.clone(),
-            folder: worktree.folder.clone(),
-            seen: worktree.seen,
-            used: worktree.used,
+            name: worktree.name().clone(),
+            folder: worktree.folder().clone(),
+            seen: worktree.seen(),
+            used: worktree.used(),
             views: worktree
-                .views
+                .views()
                 .iter()
-                .map(|view| KnownView::of(view, worktree.flow.as_deref(), was_asleep))
+                .map(|view| KnownView::of(view, worktree.flow(), was_asleep))
                 .collect(),
-            arranged: worktree.arranged,
-            flow: worktree.flow.clone(),
+            arranged: worktree.arranged().copied(),
+            flow: worktree.flow().cloned().map(Box::new),
         };
-        let holds = match &said.holds {
+        let holds = match said.holds() {
             rows::Holds::Folder(own) => KnownHolds::Folder(known_worktree(own)),
             rows::Holds::Scratch(own) => KnownHolds::Scratch(known_worktree(own)),
             rows::Holds::Visit(own) => KnownHolds::Visit(known_worktree(own)),
@@ -2612,7 +2612,7 @@ impl Known {
         };
         Known {
             project,
-            dir: said.dir.clone(),
+            dir: said.dir().clone(),
             holds,
         }
     }

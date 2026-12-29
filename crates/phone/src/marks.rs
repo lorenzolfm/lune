@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::rows::Told;
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::made::Made;
 use lune_protocol::shell::{Doing, Ending, Front};
@@ -218,12 +219,16 @@ pub(crate) fn of_agent(agent: &api::Agent) -> Stamp {
     Stamp { mark, since }
 }
 
-pub(crate) fn of_shell(shell: Option<&api::Shell>) -> Option<Stamp> {
-    let Ok(doing) = Doing::of_api(shell?) else {
-        return Some(Stamp {
-            mark: Mark::Unreported,
-            since: None,
-        });
+pub(crate) fn of_shell(told: &Told) -> Option<Stamp> {
+    let doing = match told {
+        Told::Unhooked => return None,
+        Told::Unread => {
+            return Some(Stamp {
+                mark: Mark::Unreported,
+                since: None,
+            });
+        }
+        Told::Doing(doing) => doing,
     };
     match doing {
         Doing::Going { since, front, .. } => {
@@ -234,13 +239,13 @@ pub(crate) fn of_shell(shell: Option<&api::Shell>) -> Option<Stamp> {
             };
             Some(Stamp {
                 mark,
-                since: Some(since),
+                since: Some(*since),
             })
         }
         Doing::Ended {
             at, ending, took, ..
         } => {
-            if took < LONG {
+            if *took < LONG {
                 return None;
             }
             let mark = match ending {
@@ -250,7 +255,7 @@ pub(crate) fn of_shell(shell: Option<&api::Shell>) -> Option<Stamp> {
             };
             Some(Stamp {
                 mark,
-                since: Some(at),
+                since: Some(*at),
             })
         }
         Doing::Stopped { .. } | Doing::Ready => None,

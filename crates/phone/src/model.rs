@@ -2,10 +2,11 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use lune_domain::flows::{AskedDependency, DependencySummary, flow_lands};
 use lune_domain::projects::{ViewId, WorktreeId};
+use lune_domain::rows;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::{ParsedPullRequests, PullPage};
@@ -15,8 +16,7 @@ use lune_protocol::made::Made;
 use lune_protocol::project_colour;
 use lune_protocol::telemetry::{self, AgentUsage};
 
-use crate::api::project::clone;
-use crate::api::{self, project, projects, remote, terminal, worktree};
+use crate::api::{self, projects, remote};
 use crate::marks::{self, Mark, Spot, Stamp, Tally};
 use crate::moonlight::MoonlightHue;
 use crate::unanswered::Explained;
@@ -102,20 +102,20 @@ impl TerminalKey {
         (self.id, self.made)
     }
 
-    fn of(machine: &str, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
+    fn from_domain(machine: &str, key: lune_domain::mux::TerminalKey) -> Arc<TerminalKey> {
         assert!(!machine.is_empty(), "a machine has a name");
-        let id = NonZeroU32::new(said.id).ok_or("0 is no terminal's id")?;
-        let made = said
-            .made_at
-            .ok_or_else(|| format!("terminal {id} has no made_at"))?;
-        let made = Made::read(made).map_err(|why| format!("terminal {id}'s made_at: {why}"))?;
-        let key = TerminalKey {
+        Arc::new(TerminalKey {
             machine: machine.to_owned(),
-            id,
-            made,
-        };
-        assert_eq!(key.to_api(), *said);
-        Ok(Arc::new(key))
+            id: key.id,
+            made: key.made,
+        })
+    }
+
+    fn of(machine: &str, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
+        let key = lune_domain::mux::TerminalKey::of(said)?;
+        let built = TerminalKey::from_domain(machine, key);
+        assert_eq!(built.to_api(), *said);
+        Ok(built)
     }
 
     fn on_machine(self: &Arc<TerminalKey>, machine: &str) -> Arc<TerminalKey> {
@@ -955,10 +955,10 @@ impl Noting {
         !self.at.is_empty()
     }
 
-    fn stamp(&self, key: &TerminalKey, shell: Option<&api::Shell>) -> Option<Stamp> {
+    fn stamp(&self, key: &TerminalKey, told: Option<&rows::Told>) -> Option<Stamp> {
         match self.at.get(&key.spot()) {
             Some(stamp) => Some(stamp.clone()),
-            None => marks::of_shell(shell),
+            None => told.and_then(marks::of_shell),
         }
     }
 }
@@ -1242,6 +1242,10 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator
         Some(projects::Held::Unkept(why)) => return (Held::Unkept { why: why.clone() }, None),
         None => return (Held::Untold, None),
     };
+    let listed = match rows::listed(&kept.projects) {
+        Ok(listed) => listed,
+        Err(why) => return (Held::Unkept { why }, None),
+    };
     let statuses = ParsedGitStatuses::of_api(seat.git_statuses);
     let checkouts: HashMap<&str, Checkout> = statuses
         .by_dir
@@ -1265,8 +1269,8 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator
         .map(|(&dir, _)| dir)
         .collect();
     let mut main_orchestrator = None;
-    let mut projects = Vec::with_capacity(kept.projects.len());
-    for it in &kept.projects {
+    let mut projects = Vec::with_capacity(listed.len());
+    for it in listed.projects() {
         match project_of(
             seat.name,
             it,
@@ -1308,16 +1312,17 @@ enum BuiltProject {
 
 fn project_of(
     machine: &str,
-    project: &api::Project,
+    project: &rows::Project,
     checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
     has_main: bool,
 ) -> BuiltProject {
+    let id = project.id().get();
     let tag = ProjectTag {
-        id: project.id,
-        name: project.name.clone(),
-        colour: project_colour::of(project.id).into(),
+        id,
+        name: project.name().as_str().to_owned(),
+        colour: project_colour::of(id).into(),
     };
     let mut main_orchestrator = None;
     let mut project_orchestrator = None;
@@ -1352,12 +1357,10 @@ fn project_of(
         }
         worktree.views = kept;
     };
-    let holds = match &project.holds {
-        Some(
-            project::Holds::Folder(worktree)
-            | project::Holds::Scratch(worktree)
-            | project::Holds::Visit(worktree),
-        ) => {
+    let holds = match project.holds() {
+        rows::Holds::Folder(worktree)
+        | rows::Holds::Scratch(worktree)
+        | rows::Holds::Visit(worktree) => {
             let mut worktree = worktree_of(machine, worktree, checkouts, conflicts, noting);
             take_pinned(&mut worktree);
             if project_orchestrator.is_none()
@@ -1376,9 +1379,11 @@ fn project_of(
             }
             Holds::Folder { worktree }
         }
-        Some(project::Holds::Clone(clone)) => {
-            let worktrees = clone
-                .worktrees
+        rows::Holds::Clone {
+            worktrees,
+            unopened,
+        } => {
+            let worktrees = worktrees
                 .iter()
                 .map(|it| {
                     let mut worktree = worktree_of(machine, it, checkouts, conflicts, noting);
@@ -1386,24 +1391,30 @@ fn project_of(
                     worktree
                 })
                 .collect();
-            let unopened = match &clone.listing {
-                Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
-                    subfolders: [&unopened.subfolders[..], &unopened.folders[..]].concat(),
+            let unopened = match unopened {
+                rows::Unopened::Listed(dirs) => Unopened::Listed {
+                    subfolders: dirs
+                        .iter()
+                        .map(|dir| {
+                            project.dir().subfolder(dir).map_or_else(
+                                || dir.as_str().to_owned(),
+                                |sub| sub.as_str().to_owned(),
+                            )
+                        })
+                        .collect(),
                 },
-                Some(clone::Listing::Unlisted(why)) => Unopened::Unlisted { why: why.clone() },
-                None => Unopened::Untold,
+                rows::Unopened::Unlisted(why) => Unopened::Unlisted { why: why.clone() },
             };
             Holds::Clone {
                 worktrees,
                 unopened,
             }
         }
-        None => Holds::Untold,
     };
     let built = Project {
         tag,
-        dir: project.dir.clone(),
-        missing: project.missing,
+        dir: project.dir().as_str().to_owned(),
+        missing: project.missing(),
         orchestrator: project_orchestrator,
         holds,
         tally: Tally::default(),
@@ -1416,69 +1427,60 @@ fn project_of(
 
 fn worktree_of(
     machine: &str,
-    worktree: &api::Worktree,
+    worktree: &rows::Worktree,
     checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
 ) -> Worktree {
-    let conflicting = conflicts.contains(worktree.folder.as_str());
-    let seen = match worktree.seen {
-        Some(worktree::Seen::Missing(())) => Seen::Missing,
-        Some(worktree::Seen::Unread(())) => Seen::Unread,
-        Some(worktree::Seen::Stage(stage)) => match api::Stage::try_from(stage) {
-            Ok(api::Stage::NoBranch) => Seen::NoBranch,
-            Ok(api::Stage::Working) => Seen::Working,
-            Ok(api::Stage::PullRequestOpen) => Seen::PullRequestOpen { conflicting },
-            Ok(api::Stage::ChecksFailing) => Seen::ChecksFailing { conflicting },
-            Ok(api::Stage::Merged) => Seen::Merged,
-            Ok(api::Stage::Unspecified) | Err(_) => Seen::Untold,
-        },
-        None => Seen::Untold,
+    let folder = worktree.folder().as_str();
+    let conflicting = conflicts.contains(folder);
+    let seen = match worktree.seen() {
+        lune_domain::projects::Seen::Missing => Seen::Missing,
+        lune_domain::projects::Seen::Unread => Seen::Unread,
+        lune_domain::projects::Seen::Read(lune_domain::projects::Stage::NoBranch) => Seen::NoBranch,
+        lune_domain::projects::Seen::Read(lune_domain::projects::Stage::Working) => Seen::Working,
+        lune_domain::projects::Seen::Read(lune_domain::projects::Stage::PullRequestOpen) => {
+            Seen::PullRequestOpen { conflicting }
+        }
+        lune_domain::projects::Seen::Read(lune_domain::projects::Stage::ChecksFailing) => {
+            Seen::ChecksFailing { conflicting }
+        }
+        lune_domain::projects::Seen::Read(lune_domain::projects::Stage::Merged) => Seen::Merged,
     };
     Worktree {
-        id: worktree.id,
-        name: worktree.name.clone(),
-        renamed: worktree.renamed,
-        folder: worktree.folder.clone(),
-        checkout: checkouts.get(worktree.folder.as_str()).cloned(),
+        id: worktree.id().get(),
+        name: worktree.name().as_str().to_owned(),
+        renamed: worktree.renamed(),
+        folder: folder.to_owned(),
+        checkout: checkouts.get(folder).cloned(),
         seen,
         views: worktree
-            .terminals
-            .iter()
+            .terminals()
             .map(|it| view_of(machine, it, noting))
             .collect(),
-        flow: match worktree.flow.as_ref() {
+        flow: match worktree.flow() {
             None => WorktreeFlow::None,
-            Some(said) => match flow_of(worktree.id, said) {
-                Ok(flow) => WorktreeFlow::Active {
-                    flow: Box::new(flow),
-                },
-                Err(why) => WorktreeFlow::Unread { why },
+            Some(row) => WorktreeFlow::Active {
+                flow: Box::new(flow_of_row(row)),
             },
         },
         tally: Tally::default(),
     }
 }
 
-fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
+fn flow_state_of(row: &rows::FlowRow) -> FlowState {
     use lune_domain::flows::FlowStatus;
-    if let Some(api::flow_summary::Status::Paused(paused)) = &said.status
-        && api::FlowPauseReason::try_from(paused.reason).is_err()
-    {
-        return Ok(FlowState::Paused {
-            notice_dismissed: paused.notice_dismissed,
-        });
-    }
-    let status = FlowStatus::of_api_summary(said)?;
-    let state = match status {
+    let state = match row.status {
         FlowStatus::Queued => FlowState::Queued,
-        FlowStatus::Running if said.landing => FlowState::Landing,
+        FlowStatus::Running if row.landing => FlowState::Landing,
         FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowState::Running,
         FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
         FlowStatus::Held { notice_dismissed } => FlowState::Held { notice_dismissed },
         FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
-        FlowStatus::Paused { .. } if status.waits_for_github_limit() => FlowState::WaitingForGithub,
-        FlowStatus::Paused { .. } if status.waits_for_agent_quota() => {
+        FlowStatus::Paused { .. } if row.status.waits_for_github_limit() => {
+            FlowState::WaitingForGithub
+        }
+        FlowStatus::Paused { .. } if row.status.waits_for_agent_quota() => {
             FlowState::WaitingForAgentQuota
         }
         FlowStatus::Paused {
@@ -1488,8 +1490,64 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
         FlowStatus::PrOpen => FlowState::ReadyToMerge,
         FlowStatus::Reviewed => FlowState::Reviewed,
     };
-    assert_eq!(state.waits(), status.needs_you());
-    Ok(state)
+    assert_eq!(state.waits(), row.status.needs_you());
+    state
+}
+
+fn flow_control_of(control: lune_domain::flows::FlowControl) -> FlowControl {
+    match control {
+        lune_domain::flows::FlowControl::Advance => FlowControl::Advance,
+        lune_domain::flows::FlowControl::AutoRest => FlowControl::AutoRest,
+        lune_domain::flows::FlowControl::Pause => FlowControl::Pause,
+        lune_domain::flows::FlowControl::Resume => FlowControl::Resume,
+        lune_domain::flows::FlowControl::RetryStep => FlowControl::RetryStep,
+        lune_domain::flows::FlowControl::SkipStep => FlowControl::SkipStep,
+        lune_domain::flows::FlowControl::TakeOver => FlowControl::TakeOver,
+        lune_domain::flows::FlowControl::DismissNotice => FlowControl::DismissNotice,
+        lune_domain::flows::FlowControl::Abort => FlowControl::Abort,
+    }
+}
+
+fn flow_of_row(row: &rows::FlowRow) -> Flow {
+    let state = flow_state_of(row);
+    let controls = row.controls.iter().copied().map(flow_control_of).collect();
+    let interactive = row.mode == lune_domain::flows::FlowMode::Interactive;
+    let start_detail = row
+        .start_after
+        .as_ref()
+        .map(DependencySummary::start_detail);
+    let detail = row
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && start_detail.as_deref() != Some(*text))
+        .map(str::to_owned);
+    Flow {
+        harness: row.harness.map(Into::into),
+        harness_next: row.harness_next.map(|next| next.harness().into()),
+        title: row.title.as_ref().map(ToString::to_string),
+        flow_name: row.flow_name.as_str().to_owned(),
+        progress: if row.badge.starts_with(&row.step.to_string()) {
+            row.badge.clone()
+        } else {
+            format!("{} {} · {}", row.step, row.stage_label, row.badge)
+        },
+        active_view: row.active_view.map(ViewId::get),
+        since: row.since,
+        badge: row.badge.clone(),
+        state,
+        detail,
+        awaiting_idle: row.awaiting_idle.clone(),
+        limit_resets_at: row.limit_resets_at,
+        controls,
+        interactive,
+        overnight: row.overnight,
+        pending_land_hold: row.pending_land_hold.clone(),
+        land_hold_editable: row.land_hold_editable,
+        up_next: row.up_next.map(NonZeroU32::get),
+        start_after: row.start_after.as_ref().map(|after| after.target.clone()),
+        land_after: row.land_after.as_ref().map(|after| after.target.clone()),
+    }
 }
 
 pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, String> {
@@ -1499,307 +1557,88 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
             "flow belongs to worktree {owner}, expected {worktree}"
         ));
     }
-    let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name)?;
-    let step = lune_domain::flows::StepAt::of(said.step_number, said.step_total)?;
-    let stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
-    let _stage_skills = lune_domain::flows::ReviewSkills::of_api(&said.stage_skills)?;
-    if said.badge.trim().is_empty() || said.badge.len() > lune_domain::flows::BADGE_BYTES_MAX {
-        return Err("flow has an invalid badge".to_owned());
-    }
-    if said
-        .detail
-        .as_ref()
-        .is_some_and(|detail| detail.len() > lune_domain::flows::REASON_BYTES_MAX)
-    {
-        return Err("flow detail exceeds limit".to_owned());
-    }
-    if said
-        .pending_land_hold
-        .as_ref()
-        .is_some_and(|hold| hold.len() > lune_domain::flows::REASON_BYTES_MAX)
-    {
-        return Err("flow pending land hold exceeds limit".to_owned());
-    }
-    let paused = match &said.status {
-        Some(api::flow_summary::Status::Paused(paused)) => Some(paused),
-        _ => None,
-    };
-    let awaiting_idle = paused.and_then(|paused| paused.awaiting_idle.as_deref());
-    if awaiting_idle.is_some_and(|why| why.len() > lune_domain::flows::REASON_BYTES_MAX) {
-        return Err("flow awaiting_idle exceeds limit".to_owned());
-    }
-    if let Some(limits) = said.step_limits.as_ref() {
-        let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
-    }
-    let state = flow_state_of(said)?;
-    if said.up_next == Some(0) {
-        return Err("a waiting flow is numbered 0".to_owned());
-    }
-    if said.up_next.is_some() && state != FlowState::Queued {
-        return Err("only a waiting flow has a number".to_owned());
-    }
-    let start_after = said
-        .start_after
-        .as_ref()
-        .map(DependencySummary::of_api)
-        .transpose()?;
-    if start_after.is_some() && state != FlowState::Queued {
-        return Err("only a waiting flow starts after another".to_owned());
-    }
-    let land_after = said
-        .land_after
-        .as_ref()
-        .map(DependencySummary::of_api)
-        .transpose()?
-        .map(|after| after.target);
-    let active_view = said
-        .active_view
-        .map(|id| ViewId::of(id).ok_or("flow active view has id 0"))
-        .transpose()?;
-    let since = said
-        .since_secs
-        .map(|secs| {
-            SystemTime::UNIX_EPOCH
-                .checked_add(Duration::from_secs(secs))
-                .ok_or("flow timestamp is out of range")
-        })
-        .transpose()?;
-    if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
-        return Err("flow lists too many controls".to_owned());
-    }
-    let mut controls = Vec::with_capacity(said.controls.len());
-    for raw in &said.controls {
-        let control = match api::FlowControl::try_from(*raw) {
-            Ok(api::FlowControl::Advance) => FlowControl::Advance,
-            Ok(api::FlowControl::AutoRest) => FlowControl::AutoRest,
-            Ok(api::FlowControl::Pause) => FlowControl::Pause,
-            Ok(api::FlowControl::Resume) => FlowControl::Resume,
-            Ok(api::FlowControl::RetryStep) => FlowControl::RetryStep,
-            Ok(api::FlowControl::SkipStep) => FlowControl::SkipStep,
-            Ok(api::FlowControl::TakeOver) => FlowControl::TakeOver,
-            Ok(api::FlowControl::DismissNotice) => FlowControl::DismissNotice,
-            Ok(api::FlowControl::Abort) => FlowControl::Abort,
-            Ok(api::FlowControl::Unspecified) => {
-                return Err("flow lists an unspecified control".to_owned());
-            }
-            Err(_) => continue,
-        };
-        if controls.contains(&control) {
-            return Err("flow lists a control twice".to_owned());
-        }
-        controls.push(control);
-    }
-    assert!(controls.len() <= lune_domain::flows::FlowControl::ALL.len());
-    if controls.contains(&FlowControl::DismissNotice)
-        && !matches!(
-            &said.status,
-            Some(
-                api::flow_summary::Status::Paused(api::FlowPausedStatus {
-                    notice_dismissed: false,
-                    ..
-                }) | api::flow_summary::Status::Held(api::FlowHeldStatus {
-                    notice_dismissed: false,
-                })
-            )
-        )
-    {
-        return Err(
-            "Dismiss notice is offered only while a paused flow's notice is shown".to_owned(),
-        );
-    }
-    let interactive = matches!(
-        api::FlowMode::try_from(said.mode),
-        Ok(api::FlowMode::Interactive)
-    );
-    let start_detail = start_after.as_ref().map(DependencySummary::start_detail);
-    let detail = said
-        .detail
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && start_detail.as_deref() != Some(*text))
-        .map(str::to_owned);
-    let pending_land_hold = said
-        .pending_land_hold
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
-    let awaiting_idle = awaiting_idle
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
-    let limit_resets_at = match &said.status {
-        Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
-            Some(secs)
-                if matches!(
-                    state,
-                    FlowState::WaitingForGithub | FlowState::WaitingForAgentQuota
-                ) =>
-            {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        .checked_add(Duration::from_secs(secs))
-                        .ok_or("flow limit reset timestamp is out of range")?,
-                )
-            }
-            Some(_) if api::FlowPauseReason::try_from(paused.reason).is_err() => None,
-            Some(_) => {
-                return Err("only a limit-waiting flow carries a reset time".to_owned());
-            }
-            None => None,
-        },
-        _ => None,
-    };
-    assert!(
-        limit_resets_at.is_none()
-            || matches!(
-                state,
-                FlowState::WaitingForGithub | FlowState::WaitingForAgentQuota
-            )
-    );
-    Ok(Flow {
-        harness: lune_domain::agent::Harness::said(Some(said.harness))
-            .ok()
-            .map(Into::into),
-        harness_next: said
-            .harness_next
-            .and_then(|next| lune_domain::agent::Harness::said(Some(next)).ok())
-            .map(Into::into),
-        title: said
-            .title
-            .as_deref()
-            .and_then(lune_domain::flows::FlowTitle::folded)
-            .map(|title| title.to_string()),
-        flow_name: flow_name.as_str().to_owned(),
-        progress: if said.badge.starts_with(&step.to_string()) {
-            said.badge.clone()
-        } else {
-            format!("{step} {stage_label} · {}", said.badge)
-        },
-        active_view: active_view.map(ViewId::get),
-        since,
-        badge: said.badge.clone(),
-        state,
-        detail,
-        awaiting_idle,
-        limit_resets_at,
-        controls,
-        interactive,
-        overnight: said.overnight,
-        pending_land_hold,
-        land_hold_editable: said.land_hold_editable,
-        up_next: said.up_next,
-        start_after: start_after.map(|after| after.target),
-        land_after,
-    })
+    let row = rows::FlowRow::of_api(said)?;
+    Ok(flow_of_row(&row))
 }
 
-fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
-    let key_of = |key: Option<&api::TerminalKey>| match key {
-        Some(key) => match TerminalKey::of(machine, key) {
-            Ok(key) => Found::Key { key },
-            Err(why) => Found::Unread { why },
-        },
-        None => Found::Unread {
-            why: "no terminal key".to_owned(),
-        },
-    };
-    let said = view.said_state();
-    let (found, topic, command, shell) = match said.as_ref().map(Option::as_deref) {
-        Ok(Some(terminal::State::Running(running))) => (
-            key_of(running.key.as_ref()),
-            running
-                .titled
+fn view_of(machine: &str, view: &rows::Terminal, noting: &Noting) -> View {
+    let (found, topic, command, told) = match view.found() {
+        rows::Found::Running {
+            key,
+            command,
+            titled,
+            told,
+        } => (
+            Found::Key {
+                key: TerminalKey::from_domain(machine, *key),
+            },
+            titled
                 .as_ref()
-                .and_then(|titled| titled.topic.clone()),
-            running.command.clone(),
-            running.shell.as_ref(),
+                .and_then(|titled| titled.topic.as_ref().map(|topic| topic.as_str().to_owned())),
+            command.as_ref().map(|command| command.as_str().to_owned()),
+            Some(told),
         ),
-        Ok(Some(terminal::State::Ended(ended))) => (
-            key_of(ended.key.as_ref()),
-            ended
-                .titled
+        rows::Found::Ended { key, titled } => (
+            Found::Key {
+                key: TerminalKey::from_domain(machine, *key),
+            },
+            titled
                 .as_ref()
-                .and_then(|titled| titled.topic.clone()),
+                .and_then(|titled| titled.topic.as_ref().map(|topic| topic.as_str().to_owned())),
             None,
             None,
         ),
-        Ok(Some(terminal::State::Unlisted(key))) => (key_of(Some(key)), None, None, None),
-        Ok(Some(terminal::State::StateLost(()))) => (Found::Lost, None, None, None),
-        Ok(Some(terminal::State::StateLooking(()))) => (Found::Looking, None, None, None),
-        Ok(Some(terminal::State::Sleeping(sleeping))) => {
-            match lune_domain::agent::Harness::said(Some(sleeping.harness)) {
-                Ok(harness) => match &sleeping.topic {
-                    Some(topic) if topic.trim().is_empty() => (
-                        Found::Unread {
-                            why: "sleeping: an empty topic".to_owned(),
-                        },
-                        None,
-                        None,
-                        None,
-                    ),
-                    topic => (
-                        Found::Sleeping {
-                            harness: harness.into(),
-                        },
-                        topic.clone(),
-                        None,
-                        None,
-                    ),
-                },
-                Err(why) => (Found::Unread { why }, None, None, None),
-            }
-        }
-        Ok(None) => (Found::Untold, None, None, None),
-        Err(why) => (
-            Found::Unread {
-                why: (*why).to_owned(),
+        rows::Found::Unlisted(key) => (
+            Found::Key {
+                key: TerminalKey::from_domain(machine, *key),
             },
             None,
             None,
             None,
         ),
+        rows::Found::Lost => (Found::Lost, None, None, None),
+        rows::Found::Looking => (Found::Looking, None, None, None),
+        rows::Found::Sleeping { harness, topic, .. } => (
+            Found::Sleeping {
+                harness: (*harness).into(),
+            },
+            topic.as_ref().map(|topic| topic.as_str().to_owned()),
+            None,
+            None,
+        ),
     };
     let stamp = match &found {
-        Found::Key { key } => noting.stamp(key, shell),
+        Found::Key { key } => noting.stamp(key, told),
         Found::Lost
         | Found::Looking
         | Found::Sleeping { .. }
         | Found::Unread { .. }
         | Found::Untold => None,
     };
-    let orchestrator = view
-        .role
-        .and_then(|raw| lune_domain::projects::Role::of_api(raw).ok().flatten())
-        .map(|role| {
-            let (pacing, last_pass) = match view.orchestrator.as_ref() {
-                Some(status) => (
-                    status.pacing,
-                    status
-                        .last_pass
-                        .and_then(|at| SystemTime::try_from(at).ok()),
-                ),
-                None => (false, None),
-            };
-            Orchestrator {
-                role: match role {
-                    lune_domain::projects::Role::ProjectOrchestrator => OrchestratorRole::Project,
-                    lune_domain::projects::Role::MainOrchestrator => OrchestratorRole::Main,
-                },
-                pacing,
-                last_pass,
-            }
-        });
+    let orchestrator = view.orchestrator().map(|orch| {
+        let (pacing, last_pass) = match orch.status {
+            Some(status) => (status.pacing, status.last_pass),
+            None => (false, None),
+        };
+        Orchestrator {
+            role: match orch.role {
+                lune_domain::projects::Role::ProjectOrchestrator => OrchestratorRole::Project,
+                lune_domain::projects::Role::MainOrchestrator => OrchestratorRole::Main,
+            },
+            pacing,
+            last_pass,
+        }
+    });
     View {
-        id: view.id,
+        id: view.id().get(),
         found,
-        name: view.name.clone(),
+        name: view.name().map(|name| name.as_str().to_owned()),
         topic,
         command,
-        folder: view.folder.clone(),
+        folder: view.cwd().as_str().to_owned(),
         stamp,
         orchestrator,
-        ship_log: view.ship_log,
+        ship_log: view.ship_log_said(),
     }
 }
 
@@ -2024,6 +1863,8 @@ mod tests {
     use prost_types::Timestamp;
 
     use super::*;
+    use crate::api::project::clone;
+    use crate::api::{project, terminal, worktree};
     use crate::gather::{Watched, gathered};
     use crate::marks::{Visit, Visits};
 
@@ -2043,8 +1884,38 @@ mod tests {
         )
     }
 
+    fn try_view(machine: &str, terminal: &api::Terminal) -> Result<View, String> {
+        let mut terminal = terminal.clone();
+        if terminal.id == 0 {
+            terminal.id = 1;
+        }
+        if terminal.folder.is_empty() {
+            terminal.folder = "/w/lune".to_owned();
+        }
+        let project = api::Project {
+            id: 1,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 1,
+                name: "lune".to_owned(),
+                folder: "/w/lune".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
+                terminals: vec![terminal],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let listed = rows::listed(&[project])?;
+        let parsed = listed.projects()[0].worktrees()[0]
+            .terminals()
+            .next()
+            .expect("the terminal was parsed");
+        Ok(view_of(machine, parsed, &Noting::default()))
+    }
+
     fn view(machine: &str, terminal: &api::Terminal) -> View {
-        view_of(machine, terminal, &Noting::default())
+        try_view(machine, terminal).expect("valid terminal")
     }
 
     fn key(id: u32) -> api::TerminalKey {
@@ -2128,6 +1999,7 @@ mod tests {
             id,
             name: name.to_owned(),
             folder: format!("/w/lune/{name}"),
+            seen: Some(worktree::Seen::Unread(())),
             terminals: vec![view],
             ..api::Worktree::default()
         }
@@ -2725,13 +2597,11 @@ mod tests {
             };
             let model = told("nixos", &host);
             assert_eq!(model.flows, []);
-            let Held::Kept { projects } = here(&model) else {
-                panic!("the projects are kept");
-            };
-            assert!(matches!(
-                projects[0].holds.worktrees()[0].flow,
-                WorktreeFlow::Unread { .. }
-            ));
+            assert!(
+                matches!(here(&model), Held::Unkept { .. }),
+                "malformed flow rejects host: {:?}",
+                here(&model)
+            );
         }
     }
 
@@ -3131,7 +3001,6 @@ mod tests {
             worktree(6, "working", stage(api::Stage::Working)),
             worktree(7, "unread", Some(worktree::Seen::Unread(()))),
             worktree(8, "detached", stage(api::Stage::NoBranch)),
-            worktree(9, "untold", None),
             worktree(10, "dup", stage(api::Stage::PullRequestOpen)),
             worktree(11, "legacy", stage(api::Stage::PullRequestOpen)),
         ];
@@ -3194,11 +3063,19 @@ mod tests {
                 ("working", Seen::Working),
                 ("unread", Seen::Unread),
                 ("detached", Seen::NoBranch),
-                ("untold", Seen::Untold),
                 ("dup", Seen::PullRequestOpen { conflicting: false }),
                 ("legacy", Seen::PullRequestOpen { conflicting: false }),
             ]
         );
+
+        let untold_host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![worktree(9, "untold", None)])])),
+            ..api::Host::default()
+        };
+        assert!(matches!(
+            here(&told("nixos", &untold_host)),
+            Held::Unkept { .. }
+        ));
     }
 
     #[test]
@@ -3224,14 +3101,14 @@ mod tests {
     #[test]
     fn a_view_says_whether_its_terminal_is_found_lost_looked_for_or_unread() {
         let found = |found| {
-            view(
+            try_view(
                 "far",
                 &api::Terminal {
                     found,
                     ..api::Terminal::default()
                 },
             )
-            .found
+            .map(|view| view.found)
         };
         let three = TerminalKey::of("far", &key(3)).unwrap();
         #[expect(
@@ -3241,11 +3118,14 @@ mod tests {
         {
             assert_eq!(
                 found(Some(terminal::Found::Key(key(3)))),
-                Found::Key { key: three.clone() }
+                Ok(Found::Key { key: three.clone() })
             );
-            assert_eq!(found(Some(terminal::Found::Lost(()))), Found::Lost);
-            assert_eq!(found(Some(terminal::Found::Looking(()))), Found::Looking);
-            assert_eq!(found(None), Found::Untold);
+            assert_eq!(found(Some(terminal::Found::Lost(()))), Ok(Found::Lost));
+            assert_eq!(
+                found(Some(terminal::Found::Looking(()))),
+                Ok(Found::Looking)
+            );
+            assert!(found(None).is_err());
             let unmade = [
                 api::TerminalKey {
                     made_at: None,
@@ -3254,10 +3134,9 @@ mod tests {
                 key(0),
             ];
             for unmade in unmade {
-                let unread = found(Some(terminal::Found::Key(unmade)));
                 assert!(
-                    matches!(unread, Found::Unread { .. }),
-                    "{unmade:?}: {unread:?}"
+                    found(Some(terminal::Found::Key(unmade))).is_err(),
+                    "{unmade:?}"
                 );
             }
         }
@@ -3284,7 +3163,7 @@ mod tests {
             deprecated,
             reason = "an ended terminal that still runs a command is no state"
         )]
-        let contradictory = view(
+        let contradictory = try_view(
             "far",
             &api::Terminal {
                 found: Some(terminal::Found::Key(key(3))),
@@ -3293,8 +3172,7 @@ mod tests {
                 ..api::Terminal::default()
             },
         );
-        assert!(matches!(contradictory.found, Found::Unread { .. }));
-        assert_eq!(contradictory.command, None);
+        assert!(contradictory.is_err());
 
         #[expect(
             deprecated,
@@ -3380,7 +3258,15 @@ mod tests {
         assert_eq!(unopened(Some(unlisted)), (1, why));
         let subfolders = vec!["old".to_owned(), "/data/feat".to_owned()];
         assert_eq!(unopened(Some(listed)), (1, Unopened::Listed { subfolders }));
-        assert_eq!(unopened(None), (1, Unopened::Untold));
+        assert_eq!(
+            unopened(None),
+            (
+                1,
+                Unopened::Unlisted {
+                    why: "luned says nothing of them".to_owned()
+                }
+            )
+        );
     }
 
     #[test]
@@ -3714,16 +3600,7 @@ mod tests {
         )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];
         future_pause.mode = 99;
-        let parsed = flow_of(5, &future_pause).unwrap();
-        assert_eq!(
-            parsed.state,
-            FlowState::Paused {
-                notice_dismissed: false
-            }
-        );
-        assert_eq!(parsed.limit_resets_at, None);
-        assert_eq!(parsed.controls, vec![FlowControl::Resume]);
-        assert!(!parsed.interactive);
+        assert!(flow_of(5, &future_pause).is_err());
 
         let mut wt = worktree_with(5, "fix", 9);
         wt.flow = Some(missing_status);
@@ -3732,13 +3609,7 @@ mod tests {
             ..api::Host::default()
         };
         let model = told("nixos", &host);
-        let Held::Kept { projects } = here(&model) else {
-            panic!("the projects are kept");
-        };
-        assert!(matches!(
-            projects[0].holds.worktrees()[0].flow,
-            WorktreeFlow::Unread { .. }
-        ));
+        assert!(matches!(here(&model), Held::Unkept { .. }));
     }
 
     fn at(secs: u64) -> SystemTime {
@@ -3765,6 +3636,7 @@ mod tests {
             id: 5,
             name: "fix".to_owned(),
             folder: "/w/lune/fix".to_owned(),
+            seen: Some(worktree::Seen::Unread(())),
             terminals: views,
             ..api::Worktree::default()
         };
@@ -4076,7 +3948,10 @@ mod tests {
             state: Some(terminal::State::Sleeping(terminal::Sleeping {
                 harness: api::Harness::Codex.into(),
                 topic: Some("Idle refactor".to_owned()),
-                since: None,
+                since: Some(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                }),
             })),
             ..api::Terminal::default()
         };
@@ -4103,17 +3978,15 @@ mod tests {
             state: Some(terminal::State::Sleeping(terminal::Sleeping {
                 harness: api::Harness::Unspecified.into(),
                 topic: None,
-                since: None,
+                since: Some(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                }),
             })),
             ..api::Terminal::default()
         };
         let model = told("nixos", &worktree_on(vec![bad_harness]));
-        let view = match &first_project(&model).holds {
-            Holds::Folder { worktree } => &worktree.views[0],
-            Holds::Clone { worktrees, .. } => &worktrees[0].views[0],
-            Holds::Untold => panic!("expected worktree views"),
-        };
-        assert!(matches!(view.found, Found::Unread { .. }));
+        assert!(matches!(here(&model), Held::Unkept { .. }));
 
         let empty_topic = api::Terminal {
             id: 9,
@@ -4121,17 +3994,15 @@ mod tests {
             state: Some(terminal::State::Sleeping(terminal::Sleeping {
                 harness: api::Harness::ClaudeCode.into(),
                 topic: Some("   ".to_owned()),
-                since: None,
+                since: Some(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                }),
             })),
             ..api::Terminal::default()
         };
         let model = told("nixos", &worktree_on(vec![empty_topic]));
-        let view = match &first_project(&model).holds {
-            Holds::Folder { worktree } => &worktree.views[0],
-            Holds::Clone { worktrees, .. } => &worktrees[0].views[0],
-            Holds::Untold => panic!("expected worktree views"),
-        };
-        assert!(matches!(view.found, Found::Unread { .. }));
+        assert!(matches!(here(&model), Held::Unkept { .. }));
     }
 
     #[test]
@@ -4184,11 +4055,13 @@ mod tests {
             folder: "/w/lune/main".to_owned(),
             ..api::Terminal::default()
         };
+        let mut talk_wt = worktree_with(100, "Talk", 1);
+        talk_wt.folder = "/state/Talk".to_owned();
         let talk = api::Project {
             id: 10,
             name: "Talk".to_owned(),
             dir: "/state/Talk".to_owned(),
-            holds: Some(project::Holds::Folder(worktree_with(100, "Talk", 1))),
+            holds: Some(project::Holds::Folder(talk_wt)),
             ..api::Project::default()
         };
         let lune = api::Project {
@@ -4202,6 +4075,7 @@ mod tests {
                         id: 201,
                         name: "main".to_owned(),
                         folder: "/w/lune/main".to_owned(),
+                        seen: Some(worktree::Seen::Unread(())),
                         terminals: vec![regular_term, lune_orch_term],
                         ..api::Worktree::default()
                     },
@@ -4218,6 +4092,7 @@ mod tests {
                 id: 400,
                 name: "Orchestrator".to_owned(),
                 folder: "/state/Orchestrator".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![main_term],
                 ..api::Worktree::default()
             })),
@@ -4346,6 +4221,7 @@ mod tests {
                 id: 400,
                 name: "MainA".to_owned(),
                 folder: "/state/MainA".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![orch(41, api::TerminalRole::MainOrchestrator)],
                 ..api::Worktree::default()
             })),
@@ -4359,6 +4235,7 @@ mod tests {
                 id: 500,
                 name: "MainB".to_owned(),
                 folder: "/state/MainB".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![orch(51, api::TerminalRole::MainOrchestrator)],
                 ..api::Worktree::default()
             })),
@@ -4373,6 +4250,7 @@ mod tests {
                     id: 201,
                     name: "main".to_owned(),
                     folder: "/w/lune/main".to_owned(),
+                    seen: Some(worktree::Seen::Unread(())),
                     terminals: vec![
                         orch(21, api::TerminalRole::ProjectOrchestrator),
                         orch(22, api::TerminalRole::ProjectOrchestrator),
@@ -4383,21 +4261,22 @@ mod tests {
             })),
             ..api::Project::default()
         };
-        let host = api::Host {
-            projects: Some(kept(vec![first_main, second_main, lune])),
+        let dup_main_host = api::Host {
+            projects: Some(kept(vec![first_main, second_main])),
             ..api::Host::default()
         };
-        let model = told("nixos", &host);
-        let machine = &model.machines[0];
-        assert_eq!(machine.main_orchestrator.as_ref().unwrap().view.id, 41);
-        let Held::Kept { projects } = &machine.held else {
-            panic!("kept projects");
+        let model = told("nixos", &dup_main_host);
+        assert!(matches!(here(&model), Held::Unkept { .. }));
+        assert!(model.machines[0].main_orchestrator.is_none());
+
+        let dup_project_host = api::Host {
+            projects: Some(kept(vec![lune])),
+            ..api::Host::default()
         };
-        let names: Vec<&str> = projects.iter().map(|p| p.tag.name.as_str()).collect();
-        assert_eq!(names, ["MainB", "lune"]);
-        assert_eq!(projects[0].holds.worktrees()[0].views[0].id, 51);
-        assert_eq!(projects[1].orchestrator.as_ref().unwrap().view.id, 21);
-        assert_eq!(projects[1].holds.worktrees()[0].views[0].id, 22);
+        assert!(matches!(
+            here(&told("nixos", &dup_project_host)),
+            Held::Unkept { .. }
+        ));
     }
 
     fn projects_with_orchestrators() -> api::Projects {
@@ -4419,6 +4298,7 @@ mod tests {
                 id: 400,
                 name: "Main".to_owned(),
                 folder: "/state/main".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![orch(41, api::TerminalRole::MainOrchestrator)],
                 ..api::Worktree::default()
             })),
@@ -4431,7 +4311,8 @@ mod tests {
             holds: Some(project::Holds::Folder(api::Worktree {
                 id: 200,
                 name: "main".to_owned(),
-                folder: "/w/lune/main".to_owned(),
+                folder: "/w/lune".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![orch(21, api::TerminalRole::ProjectOrchestrator)],
                 ..api::Worktree::default()
             })),
@@ -4750,6 +4631,7 @@ mod tests {
                 id: 10,
                 name: "main-wt".to_owned(),
                 folder: "/w/main".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![terminal_with(
                     100,
                     10,
@@ -4769,22 +4651,20 @@ mod tests {
                         id: 20,
                         name: "first-plain-wt".to_owned(),
                         folder: "/w/first/plain".to_owned(),
-                        terminals: vec![
-                            terminal_with(200, 10, None),
-                            terminal_with(202, 20, None),
-                            terminal_with(203, 30, None),
-                            terminal_with(204, 40, None),
-                        ],
+                        seen: Some(worktree::Seen::Unread(())),
+                        terminals: vec![terminal_with(203, 30, None)],
                         ..api::Worktree::default()
                     },
                     api::Worktree {
                         id: 21,
                         name: "first-orch-wt".to_owned(),
                         folder: "/w/first/orch".to_owned(),
-                        terminals: vec![
-                            terminal_with(201, 20, Some(api::TerminalRole::ProjectOrchestrator)),
-                            terminal_with(205, 40, None),
-                        ],
+                        seen: Some(worktree::Seen::Unread(())),
+                        terminals: vec![terminal_with(
+                            201,
+                            20,
+                            Some(api::TerminalRole::ProjectOrchestrator),
+                        )],
                         ..api::Worktree::default()
                     },
                 ],
@@ -4792,54 +4672,12 @@ mod tests {
             })),
             ..api::Project::default()
         };
-        let second_project = api::Project {
-            id: 3,
-            name: "second".to_owned(),
-            dir: "/w/second".to_owned(),
-            holds: Some(project::Holds::Clone(project::Clone {
-                worktrees: vec![api::Worktree {
-                    id: 30,
-                    name: "second-orch-wt".to_owned(),
-                    folder: "/w/second/orch".to_owned(),
-                    terminals: vec![
-                        terminal_with(300, 30, Some(api::TerminalRole::ProjectOrchestrator)),
-                        terminal_with(301, 10, None),
-                    ],
-                    ..api::Worktree::default()
-                }],
-                listing: None,
-            })),
-            ..api::Project::default()
-        };
-        let third_project = api::Project {
-            id: 4,
-            name: "third".to_owned(),
-            dir: "/w/third".to_owned(),
-            holds: Some(project::Holds::Folder(api::Worktree {
-                id: 40,
-                name: "third-orch-wt".to_owned(),
-                folder: "/w/third".to_owned(),
-                terminals: vec![terminal_with(
-                    400,
-                    10,
-                    Some(api::TerminalRole::ProjectOrchestrator),
-                )],
-                ..api::Worktree::default()
-            })),
-            ..api::Project::default()
-        };
         let host = api::Host {
-            projects: Some(kept(vec![
-                main_project,
-                first_project,
-                second_project,
-                third_project,
-            ])),
+            projects: Some(kept(vec![main_project, first_project])),
             agents: vec![
                 agent(1, api::Status::Busy, 40, Some(10)),
                 agent(2, api::Status::Busy, 30, Some(20)),
                 agent(3, api::Status::Busy, 20, Some(30)),
-                agent(4, api::Status::Busy, 10, Some(40)),
             ],
             ..api::Host::default()
         };
@@ -4860,7 +4698,6 @@ mod tests {
         assert_eq!(placed(1), ("Main", 10, "main-wt"));
         assert_eq!(placed(2), ("first", 21, "first-orch-wt"));
         assert_eq!(placed(3), ("first", 20, "first-plain-wt"));
-        assert_eq!(placed(4), ("first", 20, "first-plain-wt"));
     }
 
     #[test]
@@ -4883,6 +4720,7 @@ mod tests {
                 id: id * 10,
                 name: "main".to_owned(),
                 folder: format!("/w/{name}-{id}"),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals,
                 ..api::Worktree::default()
             })),
@@ -5028,6 +4866,7 @@ mod tests {
                     id: 10,
                     name: "local-wt".to_owned(),
                     folder: "/w/app/local".to_owned(),
+                    seen: Some(worktree::Seen::Unread(())),
                     terminals: vec![orch(7)],
                     ..api::Worktree::default()
                 }],
@@ -5044,6 +4883,7 @@ mod tests {
                     id: 20,
                     name: "remote-wt".to_owned(),
                     folder: "/r/app/remote".to_owned(),
+                    seen: Some(worktree::Seen::Unread(())),
                     terminals: vec![orch(7)],
                     ..api::Worktree::default()
                 }],
@@ -5141,6 +4981,7 @@ mod tests {
                 id: 400,
                 name: "Main".to_owned(),
                 folder: "/state/main".to_owned(),
+                seen: Some(worktree::Seen::Unread(())),
                 terminals: vec![api::Terminal {
                     id: 41,
                     folder: "/state/main".to_owned(),
@@ -5264,5 +5105,83 @@ mod tests {
             },
         );
         assert_eq!(flooded.launch_warnings.len(), launch_warnings::MAX);
+    }
+
+    #[test]
+    fn rows_listed_errors_map_to_held_unkept_and_preserve_missing_and_renamed() {
+        let mut valid_wt = worktree_with(5, "fix", 9);
+        valid_wt.renamed = true;
+        let mut valid_project = clone_of(vec![valid_wt]);
+        valid_project.missing = true;
+        let valid_host = api::Host {
+            projects: Some(kept(vec![valid_project])),
+            ..api::Host::default()
+        };
+        let valid_model = told("nixos", &valid_host);
+        let project = first_project(&valid_model);
+        assert!(project.missing);
+        assert!(project.holds.worktrees()[0].renamed);
+
+        let dup_worktree = api::Host {
+            projects: Some(kept(vec![clone_of(vec![
+                worktree_with(5, "a", 9),
+                worktree_with(5, "b", 10),
+            ])])),
+            ..api::Host::default()
+        };
+        assert!(matches!(
+            here(&told("nixos", &dup_worktree)),
+            Held::Unkept { .. }
+        ));
+
+        let dup_key = api::Host {
+            projects: Some(kept(vec![clone_of(vec![
+                worktree_with(5, "a", 9),
+                worktree_with(6, "b", 9),
+            ])])),
+            ..api::Host::default()
+        };
+        assert!(matches!(
+            here(&told("nixos", &dup_key)),
+            Held::Unkept { .. }
+        ));
+
+        let bad_folder = api::Host {
+            projects: Some(kept(vec![api::Project {
+                id: 1,
+                name: "lune".to_owned(),
+                dir: "/w/lune".to_owned(),
+                holds: Some(project::Holds::Folder(worktree_with(5, "elsewhere", 9))),
+                ..api::Project::default()
+            }])),
+            ..api::Host::default()
+        };
+        assert!(matches!(
+            here(&told("nixos", &bad_folder)),
+            Held::Unkept { .. }
+        ));
+    }
+
+    #[test]
+    fn terminal_key_of_matches_domain_validation() {
+        let valid = key(12);
+        let domain = lune_domain::mux::TerminalKey::of(&valid).unwrap();
+        let phone = TerminalKey::of("nixos", &valid).unwrap();
+        assert_eq!(phone.id, domain.id);
+        assert_eq!(phone.made, domain.made);
+        assert_eq!(phone.machine(), "nixos");
+
+        for invalid in [
+            key(0),
+            api::TerminalKey {
+                id: 12,
+                made_at: None,
+            },
+        ] {
+            assert_eq!(
+                TerminalKey::of("nixos", &invalid).unwrap_err(),
+                lune_domain::mux::TerminalKey::of(&invalid).unwrap_err()
+            );
+        }
     }
 }
