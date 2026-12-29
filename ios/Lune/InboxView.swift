@@ -60,7 +60,7 @@ struct InboxMachineFilter: Equatable {
 }
 
 struct InboxView: View {
-    let model: Model
+    let slice: InboxSlice
     @Environment(PushRouter.self) private var pushRouter
     @State private var machineFilter = InboxMachineFilter()
     @State private var asking: AskPlace?
@@ -69,13 +69,13 @@ struct InboxView: View {
     @State private var warningDismissals = LaunchWarningDismissals()
 
     private var availableMachineNames: [String] {
-        model.machines.map(\.name)
+        slice.machines.map(\.name)
     }
 
     var body: some View {
         let names = availableMachineNames
         InboxList(
-            model: model,
+            slice: slice,
             only: machineFilter.shown(in: names),
             warningDismissals: warningDismissals,
             clearFilter: { updateFilter(nil) },
@@ -84,11 +84,13 @@ struct InboxView: View {
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
-        .onChange(of: model.launchWarnings) { _, _ in
-            warningDismissals.reconcile(model: model)
+        .onChange(of: slice.launchWarnings) { _, _ in
+            warningDismissals.reconcile(
+                launchWarnings: slice.launchWarnings, machines: slice.machines)
         }
-        .onChange(of: model.machines.map(MachineReach.init)) { _, _ in
-            warningDismissals.reconcile(model: model)
+        .onChange(of: slice.machines.map(MachineReach.init)) { _, _ in
+            warningDismissals.reconcile(
+                launchWarnings: slice.launchWarnings, machines: slice.machines)
         }
         .toolbar {
             if InboxMachineFilter.canFilter(availableMachines: names) {
@@ -107,7 +109,7 @@ struct InboxView: View {
     }
 
     private var machineFilterMenu: some View {
-        let reaches = model.machines.map(MachineReach.init)
+        let reaches = slice.machines.map(MachineReach.init)
         let machine = machineFilter.shown(in: reaches.map(\.name))
         let selectedReach = machine.flatMap { name in
             reaches.first { $0.name == name }
@@ -189,10 +191,14 @@ struct LaunchWarningDismissals: Equatable {
     }
 
     mutating func reconcile(model: Model) {
+        reconcile(launchWarnings: model.launchWarnings, machines: model.machines)
+    }
+
+    mutating func reconcile(launchWarnings: [LaunchWarning], machines: [Machine]) {
         guard !dismissed.isEmpty else { return }
-        let active = Set(model.launchWarnings.map(\.identity))
+        let active = Set(launchWarnings.map(\.identity))
         let machinesByName = Dictionary(
-            model.machines.map { ($0.name, $0.reached.isReached) },
+            machines.map { ($0.name, $0.reached.isReached) },
             uniquingKeysWith: { first, _ in first }
         )
         dismissed = dismissed.filter { id in
@@ -217,7 +223,7 @@ extension Need {
 }
 
 private struct InboxList: View {
-    let model: Model
+    let slice: InboxSlice
     let only: String?
     let warningDismissals: LaunchWarningDismissals
     let clearFilter: () -> Void
@@ -229,23 +235,17 @@ private struct InboxList: View {
     @State private var surface = UUID()
 
     var body: some View {
-        let shownMachines = model.machines.filter { shows($0.name) }
-        let away = shownMachines.filter { !$0.reached.isReached }
-        let warnings = warningDismissals.visible(in: model.launchWarnings, machineFilter: only)
-        let needs = model.needs.filter { shows($0.machine) }
-        let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
-        let others = model.inbox.filter { !$0.waits && shows($0.machine) }
-        let awayNames = Set(away.map(\.name))
-        let hasStaleNeeds = needs.contains { awayNames.contains($0.machine) }
-        let hasStaleAgents =
-            waiting.contains { awayNames.contains($0.machine) }
-            || others.contains { awayNames.contains($0.machine) }
+        let partition = slice.layout.partition(only: only)
+        let away = partition.away
+        let warnings = warningDismissals.visible(in: slice.launchWarnings, machineFilter: only)
+        let needs = partition.needs
+        let waiting = partition.waiting
         MoonList {
             OfflineMachinesSection(
                 machines: away,
                 staleFooter: MachineReachability.inboxStaleFooter(
-                    hasStaleNeeds: hasStaleNeeds,
-                    hasStaleAgents: hasStaleAgents)
+                    hasStaleNeeds: partition.hasStaleNeeds,
+                    hasStaleAgents: partition.hasStaleAgents)
             )
             LaunchWarningsSection(warnings: warnings, onDismiss: onDismissWarning)
             if !needs.isEmpty {
@@ -290,14 +290,14 @@ private struct InboxList: View {
                     hue: waiting.isEmpty ? .mute : .accent
                 )
             }
-            ProjectSections(agents: others) { agent in
+            ProjectSections(sections: partition.projectSections) { agent in
                 row(agent, showProject: false)
             }
         }
         .refreshable { await luned.refresh() }
-        .announceOfflineMachines(model.machines, only: only, surface: surface)
+        .announceOfflineMachines(slice.machines, only: only, surface: surface)
         .announceLaunchWarnings(
-            model.launchWarnings,
+            slice.launchWarnings,
             only: only,
             dismissed: warningDismissals.dismissed,
             surface: .borrowed(surface))
@@ -309,13 +309,9 @@ private struct InboxList: View {
             onOpenTerminal: onOpenTerminal, onAsk: onAsk)
     }
 
-    private func shows(_ machine: String) -> Bool {
-        only == nil || only == machine
-    }
-
     private func askPlace(for agent: Agent) -> AskPlace? {
         guard let placed = agent.placed,
-            let worktree = luned.worktree(placed.worktree, on: agent.machine)
+            let worktree = slice.worktree(placed.worktree, on: agent.machine)
         else { return nil }
         return AskPlace(
             machine: agent.machine,

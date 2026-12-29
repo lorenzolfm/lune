@@ -1,10 +1,14 @@
 import Foundation
 
+nonisolated private enum GatherResult<Output: Sendable>: Sendable {
+    case unchanged
+    case changed(Output)
+}
+
 @MainActor
 final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private let window: Duration
-    private let compute: @Sendable (Input) -> Output
-    private let isEqual: @Sendable (Output, Output) -> Bool
+    private let produce: @Sendable (Input, Output) -> GatherResult<Output>
     private let current: () -> Output
     private let apply: (Output) -> Void
     private var generation: UInt64 = 0
@@ -19,8 +23,30 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
         apply: @escaping (Output) -> Void
     ) {
         self.window = window
-        self.compute = compute
-        self.isEqual = isEqual
+        self.produce = { input, baseline in
+            let output = compute(input)
+            return isEqual(baseline, output) ? .unchanged : .changed(output)
+        }
+        self.current = current
+        self.apply = apply
+    }
+
+    init<Raw: Sendable>(
+        window: Duration = .milliseconds(75),
+        compute: @escaping @Sendable (Input) -> Raw,
+        isEqual: @escaping @Sendable (Raw, Raw) -> Bool,
+        extract: @escaping @Sendable (Output) -> Raw,
+        prepare: @escaping @Sendable (Raw, Raw) -> Output,
+        current: @escaping () -> Output,
+        apply: @escaping (Output) -> Void
+    ) {
+        self.window = window
+        self.produce = { input, baseline in
+            let previous = extract(baseline)
+            let next = compute(input)
+            guard !isEqual(previous, next) else { return .unchanged }
+            return .changed(prepare(previous, next))
+        }
         self.current = current
         self.apply = apply
     }
@@ -68,20 +94,18 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private func launch(_ snapshot: Input) {
         generation += 1
         let targetGeneration = generation
-        let work = compute
-        let compare = isEqual
+        let work = produce
         let baseline = current()
         inFlight?.cancel()
         inFlight = Task { @MainActor [weak self] in
             let detached = Task.detached(priority: .userInitiated) {
-                let output = work(snapshot)
-                return (output, compare(baseline, output))
+                work(snapshot, baseline)
             }
-            let (output, unchanged) = await detached.value
+            let result = await detached.value
             guard let self else { return }
             guard targetGeneration == self.generation else { return }
             self.inFlight = nil
-            if !unchanged {
+            if case .changed(let output) = result {
                 self.apply(output)
             }
         }

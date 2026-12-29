@@ -2,21 +2,21 @@ import LunePhone
 import SwiftUI
 
 struct TreeView: View {
-    let model: Model
+    let slice: TreeSlice
     @Environment(Luned.self) private var luned
     @State private var failed: ActionFailure?
     @State private var surface = UUID()
 
     var body: some View {
         MoonList {
-            ForEach(model.machines, id: \.name) {
+            ForEach(slice.machines, id: \.name) {
                 MachineSection(machine: $0, failed: $failed)
             }
         }
         .refreshable { await luned.refresh() }
         .actionFailureAlert($failed)
-        .announceOfflineMachines(model.machines, surface: surface)
-        .announceProjectErrors(of: model.machines, surface: surface)
+        .announceOfflineMachines(slice.machines, surface: surface)
+        .announceProjectErrors(of: slice.machines, surface: surface)
     }
 }
 

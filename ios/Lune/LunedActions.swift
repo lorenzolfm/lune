@@ -193,7 +193,7 @@ extension Luned {
         guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
             throw Unanswered.Refused(why: Explained("the phone no longer shows \(machine)"))
         }
-        guard let reach = reaches.first(where: { $0.host == route.via }) else {
+        guard let reach = wires.first(where: { $0.host == route.via }) else {
             throw Unanswered.Refused(why: Explained("the phone no longer watches \(route.via)"))
         }
         switch reach.wire {

@@ -25,21 +25,6 @@ struct InboxSectionHeader: View {
     }
 }
 
-private struct AgentSection: Hashable {
-    let machine: String
-    let project: ProjectTag?
-
-    init(_ agent: Agent) {
-        machine = agent.machine
-        project = agent.placed?.project
-    }
-
-    func precedes(_ other: Self) -> Bool {
-        (project?.name ?? "", machine, project?.id ?? 0)
-            < (other.project?.name ?? "", other.machine, other.project?.id ?? 0)
-    }
-}
-
 private enum Resolution {
     case open
     case marking
@@ -257,15 +242,13 @@ struct NeedRow: View {
 }
 
 struct ProjectSections<Row: View>: View {
-    let agents: [Agent]
+    let sections: [InboxProjectSection]
     @ViewBuilder let row: (Agent) -> Row
 
     var body: some View {
-        let grouped = Dictionary(grouping: agents, by: AgentSection.init)
-        let sections = grouped.sorted { $0.key.precedes($1.key) }
         ForEach(sections, id: \.key) { section in
             Section {
-                ForEach(section.value, id: \.identity, content: row)
+                ForEach(section.agents, id: \.identity, content: row)
             } header: {
                 AdaptiveRowHeader {
                     if let project = section.key.project {

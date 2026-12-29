@@ -70,7 +70,7 @@ enum FlowsEmptyState: Equatable {
 }
 
 struct FlowsView: View {
-    let model: Model
+    let slice: FlowsSlice
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.scenePhase) private var scenePhase
@@ -83,16 +83,16 @@ struct FlowsView: View {
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
-            let away = model.machines.filter { !$0.reached.isReached }
-            let visible = model.flows.filter { entry in
+            let away = slice.machines.filter { !$0.reached.isReached }
+            let visible = slice.flows.filter { entry in
                 guard entry.flow.state.group == .done, let since = entry.flow.since else {
                     return true
                 }
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
             let groups = Dictionary(grouping: visible, by: \.flow.state.group)
-            let overnight = overnightCoordinator.entries(for: model.machines)
-            let overnightFailures = overnightCoordinator.failures(for: model.machines)
+            let overnight = overnightCoordinator.entries(for: slice.machines)
+            let overnightFailures = overnightCoordinator.failures(for: slice.machines)
             let hasStaleFlows = visible.contains { entry in
                 away.contains { $0.name == entry.machine }
             }
@@ -103,7 +103,7 @@ struct FlowsView: View {
                 hasVisibleFlows: !visible.isEmpty,
                 hasOvernight: !overnight.isEmpty,
                 hasOvernightFailures: !overnightFailures.isEmpty,
-                isLoadingOvernight: overnightCoordinator.isLoading(for: model.machines),
+                isLoadingOvernight: overnightCoordinator.isLoading(for: slice.machines),
                 hasAwayMachines: !away.isEmpty
             )
             MoonList {
@@ -274,7 +274,7 @@ struct FlowsView: View {
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-        .announceOfflineMachines(model.machines, surface: surface)
+        .announceOfflineMachines(slice.machines, surface: surface)
     }
 
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
@@ -286,11 +286,11 @@ struct FlowsView: View {
     }
 
     private var knownMachines: [String] {
-        model.machines.map(\.name)
+        slice.machines.map(\.name)
     }
 
     private var reachedMachines: [String] {
-        model.machines.filter(\.reached.isReached).map(\.name)
+        slice.machines.filter(\.reached.isReached).map(\.name)
     }
 
     private var overnightRefresh: OvernightQueueRefresh {

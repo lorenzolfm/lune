@@ -73,6 +73,10 @@ struct MachineReach: Equatable {
         self.init(name: reach.host, via: reach.host, reached: reach.reached)
     }
 
+    init(_ reach: WatchedReach) {
+        self.init(name: reach.host, via: reach.host, reached: reach.reached)
+    }
+
     var isReached: Bool { reached.isReached }
 
     var away: AwayMachine? {
