@@ -238,7 +238,7 @@ private struct ChatTranscript: View {
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
-                    thread.send(using: luned, announcements: announcements)
+                    thread.send(using: luned, announcements: announcements, surface: surface)
                 },
                 toggleDictation: {
                     typing = false
@@ -251,6 +251,7 @@ private struct ChatTranscript: View {
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
         .announce(
             waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil,
+            settles: AnnouncementBus.busySettle,
             surface: surface
         )
         .announceReachability(of: activeMachine, surface: surface)

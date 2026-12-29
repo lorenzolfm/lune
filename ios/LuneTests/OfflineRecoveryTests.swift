@@ -306,7 +306,8 @@ extension OfflineRecoveryTests {
             let thread = ChatThread(machine: "mac", harness: .claudeCode)
             thread.outbox.typed = "ship the fix"
 
-            thread.send(using: luned, announcements: AnnouncementBus(deliver: { _ in }))
+            thread.send(
+                using: luned, announcements: AnnouncementBus(deliver: { _ in }), surface: UUID())
 
             #expect(!thread.busy)
             #expect(thread.outbox.typed == "ship the fix")

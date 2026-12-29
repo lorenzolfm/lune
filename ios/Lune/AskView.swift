@@ -48,7 +48,7 @@ struct AskView: View {
         )
         .announce(
             asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil,
-            surface: surface
+            settles: AnnouncementBus.busySettle, surface: surface
         )
         .announceReachability(of: activeMachineReach, surface: surface)
         .announceNews(of: turns.last, surface: surface)
@@ -334,7 +334,7 @@ extension AskView {
             let outcome = await currentOutbox.send(going)
             guard hostEpoch == epoch else { return }
             if outcome == .cancelled {
-                announcements.post(.cancelled)
+                announcements.post(.cancelled, on: surface)
             } else if !Task.isCancelled, keyboard {
                 typing = true
             }

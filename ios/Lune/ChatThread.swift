@@ -27,10 +27,12 @@ final class ChatThread: Identifiable {
     var unsent: Bool { turns.isEmpty && !busy }
     var empty: Bool { turns.isEmpty && canDiscard }
 
-    func send(using luned: Luned, announcements: AnnouncementBus) {
+    func send(using luned: Luned, announcements: AnnouncementBus, surface: UUID) {
         guard access(in: luned).canSend, outbox.ready else { return }
         busy = true
-        delivery = Task { await deliver(using: luned, announcements: announcements) }
+        delivery = Task {
+            await deliver(using: luned, announcements: announcements, surface: surface)
+        }
     }
 
     func cancel() {
@@ -50,20 +52,31 @@ final class ChatThread: Identifiable {
         )
     }
 
-    private func deliver(using luned: Luned, announcements: AnnouncementBus) async {
+    private func deliver(using luned: Luned, announcements: AnnouncementBus, surface: UUID) async {
         precondition(busy)
+        await deliver(announcements: announcements, surface: surface) { [self] words in
+            try luned.send(words, to: chat, on: machine)
+        }
+    }
+
+    func deliver(
+        announcements: AnnouncementBus,
+        surface: UUID,
+        asking: (String) throws -> Asking
+    ) async {
+        busy = true
         defer {
             delivery = nil
             busy = false
         }
         var accepted: Asking?
         let outcome = await outbox.send { [self] words in
-            let turn = try luned.send(words, to: chat, on: machine)
+            let turn = try asking(words)
             try await turn.arrivedUnlessCancelled()
             turns.append(AskTurn(words: words))
             accepted = turn
         }
-        if outcome == .cancelled { announcements.post(.cancelled) }
+        if outcome == .cancelled { announcements.post(.cancelled, on: surface) }
         guard let accepted else { return }
         outbox.movedOn()
         precondition(!turns.isEmpty)
