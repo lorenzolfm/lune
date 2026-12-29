@@ -50,6 +50,26 @@ struct WorkReachability: Equatable {
         return failure
     }
 
+    func retryStatus(isLoading: Bool) -> RetryStatus {
+        if isLoading { return .retrying }
+        return isReached ? .ready : .blocked
+    }
+
+    func busyAnnouncement(
+        for request: WorkRequest,
+        hasListing: Bool,
+        isRefreshingHost: Bool
+    ) -> Spoken? {
+        if isRefreshingHost { return Spoken("Refreshing connected machines…", .low) }
+        if request.isRetrying && away == nil {
+            return Spoken("Retrying issues and pull requests…", .low)
+        }
+        if !hasListing && request.isLoading {
+            return Spoken("Loading issues and pull requests", .low)
+        }
+        return nil
+    }
+
     func canTackle(selectedCount: Int) -> Bool {
         precondition(selectedCount >= 0, "selected count must be non-negative")
         return isReached && selectedCount > 0
@@ -59,7 +79,20 @@ struct WorkReachability: Equatable {
 struct WorkUnavailableNotice: View {
     let machine: String
     let state: WorkUnavailableState
+    let isRefreshing: Bool
     let refresh: () -> Void
+
+    init(
+        machine: String,
+        state: WorkUnavailableState,
+        isRefreshing: Bool = false,
+        refresh: @escaping () -> Void
+    ) {
+        self.machine = machine
+        self.state = state
+        self.isRefreshing = isRefreshing
+        self.refresh = refresh
+    }
 
     var body: some View {
         ContentUnavailableView {
@@ -90,8 +123,19 @@ struct WorkUnavailableNotice: View {
             case .reaching, .offline:
                 EmptyView()
             case .removed:
-                Button("Refresh", action: refresh)
-                    .touchTarget()
+                Button(action: refresh) {
+                    if isRefreshing {
+                        HStack(spacing: 6) {
+                            DecorativeSpinner(controlSize: .small)
+                            Text("Refreshing…")
+                                .foregroundStyle(Palette.mute)
+                        }
+                    } else {
+                        Text("Refresh")
+                    }
+                }
+                .touchTarget()
+                .disabled(isRefreshing)
             }
         }
     }
