@@ -23,17 +23,17 @@ use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
     AnswerRequest, AskResponse, AutomationJob, AutomationRun, BuildsRequest, BuildsResponse,
     ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest, IssueRepositoriesRequest,
-    KeepChecksRequest, ListContentsRequest, ListFlowsRequest, ListFlowsResponse,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListQuickCommandsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListScratchRequest, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
-    ListWorktreeFilesRequest, NeedDoneRequest, On, OpenTerminalRequest, OpenTerminalResponse,
-    ReadWorktreeFileRequest, RunAutomationNowRequest, SearchSessionsRequest, SendInputRequest,
-    SetReviewHiddenRequest, ShowAutomationRequest, ShowAutomationResponse, StartFlowRequest,
-    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, UpdateAutomationRequest,
-    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request,
-    waiting_response,
+    KeepChecksRequest, ListContentsRequest, ListDevicesRequest, ListFlowsRequest,
+    ListFlowsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
+    ListListeningPortsRequest, ListQuickCommandsRequest, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListScratchRequest, ListSessionsRequest, ListSkillsRequest,
+    ListSkillsResponse, ListWorktreeFilesRequest, NeedDoneRequest, On, OpenTerminalRequest,
+    OpenTerminalResponse, ReadWorktreeFileRequest, RevokeDeviceRequest, RunAutomationNowRequest,
+    SearchSessionsRequest, SendInputRequest, SetReviewHiddenRequest, ShowAutomationRequest,
+    ShowAutomationResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
+    UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -81,6 +81,7 @@ use tonic::{Code, Status, Streaming};
 use crate::agents::Harness;
 use crate::daemon;
 use crate::machines::Machine;
+use crate::pairing::{DeviceId, DeviceRevokeOutcome, ListedDevice, parse_listed_devices};
 
 pub const ANSWER: Answer = Answer::of(Duration::from_secs(6));
 
@@ -389,6 +390,36 @@ impl Luned {
         let said = self
             .ask(|daemon, patience| async move { daemon.close_forward(patience, request).await })?;
         Ok(said.closed)
+    }
+
+    pub fn list_devices(&mut self) -> Result<Vec<ListedDevice>, String> {
+        assert_eq!(
+            self.on,
+            Machine::Local,
+            "paired devices belong to the local luned"
+        );
+        let said = self.ask(|daemon, patience| async move {
+            daemon.list_devices(patience, ListDevicesRequest {}).await
+        })?;
+        Ok(parse_listed_devices(said.devices))
+    }
+
+    pub fn revoke_device(&mut self, id: &DeviceId) -> Result<DeviceRevokeOutcome, String> {
+        assert_eq!(
+            self.on,
+            Machine::Local,
+            "paired devices belong to the local luned"
+        );
+        let request = RevokeDeviceRequest {
+            id: id.as_str().to_owned(),
+        };
+        let said = self
+            .ask(|daemon, patience| async move { daemon.revoke_device(patience, request).await })?;
+        Ok(if said.removed {
+            DeviceRevokeOutcome::Removed
+        } else {
+            DeviceRevokeOutcome::NotPaired
+        })
     }
 
     pub fn skills(&mut self, dir: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {

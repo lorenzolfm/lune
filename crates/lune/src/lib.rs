@@ -68,6 +68,7 @@ mod named;
 mod news;
 mod notices;
 mod orchestrate;
+mod pairing;
 mod peers;
 mod picker;
 mod printed;

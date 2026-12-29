@@ -21,7 +21,7 @@ mod config_file;
 mod core;
 pub mod custom_agents;
 mod daemon;
-mod devices;
+pub mod devices;
 mod discovery;
 pub mod eza;
 mod fetches;

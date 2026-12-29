@@ -11,13 +11,13 @@ use crate::fs_atomic::{self, FileLock};
 
 pub const FILE: &str = "devices";
 
-pub(crate) const DEVICES_MAX: usize = 16;
+pub const DEVICES_MAX: usize = 16;
 
 const READ_MAX: u64 = 4096;
 
-const ID_BYTES_MAX: usize = 64;
+pub const ID_BYTES_MAX: usize = 64;
 
-const LABEL_BYTES_MAX: usize = 128;
+pub const LABEL_BYTES_MAX: usize = 128;
 
 const WRITABLE_BY_OTHERS: u32 = 0o022;
 
@@ -48,9 +48,20 @@ impl fmt::Display for DevicesWriteError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, serde::Serialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct DeviceId(String);
+
+impl DeviceId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::try_from(raw.trim().to_owned())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 impl From<DeviceId> for String {
     fn from(id: DeviceId) -> String {
@@ -87,6 +98,7 @@ impl fmt::Display for DeviceId {
 pub struct Allowed(BTreeSet<DeviceId>);
 
 impl Allowed {
+    #[must_use]
     pub fn lets_in(&self, id: &DeviceId) -> bool {
         self.0.contains(id)
     }
@@ -165,6 +177,7 @@ pub fn list(path: &Path) -> Result<Vec<DeviceEntry>, String> {
     entries_of(&text).map_err(|why| said(&why))
 }
 
+#[must_use]
 pub fn sanitize_label(raw: &str) -> String {
     let cleaned: String = raw
         .trim_end_matches('.')
@@ -179,7 +192,9 @@ pub fn sanitize_label(raw: &str) -> String {
     while end > 0 && !collapsed.is_char_boundary(end) {
         end -= 1;
     }
-    collapsed[..end].trim_end().to_owned()
+    let truncated = collapsed[..end].trim_end().to_owned();
+    assert!(truncated.len() <= LABEL_BYTES_MAX);
+    truncated
 }
 
 pub fn add(path: &Path, id: &DeviceId, label: &str) -> Result<DeviceEntry, DevicesWriteError> {

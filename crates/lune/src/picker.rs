@@ -68,6 +68,7 @@ use crate::menu::{
     WaitingWants, WorktreeTarget,
 };
 use crate::moonlight;
+use crate::pairing::{DEVICES_MAX, DeviceId, DeviceRevokeState, ListedDevice};
 use crate::printed::Printed;
 use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
@@ -365,6 +366,7 @@ pub enum List {
     History,
     Machines,
     Files,
+    Devices,
 }
 
 impl List {
@@ -388,6 +390,7 @@ enum BrowseKind {
     History,
     Machines,
     Files,
+    Devices,
 }
 
 impl BrowseKind {
@@ -399,6 +402,7 @@ impl BrowseKind {
             BrowseKind::History => BrowseKind::Machines,
             BrowseKind::Machines => BrowseKind::Worktrees,
             BrowseKind::Files => BrowseKind::Files,
+            BrowseKind::Devices => BrowseKind::Devices,
         }
     }
 
@@ -410,6 +414,7 @@ impl BrowseKind {
             BrowseKind::History => BrowseKind::Projects,
             BrowseKind::Machines => BrowseKind::History,
             BrowseKind::Files => BrowseKind::Files,
+            BrowseKind::Devices => BrowseKind::Devices,
         }
     }
 
@@ -421,6 +426,7 @@ impl BrowseKind {
             BrowseKind::History => "History",
             BrowseKind::Machines => "Machines",
             BrowseKind::Files => "Files",
+            BrowseKind::Devices => "Paired Devices",
         }
     }
 }
@@ -445,6 +451,7 @@ enum Browse {
     },
     Machines,
     Files(Option<FileTarget>),
+    Devices,
 }
 
 impl Browse {
@@ -456,6 +463,7 @@ impl Browse {
             BrowseKind::History => Browse::history(listing, aim),
             BrowseKind::Machines => Browse::Machines,
             BrowseKind::Files => Browse::files(listing),
+            BrowseKind::Devices => Browse::Devices,
         }
     }
 
@@ -486,6 +494,7 @@ impl Browse {
             Browse::History { .. } => BrowseKind::History,
             Browse::Machines => BrowseKind::Machines,
             Browse::Files(_) => BrowseKind::Files,
+            Browse::Devices => BrowseKind::Devices,
         }
     }
 }
@@ -533,6 +542,10 @@ impl Mode {
                 browse: Browse::files(listing),
                 stage: BrowseStage::search(),
             },
+            List::Devices => Mode::Browse {
+                browse: Browse::Devices,
+                stage: BrowseStage::search(),
+            },
         }
     }
 
@@ -574,6 +587,10 @@ impl Mode {
                 browse: Browse::Files(_),
                 ..
             } => List::Files,
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => List::Devices,
         }
     }
 }
@@ -817,6 +834,10 @@ pub enum Picked {
     },
     FocusMachine(Machine),
     ReconnectMachine(Machine),
+    RevokeDevice {
+        id: DeviceId,
+        label: String,
+    },
 }
 
 pub enum Heard {
@@ -872,6 +893,10 @@ pub enum Heard {
         path: RelativePath,
         read: Result<ReadFileContent, String>,
     },
+    Devices {
+        ask: u64,
+        found: Result<Vec<ListedDevice>, String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -924,6 +949,9 @@ pub enum Ask {
         on: Machine,
         worktree: WorktreeId,
         path: RelativePath,
+    },
+    Devices {
+        ask: u64,
     },
 }
 
@@ -989,6 +1017,10 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             path,
             read: Err(why),
         },
+        Ask::Devices { ask } => Heard::Devices {
+            ask,
+            found: Err(why),
+        },
     }
 }
 
@@ -1032,6 +1064,7 @@ pub fn ask(
             | Ask::QuickCommands { .. }
             | Ask::WorktreeFiles { .. }
             | Ask::FilePreview { .. }
+            | Ask::Devices { .. }
     ) && luned.is_none()
     {
         return Asked::Immediate(refused_heard(ask, no_service()));
@@ -1201,6 +1234,16 @@ pub fn ask(
                 }
             })
         }
+        Ask::Devices { ask } => {
+            let luned = luned
+                .expect("devices ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let found = Luned::at(&luned, &Machine::Local, reach::ANSWER)
+                    .and_then(|mut client| client.list_devices());
+                Heard::Devices { ask, found }
+            })
+        }
     };
     slot.run_due(events, answer, move |due| {
         due.pay(Ok(hear()));
@@ -1233,6 +1276,7 @@ pub enum Pick {
     HistoryRow(HistoryKey),
     MachineRow(MachineKey),
     FileRow(FileKey),
+    DeviceRow(DeviceKey),
     Skill(skills::Name),
     Flow(WorktreeId),
 }
@@ -1271,6 +1315,18 @@ pub struct FileKey {
 impl FileKey {
     fn same(&self, other: &FileKey) -> bool {
         self.on == other.on && self.worktree == other.worktree && self.path == other.path
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    pub id: DeviceId,
+    pub label: String,
+}
+
+impl DeviceKey {
+    fn same(&self, other: &DeviceKey) -> bool {
+        self.id == other.id
     }
 }
 
@@ -1709,6 +1765,12 @@ impl RowKey for FileKey {
 impl RowKey for MachineKey {
     fn same(&self, other: &Self) -> bool {
         MachineKey::same(self, other)
+    }
+}
+
+impl RowKey for DeviceKey {
+    fn same(&self, other: &Self) -> bool {
+        DeviceKey::same(self, other)
     }
 }
 
@@ -2417,6 +2479,7 @@ enum ActiveList<'a> {
     },
     Machines(&'a str),
     Files(&'a str),
+    Devices(&'a str),
 }
 
 impl<'a> ActiveList<'a> {
@@ -2430,7 +2493,8 @@ impl<'a> ActiveList<'a> {
             | ActiveList::Agents(term)
             | ActiveList::History { term, .. }
             | ActiveList::Machines(term)
-            | ActiveList::Files(term) => term,
+            | ActiveList::Files(term)
+            | ActiveList::Devices(term) => term,
         }
     }
 }
@@ -2658,6 +2722,17 @@ enum FilesLookup {
     },
 }
 
+#[derive(Debug, Default)]
+enum DevicesLookup {
+    #[default]
+    Idle,
+    Asking {
+        number: u64,
+    },
+    Listed(Vec<ListedDevice>),
+    Failed(String),
+}
+
 #[derive(Debug)]
 enum Lookup {
     Asking(u64),
@@ -2733,6 +2808,7 @@ struct Dirty {
     history: Option<bool>,
     machines: Option<bool>,
     files: Option<bool>,
+    devices: Option<bool>,
 }
 
 impl Dirty {
@@ -2748,6 +2824,7 @@ impl Dirty {
         Self::mark(&mut self.history, snap);
         Self::mark(&mut self.machines, snap);
         Self::mark(&mut self.files, snap);
+        Self::mark(&mut self.devices, snap);
     }
 
     fn mark_worktrees(&mut self, snap: bool) {
@@ -2769,6 +2846,10 @@ impl Dirty {
     fn mark_files(&mut self, snap: bool) {
         Self::mark(&mut self.files, snap);
     }
+
+    fn mark_devices(&mut self, snap: bool) {
+        Self::mark(&mut self.devices, snap);
+    }
 }
 
 #[cfg(test)]
@@ -2781,6 +2862,7 @@ struct RebuildCounts {
     history: usize,
     machines: usize,
     files: usize,
+    devices: usize,
     pick_project: usize,
 }
 
@@ -2800,12 +2882,16 @@ pub struct Picker {
     history_preview_scroll: Cell<usize>,
     files_lookup: FilesLookup,
     files_asks_sent: u64,
+    devices_lookup: DevicesLookup,
+    devices_asks_sent: u64,
+    revoking_devices: HashSet<DeviceId>,
     worktrees: Rows,
     agents: Rows,
     projects: Rows<ProjectKey>,
     history: Rows<HistoryKey>,
     machines: Rows<MachineKey>,
     files: Rows<FileKey>,
+    devices: Rows<DeviceKey>,
     dirty: Dirty,
     #[cfg(test)]
     rebuild_counts: RebuildCounts,
@@ -2919,12 +3005,16 @@ impl Picker {
             history_preview_scroll: Cell::new(0),
             files_lookup: FilesLookup::Idle,
             files_asks_sent: 0,
+            devices_lookup: DevicesLookup::Idle,
+            devices_asks_sent: 0,
+            revoking_devices: HashSet::new(),
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
             history: Rows::default(),
             machines: Rows::default(),
             files: Rows::default(),
+            devices: Rows::default(),
             dirty: Dirty::default(),
             #[cfg(test)]
             rebuild_counts: RebuildCounts::default(),
@@ -2954,6 +3044,7 @@ impl Picker {
         picker.ask_sessions();
         picker.ask_quick_commands();
         picker.ask_worktree_files();
+        picker.ask_devices();
         picker.rebuild(true);
         picker
     }
@@ -3273,6 +3364,78 @@ impl Picker {
         self.follow();
     }
 
+    fn ask_devices(&mut self) {
+        if !matches!(
+            self.mode,
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            }
+        ) {
+            return;
+        }
+        match self.devices_lookup {
+            DevicesLookup::Asking { .. } | DevicesLookup::Listed(_) => return,
+            DevicesLookup::Idle | DevicesLookup::Failed(_) => {}
+        }
+        self.force_ask_devices();
+    }
+
+    fn force_ask_devices(&mut self) {
+        if !matches!(
+            self.mode,
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            }
+        ) {
+            return;
+        }
+        self.devices_asks_sent = self
+            .devices_asks_sent
+            .checked_add(1)
+            .expect("devices ask counter never overflows u64");
+        let ask = self.devices_asks_sent;
+        self.devices_lookup = DevicesLookup::Asking { number: ask };
+        self.dirty.mark_devices(true);
+        self.asking.push(Ask::Devices { ask });
+    }
+
+    fn retry_devices(&mut self) {
+        self.force_ask_devices();
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    fn heard_devices(&mut self, ask: u64, found: Result<Vec<ListedDevice>, String>) {
+        if !matches!(self.devices_lookup, DevicesLookup::Asking { number } if number == ask) {
+            return;
+        }
+        self.devices_lookup = match found {
+            Ok(devices) => {
+                assert!(devices.len() <= DEVICES_MAX);
+                DevicesLookup::Listed(devices)
+            }
+            Err(why) => DevicesLookup::Failed(why),
+        };
+        self.dirty.mark_devices(true);
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    pub fn heard_device_revoked(&mut self, id: &DeviceId, state: DeviceRevokeState) {
+        self.revoking_devices.remove(id);
+        assert!(self.revoking_devices.len() <= DEVICES_MAX);
+        if state == DeviceRevokeState::Removed
+            && let DevicesLookup::Listed(devices) = &mut self.devices_lookup
+        {
+            devices.retain(|device| &device.id != id);
+            self.dirty.mark_devices(false);
+            self.rebuild_active_if_dirty();
+            self.follow();
+        }
+    }
+
     pub fn heard(&mut self, heard: Heard) -> Picked {
         match heard {
             Heard::Peek {
@@ -3319,6 +3482,7 @@ impl Picker {
                 ask,
                 found,
             } => self.heard_worktree_files(on, worktree, ask, found),
+            Heard::Devices { ask, found } => self.heard_devices(ask, found),
             Heard::FilePreview {
                 on,
                 worktree,
@@ -4345,6 +4509,15 @@ impl Picker {
                                 };
                                 self.files.at = Some(at);
                             }
+                            (Browse::Devices, Pick::DeviceRow(row)) => {
+                                let Some(at) =
+                                    self.devices.rows.iter().position(|it| it.key.same(&row))
+                                else {
+                                    self.set_browse_stage(BrowseStage::Search { error });
+                                    return Picked::Nothing;
+                                };
+                                self.devices.at = Some(at);
+                            }
                             _ => {
                                 self.set_browse_stage(BrowseStage::Search { error });
                                 return Picked::Nothing;
@@ -5245,6 +5418,7 @@ impl Picker {
             ActiveList::History { .. } => BrowseKind::History.title().to_owned(),
             ActiveList::Machines(_) => BrowseKind::Machines.title().to_owned(),
             ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
+            ActiveList::Devices(_) => BrowseKind::Devices.title().to_owned(),
         };
         let input_right = self.palette_agent_harness().map(agents::name);
         let cursor = draw_input(
@@ -5371,6 +5545,10 @@ impl Picker {
                 browse: Browse::Files(_),
                 ..
             } => ActiveList::Files(term),
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => ActiveList::Devices(term),
         }
     }
 
@@ -5385,6 +5563,7 @@ impl Picker {
             ActiveList::History { .. } => count(self.history.at, self.history.rows.len()),
             ActiveList::Machines(_) => count(self.machines.at, self.machines.rows.len()),
             ActiveList::Files(_) => count(self.files.at, self.files.rows.len()),
+            ActiveList::Devices(_) => count(self.devices.at, self.devices.rows.len()),
         }
     }
 
@@ -5408,7 +5587,8 @@ impl Picker {
                     | Browse::Projects
                     | Browse::History { .. }
                     | Browse::Machines
-                    | Browse::Files(_),
+                    | Browse::Files(_)
+                    | Browse::Devices,
                 ..
             } => None,
         }
@@ -5425,6 +5605,7 @@ impl Picker {
         }
         self.ask_sessions();
         self.ask_worktree_files();
+        self.ask_devices();
         if was_scoped {
             self.dirty.mark_worktrees(true);
         }
@@ -5461,6 +5642,7 @@ impl Picker {
             }
             ActiveList::Machines(_) => BrowseKind::Machines.title().to_owned(),
             ActiveList::Files(_) => BrowseKind::Files.title().to_owned(),
+            ActiveList::Devices(_) => BrowseKind::Devices.title().to_owned(),
         }
     }
 
@@ -5837,6 +6019,10 @@ impl Picker {
                 browse: Browse::Files(_),
                 ..
             } => self.files.step(by),
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => self.devices.step(by),
         }
     }
 
@@ -5930,6 +6116,10 @@ impl Picker {
             }
             KeyCode::Char('r') if control && self.files_failed() => {
                 self.retry_files();
+                Picked::Nothing
+            }
+            KeyCode::Char('r') if control && self.mode.list() == List::Devices => {
+                self.retry_devices();
                 Picked::Nothing
             }
             KeyCode::Char('r') if control && self.mode.list() == List::Machines => {
@@ -6052,7 +6242,8 @@ impl Picker {
                 matches!(key, ProjectKey::Housed { on: at, goes, .. } if *at == on && goes.project().id() == project)
             }),
             Mode::Browse {
-                browse: Browse::History { .. } | Browse::Machines | Browse::Files(_),
+                browse:
+                    Browse::History { .. } | Browse::Machines | Browse::Files(_) | Browse::Devices,
                 ..
             } => {}
         }
@@ -6172,6 +6363,10 @@ impl Picker {
         )
     }
 
+    fn devices_failed(&self) -> bool {
+        self.mode.list() == List::Devices && matches!(self.devices_lookup, DevicesLookup::Failed(_))
+    }
+
     fn live_session(&self, HistoryKey { on, session }: &HistoryKey) -> Option<&Seated> {
         let agents = &self.runs(on)?.agents;
         agents
@@ -6261,6 +6456,10 @@ impl Picker {
                 browse: Browse::Files(_),
                 ..
             } => return self.enter_file(),
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => return self.enter_device(),
         };
         let Some(row) = rows.selected() else {
             return Picked::Nothing;
@@ -6714,6 +6913,10 @@ impl Picker {
                 ..
             } => return self.forget_selected_machine(),
             Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => return self.enter_device(),
+            Mode::Browse {
                 browse: Browse::Projects | Browse::History { .. } | Browse::Files(_),
                 ..
             } => return Picked::Nothing,
@@ -6815,7 +7018,11 @@ impl Picker {
             Mode::Commands { .. }
             | Mode::Browse {
                 browse:
-                    Browse::Agents | Browse::History { .. } | Browse::Machines | Browse::Files(_),
+                    Browse::Agents
+                    | Browse::History { .. }
+                    | Browse::Machines
+                    | Browse::Files(_)
+                    | Browse::Devices,
                 ..
             } => None,
         }
@@ -6934,6 +7141,14 @@ impl Picker {
             } => {
                 if let Some(snap) = self.dirty.files.take() {
                     self.rebuild_files(snap);
+                }
+            }
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => {
+                if let Some(snap) = self.dirty.devices.take() {
+                    self.rebuild_devices(snap);
                 }
             }
         }
@@ -7189,6 +7404,102 @@ impl Picker {
             .map(|row| row.key.clone())
             .filter(|_| !snap);
         self.files.replace(rows, held.as_ref(), 0);
+    }
+
+    fn enter_device(&mut self) -> Picked {
+        match self.devices_lookup {
+            DevicesLookup::Idle | DevicesLookup::Asking { .. } => return Picked::Nothing,
+            DevicesLookup::Failed(_) => {
+                self.retry_devices();
+                return Picked::Nothing;
+            }
+            DevicesLookup::Listed(_) => {}
+        }
+        let Some(row) = self.devices.selected() else {
+            return Picked::Nothing;
+        };
+        if !self.revoking_devices.insert(row.key.id.clone()) {
+            return Picked::Nothing;
+        }
+        assert!(self.revoking_devices.len() <= DEVICES_MAX);
+        Picked::RevokeDevice {
+            id: row.key.id.clone(),
+            label: row.key.label.clone(),
+        }
+    }
+
+    fn rebuild_devices(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.devices += 1;
+        }
+        let rows = match &self.devices_lookup {
+            DevicesLookup::Listed(devices) => {
+                let term = self.term.as_str();
+                if term.is_empty() {
+                    devices
+                        .iter()
+                        .map(|device| {
+                            let display = if device.label.is_empty() {
+                                device.id.as_str().to_owned()
+                            } else {
+                                format!("{} ({})", device.label, device.id)
+                            };
+                            Row::plain(
+                                DeviceKey {
+                                    id: device.id.clone(),
+                                    label: device.label.clone(),
+                                },
+                                display,
+                            )
+                        })
+                        .collect()
+                } else {
+                    let mut matched = Typos::found(|typos| {
+                        let fuzzy = Fuzzy::new(term, typos);
+                        devices
+                            .iter()
+                            .filter_map(|device| {
+                                let display = if device.label.is_empty() {
+                                    device.id.as_str().to_owned()
+                                } else {
+                                    format!("{} ({})", device.label, device.id)
+                                };
+                                let (score, hits) = fuzzy.hits(&display)?;
+                                Some((score, device, display, hits))
+                            })
+                            .collect()
+                    });
+                    matched.sort_by(|(a_score, a_dev, _, _), (b_score, b_dev, _, _)| {
+                        Reverse(*a_score)
+                            .cmp(&Reverse(*b_score))
+                            .then_with(|| a_dev.id.cmp(&b_dev.id))
+                    });
+                    matched
+                        .into_iter()
+                        .map(|(_, device, display, hits)| {
+                            Row::named(
+                                DeviceKey {
+                                    id: device.id.clone(),
+                                    label: device.label.clone(),
+                                },
+                                label::Named::whole(display),
+                                hits,
+                            )
+                        })
+                        .collect()
+                }
+            }
+            DevicesLookup::Idle | DevicesLookup::Asking { .. } | DevicesLookup::Failed(_) => {
+                Vec::new()
+            }
+        };
+        let held = self
+            .devices
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
+        self.devices.replace(rows, held.as_ref(), 0);
     }
 
     fn rebuild_history(&mut self, snap: bool) {
@@ -7707,7 +8018,7 @@ impl Picker {
                 ..
             }
             | Mode::Browse {
-                browse: Browse::History { .. } | Browse::Machines,
+                browse: Browse::History { .. } | Browse::Machines | Browse::Devices,
                 ..
             } => None,
             Mode::Browse {
@@ -7884,6 +8195,13 @@ impl Picker {
                 }
                 FilesLookup::Idle | FilesLookup::Asking { .. } | FilesLookup::Listed { .. } => {}
             },
+            ActiveList::Devices(_) => match &self.devices_lookup {
+                DevicesLookup::Failed(why) => {
+                    let note = format!("{why} (Ctrl+r or Enter to retry)");
+                    notes.extend(menu::wrap(&note, width, error));
+                }
+                DevicesLookup::Idle | DevicesLookup::Asking { .. } | DevicesLookup::Listed(_) => {}
+            },
         }
         notes
     }
@@ -8048,8 +8366,76 @@ impl Picker {
                     },
                 );
             }
+            ActiveList::Devices(_) => {
+                self.render_rows(
+                    &self.devices,
+                    active,
+                    width,
+                    room,
+                    &mut lines,
+                    &mut spots,
+                    |shown, row_width| {
+                        (
+                            Self::device_row_line(shown, row_width),
+                            Pick::DeviceRow(shown.key.clone()),
+                        )
+                    },
+                );
+            }
         }
         (lines, spots, cadence)
+    }
+
+    fn device_row_line(row: &Row<DeviceKey>, width: usize) -> Line<'static> {
+        if width == 0 {
+            return Line::default();
+        }
+        let hit_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let normal_style = Style::new().fg(moonlight::TEXT);
+        let text = row.shown();
+        let mut spans = vec![Span::raw(" ")];
+        let max_text = width.saturating_sub(1);
+        let needs_ellipsis = text.width() > max_text;
+        let char_budget = if needs_ellipsis {
+            max_text.saturating_sub(1)
+        } else {
+            max_text
+        };
+        let mut current = String::new();
+        let mut current_style = normal_style;
+        let mut used = 0usize;
+        let mut hit_iter = row.hits.iter().copied().peekable();
+        for (idx, ch) in text.chars().enumerate() {
+            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + ch_width > char_budget {
+                break;
+            }
+            let is_hit = hit_iter.peek().copied() == Some(idx);
+            if is_hit {
+                hit_iter.next();
+            }
+            let style = if is_hit { hit_style } else { normal_style };
+            if style != current_style {
+                if !current.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut current), current_style));
+                }
+                current_style = style;
+            }
+            current.push(ch);
+            used += ch_width;
+        }
+        if !current.is_empty() {
+            spans.push(Span::styled(current, current_style));
+        }
+        if needs_ellipsis && max_text > 0 {
+            spans.push(Span::styled("…", normal_style));
+        }
+        let line = Line::from(spans);
+        assert!(
+            line.width() <= width,
+            "device row line fits within its width"
+        );
+        line
     }
 
     fn machine_row_line(row: &Row<MachineKey>, width: usize) -> Line<'static> {
@@ -8786,6 +9172,13 @@ impl Picker {
                 FilesLookup::Idle | FilesLookup::Listed { .. } => {}
             }
         }
+        if matches!(active, ActiveList::Devices(_)) {
+            match self.devices_lookup {
+                DevicesLookup::Asking { .. } => return "loading paired devices…".to_owned(),
+                DevicesLookup::Failed(_) => return "could not list paired devices".to_owned(),
+                DevicesLookup::Idle | DevicesLookup::Listed(_) => {}
+            }
+        }
         let term = active.term();
         if !term.is_empty() {
             return format!("no match for \"{term}\"");
@@ -8842,6 +9235,7 @@ impl Picker {
                     "no files in worktree".to_owned()
                 }
             }
+            ActiveList::Devices(_) => "no paired devices".to_owned(),
         }
     }
 
@@ -8946,6 +9340,13 @@ impl Picker {
                 ..
             } => {
                 self.draw_file_preview(buffer, area);
+                return cadence;
+            }
+            Mode::Browse {
+                browse: Browse::Devices,
+                ..
+            } => {
+                self.draw_device_preview(buffer, area);
                 return cadence;
             }
         };
@@ -9365,6 +9766,18 @@ impl Picker {
                     _,
                 ) => PromptRight::None,
             },
+            ActiveList::Devices(_) => match (&self.devices_lookup, self.devices.selected()) {
+                (DevicesLookup::Failed(_), _) => PromptRight::Enter(Cow::Borrowed("Retry")),
+                (DevicesLookup::Listed(_), Some(row))
+                    if !self.revoking_devices.contains(&row.key.id) =>
+                {
+                    PromptRight::Enter(Cow::Borrowed("Revoke"))
+                }
+                (
+                    DevicesLookup::Idle | DevicesLookup::Asking { .. } | DevicesLookup::Listed(_),
+                    _,
+                ) => PromptRight::None,
+            },
         };
         typed(sidebar::query(self.term.as_str(), width), action, width)
     }
@@ -9646,9 +10059,59 @@ impl Picker {
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
+                    Browse::Devices => {
+                        let mut hints = vec![(Hint::Moves, "Move")];
+                        if self.devices_failed() {
+                            hints.push((Hint::Enter, "Retry"));
+                            hints.push((Hint::Ctrl('r'), "Retry"));
+                        } else {
+                            if let Some(row) = self.devices.selected()
+                                && !self.revoking_devices.contains(&row.key.id)
+                            {
+                                hints.push((Hint::Enter, "Revoke"));
+                            }
+                            hints.push((Hint::Ctrl('r'), "Refresh"));
+                        }
+                        hints.push((Hint::Esc, "Close"));
+                        hints
+                    }
                 },
             },
         }
+    }
+
+    fn draw_device_preview(&self, buffer: &mut Buffer, area: Rect) {
+        let grey = Style::new().fg(moonlight::MUTE);
+        let text = Style::new().fg(moonlight::TEXT);
+        let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let inner = usize::from(area.width.saturating_sub(BORDER_LINES)).max(1);
+        let Some(row) = self.devices.selected() else {
+            let msg = match &self.devices_lookup {
+                DevicesLookup::Asking { .. } => " loading paired devices…",
+                DevicesLookup::Failed(_) => " could not load paired devices",
+                DevicesLookup::Idle | DevicesLookup::Listed(_) => " no device highlighted",
+            };
+            framed(buffer, area, "Device", "", vec![Line::styled(msg, grey)]);
+            return;
+        };
+        let mut lines = vec![Line::from(vec![
+            Span::styled(" StableID: ", grey),
+            Span::styled(row.key.id.as_str().to_owned(), accent),
+        ])];
+        if !row.key.label.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(" Label:    ", grey),
+                Span::styled(row.key.label.clone(), text),
+            ]));
+        }
+        lines.push(Line::default());
+        let note = if self.revoking_devices.contains(&row.key.id) {
+            "Revoking this device…"
+        } else {
+            "Press Enter to revoke this device and drop its tailnet connection."
+        };
+        lines.extend(menu::wrap(note, inner, grey));
+        framed(buffer, area, "Device", "", lines);
     }
 }
 
@@ -16547,6 +17010,7 @@ mod tests {
                     history: usize::from(active == List::History),
                     machines: usize::from(active == List::Machines),
                     files: usize::from(active == List::Files),
+                    devices: usize::from(active == List::Devices),
                     pick_project: 0,
                 }
             );
@@ -16562,6 +17026,7 @@ mod tests {
                     history: if active == List::History { 3 } else { 0 },
                     machines: if active == List::Machines { 3 } else { 0 },
                     files: if active == List::Files { 3 } else { 0 },
+                    devices: if active == List::Devices { 3 } else { 0 },
                     pick_project: 0,
                 }
             );
@@ -16575,6 +17040,7 @@ mod tests {
                     history: (active != List::History).then_some(true),
                     machines: (active != List::Machines).then_some(true),
                     files: (active != List::Files).then_some(true),
+                    devices: (active != List::Devices).then_some(true),
                 }
             );
         }
@@ -18967,5 +19433,109 @@ mod tests {
             medium.spans[0].style,
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
         );
+    }
+
+    #[test]
+    fn devices_picker_lists_filters_revokes_and_retries_errors() {
+        let mut picker = Picker::open(
+            1,
+            List::Devices,
+            Listing::default(),
+            Machine::Local,
+            at_host(),
+        );
+        let first_ask = picker
+            .asks()
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Devices { ask } => Some(ask),
+                _ => None,
+            })
+            .expect("expected Ask::Devices on open");
+        assert!(said(&picker).contains("loading paired devices"));
+
+        picker.heard(Heard::Devices {
+            ask: first_ask,
+            found: Err("luned unreachable".to_owned()),
+        });
+        let failed = said(&picker);
+        assert!(failed.contains("luned unreachable"), "{failed}");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let second_ask = match picker.asks().as_slice() {
+            [Ask::Devices { ask }] => *ask,
+            other => panic!("expected retry Ask::Devices on Enter, got {other:?}"),
+        };
+
+        picker.heard(Heard::Devices {
+            ask: second_ask,
+            found: Err("still unreachable".to_owned()),
+        });
+        assert_eq!(control(&mut picker, 'r'), Picked::Nothing);
+        let third_ask = match picker.asks().as_slice() {
+            [Ask::Devices { ask }] => *ask,
+            other => panic!("expected retry Ask::Devices on Ctrl+r, got {other:?}"),
+        };
+
+        let dev1 = DeviceId::parse("dev1").unwrap();
+        let dev2 = DeviceId::parse("dev2").unwrap();
+        picker.heard(Heard::Devices {
+            ask: third_ask,
+            found: Ok(vec![
+                ListedDevice {
+                    id: dev1.clone(),
+                    label: "Lorenzo's iPhone".to_owned(),
+                },
+                ListedDevice {
+                    id: dev2.clone(),
+                    label: "Work iPad".to_owned(),
+                },
+            ]),
+        });
+        let listed = said(&picker);
+        assert!(listed.contains("Lorenzo's iPhone"), "{listed}");
+        assert!(listed.contains("Work iPad"), "{listed}");
+        assert!(listed.contains("dev1"), "{listed}");
+
+        assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
+        assert_eq!(press(&mut picker, KeyCode::BackTab), Picked::Nothing);
+        assert!(
+            picker.asks().is_empty(),
+            "Tab/BackTab in Devices picker must not clear the list or re-query luned"
+        );
+        assert!(said(&picker).contains("Lorenzo's iPhone"));
+
+        for ch in "ipad".chars() {
+            let _ = press(&mut picker, KeyCode::Char(ch));
+        }
+        let filtered = said(&picker);
+        assert!(filtered.contains("Work iPad"), "{filtered}");
+        assert!(!filtered.contains("Lorenzo's iPhone"), "{filtered}");
+
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::RevokeDevice {
+                id: dev2.clone(),
+                label: "Work iPad".to_owned(),
+            }
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Nothing,
+            "duplicate Enter while revoke is in flight must be ignored"
+        );
+
+        picker.heard_device_revoked(&dev2, DeviceRevokeState::Failed);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::RevokeDevice {
+                id: dev2.clone(),
+                label: "Work iPad".to_owned(),
+            },
+            "failed revoke clears in-flight guard so user can retry"
+        );
+
+        picker.heard_device_revoked(&dev2, DeviceRevokeState::Removed);
+        let after_revoke = said(&picker);
+        assert!(!after_revoke.contains("Work iPad"), "{after_revoke}");
     }
 }
