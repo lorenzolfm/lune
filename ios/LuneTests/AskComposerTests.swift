@@ -7,6 +7,7 @@ import UIKit
 private struct StagedComposer: View {
     let outbox: Outbox
     let locksEverything: Bool
+    var typeSize: DynamicTypeSize = .large
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
 
@@ -15,6 +16,7 @@ private struct StagedComposer: View {
             outbox: outbox, dictation: dictation, prompt: "Reply", access: .locked,
             typing: $typing, send: {}, toggleDictation: {}
         )
+        .dynamicTypeSize(typeSize)
         .disabled(locksEverything)
         .environment(AnnouncementBus(deliver: { _ in }))
     }
@@ -73,6 +75,22 @@ struct AskComposerTests {
         let composer = StagedComposer(outbox: Outbox(), locksEverything: true)
         try await withField(of: composer) { field, window in
             #expect(!isTouchable(field, in: window))
+        }
+    }
+
+    @Test func aDraftCanBeEditedAtAccessibilityDynamicType() async throws {
+        let outbox = Outbox()
+        outbox.typed = "draft"
+        let composer = StagedComposer(
+            outbox: outbox, locksEverything: false, typeSize: .accessibility5)
+        try await withField(of: composer) { field, window in
+            #expect(isTouchable(field, in: window))
+            #expect(field.becomeFirstResponder())
+            field.insertText(" reply")
+            for _ in 0..<Self.waitsMax where outbox.typed == "draft" {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(outbox.typed.contains(" reply"))
         }
     }
 }

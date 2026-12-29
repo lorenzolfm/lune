@@ -114,18 +114,15 @@ struct NewAgentView: View {
                     .focused($focusedField, equals: .branch)
             }
             Section("What the agent does") {
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField(
-                        "Message \(launchChoices.harness.title)", text: $outbox.typed,
-                        axis: .vertical
-                    )
-                    .lineLimit(3...10)
-                    .focused($focusedField, equals: .prompt)
-                    .opacity(outbox.locked ? 0.5 : 1)
-                    DictationButton(
-                        dictation: dictation, outbox: outbox, enabled: launchState.canDictate,
-                        start: startDictation)
-                }
+                NewAgentPromptRow(
+                    prompt: "Message \(launchChoices.harness.title)",
+                    outbox: outbox,
+                    dictation: dictation,
+                    canDictate: launchState.canDictate,
+                    focusedField: $focusedField,
+                    field: .prompt,
+                    startDictation: startDictation
+                )
                 DictationStatus(dictation: dictation)
                 OutboxNote(outbox: outbox, enabled: launchState.ready, retry: start)
             }
@@ -306,6 +303,50 @@ extension NewAgentView {
             landed = made
         }
         Task { await outbox.send(going) }
+    }
+}
+
+struct NewAgentPromptRow<Field: Hashable>: View {
+    let prompt: String
+    @Bindable var outbox: Outbox
+    let dictation: VoiceDictation
+    let canDictate: Bool
+    let focusedField: FocusState<Field?>.Binding
+    let field: Field
+    let startDictation: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
+                promptField
+                HStack {
+                    Spacer(minLength: 0)
+                    dictationButton
+                }
+            }
+        } else {
+            HStack(alignment: .bottom, spacing: 8) {
+                promptField
+                dictationButton
+            }
+        }
+    }
+
+    private var promptField: some View {
+        TextField(prompt, text: $outbox.typed, axis: .vertical)
+            .lineLimit(3...10)
+            .focused(focusedField, equals: field)
+            .opacity(outbox.locked ? 0.5 : 1)
+    }
+
+    private var dictationButton: some View {
+        DictationButton(
+            dictation: dictation,
+            outbox: outbox,
+            enabled: canDictate,
+            start: startDictation
+        )
     }
 }
 

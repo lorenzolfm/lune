@@ -289,61 +289,22 @@ struct AskComposer: View {
     let send: () -> Void
     let toggleDictation: () -> Void
     var stop: (() -> Void)?
+    var showsKeyboardDismiss = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var isFocused: Bool {
+        typing.wrappedValue || showsKeyboardDismiss
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             OutboxNote(outbox: outbox, enabled: access.canSend, retry: send)
             DictationStatus(dictation: dictation)
-            HStack(alignment: .bottom, spacing: 8) {
-                if typing.wrappedValue {
-                    Button {
-                        typing.wrappedValue = false
-                    } label: {
-                        Label("Hide the keyboard", systemImage: "keyboard.chevron.compact.down")
-                            .labelStyle(.iconOnly)
-                            .font(.title3)
-                            .touchTarget()
-                    }
-                }
-                TextField(
-                    prompt,
-                    text: $outbox.typed,
-                    axis: .vertical
-                )
-                .focused(typing)
-                .lineLimit(1...6)
-                .textFieldStyle(.plain)
-                .foregroundStyle(Palette.textOnLifted)
-                .padding(.leading, 12)
-                .padding(.vertical, 10)
-                .typed(into: outbox)
-                DictationButton(
-                    dictation: dictation,
-                    outbox: outbox,
-                    enabled: access.canDictate,
-                    start: toggleDictation
-                )
-                if let stop {
-                    Button(action: stop) {
-                        Label("Stop", systemImage: "stop.circle.fill")
-                            .labelStyle(.iconOnly)
-                            .font(.title)
-                            .foregroundStyle(Palette.red)
-                            .touchTarget()
-                    }
-                } else {
-                    SendButton(
-                        title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                        enabled: access.canSend, touchTarget: true, action: send
-                    )
-                    .labelStyle(.iconOnly)
-                    .font(.title)
-                }
-            }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 4)
-            .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 26))
-            .controlBorder(cornerRadius: 26, selected: typing.wrappedValue)
+            composerContainer
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+                .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 26))
+                .controlBorder(cornerRadius: 26, selected: isFocused)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -354,5 +315,88 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.ink)
+    }
+
+    @ViewBuilder
+    private var composerContainer: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                composerField
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                HStack(spacing: 8) {
+                    if isFocused {
+                        hideKeyboardButton
+                    }
+                    Spacer(minLength: 0)
+                    dictationButton
+                    primaryActionButton
+                }
+            }
+        } else {
+            HStack(alignment: .bottom, spacing: 8) {
+                if isFocused {
+                    hideKeyboardButton
+                }
+                composerField
+                    .padding(.leading, 12)
+                    .padding(.vertical, 10)
+                dictationButton
+                primaryActionButton
+            }
+        }
+    }
+
+    private var composerField: some View {
+        TextField(
+            prompt,
+            text: $outbox.typed,
+            axis: .vertical
+        )
+        .focused(typing)
+        .lineLimit(1...6)
+        .textFieldStyle(.plain)
+        .foregroundStyle(Palette.textOnLifted)
+        .typed(into: outbox)
+    }
+
+    private var hideKeyboardButton: some View {
+        Button {
+            typing.wrappedValue = false
+        } label: {
+            Label("Hide the keyboard", systemImage: "keyboard.chevron.compact.down")
+                .labelStyle(.iconOnly)
+                .font(.title3)
+                .touchTarget()
+        }
+    }
+
+    private var dictationButton: some View {
+        DictationButton(
+            dictation: dictation,
+            outbox: outbox,
+            enabled: access.canDictate,
+            start: toggleDictation
+        )
+    }
+
+    @ViewBuilder
+    private var primaryActionButton: some View {
+        if let stop {
+            Button(action: stop) {
+                Label("Stop", systemImage: "stop.circle.fill")
+                    .labelStyle(.iconOnly)
+                    .font(.title)
+                    .foregroundStyle(Palette.red)
+                    .touchTarget()
+            }
+        } else {
+            SendButton(
+                title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                enabled: access.canSend, touchTarget: true, action: send
+            )
+            .labelStyle(.iconOnly)
+            .font(.title)
+        }
     }
 }
