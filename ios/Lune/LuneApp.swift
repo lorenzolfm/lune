@@ -267,9 +267,7 @@ private struct UsageTab: View {
 private struct PairingProgressOverlay: View {
     var body: some View {
         HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-                .accessibilityHidden(true)
+            DecorativeSpinner(controlSize: .small)
             Text("Pairing…")
                 .font(Palette.Typography.rowSubtitle.weight(.medium))
                 .foregroundStyle(Palette.text)
