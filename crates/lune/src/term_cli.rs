@@ -48,14 +48,22 @@ pub struct TargetArgs {
     #[arg(
         long,
         value_name = "TERMINAL",
+        conflicts_with = "target",
         help = "Target terminal as `<id>` or `<id>@<made_at>` (defaults to `$LUNE_MUX_TERMINAL`)"
     )]
     to: Option<Named>,
 }
 
 impl TargetArgs {
-    fn resolved(&self) -> Option<Named> {
-        self.to.or(self.target)
+    #[must_use]
+    const fn resolved(&self) -> Option<Named> {
+        if self.target.is_some() {
+            assert!(self.to.is_none());
+        }
+        match self.to {
+            Some(named) => Some(named),
+            None => self.target,
+        }
     }
 }
 
@@ -640,7 +648,9 @@ async fn resolve_target_key(
     on: Option<&Destination>,
 ) -> Result<TerminalKey, String> {
     let snapshot = snapshot_for(daemon, on).await?;
-    resolve_terminal(&snapshot.projects, named).map(|resolved| resolved.key)
+    let resolved = resolve_terminal(&snapshot.projects, named)?;
+    assert!(named.names(resolved.key));
+    Ok(resolved.key)
 }
 
 async fn resolve_default_target_key(
@@ -649,6 +659,12 @@ async fn resolve_default_target_key(
     on: Option<&Destination>,
 ) -> Result<TerminalKey, String> {
     let named = default_target(target, on)?;
+    if on.is_some() {
+        assert!(target.is_some());
+    }
+    if let Some(explicit) = target {
+        assert_eq!(named, explicit);
+    }
     resolve_target_key(daemon, named, on).await
 }
 
@@ -1214,12 +1230,26 @@ mod tests {
             check_resolved(&["term", subcommand, "7"], Some(id_7));
             check_resolved(&["term", subcommand, "--to", "9@42"], Some(key_9));
 
-            let Err(error) = TestTermCli::try_parse_from(["term", subcommand, "7", "--to", "9@42"])
-            else {
-                panic!("{subcommand} should reject both positional target and --to");
-            };
-            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            for conflicting in [
+                ["term", subcommand, "7", "--to", "9@42"],
+                ["term", subcommand, "--to", "9@42", "7"],
+            ] {
+                let Err(error) = TestTermCli::try_parse_from(conflicting) else {
+                    panic!("{subcommand} should reject conflicting args {conflicting:?}");
+                };
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn target_args_resolved_panics_when_both_target_and_to_are_set() {
+        let target = TargetArgs {
+            target: Some(Named::Id(NonZeroU32::new(7).expect("non-zero"))),
+            to: Some(Named::Id(NonZeroU32::new(9).expect("non-zero"))),
+        };
+        let _ = target.resolved();
     }
 
     #[test]
