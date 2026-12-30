@@ -1136,7 +1136,10 @@ fn empty_states_fit_in_80x24_with_nothing_needs_you_and_every_section_empty_line
     assert!(text.contains("no open pull requests"), "{text}");
     assert!(text.contains("no usage or spend"), "{text}");
     assert!(text.contains("hardware not read yet"), "{text}");
-    assert!(lines[23].contains("Tab section"), "{text}");
+    assert!(
+        lines[23].contains("Tab next section") && !lines[23].contains("Enter"),
+        "{text}"
+    );
 }
 
 #[test]
