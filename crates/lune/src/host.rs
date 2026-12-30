@@ -16,14 +16,17 @@ use std::sync::mpsc::{RecvError, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::cursor::SetCursorStyle;
+use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event as Input, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, SetTitle,
+    disable_raw_mode, enable_raw_mode,
+};
 use crossterm::{execute, queue};
 use lune_diff::viewer::{CommentBatch, CommentBuffer};
 use lune_domain::agent::{FlowHarness, LaunchOptions};
@@ -70,7 +73,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::{DefaultTerminal, Frame, Terminal};
+use ratatui::{Frame, Terminal};
 
 use crate::ack::{self, Ack, AckId};
 use crate::actions::{
@@ -4275,7 +4278,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
         Ok(Err(refusal)) => return did_not_start(&format!("no worktree to show: {refusal}")),
         Err(ended) => return did_not_start(&ended.to_string()),
     };
-    let mut terminal = match ratatui::try_init() {
+    let mut terminal = match init_terminal() {
         Ok(terminal) => terminal,
         Err(error) => return did_not_start(&format!("no terminal: {error}")),
     };
@@ -4333,6 +4336,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
     if let Err(error) = &ran {
         say_ends(&error.to_string());
     }
+    let flushed = terminal.backend_mut().flush();
     let popped = if answers.kitty {
         execute!(io::stdout(), PopKeyboardEnhancementFlags)
     } else {
@@ -4341,7 +4345,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
     let restored = put_back(&mut io::stdout());
     let shown = give_back(terminal);
     let left = ratatui::try_restore();
-    let put = popped.and(restored).and(shown).and(left);
+    let put = flushed.and(popped).and(restored).and(shown).and(left);
     if let Err(error) = &put {
         log::say(&format!("its terminal was not put back: {error}"));
     }
@@ -4441,7 +4445,59 @@ fn wait_for(sent: Vec<Job>, slow: Duration, said: impl FnOnce()) {
     }
 }
 
-fn give_back(mut terminal: DefaultTerminal) -> io::Result<()> {
+const TERMINAL_BUFFER_CAPACITY_BYTES: usize = 64 * 1024;
+const _: () = assert!(TERMINAL_BUFFER_CAPACITY_BYTES > 0);
+
+struct DiscardOnPanic<W>(W);
+
+impl<W: io::Write> io::Write for DiscardOnPanic<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if thread::panicking() {
+            return Ok(buf.len());
+        }
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if thread::panicking() {
+            return Ok(());
+        }
+        self.0.flush()
+    }
+}
+
+type BufferedTerminal = Terminal<CrosstermBackend<io::BufWriter<DiscardOnPanic<io::Stdout>>>>;
+
+fn init_terminal() -> io::Result<BufferedTerminal> {
+    enable_raw_mode()?;
+    if let Err(error) = execute!(io::stdout(), EnterAlternateScreen) {
+        if let Err(cleanup) = disable_raw_mode() {
+            log::say(&format!("raw mode rollback failed: {cleanup}"));
+        }
+        return Err(error);
+    }
+    let writer =
+        io::BufWriter::with_capacity(TERMINAL_BUFFER_CAPACITY_BYTES, DiscardOnPanic(io::stdout()));
+    let backend = CrosstermBackend::new(writer);
+    let terminal = match Terminal::new(backend) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            if let Err(cleanup) = ratatui::try_restore() {
+                log::say(&format!("terminal rollback failed: {cleanup}"));
+            }
+            return Err(error);
+        }
+    };
+    let restore = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        ratatui::restore();
+        let _ = execute!(io::stdout(), Show);
+        restore(info);
+    }));
+    Ok(terminal)
+}
+
+fn give_back<W: io::Write>(mut terminal: Terminal<CrosstermBackend<W>>) -> io::Result<()> {
     let shown = terminal.show_cursor();
     mem::forget(terminal);
     shown
@@ -4460,8 +4516,8 @@ fn put_back(terminal: &mut impl io::Write) -> io::Result<()> {
     )
 }
 
-fn run_in(
-    terminal: &mut DefaultTerminal,
+fn run_in<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     (folder, dir): (PathBuf, &Path),
     arriving: Arriving,
     events: Events,
@@ -4483,8 +4539,8 @@ fn run_in(
     inbox.drained_while(|| put_away(terminal, app, runtime, ran, sent))
 }
 
-fn put_away(
-    terminal: &mut DefaultTerminal,
+fn put_away<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     mut app: App,
     mut runtime: Runner,
     ran: io::Result<()>,
@@ -19234,7 +19290,7 @@ impl App {
             !self.sidebar.aloud(self.aloud_shown()),
             "aloud state is synced before drawing"
         );
-        whole(terminal, |terminal| self.frame_at(terminal, now))
+        self.frame_at(terminal, now)
     }
 
     fn frame_at<W: io::Write>(
@@ -19242,34 +19298,71 @@ impl App {
         terminal: &mut Terminal<CrosstermBackend<W>>,
         now: Moment,
     ) -> io::Result<Painted> {
-        terminal.autoresize()?;
-        let area = terminal.current_buffer_mut().area;
-        self.resize_frame(area, now.system);
-        let (painted, cursor_placement, aloud_buttons) = {
-            let mut frame = terminal.get_frame();
-            self.paint_at(&mut frame, now)
-        };
-        terminal.apply_buffer_with_cursor(cursor_placement.map(|placement| placement.position))?;
-        self.drawn_aloud = aloud_buttons;
+        struct PendingFrame {
+            painted: Painted,
+            aloud_buttons: Spots<aloud::Button>,
+            kitty_shown: Option<Vec<(NonZeroU32, RibbonCacheKey)>>,
+            cursor: Option<CursorStyle>,
+            title: Option<String>,
+        }
+
+        let pending = whole(terminal, |terminal| {
+            terminal.autoresize()?;
+            let area = terminal.current_buffer_mut().area;
+            self.resize_frame(area, now.system);
+            let (painted, cursor_placement, aloud_buttons) = {
+                let mut frame = terminal.get_frame();
+                self.paint_at(&mut frame, now)
+            };
+            terminal
+                .apply_buffer_with_cursor(cursor_placement.map(|placement| placement.position))?;
+            let kitty_shown = self.paint_graphics(terminal.backend_mut())?;
+            let cursor = self.cursor_style_for(cursor_placement);
+            let pending_cursor = if self.cursor == Some(cursor) {
+                None
+            } else {
+                queue!(terminal.backend_mut(), cursor_style(cursor))?;
+                Some(cursor)
+            };
+            let pending_title = if let Some(title) = self.sidebar.own_title()
+                && self.title.as_deref() != Some(title)
+            {
+                queue!(terminal.backend_mut(), SetTitle(title))?;
+                Some(title.to_owned())
+            } else {
+                None
+            };
+            Ok(PendingFrame {
+                painted,
+                aloud_buttons,
+                kitty_shown,
+                cursor: pending_cursor,
+                title: pending_title,
+            })
+        })?;
+        self.drawn_aloud = pending.aloud_buttons;
         self.settling.drawn(&self.drawn_aloud, now.steady);
-        self.paint_graphics(terminal.backend_mut())?;
-        let cursor = self.cursor_style_for(cursor_placement);
-        if self.cursor != Some(cursor) {
-            execute!(terminal.backend_mut(), cursor_style(cursor))?;
+        if let Some(shown) = pending.kitty_shown {
+            let Ribbons::Supported(kitty) = &mut self.ribbons else {
+                unreachable!("kitty ribbons stay supported across frame flush");
+            };
+            kitty.shown = shown;
+        }
+        if let Some(cursor) = pending.cursor {
             self.cursor = Some(cursor);
         }
-        if let Some(title) = self.sidebar.own_title()
-            && self.title.as_deref() != Some(title)
-        {
-            execute!(terminal.backend_mut(), SetTitle(title))?;
-            self.title = Some(title.to_owned());
+        if let Some(title) = pending.title {
+            self.title = Some(title);
         }
-        Ok(painted)
+        Ok(pending.painted)
     }
 
-    fn paint_graphics(&mut self, out: &mut impl io::Write) -> io::Result<()> {
+    fn paint_graphics(
+        &mut self,
+        out: &mut impl io::Write,
+    ) -> io::Result<Option<Vec<(NonZeroU32, RibbonCacheKey)>>> {
         let Ribbons::Supported(kitty) = &mut self.ribbons else {
-            return Ok(());
+            return Ok(None);
         };
         let pending = mem::take(&mut kitty.pending);
         let next_keys: Vec<(NonZeroU32, RibbonCacheKey)> = pending
@@ -19277,13 +19370,11 @@ impl App {
             .map(|overlay| (overlay.image_id, overlay.key))
             .collect();
         if next_keys == kitty.shown {
-            return Ok(());
+            return Ok(None);
         }
-        let mut wrote = false;
         for &(old_id, _) in &kitty.shown {
             if !pending.iter().any(|overlay| overlay.image_id == old_id) {
                 review::clear_kitty_ribbon(out, old_id)?;
-                wrote = true;
             }
         }
         for overlay in &pending {
@@ -19294,14 +19385,9 @@ impl App {
             if !unchanged {
                 review::clear_kitty_ribbon(out, overlay.image_id)?;
                 review::emit_kitty_ribbon(out, overlay)?;
-                wrote = true;
             }
         }
-        if wrote {
-            out.flush()?;
-        }
-        kitty.shown = next_keys;
-        Ok(())
+        Ok(Some(next_keys))
     }
 
     fn clear_graphics(&mut self, out: &mut impl io::Write) -> io::Result<()> {
@@ -21034,6 +21120,356 @@ mod tests {
         *fail_on_flush.borrow_mut() = None;
         app.draw_due(&mut terminal, retry).unwrap();
         assert_eq!(app.wait(retry), sidebar::SPIN);
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        assert!(!needle.is_empty(), "needle must be non-empty");
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    #[test]
+    fn draw_at_coalesces_graphics_cursor_and_title_into_trailing_flush() {
+        let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 20));
+        let writes = Writes::default();
+        let written = Rc::clone(&writes.written);
+        let backend = CrosstermBackend::new(writes);
+        let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
+        let (mut app, _inbox, _state) = test_app(80, 20);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+        };
+
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.tick(now);
+
+        app.ribbons.enable();
+        let image_id = NonZeroU32::new(1).unwrap();
+        let ribbon_key = RibbonCacheKey {
+            rect: review::RibbonRect {
+                x: 0,
+                y: 0,
+                width: NonZeroU16::new(2).unwrap(),
+                height: NonZeroU16::new(2).unwrap(),
+            },
+            scroll: 0,
+            revision: NonZeroU64::new(1).unwrap(),
+            cell_px: DEFAULT_CELL_PX,
+        };
+        if let Ribbons::Supported(kitty) = &mut app.ribbons {
+            kitty.shown.push((image_id, ribbon_key));
+        }
+
+        assert!(
+            app.sidebar.own_title().is_some(),
+            "busy host sets a window title for the seated project"
+        );
+        assert!(app.cursor.is_none());
+        assert!(app.title.is_none());
+
+        app.draw_at(&mut terminal, now).unwrap();
+
+        let flushes = written.take();
+        assert!(
+            flushes.len() <= 3,
+            "expected at most 3 flushes (apply_buffer_with_cursor + single trailing EndSynchronizedUpdate), got {}",
+            flushes.len()
+        );
+
+        let all: Vec<u8> = flushes.iter().flatten().copied().collect();
+        let mut expected_begin = Vec::new();
+        queue!(&mut expected_begin, BeginSynchronizedUpdate).unwrap();
+        let mut expected_kitty = Vec::new();
+        review::clear_kitty_ribbon(&mut expected_kitty, image_id).unwrap();
+        let mut expected_cursor = Vec::new();
+        queue!(&mut expected_cursor, cursor_style(app.cursor.unwrap())).unwrap();
+        let mut expected_title = Vec::new();
+        queue!(&mut expected_title, SetTitle(app.title.as_deref().unwrap())).unwrap();
+        let mut expected_end = Vec::new();
+        queue!(&mut expected_end, EndSynchronizedUpdate).unwrap();
+
+        let begin_pos = find_subslice(&all, &expected_begin).expect("BeginSynchronizedUpdate");
+        let kitty_pos = find_subslice(&all, &expected_kitty).expect("Kitty clear sequence");
+        let cursor_pos = find_subslice(&all, &expected_cursor).expect("cursor style sequence");
+        let title_pos = find_subslice(&all, &expected_title).expect("SetTitle sequence");
+        let end_pos = find_subslice(&all, &expected_end).expect("EndSynchronizedUpdate");
+
+        assert!(begin_pos < kitty_pos);
+        assert!(kitty_pos < cursor_pos);
+        assert!(cursor_pos < title_pos);
+        assert!(title_pos < end_pos);
+        let trailing = flushes.last().expect("at least one flush");
+        assert!(
+            find_subslice(trailing, &expected_kitty).is_some(),
+            "Kitty clear sequence shares the trailing flush"
+        );
+        assert!(
+            find_subslice(trailing, &expected_cursor).is_some(),
+            "cursor style sequence shares the trailing flush"
+        );
+        assert!(
+            find_subslice(trailing, &expected_title).is_some(),
+            "SetTitle sequence shares the trailing flush"
+        );
+        assert!(
+            find_subslice(trailing, &expected_end).is_some(),
+            "EndSynchronizedUpdate shares the trailing flush"
+        );
+    }
+
+    #[test]
+    fn trailing_flush_error_does_not_advance_deferred_frame_caches() {
+        struct RecordingFailingFlush {
+            fail_on_flush: Rc<RefCell<Option<usize>>>,
+            flushes: usize,
+            writing: Vec<u8>,
+            written: Rc<RefCell<Vec<Vec<u8>>>>,
+        }
+
+        impl io::Write for RecordingFailingFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writing.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if *self.fail_on_flush.borrow() == Some(self.flushes) {
+                    self.writing.clear();
+                    return Err(io::Error::other("broken pipe"));
+                }
+                if !self.writing.is_empty() {
+                    self.written
+                        .borrow_mut()
+                        .push(std::mem::take(&mut self.writing));
+                }
+                Ok(())
+            }
+        }
+
+        let fail_on_flush = Rc::new(RefCell::new(Some(3)));
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let backend = CrosstermBackend::new(RecordingFailingFlush {
+            fail_on_flush: Rc::clone(&fail_on_flush),
+            flushes: 0,
+            writing: Vec::new(),
+            written: Rc::clone(&written),
+        });
+        let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 20));
+        let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
+        let (mut app, _inbox, _state) = test_app(80, 20);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let first = Moment {
+            steady: start,
+            system,
+        };
+
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), first);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            first.system,
+        );
+        app.tick(first);
+
+        app.ribbons.enable();
+        let image_id = NonZeroU32::new(1).unwrap();
+        let ribbon_key = RibbonCacheKey {
+            rect: review::RibbonRect {
+                x: 0,
+                y: 0,
+                width: NonZeroU16::new(2).unwrap(),
+                height: NonZeroU16::new(2).unwrap(),
+            },
+            scroll: 0,
+            revision: NonZeroU64::new(1).unwrap(),
+            cell_px: DEFAULT_CELL_PX,
+        };
+        if let Ribbons::Supported(kitty) = &mut app.ribbons {
+            kitty.shown.push((image_id, ribbon_key));
+        }
+
+        assert!(app.draw_due(&mut terminal, first).is_err());
+        assert!(app.cursor.is_none());
+        assert!(app.title.is_none());
+        let Ribbons::Supported(kitty) = &app.ribbons else {
+            panic!("kitty ribbons remain supported");
+        };
+        assert_eq!(kitty.shown, vec![(image_id, ribbon_key)]);
+
+        *fail_on_flush.borrow_mut() = None;
+        written.borrow_mut().clear();
+        let retry = Moment {
+            steady: start + Duration::from_millis(5),
+            system,
+        };
+        app.tick(retry);
+        app.draw_due(&mut terminal, retry).unwrap();
+
+        assert!(app.cursor.is_some());
+        assert!(app.title.is_some());
+        let Ribbons::Supported(kitty) = &app.ribbons else {
+            panic!("kitty ribbons remain supported");
+        };
+        assert_eq!(kitty.shown, Vec::new());
+
+        let flushes = written.take();
+        let trailing = flushes.last().expect("retry emits trailing flush");
+        let mut expected_kitty = Vec::new();
+        review::clear_kitty_ribbon(&mut expected_kitty, image_id).unwrap();
+        let mut expected_cursor = Vec::new();
+        queue!(&mut expected_cursor, cursor_style(app.cursor.unwrap())).unwrap();
+        let mut expected_title = Vec::new();
+        queue!(&mut expected_title, SetTitle(app.title.as_deref().unwrap())).unwrap();
+        assert!(find_subslice(trailing, &expected_kitty).is_some());
+        assert!(find_subslice(trailing, &expected_cursor).is_some());
+        assert!(find_subslice(trailing, &expected_title).is_some());
+    }
+
+    #[test]
+    fn panic_mid_frame_discards_buffered_bytes_on_unwind() {
+        let sink = CountedWrites::default();
+        let write_count = Rc::clone(&sink.writes);
+        let bytes = Rc::clone(&sink.bytes);
+        let result = panic::catch_unwind(AssertUnwindSafe(move || {
+            let writer =
+                io::BufWriter::with_capacity(TERMINAL_BUFFER_CAPACITY_BYTES, DiscardOnPanic(sink));
+            let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 20));
+            let mut terminal =
+                Terminal::with_options(CrosstermBackend::new(writer), TerminalOptions { viewport })
+                    .unwrap();
+            let _ = whole(&mut terminal, |_| -> io::Result<()> {
+                panic!("simulated mid-frame panic");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            *write_count.borrow(),
+            0,
+            "unwinding drops buffered BeginSynchronizedUpdate without flushing to stdout"
+        );
+        assert_eq!(bytes.borrow().as_slice(), b"");
+    }
+
+    #[derive(Clone, Default)]
+    struct CountedWrites {
+        writes: Rc<RefCell<usize>>,
+        bytes: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl io::Write for CountedWrites {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            *self.writes.borrow_mut() += 1;
+            self.bytes.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn buffered_terminal_coalesces_200x50_frame_writes() {
+        let viewport = Viewport::Fixed(Rect::new(0, 0, 200, 50));
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+        };
+        let next = Moment {
+            steady: now.steady + Duration::from_millis(200),
+            system: now.system + Duration::from_millis(200),
+        };
+
+        let unbuffered_sink = CountedWrites::default();
+        let unbuffered_count = Rc::clone(&unbuffered_sink.writes);
+        let unbuffered_bytes = Rc::clone(&unbuffered_sink.bytes);
+        let mut unbuffered_terminal = Terminal::with_options(
+            CrosstermBackend::new(unbuffered_sink),
+            TerminalOptions {
+                viewport: viewport.clone(),
+            },
+        )
+        .unwrap();
+        let (mut unbuffered_app, _inbox1, _state1) = test_app(200, 50);
+        unbuffered_app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        unbuffered_app.tick(now);
+        unbuffered_app
+            .draw_at(&mut unbuffered_terminal, now)
+            .unwrap();
+        let initial_raw_writes = *unbuffered_count.borrow();
+        let initial_raw_bytes = unbuffered_bytes.borrow().clone();
+        let initial_bytes_len = initial_raw_bytes.len();
+
+        *unbuffered_count.borrow_mut() = 0;
+        unbuffered_bytes.borrow_mut().clear();
+        unbuffered_app.handle_at(Event::Daemon(Ok(busy_host(1, "next"))), next);
+        unbuffered_app.tick(next);
+        unbuffered_app
+            .draw_at(&mut unbuffered_terminal, next)
+            .unwrap();
+        let update_raw_writes = *unbuffered_count.borrow();
+
+        let buffered_sink = CountedWrites::default();
+        let buffered_count = Rc::clone(&buffered_sink.writes);
+        let buffered_bytes = Rc::clone(&buffered_sink.bytes);
+        let buffered_writer =
+            io::BufWriter::with_capacity(TERMINAL_BUFFER_CAPACITY_BYTES, buffered_sink);
+        let mut buffered_terminal = Terminal::with_options(
+            CrosstermBackend::new(buffered_writer),
+            TerminalOptions { viewport },
+        )
+        .unwrap();
+        let (mut buffered_app, _inbox2, _state2) = test_app(200, 50);
+        buffered_app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        buffered_app.tick(now);
+        buffered_app.draw_at(&mut buffered_terminal, now).unwrap();
+        let initial_buffered_writes = *buffered_count.borrow();
+        let initial_buffered_bytes = buffered_bytes.borrow().clone();
+
+        *buffered_count.borrow_mut() = 0;
+        buffered_bytes.borrow_mut().clear();
+        buffered_app.handle_at(Event::Daemon(Ok(busy_host(1, "next"))), next);
+        buffered_app.tick(next);
+        buffered_app.draw_at(&mut buffered_terminal, next).unwrap();
+        let update_buffered_writes = *buffered_count.borrow();
+
+        let expected_initial_max = initial_bytes_len / TERMINAL_BUFFER_CAPACITY_BYTES + 3;
+        assert!(
+            initial_raw_writes > 50,
+            "unbuffered initial 200x50 frame emits dozens of writes, got {initial_raw_writes}"
+        );
+        assert!(
+            initial_buffered_writes <= expected_initial_max,
+            "64 KiB buffered initial 200x50 frame ({initial_bytes_len} bytes) expected <= {expected_initial_max} writes, got {initial_buffered_writes}"
+        );
+        assert_eq!(
+            initial_raw_bytes, initial_buffered_bytes,
+            "buffering preserves byte-for-byte initial terminal output"
+        );
+        assert!(
+            update_raw_writes > 10,
+            "unbuffered update 200x50 frame emits many writes, got {update_raw_writes}"
+        );
+        assert!(
+            update_buffered_writes <= 3,
+            "64 KiB buffered update 200x50 frame coalesces to at most 3 writes, got {update_buffered_writes}"
+        );
+        assert_eq!(
+            *unbuffered_bytes.borrow(),
+            *buffered_bytes.borrow(),
+            "buffering preserves byte-for-byte update terminal output"
+        );
     }
 
     fn start_test_pull(
@@ -41821,7 +42257,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             paint_cursor(&mut app, &mut terminal).expect("focused sidebar reports hardware cursor");
         assert_eq!(sidebar_cursor.role, CursorRole::NavigationRow);
         assert!(Rect::new(0, 0, 120, 24).contains(sidebar_cursor.position));
-        let _ = app.frame_at(&mut terminal, now);
+        app.draw_at(&mut terminal, now).unwrap();
         let sidebar_out = take_output(&written);
         assert!(
             sidebar_out.contains("\x1b[4 q"),
@@ -41842,7 +42278,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(picker_cursor.role, CursorRole::TextInput);
         assert!(Rect::new(0, 0, 120, 24).contains(picker_cursor.position));
         written.borrow_mut().clear();
-        let _ = app.frame_at(&mut terminal, now);
+        app.draw_at(&mut terminal, now).unwrap();
         let picker_out = take_output(&written);
         assert!(
             picker_out.contains("\x1b[5 q"),
@@ -41851,7 +42287,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         app.motion = Motion::Reduced;
         written.borrow_mut().clear();
-        let _ = app.frame_at(&mut terminal, now);
+        app.draw_at(&mut terminal, now).unwrap();
         let reduced_out = take_output(&written);
         assert!(
             reduced_out.contains("\x1b[6 q"),
