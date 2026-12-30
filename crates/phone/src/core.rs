@@ -28,6 +28,7 @@ use tower::service_fn;
 
 use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
+use crate::api::daemon_frames_client::DaemonFramesClient;
 use crate::api::{self, On};
 use crate::model::{Flow, FlowControl, Harness, LandHold, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
@@ -38,6 +39,7 @@ use crate::verbs::{
 use crate::waits::{self, NonZeroDuration, positive};
 
 type Daemon = DaemonClient<Channel>;
+type DaemonFrames = DaemonFramesClient<Channel>;
 
 const CONNECT: Duration = Duration::from_secs(5);
 
@@ -119,14 +121,20 @@ fn reached(status: &Status) -> bool {
 #[derive(Clone)]
 pub(crate) struct Rpc {
     daemon: Daemon,
+    frames: DaemonFrames,
     patience: NonZeroDuration,
     wake: Wake,
 }
 
 impl Rpc {
-    fn new(daemon: Daemon, patience: NonZeroDuration) -> Rpc {
+    pub(crate) fn new(channel: Channel, patience: NonZeroDuration) -> Rpc {
+        let daemon = DaemonClient::new(channel.clone())
+            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
+        let frames = DaemonFramesClient::new(channel)
+            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
         Rpc {
             daemon,
+            frames,
             patience,
             wake: Wake::new(),
         }
@@ -175,15 +183,15 @@ impl Rpc {
         }
     }
 
-    pub(crate) async fn unary_or_unimplemented<T, F>(
+    async fn call_or_unimplemented<T, F>(
         &self,
         refusals: Refusals,
-        ask: impl FnOnce(Daemon) -> F,
+        call: F,
     ) -> Result<Option<T>, Unanswered>
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
-        match timeout(self.patience.get(), ask(self.daemon.clone())).await {
+        match timeout(self.patience.get(), call).await {
             Ok(Ok(answer)) => {
                 self.wake.signal();
                 Ok(Some(answer.into_inner()))
@@ -200,6 +208,30 @@ impl Rpc {
             }
             Err(_) => Err(Unanswered::late(self.patience.get())),
         }
+    }
+
+    pub(crate) async fn unary_or_unimplemented<T, F>(
+        &self,
+        refusals: Refusals,
+        ask: impl FnOnce(Daemon) -> F,
+    ) -> Result<Option<T>, Unanswered>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        self.call_or_unimplemented(refusals, ask(self.daemon.clone()))
+            .await
+    }
+
+    pub(crate) async fn frames_or_unimplemented<T, F>(
+        &self,
+        refusals: Refusals,
+        ask: impl FnOnce(DaemonFrames) -> F,
+    ) -> Result<Option<T>, Unanswered>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        self.call_or_unimplemented(refusals, ask(self.frames.clone()))
+            .await
     }
 
     async fn first<T, F>(
@@ -381,9 +413,7 @@ async fn pair_with_channel(
 ) -> Result<String, Unanswered> {
     match handle
         .spawn(async move {
-            let daemon = DaemonClient::new(channel())
-                .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
-            let rpc = Rpc::new(daemon, positive::ANSWER_WAIT);
+            let rpc = Rpc::new(channel(), positive::ANSWER_WAIT);
             let request = api::ClaimPairingRequest { token };
             let response = rpc
                 .unary_within(
@@ -540,12 +570,10 @@ impl Core {
             let _entered = handle.enter();
             channel()
         };
-        let daemon = DaemonClient::new(channel)
-            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
         assert!(!luned.is_empty(), "a luned has a name");
         Arc::new(Core {
             luned,
-            rpc: Rpc::new(daemon, patience),
+            rpc: Rpc::new(channel, patience),
             handle,
             backoff,
             watching: Mutex::new(None),
@@ -2013,7 +2041,7 @@ mod tests {
         runtime.block_on(async {
             let channel = Endpoint::from_static("http://luned").connect_lazy();
             let rpc = Rpc::new(
-                DaemonClient::new(channel),
+                channel,
                 NonZeroDuration::new(Duration::from_millis(50)).unwrap(),
             );
             let (_, _, mut woken) = rpc.for_watch();
