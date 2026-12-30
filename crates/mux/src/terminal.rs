@@ -664,6 +664,13 @@ impl Back {
             }
         }
     }
+
+    fn cached(&self) -> Option<&ScrolledView> {
+        match self {
+            Back::Fresh(scrolled) | Back::Stale(scrolled) => Some(scrolled),
+            Back::Invalidated(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2016,7 +2023,7 @@ impl Thread {
                 let Some(since) = back_since(
                     watcher.shown.as_ref(),
                     flags,
-                    scrolled.view(),
+                    &scrolled,
                     watcher.viewer.scroll_frames,
                 ) else {
                     watcher.freshen_back(scrolled);
@@ -2145,9 +2152,8 @@ impl Watcher {
     fn back_cache(&self) -> Option<&ScrolledView> {
         match &self.shown {
             Some(Shown {
-                at: At::Back(Back::Fresh(scrolled) | Back::Stale(scrolled)),
-                ..
-            }) => Some(scrolled),
+                at: At::Back(back), ..
+            }) => back.cached(),
             _ => None,
         }
     }
@@ -2445,22 +2451,29 @@ fn bottom_since(
 fn back_since(
     shown: Option<&Shown>,
     flags: Flags,
-    view: &View,
+    scrolled: &ScrolledView,
     scroll_frames: bool,
 ) -> Option<Since> {
     assert!(flags.scrollback.back() > 0);
+    let back = usize::try_from(flags.scrollback.back()).expect("scrollback offset fits usize");
+    let total = usize::try_from(flags.scrollback.total()).expect("scrollback count fits usize");
+    assert_eq!(scrolled.anchor().top().checked_add(back), Some(total));
+    assert_eq!(
+        scrolled.anchor().scrollback_rows(),
+        back.min(scrolled.view().lines().len())
+    );
     let Some(shown) = shown else {
         return Some(Since::Whole);
     };
     match &shown.at {
         At::Back(before) => {
-            if shown.flags == flags && before.view() == view {
+            if shown.flags == flags && before.view() == scrolled.view() {
                 return None;
             }
-            Some(if scroll_frames {
-                view.since(before.view())
-            } else {
-                view.since_changed(before.view())
+            Some(match (scroll_frames, before.cached()) {
+                (true, Some(before)) => scrolled.since(before),
+                (true, None) => scrolled.view().since(before.view()),
+                (false, _) => scrolled.view().since_changed(before.view()),
             })
         }
         At::Bottom(_) => Some(Since::Whole),
