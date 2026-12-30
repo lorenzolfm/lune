@@ -222,18 +222,24 @@ private struct ChatTranscript: View {
         }
         .refreshable { await luned.refresh() }
         .background(Palette.ink.ignoresSafeArea())
-        .offlineHostBannerInset(
-            away: activeMachine?.away,
-            switchAction: switchAction,
-            retry: { luned.refresh(via: $0) }
-        )
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let removedReason {
-                RemovedHostBanner(
-                    machine: thread.machine,
-                    reason: removedReason,
-                    switchAction: switchAction
-                )
+            if let hostBanner {
+                Group {
+                    switch hostBanner {
+                    case .away(let away):
+                        OfflineHostBanner(
+                            away: away,
+                            switchAction: switchAction,
+                            retry: { luned.refresh(via: $0) }
+                        )
+                    case .removed(let machine, let reason):
+                        RemovedHostBanner(
+                            machine: machine,
+                            reason: reason,
+                            switchAction: switchAction
+                        )
+                    }
+                }
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
                 .padding(.bottom, 4)
@@ -284,9 +290,8 @@ private struct ChatTranscript: View {
 
     private var activeMachine: MachineReach? { machines.first { $0.name == thread.machine } }
 
-    private var removedReason: String? {
-        guard activeMachine == nil, !machines.isEmpty else { return nil }
-        return MachineReachability.blockedReason(machine: thread.machine, reached: nil)
+    private var hostBanner: ChatHostBanner? {
+        ChatHostBanner(machine: thread.machine, in: machines)
     }
 
     private var access: ComposerAccess {

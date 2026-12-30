@@ -23,6 +23,7 @@ final class ChatThread: Identifiable {
     private var activeDelivery: ActiveDelivery = .idle
 
     init(machine: String, harness: Harness) {
+        precondition(!machine.isEmpty, "machine must not be empty")
         self.machine = machine
         self.harness = harness
         self.chat = LunePhone.Chat(harness: harness)
@@ -165,54 +166,95 @@ final class ChatThread: Identifiable {
 }
 
 struct ChatHistory {
+    private enum ActiveSlot {
+        case empty(parked: ChatThread?)
+        case active(ChatThread)
+    }
+
     static let recentMax = 24
-    private(set) var current: ChatThread?
+    private var slot: ActiveSlot = .empty(parked: nil)
     private(set) var recent: [ChatThread] = []
-    private(set) var parked: ChatThread?
     private(set) var lastHarness: Harness = .claudeCode
     var full = false
+
+    var current: ChatThread? {
+        if case .active(let thread) = slot { thread } else { nil }
+    }
+
+    var parked: ChatThread? {
+        if case .empty(let thread) = slot { thread } else { nil }
+    }
 
     mutating func reconcile(machines: [MachineReach]) {
         if machines.isEmpty {
             clearForEmptyMachines()
+            assertReconcileInvariants(machines: machines)
             return
         }
-        if current == nil {
-            if let thread = parked, machines.contains(where: { $0.name == thread.machine }) {
-                parked = nil
-                current = thread
+        switch slot {
+        case .empty(let parked):
+            reconcileEmpty(parked: parked, machines: machines)
+        case .active(let active):
+            if !machines.contains(where: { $0.name == active.machine }) {
+                lastHarness = active.harness
+                if let preferred = MachineReachability.defaultHost(in: machines) {
+                    pick(preferred, active.harness)
+                }
+            }
+        }
+        assertReconcileInvariants(machines: machines)
+    }
+
+    private mutating func reconcileEmpty(parked: ChatThread?, machines: [MachineReach]) {
+        precondition(!machines.isEmpty, "machines must not be empty")
+        if let thread = parked {
+            if machines.contains(where: { $0.name == thread.machine }) {
+                slot = .active(thread)
                 lastHarness = thread.harness
+                full = false
                 return
             }
-            flushParkedIfPossible()
+            if thread.empty || insertIntoRecent(thread) {
+                slot = .empty(parked: nil)
+                if let preferred = MachineReachability.defaultHost(in: machines) {
+                    pick(preferred, lastHarness)
+                }
+                return
+            }
+            slot = .active(thread)
+            lastHarness = thread.harness
             if let preferred = MachineReachability.defaultHost(in: machines) {
-                pick(preferred, lastHarness)
+                pick(preferred, thread.harness)
             }
             return
         }
-        flushParkedIfPossible()
-        guard let active = current, !machines.contains(where: { $0.name == active.machine }) else {
-            return
-        }
-        lastHarness = active.harness
         if let preferred = MachineReachability.defaultHost(in: machines) {
-            pick(preferred, active.harness)
+            pick(preferred, lastHarness)
         }
     }
 
     private mutating func clearForEmptyMachines() {
-        if let active = current {
+        switch slot {
+        case .active(let active):
             lastHarness = active.harness
-            if !active.empty {
-                archiveOrPark(active)
+            if active.empty || insertIntoRecent(active) {
+                slot = .empty(parked: nil)
+            } else {
+                slot = .empty(parked: active)
             }
-            current = nil
+        case .empty(let parked):
+            if let parked, parked.empty || insertIntoRecent(parked) {
+                slot = .empty(parked: nil)
+            }
         }
         full = false
         assert(current == nil)
+        assert(!full)
+        assertSlotInvariants()
     }
 
     mutating func pick(_ machine: String, _ harness: Harness, carryDraft: Bool = false) {
+        precondition(!machine.isEmpty, "machine must not be empty")
         if current?.machine == machine && current?.harness == harness { return }
         let next = targetThread(for: machine, harness: harness)
         guard carryDraft, let source = current, !source.busy, next.outbox.typed.isEmpty,
@@ -227,12 +269,11 @@ struct ChatHistory {
     }
 
     private func targetThread(for machine: String, harness: Harness) -> ChatThread {
-        let freshOnly = current?.turns.isEmpty == true
-        if let parked,
-            parked.machine == machine && parked.harness == harness && (!freshOnly || parked.unsent)
-        {
+        precondition(!machine.isEmpty, "machine must not be empty")
+        if let parked, parked.machine == machine && parked.harness == harness {
             return parked
         }
+        let freshOnly = current?.turns.isEmpty == true
         let existing = recent.first {
             $0.machine == machine && $0.harness == harness && (!freshOnly || $0.unsent)
         }
@@ -240,32 +281,48 @@ struct ChatHistory {
     }
 
     mutating func show(_ next: ChatThread) {
-        guard current !== next else { return }
+        if case .active(let active) = slot, active === next { return }
+        if case .empty(let parked?) = slot, parked === next {
+            slot = .active(next)
+            lastHarness = next.harness
+            full = false
+            assertSlotInvariants()
+            return
+        }
+        let displaced = current ?? parked
         recent.removeAll { $0 === next }
-        if let current, !current.empty {
-            guard insertIntoRecent(current) else {
+        if let displaced, !displaced.empty {
+            guard insertIntoRecent(displaced) else {
                 full = true
+                assert(recent.count == Self.recentMax)
+                assert(!recent.contains { $0.canDiscard })
+                assertSlotInvariants()
                 return
             }
         }
-        if parked === next {
-            parked = nil
-        }
-        current = next
+        slot = .active(next)
         lastHarness = next.harness
-        flushParkedIfPossible()
-        assert(recent.count <= Self.recentMax)
-        assert(!recent.contains { $0 === next })
-        assert(parked !== next)
+        full = false
+        assertSlotInvariants()
+        assert(current === next)
+        assert(!full)
     }
 
     mutating func discard(_ thread: ChatThread, on machine: String) {
-        guard current === thread, !thread.busy else { return }
-        current = ChatThread(machine: machine, harness: thread.harness)
-        lastHarness = thread.harness
+        precondition(!machine.isEmpty, "machine must not be empty")
+        guard case .active(let active) = slot, active === thread, !active.busy else { return }
+        slot = .active(ChatThread(machine: machine, harness: active.harness))
+        lastHarness = active.harness
+        full = false
+        assertSlotInvariants()
+        assert(current?.machine == machine)
+        assert(!full)
     }
 
     private mutating func insertIntoRecent(_ thread: ChatThread) -> Bool {
+        precondition(!thread.empty, "only non-empty threads enter recent")
+        precondition(recent.count <= Self.recentMax, "recent count must stay bounded")
+        precondition(!recent.contains { $0 === thread }, "thread must not duplicate in recent")
         if recent.count == Self.recentMax {
             guard let index = recent.lastIndex(where: { $0.canDiscard }) else {
                 return false
@@ -274,24 +331,33 @@ struct ChatHistory {
         }
         recent.insert(thread, at: 0)
         assert(recent.count <= Self.recentMax)
+        assert(recent.first === thread)
         return true
     }
 
-    private mutating func archiveOrPark(_ thread: ChatThread) {
-        precondition(!thread.empty)
-        flushParkedIfPossible()
-        if insertIntoRecent(thread) {
-            return
+    private func assertSlotInvariants() {
+        assert(recent.count <= Self.recentMax)
+        switch slot {
+        case .active(let active):
+            assert(!recent.contains { $0 === active })
+        case .empty(let parked):
+            if let parked {
+                assert(!recent.contains { $0 === parked })
+            }
         }
-        parked = thread
     }
 
-    private mutating func flushParkedIfPossible() {
-        guard let thread = parked else { return }
-        if thread.empty {
-            parked = nil
-        } else if insertIntoRecent(thread) {
-            parked = nil
+    private func assertReconcileInvariants(machines: [MachineReach]) {
+        assertSlotInvariants()
+        if machines.isEmpty {
+            assert(current == nil)
+            assert(!full)
+        } else {
+            assert(current != nil)
+            assert(parked == nil)
+            if let active = current, !machines.contains(where: { $0.name == active.machine }) {
+                assert(full)
+            }
         }
     }
 }
