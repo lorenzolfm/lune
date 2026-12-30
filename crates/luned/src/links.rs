@@ -2175,7 +2175,6 @@ fn probe_candidates<C: Sync, T: Send>(
                         break;
                     }
                     let (found, extra) = probe(candidate);
-                    results.push(extra);
                     if let Some(Repository {
                         by,
                         layout: Layout::Wt(root) | Layout::Git(root),
@@ -2194,6 +2193,7 @@ fn probe_candidates<C: Sync, T: Send>(
                             best = Some((by, slot, root));
                         }
                     }
+                    results.push(extra);
                 }
                 WorkerProbe { best, results }
             }));
@@ -3610,6 +3610,7 @@ pub(crate) fn failure(stderr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
@@ -6135,6 +6136,18 @@ mod tests {
 
     #[test]
     fn parallel_cloned_matches_serial_precedence_and_cancels_after_origin() {
+        struct ReleaseOnExit(Arc<AtomicBool>);
+
+        impl Drop for ReleaseOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        thread_local! {
+            static ORIGIN_WORKER_EXIT: RefCell<Option<ReleaseOnExit>> = const { RefCell::new(None) };
+        }
+
         let serial_cloned = |dirs: &[Dir], probe: &dyn Fn(&Dir) -> Option<Repository>| {
             let mut best: Option<(Remote, usize, Dir)> = None;
             for (at, dir) in dirs.iter().enumerate() {
@@ -6228,22 +6241,28 @@ mod tests {
             .map(|idx| directory(&format!("/many/{idx}")))
             .collect();
         let probed = AtomicUsize::new(0);
-        let origin_done = AtomicBool::new(false);
+        let origin_worker_exited = Arc::new(AtomicBool::new(false));
         let winner = cloned(&many, |dir| {
             probed.fetch_add(1, Ordering::SeqCst);
             if dir.as_str() == "/many/0" {
-                origin_done.store(true, Ordering::Release);
+                ORIGIN_WORKER_EXIT.with(|slot| {
+                    *slot.borrow_mut() = Some(ReleaseOnExit(Arc::clone(&origin_worker_exited)));
+                });
                 Some(by_wt(Remote::Origin))
+            } else if ORIGIN_WORKER_EXIT.with(|slot| slot.borrow().is_some()) {
+                origin_worker_exited.store(true, Ordering::Release);
+                None
             } else {
-                lune_waits::eventually("many 0 origin matched", || {
-                    origin_done.load(Ordering::Acquire).then_some(())
+                lune_waits::eventually("many 0 worker exited after recording origin", || {
+                    origin_worker_exited.load(Ordering::Acquire).then_some(())
                 });
                 None
             }
         });
+        ORIGIN_WORKER_EXIT.with(|slot| *slot.borrow_mut() = None);
         assert_eq!(winner, Some((0, root())));
         assert!(
-            probed.load(Ordering::SeqCst) <= CLONE_PROBE_WORKERS_MAX * 2,
+            probed.load(Ordering::SeqCst) <= CLONE_PROBE_WORKERS_MAX,
             "expected queued probes after early origin match to be skipped, got {}",
             probed.load(Ordering::SeqCst)
         );

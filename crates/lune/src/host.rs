@@ -19706,7 +19706,8 @@ impl App {
                     (drawn, None, cursor)
                 }
                 Some(Floating::Waiting(menu)) => {
-                    let (drawn, menu_cadence, cursor) = menu.draw(buffer, right, now.system);
+                    let (drawn, menu_cadence, cursor) =
+                        menu.draw(buffer, right, now.system, shortcuts);
                     cadence.merge(menu_cadence);
                     (drawn, None, cursor)
                 }
@@ -31092,6 +31093,17 @@ diff --git a/src/two.rs b/src/two.rs\n\
         }
     }
 
+    fn pick_from_space_menu(app: &mut App, domain: char, entry: char, now: Moment) {
+        type_keys(app, " ", now);
+        let menu_id = match app.sidebar.floating() {
+            Some(Floating::Menu(menu)) => Some(menu.number()),
+            _ => None,
+        }
+        .expect("Space opens floating menu");
+        app.hit(Hit::Menu(menu_id, Choice::MenuEntry(domain)), now);
+        app.hit(Hit::Menu(menu_id, Choice::MenuEntry(entry)), now);
+    }
+
     fn run_from_palette(app: &mut App, group: &str, named: &str, now: Moment) {
         let (code, modifiers) = crate::actions::PALETTE;
         let opens = KeyEvent::new(code, modifiers);
@@ -31145,7 +31157,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         use crate::actions::Action;
 
         let (mut app, _inbox, _state, now) = app_on_a_terminal();
-        type_keys(&mut app, " t/", now);
+        pick_from_space_menu(&mut app, 't', '/', now);
         assert!(app.viewed().unwrap().visual_typing());
         type_keys(&mut app, "alpha", now);
         app.handle_at(
@@ -31156,7 +31168,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         run_from_palette(&mut app, "terminal", "select by line", now);
         assert_eq!(app.mode(), statusbar::Mode::Visual);
-        type_keys(&mut app, " ty", now);
+        pick_from_space_menu(&mut app, 't', 'y', now);
         assert!(take_copied_excerpt(&mut app).is_some());
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
@@ -31201,7 +31213,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         for code in [KeyCode::Down, KeyCode::Down] {
             app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
         }
-        type_keys(&mut app, " rC", now);
+        pick_from_space_menu(&mut app, 'r', 'C', now);
         for action in [
             Action::ReviewReloadDiff,
             Action::ReviewReloadFindings,
@@ -31224,7 +31236,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert!(!app.worktree_comments.contains_key(&kept));
-        type_keys(&mut app, " rZ", now);
+        pick_from_space_menu(&mut app, 'r', 'Z', now);
         assert_eq!(app.worktree_comments[&kept].current.len(), 1);
     }
 
@@ -41813,6 +41825,15 @@ diff --git a/src/lib.rs b/src/lib.rs
         for key in [' ', 'p', 'f'] {
             let _ = app.key(&KeyEvent::from(KeyCode::Char(key)), now);
         }
+        assert!(
+            sidebar_text(&mut app, now).contains("Filter ·"),
+            "bare letters must not trigger menu entries in Disabled mode"
+        );
+        let _ = app.key(&KeyEvent::from(KeyCode::Down), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Down), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Enter), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Down), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Enter), now);
 
         let cleared = sidebar_text(&mut app, now);
         assert!(!cleared.contains("Filter ·"), "{cleared}");

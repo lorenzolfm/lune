@@ -12598,6 +12598,9 @@ impl SidebarState {
                 )
             }
             Choice::FlowHarness(harness) => self.pick_flow_harness(harness, now.system),
+            Choice::MenuEntry(key) => self.pick_menu_entry(key, now.system),
+            Choice::Launch(option) => self.pick_launch_option(option, now.system),
+            Choice::Pull(pull) => self.pick_pull(pull, now.system),
         }
     }
 
@@ -12628,6 +12631,21 @@ impl SidebarState {
     fn pick_flow_harness(&mut self, harness: FlowHarness, wall: SystemTime) -> Asked {
         self.unpend();
         self.drive_open_interactive(wall, |menu| menu.pick_flow_harness(harness))
+    }
+
+    fn pick_menu_entry(&mut self, key: char, wall: SystemTime) -> Asked {
+        self.unpend();
+        self.drive_open_interactive(wall, |menu| menu.pick_menu_entry(key))
+    }
+
+    fn pick_launch_option(&mut self, option: menu::LaunchOption, wall: SystemTime) -> Asked {
+        self.unpend();
+        self.drive_open_interactive(wall, |menu| menu.pick_launch_option(option))
+    }
+
+    fn pick_pull(&mut self, pull: menu::Pull, wall: SystemTime) -> Asked {
+        self.unpend();
+        self.drive_open_interactive(wall, |menu| menu.pick_pull(pull))
     }
 
     fn scroll_menu(&mut self, menu: MenuId, by: isize) -> bool {
@@ -23678,18 +23696,18 @@ mod tests {
             Asked::Nothing
         );
         assert_eq!(
-            sidebar.chose(MenuId::of(1), Choice::Key(char('g')), now),
+            sidebar.chose(MenuId::of(1), Choice::MenuEntry('g'), now),
             Asked::Nothing
         );
         let clicked = clicks(&mut sidebar, 14);
         assert!(
             clicked.contains(&(
                 " y  Yank PR link".to_owned(),
-                Some(on_menu(KeyCode::Char('y')))
+                Some(Hit::Menu(MenuId::of(1), Choice::MenuEntry('y')))
             )),
             "{clicked:?}"
         );
-        let copied = sidebar.chose(MenuId::of(1), Choice::Key(char('y')), now);
+        let copied = sidebar.chose(MenuId::of(1), Choice::MenuEntry('y'), now);
         assert_eq!(copied, Asked::Copy(link()));
     }
 
@@ -24168,6 +24186,10 @@ mod tests {
         Hit::Menu(MenuId::of(1), Choice::Key(KeyEvent::from(code)))
     }
 
+    fn on_entry(c: char) -> Hit {
+        Hit::Menu(MenuId::of(1), Choice::MenuEntry(c))
+    }
+
     #[test]
     fn a_click_on_the_hint_or_the_menu_under_it_presses_its_key() {
         let mut sidebar = two_sessions();
@@ -24182,7 +24204,7 @@ mod tests {
             )]
         );
         sidebar.keys_clicked(Keyed::Legend, &char(' '), moment(160_000));
-        sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
+        sidebar.chose(MenuId::of(1), Choice::MenuEntry('t'), moment(160_000));
         let clicked = clicks(&mut sidebar, 9);
         let menu: Vec<(&str, Option<Hit>)> = clicked
             .iter()
@@ -24192,15 +24214,15 @@ mod tests {
             menu,
             [
                 ("─ Terminal ──────── lune/main ─", None),
-                (" s  Split", Some(on_menu(KeyCode::Char('s')))),
-                (" v  Split right", Some(on_menu(KeyCode::Char('v')))),
-                (" x  Split down", Some(on_menu(KeyCode::Char('x')))),
-                (" t  Tab", Some(on_menu(KeyCode::Char('t')))),
-                (" d  Close", Some(on_menu(KeyCode::Char('d')))),
-                (" r  Rename…", Some(on_menu(KeyCode::Char('r')))),
-                (" u  Revive", Some(on_menu(KeyCode::Char('u')))),
-                (" h  Welcome", Some(on_menu(KeyCode::Char('h')))),
-                (" m  Unread", Some(on_menu(KeyCode::Char('m')))),
+                (" s  Split", Some(on_entry('s'))),
+                (" v  Split right", Some(on_entry('v'))),
+                (" x  Split down", Some(on_entry('x'))),
+                (" t  Tab", Some(on_entry('t'))),
+                (" d  Close", Some(on_entry('d'))),
+                (" r  Rename…", Some(on_entry('r'))),
+                (" u  Revive", Some(on_entry('u'))),
+                (" h  Welcome", Some(on_entry('h'))),
+                (" m  Unread", Some(on_entry('m'))),
                 (
                     " <BS> - Back, <ESC> - Close",
                     Some(on_menu(KeyCode::Backspace))
@@ -24253,13 +24275,13 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         step_onto_its_first_view(&mut sidebar);
         sidebar.keys_clicked(Keyed::Legend, &char(' '), moment(160_000));
-        sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
+        sidebar.chose(MenuId::of(1), Choice::MenuEntry('t'), moment(160_000));
         let group = clicks(&mut sidebar, 13);
-        assert_eq!(group[1].1, Some(on_menu(KeyCode::Char('d'))), "{group:?}");
+        assert_eq!(group[1].1, Some(on_entry('d')), "{group:?}");
         let clicked = sidebar.keys_clicked(Keyed::Legend, &char('d'), moment(160_000));
         assert_eq!(clicked, Asked::Nothing);
         assert_eq!(clicks(&mut sidebar, 13), group);
-        let chosen = sidebar.chose(MenuId::of(1), Choice::Key(char('d')), moment(160_000));
+        let chosen = sidebar.chose(MenuId::of(1), Choice::MenuEntry('d'), moment(160_000));
         assert_eq!(chosen, Asked::Nothing);
         let lines = screen(&mut sidebar, true, 32, 20);
         assert!(
@@ -37761,23 +37783,41 @@ mod tests {
             Asked::RefreshInbox
         );
 
+        let now = moment(160_000);
         assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
         assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('x')), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
         assert_eq!(
-            pressed(&mut sidebar, KeyCode::Char('x')),
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('x'), now),
             Asked::ResolveNeed(expected_target)
         );
 
         assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
-        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
         assert_eq!(
-            pressed(&mut sidebar, KeyCode::Char('I')),
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('I'), now),
             Asked::RefreshInbox
         );
 
         assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
-        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
-        assert_eq!(pressed(&mut sidebar, KeyCode::Char('T')), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('T'), now),
+            Asked::Nothing
+        );
         assert_eq!(
             sidebar.state().inbox_mode,
             crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::All)
@@ -37789,8 +37829,15 @@ mod tests {
         assert!(activity_ctx.fits(Action::InboxCycleActivityFilter));
 
         assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
-        assert_eq!(pressed(&mut sidebar, KeyCode::Char('l')), Asked::Nothing);
-        assert_eq!(pressed(&mut sidebar, KeyCode::Char('C')), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('C'), now),
+            Asked::Nothing
+        );
         assert_eq!(
             sidebar.state().inbox_mode,
             crate::inbox::InboxMode::Activity(crate::inbox::ActivityFilter::Agents)
