@@ -389,7 +389,7 @@ impl ReviewPost {
         shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let target = format!("{}{}", self.page.repository(), self.page.number());
-        let Some(mut frame) = modal::Frame::open(over, target, &self.on) else {
+        let Some(frame) = modal::Frame::open(over, target, &self.on) else {
             return (Cadence::default(), None);
         };
         let inner = frame.inner();
@@ -399,16 +399,12 @@ impl ReviewPost {
         let warn_style = modal::warn();
         let ok_style = modal::ok();
 
-        let keys: Vec<(Hint, &'static str)> = match &self.stage {
+        let (content, keys): (modal::Content, Vec<(Hint, &'static str)>) = match &self.stage {
             Stage::Checking => {
                 let checking = checking_copy();
-                frame.push_waiting(&checking, wall);
-                vec![(Hint::Esc, "Cancel")]
+                (frame.waiting(&checking, wall), vec![(Hint::Esc, "Cancel")])
             }
-            Stage::Failed(why) => {
-                frame.push_failed(why);
-                vec![(Hint::Esc, "Close")]
-            }
+            Stage::Failed(why) => (frame.failed(why), vec![(Hint::Esc, "Close")]),
             Stage::NothingToPost {
                 reviewed_head,
                 counts,
@@ -438,8 +434,7 @@ impl ReviewPost {
                 let mut body = Vec::new();
                 body.push(Line::default());
                 body.extend(brief::paragraphs(&message, inner, Style::new()));
-                frame.push_fitted(header, body);
-                vec![(Hint::Esc, "Close")]
+                (frame.fitted(header, body), vec![(Hint::Esc, "Close")])
             }
             Stage::Confirm { ready, scroll } => {
                 let count = ready.total_items();
@@ -515,23 +510,27 @@ impl ReviewPost {
                     }
                     body.extend(brief::paragraphs(entry, inner, Style::new()));
                 }
-                frame.push_fitted(header, body);
                 let confirm_label = if ready.head_moved() {
                     "Post outdated"
                 } else {
                     "Post"
                 };
-                vec![
-                    (modal::y_hint(shortcuts), confirm_label),
-                    (Hint::Esc, "Cancel"),
-                ]
+                (
+                    frame.fitted(header, body),
+                    vec![
+                        (modal::y_hint(shortcuts), confirm_label),
+                        (Hint::Esc, "Cancel"),
+                    ],
+                )
             }
             Stage::Posting { ready } => {
                 let phrase = items_phrase(ready.candidates().len(), ready.replies().len());
                 let heading = format!("{}  ({})", frame.right(), short_sha(ready.reviewed_head()));
                 let message = format!("Posting {phrase} on {}…", frame.target());
-                frame.push_waiting_headed(&heading, &message, wall);
-                vec![(Hint::Esc, "Close")]
+                (
+                    frame.waiting_headed(&heading, &message, wall),
+                    vec![(Hint::Esc, "Close")],
+                )
             }
             Stage::Posted { posted, yanked } => {
                 let phrase = items_phrase(
@@ -558,12 +557,11 @@ impl ReviewPost {
                     body.push(Line::default());
                     body.extend(menu::wrap("Link yanked to clipboard.", inner, ok_style));
                 }
-                frame.push_fitted(header, body);
-                modal::yank_footer(shortcuts)
+                (frame.fitted(header, body), modal::yank_footer(shortcuts))
             }
         };
 
-        frame.finish(buffer, TITLE, &keys)
+        frame.finish(buffer, TITLE, content, &keys)
     }
 }
 

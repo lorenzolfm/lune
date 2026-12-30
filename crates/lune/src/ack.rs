@@ -619,25 +619,18 @@ impl Ack {
         shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let target = format!("{}{}", self.page.repository(), self.page.number());
-        let Some(mut frame) = modal::Frame::open(over, target, &self.on) else {
+        let Some(frame) = modal::Frame::open(over, target, &self.on) else {
             return (Cadence::default(), None);
         };
         let inner = frame.inner();
-        let content_room = frame.content_room();
         let dim = modal::dim();
         let accent_bold = modal::accent_bold();
         let warn_style = modal::warn();
         let ok_style = modal::ok();
 
-        let keys: Vec<(Hint, &'static str)> = match &self.stage {
-            Stage::Checking => {
-                frame.push_waiting(CHECKING, wall);
-                vec![(Hint::Esc, "Cancel")]
-            }
-            Stage::Failed(why) => {
-                frame.push_failed(why);
-                vec![(Hint::Esc, "Close")]
-            }
+        let (content, keys): (modal::Content, Vec<(Hint, &'static str)>) = match &self.stage {
+            Stage::Checking => (frame.waiting(CHECKING, wall), vec![(Hint::Esc, "Cancel")]),
+            Stage::Failed(why) => (frame.failed(why), vec![(Hint::Esc, "Close")]),
             Stage::HeadMoved(moved) => {
                 let head = moved.head();
                 let local_head = moved.local_head();
@@ -666,11 +659,13 @@ impl Ack {
                     inner,
                     Style::new(),
                 ));
-                frame.push_fitted(header, body);
-                vec![
-                    (modal::y_hint(shortcuts), "Continue"),
-                    (Hint::Esc, "Cancel"),
-                ]
+                (
+                    frame.fitted(header, body),
+                    vec![
+                        (modal::y_hint(shortcuts), "Continue"),
+                        (Hint::Esc, "Cancel"),
+                    ],
+                )
             }
             Stage::Compose {
                 draft,
@@ -716,15 +711,9 @@ impl Ack {
                     wrong.push(Line::default());
                     wrong.extend(brief::paragraphs(why, inner, modal::error()));
                 }
-                let header_len = header.len().min(content_room);
-                wrong.truncate(content_room.saturating_sub(header_len + 1));
-                let body_room = content_room - header_len - wrong.len();
-                let dropped = body.len().saturating_sub(body_room).min(caret_row);
-                body.drain(..dropped);
-                frame.set_text_cursor(header_len + caret_row - dropped, caret.column);
-                frame.push_fitted_in(header, body, header_len + body_room);
-                frame.extend_lines(wrong);
-                if *confirm_discard {
+                let content =
+                    frame.fitted_with_cursor(header, body, wrong, caret_row, caret.column);
+                let keys = if *confirm_discard {
                     vec![(Hint::Esc, "Press again to discard")]
                 } else {
                     vec![
@@ -732,7 +721,8 @@ impl Ack {
                         (Hint::Enter, "Post COMMENT"),
                         (Hint::Esc, "Cancel"),
                     ]
-                }
+                };
+                (content, keys)
             }
             Stage::Posting(draft) => {
                 let heading = format!("{}  ({})", frame.right(), short_sha(draft.head()));
@@ -741,8 +731,10 @@ impl Ack {
                     draft.kind,
                     frame.target()
                 );
-                frame.push_waiting_headed(&heading, &message, wall);
-                vec![(Hint::Esc, "Close")]
+                (
+                    frame.waiting_headed(&heading, &message, wall),
+                    vec![(Hint::Esc, "Close")],
+                )
             }
             Stage::Posted {
                 head,
@@ -768,12 +760,11 @@ impl Ack {
                     body.push(Line::default());
                     body.extend(menu::wrap("Link yanked to clipboard.", inner, ok_style));
                 }
-                frame.push_fitted(header, body);
-                modal::yank_footer(shortcuts)
+                (frame.fitted(header, body), modal::yank_footer(shortcuts))
             }
         };
 
-        frame.finish(buffer, TITLE, &keys)
+        frame.finish(buffer, TITLE, content, &keys)
     }
 }
 

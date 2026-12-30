@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
-use crate::brief::{self, Asking};
+use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::cursor::{self, CursorPlacement};
 use crate::host::{Event, Events};
@@ -20,6 +20,8 @@ use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR};
 
 const FOOTER_LINES: usize = 2;
+
+const _: () = assert!(FOOTER_LINES == 2);
 
 #[must_use]
 pub fn dim() -> Style {
@@ -47,14 +49,6 @@ pub fn error() -> Style {
 }
 
 #[must_use]
-pub fn target_header(target: &str, on: &Machine) -> String {
-    match on {
-        Machine::Local => target.to_owned(),
-        Machine::Remote(machine) => format!("{target} on {machine}"),
-    }
-}
-
-#[must_use]
 pub fn y_hint(shortcuts: SingleKeyShortcuts) -> Hint {
     menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'))
 }
@@ -64,70 +58,68 @@ pub fn yank_footer(shortcuts: SingleKeyShortcuts) -> Vec<(Hint, &'static str)> {
     vec![(y_hint(shortcuts), "Yank link"), (Hint::Esc, "Close")]
 }
 
-#[must_use]
-pub fn is_spinner_visible(
-    inner: usize,
-    body: &[Line<'static>],
-    content_room: usize,
-    header_len: usize,
-) -> bool {
-    inner > 0 && !body.is_empty() && content_room > header_len
+fn target_header(target: &str, on: &Machine) -> String {
+    match on {
+        Machine::Local => target.to_owned(),
+        Machine::Remote(machine) => format!("{target} on {machine}"),
+    }
 }
 
-pub fn append_fitted(
-    out: &mut Vec<Line<'static>>,
+fn fit_lines(
     mut header: Vec<Line<'static>>,
     mut body: Vec<Line<'static>>,
     room: usize,
-) {
-    let initial_len = out.len();
+) -> Vec<Line<'static>> {
     let header_room = header.len().min(room);
     header.truncate(header_room);
     assert!(header.len() <= room);
     let body_room = room.saturating_sub(header.len());
     body.truncate(body_room);
-    out.extend(header);
-    out.extend(body);
-    assert!(out.len() <= initial_len + room);
+    let mut lines = Vec::with_capacity(header.len() + body.len());
+    lines.extend(header);
+    lines.extend(body);
+    assert!(lines.len() <= room);
+    lines
+}
+
+enum Interaction {
+    Navigation,
+    Spinner,
+    TextCursor { row: usize, column: u16 },
+}
+
+#[must_use]
+pub struct Content {
+    lines: Vec<Line<'static>>,
+    interaction: Interaction,
 }
 
 pub struct Frame {
-    over: Rect,
-    inner: usize,
-    content_room: usize,
+    box_room: BoxRoom,
     target: String,
     right: String,
-    lines: Vec<Line<'static>>,
-    spinner_visible: bool,
-    text_cursor: Option<(usize, u16)>,
 }
 
 impl Frame {
     #[must_use]
     pub fn open(over: Rect, target: String, on: &Machine) -> Option<Self> {
-        let (inner, room) = brief::room(over)?;
-        let content_room = room.saturating_sub(FOOTER_LINES);
+        let box_room = BoxRoom::of(over)?;
         let right = target_header(&target, on);
         Some(Self {
-            over,
-            inner,
-            content_room,
+            box_room,
             target,
             right,
-            lines: Vec::new(),
-            spinner_visible: false,
-            text_cursor: None,
         })
     }
 
     #[must_use]
-    pub fn inner(&self) -> usize {
-        self.inner
+    pub const fn inner(&self) -> usize {
+        self.box_room.inner()
     }
 
     #[must_use]
-    pub fn content_room(&self) -> usize {
-        self.content_room
+    pub const fn content_room(&self) -> usize {
+        self.box_room.room().saturating_sub(FOOTER_LINES)
     }
 
     #[must_use]
@@ -140,71 +132,118 @@ impl Frame {
         &self.right
     }
 
-    pub fn push_waiting(&mut self, message: &str, wall: SystemTime) {
-        let header = menu::wrap(&self.right, self.inner, accent_bold());
-        self.push_waiting_lines(header, message, wall);
+    fn is_spinner_visible(&self, body: &[Line<'static>], header_len: usize) -> bool {
+        self.inner() > 0 && !body.is_empty() && self.content_room() > header_len
     }
 
-    pub fn push_waiting_headed(&mut self, header_text: &str, message: &str, wall: SystemTime) {
-        let header = menu::wrap(header_text, self.inner, accent_bold());
-        self.push_waiting_lines(header, message, wall);
+    pub fn waiting(&self, message: &str, wall: SystemTime) -> Content {
+        let header = menu::wrap(&self.right, self.inner(), accent_bold());
+        self.waiting_lines(header, message, wall)
     }
 
-    fn push_waiting_lines(&mut self, header: Vec<Line<'static>>, message: &str, wall: SystemTime) {
-        let body = menu::waiting(message, self.inner, dim(), sidebar::frame(wall));
-        self.spinner_visible =
-            is_spinner_visible(self.inner, &body, self.content_room, header.len());
-        append_fitted(&mut self.lines, header, body, self.content_room);
+    pub fn waiting_headed(&self, header_text: &str, message: &str, wall: SystemTime) -> Content {
+        let header = menu::wrap(header_text, self.inner(), accent_bold());
+        self.waiting_lines(header, message, wall)
     }
 
-    pub fn push_failed(&mut self, why: &str) {
-        let header = menu::wrap(&self.right, self.inner, accent_bold());
-        let body = brief::paragraphs(why, self.inner, error());
-        append_fitted(&mut self.lines, header, body, self.content_room);
-    }
-
-    pub fn push_fitted(&mut self, header: Vec<Line<'static>>, body: Vec<Line<'static>>) {
-        append_fitted(&mut self.lines, header, body, self.content_room);
-    }
-
-    pub fn push_fitted_in(
-        &mut self,
+    fn waiting_lines(
+        &self,
         header: Vec<Line<'static>>,
-        body: Vec<Line<'static>>,
-        room: usize,
-    ) {
-        append_fitted(&mut self.lines, header, body, room);
+        message: &str,
+        wall: SystemTime,
+    ) -> Content {
+        let body = menu::waiting(message, self.inner(), dim(), sidebar::frame(wall));
+        let spinner_visible = self.is_spinner_visible(&body, header.len());
+        let lines = fit_lines(header, body, self.content_room());
+        let interaction = if spinner_visible {
+            assert!(self.inner() > 0);
+            assert_ne!(lines.len(), 0);
+            Interaction::Spinner
+        } else {
+            Interaction::Navigation
+        };
+        Content { lines, interaction }
     }
 
-    pub fn extend_lines(&mut self, extra: Vec<Line<'static>>) {
-        self.lines.extend(extra);
+    pub fn failed(&self, why: &str) -> Content {
+        let header = menu::wrap(&self.right, self.inner(), accent_bold());
+        let body = brief::paragraphs(why, self.inner(), error());
+        self.fitted(header, body)
     }
 
-    pub fn set_text_cursor(&mut self, row: usize, col: u16) {
-        self.text_cursor = Some((row, col));
+    pub fn fitted(&self, header: Vec<Line<'static>>, body: Vec<Line<'static>>) -> Content {
+        let lines = fit_lines(header, body, self.content_room());
+        Content {
+            lines,
+            interaction: Interaction::Navigation,
+        }
+    }
+
+    pub fn fitted_with_cursor(
+        &self,
+        header: Vec<Line<'static>>,
+        mut body: Vec<Line<'static>>,
+        mut trailing: Vec<Line<'static>>,
+        caret_row: usize,
+        caret_column: u16,
+    ) -> Content {
+        if body.is_empty() {
+            assert_eq!(caret_row, 0);
+        } else {
+            assert!(caret_row < body.len());
+        }
+        let content_room = self.content_room();
+        let header_len = header.len().min(content_room);
+        trailing.truncate(content_room.saturating_sub(header_len + 1));
+        assert!(header_len + trailing.len() <= content_room);
+        let body_room = content_room - header_len - trailing.len();
+        let dropped = body.len().saturating_sub(body_room).min(caret_row);
+        body.drain(..dropped);
+        let mut lines = fit_lines(header, body, header_len + body_room);
+        lines.extend(trailing);
+        assert!(lines.len() <= content_room);
+        Content {
+            lines,
+            interaction: Interaction::TextCursor {
+                row: header_len + caret_row - dropped,
+                column: caret_column,
+            },
+        }
     }
 
     pub fn finish(
-        mut self,
+        self,
         buffer: &mut Buffer,
         title: &str,
+        content: Content,
         keys: &[(Hint, &str)],
     ) -> (Cadence, Option<CursorPlacement>) {
-        self.lines.push(Line::default());
-        self.lines.push(menu::keys_line(self.inner, keys));
-        let box_area = brief::boxed(buffer, self.over, title, &self.right, &self.lines);
-        let mut cadence = Cadence::default();
-        if self.spinner_visible {
-            cadence.spin();
+        assert!(content.lines.len() <= self.content_room());
+        if matches!(content.interaction, Interaction::Spinner) {
+            assert!(self.inner() > 0);
+            assert_ne!(content.lines.len(), 0);
         }
-        let cursor = box_area.and_then(|area| {
-            let content_area = cursor::box_content(area);
-            if let Some((row, col)) = self.text_cursor {
-                CursorPlacement::text_input_at(content_area, row, col)
-            } else {
+        let mut lines = content.lines;
+        lines.push(Line::default());
+        lines.push(menu::keys_line(self.inner(), keys));
+        if self.box_room.room() >= FOOTER_LINES {
+            assert!(lines.len() <= self.box_room.room());
+        }
+        let box_area = self.box_room.draw(buffer, title, &self.right, &lines);
+        let mut cadence = Cadence::default();
+        let content_area = cursor::box_content(box_area);
+        let cursor = match content.interaction {
+            Interaction::Navigation => {
                 cursor::navigation_on_row(buffer, content_area, content_area.y)
             }
-        });
+            Interaction::Spinner => {
+                cadence.spin();
+                cursor::navigation_on_row(buffer, content_area, content_area.y)
+            }
+            Interaction::TextCursor { row, column } => {
+                CursorPlacement::text_input_at(content_area, row, column)
+            }
+        };
         (cadence, cursor)
     }
 }
@@ -234,12 +273,12 @@ impl UnpostedOutcome for luned::review_post::Unposted {
     }
 }
 
-pub fn inspect_on_slot<Req, T, A, W>(
-    request: Req,
+pub fn inspect_on_slot<Request, T, A, W>(
+    request: Request,
     luned: &Path,
     events: &Events,
-    start: impl FnOnce(Req) -> (Machine, A, W),
-) -> Result<Asking, (Req, jobs::Busy)>
+    start: impl FnOnce(Request) -> (Machine, A, W),
+) -> Result<Asking, (Request, jobs::Busy)>
 where
     T: 'static,
     A: FnOnce(Result<T, String>) -> Event + Send + 'static,
@@ -256,7 +295,11 @@ where
         events,
         answer,
         move |wanted, due| {
-            let inspected = match Luned::at(&luned, &on, reach::ANSWER) {
+            let Some(connected) = Luned::at_wanted(&luned, &on, reach::ANSWER, wanted) else {
+                due.forgone();
+                return;
+            };
+            let inspected = match connected {
                 Ok(mut daemon) => {
                     let Some(inspected) = work(&mut daemon, wanted) else {
                         due.forgone();
@@ -271,12 +314,12 @@ where
     ))
 }
 
-pub fn submit_on_slot<Req, T, E, A, W>(
-    request: Req,
+pub fn submit_on_slot<Request, T, E, A, W>(
+    request: Request,
     luned: &Path,
     events: &Events,
-    start: impl FnOnce(Req) -> (Machine, A, W),
-) -> Result<Job, (Req, jobs::Busy)>
+    start: impl FnOnce(Request) -> (Machine, A, W),
+) -> Result<Job, (Request, jobs::Busy)>
 where
     T: 'static,
     E: UnpostedOutcome,
@@ -308,48 +351,115 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::CursorRole;
 
     fn lines(count: usize, prefix: &str) -> Vec<Line<'static>> {
         (0..count)
-            .map(|idx| Line::from(format!("{prefix}{idx}")))
+            .map(|index| Line::from(format!("{prefix}{index}")))
             .collect()
     }
 
-    #[test]
-    fn append_fitted_truncates_header_and_body_within_room() {
-        let mut out = vec![Line::from("existing")];
-        append_fitted(&mut out, lines(2, "h"), lines(5, "b"), 4);
-        assert_eq!(out.len(), 5);
-        assert_eq!(out[0].to_string(), "existing");
-        assert_eq!(out[1].to_string(), "h0");
-        assert_eq!(out[2].to_string(), "h1");
-        assert_eq!(out[3].to_string(), "b0");
-        assert_eq!(out[4].to_string(), "b1");
+    fn buffer_text(buffer: &Buffer, area: Rect) -> String {
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
-        let mut header_only = Vec::new();
-        append_fitted(&mut header_only, lines(5, "h"), lines(3, "b"), 2);
+    #[test]
+    fn fit_lines_truncates_header_and_body_within_room() {
+        let fitted = fit_lines(lines(2, "h"), lines(5, "b"), 4);
+        assert_eq!(fitted.len(), 4);
+        assert_eq!(fitted[0].to_string(), "h0");
+        assert_eq!(fitted[1].to_string(), "h1");
+        assert_eq!(fitted[2].to_string(), "b0");
+        assert_eq!(fitted[3].to_string(), "b1");
+
+        let header_only = fit_lines(lines(5, "h"), lines(3, "b"), 2);
         assert_eq!(header_only.len(), 2);
         assert_eq!(header_only[0].to_string(), "h0");
         assert_eq!(header_only[1].to_string(), "h1");
 
-        let mut zero_room = vec![Line::from("keep")];
-        append_fitted(&mut zero_room, lines(2, "h"), lines(2, "b"), 0);
-        assert_eq!(zero_room.len(), 1);
-        assert_eq!(zero_room[0].to_string(), "keep");
+        let zero_room = fit_lines(lines(2, "h"), lines(2, "b"), 0);
+        assert_eq!(zero_room.len(), 0);
     }
 
     #[test]
-    fn is_spinner_visible_checks_width_body_and_remaining_room() {
-        let empty = Vec::new();
-        let one = lines(1, "s");
+    fn waiting_spins_only_when_spinner_fits_within_frame() {
+        let normal_area = Rect::new(0, 0, 80, 12);
+        let frame = Frame::open(normal_area, "owner/repo#1".to_owned(), &Machine::Local)
+            .expect("normal area opens");
+        let content = frame.waiting("Checking…", SystemTime::UNIX_EPOCH);
+        let mut buffer = Buffer::empty(normal_area);
+        let (cadence, cursor) =
+            frame.finish(&mut buffer, "Test", content, &[(Hint::Esc, "Cancel")]);
+        assert!(cadence.spinning());
+        assert_eq!(
+            cursor.expect("navigation cursor").role,
+            CursorRole::NavigationRow
+        );
 
-        assert!(!is_spinner_visible(0, &one, 5, 1));
-        assert!(!is_spinner_visible(40, &empty, 5, 1));
-        assert!(!is_spinner_visible(40, &one, 0, 0));
-        assert!(!is_spinner_visible(40, &one, 2, 2));
-        assert!(!is_spinner_visible(40, &one, 2, 3));
-        assert!(is_spinner_visible(40, &one, 3, 2));
-        assert!(is_spinner_visible(1, &one, 1, 0));
+        let tight_width_area = Rect::new(0, 0, 2, 12);
+        let tight_width = Frame::open(tight_width_area, "owner/repo#1".to_owned(), &Machine::Local)
+            .expect("width 2 opens");
+        let content = tight_width.waiting("Checking…", SystemTime::UNIX_EPOCH);
+        let mut buffer = Buffer::empty(tight_width_area);
+        let (cadence, _) =
+            tight_width.finish(&mut buffer, "Test", content, &[(Hint::Esc, "Cancel")]);
+        assert!(!cadence.spinning());
+
+        let tight_height_area = Rect::new(0, 0, 80, 5);
+        let tight_height = Frame::open(
+            tight_height_area,
+            "owner/repo#1".to_owned(),
+            &Machine::Local,
+        )
+        .expect("height 5 opens with 1 content row");
+        assert_eq!(tight_height.content_room(), 1);
+        let content = tight_height.waiting("Checking…", SystemTime::UNIX_EPOCH);
+        let mut buffer = Buffer::empty(tight_height_area);
+        let (cadence, _) =
+            tight_height.finish(&mut buffer, "Test", content, &[(Hint::Esc, "Cancel")]);
+        assert!(!cadence.spinning());
+    }
+
+    #[test]
+    fn fitted_with_cursor_keeps_footer_visible_and_places_text_cursor() {
+        let area = Rect::new(0, 0, 80, 10);
+        let frame =
+            Frame::open(area, "owner/repo#1".to_owned(), &Machine::Local).expect("area opens");
+        assert_eq!(frame.content_room(), 6);
+        let content = frame.fitted_with_cursor(
+            lines(1, "h"),
+            lines(10, "b"),
+            vec![Line::default(), Line::from("err")],
+            8,
+            4,
+        );
+        let mut buffer = Buffer::empty(area);
+        let (cadence, cursor) =
+            frame.finish(&mut buffer, "Test", content, &[(Hint::Esc, "Cancel")]);
+        assert!(!cadence.spinning());
+        let cursor = cursor.expect("text cursor placed");
+        assert_eq!(cursor.role, CursorRole::TextInput);
+        let rendered = buffer_text(&buffer, area);
+        assert!(rendered.contains("err"), "{rendered}");
+        assert!(rendered.contains("Cancel"), "{rendered}");
+
+        let tiny_area = Rect::new(0, 0, 80, 4);
+        let tiny_frame = Frame::open(tiny_area, "owner/repo#1".to_owned(), &Machine::Local)
+            .expect("height 4 opens with zero content room");
+        assert_eq!(tiny_frame.content_room(), 0);
+        let content =
+            tiny_frame.fitted_with_cursor(lines(2, "h"), lines(5, "b"), lines(2, "e"), 3, 2);
+        let mut tiny_buffer = Buffer::empty(tiny_area);
+        let (_, _) = tiny_frame.finish(&mut tiny_buffer, "Test", content, &[(Hint::Esc, "Cancel")]);
+        let rendered = buffer_text(&tiny_buffer, tiny_area);
+        assert!(rendered.contains("Cancel"), "{rendered}");
     }
 
     #[test]
@@ -414,5 +524,41 @@ mod tests {
         )
         .expect("height 2 opens with zero content room");
         assert_eq!(tight_height.content_room(), 0);
+    }
+
+    #[test]
+    fn slot_helpers_return_request_without_starting_when_pool_is_full() {
+        type InspectAnswer = fn(Result<(), String>) -> Event;
+        type InspectWork = fn(&mut Luned, &Wanted) -> Option<Result<(), String>>;
+        type SubmitAnswer = fn(Result<(), luned::ack::Unposted>) -> Event;
+        type SubmitWork = fn(&mut Luned) -> Result<(), luned::ack::Unposted>;
+
+        let (events, _heard) = crate::host::events();
+        let path = Path::new("/nonexistent");
+
+        let inspect_err = jobs::with_full_pool(|| {
+            inspect_on_slot(
+                42_u64,
+                path,
+                &events,
+                |_| -> (Machine, InspectAnswer, InspectWork) {
+                    unreachable!("start is not called when pool is full")
+                },
+            )
+        })
+        .expect_err("full pool rejects inspect");
+        assert_eq!(inspect_err.0, 42);
+
+        let submit_result = jobs::with_full_pool(|| {
+            submit_on_slot(
+                99_u64,
+                path,
+                &events,
+                |_| -> (Machine, SubmitAnswer, SubmitWork) {
+                    unreachable!("start is not called when pool is full")
+                },
+            )
+        });
+        assert_eq!(submit_result.err().map(|(request, _)| request), Some(99));
     }
 }
