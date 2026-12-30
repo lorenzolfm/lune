@@ -4046,6 +4046,37 @@ impl Actor {
                 run.github_limit().is_some() || run.agent_quota_limit().is_some()
             })
         });
+        let active_landing_pollers = worktrees
+            .iter()
+            .filter(|&&wt| {
+                if let Some(pr) = self.registry.watched_dependency(wt) {
+                    return !github::client().is_stream_listening(&pr);
+                }
+                if self.registry.awaits_turn_behind_another(wt) {
+                    return false;
+                }
+                match self.registry.get(wt) {
+                    Some(run) if run.expects_pr_snapshots() => {
+                        let streamed = run
+                            .watched_pull_page()
+                            .is_some_and(|(page, _)| github::client().is_stream_listening(&page));
+                        !streamed || run.is_settling_pr_wait(now_secs)
+                    }
+                    _ => false,
+                }
+            })
+            .count();
+        let active_background_pollers = worktrees
+            .iter()
+            .filter(|&&wt| {
+                self.registry.watched_dependency(wt).is_none()
+                    && !self.registry.awaits_turn_behind_another(wt)
+                    && self
+                        .registry
+                        .get(wt)
+                        .is_some_and(|run| !run.expects_pr_snapshots() && run.waits_on_github())
+            })
+            .count();
         let mut due_polls = Vec::new();
         let mut due_dependencies = Vec::new();
         let mut due_trust_checks = Vec::new();
@@ -4122,11 +4153,16 @@ impl Actor {
                 continue;
             }
             if let Some(pr) = self.registry.watched_dependency(worktree) {
-                let interval = if github::client().is_stream_listening(&pr) {
+                let base = if github::client().is_stream_listening(&pr) {
                     LAND_STREAMED_POLL_INTERVAL
                 } else {
                     LAND_POLL_INTERVAL
                 };
+                let interval = github::client().poll_interval(
+                    github::PollTier::Landing,
+                    base,
+                    active_landing_pollers,
+                );
                 if self
                     .last_pr_poll
                     .get(&worktree)
@@ -4155,13 +4191,22 @@ impl Actor {
                     let streamed = run
                         .watched_pull_page()
                         .is_some_and(|(page, _)| github::client().is_stream_listening(&page));
-                    if streamed && !run.is_settling_pr_wait(now_secs) {
-                        Some(LAND_STREAMED_POLL_INTERVAL)
+                    let base = if streamed && !run.is_settling_pr_wait(now_secs) {
+                        LAND_STREAMED_POLL_INTERVAL
                     } else {
-                        Some(LAND_POLL_INTERVAL)
-                    }
+                        LAND_POLL_INTERVAL
+                    };
+                    Some(github::client().poll_interval(
+                        github::PollTier::Landing,
+                        base,
+                        active_landing_pollers,
+                    ))
                 }
-                Some(run) if run.waits_on_github() => Some(GITHUB_WATCH_INTERVAL),
+                Some(run) if run.waits_on_github() => Some(github::client().poll_interval(
+                    github::PollTier::Background,
+                    GITHUB_WATCH_INTERVAL,
+                    active_background_pollers,
+                )),
                 _ => None,
             };
             if let Some(interval) = interval
@@ -5818,8 +5863,11 @@ impl Actor {
             move || {
                 let quotas = panics::contained(quota::read)
                     .unwrap_or(Err("gh api rate_limit panicked".to_owned()));
-                if let Err(why) = &quotas {
-                    flow_said(dir.as_str(), &format!("GitHub's rate limit unread: {why}"));
+                match &quotas {
+                    Ok(quotas) => github::client().observe_quotas(*quotas),
+                    Err(why) => {
+                        flow_said(dir.as_str(), &format!("GitHub's rate limit unread: {why}"));
+                    }
                 }
                 let resets_at_secs = quota::resets_at(&refused, quotas.ok(), unix_now_secs());
                 flow_said(

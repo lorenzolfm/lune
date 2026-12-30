@@ -390,6 +390,7 @@ mod tests {
             protocol: Some(3),
             protocol_min: Some(2),
             mux: None,
+            graphql_usage: None,
         };
         assert_eq!(
             info.encode_to_vec(),

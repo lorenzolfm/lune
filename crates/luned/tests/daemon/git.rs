@@ -2067,7 +2067,8 @@ fn streams_are_bounded_and_none_listens_off_github_com() {
     let host = Host::new();
     host.gh.stream();
     let dirs = scratch();
-    let numbers: Vec<u32> = (1..=9).collect();
+    let max_streams = 32usize;
+    let numbers: Vec<u32> = (1..=u32::try_from(max_streams + 1).unwrap()).collect();
     let mut watching = Vec::new();
     for number in &numbers {
         let branch = format!("b{number}");
@@ -2082,10 +2083,11 @@ fn streams_are_bounded_and_none_listens_off_github_com() {
     fs::create_dir(&elsewhere).unwrap();
     assert!(git(&elsewhere, &["init", "-q", "-b", "elsewhere"]));
     commit(&elsewhere, "README", "start\n");
-    let page = "https://ghe.example.com/owner/repo/pull/10";
+    let elsewhere_number = u32::try_from(max_streams + 2).unwrap();
+    let page = format!("https://ghe.example.com/owner/repo/pull/{elsewhere_number}");
     host.gh.open(
         "elsewhere",
-        &json!({ "number": 10, "state": "OPEN", "isDraft": false, "url": page }),
+        &json!({ "number": elsewhere_number, "state": "OPEN", "isDraft": false, "url": page }),
     );
     let elsewhere = elsewhere.display().to_string();
     watching.push(elsewhere.clone());
@@ -2105,10 +2107,12 @@ fn streams_are_bounded_and_none_listens_off_github_com() {
         live.sort_unstable();
         live
     };
-    eventually("eight streams listen", || (live().len() == 8).then_some(()));
-    lune_waits::never("a ninth stream listens", || {
+    eventually("thirty-two streams listen", || {
+        (live().len() == max_streams).then_some(())
+    });
+    lune_waits::never("a thirty-third stream listens", || {
         let live = live();
-        (live.len() != 8).then_some(live)
+        (live.len() != max_streams).then_some(live)
     });
     let unheard = numbers
         .iter()
@@ -2135,7 +2139,11 @@ fn streams_are_bounded_and_none_listens_off_github_com() {
         (live.contains(&unheard) && !live.contains(&heard)).then_some(())
     });
     assert!(
-        !host.gh.listens().iter().any(|(number, _)| *number == 10),
+        !host
+            .gh
+            .listens()
+            .iter()
+            .any(|(number, _)| *number == elsewhere_number),
         "no stream listens off github.com"
     );
 }

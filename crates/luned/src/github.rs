@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -39,12 +40,12 @@ pub mod quota;
 mod streams;
 
 pub use client::{
-    BatchOutcome, BranchPulls, BranchPullsOutcome, GitHubClient, GitHubError, RateLimitHit,
-    Resource,
+    BatchOutcome, BranchPulls, BranchPullsOutcome, GitHubClient, GitHubError, PollTier,
+    RateLimitHit, Resource,
 };
 pub use streams::Listeners;
 
-use streams::{Streams, Wanted};
+use streams::{Priority, Streams, Wanted};
 
 #[must_use]
 pub fn client() -> &'static GitHubClient {
@@ -2170,11 +2171,61 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const FINISHED_PULL_REQUEST_DEFAULT: Duration = Duration::from_hours(24);
+const QUOTA_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const REFRESH_DIRS_MAX: usize = 256;
+
+const _: () = assert!(REFRESH_DIRS_MAX > 0);
+const _: () = assert!(!QUOTA_PROBE_INTERVAL.is_zero());
+
+#[derive(Clone)]
+pub struct Wake {
+    dirs: Arc<Mutex<VecDeque<Dir>>>,
+    wake: SyncSender<()>,
+}
+
+impl Wake {
+    fn new(wake: SyncSender<()>) -> Self {
+        Self {
+            dirs: Arc::new(Mutex::new(VecDeque::new())),
+            wake,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (wake, _) = mpsc::sync_channel(1);
+        Self::new(wake)
+    }
+
+    pub(crate) fn nudge_dir(&self, dir: &Dir) {
+        if let Some(repo) = local_repository(dir) {
+            client().invalidate_repo(&repo);
+        }
+        {
+            let mut dirs = locked(&self.dirs);
+            if !dirs.contains(dir) {
+                if dirs.len() >= REFRESH_DIRS_MAX {
+                    dirs.pop_front();
+                }
+                dirs.push_back(dir.clone());
+            }
+            assert!(dirs.len() <= REFRESH_DIRS_MAX);
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    fn take_dirs(&self) -> Vec<Dir> {
+        locked(&self.dirs).drain(..).collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rests {
     pending: Duration,
     settled: Duration,
     streamed: Duration,
+    finished: Duration,
 }
 
 impl Rests {
@@ -2186,11 +2237,25 @@ impl Rests {
         if settled.as_nanos() > streamed.as_nanos() {
             return None;
         }
+        let finished = if streamed.as_nanos() > FINISHED_PULL_REQUEST_DEFAULT.as_nanos() {
+            streamed
+        } else {
+            FINISHED_PULL_REQUEST_DEFAULT
+        };
         Some(Self {
             pending,
             settled,
             streamed,
+            finished,
         })
+    }
+
+    #[must_use]
+    pub const fn with_finished(self, finished: Duration) -> Option<Self> {
+        if finished.as_nanos() < self.streamed.as_nanos() {
+            return None;
+        }
+        Some(Self { finished, ..self })
     }
 
     #[must_use]
@@ -2206,6 +2271,11 @@ impl Rests {
     #[must_use]
     pub const fn streamed(self) -> Duration {
         self.streamed
+    }
+
+    #[must_use]
+    pub const fn finished(self) -> Duration {
+        self.finished
     }
 
     fn after_failures(self, failed: u32) -> Duration {
@@ -2304,20 +2374,47 @@ impl Asked {
         said.pull_request().is_some_and(settled)
     }
 
+    fn is_finished(&self) -> bool {
+        self.failed == 0
+            && self
+                .said
+                .as_ref()
+                .and_then(Said::pull_request)
+                .is_some_and(|found| !found.is_open())
+    }
+
     fn next(&self, listening: bool, rests: Rests) -> Instant {
         if listening && self.told_by_events() {
-            assert!(
-                self.rest <= rests.streamed(),
-                "a stream never has a pull request polled sooner"
-            );
-            return self.answered_at + rests.streamed();
+            let interval = self.rest.max(rests.streamed());
+            return self.answered_at + interval;
         }
         self.answered_at + self.rest
     }
 }
 
+#[cfg(test)]
 fn next_of(asked: &Asked, listening: bool, nudged: Option<Instant>, rests: Rests) -> Instant {
     let polled = asked.next(listening, rests);
+    nudged.map_or(polled, |nudged| polled.min(nudged))
+}
+
+fn next_paced(
+    asked: &Asked,
+    listening: bool,
+    nudged: Option<Instant>,
+    rests: Rests,
+    pace_client: &GitHubClient,
+    active_background: usize,
+) -> Instant {
+    let base = asked.next(listening, rests);
+    let polled = if asked.is_finished() {
+        base
+    } else {
+        let base_wait = base.saturating_duration_since(asked.answered_at);
+        let paced = pace_client.poll_interval(PollTier::Background, base_wait, active_background);
+        asked.answered_at + paced
+    };
+    assert!(polled >= base);
     nudged.map_or(polled, |nudged| polled.min(nudged))
 }
 
@@ -2378,7 +2475,15 @@ fn closes_unread(said: &Result<Answer, String>) -> Option<String> {
 }
 
 fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> Asked {
-    let now = Instant::now();
+    answered_at(was, said, rests, Instant::now())
+}
+
+fn answered_at(
+    was: Option<Asked>,
+    said: Result<Answer, String>,
+    rests: Rests,
+    now: Instant,
+) -> Asked {
     let unread = closes_unread(&said);
     let moved = matches!(said, Ok(Answer::Moved));
     let (before, failed, rested) = match was {
@@ -2427,9 +2532,15 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         .as_ref()
         .and_then(Said::pull_request)
         .is_some_and(PullRequest::is_pending);
+    let finished = failed == 0
+        && said
+            .as_ref()
+            .and_then(Said::pull_request)
+            .is_some_and(|found| !found.is_open());
     let settling = said.as_ref().is_some_and(|said| said.settling);
     let rest = match rested {
         _ if moved || settling => rests.pending(),
+        _ if finished => rests.finished(),
         _ if !pending && failed > 0 => rests.after_failures(failed),
         _ if !pending => rests.settled(),
         Some(rested) if !new => rested
@@ -2438,7 +2549,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
             .min(rests.settled()),
         _ => rests.pending(),
     };
-    assert!(rest <= rests.settled());
+    assert!(rest <= rests.finished());
     let trouble = match unread {
         Some(unread) => Some(troubled(trouble, unread)),
         None => trouble,
@@ -2663,21 +2774,26 @@ pub fn follow(
     fetches: fetches::Wake,
     review_watch: Option<review_watch::Wake>,
     flow_wake: Option<flows::Wake>,
-) -> io::Result<Listeners> {
+) -> io::Result<(Listeners, Wake)> {
     let (answer, answers) = mpsc::channel();
     let mut streams = Streams::new(answer.clone(), wake.clone());
     let listeners = streams.listeners();
+    let refresh_wake = Wake::new(wake.clone());
+    let refresh_reader = refresh_wake.clone();
     thread::Builder::new()
         .name("gh".to_owned())
         .spawn(move || {
             let mut asked: HashMap<Branch, Ask> = HashMap::new();
             let mut issues: HashMap<Branch, IssueAsk> = HashMap::new();
-            let mut nudged: HashMap<Branch, Instant> = HashMap::new();
+            let mut nudged: HashMap<Branch, Nudge> = HashMap::new();
+            let mut seen_dir_heads: HashMap<Dir, (said::Said, Option<GitOid>)> = HashMap::new();
+            let quota_probe_in_flight = Arc::new(AtomicBool::new(false));
+            let mut last_quota_probe: Option<Instant> = None;
             let forks = Arc::new(Forks::default());
             let mut troubles = Troubles::default();
             let mut locations = Locations::new(rests);
             loop {
-                let Some(branches) = core::ask(&core, core::Command::Branches) else {
+                let Some(branch_heads) = core::ask(&core, core::Command::Branches) else {
                     return;
                 };
                 let on = &locations.on;
@@ -2739,8 +2855,52 @@ pub fn follow(
                     }
                 }
                 let now = Instant::now();
-                let plan = Plan::of(&streams, &nudged, rests);
-                let due = locations.polls(
+                let explicit_dirs = refresh_reader.take_dirs();
+                let mut head_moved_dirs: Vec<Dir> = Vec::new();
+                let mut branches: BTreeMap<Dir, said::Said> = BTreeMap::new();
+                for (dir, info) in branch_heads {
+                    if let Some((prev_name, prev_head)) = seen_dir_heads.get(&dir)
+                        && *prev_name == info.name
+                        && info.head.is_some()
+                        && info.head != *prev_head
+                    {
+                        head_moved_dirs.push(dir.clone());
+                    }
+                    seen_dir_heads.insert(dir.clone(), (info.name.clone(), info.head));
+                    branches.insert(dir, info.name);
+                }
+                seen_dir_heads.retain(|dir, _| branches.contains_key(dir));
+                for dir in &explicit_dirs {
+                    nudge_matching_dir(
+                        &mut nudged,
+                        &locations.on,
+                        &branches,
+                        &asked,
+                        dir,
+                        now,
+                        NudgeScope::Any,
+                    );
+                }
+                let mut unnudged_head_moves = Vec::new();
+                for dir in head_moved_dirs {
+                    if nudge_matching_dir(
+                        &mut nudged,
+                        &locations.on,
+                        &branches,
+                        &asked,
+                        &dir,
+                        now,
+                        NudgeScope::FinishedOnly,
+                    ) {
+                        if let Some(repo) = local_repository(&dir) {
+                            client().invalidate_repo(&repo);
+                        }
+                    } else {
+                        unnudged_head_moves.push(dir);
+                    }
+                }
+                let plan = Plan::of(&streams, &nudged, rests, client(), &asked);
+                let mut due = locations.polls(
                     branches,
                     &asked,
                     now,
@@ -2748,6 +2908,31 @@ pub fn follow(
                     git::common,
                 );
                 let on = &locations.on;
+                for dir in &explicit_dirs {
+                    nudge_after_update(
+                        &mut nudged,
+                        &mut due,
+                        on,
+                        &asked,
+                        dir,
+                        now,
+                        NudgeScope::Any,
+                    );
+                }
+                for dir in &unnudged_head_moves {
+                    if nudge_after_update(
+                        &mut nudged,
+                        &mut due,
+                        on,
+                        &asked,
+                        dir,
+                        now,
+                        NudgeScope::FinishedOnly,
+                    ) && let Some(repo) = local_repository(dir)
+                    {
+                        client().invalidate_repo(&repo);
+                    }
+                }
                 let asking = |ask: &Ask| matches!(ask, Ask::Asking(_));
                 asked.retain(|branch, ask| on.contains_key(branch) || asking(ask));
                 issues.retain(|branch, ask| on.contains_key(branch) || ask.asking);
@@ -2788,7 +2973,9 @@ pub fn follow(
                         .take(remaining_slots)
                         .collect();
                     for branch in singles {
-                        if nudged.remove(&branch).is_some() {
+                        if let Some(nudge) = nudged.remove(&branch)
+                            && nudge.kind == NudgeKind::Event
+                        {
                             let page = asked
                                 .get(&branch)
                                 .and_then(Ask::asked)
@@ -2845,6 +3032,33 @@ pub fn follow(
                     }
                     ask_issues(&mut issues, on, (&answer, &wake), rests);
                 }
+                if client().should_probe_graphql_quota(QUOTA_PROBE_INTERVAL)
+                    && last_quota_probe
+                        .is_none_or(|at| now.saturating_duration_since(at) >= QUOTA_PROBE_INTERVAL)
+                    && !quota_probe_in_flight.swap(true, Ordering::AcqRel)
+                {
+                    last_quota_probe = Some(now);
+                    let in_flight = Arc::clone(&quota_probe_in_flight);
+                    let wake = wake.clone();
+                    let spawned =
+                        thread::Builder::new()
+                            .name("gh quota".to_owned())
+                            .spawn(move || {
+                                match panics::contained(|| quota::read_within(quota::READ_SOON)) {
+                                    Ok(Ok(quotas)) => client().observe_quotas(quotas),
+                                    Ok(Err(_)) => {}
+                                    Err(Panicked) => {
+                                        log::say("gh api rate_limit quota probe panicked");
+                                    }
+                                }
+                                in_flight.store(false, Ordering::Release);
+                                let _ = wake.try_send(());
+                            });
+                    if let Err(error) = spawned {
+                        quota_probe_in_flight.store(false, Ordering::Release);
+                        log::say(&format!("gh quota probe could not start: {error}"));
+                    }
+                }
                 let pulls = asked
                     .values()
                     .filter_map(|ask| ask.asked()?.trouble.clone());
@@ -2856,7 +3070,7 @@ pub fn follow(
                 }
                 troubles.done();
                 let now = Instant::now();
-                let plan = Plan::of(&streams, &nudged, rests);
+                let plan = Plan::of(&streams, &nudged, rests, client(), &asked);
                 let backoff_wait = client().backoff_remaining(Resource::GraphQl);
                 let streams_wait = streams
                     .next()
@@ -2879,7 +3093,20 @@ pub fn follow(
                 let lookup_wait = locations
                     .retry_at
                     .map(|at| at.saturating_duration_since(now));
-                let next = [polls_wait, streams_wait, lookup_wait]
+                let quota_probe_wait = if quota_probe_in_flight.load(Ordering::Acquire) {
+                    None
+                } else {
+                    client()
+                        .graphql_quota_probe_wait(QUOTA_PROBE_INTERVAL)
+                        .map(|wait| {
+                            let retry_wait = last_quota_probe.map_or(Duration::ZERO, |at| {
+                                QUOTA_PROBE_INTERVAL
+                                    .saturating_sub(now.saturating_duration_since(at))
+                            });
+                            wait.max(retry_wait)
+                        })
+                };
+                let next = [polls_wait, streams_wait, lookup_wait, quota_probe_wait]
                     .into_iter()
                     .flatten()
                     .min();
@@ -2889,7 +3116,7 @@ pub fn follow(
                 }
             }
         })?;
-    Ok(listeners)
+    Ok((listeners, refresh_wake))
 }
 
 struct BatchBranchTask {
@@ -3076,7 +3303,7 @@ fn dispatch_follow_batches(
     due: &[Branch],
     on: &BTreeMap<Branch, Vec<Dir>>,
     asked: &mut HashMap<Branch, Ask>,
-    nudged: &mut HashMap<Branch, Instant>,
+    nudged: &mut HashMap<Branch, Nudge>,
     forks: &Arc<Forks>,
     (answer, wake): (&mpsc::Sender<Answered>, &SyncSender<()>),
     fetches: &fetches::Wake,
@@ -3093,6 +3320,14 @@ fn dispatch_follow_batches(
     }
     let mut by_repo: BTreeMap<String, (RepositoryName, Vec<Branch>)> = BTreeMap::new();
     for branch in due {
+        if asked
+            .get(branch)
+            .and_then(Ask::asked)
+            .is_some_and(Asked::is_finished)
+            && !nudged.contains_key(branch)
+        {
+            continue;
+        }
         let Some(dirs) = on.get(branch) else {
             continue;
         };
@@ -3114,10 +3349,7 @@ fn dispatch_follow_batches(
             let dir = on[&branch][0].clone();
             let was = asked.remove(&branch).and_then(Ask::into_asked);
             let head_was = was.as_ref().and_then(Asked::head).cloned();
-            let had_known_pr = was
-                .as_ref()
-                .and_then(Asked::found)
-                .is_some_and(|pr| pr.is_open());
+            let had_known_pr = was.as_ref().and_then(Asked::found).is_some();
             asked.insert(branch.clone(), Ask::Asking(was));
             handled.insert(branch.clone());
             batch_branches.push(branch.clone());
@@ -3166,18 +3398,99 @@ fn dispatch_follow_batches(
     handled
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NudgeKind {
+    Event,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Nudge {
+    at: Instant,
+    kind: NudgeKind,
+}
+
+impl Nudge {
+    const fn event(at: Instant) -> Self {
+        Self {
+            at,
+            kind: NudgeKind::Event,
+        }
+    }
+
+    const fn refresh(at: Instant) -> Self {
+        Self {
+            at,
+            kind: NudgeKind::Refresh,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            at: self.at.min(other.at),
+            kind: match (self.kind, other.kind) {
+                (NudgeKind::Event, _) | (_, NudgeKind::Event) => NudgeKind::Event,
+                (NudgeKind::Refresh, NudgeKind::Refresh) => NudgeKind::Refresh,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NudgeScope {
+    Any,
+    FinishedOnly,
+}
+
+fn record_nudge(nudged: &mut HashMap<Branch, Nudge>, branch: Branch, incoming: Nudge) {
+    nudged
+        .entry(branch)
+        .and_modify(|existing| *existing = existing.merge(incoming))
+        .or_insert(incoming);
+}
+
+fn scope_allows(scope: NudgeScope, asked: &HashMap<Branch, Ask>, branch: &Branch) -> bool {
+    match scope {
+        NudgeScope::Any => true,
+        NudgeScope::FinishedOnly => asked
+            .get(branch)
+            .and_then(Ask::asked)
+            .is_some_and(Asked::is_finished),
+    }
+}
+
 struct Plan<'a> {
     streams: &'a Streams,
-    nudged: &'a HashMap<Branch, Instant>,
+    nudged: &'a HashMap<Branch, Nudge>,
     rests: Rests,
+    pace_client: &'a GitHubClient,
+    active_background: usize,
 }
 
 impl<'a> Plan<'a> {
-    fn of(streams: &'a Streams, nudged: &'a HashMap<Branch, Instant>, rests: Rests) -> Self {
+    fn of(
+        streams: &'a Streams,
+        nudged: &'a HashMap<Branch, Nudge>,
+        rests: Rests,
+        pace_client: &'a GitHubClient,
+        asked: &HashMap<Branch, Ask>,
+    ) -> Self {
+        let active_background = asked
+            .values()
+            .filter_map(Ask::asked)
+            .filter(|rested| !rested.is_finished())
+            .filter(|rested| {
+                !rested
+                    .page()
+                    .is_some_and(|page| streams.listening(page) && rested.told_by_events())
+            })
+            .count();
         Plan {
             streams,
             nudged,
             rests,
+            pace_client,
+            active_background,
         }
     }
 
@@ -3188,13 +3501,81 @@ impl<'a> Plan<'a> {
         let listening = rested
             .page()
             .is_some_and(|page| self.streams.listening(page));
-        let nudged = self.nudged.get(branch).copied();
-        Some(next_of(rested, listening, nudged, self.rests))
+        let nudged = self.nudged.get(branch).map(|nudge| nudge.at);
+        Some(next_paced(
+            rested,
+            listening,
+            nudged,
+            self.rests,
+            self.pace_client,
+            self.active_background,
+        ))
     }
 }
 
+#[cfg(test)]
+fn nudge_dir(
+    nudged: &mut HashMap<Branch, Nudge>,
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    dir: &Dir,
+    at: Instant,
+) {
+    for (branch, dirs) in on {
+        if dirs.iter().any(|candidate| candidate == dir) {
+            record_nudge(nudged, branch.clone(), Nudge::refresh(at));
+        }
+    }
+}
+
+fn nudge_matching_dir(
+    nudged: &mut HashMap<Branch, Nudge>,
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    branches: &BTreeMap<Dir, said::Said>,
+    asked: &HashMap<Branch, Ask>,
+    dir: &Dir,
+    at: Instant,
+    scope: NudgeScope,
+) -> bool {
+    let Some(expected_branch) = branches.get(dir) else {
+        return false;
+    };
+    let mut matched = false;
+    for (branch, dirs) in on {
+        if &branch.1 == expected_branch
+            && dirs.iter().any(|candidate| candidate == dir)
+            && scope_allows(scope, asked, branch)
+        {
+            record_nudge(nudged, branch.clone(), Nudge::refresh(at));
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn nudge_after_update(
+    nudged: &mut HashMap<Branch, Nudge>,
+    due: &mut Vec<Branch>,
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    asked: &HashMap<Branch, Ask>,
+    dir: &Dir,
+    at: Instant,
+    scope: NudgeScope,
+) -> bool {
+    let mut matched = false;
+    for (branch, dirs) in on {
+        if dirs.iter().any(|candidate| candidate == dir) && scope_allows(scope, asked, branch) {
+            record_nudge(nudged, branch.clone(), Nudge::refresh(at));
+            if matches!(asked.get(branch), Some(Ask::Resting(_))) && !due.contains(branch) {
+                due.push(branch.clone());
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
 fn nudge(
-    nudged: &mut HashMap<Branch, Instant>,
+    nudged: &mut HashMap<Branch, Nudge>,
     on: &BTreeMap<Branch, Vec<Dir>>,
     asked: &HashMap<Branch, Ask>,
     page: &PullPage,
@@ -3207,7 +3588,7 @@ fn nudge(
             .is_some_and(|asked| asked.url() == page.url())
     };
     for branch in on.keys().filter(of_page) {
-        nudged.entry(branch.clone()).or_insert(at);
+        record_nudge(nudged, branch.clone(), Nudge::event(at));
     }
 }
 
@@ -3228,16 +3609,27 @@ fn streamed(
         .filter_map(found)
         .filter(PullRequest::is_open)
         .map(|found| Wanted {
-            pending: found.is_pending(),
+            priority: if found.is_pending() {
+                Priority::PendingChecks
+            } else {
+                Priority::Watched
+            },
             page: found.page,
         })
         .collect();
     for (page, active) in flow_watched {
+        let priority = if *active {
+            Priority::Landing
+        } else {
+            Priority::FlowWaiting
+        };
         if let Some(existing) = wanted.iter_mut().find(|item| item.page.url() == page.url()) {
-            existing.pending |= *active;
+            if priority > existing.priority {
+                existing.priority = priority;
+            }
         } else {
             wanted.push(Wanted {
-                pending: *active,
+                priority,
                 page: page.clone(),
             });
         }
@@ -3245,7 +3637,7 @@ fn streamed(
     for page in extra_watched {
         if !wanted.iter().any(|item| item.page.url() == page.url()) {
             wanted.push(Wanted {
-                pending: false,
+                priority: Priority::Watched,
                 page: page.clone(),
             });
         }
@@ -3437,7 +3829,7 @@ fn tell(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::fs;
     use std::panic;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3696,7 +4088,7 @@ mod tests {
         );
         assert_eq!((asked.found(), asked.failed), (Some(closed), 0));
         assert!(said(&asked).is_some_and(|now| now > at));
-        assert_eq!(asked.rest, rests.settled());
+        assert_eq!(asked.rest, rests.finished());
 
         let asked = answered(Some(was(&fork_s)), Ok(Answer::Moved), rests);
         let stale = PullRequest {
@@ -6180,5 +6572,446 @@ mod tests {
             expected.sort();
             assert_eq!(heads, expected);
         }
+    }
+
+    #[test]
+    fn hundred_worktrees_with_merged_pull_requests_cost_at_most_hundred_requests_a_day() {
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap()
+        .with_finished(Duration::from_hours(24))
+        .unwrap();
+
+        let common = OsDir::parse("/tmp/acme-merged/.git").unwrap();
+        let mut branches: BTreeMap<Dir, said::Said> = BTreeMap::new();
+        for n in 1..=100_u32 {
+            let dir = Dir::parse(&format!("/tmp/acme-merged/wt-{n}")).unwrap();
+            let name = said::Said::new(format!("merged-{n}")).unwrap();
+            branches.insert(dir, name);
+        }
+
+        let mut locations = Locations::new(rests);
+        let mut asked: HashMap<super::Branch, super::Ask> = HashMap::new();
+        let mut nudged: HashMap<super::Branch, super::Nudge> = HashMap::new();
+        let start = Instant::now();
+        let mut total_requests = 0usize;
+
+        let step = Duration::from_mins(2);
+        let day = Duration::from_hours(24);
+        let mut passed = Duration::ZERO;
+        while passed < day {
+            let now = start + passed;
+            let due = locations.polls(
+                branches.clone(),
+                &asked,
+                now,
+                |branch, ask| {
+                    let super::Ask::Resting(rested) = ask else {
+                        return None;
+                    };
+                    Some(next_of(
+                        rested,
+                        false,
+                        nudged.get(branch).map(|nudge| nudge.at),
+                        rests,
+                    ))
+                },
+                |_| git::Common::Of(common.clone()),
+            );
+            for branch in due {
+                nudged.remove(&branch);
+                total_requests += 1;
+                let number: u32 = branch
+                    .1
+                    .as_str()
+                    .strip_prefix("merged-")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let pr = pull("acme/repo", number, State::Merged);
+                let was = asked.remove(&branch).and_then(super::Ask::into_asked);
+                let next =
+                    super::answered_at(was, Ok(Answer::Stayed(Some(pulled(pr)))), rests, now);
+                assert_eq!(next.rest, rests.finished());
+                asked.insert(branch, super::Ask::Resting(next));
+            }
+            passed += step;
+        }
+
+        assert_eq!(
+            total_requests, 100,
+            "100 merged worktrees over a full day must cost at most 100 requests"
+        );
+
+        let moved_dir = Dir::parse("/tmp/acme-merged/wt-7").unwrap();
+        let mid_day = start + Duration::from_hours(3);
+        super::nudge_dir(&mut nudged, &locations.on, &moved_dir, mid_day);
+        let due_after_nudge = locations.polls(
+            branches.clone(),
+            &asked,
+            mid_day,
+            |branch, ask| {
+                let super::Ask::Resting(rested) = ask else {
+                    return None;
+                };
+                Some(next_of(
+                    rested,
+                    false,
+                    nudged.get(branch).map(|nudge| nudge.at),
+                    rests,
+                ))
+            },
+            |_| git::Common::Of(common.clone()),
+        );
+        assert_eq!(due_after_nudge.len(), 1);
+        assert_eq!(due_after_nudge[0].1.as_str(), "merged-7");
+
+        nudged.clear();
+        let next_day = start + day;
+        let due_next_day = locations.polls(
+            branches,
+            &asked,
+            next_day,
+            |branch, ask| {
+                let super::Ask::Resting(rested) = ask else {
+                    return None;
+                };
+                Some(next_of(
+                    rested,
+                    false,
+                    nudged.get(branch).map(|nudge| nudge.at),
+                    rests,
+                ))
+            },
+            |_| git::Common::Of(common.clone()),
+        );
+        assert_eq!(
+            due_next_day.len(),
+            100,
+            "finished pull requests re-check once a day in case one was reopened"
+        );
+    }
+
+    #[test]
+    fn streamed_prioritizes_landing_flows_ahead_of_watched_pull_requests() {
+        let common = OsDir::parse("/tmp/acme-prio/.git").unwrap();
+        let dir = Dir::parse("/tmp/acme-prio").unwrap();
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
+        let pending_pr = pull(
+            "acme/repo",
+            1,
+            open_state(
+                Some(Checks {
+                    pending: 1,
+                    failed: 0,
+                    passed: 0,
+                }),
+                None,
+            ),
+        );
+        let settled_pr = pull("acme/repo", 2, open_state(None, None));
+        let landing_pr = PullPage::parse("https://github.com/acme/repo/pull/3").unwrap();
+        let waiting_pr = PullPage::parse("https://github.com/acme/repo/pull/4").unwrap();
+        let review_pr = PullPage::parse("https://github.com/acme/repo/pull/5").unwrap();
+
+        let b1 = (common.clone(), said::Said::new("b1".to_owned()).unwrap());
+        let b2 = (common, said::Said::new("b2".to_owned()).unwrap());
+        let on = BTreeMap::from([(b1.clone(), vec![dir.clone()]), (b2.clone(), vec![dir])]);
+        let asked = HashMap::from([
+            (
+                b1,
+                super::Ask::Resting(answered(
+                    None,
+                    Ok(Answer::Stayed(Some(pulled(pending_pr.clone())))),
+                    rests,
+                )),
+            ),
+            (
+                b2,
+                super::Ask::Resting(answered(
+                    None,
+                    Ok(Answer::Stayed(Some(pulled(settled_pr.clone())))),
+                    rests,
+                )),
+            ),
+        ]);
+        let wanted = super::streamed(
+            &on,
+            &asked,
+            std::slice::from_ref(&review_pr),
+            &[
+                (landing_pr.clone(), true),
+                (waiting_pr.clone(), false),
+                (settled_pr.page.clone(), true),
+            ],
+        );
+        let by_url: HashMap<&str, super::Priority> = wanted
+            .iter()
+            .map(|item| (item.page.url(), item.priority))
+            .collect();
+        assert_eq!(by_url[landing_pr.url()], super::Priority::Landing);
+        assert_eq!(by_url[settled_pr.page.url()], super::Priority::Landing);
+        assert_eq!(by_url[waiting_pr.url()], super::Priority::FlowWaiting);
+        assert_eq!(
+            by_url[pending_pr.page.url()],
+            super::Priority::PendingChecks
+        );
+        assert_eq!(by_url[review_pr.url()], super::Priority::Watched);
+    }
+
+    #[test]
+    fn nudge_on_switched_branch_wakes_new_finished_branch_without_nudging_old() {
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap()
+        .with_finished(Duration::from_hours(24))
+        .unwrap();
+        let common = OsDir::parse("/tmp/acme-switch/.git").unwrap();
+        let dir_a = Dir::parse("/tmp/acme-switch/wt-a").unwrap();
+        let dir_b = Dir::parse("/tmp/acme-switch/wt-b").unwrap();
+        let old_name = said::Said::new("old-branch".to_owned()).unwrap();
+        let new_name = said::Said::new("merged-branch".to_owned()).unwrap();
+        let old_branch = (common.clone(), old_name.clone());
+        let new_branch = (common.clone(), new_name.clone());
+        let start = Instant::now();
+
+        let mut locations = Locations::new(rests);
+        let mut asked = HashMap::from([
+            (
+                old_branch.clone(),
+                super::Ask::Resting(super::answered_at(
+                    None,
+                    Ok(Answer::Stayed(Some(pulled(pull(
+                        "acme/repo",
+                        1,
+                        open_state(None, None),
+                    ))))),
+                    rests,
+                    start,
+                )),
+            ),
+            (
+                new_branch.clone(),
+                super::Ask::Resting(super::answered_at(
+                    None,
+                    Ok(Answer::Stayed(Some(pulled(pull(
+                        "acme/repo",
+                        2,
+                        State::Merged,
+                    ))))),
+                    rests,
+                    start,
+                )),
+            ),
+        ]);
+        let initial_branches = BTreeMap::from([
+            (dir_a.clone(), old_name.clone()),
+            (dir_b.clone(), new_name.clone()),
+        ]);
+        let _ = locations.polls(
+            initial_branches,
+            &asked,
+            start,
+            |_, ask| {
+                let super::Ask::Resting(rested) = ask else {
+                    return None;
+                };
+                Some(next_of(rested, false, None, rests))
+            },
+            |_| git::Common::Of(common.clone()),
+        );
+
+        let now = start + Duration::from_secs(30);
+        let switched_branches =
+            BTreeMap::from([(dir_a.clone(), new_name.clone()), (dir_b, new_name)]);
+        let mut nudged: HashMap<super::Branch, super::Nudge> = HashMap::new();
+        super::nudge_matching_dir(
+            &mut nudged,
+            &locations.on,
+            &switched_branches,
+            &asked,
+            &dir_a,
+            now,
+            super::NudgeScope::Any,
+        );
+        assert!(
+            !nudged.contains_key(&old_branch),
+            "switching branches must not nudge the previous branch"
+        );
+        let mut due = locations.polls(
+            switched_branches,
+            &asked,
+            now,
+            |branch, ask| {
+                let super::Ask::Resting(rested) = ask else {
+                    return None;
+                };
+                Some(next_of(
+                    rested,
+                    false,
+                    nudged.get(branch).map(|nudge| nudge.at),
+                    rests,
+                ))
+            },
+            |_| git::Common::Of(common.clone()),
+        );
+        super::nudge_after_update(
+            &mut nudged,
+            &mut due,
+            &locations.on,
+            &asked,
+            &dir_a,
+            now,
+            super::NudgeScope::Any,
+        );
+        assert!(!nudged.contains_key(&old_branch));
+        assert_eq!(nudged.get(&new_branch), Some(&super::Nudge::refresh(now)));
+        assert!(due.contains(&new_branch));
+        asked.clear();
+    }
+
+    #[test]
+    fn head_move_nudges_finished_branch_without_nudging_open_branch_or_marking_event() {
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap()
+        .with_finished(Duration::from_hours(24))
+        .unwrap();
+        let common = OsDir::parse("/tmp/acme-head-move/.git").unwrap();
+        let open_dir = Dir::parse("/tmp/acme-head-move/open").unwrap();
+        let finished_dir = Dir::parse("/tmp/acme-head-move/finished").unwrap();
+        let open_name = said::Said::new("open-branch".to_owned()).unwrap();
+        let finished_name = said::Said::new("merged-branch".to_owned()).unwrap();
+        let open_branch = (common.clone(), open_name.clone());
+        let finished_branch = (common.clone(), finished_name.clone());
+        let start = Instant::now();
+
+        let mut locations = Locations::new(rests);
+        let asked = HashMap::from([
+            (
+                open_branch.clone(),
+                super::Ask::Resting(super::answered_at(
+                    None,
+                    Ok(Answer::Stayed(Some(pulled(pull(
+                        "acme/repo",
+                        1,
+                        open_state(None, None),
+                    ))))),
+                    rests,
+                    start,
+                )),
+            ),
+            (
+                finished_branch.clone(),
+                super::Ask::Resting(super::answered_at(
+                    None,
+                    Ok(Answer::Stayed(Some(pulled(pull(
+                        "acme/repo",
+                        2,
+                        State::Merged,
+                    ))))),
+                    rests,
+                    start,
+                )),
+            ),
+        ]);
+        let branches = BTreeMap::from([
+            (open_dir.clone(), open_name),
+            (finished_dir.clone(), finished_name),
+        ]);
+        let _ = locations.polls(
+            branches.clone(),
+            &asked,
+            start,
+            |_, ask| {
+                let super::Ask::Resting(rested) = ask else {
+                    return None;
+                };
+                Some(next_of(rested, false, None, rests))
+            },
+            |_| git::Common::Of(common.clone()),
+        );
+
+        let now = start + Duration::from_secs(30);
+        let mut nudged: HashMap<super::Branch, super::Nudge> = HashMap::new();
+        assert!(!super::nudge_matching_dir(
+            &mut nudged,
+            &locations.on,
+            &branches,
+            &asked,
+            &open_dir,
+            now,
+            super::NudgeScope::FinishedOnly,
+        ));
+        assert!(super::nudge_matching_dir(
+            &mut nudged,
+            &locations.on,
+            &branches,
+            &asked,
+            &finished_dir,
+            now,
+            super::NudgeScope::FinishedOnly,
+        ));
+        let mut due = locations.polls(
+            branches,
+            &asked,
+            now,
+            |branch, ask| {
+                let super::Ask::Resting(rested) = ask else {
+                    return None;
+                };
+                Some(next_of(
+                    rested,
+                    false,
+                    nudged.get(branch).map(|nudge| nudge.at),
+                    rests,
+                ))
+            },
+            |_| git::Common::Of(common.clone()),
+        );
+        assert!(!super::nudge_after_update(
+            &mut nudged,
+            &mut due,
+            &locations.on,
+            &asked,
+            &open_dir,
+            now,
+            super::NudgeScope::FinishedOnly,
+        ));
+        assert!(!nudged.contains_key(&open_branch));
+        assert!(!due.contains(&open_branch));
+        assert_eq!(
+            nudged.get(&finished_branch),
+            Some(&super::Nudge::refresh(now))
+        );
+        assert!(due.contains(&finished_branch));
+
+        let later = now + Duration::from_secs(5);
+        assert_eq!(
+            super::Nudge::event(later).merge(super::Nudge::refresh(now)),
+            super::Nudge::event(now)
+        );
+        assert_eq!(
+            super::Nudge::refresh(now).merge(super::Nudge::event(later)),
+            super::Nudge::event(now)
+        );
+        assert_eq!(
+            super::Nudge::refresh(later).merge(super::Nudge::refresh(now)),
+            super::Nudge::refresh(now)
+        );
     }
 }

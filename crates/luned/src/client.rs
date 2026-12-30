@@ -2883,6 +2883,7 @@ mod tests {
                 protocol: self.protocol,
                 protocol_min: self.protocol_min,
                 mux: None,
+                graphql_usage: None,
             }))
         }
 

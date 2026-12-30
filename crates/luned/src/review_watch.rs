@@ -20,6 +20,7 @@ use lune_domain::review_watch::{
 };
 use lune_domain::reviews::{ReviewMode, review_dir};
 use lune_protocol::github::{GitHubPullPage, PullPage};
+use lune_protocol::telemetry::parse_rfc3339_utc;
 use serde::Deserialize;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -55,6 +56,7 @@ const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 const NO_HOOKS: [(&str, &str); 1] = [("core.hooksPath", "/dev/null")];
 
 const GRAPHQL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+    rateLimit { limit remaining resetAt cost } \
     viewer { login } \
     repository(owner: $owner, name: $name) { \
         pullRequest(number: $number) { \
@@ -322,7 +324,28 @@ struct GraphqlError {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlRateLimit {
+    limit: u32,
+    remaining: u32,
+    reset_at: String,
+    #[serde(default)]
+    cost: Option<u32>,
+}
+
+impl GraphqlRateLimit {
+    fn quota(&self) -> Option<github::client::QuotaInfo> {
+        let reset = parse_rfc3339_utc(&self.reset_at)?;
+        let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        github::client::QuotaInfo::try_new(self.limit, self.remaining, reset_secs)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GraphqlData {
+    #[serde(default)]
+    rate_limit: Option<GraphqlRateLimit>,
     viewer: Option<GraphqlActor>,
     repository: Option<GraphqlRepository>,
 }
@@ -459,7 +482,17 @@ fn fetch_pull_activity_with(
             github::LIMIT,
         )
         .map_err(|error| error.to_string())?;
-    let fetched = parse_pull_activity(&stdout, pr)?;
+    let (fetched, rate_limit) = parse_pull_activity_with_rate_limit(&stdout, pr)?;
+    if let Some(rate_limit) = rate_limit {
+        if let Some(quota) = rate_limit.quota() {
+            github::client().observe_graphql_quota(quota);
+        }
+        if let Some(cost) = rate_limit.cost
+            && cost > 1
+        {
+            github::client().add_graphql_points("review_watch::fetch_pull_activity", cost - 1);
+        }
+    }
     github::client().note_pull_state(
         pr.as_pull_page(),
         github::client::PullStanding::of_open(fetched.snapshot.state == PullActivityState::Open),
@@ -468,6 +501,13 @@ fn fetch_pull_activity_with(
 }
 
 pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPullActivity, String> {
+    parse_pull_activity_with_rate_limit(raw, pr).map(|(fetched, _)| fetched)
+}
+
+fn parse_pull_activity_with_rate_limit(
+    raw: &[u8],
+    pr: &GitHubPullPage,
+) -> Result<(FetchedPullActivity, Option<GraphqlRateLimit>), String> {
     let envelope: GraphqlEnvelope = serde_json::from_slice(raw).map_err(|error| {
         format!(
             "gh api graphql for {} returned unreadable JSON: {error}",
@@ -481,6 +521,7 @@ pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPul
     let data = envelope
         .data
         .ok_or_else(|| format!("gh api graphql for {} returned no data", pr.url()))?;
+    let rate_limit = data.rate_limit;
     let viewer = data
         .viewer
         .map(|actor| actor.login.trim().to_owned())
@@ -612,11 +653,14 @@ pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPul
         other_comment_ids,
     };
     snapshot.validate()?;
-    Ok(FetchedPullActivity {
-        viewer,
-        snapshot,
-        user_threads,
-    })
+    Ok((
+        FetchedPullActivity {
+            viewer,
+            snapshot,
+            user_threads,
+        },
+        rate_limit,
+    ))
 }
 
 fn harness_to_record(state_dir: &Path) -> Option<FlowHarness> {
@@ -1161,11 +1205,16 @@ impl Actor {
         if self.in_flight_polls.len() >= WORKERS_MAX || self.in_flight_polls.contains_key(pr) {
             return None;
         }
+        let base_interval = github::client().poll_interval(
+            github::PollTier::Background,
+            self.config.poll_interval,
+            self.registry.len(),
+        );
         let remaining = match self.last_poll.get(pr) {
             Some(poll) if !self.poll_due_now.contains(pr) => poll
                 .failure
                 .as_ref()
-                .map_or(self.config.poll_interval, |failure| failure.delay)
+                .map_or(base_interval, |failure| failure.delay.max(base_interval))
                 .saturating_sub(now.saturating_duration_since(poll.completed)),
             _ => Duration::ZERO,
         };

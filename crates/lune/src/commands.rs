@@ -1571,6 +1571,11 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         Ok(None) => {}
         Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
     }
+    if let Some(usage) = &info.graphql_usage {
+        for line in graphql_usage_lines(usage) {
+            println!("{line}");
+        }
+    }
     let quotas = tokio::task::spawn_blocking(|| {
         luned::github_quota::read_within(luned::github_quota::READ_SOON)
     });
@@ -1580,6 +1585,44 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn graphql_usage_lines(usage: &luned::api::GraphQlUsage) -> Vec<String> {
+    let window = if usage.window_secs == 3600 {
+        "last hour".to_owned()
+    } else {
+        format!("last {}", span(u64::from(usage.window_secs)))
+    };
+    let request_word = if usage.requests == 1 {
+        "request"
+    } else {
+        "requests"
+    };
+    let point_word = if usage.points == 1 { "point" } else { "points" };
+    let mut lines = vec![format!(
+        "GitHub GraphQL ({window}): {} {request_word}, {} {point_word}",
+        usage.requests, usage.points
+    )];
+    let width = usage
+        .callers
+        .iter()
+        .map(|entry| entry.caller.len())
+        .max()
+        .unwrap_or(0);
+    for entry in &usage.callers {
+        let request_word = if entry.requests == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        let point_word = if entry.points == 1 { "point" } else { "points" };
+        lines.push(format!(
+            "  {:<width$}  {} {request_word}, {} {point_word}",
+            entry.caller, entry.requests, entry.points
+        ));
+    }
+    assert_eq!(lines.len(), usage.callers.len() + 1);
+    lines
 }
 
 fn quotas_low(quotas: &luned::github_quota::Quotas) -> Vec<String> {
@@ -1882,5 +1925,40 @@ mod tests {
             }
             _ => panic!("expected Pr subcommand"),
         }
+    }
+
+    #[test]
+    fn graphql_usage_lines_formats_last_hour_by_caller() {
+        let usage = luned::api::GraphQlUsage {
+            window_secs: 3600,
+            requests: 42,
+            points: 46,
+            callers: vec![
+                luned::api::GraphQlCallerUsage {
+                    caller: "flows::poll_pr".to_owned(),
+                    requests: 20,
+                    points: 20,
+                },
+                luned::api::GraphQlCallerUsage {
+                    caller: "github::follow_batch".to_owned(),
+                    requests: 10,
+                    points: 14,
+                },
+                luned::api::GraphQlCallerUsage {
+                    caller: "review_watch::fetch_pull_activity".to_owned(),
+                    requests: 1,
+                    points: 1,
+                },
+            ],
+        };
+        assert_eq!(
+            super::graphql_usage_lines(&usage),
+            vec![
+                "GitHub GraphQL (last hour): 42 requests, 46 points",
+                "  flows::poll_pr                     20 requests, 20 points",
+                "  github::follow_batch               10 requests, 14 points",
+                "  review_watch::fetch_pull_activity  1 request, 1 point",
+            ]
+        );
     }
 }

@@ -774,6 +774,19 @@ enum PullRequestState {
   PULL_REQUEST_STATE_CLOSED = 4;
 }
 
+message GraphQlCallerUsage {
+  string caller = 1;
+  uint64 requests = 2;
+  uint64 points = 3;
+}
+
+message GraphQlUsage {
+  uint32 window_secs = 1;
+  uint64 requests = 2;
+  uint64 points = 3;
+  repeated GraphQlCallerUsage callers = 4;
+}
+
 message InfoResponse {
   string version = 1;
   uint32 pid = 2;
@@ -784,6 +797,7 @@ message InfoResponse {
   optional uint32 protocol = 8;
   optional uint32 protocol_min = 9;
   RunningMux mux = 10;
+  optional GraphQlUsage graphql_usage = 11;
 }
 
 message RunningMux {
