@@ -59,6 +59,8 @@ lune commit --message "<message>" [--amend] [--all] [--dir <dir>] [--on <machine
 lune push [--force-with-lease] [--dir <dir>] [--on <machine>] [<dir>]
 lune pr --title "<title>" [--body "<body>"] [--base <branch>] [--draft] [--dir <dir>] [--on <machine>]
 lune ssh <destination>
+lune ssh --list
+lune ssh --remove <destination>
 lune forward <open|ls|ports|close> ...
 lune term list [--on <machine>]
 lune term new [--name <name>] [--dir <dir>] [--on <machine>] [-- <command>...]
