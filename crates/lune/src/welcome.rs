@@ -1,5 +1,6 @@
-use std::collections::HashSet;
-use std::num::NonZeroUsize;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::projects::{Dir, ProjectId};
@@ -21,18 +22,93 @@ const MAX_CONTENT_WIDTH: u16 = 78;
 const MAX_VISIBLE_ITEMS: usize = 16;
 const PROMPT_CHARS_MAX: usize = 4096;
 const PASTE_SCAN_CHARS_MAX: usize = PROMPT_CHARS_MAX * 4;
+const LOAD_ERROR_CHARS_MAX: usize = 256;
+const LOAD_ERROR_SCAN_CHARS_MAX: usize = LOAD_ERROR_CHARS_MAX * 4;
+const UNKNOWN_LOAD_ERROR: &str = "unknown error";
 const WHEEL_ROWS: usize = 3;
 
 const _: () = assert!(MAX_VISIBLE_ITEMS > 0);
 const _: () = assert!(PROMPT_CHARS_MAX > 0);
 const _: () = assert!(PASTE_SCAN_CHARS_MAX >= PROMPT_CHARS_MAX);
+const _: () = assert!(LOAD_ERROR_CHARS_MAX > 0);
+const _: () = assert!(LOAD_ERROR_SCAN_CHARS_MAX >= LOAD_ERROR_CHARS_MAX);
+const _: () = assert!(UNKNOWN_LOAD_ERROR.as_bytes()[0] != 0);
+const _: () = assert!(UNKNOWN_LOAD_ERROR.len() <= LOAD_ERROR_CHARS_MAX);
 const _: () = assert!(WHEEL_ROWS > 0);
 const _: () = assert!(moonlight::SELECTION_GUTTER <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadToken(NonZeroU64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadError(String);
+
+impl LoadError {
+    #[must_use]
+    pub fn new(raw: &str) -> Self {
+        let mut out = String::new();
+        let mut chars = 0usize;
+        let mut pending_space = false;
+        for ch in raw.chars().take(LOAD_ERROR_SCAN_CHARS_MAX) {
+            if ch.is_control() || ch.is_whitespace() {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                if chars + 1 >= LOAD_ERROR_CHARS_MAX {
+                    break;
+                }
+                out.push(' ');
+                chars += 1;
+                pending_space = false;
+            }
+            if chars >= LOAD_ERROR_CHARS_MAX {
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        let clean = if out.is_empty() {
+            UNKNOWN_LOAD_ERROR.to_owned()
+        } else {
+            out
+        };
+        assert_ne!(clean, "");
+        assert!(!clean.chars().any(char::is_control));
+        assert!(clean.chars().count() <= LOAD_ERROR_CHARS_MAX);
+        Self(clean)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachineLoad {
+    Pending(LoadToken),
+    Loaded,
+    Failed(LoadError),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WelcomeAction {
     None,
     Changed,
+    RetryLoad,
     StartScratch { on: Machine, prompt: String },
     OpenProject { on: Machine, place: Place },
     OpenRepository { on: Machine, folder: Folder },
@@ -59,11 +135,23 @@ enum ItemKind {
         name: String,
         detail: String,
     },
+    StartScratch {
+        prompt: String,
+    },
+    RetryLoad,
 }
 
 impl ItemKind {
+    fn is_project_or_repo(&self) -> bool {
+        matches!(self, ItemKind::Project { .. } | ItemKind::Repository { .. })
+    }
+
     fn is_scratch(&self) -> bool {
         matches!(self, ItemKind::Scratch { .. })
+    }
+
+    fn is_action(&self) -> bool {
+        matches!(self, ItemKind::StartScratch { .. } | ItemKind::RetryLoad)
     }
 
     fn name(&self) -> &str {
@@ -71,6 +159,8 @@ impl ItemKind {
             ItemKind::Project { name, .. }
             | ItemKind::Repository { name, .. }
             | ItemKind::Scratch { name, .. } => name,
+            ItemKind::StartScratch { .. } => "Start scratch run",
+            ItemKind::RetryLoad => "Retry loading",
         }
     }
 
@@ -79,6 +169,8 @@ impl ItemKind {
             ItemKind::Project { detail, .. }
             | ItemKind::Repository { detail, .. }
             | ItemKind::Scratch { detail, .. } => detail,
+            ItemKind::StartScratch { prompt } => prompt,
+            ItemKind::RetryLoad => "Ctrl+R",
         }
     }
 
@@ -105,6 +197,11 @@ impl ItemKind {
                 on: on.clone(),
                 dir: dir.clone(),
             },
+            ItemKind::StartScratch { prompt } => WelcomeAction::StartScratch {
+                on: Machine::Local,
+                prompt: prompt.clone(),
+            },
+            ItemKind::RetryLoad => WelcomeAction::RetryLoad,
         }
     }
 }
@@ -135,15 +232,59 @@ struct RenderedLayout {
     list: Option<RenderedList>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Prompt { selected: Option<usize> },
+    List { selected: usize },
+}
+
+impl Focus {
+    const fn is_prompt(self) -> bool {
+        matches!(self, Self::Prompt { .. })
+    }
+
+    const fn selected(self) -> Option<usize> {
+        match self {
+            Self::Prompt { selected } => selected,
+            Self::List { selected } => Some(selected),
+        }
+    }
+
+    const fn with_selected(self, index: usize) -> Self {
+        match self {
+            Self::Prompt { .. } => Self::Prompt {
+                selected: Some(index),
+            },
+            Self::List { .. } => Self::List { selected: index },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Launcher {
     prompt: Field<String>,
-    selection: Option<usize>,
+    focus: Focus,
     scroll: usize,
     repositories: Vec<(Machine, Repository)>,
     scratch: Vec<(Machine, ScratchFolder)>,
-    loaded: bool,
+    loads: BTreeMap<Machine, MachineLoad>,
+    next_load_token: NonZeroU64,
     rendered: Option<RenderedLayout>,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self {
+            prompt: Field::default(),
+            focus: Focus::Prompt { selected: None },
+            scroll: 0,
+            repositories: Vec::new(),
+            scratch: Vec::new(),
+            loads: BTreeMap::new(),
+            next_load_token: NonZeroU64::MIN,
+            rendered: None,
+        }
+    }
 }
 
 impl Launcher {
@@ -153,16 +294,131 @@ impl Launcher {
     }
 
     #[must_use]
-    pub fn needs_load(&self) -> bool {
-        !self.loaded
+    pub fn machines_needing_load(
+        &self,
+        configured_remotes: &HashSet<luned::Destination>,
+    ) -> Vec<Machine> {
+        let mut machines = Vec::new();
+        if !self.loads.contains_key(&Machine::Local) {
+            machines.push(Machine::Local);
+        }
+        let mut remotes: Vec<&luned::Destination> = configured_remotes.iter().collect();
+        remotes.sort();
+        let remote_limit = crate::hardware::MACHINES_MAX.saturating_sub(1);
+        for remote in remotes.into_iter().take(remote_limit) {
+            let machine = Machine::Remote(remote.clone());
+            if !self.loads.contains_key(&machine) {
+                machines.push(machine);
+            }
+        }
+        assert!(machines.len() <= crate::hardware::MACHINES_MAX);
+        assert!(
+            machines
+                .iter()
+                .all(|machine| !self.loads.contains_key(machine))
+        );
+        machines
     }
 
-    pub fn mark_loading(&mut self) {
-        self.loaded = true;
+    pub fn mark_loading(&mut self, on: &Machine) -> LoadToken {
+        let token = LoadToken(self.next_load_token);
+        self.next_load_token = self
+            .next_load_token
+            .checked_add(1)
+            .expect("welcome load token does not overflow u64");
+        self.loads.insert(on.clone(), MachineLoad::Pending(token));
+        assert_eq!(self.loads.get(on), Some(&MachineLoad::Pending(token)));
+        token
+    }
+
+    pub fn mark_failed(&mut self, on: &Machine, token: LoadToken, reason: &str) -> bool {
+        if self.loads.get(on) != Some(&MachineLoad::Pending(token)) {
+            return false;
+        }
+        let error = LoadError::new(reason);
+        self.loads.insert(on.clone(), MachineLoad::Failed(error));
+        assert!(matches!(self.loads.get(on), Some(MachineLoad::Failed(_))));
+        true
     }
 
     pub fn invalidate(&mut self) {
-        self.loaded = false;
+        self.loads.clear();
+        assert!(self.loads.is_empty());
+    }
+
+    pub fn invalidate_machine(&mut self, on: &Machine) {
+        self.loads.remove(on);
+        assert!(!self.loads.contains_key(on));
+    }
+
+    pub fn retry_load(&mut self) {
+        if self.has_failed() {
+            self.loads
+                .retain(|_, state| !matches!(state, MachineLoad::Failed(_)));
+        } else {
+            self.loads
+                .retain(|_, state| matches!(state, MachineLoad::Pending(_)));
+        }
+        assert!(!self.has_failed());
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn load_state(&self, on: &Machine) -> Option<&MachineLoad> {
+        self.loads.get(on)
+    }
+
+    fn has_failed(&self) -> bool {
+        self.loads
+            .values()
+            .any(|state| matches!(state, MachineLoad::Failed(_)))
+    }
+
+    fn has_query(&self) -> bool {
+        !self.prompt.as_str().trim().is_empty()
+    }
+
+    fn failed_summary(&self) -> Option<String> {
+        let failed: Vec<String> = self
+            .loads
+            .iter()
+            .filter_map(|(machine, state)| match state {
+                MachineLoad::Failed(reason) => {
+                    Some(format!("{}: {}", machine_label(machine), reason.as_str()))
+                }
+                MachineLoad::Pending(_) | MachineLoad::Loaded => None,
+            })
+            .collect();
+        if failed.is_empty() {
+            None
+        } else {
+            let summary = format!("Load failed ({})", failed.join("; "));
+            assert!(!summary.chars().any(char::is_control));
+            Some(summary)
+        }
+    }
+
+    fn pending_summary(&self, has_non_scratch: bool) -> Option<String> {
+        let pending: Vec<String> = self
+            .loads
+            .iter()
+            .filter_map(|(machine, state)| match state {
+                MachineLoad::Pending(_) => Some(machine_label(machine)),
+                MachineLoad::Loaded | MachineLoad::Failed(_) => None,
+            })
+            .collect();
+        if pending.is_empty() {
+            None
+        } else if !has_non_scratch
+            && matches!(
+                self.loads.get(&Machine::Local),
+                Some(MachineLoad::Pending(_))
+            )
+        {
+            Some("Loading projects and repositories…".to_owned())
+        } else {
+            Some(format!("Loading {}…", pending.join(", ")))
+        }
     }
 
     pub fn retain_remotes(&mut self, configured: &HashSet<luned::Destination>) {
@@ -172,20 +428,43 @@ impl Launcher {
         };
         self.repositories.retain(|(machine, _)| keep(machine));
         self.scratch.retain(|(machine, _)| keep(machine));
+        self.loads.retain(|machine, _| keep(machine));
+        assert!(self.loads.keys().all(keep));
     }
 
     pub fn apply_loaded(
         &mut self,
         on: &Machine,
-        repositories: Option<Vec<Repository>>,
-        scratch: Option<Vec<ScratchFolder>>,
-    ) {
-        if let Some(repositories) = repositories {
-            self.set_repositories(on, repositories);
+        token: LoadToken,
+        repositories: Result<Vec<Repository>, String>,
+        scratch: Result<Vec<ScratchFolder>, String>,
+    ) -> bool {
+        if self.loads.get(on) != Some(&MachineLoad::Pending(token)) {
+            return false;
         }
-        if let Some(scratch) = scratch {
-            self.set_scratch(on, scratch);
+        let mut errors: Vec<String> = Vec::new();
+        match repositories {
+            Ok(repositories) => self.set_repositories(on, repositories),
+            Err(why) => errors.push(LoadError::new(&why).into_inner()),
         }
+        match scratch {
+            Ok(scratch) => self.set_scratch(on, scratch),
+            Err(why) => {
+                let sanitized = LoadError::new(&why).into_inner();
+                if !errors.contains(&sanitized) {
+                    errors.push(sanitized);
+                }
+            }
+        }
+        if errors.is_empty() {
+            self.loads.insert(on.clone(), MachineLoad::Loaded);
+            assert_eq!(self.loads.get(on), Some(&MachineLoad::Loaded));
+        } else {
+            let combined = LoadError::new(&errors.join("; "));
+            self.loads.insert(on.clone(), MachineLoad::Failed(combined));
+            assert!(matches!(self.loads.get(on), Some(MachineLoad::Failed(_))));
+        }
+        true
     }
 
     pub fn set_repositories(&mut self, on: &Machine, repositories: Vec<Repository>) {
@@ -204,13 +483,23 @@ impl Launcher {
 
     #[must_use]
     pub fn clear_if_active(&mut self) -> bool {
-        if self.prompt.is_empty() && self.selection.is_none() && self.scroll == 0 {
+        if self.prompt.is_empty()
+            && matches!(self.focus, Focus::Prompt { selected: None })
+            && self.scroll == 0
+        {
             return false;
         }
         self.prompt = Field::default();
-        self.selection = None;
+        self.focus = Focus::Prompt { selected: None };
         self.scroll = 0;
         true
+    }
+
+    fn sync_selection_after_prompt_edit(&mut self) {
+        self.focus = Focus::Prompt {
+            selected: self.has_query().then_some(0),
+        };
+        self.scroll = 0;
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
@@ -231,8 +520,7 @@ impl Launcher {
             count += 1;
         }
         if self.prompt.insert_str(&normalized) {
-            self.selection = None;
-            self.scroll = 0;
+            self.sync_selection_after_prompt_edit();
             true
         } else {
             false
@@ -298,10 +586,19 @@ impl Launcher {
         }
 
         let query = self.prompt.as_str().trim();
-        items
+        let mut filtered: Vec<ItemKind> = items
             .into_iter()
             .filter(|item| item.matches_query(query))
-            .collect()
+            .collect();
+        if !query.is_empty() {
+            filtered.push(ItemKind::StartScratch {
+                prompt: query.to_owned(),
+            });
+        }
+        if self.has_failed() {
+            filtered.push(ItemKind::RetryLoad);
+        }
+        filtered
     }
 
     pub fn key(&mut self, key: &KeyEvent, listing: &Listing) -> WelcomeAction {
@@ -327,6 +624,7 @@ impl Launcher {
                 self.select_prev(items.len());
                 WelcomeAction::Changed
             }
+            KeyCode::Char('r') if ctrl_only => WelcomeAction::RetryLoad,
             KeyCode::PageDown if bare => self.page_down(items.len()),
             KeyCode::PageUp if bare => self.page_up(items.len()),
             KeyCode::Left if bare => self.move_prompt_cursor(Field::move_left),
@@ -336,17 +634,23 @@ impl Launcher {
             KeyCode::Char('a') if ctrl_only => self.move_prompt_cursor(Field::move_home),
             KeyCode::Char('e') if ctrl_only => self.move_prompt_cursor(Field::move_end),
             KeyCode::Enter if bare => {
-                if let Some(idx) = self.selection
+                if let Some(idx) = self.focus.selected()
                     && let Some(item) = items.get(idx)
                 {
                     let action = item.to_action();
-                    self.prompt = Field::default();
-                    self.selection = None;
-                    self.scroll = 0;
+                    if action == WelcomeAction::RetryLoad {
+                        self.focus = Focus::Prompt {
+                            selected: self.has_query().then_some(0),
+                        };
+                    } else {
+                        self.prompt = Field::default();
+                        self.focus = Focus::Prompt { selected: None };
+                        self.scroll = 0;
+                    }
                     return action;
                 }
                 let prompt = std::mem::take(&mut self.prompt).into_buffer();
-                self.selection = None;
+                self.focus = Focus::Prompt { selected: None };
                 self.scroll = 0;
                 WelcomeAction::StartScratch {
                     on: Machine::Local,
@@ -368,8 +672,7 @@ impl Launcher {
             KeyCode::Char(ch) if (bare || shift_only) && !ch.is_control() => {
                 if self.prompt.as_str().chars().count() < PROMPT_CHARS_MAX {
                     self.prompt.insert_char(ch);
-                    self.selection = None;
-                    self.scroll = 0;
+                    self.sync_selection_after_prompt_edit();
                     WelcomeAction::Changed
                 } else {
                     WelcomeAction::None
@@ -381,9 +684,15 @@ impl Launcher {
 
     fn move_prompt_cursor(&mut self, move_fn: impl FnOnce(&mut Field<String>)) -> WelcomeAction {
         let before = self.prompt.cursor();
-        let was_selected = self.selection.take().is_some();
+        let focus_before = self.focus;
+        let selected = if self.has_query() {
+            self.focus.selected()
+        } else {
+            None
+        };
+        self.focus = Focus::Prompt { selected };
         move_fn(&mut self.prompt);
-        if self.prompt.cursor() != before || was_selected {
+        if self.prompt.cursor() != before || self.focus != focus_before {
             WelcomeAction::Changed
         } else {
             WelcomeAction::None
@@ -392,8 +701,7 @@ impl Launcher {
 
     fn edit_prompt(&mut self, edit: impl FnOnce(&mut Field<String>) -> bool) -> WelcomeAction {
         if edit(&mut self.prompt) {
-            self.selection = None;
-            self.scroll = 0;
+            self.sync_selection_after_prompt_edit();
             WelcomeAction::Changed
         } else {
             WelcomeAction::None
@@ -412,13 +720,14 @@ impl Launcher {
             return WelcomeAction::None;
         }
         let step = self.page_step();
-        if let Some(idx) = self.selection {
+        if let Some(idx) = self.focus.selected() {
             let current = idx.min(len - 1);
             let next = current.saturating_add(step).min(len - 1);
-            self.selection = Some(next);
             if next == current {
+                self.focus = self.focus.with_selected(next);
                 WelcomeAction::None
             } else {
+                self.focus = Focus::List { selected: next };
                 WelcomeAction::Changed
             }
         } else {
@@ -439,13 +748,14 @@ impl Launcher {
             return WelcomeAction::None;
         }
         let step = self.page_step();
-        if let Some(idx) = self.selection {
+        if let Some(idx) = self.focus.selected() {
             let current = idx.min(len - 1);
             let next = current.saturating_sub(step);
-            self.selection = Some(next);
             if next == current {
+                self.focus = self.focus.with_selected(next);
                 WelcomeAction::None
             } else {
+                self.focus = Focus::List { selected: next };
                 WelcomeAction::Changed
             }
         } else {
@@ -463,21 +773,36 @@ impl Launcher {
 
     fn select_next(&mut self, len: usize) {
         if len == 0 {
-            self.selection = None;
+            self.focus = Focus::Prompt { selected: None };
             self.scroll = 0;
         } else {
-            self.selection = Some(match self.selection {
+            let next = match self.focus.selected() {
                 Some(idx) if idx + 1 < len => idx + 1,
                 None | Some(_) => 0,
-            });
+            };
+            self.focus = Focus::List { selected: next };
+            assert!(next < len);
         }
     }
 
     fn select_prev(&mut self, len: usize) {
-        self.selection = match self.selection {
-            None | Some(0) => None,
-            Some(idx) => Some(idx.saturating_sub(1).min(len.saturating_sub(1))),
-        };
+        if len == 0 {
+            self.focus = Focus::Prompt { selected: None };
+            self.scroll = 0;
+            return;
+        }
+        match self.focus.selected() {
+            None | Some(0) => {
+                self.focus = Focus::Prompt {
+                    selected: self.has_query().then_some(0),
+                };
+            }
+            Some(idx) => {
+                let prev = idx.saturating_sub(1).min(len - 1);
+                self.focus = Focus::List { selected: prev };
+                assert!(prev < len);
+            }
+        }
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> WelcomeAction {
@@ -498,12 +823,18 @@ impl Launcher {
             .map(|row| row.target.clone());
         match hit {
             Some(HitTarget::Prompt) => {
-                self.selection = None;
+                let selected = if self.has_query() {
+                    self.focus.selected()
+                } else {
+                    None
+                };
+                self.focus = Focus::Prompt { selected };
                 WelcomeAction::Changed
             }
+            Some(HitTarget::Action(WelcomeAction::RetryLoad)) => WelcomeAction::RetryLoad,
             Some(HitTarget::Action(action)) => {
                 self.prompt = Field::default();
-                self.selection = None;
+                self.focus = Focus::Prompt { selected: None };
                 self.scroll = 0;
                 action
             }
@@ -536,7 +867,7 @@ impl Launcher {
             return WelcomeAction::None;
         }
         self.scroll = next;
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self.focus.selected() {
             let item_count = list.item_count.get();
             let window_end = self
                 .scroll
@@ -545,9 +876,9 @@ impl Launcher {
             let min_sel = self.scroll.min(item_count - 1);
             let max_sel = window_end.saturating_sub(1);
             if sel < min_sel {
-                self.selection = Some(min_sel);
+                self.focus = self.focus.with_selected(min_sel);
             } else if sel > max_sel {
-                self.selection = Some(max_sel);
+                self.focus = self.focus.with_selected(max_sel);
             }
         }
         WelcomeAction::Changed
@@ -576,11 +907,23 @@ impl Launcher {
         let mut hit_rows = Vec::new();
 
         let items = self.items(listing);
-        if let Some(idx) = self.selection
-            && idx >= items.len()
-        {
-            self.selection = items.len().checked_sub(1);
+        match self.focus {
+            Focus::Prompt {
+                selected: Some(idx),
+            } if idx >= items.len() => {
+                self.focus = Focus::Prompt {
+                    selected: items.len().checked_sub(1),
+                };
+            }
+            Focus::List { selected: idx } if idx >= items.len() => {
+                self.focus = match items.len().checked_sub(1) {
+                    Some(last) => Focus::List { selected: last },
+                    None => Focus::Prompt { selected: None },
+                };
+            }
+            _ => {}
         }
+        assert!(self.focus.selected().is_none_or(|idx| idx < items.len()));
 
         let content_width = area.width.saturating_sub(4).min(MAX_CONTENT_WIDTH);
         let left = area.x + area.width.saturating_sub(content_width) / 2;
@@ -588,7 +931,8 @@ impl Launcher {
 
         let title_style = base_style.add_modifier(Modifier::BOLD);
         let muted_style = Style::new().fg(moonlight::MUTE).bg(moonlight::INK);
-        let prompt_state = selection_state(self.selection.is_none(), focused);
+        let error_style = moonlight::on(moonlight::RED, moonlight::INK);
+        let prompt_state = selection_state(self.focus.is_prompt(), focused);
         let prompt_border_style = match prompt_state {
             SelectionState::Focused => Style::new()
                 .fg(moonlight::ACCENT)
@@ -677,13 +1021,43 @@ impl Launcher {
             y += 2;
         }
 
-        let has_non_scratch = items.iter().any(|item| !item.is_scratch());
+        let has_query = self.has_query();
+        let has_non_scratch = items.iter().any(ItemKind::is_project_or_repo);
         let has_scratch = items.iter().any(ItemKind::is_scratch);
-        let header_rows = match (has_non_scratch, has_scratch) {
-            (false, true) => 4,
-            (true, true) => 3,
-            (true | false, false) => 1,
+        let has_action = items.iter().any(ItemKind::is_action);
+        let failed_summary = self.failed_summary();
+        let pending_summary = self.pending_summary(has_non_scratch);
+        let inline_status_in_banner = (has_non_scratch || has_query)
+            && (failed_summary.is_some() || pending_summary.is_some());
+        if inline_status_in_banner && y < max_y {
+            if let Some(ref error) = failed_summary {
+                buffer.set_stringn(left, y, error, usize::from(content_width), error_style);
+                y += 1;
+            }
+            if let Some(ref pending) = pending_summary
+                && y < max_y
+            {
+                buffer.set_stringn(left, y, pending, usize::from(content_width), muted_style);
+                y += 1;
+            }
+            if y < max_y {
+                y += 1;
+            }
+        }
+
+        let projects_header = if has_non_scratch {
+            ProjectsHeader::Items
+        } else if has_query {
+            ProjectsHeader::Empty { message_rows: 1 }
+        } else if failed_summary.is_some() || pending_summary.is_some() {
+            ProjectsHeader::Empty {
+                message_rows: usize::from(failed_summary.is_some())
+                    + usize::from(pending_summary.is_some()),
+            }
+        } else {
+            ProjectsHeader::Empty { message_rows: 1 }
         };
+        let header_rows = section_header_rows(projects_header, has_scratch, has_action);
         let remaining_rows = usize::from(max_y.saturating_sub(y));
         let available = remaining_rows.saturating_sub(header_rows);
         let item_budget = if items.len() > available.min(MAX_VISIBLE_ITEMS) {
@@ -694,7 +1068,7 @@ impl Launcher {
         let item_budget_nz =
             NonZeroUsize::new(item_budget).expect("item_budget is clamped to at least 1");
 
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self.focus.selected() {
             if sel < self.scroll {
                 self.scroll = sel;
             } else if sel >= self.scroll + item_budget {
@@ -705,39 +1079,38 @@ impl Launcher {
         self.scroll = self.scroll.min(max_scroll);
 
         let window_end = (self.scroll + item_budget).min(items.len());
+        assert!(self.scroll <= max_scroll);
+        assert!(window_end <= items.len());
         let hidden_above = self.scroll;
         let hidden_below = items.len().saturating_sub(window_end);
         let visible_indices: Vec<usize> = (self.scroll..window_end).collect();
         let project_indices: Vec<usize> = visible_indices
             .iter()
             .copied()
-            .filter(|&idx| !items[idx].is_scratch())
+            .filter(|&idx| items[idx].is_project_or_repo())
             .collect();
         let scratch_indices: Vec<usize> = visible_indices
             .iter()
             .copied()
             .filter(|&idx| items[idx].is_scratch())
             .collect();
+        let action_indices: Vec<usize> = visible_indices
+            .iter()
+            .copied()
+            .filter(|&idx| items[idx].is_action())
+            .collect();
 
         let show_projects_section = !project_indices.is_empty() || !has_non_scratch;
-        let visible_header_rows = match (show_projects_section, !scratch_indices.is_empty()) {
-            (true, true) => {
-                if has_non_scratch {
-                    3
-                } else {
-                    4
-                }
-            }
-            (true, false) => {
-                if has_non_scratch {
-                    1
-                } else {
-                    2
-                }
-            }
-            (false, true) => 1,
-            (false, false) => 0,
+        let visible_projects_header = if show_projects_section {
+            projects_header
+        } else {
+            ProjectsHeader::Hidden
         };
+        let visible_header_rows = section_header_rows(
+            visible_projects_header,
+            !scratch_indices.is_empty(),
+            !action_indices.is_empty(),
+        );
 
         if hidden_above > 0
             && remaining_rows > visible_header_rows + visible_indices.len()
@@ -748,6 +1121,14 @@ impl Launcher {
             y += 1;
         }
 
+        let row_ctx = RowDrawContext {
+            area,
+            left,
+            content_width,
+            focused,
+            focus: self.focus,
+            items: &items,
+        };
         let mut drawn_items = 0usize;
 
         if show_projects_section && y < max_y {
@@ -760,33 +1141,48 @@ impl Launcher {
             );
             y += 1;
             if has_non_scratch {
-                for &idx in &project_indices {
-                    if y >= max_y {
-                        break;
-                    }
-                    let item = &items[idx];
-                    let state = selection_state(self.selection == Some(idx), focused);
-                    draw_item_row(buffer, left, y, content_width, item, state);
-                    if state == SelectionState::Focused {
-                        cursor = crate::cursor::navigation_on_row(buffer, area, y);
-                    }
-                    hit_rows.push(HitRow {
+                draw_item_rows(
+                    &row_ctx,
+                    buffer,
+                    &project_indices,
+                    &mut y,
+                    &mut cursor,
+                    &mut hit_rows,
+                    &mut drawn_items,
+                );
+            } else if y < max_y {
+                if has_query {
+                    buffer.set_stringn(
+                        left,
                         y,
-                        x_start: left,
-                        x_end: left.saturating_add(content_width),
-                        target: HitTarget::Action(item.to_action()),
-                    });
-                    drawn_items += 1;
+                        "  No matching projects or repositories.",
+                        usize::from(content_width),
+                        muted_style,
+                    );
+                    y += 1;
+                } else if failed_summary.is_some() || pending_summary.is_some() {
+                    if let Some(ref error) = failed_summary {
+                        let line = format!("  {error}");
+                        buffer.set_stringn(left, y, &line, usize::from(content_width), error_style);
+                        y += 1;
+                    }
+                    if let Some(ref pending) = pending_summary
+                        && y < max_y
+                    {
+                        let line = format!("  {pending}");
+                        buffer.set_stringn(left, y, &line, usize::from(content_width), muted_style);
+                        y += 1;
+                    }
+                } else {
+                    buffer.set_stringn(
+                        left,
+                        y,
+                        "  No projects yet — press Enter above to start a scratch run.",
+                        usize::from(content_width),
+                        muted_style,
+                    );
                     y += 1;
                 }
-            } else if y < max_y {
-                let empty_msg = if self.prompt.is_empty() {
-                    "  No projects yet — press Enter above to start a scratch run."
-                } else {
-                    "  No matching projects or repositories."
-                };
-                buffer.set_stringn(left, y, empty_msg, usize::from(content_width), muted_style);
-                y += 1;
             }
         }
 
@@ -803,27 +1199,33 @@ impl Launcher {
                     section_style,
                 );
                 y += 1;
-                for idx in scratch_indices {
-                    if y >= max_y {
-                        break;
-                    }
-                    let item = &items[idx];
-                    let state = selection_state(self.selection == Some(idx), focused);
-                    draw_item_row(buffer, left, y, content_width, item, state);
-                    if state == SelectionState::Focused {
-                        cursor = crate::cursor::navigation_on_row(buffer, area, y);
-                    }
-                    hit_rows.push(HitRow {
-                        y,
-                        x_start: left,
-                        x_end: left.saturating_add(content_width),
-                        target: HitTarget::Action(item.to_action()),
-                    });
-                    drawn_items += 1;
-                    y += 1;
-                }
+                draw_item_rows(
+                    &row_ctx,
+                    buffer,
+                    &scratch_indices,
+                    &mut y,
+                    &mut cursor,
+                    &mut hit_rows,
+                    &mut drawn_items,
+                );
             }
         }
+
+        if !action_indices.is_empty() && y < max_y {
+            if (show_projects_section || !scratch_indices.is_empty()) && y + 1 < max_y {
+                y += 1;
+            }
+            draw_item_rows(
+                &row_ctx,
+                buffer,
+                &action_indices,
+                &mut y,
+                &mut cursor,
+                &mut hit_rows,
+                &mut drawn_items,
+            );
+        }
+        assert!(drawn_items <= visible_indices.len());
 
         if hidden_below > 0 && y < max_y {
             let cue = format!("  ↓ {hidden_below} more");
@@ -844,6 +1246,74 @@ impl Launcher {
     }
 }
 
+struct RowDrawContext<'a> {
+    area: Rect,
+    left: u16,
+    content_width: u16,
+    focused: bool,
+    focus: Focus,
+    items: &'a [ItemKind],
+}
+
+#[derive(Clone, Copy)]
+enum ProjectsHeader {
+    Hidden,
+    Items,
+    Empty { message_rows: usize },
+}
+
+fn section_header_rows(projects: ProjectsHeader, has_scratch: bool, has_action: bool) -> usize {
+    let show_projects = !matches!(projects, ProjectsHeader::Hidden);
+    let projects_rows = match projects {
+        ProjectsHeader::Hidden => 0,
+        ProjectsHeader::Items => 1,
+        ProjectsHeader::Empty { message_rows } => {
+            assert!(message_rows > 0);
+            1 + message_rows
+        }
+    };
+    let scratch_rows = if !has_scratch {
+        0
+    } else if show_projects {
+        2
+    } else {
+        1
+    };
+    let action_separator = usize::from(has_action && (show_projects || has_scratch));
+    projects_rows + scratch_rows + action_separator
+}
+
+fn draw_item_rows(
+    ctx: &RowDrawContext<'_>,
+    buffer: &mut Buffer,
+    indices: &[usize],
+    y: &mut u16,
+    cursor: &mut Option<CursorPlacement>,
+    hit_rows: &mut Vec<HitRow>,
+    drawn_items: &mut usize,
+) {
+    let max_y = ctx.area.bottom();
+    for &idx in indices {
+        if *y >= max_y {
+            break;
+        }
+        assert!(idx < ctx.items.len());
+        let item = &ctx.items[idx];
+        let state = selection_state(ctx.focus.selected() == Some(idx), ctx.focused);
+        draw_item_row(buffer, ctx.left, *y, ctx.content_width, item, state);
+        if ctx.focused && matches!(ctx.focus, Focus::List { selected } if selected == idx) {
+            *cursor = crate::cursor::navigation_on_row(buffer, ctx.area, *y);
+        }
+        hit_rows.push(HitRow {
+            y: *y,
+            x_start: ctx.left,
+            x_end: ctx.left.saturating_add(ctx.content_width),
+            target: HitTarget::Action(item.to_action()),
+        });
+        *drawn_items += 1;
+        *y += 1;
+    }
+}
 const fn selection_state(selected: bool, focused: bool) -> SelectionState {
     match (selected, focused) {
         (true, true) => SelectionState::Focused,
@@ -924,6 +1394,13 @@ fn machine_detail(on: &Machine, path: &str) -> String {
     }
 }
 
+fn machine_label(on: &Machine) -> String {
+    match on {
+        Machine::Local => "local".to_owned(),
+        Machine::Remote(destination) => destination.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::style::Color;
@@ -998,6 +1475,15 @@ mod tests {
                 WelcomeAction::Changed
             );
         }
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::OpenScratch {
+                on: Machine::Local,
+                dir: dir.clone(),
+            }
+        );
+        assert_eq!(launcher.prompt(), "");
+
         assert_eq!(
             launcher.key(&key_code(KeyCode::Down), &listing),
             WelcomeAction::Changed
@@ -1081,16 +1567,24 @@ mod tests {
     fn apply_loaded_preserves_existing_items_when_rpc_fails() {
         let mut launcher = Launcher::new();
         let dir = Dir::parse("/tmp/lune/.scratch/2026-12-26-kept").unwrap();
-        launcher.apply_loaded(
+        let first = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
             &Machine::Local,
-            None,
-            Some(vec![ScratchFolder {
+            first,
+            Err("repositories unavailable".to_owned()),
+            Ok(vec![ScratchFolder {
                 path: dir.clone(),
                 name: "kept".to_owned(),
                 modified_at: None,
             }]),
-        );
-        launcher.apply_loaded(&Machine::Local, None, None);
+        ));
+        let second = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            second,
+            Err("daemon offline".to_owned()),
+            Err("daemon offline".to_owned()),
+        ));
         let listing = empty_listing();
         assert_eq!(
             launcher.key(&key_code(KeyCode::Down), &listing),
@@ -1315,7 +1809,7 @@ mod tests {
 
         let cursor = launcher.draw(&mut buffer, area, &listing, true);
         assert!(cursor.is_some());
-        assert_eq!(launcher.selection, None);
+        assert_eq!(launcher.focus.selected(), None);
         assert_eq!(launcher.scroll, 0);
 
         assert_eq!(
@@ -1326,7 +1820,7 @@ mod tests {
             launcher.mouse(mouse_event(MouseEventKind::ScrollDown, 10, 10)),
             WelcomeAction::Changed
         );
-        assert_eq!(launcher.selection, None);
+        assert_eq!(launcher.focus.selected(), None);
         assert_eq!(launcher.scroll, WHEEL_ROWS);
 
         let cursor_scrolled = launcher.draw(&mut buffer, area, &listing, true);
@@ -1384,7 +1878,7 @@ mod tests {
             launcher.key(&key_code(KeyCode::PageDown), &listing),
             WelcomeAction::Changed
         );
-        assert_eq!(launcher.selection, None);
+        assert_eq!(launcher.focus.selected(), None);
         assert_eq!(launcher.scroll, budget);
 
         for _ in 0..20 {
@@ -1405,7 +1899,7 @@ mod tests {
             launcher.key(&key_code(KeyCode::Down), &listing),
             WelcomeAction::Changed
         );
-        assert_eq!(launcher.selection, Some(0));
+        assert_eq!(launcher.focus.selected(), Some(0));
         assert_eq!(
             launcher.key(&key_code(KeyCode::PageUp), &listing),
             WelcomeAction::None
@@ -1414,12 +1908,12 @@ mod tests {
             launcher.key(&key_code(KeyCode::PageDown), &listing),
             WelcomeAction::Changed
         );
-        assert_eq!(launcher.selection, Some(budget));
+        assert_eq!(launcher.focus.selected(), Some(budget));
 
         for _ in 0..20 {
             let _ = launcher.key(&key_code(KeyCode::PageDown), &listing);
         }
-        assert_eq!(launcher.selection, Some(24));
+        assert_eq!(launcher.focus.selected(), Some(24));
         assert_eq!(
             launcher.key(&key_code(KeyCode::PageDown), &listing),
             WelcomeAction::None
@@ -1550,19 +2044,24 @@ mod tests {
         );
         assert_eq!(launcher.scroll, 10 - budget - budget);
 
-        launcher.selection = Some(24);
+        launcher.focus = Focus::List { selected: 24 };
         assert_eq!(
             launcher.key(&key_code(KeyCode::PageDown), &listing),
             WelcomeAction::None
         );
-        assert_eq!(launcher.selection, Some(9));
+        assert_eq!(launcher.focus, Focus::List { selected: 9 });
 
-        launcher.selection = Some(24);
+        launcher.focus = Focus::List { selected: 24 };
         assert_eq!(
             launcher.key(&key_code(KeyCode::PageUp), &listing),
             WelcomeAction::Changed
         );
-        assert_eq!(launcher.selection, Some(9 - budget));
+        assert_eq!(
+            launcher.focus,
+            Focus::List {
+                selected: 9 - budget
+            }
+        );
     }
 
     #[test]
@@ -1772,5 +2271,446 @@ mod tests {
                 .modifier
                 .contains(Modifier::REVERSED)
         );
+    }
+
+    #[test]
+    fn loading_state_suppresses_empty_projects_message_until_loaded() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 16);
+        let mut buffer = Buffer::empty(area);
+
+        let token = launcher.mark_loading(&Machine::Local);
+        assert_eq!(
+            launcher.load_state(&Machine::Local),
+            Some(&MachineLoad::Pending(token))
+        );
+        assert_eq!(
+            launcher.machines_needing_load(&HashSet::new()),
+            Vec::<Machine>::new()
+        );
+
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let loading_text = buffer_text(&buffer);
+        assert!(
+            loading_text.contains("Loading projects and repositories…"),
+            "{loading_text}"
+        );
+        assert!(!loading_text.contains("No projects yet"), "{loading_text}");
+        moonlight::assert_buffer_contrast(&buffer, "welcome loading focused");
+
+        assert!(launcher.apply_loaded(&Machine::Local, token, Ok(Vec::new()), Ok(Vec::new())));
+        assert_eq!(
+            launcher.load_state(&Machine::Local),
+            Some(&MachineLoad::Loaded)
+        );
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let empty_text = buffer_text(&buffer);
+        assert!(empty_text.contains("No projects yet"), "{empty_text}");
+    }
+
+    #[test]
+    fn failed_load_shows_error_and_retry_via_keyboard_and_mouse() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let area = Rect::new(0, 0, 80, 16);
+        let mut buffer = Buffer::empty(area);
+
+        let first = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            first,
+            Err("connection refused".to_owned()),
+            Err("connection refused".to_owned()),
+        ));
+        assert_eq!(
+            launcher.load_state(&Machine::Local),
+            Some(&MachineLoad::Failed(LoadError::new("connection refused")))
+        );
+        assert_eq!(
+            launcher.machines_needing_load(&HashSet::new()),
+            Vec::<Machine>::new()
+        );
+
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let failed_text = buffer_text(&buffer);
+        assert!(
+            failed_text.contains("Load failed (local: connection refused)"),
+            "{failed_text}"
+        );
+        assert!(failed_text.contains("Retry loading"), "{failed_text}");
+        assert!(!failed_text.contains("No projects yet"), "{failed_text}");
+        moonlight::assert_buffer_contrast(&buffer, "welcome failed focused");
+
+        assert_eq!(
+            launcher.key(&key_ctrl('r'), &listing),
+            WelcomeAction::RetryLoad
+        );
+
+        let retry_row = failed_text
+            .lines()
+            .position(|line| line.contains("Retry loading"))
+            .expect("retry row is rendered");
+        assert_eq!(
+            launcher.mouse(mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                10,
+                u16::try_from(retry_row).unwrap(),
+            )),
+            WelcomeAction::RetryLoad
+        );
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Down), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::RetryLoad
+        );
+        assert_eq!(launcher.focus, Focus::Prompt { selected: None });
+
+        launcher.retry_load();
+        assert_eq!(
+            launcher.machines_needing_load(&HashSet::new()),
+            vec![Machine::Local]
+        );
+        let second = launcher.mark_loading(&Machine::Local);
+        let repo = Repository::at(Dir::parse("/tmp/projects/lune").unwrap()).unwrap();
+        assert!(launcher.apply_loaded(&Machine::Local, second, Ok(vec![repo]), Ok(Vec::new())));
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let recovered_text = buffer_text(&buffer);
+        assert!(recovered_text.contains("lune"), "{recovered_text}");
+        assert!(!recovered_text.contains("Load failed"), "{recovered_text}");
+        assert!(
+            !recovered_text.contains("Retry loading"),
+            "{recovered_text}"
+        );
+    }
+
+    #[test]
+    fn partial_remote_failure_keeps_local_items_interactive_and_retain_remotes_clears_error() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let remote: luned::Destination = "dev@box".parse().unwrap();
+        let remote_machine = Machine::Remote(remote.clone());
+        let repo_dir = Dir::parse("/tmp/projects/alpha").unwrap();
+        let repo = Repository::at(repo_dir.clone()).unwrap();
+
+        let local_token = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            local_token,
+            Ok(vec![repo]),
+            Ok(Vec::new())
+        ));
+        let remote_token = launcher.mark_loading(&remote_machine);
+        assert!(launcher.mark_failed(&remote_machine, remote_token, "ssh timeout"));
+
+        let area = Rect::new(0, 0, 80, 18);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("alpha"), "{text}");
+        assert!(
+            text.contains("Load failed (dev@box: ssh timeout)"),
+            "{text}"
+        );
+        assert!(text.contains("Retry loading"), "{text}");
+        moonlight::assert_buffer_contrast(&buffer, "welcome partial remote failure");
+
+        for ch in "al".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::OpenRepository {
+                on: Machine::Local,
+                folder: Folder::from(&repo_dir),
+            }
+        );
+
+        launcher.retain_remotes(&HashSet::new());
+        assert_eq!(launcher.load_state(&remote_machine), None);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let cleared_text = buffer_text(&buffer);
+        assert!(!cleared_text.contains("Load failed"), "{cleared_text}");
+        assert!(!cleared_text.contains("Retry loading"), "{cleared_text}");
+    }
+
+    #[test]
+    fn typing_pasting_and_editing_auto_select_top_match_and_append_start_scratch_row() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let alpha_dir = Dir::parse("/tmp/projects/alpha").unwrap();
+        let beta_dir = Dir::parse("/tmp/projects/beta").unwrap();
+        let token = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            token,
+            Ok(vec![
+                Repository::at(alpha_dir.clone()).unwrap(),
+                Repository::at(beta_dir.clone()).unwrap(),
+            ]),
+            Ok(Vec::new()),
+        ));
+
+        for ch in "al".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        let area = Rect::new(0, 0, 80, 18);
+        let mut buffer = Buffer::empty(area);
+        let cursor = launcher.draw(&mut buffer, area, &listing, true);
+        assert_eq!(
+            cursor.map(|placed| placed.role),
+            Some(CursorRole::TextInput)
+        );
+        let text = buffer_text(&buffer);
+        assert!(text.contains("▸ alpha"), "{text}");
+        assert!(text.contains("Start scratch run"), "{text}");
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::OpenRepository {
+                on: Machine::Local,
+                folder: Folder::from(&alpha_dir),
+            }
+        );
+
+        for ch in "al".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Down), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::StartScratch {
+                on: Machine::Local,
+                prompt: "al".to_owned(),
+            }
+        );
+
+        assert!(launcher.paste("beta"));
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::OpenRepository {
+                on: Machine::Local,
+                folder: Folder::from(&beta_dir),
+            }
+        );
+
+        assert!(launcher.paste("betax"));
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let no_match_text = buffer_text(&buffer);
+        assert!(
+            no_match_text.contains("▸ Start scratch run"),
+            "{no_match_text}"
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Backspace), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Enter), &listing),
+            WelcomeAction::OpenRepository {
+                on: Machine::Local,
+                folder: Folder::from(&beta_dir),
+            }
+        );
+    }
+
+    #[test]
+    fn stale_load_token_cannot_overwrite_invalidated_or_newer_load() {
+        let mut launcher = Launcher::new();
+        let alpha_dir = Dir::parse("/tmp/projects/alpha").unwrap();
+        let stale_dir = Dir::parse("/tmp/projects/stale").unwrap();
+
+        let first = launcher.mark_loading(&Machine::Local);
+        launcher.invalidate();
+        assert!(!launcher.apply_loaded(
+            &Machine::Local,
+            first,
+            Ok(vec![Repository::at(stale_dir.clone()).unwrap()]),
+            Ok(Vec::new()),
+        ));
+        assert_eq!(launcher.load_state(&Machine::Local), None);
+
+        let second = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            second,
+            Ok(vec![Repository::at(alpha_dir.clone()).unwrap()]),
+            Ok(Vec::new()),
+        ));
+        assert!(!launcher.apply_loaded(
+            &Machine::Local,
+            first,
+            Err("stale timeout".to_owned()),
+            Err("stale timeout".to_owned()),
+        ));
+        assert!(!launcher.mark_failed(&Machine::Local, first, "stale failure"));
+        assert_eq!(
+            launcher.load_state(&Machine::Local),
+            Some(&MachineLoad::Loaded)
+        );
+        assert_eq!(launcher.repositories.len(), 1);
+        assert_eq!(launcher.repositories[0].1.path(), &alpha_dir);
+    }
+
+    #[test]
+    fn load_error_sanitizes_control_characters_blanks_and_bounds_length() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let token = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            token,
+            Err("  ssh\x1b[31m\r\nfailed\tbadly  ".to_owned()),
+            Err("ssh [31m failed badly".to_owned()),
+        ));
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        for pos in area.positions() {
+            assert!(
+                !buffer[pos].symbol().chars().any(char::is_control),
+                "control char leaked at {pos:?}"
+            );
+        }
+        assert_eq!(
+            launcher.load_state(&Machine::Local),
+            Some(&MachineLoad::Failed(LoadError::new(
+                "ssh [31m failed badly"
+            )))
+        );
+
+        let blank = LoadError::new("  \r\n\t\x1b  ");
+        assert_eq!(blank.as_str(), UNKNOWN_LOAD_ERROR);
+
+        let long = LoadError::new(&"x".repeat(LOAD_ERROR_SCAN_CHARS_MAX + 50));
+        assert_eq!(long.as_str().chars().count(), LOAD_ERROR_CHARS_MAX);
+    }
+
+    #[test]
+    fn remote_only_pending_names_remote_instead_of_generic_local_loading() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let remote: luned::Destination = "dev@box".parse().unwrap();
+        let remote_machine = Machine::Remote(remote);
+
+        let local_token = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            local_token,
+            Ok(Vec::new()),
+            Ok(Vec::new())
+        ));
+        let _remote_token = launcher.mark_loading(&remote_machine);
+
+        let area = Rect::new(0, 0, 80, 16);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Loading dev@box…"), "{text}");
+        assert!(
+            !text.contains("Loading projects and repositories…"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn select_prev_on_empty_list_and_whitespace_only_prompt_stay_consistent() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        launcher.focus = Focus::List { selected: 3 };
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Up), &listing),
+            WelcomeAction::Changed
+        );
+        assert_eq!(launcher.focus, Focus::Prompt { selected: None });
+
+        let local_token = launcher.mark_loading(&Machine::Local);
+        assert!(launcher.apply_loaded(
+            &Machine::Local,
+            local_token,
+            Ok(Vec::new()),
+            Ok(Vec::new())
+        ));
+        assert_eq!(
+            launcher.key(&key_char(' '), &listing),
+            WelcomeAction::Changed
+        );
+        let area = Rect::new(0, 0, 80, 16);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("No projects yet"), "{text}");
+        assert!(
+            !text.contains("No matching projects or repositories"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn short_pane_with_actions_and_dual_status_counts_header_rows_without_overflow() {
+        let mut launcher = Launcher::new();
+        let listing = empty_listing();
+        let remote: luned::Destination = "dev@box".parse().unwrap();
+        let remote_machine = Machine::Remote(remote);
+
+        let _local_pending = launcher.mark_loading(&Machine::Local);
+        let remote_token = launcher.mark_loading(&remote_machine);
+        assert!(launcher.mark_failed(&remote_machine, remote_token, "ssh timeout"));
+        for ch in "missing".chars() {
+            assert_eq!(
+                launcher.key(&key_char(ch), &listing),
+                WelcomeAction::Changed
+            );
+        }
+
+        let tight_area = Rect::new(0, 0, 80, 13);
+        let mut tight_buffer = Buffer::empty(tight_area);
+        let _ = launcher.draw(&mut tight_buffer, tight_area, &listing, true);
+        assert_eq!(launcher.page_step(), 1);
+        let tight_text = buffer_text(&tight_buffer);
+        assert!(tight_text.contains("Start scratch run"), "{tight_text}");
+        assert!(!tight_text.contains("Retry loading"), "{tight_text}");
+
+        assert_eq!(
+            launcher.key(&key_code(KeyCode::Down), &listing),
+            WelcomeAction::Changed
+        );
+        let _ = launcher.draw(&mut tight_buffer, tight_area, &listing, true);
+        let scrolled_text = buffer_text(&tight_buffer);
+        assert!(scrolled_text.contains("Retry loading"), "{scrolled_text}");
+
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+        let _ = launcher.draw(&mut buffer, area, &listing, true);
+        assert_eq!(launcher.page_step(), 2);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Start scratch run"), "{text}");
+        assert!(text.contains("Retry loading"), "{text}");
+    }
+
+    #[test]
+    fn machines_needing_load_bounds_to_hardware_machines_max() {
+        let launcher = Launcher::new();
+        let configured: HashSet<luned::Destination> = (0..(crate::hardware::MACHINES_MAX + 10))
+            .map(|i| format!("dev@host-{i:03}").parse().unwrap())
+            .collect();
+        let needed = launcher.machines_needing_load(&configured);
+        assert_eq!(needed.len(), crate::hardware::MACHINES_MAX);
+        assert_eq!(needed[0], Machine::Local);
     }
 }
