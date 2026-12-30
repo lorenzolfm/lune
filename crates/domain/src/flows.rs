@@ -30214,4 +30214,213 @@ mod tests {
         assert_eq!(handoff.from(), FlowHarness::Antigravity);
         assert_eq!(handoff.session_id().map(SessionId::as_str), Some("agy-1"));
     }
+
+    #[test]
+    fn batch_waiting_pr_waits_for_head_and_ci_settle_and_pauses_on_blocked_or_unstable() {
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
+        };
+        let snap =
+            |id: u64, head: GitOid, state: PrState, merge_state: MergeStateStatus, passed: u32| {
+                PrSnapshot {
+                    location: location("feature"),
+                    url: pr_url(id),
+                    title: None,
+                    state,
+                    head_oid: head,
+                    base_name: "main".to_owned(),
+                    mergeable: Mergeable::Mergeable,
+                    merge_state,
+                    checks: Some(Checks {
+                        pending: 0,
+                        failed: 0,
+                        passed,
+                    }),
+                }
+            };
+        let waiting_batch = || {
+            let mut registry = FlowRegistry::default();
+            landing_in(&mut registry, 99, FlowMode::Unattended, 'f');
+            polled(
+                &mut registry,
+                99,
+                snap(99, oid('f'), PrState::Open, MergeStateStatus::Behind, 3),
+                1010,
+            );
+            landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+            polled(
+                &mut registry,
+                1,
+                snap(1, oid('a'), PrState::Open, MergeStateStatus::Behind, 3),
+                1015,
+            );
+            landing_in(&mut registry, 2, FlowMode::Unattended, 'b');
+            polled(
+                &mut registry,
+                2,
+                snap(2, oid('b'), PrState::Open, MergeStateStatus::Behind, 3),
+                1020,
+            );
+            registry.control(wt(99), FlowControl::Abort, 1025).unwrap();
+            let stack_effects = polled(
+                &mut registry,
+                1,
+                snap(1, oid('a'), PrState::Open, MergeStateStatus::Behind, 3),
+                1030,
+            );
+            assert!(
+                matches!(
+                    stack_effects.as_slice(),
+                    [FlowEffect::StackBatch { worktree, riders, .. }]
+                        if *worktree == wt(1)
+                            && riders.len() == 1
+                            && riders[0].worktree == wt(2)
+                ),
+                "{stack_effects:?}"
+            );
+            let stacked_effects = registry.handle(
+                wt(1),
+                FlowEvent::BatchStacked {
+                    outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
+                        stack_head: oid('e'),
+                        included: vec![stacked(2, pr_url(2))],
+                        excluded: Vec::new(),
+                    },
+                    now_secs: 1040,
+                },
+                1040,
+            );
+            assert_eq!(
+                stacked_effects,
+                vec![FlowEffect::PollPr { worktree: wt(1) }]
+            );
+            registry
+        };
+
+        let mut registry = waiting_batch();
+        assert_eq!(
+            polled(
+                &mut registry,
+                1,
+                snap(1, oid('a'), PrState::Open, MergeStateStatus::Clean, 0),
+                1045,
+            ),
+            vec![]
+        );
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+        assert!(registry.validate().is_ok());
+
+        assert_eq!(
+            polled(
+                &mut registry,
+                1,
+                snap(1, oid('e'), PrState::Open, MergeStateStatus::Clean, 0),
+                1040 + CI_SETTLE_SECS_DEFAULT - 1,
+            ),
+            vec![]
+        );
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+        assert!(registry.validate().is_ok());
+
+        let merge_effects = polled(
+            &mut registry,
+            1,
+            snap(1, oid('e'), PrState::Open, MergeStateStatus::Clean, 0),
+            1040 + CI_SETTLE_SECS_DEFAULT,
+        );
+        assert!(
+            matches!(
+                merge_effects.as_slice(),
+                [FlowEffect::MergeBatch {
+                    worktree,
+                    expected_head,
+                    riders,
+                    ..
+                }] if *worktree == wt(1)
+                    && *expected_head == oid('e')
+                    && riders.len() == 1
+                    && riders[0].worktree == wt(2)
+            ),
+            "{merge_effects:?}"
+        );
+        assert!(registry.validate().is_ok());
+
+        for (state, merge_state, expected_reason) in [
+            (
+                PrState::Draft,
+                MergeStateStatus::Clean,
+                PauseReason::PullRequestDraft,
+            ),
+            (
+                PrState::Open,
+                MergeStateStatus::Blocked(Blocker::ReviewRequired),
+                PauseReason::PullRequestBlocked,
+            ),
+            (
+                PrState::Open,
+                MergeStateStatus::Unstable,
+                PauseReason::PullRequestUnstable,
+            ),
+        ] {
+            let mut gated = waiting_batch();
+            polled(
+                &mut gated,
+                1,
+                snap(1, oid('e'), state, merge_state, 3),
+                1040 + CI_SETTLE_SECS_DEFAULT,
+            );
+            assert!(matches!(
+                gated.get(wt(1)).unwrap().phase(),
+                FlowPhase::Paused(paused) if paused.reason() == expected_reason
+            ));
+            assert!(matches!(
+                gated.get(wt(2)).unwrap().phase(),
+                FlowPhase::Landing(LandState::WaitingPr {
+                    turn: WaitTurn::InLine(_),
+                    ..
+                })
+            ));
+            assert!(gated.validate().is_ok());
+        }
+
+        let mut timed_out = waiting_batch();
+        assert_eq!(
+            polled(
+                &mut timed_out,
+                1,
+                snap(1, oid('a'), PrState::Open, MergeStateStatus::Clean, 3),
+                1040 + PR_INDEX_SECS_MAX - 1,
+            ),
+            vec![]
+        );
+        assert!(matches!(
+            timed_out.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+        polled(
+            &mut timed_out,
+            1,
+            snap(1, oid('a'), PrState::Open, MergeStateStatus::Clean, 3),
+            1040 + PR_INDEX_SECS_MAX,
+        );
+        assert!(matches!(
+            timed_out.get(wt(1)).unwrap().phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::PullRequestHeadMismatch
+        ));
+        assert!(matches!(
+            timed_out.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPr {
+                turn: WaitTurn::InLine(_),
+                ..
+            })
+        ));
+        assert!(timed_out.validate().is_ok());
+    }
 }
