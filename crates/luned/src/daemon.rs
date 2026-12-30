@@ -3915,9 +3915,13 @@ impl Daemon for Host {
         request: Request<api::ShowAutomationRunRequest>,
     ) -> Result<Response<api::ShowAutomationRunResponse>, Status> {
         let api::ShowAutomationRunRequest { on, run_id } = request.into_inner();
+        let run_id = crate::automations::RunId::parse(&run_id).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
-                .show_automation_run(api::ShowAutomationRunRequest { on: None, run_id })
+                .show_automation_run(api::ShowAutomationRunRequest {
+                    on: None,
+                    run_id: run_id.as_str().to_owned(),
+                })
                 .await;
         }
         self.ask_automations(move |answer| crate::automations::Command::ShowRun { run_id, answer })
@@ -7499,7 +7503,7 @@ mod tests {
         let reply_run = expected_run.clone();
         let responder = std::thread::spawn(move || match rx.recv().unwrap() {
             crate::automations::Command::ShowRun { run_id, answer } => {
-                assert_eq!(run_id, "run-old-42");
+                assert_eq!(run_id.as_str(), "run-old-42");
                 let _ = answer.send(Ok(api::ShowAutomationRunResponse {
                     run: Some(reply_run),
                 }));
@@ -7509,12 +7513,22 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let blank = runtime
+            .block_on(super::Daemon::show_automation_run(
+                &host,
+                Request::new(api::ShowAutomationRunRequest {
+                    on: None,
+                    run_id: "   ".to_owned(),
+                }),
+            ))
+            .unwrap_err();
+        assert_eq!(blank.code(), Code::InvalidArgument);
         let response = runtime
             .block_on(super::Daemon::show_automation_run(
                 &host,
                 Request::new(api::ShowAutomationRunRequest {
                     on: None,
-                    run_id: "run-old-42".to_owned(),
+                    run_id: "  run-old-42  ".to_owned(),
                 }),
             ))
             .unwrap()

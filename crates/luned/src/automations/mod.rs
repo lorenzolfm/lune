@@ -60,6 +60,27 @@ impl<T> FieldPatch<T> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(String);
+
+impl RunId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("automation run_id is blank".to_owned());
+        }
+        let id = Self(trimmed.to_owned());
+        assert_ne!(id.0, "");
+        assert_eq!(id.0.trim(), id.0);
+        Ok(id)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutomationError {
     Invalid(String),
@@ -135,7 +156,7 @@ pub enum Command {
         answer: oneshot::Sender<Result<api::ListAutomationRunsResponse, AutomationError>>,
     },
     ShowRun {
-        run_id: String,
+        run_id: RunId,
         answer: oneshot::Sender<Result<api::ShowAutomationRunResponse, AutomationError>>,
     },
     RunFinished {
@@ -275,7 +296,7 @@ impl Actor {
                 let _ = answer.send(self.list_runs(target.as_deref(), limit));
             }
             Command::ShowRun { run_id, answer } => {
-                let _ = answer.send(self.show_run(&run_id));
+                let _ = answer.send(Ok(self.show_run(&run_id)));
             }
             Command::RunFinished { outcome } => {
                 self.finish_run(*outcome);
@@ -668,32 +689,38 @@ impl Actor {
         })
     }
 
-    fn show_run(&self, run_id: &str) -> Result<api::ShowAutomationRunResponse, AutomationError> {
-        let trimmed = run_id.trim();
-        if trimmed.is_empty() {
-            return Err(AutomationError::Invalid(
-                "automation run_id is blank".to_owned(),
-            ));
-        }
+    fn show_run(&self, run_id: &RunId) -> api::ShowAutomationRunResponse {
+        assert!(self.in_flight.len() <= JOBS_MAX);
+        assert!(self.store.all_runs().len() <= JOBS_MAX);
+        let target = run_id.as_str();
         for (job_id, run) in &self.in_flight {
-            if run.id == trimmed
-                && let Some(job) = self.store.jobs().get(job_id)
-            {
-                return Ok(api::ShowAutomationRunResponse {
-                    run: Some(run.to_api(&job.timezone)),
-                });
+            assert_eq!(run.job_id, *job_id);
+            if run.id == target {
+                let job = self
+                    .store
+                    .jobs()
+                    .get(job_id)
+                    .expect("in-flight run belongs to an existing automation");
+                let found = run.to_api(&job.timezone);
+                assert_eq!(found.id, target);
+                return api::ShowAutomationRunResponse { run: Some(found) };
             }
         }
         for (job_id, runs) in self.store.all_runs() {
-            if let Some(run) = runs.iter().find(|run| run.id == trimmed)
-                && let Some(job) = self.store.jobs().get(job_id)
-            {
-                return Ok(api::ShowAutomationRunResponse {
-                    run: Some(run.to_api(&job.timezone)),
-                });
+            assert!(runs.len() <= RUNS_PER_JOB_MAX);
+            if let Some(run) = runs.iter().find(|run| run.id == target) {
+                assert_eq!(run.job_id, *job_id);
+                let job = self
+                    .store
+                    .jobs()
+                    .get(job_id)
+                    .expect("stored run belongs to an existing automation");
+                let found = run.to_api(&job.timezone);
+                assert_eq!(found.id, target);
+                return api::ShowAutomationRunResponse { run: Some(found) };
             }
         }
-        Ok(api::ShowAutomationRunResponse { run: None })
+        api::ShowAutomationRunResponse { run: None }
     }
 
     fn runs_of<'a>(
@@ -1978,7 +2005,10 @@ mod tests {
         assert_eq!(global.len(), RUNS_PER_JOB_MAX);
         assert!(!global.iter().any(|run| run.id == oldest_id));
 
-        let found_in_flight = actor.show_run(&in_flight_id).unwrap().run.unwrap();
+        let found_in_flight = actor
+            .show_run(&RunId::parse(&format!("  {in_flight_id}  ")).unwrap())
+            .run
+            .unwrap();
         assert_eq!(found_in_flight.id, in_flight_id);
         assert_eq!(
             found_in_flight.status,
@@ -1989,25 +2019,25 @@ mod tests {
             Some("America/New_York")
         );
 
-        let found_newest = actor.show_run(&newest_id).unwrap().run.unwrap();
+        let found_newest = actor
+            .show_run(&RunId::parse(&newest_id).unwrap())
+            .run
+            .unwrap();
         assert_eq!(found_newest.id, newest_id);
         assert_eq!(found_newest.timezone.as_deref(), Some("Asia/Tokyo"));
 
-        let found_oldest = actor.show_run(&oldest_id).unwrap().run.unwrap();
+        let found_oldest = actor
+            .show_run(&RunId::parse(&oldest_id).unwrap())
+            .run
+            .unwrap();
         assert_eq!(found_oldest.id, oldest_id);
         assert_eq!(found_oldest.timezone.as_deref(), Some("America/New_York"));
         assert_eq!(found_oldest.summary.as_deref(), Some("summary 0-0"));
 
-        let missing = actor.show_run("run-does-not-exist").unwrap();
+        let missing = actor.show_run(&RunId::parse("run-does-not-exist").unwrap());
         assert_eq!(missing.run, None);
 
-        assert!(matches!(
-            actor.show_run(""),
-            Err(AutomationError::Invalid(_))
-        ));
-        assert!(matches!(
-            actor.show_run("   "),
-            Err(AutomationError::Invalid(_))
-        ));
+        assert!(RunId::parse("").is_err());
+        assert!(RunId::parse("   ").is_err());
     }
 }
