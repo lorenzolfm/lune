@@ -9,7 +9,9 @@ struct WorkView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
     @State private var request = WorkRequest.due
+    @State private var retryAttempt: UUID?
     @State private var refreshingHost = false
+    @State private var hostRefreshAttempt: UUID?
     @State private var sensory = SensoryCue()
     @State private var tackling: Marked?
     @State private var surface = UUID()
@@ -77,10 +79,6 @@ struct WorkView: View {
                 )
             }
             .sensoryCue(sensory)
-            .announce(
-                hostReachability.visibleError(request.settledFailure).map(Spoken.error),
-                surface: surface
-            )
             .announceReachability(of: hostReachability.reach, surface: surface)
             .announce(
                 hostReachability.unavailableState == .removed
@@ -109,6 +107,19 @@ struct WorkView: View {
                 }
                 if request.needsLoad { await load() }
             }
+            .task(id: retryAttempt) {
+                guard let attempt = retryAttempt else { return }
+                await performLoad(attempt: attempt)
+            }
+            .task(id: hostRefreshAttempt) {
+                guard let attempt = hostRefreshAttempt, refreshingHost else { return }
+                defer {
+                    if hostRefreshAttempt == attempt {
+                        refreshingHost = false
+                    }
+                }
+                await luned.refresh()
+            }
     }
 
     @ViewBuilder
@@ -118,10 +129,7 @@ struct WorkView: View {
                 Section {
                     ErrorNotice(
                         failed,
-                        retry: {
-                            sensory.fire(.impact(weight: .light))
-                            Task { await reload() }
-                        },
+                        retry: startRetry,
                         retryStatus: hostReachability.retryStatus(isLoading: request.isLoading)
                     )
                 }
@@ -133,10 +141,7 @@ struct WorkView: View {
                         machine: machine,
                         state: unavailable,
                         isRefreshing: refreshingHost,
-                        refresh: {
-                            sensory.fire(.impact(weight: .light))
-                            Task { await refreshHost() }
-                        }
+                        refresh: startHostRefresh
                     )
                 }
             }
@@ -158,7 +163,7 @@ struct WorkView: View {
                             isFiltering: filtered.isFiltering, current: current)
                     }
                 }
-            } else if request.isLoading, visibleError == nil {
+            } else if request.isLoading, hostReachability.isReached, visibleError == nil {
                 LabeledProgressView("Loading issues and pull requests")
             }
         }
@@ -266,6 +271,22 @@ extension WorkView {
         await load()
     }
 
+    private func startRetry() {
+        guard hostReachability.retryStatus(isLoading: request.isLoading) == .ready else { return }
+        let attempt = UUID()
+        request = request.starting(attempt)
+        sensory.fire(.impact(weight: .light))
+        retryAttempt = attempt
+    }
+
+    private func startHostRefresh() {
+        guard !refreshingHost else { return }
+        let attempt = UUID()
+        refreshingHost = true
+        hostRefreshAttempt = attempt
+        sensory.fire(.impact(weight: .light))
+    }
+
     private func refreshHost() async {
         guard !refreshingHost else { return }
         refreshingHost = true
@@ -275,21 +296,34 @@ extension WorkView {
 
     private func load() async {
         let attempt = UUID()
-        let next = request.starting(attempt)
-        let wasRetrying = next.isRetrying
-        request = next
+        request = request.starting(attempt)
+        await performLoad(attempt: attempt)
+    }
+
+    private func performLoad(attempt: UUID) async {
+        guard request.awaits(attempt) else { return }
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
             guard request.awaits(attempt) else { return }
             listing = Listing(listed, keeping: listing)
-            request = .settled
-            if wasRetrying {
-                announcements.post(Spoken("Loaded issues and pull requests"), on: surface)
-            }
+            apply(hostReachability.resolveLoadSuccess(from: request))
         } catch {
             guard request.awaits(attempt) else { return }
             let cancelled = Task.isCancelled || error is CancellationError
-            request = cancelled ? request.cancelled : .failed(reason(error))
+            apply(
+                hostReachability.resolveLoadFailure(
+                    from: request,
+                    reason: reason(error),
+                    cancelled: cancelled
+                )
+            )
+        }
+    }
+
+    private func apply(_ outcome: WorkLoadOutcome) {
+        request = outcome.request
+        if let announcement = outcome.announcement {
+            announcements.post(announcement, on: surface)
         }
     }
 }
@@ -300,34 +334,6 @@ extension View {
         _ enabled: Bool, text: Binding<String>, prompt: String
     ) -> some View {
         if enabled { searchable(text: text, prompt: prompt) } else { self }
-    }
-}
-
-private struct TackleBar: View {
-    let selectedCount: Int
-    let isEnabled: Bool
-    let action: () -> Void
-
-    init(selectedCount: Int, isEnabled: Bool, action: @escaping () -> Void) {
-        precondition(selectedCount >= 0, "selected count must be non-negative")
-        self.selectedCount = selectedCount
-        self.isEnabled = isEnabled
-        self.action = action
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Button(action: action) {
-                Text(selectedCount > 0 ? "Tackle (\(selectedCount))" : "Tackle")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .touchTarget()
-            }
-            .prominentAction()
-            .disabled(!isEnabled)
-            .padding()
-        }
-        .background(Palette.surface)
     }
 }
 

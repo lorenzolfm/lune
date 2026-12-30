@@ -2,26 +2,27 @@ import Foundation
 
 enum WorkRequest: Equatable {
     case due
-    case loading(UUID, previousFailure: String? = nil)
+    case loading(UUID)
+    case retrying(UUID, previousFailure: String)
     case settled
     case failed(String)
 
-    var isLoading: Bool { if case .loading = self { true } else { false } }
+    var isLoading: Bool {
+        switch self {
+        case .loading, .retrying: true
+        case .due, .settled, .failed: false
+        }
+    }
 
     var isRetrying: Bool {
-        if case .loading(_, previousFailure: .some) = self { true } else { false }
+        if case .retrying = self { true } else { false }
     }
 
     var failure: String? {
         switch self {
-        case .failed(let why): why
-        case .loading(_, let previousFailure): previousFailure
-        case .due, .settled: nil
+        case .failed(let why), .retrying(_, let why): why
+        case .due, .loading, .settled: nil
         }
-    }
-
-    var settledFailure: String? {
-        if case .failed(let why) = self { why } else { nil }
     }
 
     var needsLoad: Bool { self != .settled }
@@ -29,14 +30,30 @@ enum WorkRequest: Equatable {
     var disconnected: WorkRequest { needsLoad ? .due : .settled }
 
     var cancelled: WorkRequest {
-        if let previousFailure = failure { .failed(previousFailure) } else { .due }
+        switch self {
+        case .loading: .due
+        case .retrying(_, let previousFailure): .failed(previousFailure)
+        case .due, .settled, .failed: self
+        }
     }
 
     func starting(_ attempt: UUID) -> WorkRequest {
-        .loading(attempt, previousFailure: failure)
+        let next: WorkRequest =
+            switch self {
+            case .failed(let why), .retrying(_, let why):
+                .retrying(attempt, previousFailure: why)
+            case .due, .loading, .settled:
+                .loading(attempt)
+            }
+        assert(next.awaits(attempt))
+        assert(next.failure == failure)
+        return next
     }
 
     func awaits(_ attempt: UUID) -> Bool {
-        if case .loading(let current, _) = self { current == attempt } else { false }
+        switch self {
+        case .loading(let current), .retrying(let current, _): current == attempt
+        case .due, .settled, .failed: false
+        }
     }
 }

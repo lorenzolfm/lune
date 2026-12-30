@@ -7,6 +7,11 @@ enum WorkUnavailableState: Equatable {
     case removed
 }
 
+struct WorkLoadOutcome: Equatable {
+    let request: WorkRequest
+    let announcement: Spoken?
+}
+
 struct WorkReachability: Equatable {
     let reach: MachineReach?
 
@@ -61,13 +66,37 @@ struct WorkReachability: Equatable {
         isRefreshingHost: Bool
     ) -> Spoken? {
         if isRefreshingHost { return Spoken("Refreshing connected machines…", .low) }
-        if request.isRetrying && away == nil {
+        guard isReached else { return nil }
+        if request.isRetrying {
             return Spoken("Retrying issues and pull requests…", .low)
         }
-        if !hasListing && request.isLoading {
+        if request.isLoading, !hasListing {
             return Spoken("Loading issues and pull requests", .low)
         }
         return nil
+    }
+
+    func resolveLoadSuccess(from request: WorkRequest) -> WorkLoadOutcome {
+        assert(request.isLoading, "load success must resolve an in-flight request")
+        return WorkLoadOutcome(
+            request: .settled,
+            announcement: request.isRetrying ? Spoken("Loaded issues and pull requests") : nil
+        )
+    }
+
+    func resolveLoadFailure(
+        from request: WorkRequest,
+        reason why: String,
+        cancelled: Bool
+    ) -> WorkLoadOutcome {
+        assert(request.isLoading, "load failure must resolve an in-flight request")
+        if cancelled {
+            return WorkLoadOutcome(request: request.cancelled, announcement: nil)
+        }
+        guard isReached else {
+            return WorkLoadOutcome(request: request.disconnected, announcement: nil)
+        }
+        return WorkLoadOutcome(request: .failed(why), announcement: Spoken.error(why))
     }
 
     func canTackle(selectedCount: Int) -> Bool {
@@ -88,6 +117,7 @@ struct WorkUnavailableNotice: View {
         isRefreshing: Bool = false,
         refresh: @escaping () -> Void
     ) {
+        precondition(!machine.isEmpty, "machine name must not be empty")
         self.machine = machine
         self.state = state
         self.isRefreshing = isRefreshing
@@ -138,5 +168,33 @@ struct WorkUnavailableNotice: View {
                 .disabled(isRefreshing)
             }
         }
+    }
+}
+
+struct TackleBar: View {
+    let selectedCount: Int
+    let isEnabled: Bool
+    let action: () -> Void
+
+    init(selectedCount: Int, isEnabled: Bool, action: @escaping () -> Void) {
+        precondition(selectedCount >= 0, "selected count must be non-negative")
+        self.selectedCount = selectedCount
+        self.isEnabled = isEnabled
+        self.action = action
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: action) {
+                Text(selectedCount > 0 ? "Tackle (\(selectedCount))" : "Tackle")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .touchTarget()
+            }
+            .prominentAction()
+            .disabled(!isEnabled)
+            .padding()
+        }
+        .background(Palette.surface)
     }
 }

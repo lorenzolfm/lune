@@ -162,43 +162,49 @@ struct WorkReachabilityTests {
         #expect(onlineHost.visibleError(afterDisconnect.failure) == nil)
         #expect(onlineHost.unavailableState == nil)
     }
+}
 
-    @Test func startingARetryRetainsFailureAndClearsSettledFailure() {
+@MainActor
+struct WorkRetryFeedbackTests {
+    private var offline: Reached { .unreached(why: Explained("offline"), since: nil) }
+
+    private func reachability(_ reached: Reached) -> WorkReachability {
+        WorkReachability(reach: MachineReach(name: "mac", via: "mac", reached: reached))
+    }
+
+    @Test func startingARetryRetainsFailureInDedicatedRetryingState() {
         let attempt = UUID()
         let initial = WorkRequest.due.starting(attempt)
-        #expect(initial == .loading(attempt, previousFailure: nil))
+        #expect(initial == .loading(attempt))
         #expect(initial.isLoading)
         #expect(!initial.isRetrying)
         #expect(initial.failure == nil)
-        #expect(initial.settledFailure == nil)
         #expect(initial.awaits(attempt))
 
         let failed = WorkRequest.failed("GitHub rate limited")
         #expect(!failed.isLoading)
         #expect(!failed.isRetrying)
         #expect(failed.failure == "GitHub rate limited")
-        #expect(failed.settledFailure == "GitHub rate limited")
 
         let retryAttempt = UUID()
         let retrying = failed.starting(retryAttempt)
-        #expect(retrying == .loading(retryAttempt, previousFailure: "GitHub rate limited"))
+        #expect(retrying == .retrying(retryAttempt, previousFailure: "GitHub rate limited"))
         #expect(retrying.isLoading)
         #expect(retrying.isRetrying)
         #expect(retrying.failure == "GitHub rate limited")
-        #expect(retrying.settledFailure == nil)
         #expect(retrying.needsLoad)
         #expect(retrying.awaits(retryAttempt))
         #expect(!retrying.awaits(attempt))
 
         let refreshAttempt = UUID()
         let refreshingSettled = WorkRequest.settled.starting(refreshAttempt)
-        #expect(refreshingSettled == .loading(refreshAttempt, previousFailure: nil))
+        #expect(refreshingSettled == .loading(refreshAttempt))
         #expect(refreshingSettled.isLoading)
         #expect(!refreshingSettled.isRetrying)
         #expect(refreshingSettled.failure == nil)
     }
 
-    @Test func disconnectClearsRetainedFailureWhileCancellationRestoresIt() {
+    @Test func disconnectClearsRetainedFailureWhileCancellationPreservesNonLoadingStates() {
         let attempt = UUID()
         let retrying = WorkRequest.failed("GitHub rate limited").starting(attempt)
 
@@ -207,12 +213,16 @@ struct WorkReachabilityTests {
         #expect(!retrying.disconnected.awaits(attempt))
 
         #expect(retrying.cancelled == .failed("GitHub rate limited"))
-        #expect(retrying.cancelled.settledFailure == "GitHub rate limited")
         #expect(!retrying.cancelled.isLoading)
 
         let initialLoad = WorkRequest.due.starting(attempt)
         #expect(initialLoad.cancelled == .due)
         #expect(initialLoad.cancelled.failure == nil)
+
+        #expect(WorkRequest.due.cancelled == .due)
+        #expect(WorkRequest.settled.cancelled == .settled)
+        #expect(
+            WorkRequest.failed("GitHub rate limited").cancelled == .failed("GitHub rate limited"))
     }
 
     @Test func mapsReachabilityAndLoadingToRetryStatus() {
@@ -226,8 +236,9 @@ struct WorkReachabilityTests {
         #expect(WorkReachability(reach: nil).retryStatus(isLoading: true) == .retrying)
     }
 
-    @Test func selectsBusyAnnouncementForLoadingRetryingAndHostRefresh() {
+    @Test func selectsBusyAnnouncementWhenReachedOrRefreshingHost() {
         let online = reachability(.reached)
+        let removed = WorkReachability(reach: nil)
         let attempt = UUID()
         let loading = WorkRequest.due.starting(attempt)
         let retrying = WorkRequest.failed("GitHub rate limited").starting(attempt)
@@ -248,16 +259,101 @@ struct WorkReachabilityTests {
                 == Spoken("Retrying issues and pull requests…", .low)
         )
         #expect(
-            reachability(offline).busyAnnouncement(
-                for: retrying, hasListing: true, isRefreshingHost: false) == nil
-        )
-        #expect(
-            WorkReachability(reach: nil).busyAnnouncement(
-                for: .due, hasListing: false, isRefreshingHost: true
-            ) == Spoken("Refreshing connected machines…", .low)
+            removed.busyAnnouncement(for: .due, hasListing: false, isRefreshingHost: true)
+                == Spoken("Refreshing connected machines…", .low)
         )
         #expect(
             online.busyAnnouncement(for: .settled, hasListing: true, isRefreshingHost: false) == nil
         )
+    }
+
+    @Test func suppressesBusyAnnouncementWhenHostIsNotReached() {
+        let attempt = UUID()
+        let loading = WorkRequest.due.starting(attempt)
+        let retrying = WorkRequest.failed("GitHub rate limited").starting(attempt)
+
+        for unreachable in [
+            reachability(offline), reachability(.reaching), WorkReachability(reach: nil),
+        ] {
+            #expect(
+                unreachable.busyAnnouncement(
+                    for: retrying, hasListing: true, isRefreshingHost: false) == nil
+            )
+            #expect(
+                unreachable.busyAnnouncement(
+                    for: retrying, hasListing: false, isRefreshingHost: false) == nil
+            )
+            #expect(
+                unreachable.busyAnnouncement(
+                    for: loading, hasListing: false, isRefreshingHost: false) == nil
+            )
+        }
+    }
+
+    @Test func resolvesLoadSuccessAndCancellationOutcomes() {
+        let online = reachability(.reached)
+        let attempt = UUID()
+        let initial = WorkRequest.due.starting(attempt)
+        let retrying = WorkRequest.failed("GitHub rate limited").starting(attempt)
+
+        #expect(
+            online.resolveLoadSuccess(from: initial)
+                == WorkLoadOutcome(request: .settled, announcement: nil)
+        )
+        #expect(
+            online.resolveLoadSuccess(from: retrying)
+                == WorkLoadOutcome(
+                    request: .settled,
+                    announcement: Spoken("Loaded issues and pull requests")
+                )
+        )
+        #expect(
+            online.resolveLoadFailure(from: retrying, reason: "Cancelled", cancelled: true)
+                == WorkLoadOutcome(request: .failed("GitHub rate limited"), announcement: nil)
+        )
+        #expect(
+            online.resolveLoadFailure(from: initial, reason: "Cancelled", cancelled: true)
+                == WorkLoadOutcome(request: .due, announcement: nil)
+        )
+    }
+
+    @Test func resolvesLoadFailureAnnouncementsOnlyWhileReached() {
+        let online = reachability(.reached)
+        let attempt = UUID()
+        let initial = WorkRequest.due.starting(attempt)
+        let retrying = WorkRequest.failed("GitHub rate limited").starting(attempt)
+
+        #expect(
+            online.resolveLoadFailure(
+                from: initial, reason: "GitHub rate limited", cancelled: false
+            )
+                == WorkLoadOutcome(
+                    request: .failed("GitHub rate limited"),
+                    announcement: Spoken.error("GitHub rate limited")
+                )
+        )
+        #expect(
+            online.resolveLoadFailure(
+                from: retrying, reason: "GitHub rate limited", cancelled: false
+            )
+                == WorkLoadOutcome(
+                    request: .failed("GitHub rate limited"),
+                    announcement: Spoken.error("GitHub rate limited")
+                )
+        )
+        for unreachable in [
+            reachability(offline), reachability(.reaching), WorkReachability(reach: nil),
+        ] {
+            #expect(
+                unreachable.resolveLoadFailure(
+                    from: retrying, reason: "offline", cancelled: false
+                ) == WorkLoadOutcome(request: .due, announcement: nil)
+            )
+            #expect(
+                unreachable.resolveLoadFailure(
+                    from: initial, reason: "offline", cancelled: false
+                ) == WorkLoadOutcome(request: .due, announcement: nil)
+            )
+        }
     }
 }
