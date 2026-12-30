@@ -2378,7 +2378,7 @@ impl Projects {
     pub fn revive_worktree(
         &self,
         revive: ReviveWorktree,
-        mut draw: impl FnMut() -> io::Result<Id>,
+        draw: impl FnMut() -> io::Result<Id>,
     ) -> Result<(Projects, WorktreeId), String> {
         let ReviveWorktree {
             project,
@@ -2387,67 +2387,20 @@ impl Projects {
             name,
             view,
         } = revive;
-        let id = layout::Leaf::id(&view);
-        if self.holds(id.0) {
-            return Err(format!("the id {id} is taken"));
-        }
-        if self.view_count() >= VIEWS_MAX {
-            let many = format!("there are {VIEWS_MAX} views");
-            return Err(format!("{many}, as many as are kept"));
-        }
-        if let Some(role) = view.terminal().and_then(Terminal::role) {
-            self.role_allowed(project, None, role)?;
-        }
-        let mut changed = self.clone();
-        let _folder = changed.project(project)?.dir.try_at(&subfolder)?;
-        if changed
-            .rows(project)?
-            .iter()
-            .any(|(it, _)| *it == subfolder)
-        {
-            return Err(format!(
-                "project {project} already holds a worktree at {}",
-                subfolder.as_str()
-            ));
-        }
-        if !listed
-            .subfolders()
-            .is_some_and(|all| all.contains(&subfolder))
-        {
-            return Err(format!(
-                "project {project}'s clone holds no worktree at {}",
-                subfolder.as_str()
-            ));
-        }
-        let made = changed.drawn_excluding(id.0, &mut draw)?;
-        assert_ne!(made.0, id.0, "revived worktree and view have distinct ids");
-        let mut layout = Laid::first(view);
-        layout.focused(id);
-        let worktree = Worktree::laid(made, name, layout);
-        changed.rows(project)?.push((subfolder, worktree));
-        let worktrees_count = changed.worktree_count();
-        assert_eq!(
-            worktrees_count,
-            self.worktree_count() + 1,
-            "reviving a worktree adds one worktree"
-        );
-        assert_eq!(
-            changed.view_count(),
-            self.view_count() + 1,
-            "reviving a worktree adds one view"
-        );
-        assert!(
-            worktrees_count <= WORKTREES_MAX,
-            "{worktrees_count} worktrees are kept, over {WORKTREES_MAX}"
-        );
-        Projects::kept_as(&changed);
-        Ok((changed, made))
+        self.revive_entry(
+            project,
+            &listed,
+            ReviveEntry::Clone(subfolder),
+            name,
+            view,
+            draw,
+        )
     }
 
     pub fn revive_git_worktree(
         &self,
         revive: ReviveGitWorktree,
-        mut draw: impl FnMut() -> io::Result<Id>,
+        draw: impl FnMut() -> io::Result<Id>,
     ) -> Result<(Projects, WorktreeId), String> {
         let ReviveGitWorktree {
             project,
@@ -2456,6 +2409,18 @@ impl Projects {
             name,
             view,
         } = revive;
+        self.revive_entry(project, &listed, ReviveEntry::Git(folder), name, view, draw)
+    }
+
+    fn revive_entry(
+        &self,
+        project: ProjectId,
+        listed: &Listed,
+        entry: ReviveEntry,
+        name: Option<Name>,
+        view: View,
+        mut draw: impl FnMut() -> io::Result<Id>,
+    ) -> Result<(Projects, WorktreeId), String> {
         let id = layout::Leaf::id(&view);
         if self.holds(id.0) {
             return Err(format!("the id {id} is taken"));
@@ -2468,20 +2433,32 @@ impl Projects {
             self.role_allowed(project, None, role)?;
         }
         let mut changed = self.clone();
-        if changed
-            .git_rows(project)?
-            .iter()
-            .any(|(it, _)| *it == folder)
-        {
+        let (already_held, is_listed, label) = match &entry {
+            ReviveEntry::Clone(subfolder) => {
+                let _folder = changed.project(project)?.dir.try_at(subfolder)?;
+                let held = changed.rows(project)?.iter().any(|(it, _)| it == subfolder);
+                let present = listed
+                    .subfolders()
+                    .is_some_and(|all| all.contains(subfolder));
+                (held, present, subfolder.as_str())
+            }
+            ReviveEntry::Git(folder) => {
+                let held = changed
+                    .git_rows(project)?
+                    .iter()
+                    .any(|(it, _)| it == folder);
+                let present = listed.dirs().is_some_and(|dirs| dirs.contains(folder));
+                (held, present, folder.as_str())
+            }
+        };
+        if already_held {
             return Err(format!(
-                "project {project} already holds a worktree at {}",
-                folder.as_str()
+                "project {project} already holds a worktree at {label}"
             ));
         }
-        if !listed.dirs().is_some_and(|dirs| dirs.contains(&folder)) {
+        if !is_listed {
             return Err(format!(
-                "project {project}'s clone holds no worktree at {}",
-                folder.as_str()
+                "project {project}'s clone holds no worktree at {label}"
             ));
         }
         let made = changed.drawn_excluding(id.0, &mut draw)?;
@@ -2489,7 +2466,10 @@ impl Projects {
         let mut layout = Laid::first(view);
         layout.focused(id);
         let worktree = Worktree::laid(made, name, layout);
-        changed.git_rows(project)?.push((folder, worktree));
+        match entry {
+            ReviveEntry::Clone(subfolder) => changed.rows(project)?.push((subfolder, worktree)),
+            ReviveEntry::Git(folder) => changed.git_rows(project)?.push((folder, worktree)),
+        }
         let worktrees_count = changed.worktree_count();
         assert_eq!(
             worktrees_count,
@@ -3566,11 +3546,6 @@ impl Projects {
     }
 
     fn remove_view(&mut self, view: ViewId) -> Result<(), String> {
-        enum RemovedFrom {
-            Folder,
-            CloneKept,
-            CloneRemoved(WorktreeId),
-        }
         assert!(
             self.projects.len() <= PROJECTS_MAX,
             "projects stay within PROJECTS_MAX"
@@ -3643,70 +3618,8 @@ impl Projects {
                     }
                 }
                 Holds::Scratch(_) | Holds::Visit(_) => None,
-                Holds::Clone(rows) => {
-                    assert!(
-                        rows.len() <= WORKTREES_MAX,
-                        "clone worktrees stay within WORKTREES_MAX"
-                    );
-                    let at = rows.iter().position(|(_, row)| row.layout.holds(view))?;
-                    let (subfolder, row) = rows.remove(at);
-                    let Worktree {
-                        id,
-                        renamed,
-                        layout,
-                        used,
-                    } = row;
-                    match layout.closed(view) {
-                        view::Closed::Last => Some(RemovedFrom::CloneRemoved(id)),
-                        view::Closed::Kept { laid, .. } => {
-                            rows.insert(
-                                at,
-                                (
-                                    subfolder,
-                                    Worktree {
-                                        id,
-                                        renamed,
-                                        layout: laid,
-                                        used,
-                                    },
-                                ),
-                            );
-                            Some(RemovedFrom::CloneKept)
-                        }
-                    }
-                }
-                Holds::Git(rows) => {
-                    assert!(
-                        rows.len() <= WORKTREES_MAX,
-                        "clone worktrees stay within WORKTREES_MAX"
-                    );
-                    let at = rows.iter().position(|(_, row)| row.layout.holds(view))?;
-                    let (folder, row) = rows.remove(at);
-                    let Worktree {
-                        id,
-                        renamed,
-                        layout,
-                        used,
-                    } = row;
-                    match layout.closed(view) {
-                        view::Closed::Last => Some(RemovedFrom::CloneRemoved(id)),
-                        view::Closed::Kept { laid, .. } => {
-                            rows.insert(
-                                at,
-                                (
-                                    folder,
-                                    Worktree {
-                                        id,
-                                        renamed,
-                                        layout: laid,
-                                        used,
-                                    },
-                                ),
-                            );
-                            Some(RemovedFrom::CloneKept)
-                        }
-                    }
-                }
+                Holds::Clone(rows) => remove_view_from_rows(rows, view),
+                Holds::Git(rows) => remove_view_from_rows(rows, view),
             });
         let outcome = outcome.ok_or_else(|| unknown("view", view))?;
         if let RemovedFrom::CloneRemoved(removed) = outcome {
@@ -3925,6 +3838,53 @@ pub fn held_by_folder(place: &Dir, folder: &Plain) -> String {
         "{} is in {}, project {name}'s folder; {one}",
         place.0, dir.0
     )
+}
+
+enum ReviveEntry {
+    Clone(Subfolder),
+    Git(Dir),
+}
+
+enum RemovedFrom {
+    Folder,
+    CloneKept,
+    CloneRemoved(WorktreeId),
+}
+
+fn remove_view_from_rows<K>(
+    rows: &mut Vec<(K, Worktree<Laid>)>,
+    view: ViewId,
+) -> Option<RemovedFrom> {
+    assert!(
+        rows.len() <= WORKTREES_MAX,
+        "clone worktrees stay within WORKTREES_MAX"
+    );
+    let at = rows.iter().position(|(_, row)| row.layout.holds(view))?;
+    let (key, row) = rows.remove(at);
+    let Worktree {
+        id,
+        renamed,
+        layout,
+        used,
+    } = row;
+    match layout.closed(view) {
+        view::Closed::Last => Some(RemovedFrom::CloneRemoved(id)),
+        view::Closed::Kept { laid, .. } => {
+            rows.insert(
+                at,
+                (
+                    key,
+                    Worktree {
+                        id,
+                        renamed,
+                        layout: laid,
+                        used,
+                    },
+                ),
+            );
+            Some(RemovedFrom::CloneKept)
+        }
+    }
 }
 
 fn unknown(what: &str, id: impl fmt::Display) -> String {
@@ -7365,5 +7325,281 @@ mod tests {
             duplicate_log.is_err(),
             "a worktree cannot hold two ship logs: {duplicate_log:?}"
         );
+    }
+
+    #[test]
+    fn revive_git_worktree_reopens_a_closed_git_worktree_and_enforces_checks() {
+        let linked = "/home/me/.local/lune/app/feat";
+        let extra = "/home/me/.local/lune/app/extra";
+        let dirs = ["/w/app", linked];
+        let mut projects = Projects::default();
+        (projects, _) = refused(
+            &projects,
+            Change::AddProject {
+                spot: git_at("/w/app", &dirs, "/w/app"),
+                name: None,
+            },
+        )
+        .unwrap();
+        let app = projects.all()[0].id();
+        let (joined, made) = refused(&projects, joining(git_at("/w/app", &dirs, linked))).unwrap();
+        projects = joined;
+        let Some(Made::Worktree(feat)) = made else {
+            panic!("a git worktree is made: {made:?}");
+        };
+        let first_view = layout::Leaf::id(
+            projects
+                .find(feat)
+                .unwrap()
+                .1
+                .layout()
+                .views()
+                .next()
+                .unwrap(),
+        );
+        (projects, _) = change(&projects, Change::Close { view: first_view }).unwrap();
+        assert!(projects.find(feat).is_none());
+
+        let revive = |projects: &Projects, revive: ReviveGitWorktree| {
+            let mut drawn = counting();
+            let taken = |id: &Id| projects.holds(*id);
+            projects.revive_git_worktree(revive, || {
+                loop {
+                    let id = drawn()?;
+                    if !taken(&id) {
+                        return Ok(id);
+                    }
+                }
+            })
+        };
+
+        let listed = Listed::of_dirs(BTreeSet::from([dir("/w/app"), dir(linked)])).unwrap();
+        let revived_view = ViewId::of(99).unwrap();
+        let reopened;
+        (projects, reopened) = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: app,
+                listed: listed.clone(),
+                folder: dir(linked),
+                name: Some(name("feature work")),
+                view: View::Welcome(revived_view),
+            },
+        )
+        .unwrap();
+        let (revived_project, revived_worktree) = projects.find(reopened).unwrap();
+        assert_eq!(revived_project.id(), app);
+        assert_eq!(revived_project.folder(reopened), Some(dir(linked)));
+        assert_eq!(revived_worktree.renamed(), Some(&name("feature work")));
+        assert_eq!(revived_worktree.layout().tabs().len(), 1);
+        assert_eq!(revived_worktree.layout().last_focus(), Some(revived_view));
+
+        let duplicate = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: app,
+                listed: listed.clone(),
+                folder: dir(linked),
+                name: None,
+                view: View::Review(ViewId::of(100).unwrap()),
+            },
+        );
+        assert!(duplicate.unwrap_err().contains("already holds a worktree"));
+
+        let unlisted = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: app,
+                listed: listed.clone(),
+                folder: dir(extra),
+                name: None,
+                view: View::Review(ViewId::of(100).unwrap()),
+            },
+        );
+        assert!(unlisted.unwrap_err().contains("clone holds no worktree"));
+
+        let taken_id = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: app,
+                listed: Listed::of_dirs(BTreeSet::from([dir("/w/app"), dir(linked), dir(extra)]))
+                    .unwrap(),
+                folder: dir(extra),
+                name: None,
+                view: View::Review(revived_view),
+            },
+        );
+        assert!(taken_id.unwrap_err().contains("is taken"));
+
+        let plain = project(&mut projects, "/w/plain");
+        let in_plain = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: plain,
+                listed: listed.clone(),
+                folder: dir(linked),
+                name: None,
+                view: View::Welcome(ViewId::of(101).unwrap()),
+            },
+        );
+        assert!(
+            in_plain
+                .unwrap_err()
+                .contains("is no git clone, which holds no linked worktree")
+        );
+
+        let bare_clone = clone(&mut projects, "/w/bare", &["main"]);
+        let in_clone = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: bare_clone,
+                listed: listed.clone(),
+                folder: dir(linked),
+                name: None,
+                view: View::Welcome(ViewId::of(102).unwrap()),
+            },
+        );
+        assert!(
+            in_clone
+                .unwrap_err()
+                .contains("is no git clone, which holds no linked worktree")
+        );
+
+        let colliding_view = ViewId::of(103).unwrap();
+        let mut draws = [colliding_view.0, Id::of(104).unwrap()].into_iter();
+        let (reopened_projects, made) = projects
+            .revive_git_worktree(
+                ReviveGitWorktree {
+                    project: app,
+                    listed: Listed::of_dirs(BTreeSet::from([
+                        dir("/w/app"),
+                        dir(linked),
+                        dir(extra),
+                    ]))
+                    .unwrap(),
+                    folder: dir(extra),
+                    name: None,
+                    view: View::Welcome(colliding_view),
+                },
+                || Ok(draws.next().unwrap()),
+            )
+            .unwrap();
+        assert_eq!(made, WorktreeId::of(104).unwrap());
+        assert!(reopened_projects.holding_view(colliding_view).is_some());
+
+        let always_collides = projects.revive_git_worktree(
+            ReviveGitWorktree {
+                project: app,
+                listed: Listed::of_dirs(BTreeSet::from([dir("/w/app"), dir(linked), dir(extra)]))
+                    .unwrap(),
+                folder: dir(extra),
+                name: None,
+                view: View::Welcome(colliding_view),
+            },
+            || Ok(colliding_view.0),
+        );
+        assert!(always_collides.unwrap_err().contains("were all taken"));
+
+        let orch = View::Terminal(
+            Terminal::new(
+                TerminalViewId::new(ViewId::of(105).unwrap()),
+                dir(linked),
+                Opens::Shell.runs(),
+            )
+            .roled(Some(Role::ProjectOrchestrator)),
+        );
+        (projects, _) = change(
+            &projects,
+            Change::Open {
+                worktree: reopened,
+                view: orch,
+                placed: Placed::Tab,
+                size: Size::of(120, 40).unwrap(),
+            },
+        )
+        .unwrap();
+        let dup_orch = revive(
+            &projects,
+            ReviveGitWorktree {
+                project: app,
+                listed: Listed::of_dirs(BTreeSet::from([dir("/w/app"), dir(linked), dir(extra)]))
+                    .unwrap(),
+                folder: dir(extra),
+                name: None,
+                view: View::Terminal(
+                    Terminal::new(
+                        TerminalViewId::new(ViewId::of(106).unwrap()),
+                        dir(extra),
+                        Opens::Shell.runs(),
+                    )
+                    .roled(Some(Role::ProjectOrchestrator)),
+                ),
+            },
+        );
+        assert!(
+            dup_orch
+                .unwrap_err()
+                .contains("already holds an orchestrator")
+        );
+    }
+
+    #[test]
+    fn closing_views_in_git_worktree_preserves_row_order_until_last_view() {
+        let first_dir = "/home/me/.local/lune/app/first";
+        let second_dir = "/home/me/.local/lune/app/second";
+        let dirs = ["/w/app", first_dir, second_dir];
+        let mut projects = Projects::default();
+        (projects, _) = refused(
+            &projects,
+            Change::AddProject {
+                spot: git_at("/w/app", &dirs, "/w/app"),
+                name: None,
+            },
+        )
+        .unwrap();
+        let app = projects.all()[0].id();
+        let (joined, made_first) =
+            refused(&projects, joining(git_at("/w/app", &dirs, first_dir))).unwrap();
+        projects = joined;
+        let Some(Made::Worktree(first_wt)) = made_first else {
+            panic!("first git worktree is made: {made_first:?}");
+        };
+        let (joined, made_second) =
+            refused(&projects, joining(git_at("/w/app", &dirs, second_dir))).unwrap();
+        projects = joined;
+        let Some(Made::Worktree(second_wt)) = made_second else {
+            panic!("second git worktree is made: {made_second:?}");
+        };
+
+        let first_view = layout::Leaf::id(
+            projects
+                .find(first_wt)
+                .unwrap()
+                .1
+                .layout()
+                .views()
+                .next()
+                .unwrap(),
+        );
+        let second_view = opened(&mut projects, first_wt, 120, Placed::Tab);
+        let worktree_ids = |projects: &Projects| -> Vec<WorktreeId> {
+            projects
+                .project_of(app)
+                .unwrap()
+                .worktrees()
+                .map(WorktreeRef::id)
+                .collect()
+        };
+        assert_eq!(worktree_ids(&projects), vec![first_wt, second_wt]);
+
+        (projects, _) = change(&projects, Change::Close { view: first_view }).unwrap();
+        assert!(!projects.holds(first_view.0));
+        assert!(projects.holding_view(second_view).is_some());
+        assert_eq!(worktree_ids(&projects), vec![first_wt, second_wt]);
+
+        (projects, _) = change(&projects, Change::Close { view: second_view }).unwrap();
+        assert!(!projects.holds(second_view.0));
+        assert!(projects.find(first_wt).is_none());
+        assert_eq!(worktree_ids(&projects), vec![second_wt]);
     }
 }
