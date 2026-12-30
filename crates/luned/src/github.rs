@@ -1011,6 +1011,12 @@ pub(crate) fn confirm_merge(
     let status: MergeStatus = serde_json::from_slice(&said)
         .map_err(|why| GitHubError::Failed(format!("{asked}: {why}")))?;
     let found = PullPage::parse(&status.url).map_err(GitHubError::Failed)?;
+    if page.same_repository(&found) && page.number() == found.number() {
+        client().note_pull_state(
+            &found,
+            client::PullStanding::of_open(matches!(status.state, Stands::Open)),
+        );
+    }
     if !page.same_repository(&found)
         || page.number() != found.number()
         || status.head_ref_oid != *head
@@ -1075,6 +1081,10 @@ pub(crate) fn pull_state_checked(
     if !page.same_repository(&found) || page.number() != found.number() {
         return Ok(None);
     }
+    client().note_pull_state(
+        &found,
+        client::PullStanding::of_open(matches!(status.state, Stands::Open)),
+    );
     Ok(Some(match status.state {
         Stands::Merged => PrState::Merged,
         Stands::Closed => PrState::Closed,
@@ -2345,6 +2355,10 @@ enum Answered {
         id: streams::Id,
         heard: streams::Heard,
     },
+    StreamCleaned {
+        kind: streams::CleanKind,
+        deleted: usize,
+    },
 }
 
 fn troubled(trouble: Option<String>, why: String) -> String {
@@ -2718,6 +2732,9 @@ pub fn follow(
                                     flows.event_on(&page);
                                 }
                             }
+                        }
+                        Answered::StreamCleaned { kind, deleted } => {
+                            streams.cleaned(kind, deleted, Instant::now());
                         }
                     }
                 }

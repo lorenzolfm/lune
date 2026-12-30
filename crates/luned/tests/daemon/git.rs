@@ -2140,6 +2140,290 @@ fn streams_are_bounded_and_none_listens_off_github_com() {
     );
 }
 
+#[test]
+fn a_merged_or_closed_pull_request_deletes_its_event_subscription() {
+    let host = Host::new();
+    host.gh.stream();
+    let dirs = scratch();
+    let first_dir = dirs.path().join("b7");
+    let second_dir = dirs.path().join("b8");
+    for (dir, branch) in [(&first_dir, "b7"), (&second_dir, "b8")] {
+        fs::create_dir(dir).unwrap();
+        assert!(git(dir, &["init", "-q", "-b", branch]));
+        commit(dir, "README", "start\n");
+    }
+    host.gh.open("b7", &open_pull(7, &json!({})));
+    host.gh.open("b8", &open_pull(8, &json!({})));
+    let first_cwd = first_dir.display().to_string();
+    let second_cwd = second_dir.display().to_string();
+    let _daemon = start(host.vars()).unwrap();
+    watched(&host, &first_cwd);
+    watched(&host, &second_cwd);
+    let listener7 = listens_alone(&host, 7);
+    let listener8 = listens_alone(&host, 8);
+    eventually("both subscriptions exist", || {
+        (host.gh.subscriptions().len() == 2).then_some(())
+    });
+    asked_at_least(&host, "both streams triggered their initial ask", 4);
+
+    let merged = json!({
+        "number": 7, "state": "MERGED", "isDraft": false,
+        "url": "https://github.com/owner/repo/pull/7",
+    });
+    host.gh.open("b7", &merged);
+    host.gh
+        .tell(7, r#"{"type":"com.github.pull_request.state.changed.v1"}"#);
+    eventually("the merged pull request shows", || {
+        shown_pull(&host, &first_cwd).filter(lune_protocol::github::PullRequest::is_merged)
+    });
+    eventually("the merged pull request's listener ends", || {
+        (!alive(listener7)).then_some(())
+    });
+    eventually("the merged pull request's subscription is deleted", || {
+        let deleted = host.gh.deleted_subscriptions();
+        let remaining = host.gh.subscriptions();
+        (deleted == ["sub-7"]
+            && remaining
+                == [(
+                    "sub-8".to_owned(),
+                    "https://github.com/owner/repo/pull/8".to_owned(),
+                )])
+        .then_some(())
+    });
+    assert_eq!(listening(&host, 8), [listener8]);
+
+    let closed = json!({
+        "number": 8, "state": "CLOSED", "isDraft": false,
+        "url": "https://github.com/owner/repo/pull/8",
+    });
+    host.gh.open("b8", &closed);
+    host.gh
+        .tell(8, r#"{"type":"com.github.pull_request.state.changed.v1"}"#);
+    eventually("the closed pull request shows", || {
+        shown_pull(&host, &second_cwd)
+            .filter(|it| matches!(it.state, lune_protocol::github::State::Closed))
+    });
+    eventually("the closed pull request's listener ends", || {
+        (!alive(listener8)).then_some(())
+    });
+    eventually("the closed pull request's subscription is deleted", || {
+        let deleted = host.gh.deleted_subscriptions();
+        let remaining = host.gh.subscriptions();
+        (deleted == ["sub-7", "sub-8"] && remaining.is_empty()).then_some(())
+    });
+}
+
+#[test]
+fn an_open_pull_request_keeps_its_event_subscription_when_its_listener_stops() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    host.gh.open("main", &open_pull(7, &json!({})));
+    let cwd = tree.path().display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    let (id, _) = watched(&host, &cwd);
+    let first = listens_alone(&host, 7);
+    let expected = vec![(
+        "sub-7".to_owned(),
+        "https://github.com/owner/repo/pull/7".to_owned(),
+    )];
+    eventually("the open pull request's subscription exists", || {
+        (host.gh.subscriptions() == expected).then_some(())
+    });
+
+    forgotten(&host, id);
+    eventually("the listener of the forgotten worktree stops", || {
+        (!alive(first)).then_some(())
+    });
+    lune_waits::never(
+        "forgetting an open pull request deletes its subscription",
+        || {
+            let deleted = host.gh.deleted_subscriptions();
+            (!deleted.is_empty()).then_some(deleted)
+        },
+    );
+    assert_eq!(host.gh.subscriptions(), expected);
+
+    watched(&host, &cwd);
+    let second = listens_alone(&host, 7);
+    assert_ne!(first, second);
+    fs::remove_file(host.folder().join("luned.sock")).unwrap();
+    daemon.ended("luned ends as its socket goes");
+    eventually("the listener stops with luned", || {
+        (!alive(second)).then_some(())
+    });
+    lune_waits::never(
+        "shutting down luned deletes an open pull request's subscription",
+        || {
+            let deleted = host.gh.deleted_subscriptions();
+            (!deleted.is_empty()).then_some(deleted)
+        },
+    );
+    assert_eq!(host.gh.subscriptions(), expected);
+}
+
+#[test]
+fn a_subscription_limit_refusal_cleans_finished_pull_requests_and_listens_again() {
+    let host = Host::new();
+    host.gh.stream();
+    host.gh.subscription_limit(2);
+    host.gh
+        .subscription("sub-1", "https://github.com/owner/repo/pull/1");
+
+    let dirs = scratch();
+    let merged_dir = dirs.path().join("b1");
+    let live_dir = dirs.path().join("b2");
+    let open_dir = dirs.path().join("b3");
+    for (dir, branch) in [(&merged_dir, "b1"), (&live_dir, "b2"), (&open_dir, "b3")] {
+        fs::create_dir(dir).unwrap();
+        assert!(git(dir, &["init", "-q", "-b", branch]));
+        commit(dir, "README", "start\n");
+    }
+    let merged = json!({
+        "number": 1, "state": "MERGED", "isDraft": false,
+        "url": "https://github.com/owner/repo/pull/1",
+    });
+    host.gh.open("b1", &merged);
+    host.gh.open("b2", &open_pull(2, &json!({})));
+    host.gh.open("b3", &open_pull(3, &json!({})));
+    let merged_cwd = merged_dir.display().to_string();
+    let live_cwd = live_dir.display().to_string();
+    let open_cwd = open_dir.display().to_string();
+    let _daemon = start(host.vars()).unwrap();
+
+    watched(&host, &merged_cwd);
+    eventually("luned learns pull request 1 is merged", || {
+        shown_pull(&host, &merged_cwd).filter(lune_protocol::github::PullRequest::is_merged)
+    });
+
+    watched(&host, &live_cwd);
+    let listener2 = listens_alone(&host, 2);
+    eventually("pull request 2 takes the second subscription slot", || {
+        (host.gh.subscriptions()
+            == vec![
+                (
+                    "sub-1".to_owned(),
+                    "https://github.com/owner/repo/pull/1".to_owned(),
+                ),
+                (
+                    "sub-2".to_owned(),
+                    "https://github.com/owner/repo/pull/2".to_owned(),
+                ),
+            ])
+        .then_some(())
+    });
+
+    watched(&host, &open_cwd);
+    eventually(
+        "the limit refusal deletes only the finished pull request's subscription",
+        || (host.gh.deleted_subscriptions() == ["sub-1"]).then_some(()),
+    );
+    eventually("pull request 3 gets a subscription after cleanup", || {
+        (host.gh.subscriptions()
+            == vec![
+                (
+                    "sub-2".to_owned(),
+                    "https://github.com/owner/repo/pull/2".to_owned(),
+                ),
+                (
+                    "sub-3".to_owned(),
+                    "https://github.com/owner/repo/pull/3".to_owned(),
+                ),
+            ])
+        .then_some(())
+    });
+    assert_eq!(listening(&host, 2), [listener2]);
+    let listener3 = listens_alone(&host, 3);
+    assert!(alive(listener3));
+    host.gh
+        .open("b3", &open_pull(3, &json!({ "mergeable": "CONFLICTING" })));
+    host.gh
+        .tell(3, r#"{"type":"com.github.pull_request.merge_conflict.v1"}"#);
+    eventually("pull request 3 delivers events after recovering", || {
+        shown_pull(&host, &open_cwd).filter(lune_protocol::github::PullRequest::has_conflicts)
+    });
+    assert_eq!(host.gh.deleted_subscriptions(), ["sub-1"]);
+    let attempts = host
+        .gh
+        .listens()
+        .into_iter()
+        .filter(|(number, _)| *number == 3)
+        .count();
+    assert!(
+        attempts >= 2,
+        "pull request 3 hit the limit first and retried soon: {:?}",
+        host.gh.listens()
+    );
+}
+
+#[test]
+fn a_failed_subscription_delete_logs_once_and_leaves_other_listeners_running() {
+    let host = Host::new();
+    host.gh.stream();
+    let dirs = scratch();
+    let first_dir = dirs.path().join("b7");
+    let second_dir = dirs.path().join("b8");
+    for (dir, branch) in [(&first_dir, "b7"), (&second_dir, "b8")] {
+        fs::create_dir(dir).unwrap();
+        assert!(git(dir, &["init", "-q", "-b", branch]));
+        commit(dir, "README", "start\n");
+    }
+    host.gh
+        .open("b7", &open_pull(7, &json!({ "mergeable": "MERGEABLE" })));
+    host.gh
+        .open("b8", &open_pull(8, &json!({ "mergeable": "MERGEABLE" })));
+    let first_cwd = first_dir.display().to_string();
+    let second_cwd = second_dir.display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &first_cwd);
+    watched(&host, &second_cwd);
+    let listener7 = listens_alone(&host, 7);
+    let listener8 = listens_alone(&host, 8);
+    asked_at_least(&host, "both streams triggered their initial ask", 4);
+
+    host.gh
+        .fail_subscription_deletes("HTTP 500: Internal Server Error");
+    let merged = json!({
+        "number": 7, "state": "MERGED", "isDraft": false,
+        "url": "https://github.com/owner/repo/pull/7",
+    });
+    host.gh.open("b7", &merged);
+    host.gh
+        .tell(7, r#"{"type":"com.github.pull_request.state.changed.v1"}"#);
+    eventually("the merged pull request shows", || {
+        shown_pull(&host, &first_cwd).filter(lune_protocol::github::PullRequest::is_merged)
+    });
+    eventually("the merged pull request's listener ends", || {
+        (!alive(listener7)).then_some(())
+    });
+    let expected_log = "gh event subscription delete sub-7 for https://github.com/owner/repo/pull/7 \
+        failed: HTTP 500: Internal Server Error";
+    daemon.says("luned logs the failed delete", |line| {
+        line.ends_with(expected_log)
+    });
+    lune_waits::never("luned logs or retries the failed delete again", || {
+        let count = daemon
+            .said()
+            .iter()
+            .filter(|line| line.ends_with(expected_log))
+            .count();
+        (count != 1 || host.gh.deleted_subscriptions().len() != 1).then_some(count)
+    });
+    assert_eq!(host.gh.deleted_subscriptions(), ["sub-7"]);
+
+    assert_eq!(listening(&host, 8), [listener8]);
+    host.gh
+        .open("b8", &open_pull(8, &json!({ "mergeable": "CONFLICTING" })));
+    host.gh
+        .tell(8, r#"{"type":"com.github.pull_request.merge_conflict.v1"}"#);
+    eventually("the other listener still delivers events", || {
+        shown_pull(&host, &second_cwd).filter(lune_protocol::github::PullRequest::has_conflicts)
+    });
+    assert_eq!(listening(&host, 8), [listener8]);
+}
+
 const PARENT: &str = "github.com/upstream/repo";
 
 fn forked_tree(dir: &Path) {

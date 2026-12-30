@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::flows::{FlowTitle, GitOid};
-use lune_protocol::github::{PullNumber, PullPage, PullRequest, State};
+use lune_protocol::github::{GitHubPullPage, PullNumber, PullPage, PullRequest, State};
 use lune_protocol::telemetry::parse_rfc3339_utc;
 use serde::Deserialize;
 
@@ -37,6 +37,7 @@ pub const JITTER_PERCENT: u32 = 20;
 
 pub const PR_CACHE_TTL: Duration = Duration::from_secs(15);
 pub const PR_CACHE_MAX: usize = 512;
+pub(super) const FINISHED_PULLS_MAX: usize = 512;
 
 pub const ETAG_CACHE_MAX: usize = 256;
 pub const ETAG_BODY_MAX: usize = 512 * 1024;
@@ -58,6 +59,7 @@ const _: () = assert!(BACKOFF_INITIAL.as_secs() > 0);
 const _: () = assert!(BACKOFF_INITIAL.as_secs() <= BACKOFF_MAX.as_secs());
 const _: () = assert!(BACKOFF_MAX.as_secs() <= RESET_WAIT_MAX.as_secs());
 const _: () = assert!(PR_CACHE_MAX > 0);
+const _: () = assert!(FINISHED_PULLS_MAX > 0);
 const _: () = assert!(ETAG_CACHE_MAX > 0);
 const _: () = assert!(ETAG_BODY_MAX > 0);
 const _: () = assert!(BATCH_PULLS_MAX > 0);
@@ -976,6 +978,73 @@ impl Drop for Permit<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullStanding {
+    Open,
+    Finished,
+}
+
+impl PullStanding {
+    #[must_use]
+    pub const fn of_open(open: bool) -> PullStanding {
+        if open {
+            PullStanding::Open
+        } else {
+            PullStanding::Finished
+        }
+    }
+}
+
+#[derive(Default)]
+struct FinishedPulls {
+    entries: HashMap<GitHubPullPage, u64>,
+    next_order: u64,
+}
+
+impl FinishedPulls {
+    fn note(&mut self, page: &PullPage, standing: PullStanding) {
+        let Ok(page) = GitHubPullPage::from_pull_page(page.clone()) else {
+            return;
+        };
+        match standing {
+            PullStanding::Open => {
+                self.entries.remove(&page);
+                assert!(!self.entries.contains_key(&page));
+            }
+            PullStanding::Finished => {
+                if !self.entries.contains_key(&page)
+                    && self.entries.len() >= FINISHED_PULLS_MAX
+                    && let Some(oldest) = self
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, order)| **order)
+                        .map(|(oldest, _)| oldest.clone())
+                {
+                    self.entries.remove(&oldest);
+                    assert!(self.entries.len() < FINISHED_PULLS_MAX);
+                }
+                self.next_order = self
+                    .next_order
+                    .checked_add(1)
+                    .expect("finished pull order fits a u64");
+                self.entries.insert(page.clone(), self.next_order);
+                assert!(self.entries.contains_key(&page));
+                assert!(self.entries.len() <= FINISHED_PULLS_MAX);
+            }
+        }
+    }
+
+    fn contains(&self, page: &GitHubPullPage) -> bool {
+        self.entries.contains_key(page)
+    }
+
+    fn pages(&self) -> Vec<GitHubPullPage> {
+        let pages: Vec<GitHubPullPage> = self.entries.keys().cloned().collect();
+        assert!(pages.len() <= FINISHED_PULLS_MAX);
+        pages
+    }
+}
+
 pub struct GitHubClient {
     config: BudgetConfig,
     transport: Arc<dyn Transport>,
@@ -983,6 +1052,7 @@ pub struct GitHubClient {
     ready: Arc<Condvar>,
     etags: Mutex<EtagCache>,
     pulls: Mutex<PrCache>,
+    finished_pulls: Mutex<FinishedPulls>,
     streams_listening: Mutex<HashSet<String>>,
     jitter_counter: AtomicU64,
 }
@@ -1012,6 +1082,7 @@ impl GitHubClient {
             ready: Arc::new(Condvar::new()),
             etags: Mutex::new(EtagCache::default()),
             pulls: Mutex::new(PrCache::default()),
+            finished_pulls: Mutex::new(FinishedPulls::default()),
             streams_listening: Mutex::new(HashSet::new()),
             jitter_counter: AtomicU64::new(1),
         }
@@ -1065,6 +1136,20 @@ impl GitHubClient {
     #[must_use]
     pub fn is_stream_listening(&self, page: &PullPage) -> bool {
         locked(&self.streams_listening).contains(page.url())
+    }
+
+    pub fn note_pull_state(&self, page: &PullPage, standing: PullStanding) {
+        locked(&self.finished_pulls).note(page, standing);
+    }
+
+    #[must_use]
+    pub fn is_pull_finished(&self, page: &GitHubPullPage) -> bool {
+        locked(&self.finished_pulls).contains(page)
+    }
+
+    #[must_use]
+    pub fn finished_pulls(&self) -> Vec<GitHubPullPage> {
+        locked(&self.finished_pulls).pages()
     }
 
     #[must_use]
@@ -1440,6 +1525,15 @@ impl GitHubClient {
             }
             cache.mark_batch_fresh(repo_key, now);
         }
+        {
+            let mut finished = locked(&self.finished_pulls);
+            for item in &parsed.pulls {
+                finished.note(
+                    &item.pulled.pull_request.page,
+                    PullStanding::of_open(item.pulled.pull_request.is_open()),
+                );
+            }
+        }
         Ok(BatchOutcome::Fetched {
             pulls: parsed.pulls,
             has_more: parsed.has_more,
@@ -1535,6 +1629,10 @@ impl GitHubClient {
     }
 
     pub fn cache_pulled(&self, pulled: &Pulled) {
+        self.note_pull_state(
+            &pulled.pull_request.page,
+            PullStanding::of_open(pulled.pull_request.is_open()),
+        );
         locked(&self.pulls).insert_pulled(pulled, true, Instant::now());
     }
 
@@ -3914,5 +4012,43 @@ mod tests {
             assert_eq!(read, Ok(BranchPullsOutcome::Unsupported));
         }
         assert_eq!(transport.calls(), 1);
+    }
+
+    #[test]
+    fn finished_pulls_records_closed_clears_reopened_ignores_non_github_and_is_bounded() {
+        let transport = ScriptedTransport::new(Vec::new());
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let merged = super::GitHubPullPage::parse("https://github.com/Owner/Repo/pull/7").unwrap();
+        let merged_lower =
+            super::GitHubPullPage::parse("https://github.com/owner/repo/pull/7").unwrap();
+        let ghe = PullPage::parse("https://ghe.example.com/owner/repo/pull/7").unwrap();
+
+        assert!(!client.is_pull_finished(&merged));
+        client.note_pull_state(merged.as_pull_page(), super::PullStanding::Finished);
+        assert!(client.is_pull_finished(&merged));
+        assert!(client.is_pull_finished(&merged_lower));
+        assert_eq!(client.finished_pulls().len(), 1);
+
+        client.note_pull_state(merged_lower.as_pull_page(), super::PullStanding::Open);
+        assert!(!client.is_pull_finished(&merged));
+        assert_eq!(client.finished_pulls(), Vec::<super::GitHubPullPage>::new());
+
+        client.note_pull_state(&ghe, super::PullStanding::Finished);
+        assert_eq!(client.finished_pulls(), Vec::<super::GitHubPullPage>::new());
+
+        for number in 1..=(super::FINISHED_PULLS_MAX + 5) {
+            let page =
+                PullPage::parse(&format!("https://github.com/owner/repo/pull/{number}")).unwrap();
+            client.note_pull_state(&page, super::PullStanding::Finished);
+        }
+        assert_eq!(client.finished_pulls().len(), super::FINISHED_PULLS_MAX);
+        let evicted = super::GitHubPullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
+        let kept = super::GitHubPullPage::parse(&format!(
+            "https://github.com/owner/repo/pull/{}",
+            super::FINISHED_PULLS_MAX + 5
+        ))
+        .unwrap();
+        assert!(!client.is_pull_finished(&evicted));
+        assert!(client.is_pull_finished(&kept));
     }
 }
