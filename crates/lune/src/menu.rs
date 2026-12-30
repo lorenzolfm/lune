@@ -164,6 +164,7 @@ pub enum Label {
     Key(KeyCode, KeyModifiers),
     Two(GraphicChar, GraphicChar),
     Chord(GraphicChar, GraphicChar),
+    Pair((KeyCode, KeyModifiers), (KeyCode, KeyModifiers)),
 }
 
 impl Label {
@@ -189,10 +190,30 @@ impl Label {
         )
     }
 
+    pub const fn pair(first: (KeyCode, KeyModifiers), second: (KeyCode, KeyModifiers)) -> Label {
+        assert!(
+            !matches!(first.0, KeyCode::Modifier(_)),
+            "label pair keys are not bare modifiers"
+        );
+        assert!(
+            !matches!(second.0, KeyCode::Modifier(_)),
+            "label pair keys are not bare modifiers"
+        );
+        assert!(
+            !matches!(first, (KeyCode::Char(_), KeyModifiers::NONE)),
+            "unmodified character key pairs use Label::two"
+        );
+        assert!(
+            !matches!(second, (KeyCode::Char(_), KeyModifiers::NONE)),
+            "unmodified character key pairs use Label::two"
+        );
+        Label::Pair(first, second)
+    }
+
     fn pressed(self) -> Option<KeyEvent> {
         match self {
             Label::Key(code, modifiers) => Some(KeyEvent::new(code, modifiers)),
-            Label::Two(..) | Label::Chord(..) => None,
+            Label::Two(..) | Label::Chord(..) | Label::Pair(..) => None,
         }
     }
 }
@@ -202,6 +223,14 @@ impl std::fmt::Display for Label {
         let (code, modifiers) = match *self {
             Label::Two(first, second) | Label::Chord(first, second) => {
                 return write!(f, "{first} {second}");
+            }
+            Label::Pair((first_code, first_modifiers), (second_code, second_modifiers)) => {
+                return write!(
+                    f,
+                    "{} / {}",
+                    Label::Key(first_code, first_modifiers),
+                    Label::Key(second_code, second_modifiers)
+                );
             }
             Label::Key(code, modifiers) => (code, modifiers),
         };
@@ -1399,6 +1428,20 @@ impl BareKey {
 
 pub(crate) const fn bare(key: &KeyEvent) -> bool {
     key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
+
+pub(crate) fn vertical_shift(key: &KeyEvent) -> Option<isize> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    if !matches!(key.modifiers, KeyModifiers::SHIFT | KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(-1),
+        KeyCode::Down => Some(1),
+        _ => None,
+    }
 }
 
 pub fn closes(key: &KeyEvent) -> bool {
@@ -2745,6 +2788,7 @@ impl Chain {
             | Offer::InboxCycleActivityFilter
             | Offer::FileCommand(_)
             | Offer::ClearOvernightOrders
+            | Offer::Reorder(_)
             | Offer::ScrollbackCommand(_)
             | Offer::Board(..)
             | Offer::Section(_)
@@ -2993,12 +3037,19 @@ impl Default for Toggles {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReorderKind {
+    Work,
+    Flow,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
     pane: ActivePane,
+    reorder: Option<ReorderKind>,
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: Toggle,
@@ -3208,6 +3259,7 @@ enum Offer<'t> {
     InboxCycleActivityFilter,
     FileCommand(FileCommand),
     ClearOvernightOrders,
+    Reorder(ReorderKind),
     ScrollbackCommand(ScrollbackCommand),
     Board(Option<WorktreeId>, BoardTab),
     Section(Showing),
@@ -3330,6 +3382,7 @@ impl Context {
             focus,
             origin,
             pane: ActivePane::Plain,
+            reorder: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: Toggle::Off,
@@ -3437,6 +3490,30 @@ impl Context {
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = Toggle::of(hands_free);
+        self
+    }
+
+    #[must_use]
+    pub fn with_reorder(mut self, reorder: Option<ReorderKind>) -> Context {
+        if let Some(kind) = reorder {
+            assert_eq!(
+                self.origin,
+                Origin::Sidebar,
+                "reorder applies only to sidebar contexts"
+            );
+            match kind {
+                ReorderKind::Work => assert_eq!(
+                    self.pane,
+                    ActivePane::Plain,
+                    "work reorder applies only on a plain sidebar pane"
+                ),
+                ReorderKind::Flow => assert!(
+                    matches!(self.pane, ActivePane::Plain | ActivePane::WaitingOrders),
+                    "flow reorder applies only on a flows sidebar pane"
+                ),
+            }
+        }
+        self.reorder = reorder;
         self
     }
 
@@ -3676,6 +3753,7 @@ impl Context {
     #[must_use]
     pub fn with_pane(mut self, pane: ActivePane) -> Context {
         self.pane = pane;
+        self.reorder = None;
         self
     }
 
@@ -3769,6 +3847,9 @@ impl Context {
     #[must_use]
     pub fn with_origin(mut self, origin: Origin) -> Context {
         self.origin = origin;
+        if origin != Origin::Sidebar {
+            self.reorder = None;
+        }
         self
     }
 
@@ -4561,9 +4642,14 @@ impl Context {
             Action::LogOpen => Offer::Log(LogCommand::Open),
             Action::LogClose => Offer::Log(LogCommand::Close),
             Action::LogYank => Offer::Log(LogCommand::Yank),
+            Action::Reorder => {
+                if self.origin != Origin::Sidebar {
+                    return None;
+                }
+                Offer::Reorder(self.reorder?)
+            }
             Action::Search
             | Action::NeedsYou
-            | Action::Reorder
             | Action::PastedWorktree
             | Action::PastedReview
             | Action::PastedTackle
@@ -5003,6 +5089,7 @@ pub enum InteractiveDid {
     ToggleInboxActivity,
     CycleInboxActivityFilter,
     ClearOvernightOrders,
+    Reorder(ReorderKind),
     Closed(Done),
 }
 
@@ -6781,6 +6868,7 @@ impl InteractiveMenu {
             Offer::InboxCycleActivityFilter => InteractiveDid::CycleInboxActivityFilter,
             Offer::FileCommand(command) => InteractiveDid::Closed(Done::FileCommand(command)),
             Offer::ClearOvernightOrders => InteractiveDid::ClearOvernightOrders,
+            Offer::Reorder(kind) => InteractiveDid::Reorder(kind),
             Offer::ScrollbackCommand(command) => {
                 InteractiveDid::Closed(Done::ScrollbackCommand(command))
             }
@@ -10071,7 +10159,21 @@ fn format_single_key_label(
             let first = alt_char(remaps, first.get());
             format!("Alt {first} {second}")
         }
-        _ => label.to_string(),
+        (Label::Pair(first, second), _) => {
+            assert!(
+                !matches!(first, (KeyCode::Char(_), KeyModifiers::NONE)),
+                "Label::Pair first key is non-character or modified"
+            );
+            assert!(
+                !matches!(second, (KeyCode::Char(_), KeyModifiers::NONE)),
+                "Label::Pair second key is non-character or modified"
+            );
+            label.to_string()
+        }
+        (
+            Label::Key(..) | Label::Two(..) | Label::Chord(..),
+            SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled,
+        ) => label.to_string(),
     }
 }
 
@@ -10098,7 +10200,7 @@ fn normal_key_has_menu_fallback(label: Label) -> bool {
             ),
             KeyModifiers::NONE
         )
-    )
+    ) || label == Label::char(Command::Reorder.key())
 }
 
 fn visual_key_has_menu_fallback(label: Label) -> bool {
@@ -10979,6 +11081,9 @@ mod tests {
             InteractiveDid::ClearOvernightOrders => {
                 panic!("the menu cleared overnight orders")
             }
+            InteractiveDid::Reorder(kind) => {
+                panic!("the menu entered reorder mode for {kind:?}")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -11031,6 +11136,7 @@ mod tests {
             InteractiveDid::ToggleInboxActivity => "ToggleInboxActivity",
             InteractiveDid::CycleInboxActivityFilter => "CycleInboxActivityFilter",
             InteractiveDid::ClearOvernightOrders => "ClearOvernightOrders",
+            InteractiveDid::Reorder(_) => "Reorder",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -11104,7 +11210,7 @@ mod tests {
                     chords.push((lead, follow));
                     vec![lead.get()]
                 }
-                Label::Key(..) => Vec::new(),
+                Label::Key(..) | Label::Pair(..) => Vec::new(),
             })
             .collect();
         for c in &named {
@@ -11812,6 +11918,7 @@ mod tests {
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
+            worktree_on(Machine::Local).with_reorder(Some(ReorderKind::Work)),
             worktree_on(Machine::Local)
                 .with_pane(ActivePane::Findings(ReviewFindingsContext::OnFinding)),
             worktree_on(Machine::Local).with_pane(full_diff_panel()),
@@ -16828,6 +16935,7 @@ mod tests {
                             | InteractiveDid::ToggleInboxActivity
                             | InteractiveDid::CycleInboxActivityFilter
                             | InteractiveDid::ClearOvernightOrders
+                            | InteractiveDid::Reorder(_)
                     ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
@@ -18725,6 +18833,7 @@ mod tests {
     fn disabled_mode_keys_with_a_menu_action_name_the_menu() {
         let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
         for (group_name, expected_desc) in [
+            ("Flows", "Hold a flow of Up next"),
             ("Overnight queue", "Clear orders that need you"),
             ("Reviews", "Show or hide hidden reviews"),
             ("Inbox", "Mark need done"),
@@ -19174,6 +19283,172 @@ mod tests {
             panic!("expected compact-prompt fallback to succeed");
         };
         assert!(argv.args().iter().any(|arg| arg.contains(&long_path)));
+    }
+
+    #[test]
+    fn vertical_shift_accepts_shift_and_alt_arrows_only() {
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+            Some(-1)
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+            Some(1)
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
+            Some(-1)
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
+            Some(1)
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)),
+            None
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(
+                KeyCode::Up,
+                KeyModifiers::SHIFT | KeyModifiers::ALT
+            )),
+            None
+        );
+        assert_eq!(
+            vertical_shift(&KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            None
+        );
+        let release =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::SHIFT, KeyEventKind::Release);
+        assert_eq!(vertical_shift(&release), None);
+        assert_eq!(
+            BareKey::parse(&KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT))
+                .map(BareKey::code),
+            Some(KeyCode::Char('J'))
+        );
+    }
+
+    #[test]
+    fn action_reorder_is_offered_for_reorderable_work_and_flow_contexts_only() {
+        let plain = worktree_on(Machine::Local);
+        assert!(!plain.fits(Action::Reorder));
+
+        let work = worktree_on(Machine::Local).with_reorder(Some(ReorderKind::Work));
+        assert!(work.fits(Action::Reorder));
+        assert!(matches!(
+            Menu::acting(MenuId::first(), &work, Action::Reorder, PICKED, Begun::Menu),
+            InteractiveDid::Reorder(ReorderKind::Work)
+        ));
+        assert!(
+            !work
+                .clone()
+                .with_pane(ActivePane::Plain)
+                .fits(Action::Reorder)
+        );
+        assert!(
+            !work
+                .clone()
+                .with_origin(Origin::Views)
+                .fits(Action::Reorder)
+        );
+
+        let flow = worktree_on(Machine::Local)
+            .with_pane(ActivePane::WaitingOrders)
+            .with_reorder(Some(ReorderKind::Flow));
+        assert!(flow.fits(Action::Reorder));
+        assert!(flow.fits(Action::ClearOvernightOrders));
+        assert!(matches!(
+            Menu::acting(MenuId::first(), &flow, Action::Reorder, PICKED, Begun::Menu),
+            InteractiveDid::Reorder(ReorderKind::Flow)
+        ));
+        assert!(!flow.with_pane(full_diff_panel()).fits(Action::Reorder));
+    }
+
+    #[test]
+    fn reorder_legends_format_correctly_across_all_shortcut_modes() {
+        let disabled_keys = [
+            (
+                Label::pair(
+                    (KeyCode::Up, KeyModifiers::NONE),
+                    (KeyCode::Down, KeyModifiers::NONE),
+                ),
+                "Grow",
+            ),
+            (
+                Label::pair(
+                    (KeyCode::Up, KeyModifiers::SHIFT),
+                    (KeyCode::Down, KeyModifiers::SHIFT),
+                ),
+                "Move",
+            ),
+            (Label::code(KeyCode::Tab), "Worktree, then project"),
+            (Label::code(KeyCode::Esc), "Done"),
+        ];
+        let (disabled_lines, _) = shortcuts(
+            "Reorder",
+            &disabled_keys,
+            60,
+            10,
+            SingleKeyShortcuts::Disabled,
+            false,
+        );
+        let disabled_text: String = disabled_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(disabled_text.contains("Up / Down"), "{disabled_text}");
+        assert!(
+            disabled_text.contains("Shift Up / Shift Down"),
+            "{disabled_text}"
+        );
+        assert!(disabled_text.contains("Tab"), "{disabled_text}");
+        assert!(disabled_text.contains("Esc"), "{disabled_text}");
+        assert!(!disabled_text.contains("off"), "{disabled_text}");
+
+        let char_keys = [
+            (Label::two('j', 'k'), "Grow"),
+            (Label::two('J', 'K'), "Move"),
+            (Label::char('v'), "Worktree, then project"),
+            (Label::code(KeyCode::Esc), "Done"),
+        ];
+        let (enabled_lines, _) = shortcuts(
+            "Reorder",
+            &char_keys,
+            60,
+            10,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let enabled_text: String = enabled_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(enabled_text.contains("j k"), "{enabled_text}");
+        assert!(enabled_text.contains("J K"), "{enabled_text}");
+        assert!(enabled_text.contains('v'), "{enabled_text}");
+
+        let (alt_lines, _) = shortcuts(
+            "Reorder",
+            &char_keys,
+            60,
+            10,
+            SingleKeyShortcuts::Alt,
+            false,
+        );
+        let alt_text: String = alt_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(alt_text.contains("Alt j / Alt k"), "{alt_text}");
+        assert!(alt_text.contains("Alt J / Alt K"), "{alt_text}");
+        assert!(alt_text.contains("Alt v"), "{alt_text}");
     }
 
     fn agent_view_context() -> Context {
