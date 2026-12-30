@@ -110,8 +110,9 @@ struct GridCanvas: View {
 
     var body: some View {
         let font = Font.system(size: size, design: .monospaced)
-        _ = store.revision
+        let revision = store.revision
         Canvas { context, _ in
+            _ = revision
             let drawn = store.clampedRows(for: visibleRows)
             for index in drawn {
                 let row = store.row(at: index)
