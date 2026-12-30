@@ -89,6 +89,7 @@ impl<'a> Vars<'a> {
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
             "CODEX_HOME",
             "CODEX_EXEC_SERVER_URL",
             "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",

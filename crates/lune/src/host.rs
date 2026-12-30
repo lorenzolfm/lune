@@ -49,7 +49,7 @@ use lune_protocol::github::{
 use lune_protocol::said::Said;
 use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
-use luned::asks::Marked;
+use luned::asks::{CommandHarness, Marked};
 use luned::changes::Unchanged;
 use luned::issues::{DraftIssue, ListedRemotes, OnGitHub};
 use luned::keys::SingleKeyShortcuts;
@@ -3431,6 +3431,7 @@ enum MakeWorktree {
         asked: talk::Asked,
         folder: Dir,
         held: Option<talk::Held>,
+        harness: CommandHarness,
         at: SystemTime,
     },
 }
@@ -6994,11 +6995,12 @@ impl Runner {
                     asked,
                     folder,
                     held,
+                    harness,
                     at,
                 } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "Talk view");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
-                        talk::opened(&luned, &folder, asked, held.as_ref(), at)
+                        talk::opened(&luned, &folder, asked, held.as_ref(), harness, at)
                     });
                     Made::Worktree {
                         on: Machine::Local,
@@ -16195,6 +16197,16 @@ impl App {
             Ok(at) => at.clone(),
             Err(why) => return self.sidebar.notify(Level::Error, format!("talk: {why}")),
         };
+        self.open_talk_at(at, asked, None, wall);
+    }
+
+    fn open_talk_at(
+        &mut self,
+        at: Dir,
+        asked: talk::Asked,
+        resolved_harness: Option<CommandHarness>,
+        wall: SystemTime,
+    ) {
         let projects = self.projected.projects(&Machine::Local);
         match talk::found(projects, &at, asked) {
             talk::Found::Shown { worktree, view } => {
@@ -16203,10 +16215,22 @@ impl App {
                 self.offer_fresh_talk(worktree, view);
             }
             talk::Found::Opens(held) => {
+                let harness = if let Some(harness) = resolved_harness {
+                    harness
+                } else {
+                    let prompt_runner = self.sidebar.launch_choices().prompt_runner();
+                    match talk::harness_for(prompt_runner) {
+                        Ok(harness) => harness,
+                        Err(why) => {
+                            return self.sidebar.notify(Level::Warn, format!("talk: {why}"));
+                        }
+                    }
+                };
                 self.make_worktree(MakeWorktree::Talk {
                     asked,
                     folder: at,
                     held,
+                    harness,
                     at: wall,
                 });
             }
@@ -17726,6 +17750,18 @@ impl App {
             ),
             (Ok(_), true) => {
                 let has_talk = self.talk_status() != Talking::Gone;
+                let opening = if has_talk {
+                    None
+                } else {
+                    let prompt_runner = self.sidebar.launch_choices().prompt_runner();
+                    match talk::harness_for(prompt_runner) {
+                        Ok(harness) => Some(harness),
+                        Err(why) => {
+                            self.notice_at(Level::Warn, format!("talk: {why}"), now);
+                            return;
+                        }
+                    }
+                };
                 assert!(
                     self.hands_free.talk.turn(true),
                     "hands-free was off before arming"
@@ -17735,8 +17771,8 @@ impl App {
                 self.sync_echo();
                 let root = PathBuf::from(at.as_str());
                 self.queue_effect(Effect::TalkSpeakOn(root));
-                if !has_talk {
-                    self.open_talk(talk::Asked::Open, now.system);
+                if let Some(harness) = opening {
+                    self.open_talk_at(at, talk::Asked::Open, Some(harness), now.system);
                 }
                 (
                     Level::Info,
@@ -33262,6 +33298,107 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }) if folder.as_str() == TALK
             )),
             "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn open_talk_uses_configured_prompt_runner_and_warns_on_unsupported() {
+        use crate::actions::Action;
+
+        const TALK: &str = "/s/lune/Talk";
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse(TALK).unwrap());
+        app.sidebar.agent_config_at(config.clone());
+
+        std::fs::write(&config, "[agents]\nprompt_runner = \"pi\"\n").unwrap();
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        app.follow(asked, now);
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Talk {
+                    asked: talk::Asked::Open,
+                    harness: CommandHarness::Pi,
+                    ..
+                })
+            )),
+            "{effects:?}"
+        );
+
+        for unsupported in ["codex", "agy"] {
+            std::fs::write(
+                &config,
+                format!("[agents]\nprompt_runner = {unsupported:?}\n"),
+            )
+            .unwrap();
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+            app.follow(asked, now);
+            let effects = app.take_effects();
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Make(MakeWorktree::Talk { .. }))),
+                "{unsupported} must not launch Talk: {effects:?}"
+            );
+            let newest = app.sidebar.notices().newest().unwrap_or_default();
+            assert!(
+                newest.contains(unsupported) && newest.contains("claude") && newest.contains("pi"),
+                "{newest}"
+            );
+        }
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn hands_free_does_not_arm_when_talk_prompt_runner_is_unsupported() {
+        use crate::actions::Action;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[agents]\nprompt_runner = \"codex\"\n").unwrap();
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        hold_voice(&mut app, &state, now);
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.sidebar.agent_config_at(config);
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+
+        let context = app.context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+        app.follow(asked, now);
+
+        assert!(!app.hands_free.talk.on());
+        assert!(!app.context().hands_free());
+        let effects = app.take_effects();
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::TalkSpeakOn(_) | Effect::Make(MakeWorktree::Talk { .. })
+            )),
+            "{effects:?}"
+        );
+        let newest = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(
+            newest.contains("codex") && newest.contains("claude") && newest.contains("pi"),
+            "{newest}"
         );
     }
 

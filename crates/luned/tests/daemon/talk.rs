@@ -828,3 +828,134 @@ fn overnight_queue_starts_a_flow_leaves_closed_issues_and_briefs_from_the_journa
         "{read}"
     );
 }
+
+#[test]
+fn proactive_brief_surfaces_error_for_unsupported_prompt_runner_without_running_claude() {
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+
+    let host = Host::new();
+    let home = host.home.path().to_owned();
+    let claude_marker = home.join("claude-should-not-run");
+    script(
+        &host.bin().join("claude"),
+        &format!("touch {}\nexit 1\n", claude_marker.display()),
+    );
+
+    schedule_brief_now(&home);
+    let config_path = home.join(".config/lune/config.toml");
+    let mut existing = fs::read_to_string(&config_path).unwrap();
+    existing.push_str("\n[agents]\nprompt_runner = \"codex\"\n");
+    fs::write(&config_path, existing).unwrap();
+
+    let _daemon = start(host.vars()).unwrap();
+    let sock = folder_in(host.runtime.path()).unwrap().socket();
+    let patience = NonZeroDuration::new(PATIENCE).unwrap();
+    let core = Core::over_socket("here", sock, patience, waits::again).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let failed = eventually(
+        "luned reports BriefError for unsupported prompt_runner",
+        || {
+            let fetched = runtime
+                .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+                .ok()?;
+            fetched.error.is_some().then_some(fetched)
+        },
+    );
+    let error = failed.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("codex") && error.contains("claude") && error.contains("pi"),
+        "{error}"
+    );
+    assert!(
+        !claude_marker.exists(),
+        "unsupported prompt_runner must not silently invoke claude"
+    );
+}
+
+#[test]
+fn pi_proactive_brief_and_desktop_talk_share_default_session_store() {
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+
+    let owned = Owned::new();
+    let home = owned.host.home.path().to_owned();
+    let home_str = home.display();
+    script(
+        &owned.host.bin().join("pi"),
+        &format!(
+            "headless=0\n\
+             session=''\n\
+             prev=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = '-p' ]; then headless=1; fi\n\
+               if [ \"$arg\" = '--session-dir' ]; then\n\
+                 echo 'unexpected --session-dir for Talk' >&2\n\
+                 exit 9\n\
+               fi\n\
+               case \"$prev\" in\n\
+                 --session-id|--session) session=\"$arg\" ;;\n\
+               esac\n\
+               prev=\"$arg\"\n\
+             done\n\
+             n=1\n\
+             while [ -e {home_str}/pi-ran-$n ]; do n=$((n + 1)); done\n\
+             printf '%s\\n' \"$@\" > {home_str}/pi-ran.part\n\
+             mv {home_str}/pi-ran.part {home_str}/pi-ran-$n\n\
+             if [ \"$headless\" = '1' ]; then\n\
+               cat >/dev/null\n\
+               mkdir -p {home_str}/.pi/agent/sessions/--talk--\n\
+               printf '%s\\n' '{{\"type\":\"message\",\"id\":\"m1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Pi brief ready.\"}}]}}}}' > {home_str}/.pi/agent/sessions/--talk--/20261229_\"$session\".jsonl\n\
+               printf '{{\"type\":\"session\",\"id\":\"%s\"}}\\n' \"$session\"\n\
+               printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Pi brief ready.\"}}],\"stopReason\":\"stop\"}}}}'\n\
+               printf '%s\\n' '{{\"type\":\"agent_settled\"}}'\n\
+               exit 0\n\
+             fi\n\
+             while read -r line; do :; done\n"
+        ),
+    );
+
+    schedule_brief_now(&home);
+    let config_path = home.join(".config/lune/config.toml");
+    let mut existing = fs::read_to_string(&config_path).unwrap();
+    existing.push_str("\n[agents]\nprompt_runner = \"pi\"\n");
+    fs::write(&config_path, existing).unwrap();
+
+    let sock = folder_in(owned.host.runtime.path()).unwrap().socket();
+    let patience = NonZeroDuration::new(PATIENCE).unwrap();
+    let core = Core::over_socket("here", sock, patience, waits::again).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let brief = eventually("luned prepares the scheduled Pi Talk brief", || {
+        let fetched = runtime
+            .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+            .ok()?;
+        (!fetched.preparing && fetched.brief.is_some()).then_some(fetched)
+    });
+    assert_eq!(brief.brief.as_deref(), Some("Pi brief ready."));
+    let session = brief.session.expect("brief carries Talk's session id");
+
+    talk(&owned.host, "--open");
+    let second = eventually(
+        "desktop Talk launches pi resuming the brief session",
+        || {
+            let said = fs::read_to_string(home.join("pi-ran-2")).ok()?;
+            said.ends_with('\n').then_some(said)
+        },
+    );
+    let args: Vec<&str> = second.lines().collect();
+    assert_eq!(
+        args,
+        ["--session", session.as_str()],
+        "desktop Pi Talk must resume the session prepared by headless Pi Talk"
+    );
+}

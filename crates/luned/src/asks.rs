@@ -1744,7 +1744,7 @@ impl Asked {
                 };
                 folder.prepare().map_err(failed)?;
                 let session = folder
-                    .resolve_headless_session(talk::transcript)
+                    .resolve_headless_session(|session| talk::transcript_for(*harness, session))
                     .map_err(failed)?;
                 talk_run(
                     *harness,
@@ -2123,17 +2123,13 @@ fn claude_talk(
 fn pi_talk(
     folder: &Path,
     gate_path: &Path,
-    session_dir: &Path,
     session: &HeadlessSession,
     turn: Option<Turn>,
     tools_mode: TalkTools,
     options: &LaunchOptions,
 ) -> Command {
     let mut pi = Command::new(Harness::Pi.program());
-    pi.args(["-p", "--mode", "json"])
-        .args(headless::PI_BARE)
-        .arg("--session-dir")
-        .arg(session_dir);
+    pi.args(["-p", "--mode", "json"]).args(headless::PI_BARE);
     if let Some(model) = &options.model {
         pi.args(["--model", model.as_str()]);
     }
@@ -2171,16 +2167,7 @@ fn talk_run(
         }),
         CommandHarness::Pi => {
             let gate = gate_for(allowlist).map_err(|error| ungated(&error))?;
-            let session_dir = pi_sessions_folder()?;
-            let command = pi_talk(
-                folder,
-                gate.path(),
-                &session_dir,
-                session,
-                turn,
-                tools_mode,
-                options,
-            );
+            let command = pi_talk(folder, gate.path(), session, turn, tools_mode, options);
             Ok(Run {
                 command,
                 reader: Reader::pi_gated(),
@@ -2198,7 +2185,7 @@ pub(crate) fn run_talk_brief_with(
     let failed = |error: io::Error| format!("Talk's folder {}: {error}", folder.root().display());
     folder.prepare().map_err(failed)?;
     let resolved = folder
-        .resolve_headless_session(talk::transcript)
+        .resolve_headless_session(|session| talk::transcript_for(harness, session))
         .map_err(failed)?;
     let session = resolved.session().clone();
     let Run {
@@ -5245,6 +5232,10 @@ console.log(JSON.stringify(results));
                                 .windows(2)
                                 .any(|w| w == ["--session-id", id.as_str()]),
                             "pi talk passes --session-id for both fresh and resumed sessions: {pi_args:?}"
+                        );
+                        assert!(
+                            !pi_args.iter().any(|arg| arg == "--session-dir"),
+                            "pi talk uses Pi's default session store so interactive Talk can resume it: {pi_args:?}"
                         );
                         assert!(run.gate.is_some());
                     }

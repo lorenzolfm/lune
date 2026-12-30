@@ -59,6 +59,15 @@ pub fn folder() -> Option<Folder> {
     Folder::parse(path)
 }
 
+#[must_use]
+pub fn sessions_folder() -> Option<Folder> {
+    let set = |name| std::env::var_os(name).filter(|value: &OsString| !value.is_empty());
+    if let Some(dir) = set("PI_CODING_AGENT_SESSION_DIR").map(PathBuf::from) {
+        return Folder::parse(dir);
+    }
+    Folder::parse(folder()?.as_path().join("sessions"))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawFile {
