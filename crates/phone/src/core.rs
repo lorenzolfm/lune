@@ -2542,4 +2542,169 @@ mod tests {
             ));
         });
     }
+
+    struct TcpIncoming(tokio::net::TcpListener);
+
+    impl tokio_stream::Stream for TcpIncoming {
+        type Item = std::io::Result<tokio::net::TcpStream>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0
+                .poll_accept(cx)
+                .map(|accepted| Some(accepted.map(|(stream, _)| stream)))
+        }
+    }
+
+    #[derive(Clone)]
+    struct RejectDaemonRouter {
+        status: Status,
+    }
+
+    impl tonic::server::NamedService for RejectDaemonRouter {
+        const NAME: &'static str = "lune.v1.Daemon";
+    }
+
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for RejectDaemonRouter {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            std::future::ready(Ok(self.status.clone().into_http()))
+        }
+    }
+
+    async fn spawn_rejecting_daemon(handle: Handle, status: Status) -> (Arc<Core>, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = handle.spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RejectDaemonRouter { status })
+                .serve_with_incoming(TcpIncoming(listener))
+                .await;
+        });
+        let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        let core = Core::of(
+            "older-daemon".to_owned(),
+            handle,
+            positive::ANSWER_WAIT,
+            waits::again,
+            move || endpoint.connect_lazy(),
+        );
+        (core, server)
+    }
+
+    #[test]
+    fn older_daemon_unimplemented_optional_rpcs_degrade_cleanly() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (unimplemented_core, unimplemented_server) = spawn_rejecting_daemon(
+                runtime.handle().clone(),
+                Status::unimplemented("older luned"),
+            )
+            .await;
+
+            assert_eq!(
+                unimplemented_core.talk_brief(None).await,
+                Ok(TalkBrief::default())
+            );
+            assert_eq!(
+                unimplemented_core
+                    .retry_talk_brief(Some("mac".to_owned()))
+                    .await,
+                Ok(TalkBrief::default())
+            );
+            assert_eq!(
+                unimplemented_core
+                    .register_push_device(
+                        "device-token-prod".to_owned(),
+                        crate::model::PushEnvironment::Production,
+                        "dev.lune.ios".to_owned(),
+                    )
+                    .await,
+                Ok(())
+            );
+            assert_eq!(
+                unimplemented_core
+                    .register_push_device(
+                        "device-token-sandbox".to_owned(),
+                        crate::model::PushEnvironment::Sandbox,
+                        "dev.lune.ios".to_owned(),
+                    )
+                    .await,
+                Ok(())
+            );
+            assert_eq!(
+                unimplemented_core
+                    .unregister_push_device("device-token-prod".to_owned())
+                    .await,
+                Ok(())
+            );
+            assert_eq!(
+                unimplemented_core.list_overnight_queue(None).await,
+                Ok(None)
+            );
+
+            let (refused_core, refused_server) = spawn_rejecting_daemon(
+                runtime.handle().clone(),
+                Status::failed_precondition("daemon refused"),
+            )
+            .await;
+
+            assert!(matches!(
+                refused_core.talk_brief(None).await,
+                Err(Unanswered::Refused { .. })
+            ));
+            assert!(matches!(
+                refused_core.retry_talk_brief(Some("mac".to_owned())).await,
+                Err(Unanswered::Refused { .. })
+            ));
+            assert!(matches!(
+                refused_core
+                    .register_push_device(
+                        "device-token-prod".to_owned(),
+                        crate::model::PushEnvironment::Production,
+                        "dev.lune.ios".to_owned(),
+                    )
+                    .await,
+                Err(Unanswered::Refused { .. })
+            ));
+            assert!(matches!(
+                refused_core
+                    .register_push_device(
+                        "device-token-sandbox".to_owned(),
+                        crate::model::PushEnvironment::Sandbox,
+                        "dev.lune.ios".to_owned(),
+                    )
+                    .await,
+                Err(Unanswered::Refused { .. })
+            ));
+            assert!(matches!(
+                refused_core
+                    .unregister_push_device("device-token-prod".to_owned())
+                    .await,
+                Err(Unanswered::Refused { .. })
+            ));
+            assert!(matches!(
+                refused_core.list_overnight_queue(None).await,
+                Err(Unanswered::Refused { .. })
+            ));
+
+            unimplemented_server.abort();
+            refused_server.abort();
+        });
+    }
 }
