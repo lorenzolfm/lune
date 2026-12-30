@@ -1154,7 +1154,7 @@ fn pi_builtin_rule() -> TrustRule {
     );
     insert_flags(
         &mut flags,
-        &["--fork", "-n", "--name", "--session"],
+        &["--fork", "-n", "--name", "--session", "--session-id"],
         FlagAction::Drop,
         FlagValues::One,
     );

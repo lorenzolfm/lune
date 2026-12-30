@@ -16197,6 +16197,16 @@ impl App {
             Ok(at) => at.clone(),
             Err(why) => return self.sidebar.notify(Level::Error, format!("talk: {why}")),
         };
+        self.open_talk_at(at, asked, None, wall);
+    }
+
+    fn open_talk_at(
+        &mut self,
+        at: Dir,
+        asked: talk::Asked,
+        resolved_harness: Option<CommandHarness>,
+        wall: SystemTime,
+    ) {
         let projects = self.projected.projects(&Machine::Local);
         match talk::found(projects, &at, asked) {
             talk::Found::Shown { worktree, view } => {
@@ -16205,11 +16215,15 @@ impl App {
                 self.offer_fresh_talk(worktree, view);
             }
             talk::Found::Opens(held) => {
-                let prompt_runner = self.sidebar.launch_choices().prompt_runner();
-                let harness = match talk::harness_for(prompt_runner) {
-                    Ok(harness) => harness,
-                    Err(why) => {
-                        return self.sidebar.notify(Level::Warn, format!("talk: {why}"));
+                let harness = if let Some(harness) = resolved_harness {
+                    harness
+                } else {
+                    let prompt_runner = self.sidebar.launch_choices().prompt_runner();
+                    match talk::harness_for(prompt_runner) {
+                        Ok(harness) => harness,
+                        Err(why) => {
+                            return self.sidebar.notify(Level::Warn, format!("talk: {why}"));
+                        }
                     }
                 };
                 self.make_worktree(MakeWorktree::Talk {
@@ -17736,6 +17750,18 @@ impl App {
             ),
             (Ok(_), true) => {
                 let has_talk = self.talk_status() != Talking::Gone;
+                let opening = if has_talk {
+                    None
+                } else {
+                    let prompt_runner = self.sidebar.launch_choices().prompt_runner();
+                    match talk::harness_for(prompt_runner) {
+                        Ok(harness) => Some(harness),
+                        Err(why) => {
+                            self.notice_at(Level::Warn, format!("talk: {why}"), now);
+                            return;
+                        }
+                    }
+                };
                 assert!(
                     self.hands_free.talk.turn(true),
                     "hands-free was off before arming"
@@ -17745,8 +17771,8 @@ impl App {
                 self.sync_echo();
                 let root = PathBuf::from(at.as_str());
                 self.queue_effect(Effect::TalkSpeakOn(root));
-                if !has_talk {
-                    self.open_talk(talk::Asked::Open, now.system);
+                if let Some(harness) = opening {
+                    self.open_talk_at(at, talk::Asked::Open, Some(harness), now.system);
                 }
                 (
                     Level::Info,
@@ -33332,6 +33358,48 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 "{newest}"
             );
         }
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn hands_free_does_not_arm_when_talk_prompt_runner_is_unsupported() {
+        use crate::actions::Action;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[agents]\nprompt_runner = \"codex\"\n").unwrap();
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        hold_voice(&mut app, &state, now);
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.sidebar.agent_config_at(config);
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+
+        let context = app.context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+        app.follow(asked, now);
+
+        assert!(!app.hands_free.talk.on());
+        assert!(!app.context().hands_free());
+        let effects = app.take_effects();
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::TalkSpeakOn(_) | Effect::Make(MakeWorktree::Talk { .. })
+            )),
+            "{effects:?}"
+        );
+        let newest = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(
+            newest.contains("codex") && newest.contains("claude") && newest.contains("pi"),
+            "{newest}"
+        );
     }
 
     fn dashboard_laid() -> luned::Laid {

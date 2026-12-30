@@ -60,6 +60,7 @@ const INTERRUPTS: &str = "interrupt";
 
 const KEPT_BYTES_MAX: u64 = 128;
 const PROJECTS_LOOKED_MAX: usize = 4096;
+const PI_SESSIONS_LOOKED_MAX: usize = 1 << 16;
 const UUID_BYTES: usize = 36;
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -131,6 +132,7 @@ const SETTINGS: &str = r#"{
 const _: () = assert!(AWAY.as_secs() > 0);
 const _: () = assert!(KEPT_BYTES_MAX as usize > UUID_BYTES);
 const _: () = assert!(PROJECTS_LOOKED_MAX > 0);
+const _: () = assert!(PI_SESSIONS_LOOKED_MAX >= PROJECTS_LOOKED_MAX);
 const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
 const _: () = assert!(CHANNEL_CAP > 0);
 const _: () = assert!(DRAIN_MAX > 0);
@@ -307,6 +309,11 @@ impl Opening {
         if let Some(prompt) = self.prompt() {
             words.extend(["--".to_owned(), prompt]);
         }
+        assert_eq!(words[0], harness.harness().program());
+        assert!(
+            words.len() >= 3,
+            "Talk command holds program, session flag, and id"
+        );
         Argv::parse(words).expect("Talk's command is a command line")
     }
 
@@ -518,10 +525,61 @@ fn kept(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(text.trim().to_owned()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TalkTranscript {
+    harness: CommandHarness,
+    path: PathBuf,
+}
+
+fn pick_transcript(claude: Option<PathBuf>, pi: Option<PathBuf>) -> Option<TalkTranscript> {
+    match (claude, pi) {
+        (Some(path), None) => Some(TalkTranscript {
+            harness: CommandHarness::ClaudeCode,
+            path,
+        }),
+        (None, Some(path)) => Some(TalkTranscript {
+            harness: CommandHarness::Pi,
+            path,
+        }),
+        (None, None) => None,
+        (Some(claude), Some(pi)) => {
+            let claude_at = fs::metadata(&claude).and_then(|meta| meta.modified()).ok();
+            let pi_at = fs::metadata(&pi).and_then(|meta| meta.modified()).ok();
+            if pi_at > claude_at {
+                Some(TalkTranscript {
+                    harness: CommandHarness::Pi,
+                    path: pi,
+                })
+            } else {
+                Some(TalkTranscript {
+                    harness: CommandHarness::ClaudeCode,
+                    path: claude,
+                })
+            }
+        }
+    }
+}
+
+fn transcript_with_harness(session: &Session) -> Option<TalkTranscript> {
+    pick_transcript(
+        transcript_for(CommandHarness::ClaudeCode, session),
+        transcript_for(CommandHarness::Pi, session),
+    )
+}
+
+fn read_transcript_last_said(found: &TalkTranscript) -> Option<String> {
+    let read = match found.harness {
+        CommandHarness::ClaudeCode => {
+            transcripts::last_said(&found.path, TRANSCRIPT_FALLBACK_CHARS_MAX)
+        }
+        CommandHarness::Pi => transcripts::pi_last_said(&found.path, TRANSCRIPT_FALLBACK_CHARS_MAX),
+    };
+    read.ok().flatten()
+}
+
 #[must_use]
 pub fn transcript(session: &Session) -> Option<PathBuf> {
-    transcript_for(CommandHarness::ClaudeCode, session)
-        .or_else(|| transcript_for(CommandHarness::Pi, session))
+    transcript_with_harness(session).map(|found| found.path)
 }
 
 #[must_use]
@@ -532,13 +590,8 @@ pub fn transcript_for(harness: CommandHarness, session: &Session) -> Option<Path
             transcript_in(&claude.as_path().join("projects"), session)
         }
         CommandHarness::Pi => {
-            if let Some(pi) = crate::pi::folder()
-                && let Some(found) = pi_transcript_in(&pi.as_path().join("sessions"), session)
-            {
-                return Some(found);
-            }
-            let sessions = crate::asks::pi_sessions_folder().ok()?;
-            pi_transcript_in(&sessions, session)
+            let sessions = crate::pi::sessions_folder()?;
+            pi_transcript_in(sessions.as_path(), session)
         }
     }
 }
@@ -559,13 +612,14 @@ pub fn pi_transcript_in(sessions: &Path, session: &Session) -> Option<PathBuf> {
     let entries = fs::read_dir(sessions).ok()?;
     let mut looked = 0usize;
     for entry in entries.filter_map(Result::ok) {
-        if looked >= PROJECTS_LOOKED_MAX {
-            break;
+        if looked >= PI_SESSIONS_LOOKED_MAX {
+            return None;
         }
         looked += 1;
         let path = entry.path();
         if path.is_file() {
             if is_pi_session_file(&path, session) {
+                assert!(looked <= PI_SESSIONS_LOOKED_MAX);
                 return Some(path);
             }
             continue;
@@ -577,16 +631,18 @@ pub fn pi_transcript_in(sessions: &Path, session: &Session) -> Option<PathBuf> {
             continue;
         };
         for child in children.filter_map(Result::ok) {
-            if looked >= PROJECTS_LOOKED_MAX {
+            if looked >= PI_SESSIONS_LOOKED_MAX {
                 return None;
             }
             looked += 1;
             let file = child.path();
             if file.is_file() && is_pi_session_file(&file, session) {
+                assert!(looked <= PI_SESSIONS_LOOKED_MAX);
                 return Some(file);
             }
         }
     }
+    assert!(looked <= PI_SESSIONS_LOOKED_MAX);
     None
 }
 
@@ -1261,17 +1317,13 @@ fn wall_now(utc: SystemTime) -> Now {
     }
 }
 
-fn brief_harness_for(override_runner: Option<Harness>) -> Result<CommandHarness, String> {
-    harness_for(override_runner)
-}
-
 fn prepare_brief(
     core: &SyncSender<core::Command>,
     turn_gate: &Arc<TurnGate>,
     ask_sessions: &SessionModes,
     root_override: Option<&Path>,
 ) -> Result<BriefOutcome, String> {
-    let brief_harness = brief_harness_for(crate::agent_defaults::prompt_runner())?;
+    let brief_harness = harness_for(crate::agent_defaults::prompt_runner());
     prepare_brief_with(
         core,
         turn_gate,
@@ -1288,7 +1340,7 @@ fn prepare_brief_with<D, R>(
     turn_gate: &Arc<TurnGate>,
     ask_sessions: &SessionModes,
     root_override: Option<&Path>,
-    brief_harness: CommandHarness,
+    brief_harness: Result<CommandHarness, String>,
     deliver: D,
     run_brief: R,
 ) -> Result<BriefOutcome, String>
@@ -1343,6 +1395,7 @@ where
         }
     }
 
+    let brief_harness = brief_harness?;
     let (session, text) = run_brief(&talk_folder, brief_harness)?;
     if let Some(session_id) = SessionId::parse(session.as_str()) {
         ask_sessions.record(session_id, AskMode::Talk);
@@ -1381,6 +1434,14 @@ pub fn read_brief_snapshot(preparing: bool) -> BriefSnapshot {
 
 #[must_use]
 pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
+    read_brief_snapshot_with(root, preparing, transcript_with_harness)
+}
+
+fn read_brief_snapshot_with(
+    root: &Path,
+    preparing: bool,
+    find_transcript: impl Fn(&Session) -> Option<TalkTranscript>,
+) -> BriefSnapshot {
     let talk_folder = Folder::at(root.to_owned());
     let session = talk_folder.session().ok().flatten();
     let last_talk = talk_folder.last_talk().ok().flatten();
@@ -1402,9 +1463,8 @@ pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
         (Some(saved), Some(last)) if last > saved.at => {
             let from_transcript = session
                 .as_ref()
-                .and_then(transcript)
-                .and_then(|path| transcripts::last_said(&path, TRANSCRIPT_FALLBACK_CHARS_MAX).ok())
-                .flatten();
+                .and_then(&find_transcript)
+                .and_then(|found| read_transcript_last_said(&found));
             match from_transcript {
                 Some(text) => (Some(last), Some(text)),
                 None => (Some(saved.at), Some(saved.text)),
@@ -1414,9 +1474,8 @@ pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
         (None, Some(last)) => {
             let from_transcript = session
                 .as_ref()
-                .and_then(transcript)
-                .and_then(|path| transcripts::last_said(&path, TRANSCRIPT_FALLBACK_CHARS_MAX).ok())
-                .flatten();
+                .and_then(&find_transcript)
+                .and_then(|found| read_transcript_last_said(&found));
             (Some(last), from_transcript)
         }
         (None, None) => (None, None),
@@ -1782,7 +1841,7 @@ mod tests {
             &turn_gate,
             &ask_sessions,
             Some(dir.path()),
-            CommandHarness::Pi,
+            Err("talk supports claude and pi only, not codex; switch to claude or pi".to_owned()),
             |seen_key, seen_harness, seen_text| {
                 delivered = Some((seen_key, seen_harness, seen_text.to_owned()));
                 Ok(())
@@ -1820,7 +1879,7 @@ mod tests {
             &turn_gate,
             &ask_sessions,
             Some(dir.path()),
-            CommandHarness::ClaudeCode,
+            Ok(CommandHarness::ClaudeCode),
             |_key, _harness, _text| panic!("unknown harness must not be coerced to Claude"),
             |_folder, _harness| panic!("unknown live view should defer instead of headless brief"),
         )
@@ -1831,14 +1890,14 @@ mod tests {
 
     #[test]
     fn prepare_brief_runs_headless_brief_with_configured_harness() {
-        assert_eq!(brief_harness_for(None), Ok(CommandHarness::ClaudeCode));
+        assert_eq!(harness_for(None), Ok(CommandHarness::ClaudeCode));
         assert_eq!(
-            brief_harness_for(Some(Harness::ClaudeCode)),
+            harness_for(Some(Harness::ClaudeCode)),
             Ok(CommandHarness::ClaudeCode)
         );
-        assert_eq!(brief_harness_for(Some(Harness::Pi)), Ok(CommandHarness::Pi));
+        assert_eq!(harness_for(Some(Harness::Pi)), Ok(CommandHarness::Pi));
         for unsupported in [Harness::Codex, Harness::Antigravity] {
-            let err = brief_harness_for(Some(unsupported)).unwrap_err();
+            let err = harness_for(Some(unsupported)).unwrap_err();
             assert!(err.contains(unsupported.program()), "{err}");
             assert!(err.contains("claude") && err.contains("pi"), "{err}");
         }
@@ -1846,8 +1905,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (core_tx, core_rx) = mpsc::sync_channel::<core::Command>(4);
         let responder = std::thread::spawn(move || {
-            if let Ok(core::Command::TalkView { answer, .. }) = core_rx.recv() {
-                let _ = answer.send(None);
+            for _ in 0..2 {
+                if let Ok(core::Command::TalkView { answer, .. }) = core_rx.recv() {
+                    let _ = answer.send(None);
+                }
             }
         });
         let turn_gate = Arc::new(TurnGate::default());
@@ -1860,7 +1921,7 @@ mod tests {
             &turn_gate,
             &ask_sessions,
             Some(dir.path()),
-            CommandHarness::Pi,
+            Ok(CommandHarness::Pi),
             |_key, _harness, _text| panic!("no live view should not deliver"),
             |_folder, harness| {
                 ran_with = Some(harness);
@@ -1868,12 +1929,24 @@ mod tests {
             },
         )
         .unwrap();
-        responder.join().unwrap();
         assert_eq!(outcome, BriefOutcome::Prepared);
         assert_eq!(ran_with, Some(CommandHarness::Pi));
         let saved = load_brief(dir.path()).unwrap().unwrap();
         assert_eq!(saved.session, expected_session);
         assert_eq!(saved.text, "Morning brief ready.");
+
+        let unsupported_err = prepare_brief_with(
+            &core_tx,
+            &turn_gate,
+            &ask_sessions,
+            Some(dir.path()),
+            harness_for(Some(Harness::Codex)),
+            |_key, _harness, _text| panic!("no live view should not deliver"),
+            |_folder, _harness| panic!("unsupported runner must not invoke headless brief"),
+        )
+        .unwrap_err();
+        responder.join().unwrap();
+        assert!(unsupported_err.contains("codex"), "{unsupported_err}");
     }
 
     #[test]
@@ -1927,5 +2000,48 @@ mod tests {
         let direct = flat_root.path().join(format!("{session}.jsonl"));
         fs::write(&direct, "{}\n").unwrap();
         assert_eq!(pi_transcript_in(flat_root.path(), &session), Some(direct));
+    }
+
+    #[test]
+    fn brief_snapshot_reads_pi_transcript_and_prefers_newer_harness_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let talk_root = dir.path().join("Talk");
+        let folder = Folder::at(talk_root.clone());
+        let session = Session::of_bytes([0x55; 16]);
+        fs::create_dir_all(&talk_root).unwrap();
+        fs::write(talk_root.join(SESSION), format!("{session}\n")).unwrap();
+        let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        let later = earlier + Duration::from_secs(60);
+        folder.briefed(later).unwrap();
+
+        let claude_path = dir.path().join(format!("{session}.jsonl"));
+        fs::write(
+            &claude_path,
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Old Claude brief\"}]}}\n",
+        )
+        .unwrap();
+        let claude_file = File::options().write(true).open(&claude_path).unwrap();
+        claude_file.set_modified(earlier).unwrap();
+        drop(claude_file);
+
+        let pi_path = dir.path().join(format!("20261229_{session}.jsonl"));
+        fs::write(
+            &pi_path,
+            "{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fresh Pi brief\"}]}}\n",
+        )
+        .unwrap();
+        let pi_file = File::options().write(true).open(&pi_path).unwrap();
+        pi_file.set_modified(later).unwrap();
+        drop(pi_file);
+
+        let picked = pick_transcript(Some(claude_path.clone()), Some(pi_path.clone())).unwrap();
+        assert_eq!(picked.harness, CommandHarness::Pi);
+        assert_eq!(picked.path, pi_path);
+
+        let snapshot = read_brief_snapshot_with(&talk_root, false, |_| {
+            pick_transcript(Some(claude_path.clone()), Some(pi_path.clone()))
+        });
+        assert_eq!(snapshot.brief.as_deref(), Some("Fresh Pi brief"));
+        assert_eq!(snapshot.briefed_at, Some(later));
     }
 }

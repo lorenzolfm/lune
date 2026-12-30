@@ -2055,6 +2055,13 @@ pub fn last_said(path: &Path, chars_max: usize) -> io::Result<Option<String>> {
     ))
 }
 
+pub fn pi_last_said(path: &Path, chars_max: usize) -> io::Result<Option<String>> {
+    Ok(pi_last_said_in(
+        end(path, TAILS_BYTES, &PI_KINDS)?.as_str(),
+        chars_max,
+    ))
+}
+
 pub fn said_after(path: &Path, from: u64, chars_max: usize) -> io::Result<Option<String>> {
     let window = window_after(path, from)?;
     Ok(window.and_then(|window| last_said_in(&window, chars_max)))
@@ -2269,6 +2276,43 @@ fn last_said_in(end: &str, chars_max: usize) -> Option<String> {
             .map(str::trim);
         if let Some(said) = texts.find(|text| !text.is_empty()) {
             return Some(cut(said, chars_max));
+        }
+    }
+    None
+}
+
+fn pi_last_said_in(end: &str, chars_max: usize) -> Option<String> {
+    assert!(chars_max > 0, "something of what was said is kept");
+    for line in end.lines().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record["type"] != "message" {
+            continue;
+        }
+        let message = &record["message"];
+        if message["role"] != "assistant" {
+            continue;
+        }
+        match &message["content"] {
+            Value::String(text) => {
+                let said = text.trim();
+                if !said.is_empty() {
+                    return Some(cut(said, chars_max));
+                }
+            }
+            Value::Array(blocks) => {
+                let mut texts = blocks
+                    .iter()
+                    .rev()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .map(str::trim);
+                if let Some(said) = texts.find(|text| !text.is_empty()) {
+                    return Some(cut(said, chars_max));
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -4998,6 +5042,64 @@ mod tests {
         let literal_args = agy_args(&json!({"Query": "true", "Description": "123"}));
         assert_eq!(on_what(&literal_args).as_deref(), Some("123"));
         assert_eq!(literal_args["Query"], json!("true"));
+    }
+
+    #[test]
+    fn pi_last_said_reads_latest_non_empty_assistant_text_block() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("20261229_pi.jsonl");
+        let lines = [
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-session-1",
+                "cwd": "/state/lune/Talk"
+            }),
+            pi_message(
+                "m1",
+                None,
+                &json!({
+                    "role": "user",
+                    "content": "brief me"
+                }),
+            ),
+            pi_message(
+                "m2",
+                Some("m1"),
+                &json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Earlier update."},
+                        {"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "lune needs"}}
+                    ]
+                }),
+            ),
+            pi_message(
+                "m3",
+                Some("m2"),
+                &json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "checking"},
+                        {"type": "text", "text": "  Morning brief ready.  "}
+                    ]
+                }),
+            ),
+        ];
+        let body = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&path, body).unwrap();
+
+        assert_eq!(
+            pi_last_said(&path, 100).unwrap(),
+            Some("Morning brief ready.".to_owned())
+        );
+        assert_eq!(pi_last_said(&path, 7).unwrap(), Some("Morning…".to_owned()));
+        assert_eq!(pi_last_said_in("", 100), None);
     }
 
     fn pi_message(

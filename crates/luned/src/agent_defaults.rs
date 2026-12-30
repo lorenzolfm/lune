@@ -87,7 +87,7 @@ fn parse(content: &str) -> AgentDefaults {
         match parse_prompt_runner("agents.prompt_runner", runner) {
             Ok(harness) => {
                 loaded.prompt_runner = Some(harness);
-                if matches!(harness, Harness::Antigravity | Harness::Codex) {
+                if crate::asks::CommandHarness::for_talk(harness).is_err() {
                     loaded.warnings.push(format!(
                         "agents.prompt_runner: {} is not supported by Talk or general Ask, \
                          which require claude or pi",

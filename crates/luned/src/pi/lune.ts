@@ -57,6 +57,7 @@ const PI_RESUME_FLAGS: Readonly<Record<string, ResumeFlagSpec>> = {
   "-n": { action: "drop", values: "one" },
   "--name": { action: "drop", values: "one" },
   "--session": { action: "drop", values: "one" },
+  "--session-id": { action: "drop", values: "one" },
 };
 
 class OscToken {
