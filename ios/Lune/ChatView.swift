@@ -321,6 +321,7 @@ private struct ChatTranscript: View {
                 Text("Who would you like to chat with?")
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
+                    .accessibilityAddTraits(.isHeader)
                 LazyVGrid(columns: welcomeColumns, spacing: 10) {
                     ForEach(Harness.choices, id: \.self) { agent in
                         let selected = agent == thread.harness
