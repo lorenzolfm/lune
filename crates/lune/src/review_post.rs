@@ -24,9 +24,8 @@ use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::{self, Hint, PaneKey};
-use crate::moonlight;
-use crate::reach::{self, Luned};
-use crate::sidebar::{self, ACCENT, ERROR};
+use crate::modal;
+use crate::sidebar::ACCENT;
 
 const TITLE: &str = "Post review comments";
 
@@ -122,39 +121,20 @@ pub fn inspect(
     luned: &Path,
     events: &Events,
 ) -> Result<Asking, (Inspecting, jobs::Busy)> {
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => return Err((inspecting, busy)),
-    };
-    let Inspecting {
-        number,
-        on,
-        inspection,
-    } = inspecting;
-    let luned = luned.to_path_buf();
-    Ok(Asking::on_slot_due(
-        slot,
-        events,
-        move |inspected: Result<Result<InspectedReviewPost, String>, String>| {
-            Event::ReviewPostInspected {
-                number,
-                inspected: inspected.and_then(|inspected| inspected),
-            }
-        },
-        move |wanted, due| {
-            let inspected = match Luned::at(&luned, &on, reach::ANSWER) {
-                Ok(mut daemon) => {
-                    let Some(inspected) = daemon.inspect_review_post(&inspection, wanted) else {
-                        due.forgone();
-                        return;
-                    };
-                    inspected
-                }
-                Err(why) => Err(why),
-            };
-            due.pay(Ok(inspected));
-        },
-    ))
+    modal::inspect_on_slot(inspecting, luned, events, |inspecting| {
+        let Inspecting {
+            number,
+            on,
+            inspection,
+        } = inspecting;
+        let answer = move |inspected: Result<InspectedReviewPost, String>| {
+            Event::ReviewPostInspected { number, inspected }
+        };
+        let work = move |daemon: &mut crate::reach::Luned, wanted: &luned::program::Wanted| {
+            daemon.inspect_review_post(&inspection, wanted)
+        };
+        (on, answer, work)
+    })
 }
 
 pub fn start(
@@ -162,35 +142,21 @@ pub fn start(
     luned: &Path,
     events: &Events,
 ) -> Result<Job, (Submitting, jobs::Busy)> {
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => return Err((submitting, busy)),
-    };
-    let Submitting {
-        number,
-        on,
-        submission,
-    } = submitting;
-    let page = submission.page().clone();
-    let luned = luned.to_path_buf();
-    Ok(slot.run_due(
-        events,
-        move |outcome: Result<Result<PostOutcome, Unposted>, String>| {
-            let outcome = outcome.unwrap_or_else(|why| Err(Unposted::InDoubt(why)));
-            Event::ReviewPostSubmitted {
-                number,
-                page,
-                outcome,
-            }
-        },
-        move |due| {
-            let outcome = match Luned::at(&luned, &on, reach::ANSWER) {
-                Ok(mut daemon) => daemon.post_review_comments(&submission),
-                Err(why) => Err(Unposted::Refused(why)),
-            };
-            due.pay(Ok(outcome));
-        },
-    ))
+    modal::submit_on_slot(submitting, luned, events, |submitting| {
+        let Submitting {
+            number,
+            on,
+            submission,
+        } = submitting;
+        let page = submission.page().clone();
+        let answer = move |outcome| Event::ReviewPostSubmitted {
+            number,
+            page,
+            outcome,
+        };
+        let work = move |daemon: &mut crate::reach::Luned| daemon.post_review_comments(&submission);
+        (on, answer, work)
+    })
 }
 
 #[derive(Debug)]
@@ -422,52 +388,37 @@ impl ReviewPost {
         wall: SystemTime,
         shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
-        let mut cadence = Cadence::default();
-        let Some((inner, room)) = brief::room(over) else {
-            return (cadence, None);
-        };
-        let dim = Style::new().fg(moonlight::MUTE);
-        let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-        let warn_style = Style::new().fg(moonlight::YELLOW);
-        let ok_style = Style::new().fg(moonlight::GREEN);
-        let footer_lines = 2;
-        let content_room = room.saturating_sub(footer_lines);
         let target = format!("{}{}", self.page.repository(), self.page.number());
-        let right = match &self.on {
-            Machine::Local => target.clone(),
-            Machine::Remote(machine) => format!("{target} on {machine}"),
+        let Some(frame) = modal::Frame::open(over, target, &self.on) else {
+            return (Cadence::default(), None);
         };
-        let mut lines = Vec::new();
+        let inner = frame.inner();
+        let content_room = frame.content_room();
+        let dim = modal::dim();
+        let accent_bold = modal::accent_bold();
+        let warn_style = modal::warn();
+        let ok_style = modal::ok();
 
-        let (keys, spinner_visible): (Vec<(Hint, &'static str)>, bool) = match &self.stage {
+        let (content, keys): (modal::Content, Vec<(Hint, &'static str)>) = match &self.stage {
             Stage::Checking => {
-                let header = menu::wrap(&right, inner, accent_bold);
                 let checking = checking_copy();
-                let body = menu::waiting(&checking, inner, dim, sidebar::frame(wall));
-                let visible =
-                    is_spinner_visible(inner, &body, content_room.saturating_sub(header.len()));
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Cancel")], visible)
+                (frame.waiting(&checking, wall), vec![(Hint::Esc, "Cancel")])
             }
-            Stage::Failed(why) => {
-                let header = menu::wrap(&right, inner, accent_bold);
-                let body = brief::paragraphs(why, inner, Style::new().fg(ERROR));
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Close")], false)
-            }
+            Stage::Failed(why) => (frame.failed(why), vec![(Hint::Esc, "Close")]),
             Stage::NothingToPost {
                 reviewed_head,
                 counts,
                 already_posted_replies,
             } => {
                 let header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(reviewed_head)),
+                    &format!("{}  ({})", frame.right(), short_sha(reviewed_head)),
                     inner,
                     accent_bold,
                 );
                 let total_already = counts
                     .already_posted
                     .saturating_add(*already_posted_replies);
+                let target = frame.target();
                 let message = if total_already > 0 {
                     format!(
                         "All {total_already} comment/reply item(s) on {target} are already posted."
@@ -483,8 +434,7 @@ impl ReviewPost {
                 let mut body = Vec::new();
                 body.push(Line::default());
                 body.extend(brief::paragraphs(&message, inner, Style::new()));
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Close")], false)
+                (frame.fitted(header, body), vec![(Hint::Esc, "Close")])
             }
             Stage::Confirm { ready, scroll } => {
                 let count = ready.total_items();
@@ -492,7 +442,8 @@ impl ReviewPost {
                 let phrase = items_phrase(ready.candidates().len(), ready.replies().len());
                 let mut header = menu::wrap(
                     &format!(
-                        "Post {phrase} on {right}  ({})",
+                        "Post {phrase} on {}  ({})",
+                        frame.right(),
                         short_sha(ready.reviewed_head())
                     ),
                     inner,
@@ -559,36 +510,27 @@ impl ReviewPost {
                     }
                     body.extend(brief::paragraphs(entry, inner, Style::new()));
                 }
-                append_fitted(&mut lines, header, body, content_room);
                 let confirm_label = if ready.head_moved() {
                     "Post outdated"
                 } else {
                     "Post"
                 };
                 (
+                    frame.fitted(header, body),
                     vec![
-                        (
-                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
-                            confirm_label,
-                        ),
+                        (modal::y_hint(shortcuts), confirm_label),
                         (Hint::Esc, "Cancel"),
                     ],
-                    false,
                 )
             }
             Stage::Posting { ready } => {
                 let phrase = items_phrase(ready.candidates().len(), ready.replies().len());
-                let header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(ready.reviewed_head())),
-                    inner,
-                    accent_bold,
-                );
-                let message = format!("Posting {phrase} on {target}…");
-                let body = menu::waiting(&message, inner, dim, sidebar::frame(wall));
-                let visible =
-                    is_spinner_visible(inner, &body, content_room.saturating_sub(header.len()));
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Close")], visible)
+                let heading = format!("{}  ({})", frame.right(), short_sha(ready.reviewed_head()));
+                let message = format!("Posting {phrase} on {}…", frame.target());
+                (
+                    frame.waiting_headed(&heading, &message, wall),
+                    vec![(Hint::Esc, "Close")],
+                )
             }
             Stage::Posted { posted, yanked } => {
                 let phrase = items_phrase(
@@ -596,7 +538,7 @@ impl ReviewPost {
                     usize::try_from(posted.replies_count()).unwrap_or(0),
                 );
                 let header = menu::wrap(
-                    &format!("Posted {phrase} on {target}"),
+                    &format!("Posted {phrase} on {}", frame.target()),
                     inner,
                     ok_style.add_modifier(Modifier::BOLD),
                 );
@@ -615,31 +557,11 @@ impl ReviewPost {
                     body.push(Line::default());
                     body.extend(menu::wrap("Link yanked to clipboard.", inner, ok_style));
                 }
-                append_fitted(&mut lines, header, body, content_room);
-                (
-                    vec![
-                        (
-                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
-                            "Yank link",
-                        ),
-                        (Hint::Esc, "Close"),
-                    ],
-                    false,
-                )
+                (frame.fitted(header, body), modal::yank_footer(shortcuts))
             }
         };
 
-        lines.push(Line::default());
-        lines.push(menu::keys_line(inner, &keys));
-        let box_area = brief::boxed(buffer, over, TITLE, &right, &lines);
-        if spinner_visible {
-            cadence.spin();
-        }
-        let cursor = box_area.and_then(|area| {
-            let content_area = crate::cursor::box_content(area);
-            crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
-        });
-        (cadence, cursor)
+        frame.finish(buffer, TITLE, content, &keys)
     }
 }
 
@@ -653,22 +575,6 @@ fn items_phrase(comments: usize, replies: usize) -> String {
             if r == 1 { "reply" } else { "replies" }
         ),
     }
-}
-
-fn is_spinner_visible(inner: usize, body: &[Line<'static>], remaining_room: usize) -> bool {
-    inner > 0 && !body.is_empty() && remaining_room > 0
-}
-
-fn append_fitted(
-    lines: &mut Vec<Line<'static>>,
-    header: Vec<Line<'static>>,
-    body: Vec<Line<'static>>,
-    room: usize,
-) {
-    let header_len = header.len().min(room);
-    lines.extend(header.into_iter().take(header_len));
-    let remaining = room.saturating_sub(header_len);
-    lines.extend(body.into_iter().take(remaining));
 }
 
 fn plain(text: &str) -> String {

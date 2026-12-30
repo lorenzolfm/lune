@@ -61,6 +61,7 @@ mod machines;
 mod making;
 mod mcp_cli;
 mod menu;
+mod modal;
 mod models;
 mod moonlight;
 mod mutes;

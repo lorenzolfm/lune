@@ -23,9 +23,9 @@ use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::{self, Hint, PaneKey};
-use crate::moonlight;
-use crate::reach::{self, Luned};
-use crate::sidebar::{self, ACCENT, ERROR};
+use crate::modal;
+use crate::reach::Luned;
+use crate::sidebar::{self, ACCENT};
 
 const TITLE: &str = "ACK pull request";
 
@@ -188,57 +188,46 @@ pub fn inspect(
     luned: &Path,
     events: &Events,
 ) -> Result<Asking, (Inspecting, jobs::Busy)> {
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => return Err((inspecting, busy)),
-    };
-    let Inspecting {
-        number,
-        on,
-        inspection,
-        state_dir,
-    } = inspecting;
-    let luned = luned.to_owned();
-    Ok(Asking::on_slot_due(
-        slot,
-        events,
-        move |result: Result<(CheckedWorktree, Option<AckPrefill>), String>| match result {
-            Ok((checked, prefill)) => Event::AckInspected {
-                number,
-                inspected: Ok(checked),
-                prefill,
-            },
-            Err(why) => Event::AckInspected {
-                number,
-                inspected: Err(why),
-                prefill: None,
-            },
-        },
-        move |wanted, due| {
-            let inspected = match Luned::at(&luned, &on, reach::ANSWER) {
-                Ok(mut luned) => {
-                    let Some(inspected) = luned.inspect_pull_ack(&inspection, wanted) else {
-                        due.forgone();
-                        return;
-                    };
-                    inspected
-                        .and_then(InspectedAck::into_checked)
-                        .map(|checked| {
-                            let prefill = if on == Machine::Local {
-                                state_dir
-                                    .as_deref()
-                                    .and_then(|dir| load_prefill(dir, inspection.page()))
-                            } else {
-                                load_remote_prefill(&mut luned, inspection.page())
-                            };
-                            (checked, prefill)
-                        })
-                }
-                Err(why) => Err(why),
+    modal::inspect_on_slot(inspecting, luned, events, |inspecting| {
+        let Inspecting {
+            number,
+            on,
+            inspection,
+            state_dir,
+        } = inspecting;
+        let is_local = on == Machine::Local;
+        let answer =
+            move |result: Result<(CheckedWorktree, Option<AckPrefill>), String>| match result {
+                Ok((checked, prefill)) => Event::AckInspected {
+                    number,
+                    inspected: Ok(checked),
+                    prefill,
+                },
+                Err(why) => Event::AckInspected {
+                    number,
+                    inspected: Err(why),
+                    prefill: None,
+                },
             };
-            due.pay(inspected);
-        },
-    ))
+        let work = move |daemon: &mut Luned, wanted: &luned::program::Wanted| {
+            let inspected = daemon.inspect_pull_ack(&inspection, wanted)?;
+            Some(
+                inspected
+                    .and_then(InspectedAck::into_checked)
+                    .map(|checked| {
+                        let prefill = if is_local {
+                            state_dir
+                                .as_deref()
+                                .and_then(|dir| load_prefill(dir, inspection.page()))
+                        } else {
+                            load_remote_prefill(daemon, inspection.page())
+                        };
+                        (checked, prefill)
+                    }),
+            )
+        };
+        (on, answer, work)
+    })
 }
 
 pub fn post(
@@ -246,37 +235,23 @@ pub fn post(
     luned: &Path,
     events: &Events,
 ) -> Result<Job, (Submitting, jobs::Busy)> {
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => return Err((submitting, busy)),
-    };
-    let Submitting {
-        number,
-        on,
-        submission,
-    } = submitting;
-    let page = submission.page().clone();
-    let kind = submission.kind();
-    let luned = luned.to_owned();
-    Ok(slot.run_due(
-        events,
-        move |posted: Result<Result<ReviewLink, Unposted>, String>| {
-            let posted = posted.unwrap_or_else(|why| Err(Unposted::InDoubt(why)));
-            Event::AckPosted {
-                number,
-                page,
-                kind,
-                posted,
-            }
-        },
-        move |due| {
-            let posted = match Luned::at(&luned, &on, reach::ANSWER) {
-                Ok(mut luned) => luned.post_pull_ack(&submission),
-                Err(why) => Err(Unposted::Refused(why)),
-            };
-            due.pay(Ok(posted));
-        },
-    ))
+    modal::submit_on_slot(submitting, luned, events, |submitting| {
+        let Submitting {
+            number,
+            on,
+            submission,
+        } = submitting;
+        let page = submission.page().clone();
+        let kind = submission.kind();
+        let answer = move |posted| Event::AckPosted {
+            number,
+            page,
+            kind,
+            posted,
+        };
+        let work = move |daemon: &mut Luned| daemon.post_pull_ack(&submission);
+        (on, answer, work)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -643,42 +618,23 @@ impl Ack {
         wall: SystemTime,
         shortcuts: SingleKeyShortcuts,
     ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
-        let mut cadence = Cadence::default();
-        let Some((inner, room)) = brief::room(over) else {
-            return (cadence, None);
-        };
-        let dim = Style::new().fg(moonlight::MUTE);
-        let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-        let warn_style = Style::new().fg(moonlight::YELLOW);
-        let ok_style = Style::new().fg(moonlight::GREEN);
-        let footer_lines = 2;
-        let content_room = room.saturating_sub(footer_lines);
         let target = format!("{}{}", self.page.repository(), self.page.number());
-        let right = match &self.on {
-            Machine::Local => target.clone(),
-            Machine::Remote(machine) => format!("{target} on {machine}"),
+        let Some(frame) = modal::Frame::open(over, target, &self.on) else {
+            return (Cadence::default(), None);
         };
-        let mut lines = Vec::new();
-        let mut text_cursor: Option<(usize, u16)> = None;
+        let inner = frame.inner();
+        let dim = modal::dim();
+        let accent_bold = modal::accent_bold();
+        let warn_style = modal::warn();
+        let ok_style = modal::ok();
 
-        let (keys, spinner_visible): (Vec<(Hint, &'static str)>, bool) = match &self.stage {
-            Stage::Checking => {
-                let header = menu::wrap(&right, inner, accent_bold);
-                let body = menu::waiting(CHECKING, inner, dim, sidebar::frame(wall));
-                let visible = is_spinner_visible(inner, &body, content_room, header.len());
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Cancel")], visible)
-            }
-            Stage::Failed(why) => {
-                let header = menu::wrap(&right, inner, accent_bold);
-                let body = brief::paragraphs(why, inner, Style::new().fg(ERROR));
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Close")], false)
-            }
+        let (content, keys): (modal::Content, Vec<(Hint, &'static str)>) = match &self.stage {
+            Stage::Checking => (frame.waiting(CHECKING, wall), vec![(Hint::Esc, "Cancel")]),
+            Stage::Failed(why) => (frame.failed(why), vec![(Hint::Esc, "Close")]),
             Stage::HeadMoved(moved) => {
                 let head = moved.head();
                 let local_head = moved.local_head();
-                let header = menu::wrap(&right, inner, accent_bold);
+                let header = menu::wrap(frame.right(), inner, accent_bold);
                 let mut body = Vec::new();
                 body.push(Line::default());
                 body.extend(brief::paragraphs(
@@ -703,16 +659,12 @@ impl Ack {
                     inner,
                     Style::new(),
                 ));
-                append_fitted(&mut lines, header, body, content_room);
                 (
+                    frame.fitted(header, body),
                     vec![
-                        (
-                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
-                            "Continue",
-                        ),
+                        (modal::y_hint(shortcuts), "Continue"),
                         (Hint::Esc, "Cancel"),
                     ],
-                    false,
                 )
             }
             Stage::Compose {
@@ -721,7 +673,7 @@ impl Ack {
                 confirm_discard,
             } => {
                 let mut header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(draft.head())),
+                    &format!("{}  ({})", frame.right(), short_sha(draft.head())),
                     inner,
                     accent_bold,
                 );
@@ -757,16 +709,10 @@ impl Ack {
                 let mut wrong = Vec::new();
                 if let Some(why) = error {
                     wrong.push(Line::default());
-                    wrong.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
+                    wrong.extend(brief::paragraphs(why, inner, modal::error()));
                 }
-                let header_len = header.len().min(content_room);
-                wrong.truncate(content_room.saturating_sub(header_len + 1));
-                let body_room = content_room - header_len - wrong.len();
-                let dropped = body.len().saturating_sub(body_room).min(caret_row);
-                body.drain(..dropped);
-                text_cursor = Some((header_len + caret_row - dropped, caret.column));
-                append_fitted(&mut lines, header, body, header_len + body_room);
-                lines.extend(wrong);
+                let content =
+                    frame.fitted_with_cursor(header, body, wrong, caret_row, caret.column);
                 let keys = if *confirm_discard {
                     vec![(Hint::Esc, "Press again to discard")]
                 } else {
@@ -776,19 +722,19 @@ impl Ack {
                         (Hint::Esc, "Cancel"),
                     ]
                 };
-                (keys, false)
+                (content, keys)
             }
             Stage::Posting(draft) => {
-                let header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(draft.head())),
-                    inner,
-                    accent_bold,
+                let heading = format!("{}  ({})", frame.right(), short_sha(draft.head()));
+                let message = format!(
+                    "Posting {} COMMENT review on {}…",
+                    draft.kind,
+                    frame.target()
                 );
-                let message = format!("Posting {} COMMENT review on {target}…", draft.kind);
-                let body = menu::waiting(&message, inner, dim, sidebar::frame(wall));
-                let visible = is_spinner_visible(inner, &body, content_room, header.len());
-                append_fitted(&mut lines, header, body, content_room);
-                (vec![(Hint::Esc, "Close")], visible)
+                (
+                    frame.waiting_headed(&heading, &message, wall),
+                    vec![(Hint::Esc, "Close")],
+                )
             }
             Stage::Posted {
                 head,
@@ -797,7 +743,7 @@ impl Ack {
                 yanked,
             } => {
                 let header = menu::wrap(
-                    &format!("Posted {kind} COMMENT review on {target}"),
+                    &format!("Posted {kind} COMMENT review on {}", frame.target()),
                     inner,
                     ok_style.add_modifier(Modifier::BOLD),
                 );
@@ -814,50 +760,17 @@ impl Ack {
                     body.push(Line::default());
                     body.extend(menu::wrap("Link yanked to clipboard.", inner, ok_style));
                 }
-                append_fitted(&mut lines, header, body, content_room);
-                (
-                    vec![
-                        (
-                            menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
-                            "Yank link",
-                        ),
-                        (Hint::Esc, "Close"),
-                    ],
-                    false,
-                )
+                (frame.fitted(header, body), modal::yank_footer(shortcuts))
             }
         };
 
-        lines.push(Line::default());
-        lines.push(menu::keys_line(inner, &keys));
-        let box_area = brief::boxed(buffer, over, TITLE, &right, &lines);
-        if spinner_visible {
-            cadence.spin();
-        }
-        let cursor = box_area.and_then(|area| {
-            let content_area = crate::cursor::box_content(area);
-            if let Some((row, col)) = text_cursor {
-                crate::cursor::CursorPlacement::text_input_at(content_area, row, col)
-            } else {
-                crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
-            }
-        });
-        (cadence, cursor)
+        frame.finish(buffer, TITLE, content, &keys)
     }
-}
-
-fn is_spinner_visible(
-    inner: usize,
-    body: &[Line<'static>],
-    content_room: usize,
-    header_len: usize,
-) -> bool {
-    inner > 0 && !body.is_empty() && content_room > header_len
 }
 
 fn kind_selector(kind: AckKind) -> Line<'static> {
     let active = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let inactive = Style::new().fg(moonlight::MUTE);
+    let inactive = modal::dim();
     let (ack_mark, ack_style, utack_mark, utack_style) = match kind {
         AckKind::Ack => ("●", active, "○", inactive),
         AckKind::UtAck => ("○", inactive, "●", active),
@@ -883,23 +796,6 @@ fn wrap_note_lines(note: &str, width: usize, style: Style) -> Vec<Line<'static>>
         }
     }
     lines
-}
-
-fn append_fitted(
-    out: &mut Vec<Line<'static>>,
-    mut header: Vec<Line<'static>>,
-    mut body: Vec<Line<'static>>,
-    room: usize,
-) {
-    let initial_len = out.len();
-    let header_room = header.len().min(room);
-    header.truncate(header_room);
-    assert!(header.len() <= room);
-    let body_room = room.saturating_sub(header.len());
-    body.truncate(body_room);
-    out.extend(header);
-    out.extend(body);
-    assert!(out.len() <= initial_len + room);
 }
 
 #[cfg(test)]
