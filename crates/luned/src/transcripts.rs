@@ -187,6 +187,62 @@ impl Folders {
     }
 
     #[must_use]
+    pub(crate) fn find_many(
+        &self,
+        harness: TranscriptHarness,
+        ids: &[SessionId],
+        runs_in: &RunsIn,
+    ) -> HashMap<SessionId, io::Result<Option<PathBuf>>> {
+        let mut resolved: HashMap<SessionId, io::Result<Option<PathBuf>>> = HashMap::new();
+        let mut wanted: Vec<SessionId> = Vec::new();
+        let mut seen: HashSet<SessionId> = HashSet::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match runs_in.located(harness, id) {
+                Located::Named(path) => {
+                    resolved.insert(id.clone(), Ok(Some(path.to_owned())));
+                }
+                Located::Unreachable(error) => {
+                    resolved.insert(id.clone(), Err(error));
+                }
+                Located::LookUp => {
+                    wanted.push(id.clone());
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            if let Some(root) = self.folder(harness) {
+                let looked = lookup(harness, root, &wanted, runs_in);
+                for id in wanted {
+                    let found = match looked.path(&id) {
+                        Ok(path) => Ok(path.cloned()),
+                        Err(why) => Err(io::Error::other(why.to_owned())),
+                    };
+                    if let Ok(Some(path)) = &found {
+                        assert!(
+                            !path.as_os_str().is_empty(),
+                            "a found transcript has a non-empty path"
+                        );
+                    }
+                    resolved.insert(id, found);
+                }
+            } else {
+                for id in wanted {
+                    resolved.insert(id, Ok(None));
+                }
+            }
+        }
+        assert_eq!(
+            resolved.len(),
+            seen.len(),
+            "each unique id is resolved once"
+        );
+        resolved
+    }
+
+    #[must_use]
     pub fn enumerate_sessions(
         &self,
         harness_filter: Option<TranscriptHarness>,
@@ -1374,9 +1430,9 @@ enum Lookup {
 }
 
 impl Lookup {
-    fn of(found: HashMap<SessionId, PathBuf>, unread: Option<String>, ids: &[SessionId]) -> Self {
+    fn of(found: HashMap<SessionId, PathBuf>, unread: Option<String>, wanted: usize) -> Self {
         match unread {
-            Some(why) if found.len() < ids.len() => Lookup::Partial { found, why },
+            Some(why) if found.len() < wanted => Lookup::Partial { found, why },
             _ => Lookup::Resolved(found.into_iter().map(|(id, path)| (id, Ok(path))).collect()),
         }
     }
@@ -1416,7 +1472,10 @@ fn lookup(
 }
 
 fn claude_sessions(claude: &Folder, ids: &[SessionId], runs_in: &RunsIn) -> Lookup {
-    assert!(ids.len() <= IDS_MAX, "a claude lookup stays within IDS_MAX");
+    assert!(
+        ids.len() <= crate::statuses::AGENTS_MAX,
+        "a claude lookup stays within AGENTS_MAX"
+    );
     let projects = claude.join("projects");
     let mut dirs = None;
     let mut entries = HashMap::new();
@@ -1441,7 +1500,10 @@ fn claude_sessions(claude: &Folder, ids: &[SessionId], runs_in: &RunsIn) -> Look
 }
 
 fn codex_sessions(codex: &Folder, ids: &[SessionId]) -> Lookup {
-    assert!(ids.len() <= IDS_MAX, "a codex lookup stays within IDS_MAX");
+    assert!(
+        ids.len() <= crate::statuses::AGENTS_MAX,
+        "a codex lookup stays within AGENTS_MAX"
+    );
     let mut cache = crate::codex_rollout::DayCache::in_codex(codex);
     let mut entries = HashMap::new();
     for id in ids {
@@ -1468,50 +1530,100 @@ enum Unlisted {
 }
 
 fn pi_sessions(pi: &Path, ids: &[SessionId], entries_max: usize) -> Lookup {
-    assert!(ids.len() <= IDS_MAX, "a pi lookup stays within IDS_MAX");
+    assert!(
+        ids.len() <= crate::statuses::AGENTS_MAX,
+        "a pi lookup stays within AGENTS_MAX"
+    );
     assert!(entries_max > 0, "a pi lookup reads some entries");
+    let wanted: HashMap<&str, &SessionId> = ids.iter().map(|id| (id.as_str(), id)).collect();
+    if wanted.is_empty() {
+        return Lookup::Resolved(HashMap::new());
+    }
     let mut entries_read = 0;
     let mut found: HashMap<SessionId, PathBuf> = HashMap::new();
     let mut unread = None;
     let folders = match pi_listed(&pi.join("sessions"), &mut entries_read, entries_max) {
         Ok(folders) => folders,
         Err(Unlisted::Over(why) | Unlisted::Unread(why)) => {
-            return Lookup::of(found, Some(why), ids);
+            return Lookup::of(found, Some(why), wanted.len());
         }
     };
     for folder in folders.iter().filter(|folder| folder.is_dir()) {
-        let paths = match pi_listed(folder, &mut entries_read, entries_max) {
-            Ok(paths) => paths,
-            Err(Unlisted::Over(why)) => {
-                unread = Some(why);
-                break;
-            }
-            Err(Unlisted::Unread(why)) => {
-                unread.get_or_insert(why);
-                continue;
-            }
-        };
-        for path in paths {
-            let Some(id) = pi_session_id(&path) else {
-                continue;
+        let folder_found =
+            match pi_scan_folder(folder, &wanted, &found, &mut entries_read, entries_max) {
+                Ok(folder_found) => folder_found,
+                Err(Unlisted::Over(why)) => {
+                    unread = Some(why);
+                    break;
+                }
+                Err(Unlisted::Unread(why)) => {
+                    unread.get_or_insert(why);
+                    continue;
+                }
             };
-            let Some(wanted) = ids.iter().find(|wanted| wanted.as_str() == id) else {
-                continue;
-            };
-            if path.is_file() {
-                found.entry(wanted.clone()).or_insert(path);
-            }
+        for (id, path) in folder_found {
+            found.entry(id).or_insert(path);
         }
-        if found.len() == ids.len() {
+        if found.len() == wanted.len() {
             break;
         }
     }
     assert!(entries_read <= entries_max);
-    assert!(found.len() <= ids.len(), "at most one session per asked id");
+    assert!(
+        found.len() <= wanted.len(),
+        "at most one session per asked id"
+    );
     for (id, path) in &found {
         assert_eq!(pi_session_id(path), Some(id.as_str()));
     }
-    Lookup::of(found, unread, ids)
+    Lookup::of(found, unread, wanted.len())
+}
+
+fn pi_scan_folder(
+    folder: &Path,
+    wanted: &HashMap<&str, &SessionId>,
+    found: &HashMap<SessionId, PathBuf>,
+    entries_read: &mut usize,
+    entries_max: usize,
+) -> Result<HashMap<SessionId, PathBuf>, Unlisted> {
+    let unread = |error: io::Error| Unlisted::Unread(format!("{}: {error}", folder.display()));
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(unread(error)),
+    };
+    let mut folder_found: HashMap<SessionId, PathBuf> = HashMap::new();
+    for entry in entries {
+        if *entries_read < entries_max {
+            *entries_read += 1;
+        } else {
+            return Err(Unlisted::Over(format!(
+                "{}: pi's sessions are over {entries_max} entries, so lune reads no further",
+                folder.display()
+            )));
+        }
+        let path = entry.map_err(unread)?.path();
+        let Some(id) = pi_session_id(&path) else {
+            continue;
+        };
+        let Some(&session_id) = wanted.get(id) else {
+            continue;
+        };
+        if found.contains_key(session_id) {
+            continue;
+        }
+        if folder_found
+            .get(session_id)
+            .is_some_and(|kept| kept <= &path)
+        {
+            continue;
+        }
+        if path.is_file() {
+            folder_found.insert(session_id.clone(), path);
+        }
+    }
+    assert!(*entries_read <= entries_max);
+    Ok(folder_found)
 }
 
 fn pi_listed(
@@ -5355,6 +5467,148 @@ mod tests {
             .ends(&folders, &runs_in);
         assert!(pi_alone[&other].as_ref().unwrap_err().contains("--w-a--"));
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn pi_sessions_picks_smallest_path_exits_early_and_enforces_entry_bound() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let pi = scratch.path().join("pi");
+        let sessions = pi.join("sessions");
+        let first = sessions.join("--w-a--");
+        let second = sessions.join("--w-b--");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        let id_a = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb81").unwrap();
+        let id_b = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb82").unwrap();
+        let dir_named = first.join(format!("2026-11-29T08-00-00-000Z_{}.jsonl", id_a.as_str()));
+        fs::create_dir(&dir_named).unwrap();
+        let earlier = first.join(format!("2026-11-29T09-00-00-000Z_{}.jsonl", id_a.as_str()));
+        let later = first.join(format!("2026-11-29T10-00-00-000Z_{}.jsonl", id_a.as_str()));
+        fs::write(&later, "").unwrap();
+        fs::write(&earlier, "").unwrap();
+
+        let in_second = second.join(format!("2026-11-29T11-00-00-000Z_{}.jsonl", id_b.as_str()));
+        fs::write(&in_second, "").unwrap();
+        fs::write(second.join("2026-11-29T11-00-01-000Z_noise.jsonl"), "").unwrap();
+
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o000)).unwrap();
+        let early = pi_sessions(&pi, std::slice::from_ref(&id_a), 5);
+        assert_eq!(
+            early,
+            Lookup::Resolved(HashMap::from([(id_a.clone(), Ok(earlier.clone()))]))
+        );
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let asked = [id_a.clone(), id_b.clone()];
+        let Lookup::Partial { found, why } = pi_sessions(&pi, &asked, 6) else {
+            panic!("overflowing mid-second-folder must return partial lookup");
+        };
+        assert_eq!(found, HashMap::from([(id_a.clone(), earlier.clone())]));
+        assert!(why.contains("over 6 entries"), "{why}");
+
+        assert_eq!(
+            pi_sessions(&pi, &asked, 7),
+            Lookup::Resolved(HashMap::from([(id_a, Ok(earlier)), (id_b, Ok(in_second))]))
+        );
+    }
+
+    #[test]
+    fn folders_find_many_batches_above_ids_max_and_reports_unreadable_folders() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let claude_root = scratch.path().join("claude");
+        let codex_root = scratch.path().join("codex");
+        let pi_root = scratch.path().join("pi");
+        let claude_dir = claude_root.join("projects/-w");
+        let codex_dir = codex_root.join("sessions/2025/11/24");
+        let pi_shut = pi_root.join("sessions/--w-a--");
+        let pi_open = pi_root.join("sessions/--w-b--");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&pi_shut).unwrap();
+        fs::create_dir_all(&pi_open).unwrap();
+
+        let count = IDS_MAX + 4;
+        let mut claude_ids = Vec::with_capacity(count);
+        let mut codex_ids = Vec::with_capacity(count);
+        let mut pi_ids = Vec::with_capacity(count);
+        let mut agents = Vec::new();
+        for index in 0..count {
+            let claude_id =
+                SessionId::parse(&format!("10000000-0000-4000-8000-{index:012x}")).unwrap();
+            fs::write(claude_dir.join(format!("{}.jsonl", claude_id.as_str())), "").unwrap();
+            agents.push(agent(&claude_id, Harness::ClaudeCode, None));
+            claude_ids.push(claude_id);
+
+            let codex_id =
+                SessionId::parse(&format!("019ab560-0000-7000-8000-{index:012x}")).unwrap();
+            fs::write(
+                codex_dir.join(format!(
+                    "rollout-2025-11-24T10-00-00-{}.jsonl",
+                    codex_id.as_str()
+                )),
+                "",
+            )
+            .unwrap();
+            agents.push(agent(&codex_id, Harness::Codex, None));
+            codex_ids.push(codex_id);
+
+            let pi_id = SessionId::parse(&format!("20000000-0000-4000-8000-{index:012x}")).unwrap();
+            fs::write(
+                pi_open.join(format!("2026-11-29T10-00-00-000Z_{}.jsonl", pi_id.as_str())),
+                "",
+            )
+            .unwrap();
+            agents.push(agent(&pi_id, Harness::Pi, None));
+            pi_ids.push(pi_id);
+        }
+        let missing_pi = SessionId::parse("20000000-0000-4000-8000-ffffffffffff").unwrap();
+        let named_pi = SessionId::parse("20000000-0000-4000-8000-eeeeeeeeeeee").unwrap();
+        let named_path = scratch.path().join("elsewhere.jsonl");
+        fs::write(&named_path, "").unwrap();
+        agents.push(agent(&named_pi, Harness::Pi, Some(&named_path)));
+
+        fs::set_permissions(&pi_shut, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let folders = Folders {
+            claude: Folder::parse(claude_root),
+            agy: None,
+            pi: Folder::parse(pi_root),
+            codex: Folder::parse(codex_root),
+        };
+        let runs_in = RunsIn::of(&agents);
+
+        let claude_found = folders.find_many(TranscriptHarness::Claude, &claude_ids, &runs_in);
+        assert_eq!(claude_found.len(), count);
+        for id in &claude_ids {
+            assert!(claude_found[id].as_ref().unwrap().is_some());
+        }
+
+        let codex_found = folders.find_many(TranscriptHarness::Codex, &codex_ids, &runs_in);
+        assert_eq!(codex_found.len(), count);
+        for id in &codex_ids {
+            assert!(codex_found[id].as_ref().unwrap().is_some());
+        }
+
+        let mut pi_asked = pi_ids.clone();
+        pi_asked.push(pi_ids[0].clone());
+        pi_asked.push(missing_pi.clone());
+        pi_asked.push(named_pi.clone());
+        let pi_found = folders.find_many(TranscriptHarness::Pi, &pi_asked, &runs_in);
+        assert_eq!(pi_found.len(), count + 2);
+        for id in &pi_ids {
+            assert!(pi_found[id].as_ref().unwrap().is_some());
+        }
+        assert_eq!(
+            pi_found[&named_pi].as_ref().unwrap().as_deref(),
+            Some(named_path.as_path())
+        );
+        let err = pi_found[&missing_pi].as_ref().unwrap_err();
+        assert!(err.to_string().contains("--w-a--"), "{err}");
+
+        fs::set_permissions(&pi_shut, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn agent(id: &SessionId, harness: Harness, transcript: Option<&Path>) -> Agent {
