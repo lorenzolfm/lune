@@ -179,7 +179,7 @@ struct AgentView: View {
             answers(to: waiting, disabled: disabled)
             if !acceptsWords(waiting), hasOutboxNote {
                 Section {
-                    OutboxNote(outbox: outbox, retry: nil)
+                    OutboxNote(outbox: outbox)
                 }
             }
             Section("Actions") {

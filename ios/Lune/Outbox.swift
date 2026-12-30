@@ -13,8 +13,9 @@ enum OutboxSendOutcome: Equatable {
 final class Outbox {
     var typed = "" {
         didSet {
-            if typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !hasDraft {
                 dismissFailure()
+                assert(outgoing.dismissFailure() == outgoing)
             }
         }
     }
@@ -22,8 +23,12 @@ final class Outbox {
 
     var locked: Bool { outgoing.locked() }
 
+    private var hasDraft: Bool {
+        !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var ready: Bool {
-        !locked && !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !locked && hasDraft
     }
 
     @discardableResult
@@ -52,9 +57,13 @@ final class Outbox {
     }
 
     func dismissFailure() {
-        if case .failed = outgoing {
-            outgoing = .typing
+        let wasLocked = locked
+        let next = outgoing.dismissFailure()
+        if next != outgoing {
+            outgoing = next
         }
+        assert(outgoing.dismissFailure() == outgoing)
+        assert(locked == wasLocked)
     }
 
     func movedOn() {
@@ -69,15 +78,22 @@ final class Outbox {
         return draft
     }
 
-    func replaceDraft(_ words: String) {
+    @discardableResult
+    func replaceDraft(_ words: String) -> Bool {
+        guard !locked else { return false }
         typed = words
         dismissFailure()
+        assert(typed == words)
+        assert(outgoing.dismissFailure() == outgoing)
+        return true
     }
 
     func loadDraft(_ words: String) -> Bool {
-        let existing = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if existing.isEmpty || typed == words {
-            replaceDraft(words)
+        guard !locked else { return false }
+        if !hasDraft || typed == words {
+            let replaced = replaceDraft(words)
+            assert(replaced)
+            assert(outgoing.dismissFailure() == outgoing)
             return true
         }
         return false
@@ -112,9 +128,23 @@ struct SendButton: View {
 }
 
 struct OutboxNote: View {
+    private enum Retry {
+        case unavailable
+        case available(enabled: Bool, action: () -> Void)
+    }
+
     let outbox: Outbox
-    var enabled = true
-    var retry: (() -> Void)?
+    private let retry: Retry
+
+    init(outbox: Outbox) {
+        self.outbox = outbox
+        self.retry = .unavailable
+    }
+
+    init(outbox: Outbox, enabled: Bool = true, retry: @escaping () -> Void) {
+        self.outbox = outbox
+        self.retry = .available(enabled: enabled, action: retry)
+    }
 
     var body: some View {
         switch outbox.outgoing {
@@ -129,12 +159,17 @@ struct OutboxNote: View {
             }
             .accessibilityElement(children: .combine)
         case .failed(_, let why):
-            ErrorNotice(
-                why,
-                retry: retry,
-                retryStatus: enabled && outbox.ready ? .ready : .blocked,
-                dismiss: outbox.dismissFailure
-            )
+            switch retry {
+            case .unavailable:
+                ErrorNotice(why, dismiss: outbox.dismissFailure)
+            case .available(let enabled, let action):
+                ErrorNotice(
+                    why,
+                    retry: action,
+                    retryStatus: enabled && outbox.ready ? .ready : .blocked,
+                    dismiss: outbox.dismissFailure
+                )
+            }
         case .typing, .sending:
             EmptyView()
         }
@@ -241,8 +276,9 @@ extension View {
             presenting: pending.wrappedValue
         ) { words in
             Button("Replace", role: .destructive) {
-                outbox.replaceDraft(words)
-                typing.wrappedValue = true
+                if outbox.replaceDraft(words) {
+                    typing.wrappedValue = true
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
