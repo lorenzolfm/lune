@@ -21,10 +21,11 @@ final class Luned: OvernightQueueFetching {
     private(set) var waitingBadgeCount = 0
     private(set) var flowsBadgeCount = 0
     private(set) var machineReaches: [MachineReach] = []
-    @ObservationIgnored private(set) var wires: [Reach] = []
+    @ObservationIgnored private(set) var wires: [Reach] = [] {
+        didSet { syncReaches() }
+    }
     private let defaults: UserDefaults
     private let visitsPersistence: VisitsPersistence
-    private let gatherCompute: @Sendable (GatherInput) -> Model?
     private let startWatch: (Core, Observer) -> Void
     private var gatherer: ModelGatherer<GatherInput, PreparedModel>?
     private var lastReached: [String: Date]
@@ -37,10 +38,6 @@ final class Luned: OvernightQueueFetching {
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
 
-    convenience init() {
-        self.init(defaults: .standard, visitsPersistence: VisitsPersistence())
-    }
-
     init(
         defaults: UserDefaults,
         visitsPersistence: VisitsPersistence,
@@ -51,7 +48,6 @@ final class Luned: OvernightQueueFetching {
     ) {
         self.defaults = defaults
         self.visitsPersistence = visitsPersistence
-        self.gatherCompute = gatherCompute
         self.startWatch = startWatch
         let hosts = watchable(
             kept: defaults.stringArray(forKey: Luned.hostsKey)
@@ -67,33 +63,15 @@ final class Luned: OvernightQueueFetching {
         syncReaches()
         gatherer = ModelGatherer(
             window: gatherWindow,
-            compute: gatherCompute,
-            isEqual: sameModel,
-            extract: { $0.indexed?.model },
-            prepare: { previous, next in
-                PreparedModel(
-                    indexed: next.map(IndexedModel.init),
-                    diff: ModelDiff.between(previous, next))
+            current: { [weak self] in self?.indexed },
+            produce: { input, previous in
+                PreparedModel.prepare(previous: previous, next: gatherCompute(input))
             },
-            current: { [weak self] in PreparedModel(indexed: self?.indexed, diff: .none) },
             apply: { [weak self] next in self?.applyModel(next) })
         let initial = wires.isEmpty ? nil : gatherCompute(makeGatherInput())
-        applyModel(
-            PreparedModel(
-                indexed: initial.map(IndexedModel.init),
-                diff: ModelDiff.between(nil, initial)))
-    }
-
-    nonisolated static func defaultGather(_ input: GatherInput) -> Model? {
-        input.watched.isEmpty ? nil : gathered(watched: input.watched, visits: input.visits)
-    }
-
-    var model: Model? { indexed?.model }
-
-    var hosts: [String] { reaches.map(\.host) }
-
-    func directReach(via host: String) -> Reached? {
-        reaches.first { $0.host == host }?.reached
+        if let prepared = PreparedModel.prepare(previous: nil, next: initial) {
+            applyModel(prepared)
+        }
     }
 
     @discardableResult
@@ -101,7 +79,6 @@ final class Luned: OvernightQueueFetching {
         let host = try admitted(named: named, watched: hosts)
         precondition(!hosts.contains(host))
         wires.append(reaching(host))
-        syncReaches()
         keep()
         if watching, let added = wires.last { start(added) }
         gatherNow()
@@ -111,7 +88,6 @@ final class Luned: OvernightQueueFetching {
     func remove(_ host: String) {
         guard let index = wires.firstIndex(where: { $0.host == host }) else { return }
         let removed = wires.remove(at: index)
-        syncReaches()
         stopAndUnregisterPush(removed)
         completeRefresh(removed.id)
         lastReached[host] = nil
@@ -123,7 +99,6 @@ final class Luned: OvernightQueueFetching {
     func order(_ hosts: [String]) {
         precondition(Set(hosts) == Set(self.hosts) && hosts.count == wires.count)
         wires = hosts.compactMap { host in wires.first { $0.host == host } }
-        syncReaches()
         keep()
         gatherNow()
     }
@@ -194,7 +169,6 @@ final class Luned: OvernightQueueFetching {
         assert(next.host == old.host)
         assert(next.telling === old.telling)
         wires[index] = next
-        syncReaches()
         completeRefresh(old.id)
         start(next)
     }
@@ -213,7 +187,6 @@ final class Luned: OvernightQueueFetching {
         assert(next.host == old.host)
         assert(next.reached.isReached)
         wires[index] = next
-        syncReaches()
         completeRefresh(old.id)
         start(next)
     }
@@ -248,13 +221,14 @@ final class Luned: OvernightQueueFetching {
         watches += 1
         push.clearAll()
         finishRefreshes()
-        for index in wires.indices {
-            guard case .watching(let core, let heard) = wires[index].wire else { continue }
+        var updated = wires
+        for index in updated.indices {
+            guard case .watching(let core, let heard) = updated[index].wire else { continue }
             core.stop()
-            if case .told = heard { lastReached[wires[index].host] = .now }
-            wires[index].wire = .watching(core: core, heard: heard.unwatched)
+            if case .told = heard { lastReached[updated[index].host] = .now }
+            updated[index].wire = .watching(core: core, heard: heard.unwatched)
         }
-        syncReaches()
+        wires = updated
         keep()
         visitsPersistence.flush()
         gatherNow()
@@ -298,7 +272,13 @@ extension Luned {
 
     private func start(_ reach: Reach) {
         guard case .watching(let core, _) = reach.wire else { return }
-        startWatch(core, Watcher(luned: self, reach: reach.id, watch: watches))
+        let reachId = reach.id
+        let watch = watches
+        startWatch(
+            core,
+            ReachWatcher(
+                onChanged: { [weak self] in self?.changed($0, of: reachId, in: watch) },
+                onLost: { [weak self] in self?.lost($0, of: reachId, in: watch) }))
     }
 
     private func keep() {
@@ -308,7 +288,10 @@ extension Luned {
     }
 
     private func syncReaches() {
-        assignIfChanged(\.reaches, wires.map(WatchedReach.init))
+        let projected = wires.map(WatchedReach.init)
+        assignIfChanged(\.reaches, projected)
+        assert(reaches.count == wires.count)
+        assert(reaches == projected)
     }
 
     private func makeGatherInput() -> GatherInput {
@@ -326,6 +309,7 @@ extension Luned {
     }
 
     private func applyModel(_ prepared: PreparedModel) {
+        assert(prepared.diff.hasChanges)
         let next = prepared.indexed
         let model = next?.model
         let diff = prepared.diff
@@ -348,14 +332,14 @@ extension Luned {
         if diff.affectsUsageSlice {
             usageSlice = model.map(UsageSlice.init)
         }
+        assertModelInvariants()
     }
 
     private func gatherNow() {
         if wires.isEmpty {
             gatherer?.cancel()
-            if indexed != nil {
-                applyModel(
-                    PreparedModel(indexed: nil, diff: ModelDiff.between(indexed?.model, nil)))
+            if let prepared = PreparedModel.prepare(previous: indexed, next: nil) {
+                applyModel(prepared)
             }
             return
         }
@@ -368,7 +352,7 @@ extension Luned {
         }
     }
 
-    fileprivate func changed(_ telling: Telling, of reach: UInt64, in watch: UInt64) {
+    private func changed(_ telling: Telling, of reach: UInt64, in watch: UInt64) {
         hear(reach, in: watch) { host, _ in
             if let id = telling.id(), ids[host] != id {
                 ids[host] = id
@@ -379,7 +363,7 @@ extension Luned {
         registerPushIfNeeded(reachId: reach)
     }
 
-    fileprivate func lost(_ why: Explained, of reach: UInt64, in watch: UInt64) {
+    private func lost(_ why: Explained, of reach: UInt64, in watch: UInt64) {
         hear(reach, in: watch) { host, heard in
             push.clear(host: host)
             switch heard {
@@ -404,28 +388,7 @@ extension Luned {
             case .watching(let core, let heard) = wires[index].wire
         else { return }
         wires[index].wire = .watching(core: core, heard: hearing(wires[index].host, heard))
-        syncReaches()
         regather()
         completeRefresh(reach)
-    }
-}
-
-nonisolated private final class Watcher: Observer {
-    private let luned: Luned
-    private let reach: UInt64
-    private let watch: UInt64
-
-    init(luned: Luned, reach: UInt64, watch: UInt64) {
-        self.luned = luned
-        self.reach = reach
-        self.watch = watch
-    }
-
-    func changed(telling: Telling) {
-        Task { @MainActor in luned.changed(telling, of: reach, in: watch) }
-    }
-
-    func lost(why: Explained) {
-        Task { @MainActor in luned.lost(why, of: reach, in: watch) }
     }
 }

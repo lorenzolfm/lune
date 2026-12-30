@@ -90,8 +90,15 @@ enum InboxTerminalDestination: Hashable {
     }
 
     static func forNeed(_ need: Need, title: String, in index: IndexedModel?) -> Self? {
+        forNeed(
+            need,
+            title: title,
+            hasSeatedAgent: need.terminal.flatMap { index?.agent(at: $0) } != nil)
+    }
+
+    static func forNeed(_ need: Need, title: String, hasSeatedAgent: Bool) -> Self? {
         guard let terminal = need.terminal else { return nil }
-        if index?.agent(at: terminal) != nil {
+        if hasSeatedAgent {
             return .session(terminal)
         }
         return .terminal(TerminalPlace(terminal: terminal, title: title))
@@ -123,6 +130,8 @@ struct AgentRowLink<Label: View>: View {
 
 struct NeedRow: View {
     let need: Need
+    let hasSeatedAgent: Bool
+    let isMachineReached: Bool
     @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
@@ -132,7 +141,7 @@ struct NeedRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let destination = InboxTerminalDestination.forNeed(
-                need, title: title, in: luned.indexed)
+                need, title: title, hasSeatedAgent: hasSeatedAgent)
             {
                 NavigationLink(value: destination.inboxRoute) { row }
             } else {
@@ -160,7 +169,7 @@ struct NeedRow: View {
 
     private var canResolve: Bool {
         MachineReachability.canMutate(
-            reached: luned.isMachineReached(need.machine), busy: resolution != .open)
+            reached: isMachineReached, busy: resolution != .open)
     }
 
     private var title: String {

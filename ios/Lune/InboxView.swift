@@ -251,7 +251,12 @@ private struct InboxList: View {
             if !needs.isEmpty {
                 Section {
                     ForEach(needs, id: \.identity) { need in
-                        NeedRow(need: need, failed: $failed)
+                        NeedRow(
+                            need: need,
+                            hasSeatedAgent: need.terminal.map { slice.hasSeatedAgent(at: $0) }
+                                ?? false,
+                            isMachineReached: slice.isMachineReached(need.machine),
+                            failed: $failed)
                     }
                 } header: {
                     InboxSectionHeader(title: "Needs you", count: needs.count, hue: .accent)

@@ -8,8 +8,7 @@ nonisolated private enum GatherResult<Output: Sendable>: Sendable {
 @MainActor
 final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private let window: Duration
-    private let produce: @Sendable (Input, Output) -> GatherResult<Output>
-    private let current: () -> Output
+    private let makeWork: (Input) -> @Sendable () -> GatherResult<Output>
     private let apply: (Output) -> Void
     private var generation: UInt64 = 0
     private var pendingCoalesce: Task<Void, Never>?
@@ -23,31 +22,32 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
         apply: @escaping (Output) -> Void
     ) {
         self.window = window
-        self.produce = { input, baseline in
-            let output = compute(input)
-            return isEqual(baseline, output) ? .unchanged : .changed(output)
+        self.makeWork = { input in
+            let baseline = current()
+            return {
+                let output = compute(input)
+                return isEqual(baseline, output) ? .unchanged : .changed(output)
+            }
         }
-        self.current = current
         self.apply = apply
     }
 
-    init<Raw: Sendable>(
+    init<Baseline: Sendable>(
         window: Duration = .milliseconds(75),
-        compute: @escaping @Sendable (Input) -> Raw,
-        isEqual: @escaping @Sendable (Raw, Raw) -> Bool,
-        extract: @escaping @Sendable (Output) -> Raw,
-        prepare: @escaping @Sendable (Raw, Raw) -> Output,
-        current: @escaping () -> Output,
+        current: @escaping () -> Baseline,
+        produce: @escaping @Sendable (Input, Baseline) -> Output?,
         apply: @escaping (Output) -> Void
     ) {
         self.window = window
-        self.produce = { input, baseline in
-            let previous = extract(baseline)
-            let next = compute(input)
-            guard !isEqual(previous, next) else { return .unchanged }
-            return .changed(prepare(previous, next))
+        self.makeWork = { input in
+            let baseline = current()
+            return {
+                if let output = produce(input, baseline) {
+                    return .changed(output)
+                }
+                return .unchanged
+            }
         }
-        self.current = current
         self.apply = apply
     }
 
@@ -94,12 +94,11 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private func launch(_ snapshot: Input) {
         generation += 1
         let targetGeneration = generation
-        let work = produce
-        let baseline = current()
+        let work = makeWork(snapshot)
         inFlight?.cancel()
         inFlight = Task { @MainActor [weak self] in
             let detached = Task.detached(priority: .userInitiated) {
-                work(snapshot, baseline)
+                work()
             }
             let result = await detached.value
             guard let self else { return }

@@ -12,331 +12,6 @@ nonisolated struct WorktreeKey: Hashable, Sendable {
     let id: UInt64
 }
 
-nonisolated struct InboxProjectKey: Hashable, Sendable {
-    let machine: String
-    let project: ProjectTag?
-
-    init(_ agent: Agent) {
-        machine = agent.machine
-        project = agent.placed?.project
-    }
-
-    func precedes(_ other: Self) -> Bool {
-        (project?.name ?? "", machine, project?.id ?? 0)
-            < (other.project?.name ?? "", other.machine, other.project?.id ?? 0)
-    }
-}
-
-nonisolated struct InboxProjectSection: Sendable {
-    let key: InboxProjectKey
-    let agents: [Agent]
-}
-
-nonisolated struct InboxPartition: Sendable {
-    let away: [Machine]
-    let needs: [Need]
-    let waiting: [Agent]
-    let projectSections: [InboxProjectSection]
-    let hasStaleNeeds: Bool
-    let hasStaleAgents: Bool
-
-    static let empty = InboxPartition(
-        away: [],
-        needs: [],
-        waiting: [],
-        projectSections: [],
-        hasStaleNeeds: false,
-        hasStaleAgents: false)
-}
-
-nonisolated struct InboxLayout: Sendable {
-    let all: InboxPartition
-    private let byMachine: [String: InboxPartition]
-
-    init(machines: [Machine], needs: [Need], inbox: [Agent]) {
-        var machineNames: Set<String> = []
-        var allAway: [Machine] = []
-        var awayByMachine: [String: [Machine]] = [:]
-        var awayNames: Set<String> = []
-        for machine in machines {
-            machineNames.insert(machine.name)
-            if !machine.reached.isReached {
-                allAway.append(machine)
-                awayByMachine[machine.name, default: []].append(machine)
-                awayNames.insert(machine.name)
-            }
-        }
-
-        var needsByMachine: [String: [Need]] = [:]
-        for need in needs {
-            machineNames.insert(need.machine)
-            needsByMachine[need.machine, default: []].append(need)
-        }
-
-        var allWaiting: [Agent] = []
-        var waitingByMachine: [String: [Agent]] = [:]
-        var allOthers: [Agent] = []
-        for agent in inbox {
-            machineNames.insert(agent.machine)
-            if agent.waits {
-                allWaiting.append(agent)
-                waitingByMachine[agent.machine, default: []].append(agent)
-            } else {
-                allOthers.append(agent)
-            }
-        }
-
-        let allSections = Dictionary(grouping: allOthers, by: InboxProjectKey.init)
-            .sorted { $0.key.precedes($1.key) }
-            .map { InboxProjectSection(key: $0.key, agents: $0.value) }
-
-        var sectionsByMachine: [String: [InboxProjectSection]] = [:]
-        for section in allSections {
-            sectionsByMachine[section.key.machine, default: []].append(section)
-        }
-
-        let allHasStaleNeeds = needs.contains { awayNames.contains($0.machine) }
-        let allHasStaleAgents =
-            allWaiting.contains { awayNames.contains($0.machine) }
-            || allOthers.contains { awayNames.contains($0.machine) }
-        all = InboxPartition(
-            away: allAway,
-            needs: needs,
-            waiting: allWaiting,
-            projectSections: allSections,
-            hasStaleNeeds: allHasStaleNeeds,
-            hasStaleAgents: allHasStaleAgents)
-
-        var partitions: [String: InboxPartition] = [:]
-        partitions.reserveCapacity(machineNames.count)
-        for name in machineNames {
-            let machineAway = awayByMachine[name] ?? []
-            let machineNeeds = needsByMachine[name] ?? []
-            let machineWaiting = waitingByMachine[name] ?? []
-            let machineSections = sectionsByMachine[name] ?? []
-            let isAway = !machineAway.isEmpty
-            partitions[name] = InboxPartition(
-                away: machineAway,
-                needs: machineNeeds,
-                waiting: machineWaiting,
-                projectSections: machineSections,
-                hasStaleNeeds: isAway && !machineNeeds.isEmpty,
-                hasStaleAgents: isAway && (!machineWaiting.isEmpty || !machineSections.isEmpty))
-        }
-        byMachine = partitions
-    }
-
-    func partition(only machine: String?) -> InboxPartition {
-        guard let machine else { return all }
-        return byMachine[machine] ?? .empty
-    }
-}
-
-nonisolated struct IndexedModel: Sendable {
-    let model: Model
-    let inboxLayout: InboxLayout
-    let waitingBadgeCount: Int
-    let flowsBadgeCount: Int
-    private let agents: [TerminalID: Agent]
-    fileprivate let worktrees: [WorktreeKey: Worktree]
-    private let reachedByMachine: [String: Reached]
-
-    init(_ model: Model) {
-        self.model = model
-        let layout = InboxLayout(machines: model.machines, needs: model.needs, inbox: model.inbox)
-        inboxLayout = layout
-        waitingBadgeCount = model.needs.count + layout.all.waiting.count
-        flowsBadgeCount = model.flows.count { $0.flow.state.waits() }
-        agents = IndexedModel.agents(in: model.inbox)
-        worktrees = IndexedModel.worktrees(in: model.machines)
-        reachedByMachine = IndexedModel.reachedByMachine(in: model.machines)
-    }
-
-    func agent(at terminal: TerminalKey) -> Agent? {
-        agents[terminal.terminalID]
-    }
-
-    func worktree(_ id: UInt64, on machine: String) -> Worktree? {
-        worktrees[WorktreeKey(machine: machine, id: id)]
-    }
-
-    func reached(_ machine: String) -> Reached? {
-        reachedByMachine[machine]
-    }
-
-    private static func agents(in inbox: [Agent]) -> [TerminalID: Agent] {
-        var agents: [TerminalID: Agent] = [:]
-        agents.reserveCapacity(inbox.count)
-        for agent in inbox {
-            guard let id = agent.seatedTerminal?.terminalID, agents[id] == nil else { continue }
-            agents[id] = agent
-        }
-        return agents
-    }
-
-    private static func worktrees(in machines: [Machine]) -> [WorktreeKey: Worktree] {
-        var machinesSeen: Set<String> = []
-        var worktrees: [WorktreeKey: Worktree] = [:]
-        for machine in machines {
-            guard machinesSeen.insert(machine.name).inserted,
-                case .kept(let projects) = machine.held
-            else { continue }
-            for worktree in projects.lazy.flatMap(\.holds.worktrees) {
-                let key = WorktreeKey(machine: machine.name, id: worktree.id)
-                guard worktrees[key] == nil else { continue }
-                worktrees[key] = worktree
-            }
-        }
-        return worktrees
-    }
-
-    private static func reachedByMachine(in machines: [Machine]) -> [String: Reached] {
-        var reached: [String: Reached] = [:]
-        reached.reserveCapacity(machines.count)
-        for machine in machines {
-            guard reached[machine.name] == nil else { continue }
-            reached[machine.name] = machine.reached
-        }
-        return reached
-    }
-}
-
-nonisolated struct ModelDiff: Equatable, Sendable {
-    let inboxChanged: Bool
-    let flowsChanged: Bool
-    let needsChanged: Bool
-    let machinesChanged: Bool
-    let subscriptionsChanged: Bool
-    let launchWarningsChanged: Bool
-
-    static let none = ModelDiff(
-        inboxChanged: false,
-        flowsChanged: false,
-        needsChanged: false,
-        machinesChanged: false,
-        subscriptionsChanged: false,
-        launchWarningsChanged: false)
-
-    static let all = ModelDiff(
-        inboxChanged: true,
-        flowsChanged: true,
-        needsChanged: true,
-        machinesChanged: true,
-        subscriptionsChanged: true,
-        launchWarningsChanged: true)
-
-    var affectsInboxSlice: Bool {
-        inboxChanged || needsChanged || machinesChanged || launchWarningsChanged
-    }
-
-    var affectsTreeSlice: Bool {
-        machinesChanged
-    }
-
-    var affectsFlowsSlice: Bool {
-        flowsChanged || machinesChanged
-    }
-
-    var affectsUsageSlice: Bool {
-        subscriptionsChanged || inboxChanged || machinesChanged
-    }
-
-    static func between(_ lhs: Model?, _ rhs: Model?) -> ModelDiff {
-        switch (lhs, rhs) {
-        case (nil, nil):
-            return .none
-        case (let left?, let right?):
-            return ModelDiff(
-                inboxChanged: !sameAgents(left.inbox, right.inbox),
-                flowsChanged: !sameFlows(left.flows, right.flows),
-                needsChanged: !sameNeeds(left.needs, right.needs),
-                machinesChanged: !sameMachines(left.machines, right.machines),
-                subscriptionsChanged: left.subscriptions != right.subscriptions,
-                launchWarningsChanged: left.launchWarnings != right.launchWarnings)
-        case (nil, _), (_, nil):
-            return .all
-        }
-    }
-}
-
-nonisolated struct PreparedModel: Sendable {
-    let indexed: IndexedModel?
-    let diff: ModelDiff
-}
-
-nonisolated struct InboxSlice: Equatable, Sendable {
-    let inbox: [Agent]
-    let needs: [Need]
-    let machines: [Machine]
-    let launchWarnings: [LaunchWarning]
-    let layout: InboxLayout
-    private let worktrees: [WorktreeKey: Worktree]
-
-    init(_ indexed: IndexedModel) {
-        inbox = indexed.model.inbox
-        needs = indexed.model.needs
-        machines = indexed.model.machines
-        launchWarnings = indexed.model.launchWarnings
-        layout = indexed.inboxLayout
-        worktrees = indexed.worktrees
-    }
-
-    func worktree(_ id: UInt64, on machine: String) -> Worktree? {
-        worktrees[WorktreeKey(machine: machine, id: id)]
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        sameAgents(lhs.inbox, rhs.inbox)
-            && sameNeeds(lhs.needs, rhs.needs)
-            && sameMachines(lhs.machines, rhs.machines)
-            && lhs.launchWarnings == rhs.launchWarnings
-    }
-}
-
-nonisolated struct TreeSlice: Equatable, Sendable {
-    let machines: [Machine]
-
-    init(_ model: Model) {
-        machines = model.machines
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        sameMachines(lhs.machines, rhs.machines)
-    }
-}
-
-nonisolated struct FlowsSlice: Equatable, Sendable {
-    let flows: [FlowEntry]
-    let machines: [Machine]
-
-    init(_ model: Model) {
-        flows = model.flows
-        machines = model.machines
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        sameFlows(lhs.flows, rhs.flows) && sameMachines(lhs.machines, rhs.machines)
-    }
-}
-
-nonisolated struct UsageSlice: Equatable, Sendable {
-    let subscriptions: [Subscription]
-    let inbox: [Agent]
-    let machines: [Machine]
-
-    init(_ model: Model) {
-        subscriptions = model.subscriptions
-        inbox = model.inbox
-        machines = model.machines
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.subscriptions == rhs.subscriptions
-            && sameAgents(lhs.inbox, rhs.inbox)
-            && sameMachines(lhs.machines, rhs.machines)
-    }
-}
-
 struct WatchedReach: Identifiable, Equatable {
     let host: String
     let reached: Reached
@@ -344,6 +19,7 @@ struct WatchedReach: Identifiable, Equatable {
     var id: String { host }
 
     init(host: String, reached: Reached) {
+        precondition(!host.isEmpty, "watched host must not be empty")
         self.host = host
         self.reached = reached
     }
@@ -405,6 +81,29 @@ nonisolated struct GatherInput: Sendable {
     let visits: Visits
 }
 
+nonisolated final class ReachWatcher: Observer {
+    private let onChanged: @MainActor @Sendable (Telling) -> Void
+    private let onLost: @MainActor @Sendable (Explained) -> Void
+
+    init(
+        onChanged: @escaping @MainActor @Sendable (Telling) -> Void,
+        onLost: @escaping @MainActor @Sendable (Explained) -> Void
+    ) {
+        self.onChanged = onChanged
+        self.onLost = onLost
+    }
+
+    func changed(telling: Telling) {
+        let onChanged = self.onChanged
+        Task { @MainActor in onChanged(telling) }
+    }
+
+    func lost(why: Explained) {
+        let onLost = self.onLost
+        Task { @MainActor in onLost(why) }
+    }
+}
+
 nonisolated struct TerminalID: Hashable, Sendable {
     let machine: String
     let visitKey: String
@@ -458,22 +157,10 @@ nonisolated private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) 
 }
 
 nonisolated func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
-    switch (lhs, rhs) {
-    case (nil, nil):
-        return true
-    case (let left?, let right?):
-        return sameAgents(left.inbox, right.inbox)
-            && sameFlows(left.flows, right.flows)
-            && sameNeeds(left.needs, right.needs)
-            && sameMachines(left.machines, right.machines)
-            && left.subscriptions == right.subscriptions
-            && left.launchWarnings == right.launchWarnings
-    case (nil, _), (_, nil):
-        return false
-    }
+    !ModelDiff.between(lhs, rhs).hasChanges
 }
 
-nonisolated private func sameNeeds(_ lhs: [Need], _ rhs: [Need]) -> Bool {
+nonisolated func sameNeeds(_ lhs: [Need], _ rhs: [Need]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameNeed)
 }
@@ -488,7 +175,7 @@ nonisolated private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
         && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
-nonisolated private func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
+nonisolated func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameFlow)
 }
@@ -503,7 +190,7 @@ nonisolated private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
         && lhs.terminal?.title == rhs.terminal?.title
 }
 
-nonisolated private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
+nonisolated func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameAgent)
 }
@@ -524,7 +211,7 @@ nonisolated private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
         && lhs.seated == rhs.seated
 }
 
-nonisolated private func sameMachines(_ lhs: [Machine], _ rhs: [Machine]) -> Bool {
+nonisolated func sameMachines(_ lhs: [Machine], _ rhs: [Machine]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameMachine)
 }
