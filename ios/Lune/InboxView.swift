@@ -376,7 +376,7 @@ private struct LaunchWarningRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button("Dismiss", systemImage: "xmark", action: onDismiss)
-                .tint(Palette.mute)
+                .tint(Palette.fillMute)
         }
     }
 }
