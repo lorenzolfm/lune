@@ -142,9 +142,13 @@ pkgs.writeShellApplication {
       if [[ ! -e $path ]]; then
         continue
       fi
+      clean="''${path#./}"
+      case $clean in
+        vendor/tinyasr/*) continue ;;
+      esac
       case ''${path##*/} in
         ${lib.concatStringsSep " | " skipped}) ;;
-        *) found+=("''${path#./}") ;;
+        *) found+=("$clean") ;;
       esac
     done
     if (( ''${#found[@]} == 0 )); then

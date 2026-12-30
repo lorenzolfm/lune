@@ -1,10 +1,14 @@
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flate2::read::GzDecoder;
 use transcribe_cpp::{
-    Model, RunOptions, Session, SessionOptions, Stream, StreamOptions, StreamUpdate,
+    Model as ParakeetModel, RunOptions, Session as ParakeetSession, SessionOptions,
+    Stream as ParakeetStream, StreamOptions,
 };
 
 use crate::echo::Echo;
@@ -38,10 +42,25 @@ const _: () = assert!(UNSPOKEN.as_secs() < LONGEST.as_secs());
 const _: () = assert!(PREROLL >= STRETCH);
 const _: () = assert!(mic::RATE.is_multiple_of(1000));
 
-const THREADS: usize = 16;
+const PARAKEET_THREADS: usize = 16;
 
-const _: () = assert!(THREADS >= 1);
-const _: () = assert!(THREADS <= i32::MAX as usize);
+const TINYASR_THREADS: usize = 4;
+
+const TINYASR_FRAME_SAMPLES: usize = 640;
+
+const TINYASR_FRAME_MS: usize = 40;
+
+pub const TINYASR_MODEL_UNZIPPED_MAX: usize = 36_923_569;
+
+pub const TINYASR_VAD_UNZIPPED_MAX: usize = 2_204_103;
+
+const GUNZIP_CHUNK_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(PARAKEET_THREADS >= 1);
+const _: () = assert!(PARAKEET_THREADS <= i32::MAX as usize);
+const _: () = assert!(TINYASR_THREADS >= 1);
+const _: () = assert!(TINYASR_FRAME_SAMPLES == (mic::RATE as usize * TINYASR_FRAME_MS) / 1000);
+const _: () = assert!(GUNZIP_CHUNK_BYTES > 0);
 
 const UNHEARD: &str = "the microphone heard nothing: is it muted?";
 
@@ -151,6 +170,27 @@ impl Default for SpeechTiming {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpeechLanguage {
+    #[default]
+    En,
+    Es,
+    It,
+    Pt,
+}
+
+impl SpeechLanguage {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Es => "es",
+            Self::It => "it",
+            Self::Pt => "pt",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechFile(PathBuf);
 
@@ -163,16 +203,69 @@ impl SpeechFile {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TinyAsrFiles {
+    asr: SpeechFile,
+    vad: SpeechFile,
+}
+
+impl TinyAsrFiles {
+    pub fn new(asr: PathBuf, vad: PathBuf) -> Result<Self, String> {
+        let asr = SpeechFile::new(asr)?;
+        let vad = SpeechFile::new(vad)?;
+        if asr == vad {
+            return Err("speech model files must be distinct".to_owned());
+        }
+        Ok(Self { asr, vad })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechModel {
+    Parakeet(SpeechFile),
+    TinyAsr {
+        files: TinyAsrFiles,
+        language: SpeechLanguage,
+    },
+}
+
+pub struct Recognizer {
+    engine: Engine,
+}
+
+impl Recognizer {
+    pub fn load(model: &SpeechModel) -> Result<Self, String> {
+        Ok(Self {
+            engine: Engine::load(model)?,
+        })
+    }
+
+    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
+        let mut stream = self.engine.start()?;
+        let mut fed = 0;
+        for chunk in samples.chunks(BATCH) {
+            stream.feed(chunk)?;
+            fed += chunk.len();
+        }
+        let minimum = stream.min_samples().saturating_sub(fed);
+        if minimum > 0 {
+            let pad = vec![0.0; minimum];
+            stream.feed(&pad)?;
+        }
+        Ok(stream.finalize()?.trim().to_owned())
+    }
+}
+
 pub struct Ears {
-    model: SpeechFile,
-    loaded: Option<Session>,
+    model: SpeechModel,
+    loaded: Option<Engine>,
     echo: Echo,
     log: fn(&str),
 }
 
 impl Ears {
     #[must_use]
-    pub fn new(model: SpeechFile, echo: Echo, log: fn(&str)) -> Self {
+    pub fn new(model: SpeechModel, echo: Echo, log: fn(&str)) -> Self {
         Self {
             model,
             loaded: None,
@@ -192,6 +285,177 @@ impl Ears {
     }
 }
 
+enum Engine {
+    Parakeet(ParakeetSession),
+    TinyAsr {
+        models: Box<tinyasr::Models>,
+        language: SpeechLanguage,
+    },
+}
+
+impl Engine {
+    fn load(model: &SpeechModel) -> Result<Self, String> {
+        match model {
+            SpeechModel::Parakeet(file) => load_parakeet(file).map(Self::Parakeet),
+            SpeechModel::TinyAsr { files, language } => {
+                load_tinyasr(files).map(|models| Self::TinyAsr {
+                    models: Box::new(models),
+                    language: *language,
+                })
+            }
+        }
+    }
+
+    fn start(&mut self) -> Result<EngineStream<'_>, String> {
+        match self {
+            Self::Parakeet(session) => session
+                .stream(&RunOptions::default(), &StreamOptions::default())
+                .map(EngineStream::Parakeet)
+                .map_err(|error| format!("the speech model does not start: {error}")),
+            Self::TinyAsr { models, language } => {
+                let origin = Instant::now();
+                let options = tinyasr::Options {
+                    clock: Some(Box::new(move || origin.elapsed().as_secs_f64())),
+                    ..tinyasr::Options::default()
+                };
+                let session = tinyasr::Session::new(models, language.code(), options)
+                    .map_err(|error| format!("the speech model does not start: {error}"))?;
+                Ok(EngineStream::TinyAsr {
+                    session: Box::new(session),
+                    transcript: TinyAsrTranscript::default(),
+                    samples_fed: 0,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FeedUpdate {
+    words: Option<String>,
+    decoded_ms: i64,
+}
+
+enum EngineStream<'a> {
+    Parakeet(ParakeetStream<'a>),
+    TinyAsr {
+        session: Box<tinyasr::Session<'a>>,
+        transcript: TinyAsrTranscript,
+        samples_fed: usize,
+    },
+}
+
+impl EngineStream<'_> {
+    fn feed(&mut self, samples: &[f32]) -> Result<FeedUpdate, String> {
+        match self {
+            Self::Parakeet(stream) => {
+                let update = stream
+                    .feed(samples)
+                    .map_err(|error| format!("the speech model failed: {error}"))?;
+                let words = (update.committed_changed || update.tentative_changed)
+                    .then(|| stream.text().display());
+                Ok(FeedUpdate {
+                    words,
+                    decoded_ms: update.audio_committed_ms,
+                })
+            }
+            Self::TinyAsr {
+                session,
+                transcript,
+                samples_fed,
+            } => {
+                let events = session.push(samples);
+                *samples_fed = samples_fed.saturating_add(samples.len());
+                let words = transcript.apply(events);
+                let decoded_ms = ((*samples_fed / TINYASR_FRAME_SAMPLES) * TINYASR_FRAME_MS) as i64;
+                Ok(FeedUpdate { words, decoded_ms })
+            }
+        }
+    }
+
+    const fn min_samples(&self) -> usize {
+        match self {
+            Self::Parakeet(_) => SHORTEST,
+            Self::TinyAsr { .. } => 0,
+        }
+    }
+
+    fn finalize(&mut self) -> Result<String, String> {
+        match self {
+            Self::Parakeet(stream) => {
+                stream
+                    .finalize()
+                    .map_err(|error| format!("the speech model failed: {error}"))?;
+                Ok(stream.text().full)
+            }
+            Self::TinyAsr {
+                session,
+                transcript,
+                ..
+            } => {
+                let events = session.finish();
+                transcript.apply(events);
+                Ok(transcript.text())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct TinyAsrTranscript {
+    committed: Vec<tinyasr::Word>,
+    open: Vec<tinyasr::Word>,
+    tail: Vec<tinyasr::Word>,
+    shown: String,
+}
+
+impl TinyAsrTranscript {
+    fn apply(&mut self, events: Vec<tinyasr::Event>) -> Option<String> {
+        let mut touched = false;
+        for event in events {
+            match event {
+                tinyasr::Event::Commit(words) => {
+                    self.committed.extend(words);
+                    touched = true;
+                }
+                tinyasr::Event::Partial { open, tail } => {
+                    self.open = open;
+                    self.tail = tail;
+                    touched = true;
+                }
+                tinyasr::Event::Replace(words) => {
+                    self.committed = words;
+                    touched = true;
+                }
+                tinyasr::Event::Eou { .. } => {}
+            }
+        }
+        if !touched {
+            return None;
+        }
+        let next = self.text();
+        if next == self.shown {
+            return None;
+        }
+        self.shown.clone_from(&next);
+        Some(next)
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for word in self.committed.iter().chain(&self.open).chain(&self.tail) {
+            if word.text.is_empty() {
+                continue;
+            }
+            if !out.is_empty() && !word.join {
+                out.push(' ');
+            }
+            out.push_str(&word.text);
+        }
+        out
+    }
+}
+
 fn heard(
     ears: &mut Ears,
     stop: &Receiver<()>,
@@ -202,11 +466,11 @@ fn heard(
     timing.assert_valid();
     let (sender, heard) = mpsc::channel();
     let (mic, mode) = Mic::open_for(sender, &ears.echo, ends == Ends::Over, ears.log)?;
-    let session = if let Some(session) = &mut ears.loaded {
-        session
+    let engine = if let Some(engine) = &mut ears.loaded {
+        engine
     } else {
         said(Hearing::Loading);
-        ears.loaded.insert(load(&ears.model)?)
+        ears.loaded.insert(Engine::load(&ears.model)?)
     };
     said(Hearing::Listening);
     let mut started = Instant::now();
@@ -263,11 +527,11 @@ fn heard(
         };
         return Ok(Some(incoming));
     };
-    transcribe(session, ends, said, next)
+    transcribe(engine, ends, said, next)
 }
 
 fn transcribe(
-    session: &mut Session,
+    engine: &mut Engine,
     ends: Ends,
     said: &dyn Fn(Hearing),
     mut next: impl FnMut(&Pause) -> Result<Option<Vec<f32>>, String>,
@@ -277,13 +541,11 @@ fn transcribe(
         let Some(mut turn) = gate.onset(&samples) else {
             continue;
         };
-        let mut stream = session
-            .stream(&RunOptions::default(), &StreamOptions::default())
-            .map_err(|error| format!("the speech model does not start: {error}"))?;
+        let mut stream = engine.start()?;
         loop {
             if turn.fed == 0 || turn.batch.len() >= BATCH {
                 let update = turn.feed(&mut stream, said)?;
-                if turn.expired(&update) {
+                if turn.expired(update.decoded_ms) {
                     break;
                 }
             }
@@ -301,33 +563,30 @@ fn transcribe(
 }
 
 fn finish(
-    stream: &mut Stream<'_>,
+    stream: &mut EngineStream<'_>,
     mut turn: Turn<'_>,
     ends: Ends,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
-    let minimum = SHORTEST.saturating_sub(turn.fed);
+    let minimum = stream.min_samples().saturating_sub(turn.fed);
     if turn.batch.len() < minimum {
         turn.batch.resize(minimum, 0.0);
     }
     if !turn.batch.is_empty() {
         turn.feed(stream, said)?;
     }
-    assert!(turn.fed >= SHORTEST);
-    stream
-        .finalize()
-        .map_err(|error| format!("the speech model failed: {error}"))?;
-    let text = stream.text().full.trim().to_owned();
+    assert!(turn.fed >= stream.min_samples());
+    let text = stream.finalize()?.trim().to_owned();
     if text.is_empty() && ends == Ends::Asked {
         return Err("the speech model made out no words".to_owned());
     }
     Ok(text)
 }
 
-fn load(model: &SpeechFile) -> Result<Session, String> {
+fn load_parakeet(model: &SpeechFile) -> Result<ParakeetSession, String> {
     let path = model.0.as_path();
     transcribe_cpp::disable_logging();
-    let model = Model::load(path).map_err(|error| {
+    let model = ParakeetModel::load(path).map_err(|error| {
         format!(
             "the speech model cannot be read in, {}: {error}",
             path.display()
@@ -335,13 +594,68 @@ fn load(model: &SpeechFile) -> Result<Session, String> {
     })?;
     let threads = thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(THREADS);
+        .min(PARAKEET_THREADS);
     let options = SessionOptions {
         n_threads: threads as i32,
         ..SessionOptions::default()
     };
     let session = model.session_with(&options);
     session.map_err(|error| format!("the speech model does not start: {error}"))
+}
+
+fn load_tinyasr(files: &TinyAsrFiles) -> Result<tinyasr::Models, String> {
+    let asr = gunzip_bounded(files.asr.0.as_path(), TINYASR_MODEL_UNZIPPED_MAX)?;
+    let vad = gunzip_bounded(files.vad.0.as_path(), TINYASR_VAD_UNZIPPED_MAX)?;
+    let mut models = tinyasr::Models::load(tinyasr::Files {
+        asr: &asr,
+        vad: &vad,
+    })
+    .map_err(|error| format!("the speech model cannot be read in: {error}"))?;
+    let threads = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(TINYASR_THREADS);
+    models.set_threads(threads);
+    Ok(models)
+}
+
+fn gunzip_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|error| {
+        format!(
+            "the speech model cannot be read in, {}: {error}",
+            path.display()
+        )
+    })?;
+    gunzip_reader(BufReader::new(file), max_bytes).map_err(|error| {
+        format!(
+            "the speech model cannot be read in, {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn gunzip_reader(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+    assert!(max_bytes > 0);
+    let mut decoder = GzDecoder::new(reader);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; GUNZIP_CHUNK_BYTES].into_boxed_slice();
+    loop {
+        let read = decoder
+            .read(&mut buf)
+            .map_err(|error| format!("damaged gzip archive: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        if out.len().saturating_add(read) > max_bytes {
+            return Err(format!(
+                "uncompressed archive exceeds limit of {max_bytes} bytes"
+            ));
+        }
+        out.extend_from_slice(&buf[..read]);
+    }
+    if out.is_empty() {
+        return Err("gzip archive is empty".to_owned());
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Default)]
@@ -464,21 +778,18 @@ impl Turn<'_> {
 
     fn feed(
         &mut self,
-        stream: &mut Stream<'_>,
+        stream: &mut EngineStream<'_>,
         said: &dyn Fn(Hearing),
-    ) -> Result<StreamUpdate, String> {
+    ) -> Result<FeedUpdate, String> {
         assert!(
             !self.batch.is_empty(),
             "the speech model is fed no empty batch"
         );
-        let update = stream
-            .feed(&self.batch)
-            .map_err(|error| format!("the speech model failed: {error}"))?;
+        let update = stream.feed(&self.batch)?;
         self.advance();
-        if update.committed_changed || update.tentative_changed {
-            let words = stream.text().display();
-            self.pause.heard(&words, Instant::now());
-            said(Hearing::Words(words));
+        if let Some(words) = &update.words {
+            self.pause.heard(words, Instant::now());
+            said(Hearing::Words(words.clone()));
         }
         Ok(update)
     }
@@ -489,16 +800,21 @@ impl Turn<'_> {
         assert!(self.loud_until <= self.fed);
     }
 
-    fn expired(&self, update: &StreamUpdate) -> bool {
+    fn expired(&self, decoded_ms: i64) -> bool {
         assert!(self.batch.is_empty(), "expiry follows a complete feed");
         let loud_until_ms = self.loud_until.div_ceil(mic::RATE as usize / 1000);
         self.pause.changed.is_none()
-            && update.audio_committed_ms >= loud_until_ms as i64 + PAUSE.as_millis() as i64
+            && decoded_ms >= loud_until_ms as i64 + PAUSE.as_millis() as i64
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
     use super::*;
 
     fn tone(amplitude: f32, seconds: f32) -> Vec<f32> {
@@ -506,6 +822,21 @@ mod tests {
         (0..count)
             .map(|at| amplitude * (at as f32 * 0.05).sin())
             .collect()
+    }
+
+    fn word(text: &str, join: bool) -> tinyasr::Word {
+        tinyasr::Word {
+            text: text.to_owned(),
+            start: 0.0,
+            end: 0.1,
+            join,
+        }
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).expect("gzip write succeeds");
+        encoder.finish().expect("gzip finish succeeds")
     }
 
     #[test]
@@ -646,6 +977,134 @@ mod tests {
     }
 
     #[test]
+    fn tinyasr_files_rejects_empty_or_duplicate_paths() {
+        assert!(TinyAsrFiles::new(PathBuf::new(), PathBuf::from("vad.onnx.gz")).is_err());
+        assert!(TinyAsrFiles::new(PathBuf::from("asr.tzf.gz"), PathBuf::new()).is_err());
+        assert!(TinyAsrFiles::new(PathBuf::from("same.gz"), PathBuf::from("same.gz")).is_err());
+        assert!(
+            TinyAsrFiles::new(PathBuf::from("asr.tzf.gz"), PathBuf::from("vad.onnx.gz")).is_ok()
+        );
+    }
+
+    #[test]
+    fn tinyasr_transcript_combines_commit_partial_replace_and_join_words() {
+        let mut transcript = TinyAsrTranscript::default();
+        assert_eq!(transcript.text(), "");
+        assert_eq!(
+            transcript.apply(vec![tinyasr::Event::Eou { at: 0.5, p: 0.2 }]),
+            None
+        );
+
+        let shown = transcript.apply(vec![tinyasr::Event::Partial {
+            open: vec![word("Hel", false), word("lo", true)],
+            tail: vec![word("wor", false), word("ld", true)],
+        }]);
+        assert_eq!(shown.as_deref(), Some("Hello world"));
+
+        assert_eq!(
+            transcript.apply(vec![tinyasr::Event::Partial {
+                open: vec![word("Hello", false)],
+                tail: vec![word("world", false)],
+            }]),
+            None
+        );
+
+        let shown = transcript.apply(vec![
+            tinyasr::Event::Commit(vec![word("Hello,", false)]),
+            tinyasr::Event::Partial {
+                open: vec![word("how", false), word("are", false)],
+                tail: vec![word("you", false)],
+            },
+        ]);
+        assert_eq!(shown.as_deref(), Some("Hello, how are you"));
+
+        let shown = transcript.apply(vec![
+            tinyasr::Event::Commit(vec![
+                word("how", false),
+                word("are", false),
+                word("you?", false),
+            ]),
+            tinyasr::Event::Partial {
+                open: Vec::new(),
+                tail: Vec::new(),
+            },
+        ]);
+        assert_eq!(shown.as_deref(), Some("Hello, how are you?"));
+
+        let shown = transcript.apply(vec![tinyasr::Event::Replace(vec![
+            word("Hello,", false),
+            word("how", false),
+            word("are", false),
+            word("you", false),
+            word("?", true),
+        ])]);
+        assert_eq!(shown, None);
+        assert_eq!(transcript.text(), "Hello, how are you?");
+
+        let shown = transcript.apply(vec![tinyasr::Event::Partial {
+            open: vec![word("Next", false)],
+            tail: vec![word("!", true)],
+        }]);
+        assert_eq!(shown.as_deref(), Some("Hello, how are you? Next!"));
+
+        let shown = transcript.apply(vec![tinyasr::Event::Replace(vec![
+            word("Replaced", false),
+            word("text.", false),
+        ])]);
+        assert_eq!(shown.as_deref(), Some("Replaced text. Next!"));
+
+        let shown = transcript.apply(vec![tinyasr::Event::Partial {
+            open: Vec::new(),
+            tail: Vec::new(),
+        }]);
+        assert_eq!(shown.as_deref(), Some("Replaced text."));
+    }
+
+    #[test]
+    fn gunzip_rejects_damaged_empty_and_oversized_archives() {
+        let payload = b"hello tinyasr bytes";
+        let compressed = gzip(payload);
+        assert_eq!(
+            gunzip_reader(compressed.as_slice(), payload.len()).unwrap(),
+            payload
+        );
+
+        let oversized = gunzip_reader(compressed.as_slice(), payload.len() - 1).unwrap_err();
+        assert!(oversized.contains("exceeds limit"), "{oversized}");
+
+        let damaged = gunzip_reader(&b"not a gzip stream"[..], 1024).unwrap_err();
+        assert!(damaged.contains("damaged gzip"), "{damaged}");
+
+        let truncated = gunzip_reader(&compressed[..compressed.len() / 2], 1024).unwrap_err();
+        assert!(truncated.contains("damaged gzip"), "{truncated}");
+
+        let empty = gunzip_reader(gzip(b"").as_slice(), 1024).unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+    }
+
+    #[test]
+    fn loading_damaged_or_oversized_tinyasr_files_returns_error_not_panic() {
+        let temp = std::env::temp_dir().join(format!("lune-tinyasr-bad-gz-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).expect("temp dir");
+        let asr_path = temp.join("asr.tzf.gz");
+        let vad_path = temp.join("vad.onnx.gz");
+
+        std::fs::write(&asr_path, b"corrupt gzip bytes").expect("write corrupt asr");
+        std::fs::write(&vad_path, gzip(b"small")).expect("write vad");
+        let files = TinyAsrFiles::new(asr_path.clone(), vad_path.clone()).expect("distinct paths");
+        let error = load_tinyasr(&files).err().expect("corrupt gzip fails");
+        assert!(error.contains("cannot be read in"), "{error}");
+
+        let oversized_vad = vec![0u8; TINYASR_VAD_UNZIPPED_MAX + 1];
+        std::fs::write(&asr_path, gzip(b"small")).expect("write small asr");
+        std::fs::write(&vad_path, gzip(&oversized_vad)).expect("write oversized vad");
+        let error = load_tinyasr(&files).err().expect("oversized vad fails");
+        assert!(error.contains("exceeds limit"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
     fn the_level_goes_from_silence_to_the_loudest() {
         assert!(level(&[]).abs() < f32::EPSILON);
         assert!(level(&[0.0; 160]).abs() < f32::EPSILON);
@@ -707,11 +1166,7 @@ mod tests {
         turn.push(&vec![0.0; 110 * STRETCH]);
         turn.push(first);
         turn.advance();
-        let update = StreamUpdate {
-            audio_committed_ms: 2080,
-            ..StreamUpdate::default()
-        };
-        assert!(turn.expired(&update));
+        assert!(turn.expired(2080));
         let reopened = gate.onset(last).unwrap();
         assert_eq!(reopened.batch.len(), PREROLL + last.len());
         assert_eq!(&reopened.batch[PREROLL - first.len()..], word.as_slice());
@@ -721,18 +1176,15 @@ mod tests {
     fn short_speech_waits_for_words_buffered_past_the_first_decode() {
         let mut gate = Gate::new();
         let mut turn = gate.onset(&tone(0.1, 0.1)).unwrap();
-        let mut update = StreamUpdate::default();
         turn.advance();
-        assert!(!turn.expired(&update));
+        assert!(!turn.expired(0));
         turn.push(&vec![0.0; 2 * mic::RATE as usize]);
         turn.advance();
-        update.audio_committed_ms = 1040;
-        assert!(!turn.expired(&update));
+        assert!(!turn.expired(1040));
         turn.push(&vec![0.0; 11 * BATCH]);
         turn.advance();
-        update.audio_committed_ms = 2080;
         turn.pause.heard("stop", Instant::now());
-        assert!(!turn.expired(&update));
+        assert!(!turn.expired(2080));
     }
 
     #[test]
@@ -744,18 +1196,15 @@ mod tests {
         turn.push(&vec![0.0; 66 * STRETCH]);
         turn.push(&tone(0.1, 0.03));
         turn.advance();
-        let mut update = StreamUpdate {
-            audio_committed_ms: 2040,
-            ..StreamUpdate::default()
-        };
-        assert!(!turn.expired(&update));
+        let mut decoded_ms = 2040;
+        assert!(!turn.expired(decoded_ms));
         let lead = vec![0.001; 15 * BATCH];
         turn.push(&lead);
         turn.advance();
-        update.audio_committed_ms += PAUSE.as_millis() as i64 - 1;
-        assert!(!turn.expired(&update));
-        update.audio_committed_ms += 1;
-        assert!(turn.expired(&update));
+        decoded_ms += PAUSE.as_millis() as i64 - 1;
+        assert!(!turn.expired(decoded_ms));
+        decoded_ms += 1;
+        assert!(turn.expired(decoded_ms));
         let onset = tone(0.1, 0.1);
         let turn = gate.onset(&onset).unwrap();
         assert_eq!(&turn.batch[..PREROLL], &lead[lead.len() - PREROLL..]);

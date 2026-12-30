@@ -22,6 +22,7 @@ mod core;
 pub mod custom_agents;
 mod daemon;
 pub mod devices;
+pub mod dictation;
 mod discovery;
 pub mod eza;
 mod fetches;

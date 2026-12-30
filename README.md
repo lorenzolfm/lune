@@ -172,7 +172,9 @@ and on the others you watch, and what the agent in each terminal is doing.
   terminals on demand, forward them to localhost over luned's ssh bridge, and
   open them in a browser or yank the local URL.
 - **Local voice**: On-device dictation (`Alt r`) and read-aloud (`Alt u` or
-  `lune say`), using local models that lune fetches on demand.
+  `lune say`), using local models that lune fetches on demand. Parakeet
+  (English) is the default dictation model; [Dictation](#dictation) lets you
+  switch to TinyASR (`en`, `es`, `it`, `pt`) in `config.toml`.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
@@ -616,6 +618,30 @@ An invalid setting shows a warning and keeps its default.
 `Log` › `Mute worktree` (`Space n m`) mutes or unmutes the worktree, project or
 machine that you opened the menu on. A mute lasts across restarts and holds in
 every open lune, and the sidebar still marks what waits on you.
+
+### Dictation
+
+By default, dictation (`Alt r`, Talk by voice and hands-free) uses Parakeet
+(English, 731 MB download). To try TinyASR instead (34 MB download, English,
+Spanish, Italian or Portuguese), add a `[dictation]` table to
+`$XDG_CONFIG_HOME/lune/config.toml` (usually `~/.config/lune/config.toml`)
+and restart lune:
+
+```toml
+[dictation]
+model = "tinyasr"
+language = "pt"
+```
+
+- `model` is `"parakeet"` (the default) or `"tinyasr"`.
+- `language` is `"en"` (the default), `"es"`, `"it"` or `"pt"`. TinyASR
+  recognizes one language per session. Parakeet only supports `"en"`, so
+  combining `"parakeet"` with another language is a config error.
+
+lune fetches only the chosen model's files on demand. To go back to Parakeet,
+remove the `[dictation]` table (or set `model = "parakeet"` and
+`language = "en"`) and restart lune. An invalid setting shows a warning and
+lune uses the defaults for the table.
 
 ### Reading aloud
 

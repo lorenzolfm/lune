@@ -2,16 +2,17 @@ use std::fmt;
 
 #[cfg(feature = "voice")]
 pub use lune_voice::{
-    ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, SpeechTiming,
-    VoiceFiles,
+    ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, SpeechLanguage,
+    SpeechModel, SpeechTiming, TinyAsrFiles, VoiceFiles,
 };
 
 #[cfg(not(feature = "voice"))]
 mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
-    ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, SpeechTiming,
-    VoiceFiles, Voiced, ears, microphone_there, mouth, speakers_there,
+    ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, SpeechLanguage,
+    SpeechModel, SpeechTiming, TinyAsrFiles, VoiceFiles, Voiced, ears, microphone_there, mouth,
+    speakers_there,
 };
 
 use crate::speech::Spoken;
@@ -40,7 +41,7 @@ pub const VOICE: Result<Voiced, NoVoice> = Ok(Voiced(()));
 pub const VOICE: Result<Voiced, NoVoice> = Err(NoVoice);
 
 #[cfg(feature = "voice")]
-pub fn ears(_: Voiced, model: SpeechFile, echo: Echo) -> Ears {
+pub fn ears(_: Voiced, model: SpeechModel, echo: Echo) -> Ears {
     Ears::new(model, echo, luned::log::say)
 }
 

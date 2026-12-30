@@ -165,7 +165,7 @@
               message = "rust-toolchain.toml pins ${builtins.toJSON toolchainChannel}, but Cargo.toml sets rust-version = ${builtins.toJSON rustVersion}";
             }
             {
-              ok = workspaceMembers == [ "crates/*" ] && workspaceExclude == [ ];
+              ok = workspaceMembers == [ "crates/*" ] && workspaceExclude == [ "vendor/tinyasr" ];
               message = "Cargo.toml workspace members changed; update flake.nix's rust-version inheritance check";
             }
             {
@@ -212,6 +212,9 @@
           cargoFiles = pkgs.lib.fileset.unions [
             ./crates
             ./proto
+            ./vendor/tinyasr/Cargo.toml
+            ./vendor/tinyasr/LICENSE
+            ./vendor/tinyasr/src
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
             ./skills/lune-orchestrator/SKILL.md
@@ -403,6 +406,7 @@
           tla = import ./nix/tla.nix { inherit pkgs; };
 
           daemonPackages = "-p lune -p luned -p lune-mux";
+          releaseClippyPackages = "${daemonPackages} -p lune-diff -p lune-domain -p lune-protocol -p lune-voice -p lune-macos-proc";
 
           testTools = [
             pkgs.cargo-nextest
@@ -688,7 +692,7 @@
 
           tests = pkgs.linkFarm "lune-tests" testChecks;
 
-          clippyRun = "--all-targets --workspace";
+          clippyRun = "--all-targets --workspace --no-deps";
           vendoredClippyRun = "${clippyRun} --exclude ${unvendored}";
 
           clippy = craneLib.cargoClippy (
@@ -699,11 +703,11 @@
               cargoExtraArgs = "--locked";
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
-                cargoWithProfile clippy --locked ${devPackages} -- -D warnings
-                cargoWithProfile clippy --locked ${devPackages} --no-default-features -- -D warnings
-                cargoWithProfile clippy --locked --all-targets ${devPackages} --no-default-features -- -D warnings
+                cargoWithProfile clippy --locked --no-deps ${devPackages} -- -D warnings
+                cargoWithProfile clippy --locked --no-deps ${devPackages} --no-default-features -- -D warnings
+                cargoWithProfile clippy --locked --no-deps --all-targets ${devPackages} --no-default-features -- -D warnings
                 voiceless="$(cargo tree --locked --offline -p lune --no-default-features --target all --edges normal,build --prefix none)"
-                if grep -E '^(alsa|cpal|lune-voice|ptts|transcribe-cpp|xn) ' <<<"$voiceless"; then
+                if grep -E '^(alsa|cpal|lune-voice|ptts|tinyasr|transcribe-cpp|xn) ' <<<"$voiceless"; then
                   echo "lune without its voice feature still links the crates above" >&2
                   exit 1
                 fi
@@ -783,9 +787,9 @@
               cargoArtifacts = clippyCrossDeps;
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
-                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${devPackages} -- -D warnings
-                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${devPackages} --no-default-features -- -D warnings
-                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} --all-targets ${devPackages} --no-default-features -- -D warnings
+                cargoWithProfile clippy --no-deps ${clippyCrossArgs.cargoExtraArgs} ${devPackages} -- -D warnings
+                cargoWithProfile clippy --no-deps ${clippyCrossArgs.cargoExtraArgs} ${devPackages} --no-default-features -- -D warnings
+                cargoWithProfile clippy --no-deps ${clippyCrossArgs.cargoExtraArgs} --all-targets ${devPackages} --no-default-features -- -D warnings
               '';
               doInstallCargoArtifacts = false;
               allowedReferences = [ ];
@@ -799,7 +803,7 @@
             strictDeps = true;
 
             CARGO_PROFILE = "release";
-            cargoExtraArgs = "--locked --config ${hostBuildScriptsSkipped} ${daemonPackages}";
+            cargoExtraArgs = "--locked --config ${hostBuildScriptsSkipped} ${releaseClippyPackages}";
 
             nativeBuildInputs = [ pkgs.protobuf ];
             doCheck = false;
@@ -820,7 +824,7 @@
             clippyReleaseArgs
             // {
               cargoArtifacts = clippyReleaseDeps;
-              cargoClippyExtraArgs = "-- -D warnings";
+              cargoClippyExtraArgs = "--no-deps -- -D warnings";
               doInstallCargoArtifacts = false;
               allowedReferences = [ ];
             }
@@ -833,7 +837,7 @@
             strictDeps = true;
 
             CARGO_PROFILE = "release";
-            cargoExtraArgs = "--locked --config ${cross.buildScriptsSkipped} --target ${cross.target} ${daemonPackages}";
+            cargoExtraArgs = "--locked --config ${cross.buildScriptsSkipped} --target ${cross.target} ${releaseClippyPackages}";
 
             nativeBuildInputs = [ pkgs.protobuf ];
             doCheck = false;
@@ -858,7 +862,7 @@
             clippyCrossReleaseArgs
             // {
               cargoArtifacts = clippyCrossReleaseDeps;
-              cargoClippyExtraArgs = "-- -D warnings";
+              cargoClippyExtraArgs = "--no-deps -- -D warnings";
               doInstallCargoArtifacts = false;
               allowedReferences = [ ];
             }
@@ -891,7 +895,27 @@
             };
 
           rustfmtWrapper = pkgs.writeShellScript "rustfmt" ''
-            ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
+            args=()
+            kept_rs=0
+            skipped_rs=0
+            for arg in "$@"; do
+              case "$arg" in
+                */vendor/tinyasr/*.rs | vendor/tinyasr/*.rs)
+                  skipped_rs=$((skipped_rs + 1))
+                  ;;
+                *.rs)
+                  args+=("$arg")
+                  kept_rs=$((kept_rs + 1))
+                  ;;
+                *)
+                  args+=("$arg")
+                  ;;
+              esac
+            done
+            if (( skipped_rs > 0 && kept_rs == 0 )); then
+              exit 0
+            fi
+            ${toolchain.availableComponents.rustfmt}/bin/rustfmt "''${args[@]}" || exit
           '';
 
           ciCacheHelper = import ./nix/ci-cache.nix {
@@ -1069,6 +1093,7 @@
               cross
               clippyRun
               daemonPackages
+              releaseClippyPackages
               devPackages
               nextest
               testTools
