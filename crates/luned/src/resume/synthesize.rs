@@ -180,8 +180,16 @@ struct RecordCache(HashMap<AgentPid, CachedRecord>);
 #[derive(Clone, Default)]
 pub struct ProbeCache(RecordCache);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveProbeState {
+    pub key: TerminalKey,
+    pub has_osc_7577: bool,
+    pub probe_fresh: bool,
+}
+
 pub struct SynthesizedProbe {
     records: BTreeMap<TerminalViewId, (TerminalKey, OwnedResumeRecord)>,
+    probed: BTreeMap<TerminalViewId, TerminalKey>,
     cache: ProbeCache,
 }
 
@@ -193,24 +201,31 @@ pub fn probe_synthesized(
 ) -> SynthesizedProbe {
     let terminals = index.live_terminals();
     assert!(terminals.len() <= VIEWS_MAX);
-    let mut live_pids = Vec::new();
+    let mut live_pids = BTreeSet::new();
+    let mut probed = BTreeMap::new();
     let mut records = BTreeMap::new();
     for item in terminals {
         if item.has_osc_7577 {
             continue;
         }
+        probed.insert(item.terminal, item.key);
         let Some(agent) = select_synthesized_agent(index, item) else {
             continue;
         };
         let Some(record) = cache.0.record_of(agent, item.root_pid, config) else {
             continue;
         };
-        live_pids.push(agent.pid);
+        live_pids.insert(agent.pid);
         records.insert(item.terminal, (item.key, record.clone()));
     }
     cache.0.0.retain(|pid, _| live_pids.contains(pid));
+    assert!(probed.len() <= VIEWS_MAX);
     assert!(records.len() <= VIEWS_MAX);
-    SynthesizedProbe { records, cache }
+    SynthesizedProbe {
+        records,
+        probed,
+        cache,
+    }
 }
 
 fn select_synthesized_agent<'a>(index: &SweepIndex<'a>, item: &LiveTerminal) -> Option<&'a Agent> {
@@ -338,7 +353,7 @@ impl Synthesizer {
     pub fn refresh(&mut self, index: &SweepIndex<'_>, config: &ConfigState, now: Instant) {
         let terminals = index.live_terminals();
         assert!(terminals.len() <= VIEWS_MAX);
-        let mut live_pids = Vec::new();
+        let mut live_pids = BTreeSet::new();
         let mut refreshed = BTreeSet::new();
 
         for item in terminals {
@@ -352,22 +367,9 @@ impl Synthesizer {
             let Some(record) = self.cache.record_of(agent, item.root_pid, config) else {
                 continue;
             };
-            live_pids.push(agent.pid);
+            live_pids.insert(agent.pid);
             refreshed.insert(item.terminal);
-            match self.active.get_mut(&item.terminal) {
-                Some(entry) if entry.record == *record => {
-                    entry.phase = ActivePhase::Live;
-                }
-                _ => {
-                    self.active.insert(
-                        item.terminal,
-                        ActiveSynthesized {
-                            record: record.clone(),
-                            phase: ActivePhase::Live,
-                        },
-                    );
-                }
-            }
+            upsert_active(&mut self.active, item.terminal, record.clone());
         }
 
         let live_terminal_set: BTreeMap<TerminalViewId, bool> = terminals
@@ -384,27 +386,27 @@ impl Synthesizer {
             if refreshed.contains(terminal) {
                 return true;
             }
-            match entry.phase {
-                ActivePhase::Live => {
-                    entry.phase = ActivePhase::Grace { exited_at: now };
-                    true
-                }
-                ActivePhase::Grace { exited_at } => {
-                    now.saturating_duration_since(exited_at) < EXIT_GRACE
-                }
-            }
+            advance_unmatched_phase(entry, now)
         });
 
         self.cache.0.retain(|pid, _| live_pids.contains(pid));
         assert!(self.active.len() <= VIEWS_MAX);
     }
 
-    pub fn refresh_scoped(&mut self, index: &SweepIndex<'_>, config: &ConfigState, now: Instant) {
+    pub fn refresh_scoped(
+        &mut self,
+        index: &SweepIndex<'_>,
+        scope: &BTreeSet<TerminalViewId>,
+        config: &ConfigState,
+        now: Instant,
+    ) {
         let terminals = index.live_terminals();
+        assert!(scope.len() <= VIEWS_MAX);
         assert!(terminals.len() <= VIEWS_MAX);
         let mut refreshed = BTreeSet::new();
 
         for item in terminals {
+            assert!(scope.contains(&item.terminal));
             if item.has_osc_7577 {
                 self.active.remove(&item.terminal);
                 continue;
@@ -416,20 +418,7 @@ impl Synthesizer {
                 continue;
             };
             refreshed.insert(item.terminal);
-            match self.active.get_mut(&item.terminal) {
-                Some(entry) if entry.record == *record => {
-                    entry.phase = ActivePhase::Live;
-                }
-                _ => {
-                    self.active.insert(
-                        item.terminal,
-                        ActiveSynthesized {
-                            record: record.clone(),
-                            phase: ActivePhase::Live,
-                        },
-                    );
-                }
-            }
+            upsert_active(&mut self.active, item.terminal, record.clone());
         }
 
         let scoped_terminals: BTreeMap<TerminalViewId, bool> = terminals
@@ -437,8 +426,11 @@ impl Synthesizer {
             .map(|item| (item.terminal, item.has_osc_7577))
             .collect();
         self.active.retain(|terminal, entry| {
-            let Some(&has_osc) = scoped_terminals.get(terminal) else {
+            if !scope.contains(terminal) {
                 return true;
+            }
+            let Some(&has_osc) = scoped_terminals.get(terminal) else {
+                return false;
             };
             if has_osc {
                 return false;
@@ -446,81 +438,104 @@ impl Synthesizer {
             if refreshed.contains(terminal) {
                 return true;
             }
-            match entry.phase {
-                ActivePhase::Live => {
-                    entry.phase = ActivePhase::Grace { exited_at: now };
-                    true
-                }
-                ActivePhase::Grace { exited_at } => {
-                    now.saturating_duration_since(exited_at) < EXIT_GRACE
-                }
-            }
+            advance_unmatched_phase(entry, now)
         });
         assert!(self.active.len() <= VIEWS_MAX);
     }
 
     #[must_use]
     pub fn probe_cache(&self) -> ProbeCache {
+        assert!(self.active.len() <= VIEWS_MAX);
         ProbeCache(self.cache.clone())
     }
 
     pub fn apply_probe(
         &mut self,
-        live_terminals: &BTreeMap<TerminalViewId, (TerminalKey, bool)>,
+        live_terminals: &BTreeMap<TerminalViewId, LiveProbeState>,
         probe: SynthesizedProbe,
         now: Instant,
     ) {
         assert!(live_terminals.len() <= VIEWS_MAX);
-        self.cache.0 = probe.cache.0.0;
+        assert!(probe.probed.len() <= VIEWS_MAX);
+        assert!(probe.records.len() <= VIEWS_MAX);
         let mut refreshed = BTreeSet::new();
+        let mut refreshed_pids = BTreeSet::new();
         for (terminal, (probed_key, record)) in probe.records {
-            let Some(&(current_key, has_osc)) = live_terminals.get(&terminal) else {
+            let Some(&state) = live_terminals.get(&terminal) else {
                 continue;
             };
-            if current_key != probed_key || has_osc {
+            if state.key != probed_key || state.has_osc_7577 || !state.probe_fresh {
                 continue;
+            }
+            if let Some(pid) = AgentPid::new(record.as_record().pid().get()) {
+                refreshed_pids.insert(pid);
             }
             refreshed.insert(terminal);
-            match self.active.get_mut(&terminal) {
-                Some(entry) if entry.record == record => {
-                    entry.phase = ActivePhase::Live;
-                }
-                _ => {
-                    self.active.insert(
-                        terminal,
-                        ActiveSynthesized {
-                            record,
-                            phase: ActivePhase::Live,
-                        },
-                    );
-                }
-            }
+            upsert_active(&mut self.active, terminal, record);
         }
         self.active.retain(|terminal, entry| {
-            let Some(&(_, has_osc)) = live_terminals.get(terminal) else {
+            let Some(&state) = live_terminals.get(terminal) else {
                 return false;
             };
-            if has_osc {
+            if state.has_osc_7577 {
                 return false;
             }
             if refreshed.contains(terminal) {
                 return true;
             }
-            match entry.phase {
-                ActivePhase::Live => {
-                    entry.phase = ActivePhase::Grace { exited_at: now };
-                    true
-                }
-                ActivePhase::Grace { exited_at } => {
-                    now.saturating_duration_since(exited_at) < EXIT_GRACE
-                }
+            if !state.probe_fresh || probe.probed.get(terminal) != Some(&state.key) {
+                return true;
             }
+            advance_unmatched_phase(entry, now)
         });
+        let keep_pids: BTreeSet<AgentPid> = self
+            .active
+            .values()
+            .filter_map(|entry| AgentPid::new(entry.record.as_record().pid().get()))
+            .collect();
+        for (pid, cached) in probe.cache.0.0 {
+            if refreshed_pids.contains(&pid) {
+                self.cache.0.insert(pid, cached);
+            }
+        }
+        self.cache.0.retain(|pid, _| keep_pids.contains(pid));
         assert!(self.active.len() <= VIEWS_MAX);
+        assert!(self.cache.0.len() <= VIEWS_MAX);
     }
 
     pub fn remove(&mut self, terminal: TerminalViewId) {
         self.active.remove(&terminal);
+    }
+}
+
+fn upsert_active(
+    active: &mut BTreeMap<TerminalViewId, ActiveSynthesized>,
+    terminal: TerminalViewId,
+    record: OwnedResumeRecord,
+) {
+    match active.get_mut(&terminal) {
+        Some(entry) if entry.record == record => {
+            entry.phase = ActivePhase::Live;
+        }
+        _ => {
+            active.insert(
+                terminal,
+                ActiveSynthesized {
+                    record,
+                    phase: ActivePhase::Live,
+                },
+            );
+        }
+    }
+}
+
+fn advance_unmatched_phase(entry: &mut ActiveSynthesized, now: Instant) -> bool {
+    match entry.phase {
+        ActivePhase::Live => {
+            entry.phase = ActivePhase::Grace { exited_at: now };
+            true
+        }
+        ActivePhase::Grace { exited_at } => now.saturating_duration_since(exited_at) < EXIT_GRACE,
     }
 }
 
@@ -1114,5 +1129,156 @@ mod tests {
             let primary = primary_agent_among(item.root_pid, item.front_pid, candidates, cache);
             assert_eq!(primary.map(|agent| agent.pid.get()), item.front_pid);
         }
+    }
+
+    #[test]
+    fn apply_probe_preserves_unprobed_and_stale_terminals_and_their_cache() {
+        let projects = Projects::default();
+        let t_probed = projects
+            .fresh_terminal(&mut || Ok(Id::of(1).unwrap()))
+            .unwrap();
+        let t_new = projects
+            .fresh_terminal(&mut || Ok(Id::of(2).unwrap()))
+            .unwrap();
+        let t_stale = projects
+            .fresh_terminal(&mut || Ok(Id::of(3).unwrap()))
+            .unwrap();
+        let key = |id: u32| TerminalKey {
+            id: NonZeroU32::new(id).unwrap(),
+            made: OwnMade::from_nanos(0),
+        };
+        let r_probed = sample_record(101);
+        let r_new = sample_record(102);
+        let r_stale = sample_record(103);
+
+        let mut synth = Synthesizer::default();
+        synth.active.insert(
+            t_probed,
+            ActiveSynthesized {
+                record: r_probed.clone(),
+                phase: ActivePhase::Live,
+            },
+        );
+        synth.active.insert(
+            t_new,
+            ActiveSynthesized {
+                record: r_new.clone(),
+                phase: ActivePhase::Live,
+            },
+        );
+        synth.active.insert(
+            t_stale,
+            ActiveSynthesized {
+                record: r_stale.clone(),
+                phase: ActivePhase::Live,
+            },
+        );
+        let fake_cached = |record: OwnedResumeRecord, root_pid: u32| CachedRecord {
+            meta: ProcessMeta {
+                pid: record.as_record().pid().get(),
+                parent: root_pid,
+                uid: rustix::process::getuid().as_raw(),
+                euid: rustix::process::getuid().as_raw(),
+                name: "claude".to_owned(),
+                exe: None,
+                argv: None,
+            },
+            root_pid,
+            placement: ProcessPlacement::ShellHosted,
+            harness: Harness::ClaudeCode,
+            session_id: Said::new("abc".to_owned()).unwrap(),
+            cwd: Cwd::parse("/tmp").unwrap(),
+            started_at: None,
+            rule: None,
+            record,
+        };
+        synth.cache.0.insert(
+            AgentPid::new(102).unwrap(),
+            fake_cached(r_new.clone(), 2000),
+        );
+
+        let probe = SynthesizedProbe {
+            records: BTreeMap::new(),
+            probed: BTreeMap::from([(t_probed, key(1)), (t_stale, key(3))]),
+            cache: ProbeCache::default(),
+        };
+        let live_terminals = BTreeMap::from([
+            (
+                t_probed,
+                LiveProbeState {
+                    key: key(1),
+                    has_osc_7577: false,
+                    probe_fresh: true,
+                },
+            ),
+            (
+                t_new,
+                LiveProbeState {
+                    key: key(2),
+                    has_osc_7577: false,
+                    probe_fresh: false,
+                },
+            ),
+            (
+                t_stale,
+                LiveProbeState {
+                    key: key(3),
+                    has_osc_7577: false,
+                    probe_fresh: false,
+                },
+            ),
+        ]);
+        synth.apply_probe(&live_terminals, probe, Instant::now());
+
+        assert_eq!(
+            synth.state(t_probed),
+            Some(SynthesizedResume::Grace(&r_probed))
+        );
+        assert_eq!(synth.state(t_new), Some(SynthesizedResume::Live(&r_new)));
+        assert_eq!(
+            synth.state(t_stale),
+            Some(SynthesizedResume::Live(&r_stale))
+        );
+        assert!(synth.cache.0.contains_key(&AgentPid::new(102).unwrap()));
+    }
+
+    #[test]
+    fn refresh_scoped_removes_ended_terminal_in_scope_without_touching_others() {
+        let projects = Projects::default();
+        let t_ended = projects
+            .fresh_terminal(&mut || Ok(Id::of(1).unwrap()))
+            .unwrap();
+        let t_other = projects
+            .fresh_terminal(&mut || Ok(Id::of(2).unwrap()))
+            .unwrap();
+        let r_ended = sample_record(201);
+        let r_other = sample_record(202);
+
+        let mut synth = Synthesizer::default();
+        synth.active.insert(
+            t_ended,
+            ActiveSynthesized {
+                record: r_ended,
+                phase: ActivePhase::Live,
+            },
+        );
+        synth.active.insert(
+            t_other,
+            ActiveSynthesized {
+                record: r_other.clone(),
+                phase: ActivePhase::Live,
+            },
+        );
+
+        let index = SweepIndex::build(Vec::new(), &[], |_| None);
+        let scope = BTreeSet::from([t_ended]);
+        let config = parse_config_toml("", None, Some(Path::new("/tmp")));
+        synth.refresh_scoped(&index, &scope, &config, Instant::now());
+
+        assert_eq!(synth.state(t_ended), None);
+        assert_eq!(
+            synth.state(t_other),
+            Some(SynthesizedResume::Live(&r_other))
+        );
     }
 }
