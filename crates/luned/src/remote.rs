@@ -965,44 +965,13 @@ async fn watched(
                     }
                 }
             }
-            Seen::Following(following) => {
-                let (mut daemon, packed_frames, was_broke, after, at, projects) = match following {
-                    FollowingSeen::Answered {
-                        daemon,
-                        packed_frames,
-                        after,
-                        at,
-                        projects,
-                    } => (daemon, packed_frames, false, after, at, projects),
-                    FollowingSeen::Broke {
-                        after,
-                        at,
-                        projects,
-                    } => match connect(&bridged, true, &said, &folder).await {
-                        Ok((daemon, packed_frames)) => {
-                            (daemon, packed_frames, true, after, at, projects)
-                        }
-                        Err(failed) => {
-                            let Some(next) = handle_failure(
-                                &destination,
-                                Seen::Following(FollowingSeen::Broke {
-                                    after,
-                                    at,
-                                    projects,
-                                }),
-                                failed,
-                                &mut bridged,
-                                &core,
-                            )
-                            .await
-                            else {
-                                return;
-                            };
-                            seen = next;
-                            continue;
-                        }
-                    },
-                };
+            Seen::Following(FollowingSeen::Answered {
+                mut daemon,
+                packed_frames,
+                after,
+                at,
+                projects,
+            }) => {
                 let question = current.question(Some(after));
                 match ask_watch(&mut daemon, question, |response| response.read_after(after)).await
                 {
@@ -1042,21 +1011,67 @@ async fn watched(
                         (version, host)
                     }
                     Err(failed) => {
-                        let before = if was_broke {
-                            Seen::Following(FollowingSeen::Broke {
-                                after,
-                                at,
-                                projects,
-                            })
-                        } else {
-                            Seen::Following(FollowingSeen::Answered {
-                                daemon,
-                                packed_frames,
-                                after,
-                                at,
-                                projects,
-                            })
+                        let before = Seen::Following(FollowingSeen::Answered {
+                            daemon,
+                            packed_frames,
+                            after,
+                            at,
+                            projects,
+                        });
+                        let Some(next) =
+                            handle_failure(&destination, before, failed, &mut bridged, &core).await
+                        else {
+                            return;
                         };
+                        seen = next;
+                        continue;
+                    }
+                }
+            }
+            Seen::Following(FollowingSeen::Broke {
+                at,
+                failed: broke_failed,
+                projects,
+            }) => {
+                let (mut daemon, packed_frames) = match connect(&bridged, true, &said, &folder)
+                    .await
+                {
+                    Ok(clients) => clients,
+                    Err(failed) => {
+                        let before = Seen::Following(FollowingSeen::Broke {
+                            at,
+                            failed: broke_failed,
+                            projects,
+                        });
+                        let Some(next) =
+                            handle_failure(&destination, before, failed, &mut bridged, &core).await
+                        else {
+                            return;
+                        };
+                        seen = next;
+                        continue;
+                    }
+                };
+                let question = current.question(None);
+                match ask_watch(&mut daemon, question, api::WatchLocalResponse::read_host).await {
+                    Ok(local) => {
+                        let (version, host) = received(&destination, local, &mut anomalies);
+                        seen = Seen::Following(FollowingSeen::Answered {
+                            daemon,
+                            packed_frames,
+                            after: version,
+                            at: SystemTime::now(),
+                            projects: host.projects.clone(),
+                        });
+                        bridged.agree(&seen);
+                        (version, host)
+                    }
+                    Err(failed) => {
+                        let before = Seen::Following(FollowingSeen::Broke {
+                            at,
+                            failed: broke_failed,
+                            projects,
+                        });
                         let Some(next) =
                             handle_failure(&destination, before, failed, &mut bridged, &core).await
                         else {
@@ -1217,8 +1232,7 @@ async fn handle_failure(
         Seen::Initial(InitialSeen::Reaching { .. }) | Seen::Following(_) => false,
     };
     let next = seen.failed(failed);
-    bridged.agree(&next);
-    if matches!(next, Seen::Initial(_)) {
+    if next.unreached().is_some() {
         bridged.synced(None);
     }
     if let Seen::Initial(InitialSeen::Unreached { failed, .. }) = &next
@@ -1231,6 +1245,7 @@ async fn handle_failure(
     {
         return None;
     }
+    bridged.agree(&next);
     let wait = again(next.failures());
     assert!(wait <= AGAIN_MAX);
     bridged.waits(wait).await;
@@ -1271,36 +1286,10 @@ enum FollowingSeen {
         projects: Option<api::Projects>,
     },
     Broke {
-        after: LocalVersion,
         at: SystemTime,
+        failed: Failed,
         projects: Option<api::Projects>,
     },
-}
-
-impl FollowingSeen {
-    #[cfg(test)]
-    fn unchanged(
-        self,
-        daemon: client::Daemon,
-        packed_frames: client::DaemonFrames,
-        at: SystemTime,
-    ) -> FollowingSeen {
-        let (after, projects) = match self {
-            FollowingSeen::Answered {
-                after, projects, ..
-            }
-            | FollowingSeen::Broke {
-                after, projects, ..
-            } => (after, projects),
-        };
-        FollowingSeen::Answered {
-            daemon,
-            packed_frames,
-            after,
-            at,
-            projects,
-        }
-    }
 }
 
 impl Seen {
@@ -1315,16 +1304,13 @@ impl Seen {
 
     fn failed(self, failed: Failed) -> Seen {
         match self {
-            Seen::Following(FollowingSeen::Answered {
-                after,
-                at,
-                projects,
-                ..
-            }) => Seen::Following(FollowingSeen::Broke {
-                after,
-                at,
-                projects,
-            }),
+            Seen::Following(FollowingSeen::Answered { at, projects, .. }) => {
+                Seen::Following(FollowingSeen::Broke {
+                    at,
+                    failed,
+                    projects,
+                })
+            }
             Seen::Initial(InitialSeen::Reaching { since }) => {
                 Seen::Initial(InitialSeen::Unreached {
                     since,
@@ -1364,16 +1350,21 @@ impl Seen {
     }
 
     fn unreached(&self) -> Option<Reached> {
-        let Seen::Initial(InitialSeen::Unreached {
-            since,
-            failed,
-            projects,
-            ..
-        }) = self
-        else {
-            return None;
+        let (since, failed, projects) = match self {
+            Seen::Initial(InitialSeen::Unreached {
+                since,
+                failed,
+                projects,
+                ..
+            })
+            | Seen::Following(FollowingSeen::Broke {
+                at: since,
+                failed,
+                projects,
+            }) => (*since, failed.clone(), projects.clone()),
+            Seen::Initial(InitialSeen::Reaching { .. })
+            | Seen::Following(FollowingSeen::Answered { .. }) => return None,
         };
-        let (since, failed, projects) = (*since, failed.clone(), projects.clone());
         Some(Reached::Unreached {
             since,
             failed,
@@ -1913,7 +1904,8 @@ mod tests {
         });
 
         let broke = answered_with(heard.clone()).failed(refused());
-        assert_eq!(shown(&broke), None);
+        assert_eq!(shown(&broke), Some(heard.clone()));
+        assert_eq!(again(broke.failures()), Duration::ZERO);
         let unreached = broke.failed(refused());
         assert_eq!(shown(&unreached), Some(heard.clone()));
         assert_eq!(shown(&unreached.failed(refused())), Some(heard.clone()));
@@ -1924,20 +1916,6 @@ mod tests {
         .failed(refused());
         assert_eq!(shown(&never), Some(None));
         assert_eq!(shown(&never.failed(refused())), Some(None));
-
-        let Seen::Following(broke) = answered_with(heard.clone()).failed(refused()) else {
-            panic!("first failure after answering moves to broke");
-        };
-        let (daemon, packed_frames) = unreached_clients();
-        let recovered = broke.unchanged(daemon, packed_frames, SystemTime::now());
-        let FollowingSeen::Answered {
-            after, projects, ..
-        } = recovered
-        else {
-            panic!("an unchanged watch recovers a broke watch to answered");
-        };
-        assert_eq!(after, LocalVersion::new(NonZeroU32::new(1).unwrap(), 1));
-        assert_eq!(projects, heard);
     }
 
     #[test]

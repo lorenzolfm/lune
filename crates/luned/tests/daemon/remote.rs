@@ -241,17 +241,18 @@ fn unreached(host: &Host, destination: &str) -> remote::Unreached {
     })
 }
 
-fn names(host: &remote::Host) -> Vec<&str> {
-    let held = host
-        .projects
-        .as_ref()
-        .and_then(|projects| projects.held.as_ref());
+fn project_names(projects: Option<&api::Projects>) -> Vec<&str> {
+    let held = projects.and_then(|projects| projects.held.as_ref());
     let Some(Held::Kept(kept)) = held else {
         return Vec::new();
     };
     let mut names: Vec<&str> = kept.projects.iter().map(|it| it.name.as_str()).collect();
     names.sort_unstable();
     names
+}
+
+fn names(host: &remote::Host) -> Vec<&str> {
+    project_names(host.projects.as_ref())
 }
 
 fn project_named(host: &Host, name: &str) {
@@ -596,14 +597,54 @@ fn a_machine_ssh_no_longer_reaches_is_unreached_since_it_last_answered() {
     ssh.unreaches("far");
     let gone = SystemTime::now();
     drop(far_daemon);
-    let unreached = unreached(&here, "far");
     let ssh_ended = Stopped::Ended(unreached::Ended { code: Some(255) });
-    assert_eq!(unreached.stopped, Some(ssh_ended), "{}", unreached.why);
+    let unreached = eventually("far is unreached with ssh exit 255", || {
+        let remote = here
+            .host()
+            .remotes
+            .into_iter()
+            .find(|it| it.destination == "far")?;
+        match remote.reached? {
+            Reached::Unreached(unreached) if unreached.stopped.as_ref() == Some(&ssh_ended) => {
+                Some(unreached)
+            }
+            _ => None,
+        }
+    });
     let since = SystemTime::try_from(unreached.since.unwrap()).unwrap();
     assert!(
         since <= gone,
         "unreached since {since:?}, after its daemon ended"
     );
+}
+
+#[test]
+fn a_dropped_bridge_is_unreached_with_its_projects_while_reconnecting() {
+    let here = Host::new();
+    let far = Host::new();
+    let ssh = FakeSsh::new(here.bin());
+    ssh.reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    project_named(&far, "kept");
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |far| names(far) == ["kept"]);
+
+    let bridges = ssh.bridges("far");
+    assert_eq!(bridges.len(), 1);
+    let runs = ssh.runs("far");
+    ssh.reaches_slowly("far", far.vars(), 2);
+    let bridge = Pid::from_raw(i32::try_from(bridges[0]).unwrap()).unwrap();
+    kill_process(bridge, Signal::KILL).unwrap();
+
+    let lost = unreached(&here, "far");
+    assert_eq!(lost.stopped, Some(Stopped::Lost(())), "{}", lost.why);
+    assert_eq!(project_names(lost.projects.as_ref()), ["kept"]);
+    eventually("ssh runs to far again", || {
+        (ssh.runs("far") > runs).then_some(())
+    });
+    assert_eq!(ssh.runs("far"), runs + 1);
+    reached(&here, "far", |far| names(far) == ["kept"]);
 }
 
 #[test]
