@@ -19703,10 +19703,10 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Pairing(modal)) => {
-                let modal_cadence =
+                let (modal_cadence, cursor) =
                     modal.draw(buffer, right, now.steady, now.system, shortcuts, colourless);
                 cadence.merge(modal_cadence);
-                (Drawn::Nothing, None, None)
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Update(modal)) => {
                 let cursor = modal.draw(buffer, right, shortcuts);
