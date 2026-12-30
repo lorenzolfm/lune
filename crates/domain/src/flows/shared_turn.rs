@@ -271,13 +271,6 @@ impl FlowRegistry {
     }
 
     #[must_use]
-    pub fn shared_ask_for(&self, worktree: WorktreeId) -> Option<SharedAsk> {
-        self.shared_asks()
-            .into_iter()
-            .find(|ask| ask.worktree == worktree)
-    }
-
-    #[must_use]
     pub fn shared_base(&self, worktree: WorktreeId) -> Option<(PullPage, String)> {
         let page = self.flows.get(&worktree)?.own_pull()?;
         let base = self.base_of(worktree, page)?;

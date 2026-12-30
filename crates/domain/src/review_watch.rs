@@ -591,11 +591,6 @@ impl WatchedPr {
     }
 
     #[must_use]
-    pub fn last_reviewed_head(&self) -> &GitOid {
-        &self.last_reviewed_head
-    }
-
-    #[must_use]
     pub fn worktree_dir(&self) -> Option<&Dir> {
         self.worktree_dir.as_ref()
     }
@@ -855,11 +850,6 @@ impl WatchRegistry {
     pub fn set_quiet_window_secs(&mut self, secs: u64) {
         assert!(secs > 0, "quiet window must be positive");
         self.quiet_window_secs = secs;
-    }
-
-    #[must_use]
-    pub fn quiet_window_secs(&self) -> u64 {
-        self.quiet_window_secs
     }
 
     pub fn on_user_posted(

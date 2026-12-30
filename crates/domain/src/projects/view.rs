@@ -136,16 +136,6 @@ impl AskState {
     }
 
     #[must_use]
-    pub const fn is_kept(self) -> bool {
-        matches!(self, AskState::Kept)
-    }
-
-    #[must_use]
-    pub const fn is_waiting_on_user(self) -> bool {
-        matches!(self, AskState::WaitingOnUser { .. })
-    }
-
-    #[must_use]
     pub const fn on_user_takeover(self) -> AskState {
         AskState::TakenOver
     }
@@ -645,11 +635,6 @@ impl Prompted {
     #[must_use]
     pub fn harness(&self) -> Harness {
         self.harness
-    }
-
-    #[must_use]
-    pub fn launch_options(&self) -> &LaunchOptions {
-        &self.launch_options
     }
 
     #[must_use]
