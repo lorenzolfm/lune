@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::Dir;
@@ -28,12 +29,18 @@ const CLAUDE_SKILL_FILES_MAX: usize = 2048;
 
 const WORKFLOW_LINES: usize = 64;
 
+const CLAUDE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+const CLAUDE_CACHE_MAX: usize = 64;
+
 const _: () = assert!(CLAUDE_PLUGIN_DEPTH > 0);
 const _: () = assert!(CLAUDE_PLUGINS_MAX > 0);
 const _: () = assert!(CLAUDE_PLUGIN_KEEPS_MAX > 0);
 const _: () = assert!(CLAUDE_PLUGIN_DIRS_MAX > 0);
 const _: () = assert!(CLAUDE_DIR_ENTRIES_MAX > 0);
 const _: () = assert!(CLAUDE_SKILL_FILES_MAX > 0);
+const _: () = assert!(!CLAUDE_CACHE_TTL.is_zero());
+const _: () = assert!(CLAUDE_CACHE_MAX > 0);
 
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 
@@ -180,13 +187,130 @@ fn canonical_dir(path: &Path) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+type ClaudeCacheKey = (PathBuf, Option<PathBuf>);
+
+struct ClaudeCacheEntry {
+    skills: Vec<Skill>,
+    fetched_at: Instant,
+}
+
+struct ClaudeCacheState {
+    entries: BTreeMap<ClaudeCacheKey, ClaudeCacheEntry>,
+    in_flight: BTreeSet<ClaudeCacheKey>,
+}
+
+struct ClaudeCache {
+    state: Mutex<ClaudeCacheState>,
+    ready: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a ClaudeCache,
+    key: ClaudeCacheKey,
+    active: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.in_flight.remove(&self.key);
+        self.cache.ready.notify_all();
+    }
+}
+
+impl ClaudeCache {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ClaudeCacheState {
+                entries: BTreeMap::new(),
+                in_flight: BTreeSet::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn get_or_load(
+        &self,
+        key: ClaudeCacheKey,
+        now: Instant,
+        ttl: Duration,
+        load: impl FnOnce() -> Vec<Skill>,
+    ) -> Vec<Skill> {
+        assert!(!ttl.is_zero(), "a cache ttl is non-zero");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(entry) = state.entries.get(&key)
+                && now.saturating_duration_since(entry.fetched_at) < ttl
+            {
+                return entry.skills.clone();
+            }
+            if !state.in_flight.contains(&key) {
+                state.in_flight.insert(key.clone());
+                break;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+
+        let mut guard = InFlightGuard {
+            cache: self,
+            key,
+            active: true,
+        };
+        let skills = load();
+
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.entries.contains_key(&guard.key) && state.entries.len() >= CLAUDE_CACHE_MAX {
+            state
+                .entries
+                .retain(|_, entry| now.saturating_duration_since(entry.fetched_at) < ttl);
+            if state.entries.len() >= CLAUDE_CACHE_MAX
+                && let Some(oldest_key) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(entry_key, _)| entry_key.clone())
+            {
+                state.entries.remove(&oldest_key);
+            }
+        }
+        state.entries.insert(
+            guard.key.clone(),
+            ClaudeCacheEntry {
+                skills: skills.clone(),
+                fetched_at: now,
+            },
+        );
+        assert!(state.entries.len() <= CLAUDE_CACHE_MAX);
+        state.in_flight.remove(&guard.key);
+        guard.active = false;
+        self.ready.notify_all();
+        skills
+    }
+}
+
+static CLAUDE_CACHE: ClaudeCache = ClaudeCache::new();
+
 fn claude_found_at(cwd: &Path) -> Vec<Skill> {
     let Some(dir) = canonical_dir(cwd) else {
         return Vec::new();
     };
     let config = claude_config_dir(env_dir("CLAUDE_CONFIG_DIR"), env_dir("HOME"));
-    let plugins = claude_plugins(&dir);
-    claude_found_in_dir(&dir, config.as_deref(), &plugins)
+    let key = (dir.clone(), config.clone());
+    CLAUDE_CACHE.get_or_load(key, Instant::now(), CLAUDE_CACHE_TTL, || {
+        let plugins = claude_plugins(&dir);
+        claude_found_in_dir(&dir, config.as_deref(), &plugins)
+    })
 }
 
 fn claude_found_in_dir(dir: &Path, config: Option<&Path>, plugins_json: &str) -> Vec<Skill> {
@@ -1776,6 +1900,495 @@ mod tests {
         let plugins = plugins_json(&entries);
         let found = claude_found(&cwd, None, &plugins);
         assert_eq!(found.len(), 50);
+    }
+
+    #[test]
+    fn claude_cache_reuses_fresh_entry_and_refreshes_at_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ClaudeCache::new();
+        let key = (PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/a")));
+        let now = Instant::now();
+        let calls = AtomicUsize::new(0);
+
+        let first = cache.get_or_load(key.clone(), now, CLAUDE_CACHE_TTL, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![skill("alpha", "First.")]
+        });
+        assert_eq!(first, [skill("alpha", "First.")]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let hit = cache.get_or_load(
+            key.clone(),
+            now + CLAUDE_CACHE_TTL.saturating_sub(Duration::from_secs(1)),
+            CLAUDE_CACHE_TTL,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![skill("beta", "Should not load.")]
+            },
+        );
+        assert_eq!(hit, [skill("alpha", "First.")]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let refreshed = cache.get_or_load(key, now + CLAUDE_CACHE_TTL, CLAUDE_CACHE_TTL, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![skill("beta", "Refreshed.")]
+        });
+        assert_eq!(refreshed, [skill("beta", "Refreshed.")]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn claude_cache_separates_entries_by_dir_and_config() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ClaudeCache::new();
+        let now = Instant::now();
+        let calls = AtomicUsize::new(0);
+
+        let alpha_none = (PathBuf::from("/proj/a"), None);
+        let alpha_first = (PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/one")));
+        let alpha_second = (PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/two")));
+        let beta_first = (PathBuf::from("/proj/b"), Some(PathBuf::from("/cfg/one")));
+
+        let load_named = |name: &str| {
+            let calls = &calls;
+            let name = name.to_owned();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![skill(&name, "")]
+            }
+        };
+
+        assert_eq!(
+            cache.get_or_load(
+                alpha_none.clone(),
+                now,
+                CLAUDE_CACHE_TTL,
+                load_named("a-none")
+            ),
+            [skill("a-none", "")]
+        );
+        assert_eq!(
+            cache.get_or_load(
+                alpha_first.clone(),
+                now,
+                CLAUDE_CACHE_TTL,
+                load_named("a-cfg1")
+            ),
+            [skill("a-cfg1", "")]
+        );
+        assert_eq!(
+            cache.get_or_load(
+                alpha_second.clone(),
+                now,
+                CLAUDE_CACHE_TTL,
+                load_named("a-cfg2")
+            ),
+            [skill("a-cfg2", "")]
+        );
+        assert_eq!(
+            cache.get_or_load(
+                beta_first.clone(),
+                now,
+                CLAUDE_CACHE_TTL,
+                load_named("b-cfg1")
+            ),
+            [skill("b-cfg1", "")]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        assert_eq!(
+            cache.get_or_load(alpha_none, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            [skill("a-none", "")]
+        );
+        assert_eq!(
+            cache.get_or_load(alpha_first, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            [skill("a-cfg1", "")]
+        );
+        assert_eq!(
+            cache.get_or_load(alpha_second, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            [skill("a-cfg2", "")]
+        );
+        assert_eq!(
+            cache.get_or_load(beta_first, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            [skill("b-cfg1", "")]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn claude_cache_evicts_expired_before_oldest_at_capacity() {
+        let cache = ClaudeCache::new();
+        let base = Instant::now();
+        let ttl = Duration::from_secs(100);
+
+        let expired_key = (PathBuf::from("/proj/expired"), None);
+        cache.get_or_load(expired_key.clone(), base, ttl, || {
+            vec![skill("expired", "")]
+        });
+
+        let fresh_start = base + Duration::from_secs(50);
+        for i in 1..CLAUDE_CACHE_MAX {
+            let key = (PathBuf::from(format!("/proj/p-{i}")), None);
+            let at = fresh_start + Duration::from_millis(u64::try_from(i).unwrap());
+            cache.get_or_load(key, at, ttl, || vec![skill(&format!("s-{i}"), "")]);
+        }
+
+        let insert_at = base + ttl;
+        let extra_key = (PathBuf::from("/proj/extra"), None);
+        cache.get_or_load(extra_key.clone(), insert_at, ttl, || {
+            vec![skill("extra", "")]
+        });
+
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(state.entries.len(), CLAUDE_CACHE_MAX);
+            assert!(!state.entries.contains_key(&expired_key));
+            assert!(
+                state
+                    .entries
+                    .contains_key(&(PathBuf::from("/proj/p-1"), None))
+            );
+            assert!(state.entries.contains_key(&extra_key));
+        }
+
+        let overflow_key = (PathBuf::from("/proj/overflow"), None);
+        cache.get_or_load(
+            overflow_key.clone(),
+            insert_at + Duration::from_secs(1),
+            ttl,
+            || vec![skill("overflow", "")],
+        );
+
+        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.entries.len(), CLAUDE_CACHE_MAX);
+        assert!(
+            !state
+                .entries
+                .contains_key(&(PathBuf::from("/proj/p-1"), None))
+        );
+        assert!(
+            state
+                .entries
+                .contains_key(&(PathBuf::from("/proj/p-2"), None))
+        );
+        assert!(state.entries.contains_key(&overflow_key));
+    }
+
+    #[test]
+    fn claude_cache_deduplicates_concurrent_loads_for_same_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::thread;
+
+        let cache = Arc::new(ClaudeCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = (PathBuf::from("/proj/shared"), None);
+        let now = Instant::now();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            let key = key.clone();
+            thread::spawn(move || {
+                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).expect("signal leader started");
+                    release_rx.recv().expect("wait for release");
+                    vec![skill("shared", "Loaded once.")]
+                })
+            })
+        };
+
+        let () = lune_waits::Patience::begun().heard("leader started loading", &started_rx);
+
+        let workers = 4;
+        let ready = Arc::new(Barrier::new(workers + 1));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            let key = key.clone();
+            let ready = Arc::clone(&ready);
+            handles.push(thread::spawn(move || {
+                ready.wait();
+                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    vec![skill("unexpected", "Duplicate load.")]
+                })
+            }));
+        }
+
+        ready.wait();
+        release_tx.send(()).expect("release leader");
+
+        let expected = [skill("shared", "Loaded once.")];
+        assert_eq!(leader.join().expect("leader thread"), expected);
+        for handle in handles {
+            assert_eq!(handle.join().expect("worker thread"), expected);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn claude_cache_recovers_after_loader_panic() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::thread;
+
+        let cache = Arc::new(ClaudeCache::new());
+        let key = (PathBuf::from("/proj/panic"), None);
+        let now = Instant::now();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let panicker = {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            thread::spawn(move || {
+                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
+                    started_tx.send(()).expect("signal panicker started");
+                    release_rx.recv().expect("wait to panic");
+                    panic!("loader failed");
+                })
+            })
+        };
+
+        let () = lune_waits::Patience::begun().heard("panicker started loading", &started_rx);
+
+        let ready = Arc::new(Barrier::new(2));
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            let ready = Arc::clone(&ready);
+            thread::spawn(move || {
+                ready.wait();
+                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
+                    vec![skill("recovered", "After panic.")]
+                })
+            })
+        };
+
+        ready.wait();
+        release_tx.send(()).expect("release panicker");
+
+        assert!(panicker.join().is_err());
+        assert_eq!(
+            waiter.join().expect("waiter recovered"),
+            [skill("recovered", "After panic.")]
+        );
+        assert_eq!(
+            cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
+                vec![skill("stale", "Should hit cache.")]
+            }),
+            [skill("recovered", "After panic.")]
+        );
+    }
+
+    #[test]
+    fn claude_discovery_caches_fixture_within_ttl_and_refreshes_after_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        put(
+            &cwd,
+            ".claude/skills/initial/SKILL.md",
+            &md_front("description: Initial."),
+        );
+        let plugin_dir = root.join("plugins/review");
+        put(
+            &plugin_dir,
+            "skills/deep/SKILL.md",
+            &md_front("description: Deep."),
+        );
+        let plugins = plugins_json(&[("review@market", true, &plugin_dir)]);
+        let dir = canonical_dir(&cwd).expect("canonical dir");
+
+        let cache = ClaudeCache::new();
+        let calls = AtomicUsize::new(0);
+        let now = Instant::now();
+        let key = (dir.clone(), None);
+
+        let discover = |at: Instant| {
+            cache.get_or_load(key.clone(), at, CLAUDE_CACHE_TTL, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                claude_found_in_dir(&dir, None, &plugins)
+            })
+        };
+
+        let first = discover(now);
+        assert_eq!(
+            first,
+            [skill("initial", "Initial."), skill("review:deep", "Deep."),]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        put(
+            &cwd,
+            ".claude/skills/added/SKILL.md",
+            &md_front("description: Added."),
+        );
+
+        let cached = discover(now + Duration::from_secs(1));
+        assert_eq!(cached, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let refreshed = discover(now + CLAUDE_CACHE_TTL);
+        assert_eq!(
+            refreshed,
+            [
+                skill("added", "Added."),
+                skill("initial", "Initial."),
+                skill("review:deep", "Deep."),
+            ]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn claude_cache_avoids_repeated_plugin_cli_and_tree_walks_on_fifty_file_fixture() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+        use std::thread;
+
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let root = scratch.path();
+        let cwd = root.join("repo");
+        put(&cwd, ".git/HEAD", "");
+        for i in 0..5 {
+            put(
+                &cwd,
+                &format!(".claude/skills/local-{i}/SKILL.md"),
+                &md_front(&format!("description: Local skill {i}.")),
+            );
+        }
+        for i in 0..3 {
+            put(
+                &cwd,
+                &format!(".claude/commands/cmd-{i}.md"),
+                &md_front(&format!("description: Cmd {i}.")),
+            );
+        }
+        for i in 0..2 {
+            put(
+                &cwd,
+                &format!(".claude/workflows/wf-{i}.js"),
+                &format!(
+                    "export const meta = {{\n  name: 'wf-{i}',\n  description: 'Workflow {i}.',\n}}\n"
+                ),
+            );
+        }
+        let mut plugin_dirs = Vec::new();
+        for p in 0..5 {
+            let pdir = root.join(format!("plugins/plug-{p}"));
+            put(&pdir, MANIFEST, r#"{"skills": ["./skills"]}"#);
+            for s in 0..6 {
+                put(
+                    &pdir,
+                    &format!("skills/sk-{s}/SKILL.md"),
+                    &md_front(&format!("description: Plugin {p} skill {s}.")),
+                );
+            }
+            for c in 0..2 {
+                put(
+                    &pdir,
+                    &format!("commands/pc-{c}.md"),
+                    &md_front(&format!("description: Plugin {p} cmd {c}.")),
+                );
+            }
+            plugin_dirs.push((format!("plug-{p}@market"), pdir));
+        }
+        let entries: Vec<(&str, bool, &Path)> = plugin_dirs
+            .iter()
+            .map(|(id, path)| (id.as_str(), true, path.as_path()))
+            .collect();
+        let plugins_payload = plugins_json(&entries);
+        let payload_path = root.join("plugins.json");
+        fs::write(&payload_path, &plugins_payload).expect("write plugins json");
+
+        let count_path = root.join("invocations.log");
+        let mock_cli = root.join("mock-claude");
+        let script = format!(
+            "#!/bin/sh\nprintf '1\\n' >> '{}'\nprintf '%s' \"$(cat '{}')\"\n",
+            count_path.display(),
+            payload_path.display(),
+        );
+        fs::write(&mock_cli, script).expect("write mock cli");
+        fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).expect("chmod mock cli");
+
+        let dir = canonical_dir(&cwd).expect("canonical dir");
+        let mock_program = mock_cli.to_str().expect("utf8 mock path").to_owned();
+
+        let uncached_begin = lune_waits::Began::now();
+        let uncached_plugins = claude_plugins_with(&mock_program, &dir);
+        let uncached_found = claude_found_in_dir(&dir, None, &uncached_plugins);
+        let uncached_lasted = uncached_begin.lasted();
+        assert_eq!(uncached_found.len(), 50);
+
+        fs::write(&count_path, "").expect("reset count log");
+
+        let cache = Arc::new(ClaudeCache::new());
+        let now = Instant::now();
+        let key = (dir.clone(), None);
+
+        let cold_begin = lune_waits::Began::now();
+        let cold_found = cache.get_or_load(key.clone(), now, CLAUDE_CACHE_TTL, || {
+            let plugins = claude_plugins_with(&mock_program, &dir);
+            claude_found_in_dir(&dir, None, &plugins)
+        });
+        let cold_lasted = cold_begin.lasted();
+        assert_eq!(cold_found, uncached_found);
+
+        let cached_begin = lune_waits::Began::now();
+        let cached_found = cache.get_or_load(
+            key.clone(),
+            now + Duration::from_secs(1),
+            CLAUDE_CACHE_TTL,
+            || {
+                let plugins = claude_plugins_with(&mock_program, &dir);
+                claude_found_in_dir(&dir, None, &plugins)
+            },
+        );
+        let cached_lasted = cached_begin.lasted();
+        assert_eq!(cached_found, uncached_found);
+
+        let concurrent_cache = Arc::new(ClaudeCache::new());
+        let concurrent_begin = lune_waits::Began::now();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&concurrent_cache);
+            let key = key.clone();
+            let dir = dir.clone();
+            let mock_program = mock_program.clone();
+            handles.push(thread::spawn(move || {
+                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
+                    let plugins = claude_plugins_with(&mock_program, &dir);
+                    claude_found_in_dir(&dir, None, &plugins)
+                })
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().expect("concurrent caller"), uncached_found);
+        }
+        let concurrent_lasted = concurrent_begin.lasted();
+
+        let invocations = fs::read_to_string(&count_path)
+            .expect("read count log")
+            .lines()
+            .count();
+        assert_eq!(invocations, 2);
+        eprintln!(
+            "skills cache bench (5 plugins, 50 files): uncached={uncached_lasted:?}, \
+             cold_cached={cold_lasted:?}, warm_hit={cached_lasted:?}, \
+             4x_concurrent={concurrent_lasted:?}, total_cli_calls={invocations} (1 sequential + 1 concurrent)"
+        );
     }
 
     #[test]
