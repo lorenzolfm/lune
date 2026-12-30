@@ -28,13 +28,14 @@ use lune_domain::flows::{
     DependencySummary, Effort, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
     FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPlace,
     FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid,
-    Handoff, HarnessSwitch, LandHold, LandHoldChange, LateView, MergeMethod, MergeOutcome, MoveTo,
-    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed,
-    RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
-    ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, SharedRepository, ShipReviewSkills,
-    StackedMember, StartGate, StartTerms, StepFailure, StepLimits, StepLimitsUpdate,
-    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, TurnHeard,
-    TurnNeed, TurnStanding, TurnWait, UnattendedStage, review_stages_for, step_and_skill,
+    Handoff, HarnessSwitch, LAND_BATCH_MAX, LandHold, LandHoldChange, LateView, MergeMethod,
+    MergeOutcome, MoveTo, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
+    PauseReason, PullNamed, RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext,
+    ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, SharedRepository,
+    ShipReviewSkills, StackedMember, StartGate, StartTerms, StepFailure, StepLimits,
+    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
+    TerminalExit, TurnHeard, TurnNeed, TurnStanding, TurnWait, UnattendedStage, review_stages_for,
+    step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -428,6 +429,95 @@ impl Wake {
 }
 
 #[derive(Clone, Debug)]
+enum MergeKind {
+    Single,
+    Batch { riders: Vec<StackedMember> },
+}
+
+#[derive(Clone, Debug)]
+struct MergeDispatch {
+    pr_url: PullPage,
+    merge_method: MergeMethod,
+    expected_head: GitOid,
+    kind: MergeKind,
+}
+
+impl MergeDispatch {
+    fn single(pr_url: PullPage, merge_method: MergeMethod, expected_head: GitOid) -> MergeDispatch {
+        MergeDispatch {
+            pr_url,
+            merge_method,
+            expected_head,
+            kind: MergeKind::Single,
+        }
+    }
+
+    fn batch(
+        pr_url: PullPage,
+        merge_method: MergeMethod,
+        expected_head: GitOid,
+        riders: Vec<StackedMember>,
+    ) -> MergeDispatch {
+        assert!(!riders.is_empty(), "a batch merge has at least one rider");
+        assert!(
+            riders.len() < LAND_BATCH_MAX,
+            "a batch merge stays within LAND_BATCH_MAX"
+        );
+        MergeDispatch {
+            pr_url,
+            merge_method,
+            expected_head,
+            kind: MergeKind::Batch { riders },
+        }
+    }
+
+    fn into_flow_effect(self, worktree: WorktreeId) -> FlowEffect {
+        match self.kind {
+            MergeKind::Single => FlowEffect::MergePr {
+                worktree,
+                pr_url: self.pr_url,
+                merge_method: self.merge_method,
+                expected_head: self.expected_head,
+            },
+            MergeKind::Batch { riders } => FlowEffect::MergeBatch {
+                worktree,
+                pr_url: self.pr_url,
+                merge_method: self.merge_method,
+                expected_head: self.expected_head,
+                riders,
+            },
+        }
+    }
+
+    fn run(
+        &self,
+        dir: &Dir,
+        check_arrived: bool,
+        still_current: impl Fn() -> bool,
+    ) -> Result<MergeOutcome, github::RateLimitHit> {
+        match &self.kind {
+            MergeKind::Single => ops::merge_pr_checked(
+                dir,
+                &self.pr_url,
+                self.merge_method,
+                &self.expected_head,
+                check_arrived,
+                still_current,
+            ),
+            MergeKind::Batch { riders } => ops::merge_batch_checked(
+                dir,
+                &self.pr_url,
+                self.merge_method,
+                &self.expected_head,
+                riders,
+                check_arrived,
+                still_current,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum RetryableGitHub {
     CheckStagePostConditions {
         require_open_pr: bool,
@@ -444,17 +534,7 @@ enum RetryableGitHub {
     CheckFixChecksPostConditions {
         previous_head: GitOid,
     },
-    MergePr {
-        pr_url: PullPage,
-        merge_method: MergeMethod,
-        expected_head: GitOid,
-    },
-    MergeBatch {
-        pr_url: PullPage,
-        merge_method: MergeMethod,
-        expected_head: GitOid,
-        riders: Vec<StackedMember>,
-    },
+    Merge(MergeDispatch),
     PollPr,
     CheckDependency {
         pr: PullPage,
@@ -4278,28 +4358,7 @@ impl Actor {
                     previous_head,
                 }
             }
-            RetryableGitHub::MergePr {
-                pr_url,
-                merge_method,
-                expected_head,
-            } => FlowEffect::MergePr {
-                worktree,
-                pr_url,
-                merge_method,
-                expected_head,
-            },
-            RetryableGitHub::MergeBatch {
-                pr_url,
-                merge_method,
-                expected_head,
-                riders,
-            } => FlowEffect::MergeBatch {
-                worktree,
-                pr_url,
-                merge_method,
-                expected_head,
-                riders,
-            },
+            RetryableGitHub::Merge(merge) => merge.into_flow_effect(worktree),
             RetryableGitHub::PollPr => {
                 self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
                 return;
@@ -5181,123 +5240,76 @@ impl Actor {
                 pr_url,
                 merge_method,
                 expected_head,
-            } => {
-                let generation = self.current_generation(worktree);
-                let generation_cell = self.generation_cell(worktree, generation);
-                let dir = self.worktree_dir(worktree);
-                let guard = self.action_guard(worktree);
-                let wake_github = self.wake_github.clone();
-                let retry = RetryableGitHub::MergePr {
-                    pr_url: pr_url.clone(),
-                    merge_method,
-                    expected_head: expected_head.clone(),
-                };
-                let check_arrived = self
-                    .registry
-                    .get(worktree)
-                    .is_some_and(FlowRun::is_waiting_for_network);
-                self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
-                    let lost_turn = std::cell::RefCell::new(None);
-                    let outcome = match dir {
-                        Ok(dir) => ops::merged_unless_lasting_checked(
-                            || {
-                                ops::merge_pr_checked(
-                                    &dir,
-                                    &pr_url,
-                                    merge_method,
-                                    &expected_head,
-                                    check_arrived,
-                                    || {
-                                        if generation_cell.load(Ordering::Acquire)
-                                            != generation.get()
-                                        {
-                                            return false;
-                                        }
-                                        if let Err(wait) = guard.check(Some(&dir)) {
-                                            *lost_turn.borrow_mut() = Some(wait);
-                                            return false;
-                                        }
-                                        true
-                                    },
-                                )
-                            },
-                            thread::sleep,
-                        )?,
-                        Err(why) => lune_domain::flows::MergeOutcome::Failed(why),
-                    };
-                    if let Some(wait) = lost_turn.into_inner() {
-                        return Ok(FlowEvent::LandingTurnLost(wait));
-                    }
-                    let _ = wake_github.try_send(());
-                    Ok(FlowEvent::MergeFinished {
-                        outcome,
-                        now_secs: unix_now_secs(),
-                    })
-                })
-            }
+            } => self.dispatch_merge(
+                worktree,
+                MergeDispatch::single(pr_url, merge_method, expected_head),
+                worker_tx,
+            ),
             FlowEffect::MergeBatch {
                 worktree,
                 pr_url,
                 merge_method,
                 expected_head,
                 riders,
-            } => {
-                let generation = self.current_generation(worktree);
-                let generation_cell = self.generation_cell(worktree, generation);
-                let dir = self.worktree_dir(worktree);
-                let guard = self.action_guard(worktree);
-                let wake_github = self.wake_github.clone();
-                let retry = RetryableGitHub::MergeBatch {
-                    pr_url: pr_url.clone(),
-                    merge_method,
-                    expected_head: expected_head.clone(),
-                    riders: riders.clone(),
-                };
-                let check_arrived = self
-                    .registry
-                    .get(worktree)
-                    .is_some_and(FlowRun::is_waiting_for_network);
-                self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
-                    let lost_turn = std::cell::RefCell::new(None);
-                    let outcome = match dir {
-                        Ok(dir) => ops::merged_unless_lasting_checked(
-                            || {
-                                ops::merge_batch_checked(
-                                    &dir,
-                                    &pr_url,
-                                    merge_method,
-                                    &expected_head,
-                                    &riders,
-                                    check_arrived,
-                                    || {
-                                        if generation_cell.load(Ordering::Acquire)
-                                            != generation.get()
-                                        {
-                                            return false;
-                                        }
-                                        if let Err(wait) = guard.check(Some(&dir)) {
-                                            *lost_turn.borrow_mut() = Some(wait);
-                                            return false;
-                                        }
-                                        true
-                                    },
-                                )
-                            },
-                            thread::sleep,
-                        )?,
-                        Err(why) => lune_domain::flows::MergeOutcome::Failed(why),
+            } => self.dispatch_merge(
+                worktree,
+                MergeDispatch::batch(pr_url, merge_method, expected_head, riders),
+                worker_tx,
+            ),
+        }
+    }
+
+    fn dispatch_merge(
+        &mut self,
+        worktree: WorktreeId,
+        merge: MergeDispatch,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Vec<FlowEffect> {
+        let generation = self.current_generation(worktree);
+        let generation_cell = self.generation_cell(worktree, generation);
+        let dir = self.worktree_dir(worktree);
+        let guard = self.action_guard(worktree);
+        let wake_github = self.wake_github.clone();
+        let check_arrived = self
+            .registry
+            .get(worktree)
+            .is_some_and(FlowRun::is_waiting_for_network);
+        let retry = RetryableGitHub::Merge(merge.clone());
+        self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
+            let outcome = match dir {
+                Ok(dir) => {
+                    let lost_turn = std::cell::Cell::new(None);
+                    let still_current = || {
+                        if generation_cell.load(Ordering::Acquire) != generation.get() {
+                            return false;
+                        }
+                        if let Err(wait) = guard.check(Some(&dir)) {
+                            lost_turn.set(Some(wait));
+                            return false;
+                        }
+                        true
                     };
+                    let outcome = ops::merged_unless_lasting_checked(
+                        || merge.run(&dir, check_arrived, still_current),
+                        thread::sleep,
+                    )?;
                     if let Some(wait) = lost_turn.into_inner() {
+                        assert!(
+                            matches!(outcome, MergeOutcome::Failed(_)),
+                            "a lost landing turn stops the merge before GitHub accepts it"
+                        );
                         return Ok(FlowEvent::LandingTurnLost(wait));
                     }
-                    let _ = wake_github.try_send(());
-                    Ok(FlowEvent::MergeFinished {
-                        outcome,
-                        now_secs: unix_now_secs(),
-                    })
-                })
-            }
-        }
+                    outcome
+                }
+                Err(why) => MergeOutcome::Failed(why),
+            };
+            let _ = wake_github.try_send(());
+            Ok(FlowEvent::MergeFinished {
+                outcome,
+                now_secs: unix_now_secs(),
+            })
+        })
     }
 
     fn dispatch_selector_checks(
@@ -14001,11 +14013,14 @@ mod tests {
             Some("waiting its turn to land: !99 on beta lands first")
         );
 
+        let (wake_tx, wake_rx) = mpsc::sync_channel(4);
+        h.actor.wake_github = wake_tx;
+
         let merge_effect = FlowEffect::MergePr {
             worktree: wt(1),
             pr_url: pr_url.clone(),
             merge_method: MergeMethod::Squash,
-            expected_head: local_feat_head,
+            expected_head: local_feat_head.clone(),
         };
         h.actor.dispatch(vec![merge_effect], &h.worker_tx);
         let patience = lune_waits::Patience::begun();
@@ -14020,6 +14035,32 @@ mod tests {
             WorkerReport::Operation(FlowEvent::LandingTurnLost(TurnWait::TakenBy(holder)))
                 if holder.machine == "beta"
         ));
+        assert_eq!(wake_rx.try_recv(), Err(TryRecvError::Empty));
+
+        let batch_merge_effect = FlowEffect::MergeBatch {
+            worktree: wt(1),
+            pr_url: pr_url.clone(),
+            merge_method: MergeMethod::Squash,
+            expected_head: local_feat_head.clone(),
+            riders: vec![StackedMember {
+                worktree: wt(2),
+                pr: PullPage::parse("https://github.com/acme/widget/pull/8").unwrap(),
+            }],
+        };
+        h.actor.dispatch(vec![batch_merge_effect], &h.worker_tx);
+        let patience = lune_waits::Patience::begun();
+        let batch_done = loop {
+            let done = patience.heard("stale batch merge refused", &h.worker_rx);
+            if matches!(done.report, WorkerReport::Operation(_)) {
+                break done;
+            }
+        };
+        assert!(matches!(
+            &batch_done.report,
+            WorkerReport::Operation(FlowEvent::LandingTurnLost(TurnWait::TakenBy(holder)))
+                if holder.machine == "beta"
+        ));
+        assert_eq!(wake_rx.try_recv(), Err(TryRecvError::Empty));
 
         let broken_repo = h.folder.path().join("broken-git");
         fs::create_dir_all(&broken_repo).unwrap();
@@ -14089,5 +14130,34 @@ mod tests {
         assert!(text.as_str().len() <= lune_domain::flows::STEP_PROMPT_BYTES_MAX);
         assert!(!text.as_str().as_bytes().contains(&0));
         assert!(text.as_str().contains(handoff.lead().as_str()));
+    }
+
+    #[test]
+    fn merge_batch_with_missing_worktree_emits_merge_finished_and_wakes_github() {
+        let mut h = harnessed(land_spec());
+        let (wake_tx, wake_rx) = mpsc::sync_channel(4);
+        h.actor.wake_github = wake_tx;
+
+        let effect = FlowEffect::MergeBatch {
+            worktree: wt(1),
+            pr_url: PullPage::parse("https://github.com/acme/widget/pull/1").unwrap(),
+            merge_method: MergeMethod::Squash,
+            expected_head: GitOid::parse(&"a".repeat(40)).unwrap(),
+            riders: vec![StackedMember {
+                worktree: wt(2),
+                pr: PullPage::parse("https://github.com/acme/widget/pull/2").unwrap(),
+            }],
+        };
+        h.actor.dispatch(vec![effect], &h.worker_tx);
+        let done = lune_waits::heard("batch merge missing worktree finished", &h.worker_rx);
+        assert!(matches!(
+            &done.report,
+            WorkerReport::Operation(FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(_),
+                ..
+            })
+        ));
+        assert_eq!(wake_rx.try_recv(), Ok(()));
+        assert_eq!(wake_rx.try_recv(), Err(TryRecvError::Empty));
     }
 }
