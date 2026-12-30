@@ -34,6 +34,9 @@ on:
       - .cargo/mutants.toml
       - .config/nextest.toml
       - fuzz/**
+      - crates/diff/**
+      - crates/phone/**
+      - crates/voice/**
       - crates/mux/**
       - crates/domain/**
       - crates/protocol/**
@@ -162,11 +165,16 @@ jobs:
           done
           nix flake prefetch-inputs --option substituters "$PREFETCH_SUBSTITUTERS" --option extra-substituters ""
 
-      - name: Build both Linux images
-        run: nix build -L -f nix/garimpo.nix smoke
+      - name: Build the fuzz image and include mutations only on main
+        run: |
+          check=fuzzSmoke
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            check=smoke
+          fi
+          nix build -L -f nix/garimpo.nix "$check"
 
       - name: Exercise the Garimpo entrypoint offline
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: ./result/bin/check-garimpo-images
 
       - name: Export Garimpo fuzz deps cache

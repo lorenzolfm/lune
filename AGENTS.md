@@ -48,7 +48,7 @@ docker build site
 
 ## Garimpo Image Validation
 
-When modifying `fuzz/`, `nix/garimpo.nix`, `garimpo.toml`, or `lune-mux` transitive inputs, run the local Garimpo image smoke test on Linux. The `validate` job in `.github/workflows/garimpo.yml` also runs this check on pull requests that touch those paths.
+When modifying `fuzz/`, `nix/garimpo.nix`, `garimpo.toml`, or inputs to the targets in that manifest, run the local Garimpo image smoke test on Linux. The `validate` job in `.github/workflows/garimpo.yml` runs only `fuzzSmoke` on matching pull requests. It runs the full check on `main` before publishing.
 
 ```sh
 nix build -L -f nix/garimpo.nix smoke && ./result/bin/check-garimpo-images

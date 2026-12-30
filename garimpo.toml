@@ -38,9 +38,22 @@ stop_on_crash = true
 name = "lune-mux-mutants"
 image = "ghcr.io/lorenzolfm/lune-mutants:main"
 tool = "cargo_mutants"
-package = "lune-mux"
-scope = ["--test-workspace=false", "--jobs", "1", "--exclude", "crates/mux/src/process/macos.rs"]
+scope = [
+  "--package", "lune-mux",
+  "--package", "lune-diff",
+  "--package", "lune-domain",
+  "--package", "lune-phone",
+  "--package", "lune-protocol",
+  "--package", "lune-voice",
+  "--package", "lune-waits",
+  "--exclude", "crates/mux/src/process/macos.rs",
+  "--exclude", "crates/voice/src/vpio.rs",
+  "--exclude", "crates/protocol/src/wire_fuzz.rs",
+  "--exclude-re", "Echo::(cpal_playing|attach_vpio_)|Drop for (Input|Output)Lease| in Mic::open_for|replace (device_of|path_of) ->",
+  "--test-workspace=false",
+  "--jobs", "3",
+]
 default_duration_seconds = 3600
 default_overrun_policy = "kill_at_end"
-cpu_millicores = 2000
-memory_mib = 4096
+cpu_millicores = 12000
+memory_mib = 16384

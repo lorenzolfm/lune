@@ -13,15 +13,6 @@ let
   manifest = builtins.fromTOML (builtins.readFile ../garimpo.toml);
   fuzzName = "lune-fuzz";
   mutantsName = "lune-mutants";
-  mutationArgs =
-    target:
-    lib.escapeShellArgs (
-      [
-        "--package"
-        target.package
-      ]
-      ++ target.scope
-    );
   limits =
     target:
     "--cpus=${toString (target.cpu_millicores / 1000.0)} --memory=${toString target.memory_mib}m";
@@ -174,6 +165,8 @@ let
 
   tools = [
     toolchain
+    pkgs.cmake
+    pkgs.gnumake
     pkgs.cargo-mutants
     pkgs.cargo-nextest
     pkgs.protobuf
@@ -187,7 +180,8 @@ let
     cp -r --no-preserve=mode ${src} "$out"
     cd "$out"
     mkdir -p .cargo .config
-    cp ${../.cargo/mutants.toml} .cargo/mutants.toml
+    printf 'sharding = "round-robin"\n' > .cargo/mutants.toml
+    cat ${../.cargo/mutants.toml} >> .cargo/mutants.toml
     cp ${../.config/nextest.toml} .config/nextest.toml
     cp ${cargoVendorDir}/config.toml .cargo/config.toml
     export HOME="$TMPDIR" CARGO_NET_OFFLINE=true
@@ -197,7 +191,7 @@ let
       assert target.image == "ghcr.io/lorenzolfm/${mutantsName}:main";
       assert target.tool == "cargo_mutants";
       ''
-        cargo mutants --list ${mutationArgs target} > "$TMPDIR/list"
+        cargo mutants --list ${lib.escapeShellArgs target.scope} > "$TMPDIR/list"
         test -s "$TMPDIR/list"
       ''
     ) manifest.mutation_targets}
@@ -221,56 +215,60 @@ let
       "CARGO_NET_OFFLINE=true"
       "CARGO_PROFILE_TEST_DEBUG=0"
       "CARGO_INCREMENTAL=0"
-      "CARGO_BUILD_JOBS=2"
-      "NEXTEST_TEST_THREADS=2"
-      "PKG_CONFIG_PATH=${lib.makeSearchPath "lib/pkgconfig" buildInputs}"
+      "CARGO_BUILD_JOBS=4"
+      "NEXTEST_TEST_THREADS=4"
+      "PKG_CONFIG_PATH=${lib.makeSearchPath "lib/pkgconfig" (map lib.getDev buildInputs)}"
       "GARIMPO_CARGO_VENDOR=${cargoVendorDir}"
     ];
   };
-
+  smoke =
+    includeMutants:
+    pkgs.writeShellApplication {
+      name = "check-garimpo-images";
+      text = ''
+        docker load --input ${fuzzImage}
+        options=(
+          --rm --pull never --read-only --network none --cap-drop ALL --init
+          --tmpfs "/data:rw,nosuid,nodev,size=64m,mode=1777"
+          -e HOME=/tmp -e TMPDIR=/tmp -e GARIMPO_PROJECT=${manifest.project.slug}
+          -e GARIMPO_COMMIT_REF=${lune.rev or "0000000"} -e GARIMPO_RUN_ID=smoke
+        )
+        docker run "''${options[@]}" --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+          -e GARIMPO_TARGET=acl -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=10 \
+          -e GARIMPO_WORKER_UID=65531 -e MOCK_MODE=panic \
+          --mount type=bind,src=${runner.package.mockFuzz},dst=/mock-fuzz,readonly \
+          --entrypoint /bin/sh ${fuzzName}:local -ec '
+            status=0
+            garimpo-job-run /mock-fuzz > /dev/null || status=$?
+            test "$status" -eq 77
+            crashes="/data/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID"
+            ${lib.getExe' pkgs.acl "getfacl"} -cnp "$crashes"/acl-*-panic-*
+          ' | grep -Fx 'user:65531:r--'
+        ${lib.concatMapStrings (target: ''
+          docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+            -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=2 \
+            -e GARIMPO_SEED_CORPUS_DIR=${target.seed_corpus_dir} \
+            ${fuzzName}:local ${target.binary} -max_len=${toString target.max_len} -timeout=${toString target.timeout_seconds}
+        '') manifest.fuzz_targets}
+        ${lib.optionalString includeMutants ''
+          docker load --input ${mutantsImage}
+          ${lib.concatMapStrings (target: ''
+            status=0
+            docker run "''${options[@]}" --cpus=4 --memory=8g --tmpfs /tmp:rw,exec,nosuid,nodev,size=8g \
+              -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=mutation -e GARIMPO_TIME_BUDGET_SECONDS=1140 \
+              ${mutantsName}:local cargo mutants ${lib.escapeShellArgs target.scope} --shard 0/520 || status=$?
+            case "$status" in
+              0 | 2 | 3) ;;
+              *) exit "$status" ;;
+            esac
+          '') manifest.mutation_targets}
+        ''}
+      '';
+    };
 in
 assert pkgs.stdenv.hostPlatform.isLinux;
 {
   inherit fuzzDeps fuzzImage mutantsImage;
-
-  smoke = pkgs.writeShellApplication {
-    name = "check-garimpo-images";
-    text = ''
-      docker load --input ${fuzzImage}
-      docker load --input ${mutantsImage}
-      options=(
-        --rm --pull never --read-only --network none --cap-drop ALL --init
-        --tmpfs "/data:rw,nosuid,nodev,size=64m,mode=1777"
-        -e HOME=/tmp -e TMPDIR=/tmp -e GARIMPO_PROJECT=${manifest.project.slug}
-        -e GARIMPO_COMMIT_REF=${lune.rev or "0000000"} -e GARIMPO_RUN_ID=smoke
-      )
-      docker run "''${options[@]}" --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
-        -e GARIMPO_TARGET=acl -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=10 \
-        -e GARIMPO_WORKER_UID=65531 -e MOCK_MODE=panic \
-        --mount type=bind,src=${runner.package.mockFuzz},dst=/mock-fuzz,readonly \
-        --entrypoint /bin/sh ${fuzzName}:local -ec '
-          status=0
-          garimpo-job-run /mock-fuzz > /dev/null || status=$?
-          test "$status" -eq 77
-          crashes="/data/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID"
-          ${lib.getExe' pkgs.acl "getfacl"} -cnp "$crashes"/acl-*-panic-*
-        ' | grep -Fx 'user:65531:r--'
-      ${lib.concatMapStrings (target: ''
-        docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
-          -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=2 \
-          -e GARIMPO_SEED_CORPUS_DIR=${target.seed_corpus_dir} \
-          ${fuzzName}:local ${target.binary} -max_len=${toString target.max_len} -timeout=${toString target.timeout_seconds}
-      '') manifest.fuzz_targets}
-      ${lib.concatMapStrings (target: ''
-        status=0
-        docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,exec,nosuid,nodev,size=2048m \
-          -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=mutation -e GARIMPO_TIME_BUDGET_SECONDS=540 \
-          ${mutantsName}:local cargo mutants ${mutationArgs target} --shard 0/10000 || status=$?
-        case "$status" in
-          0 | 2 | 3) ;;
-          *) exit "$status" ;;
-        esac
-      '') manifest.mutation_targets}
-    '';
-  };
+  smoke = smoke true;
+  fuzzSmoke = smoke false;
 }
