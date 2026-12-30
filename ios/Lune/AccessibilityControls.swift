@@ -169,6 +169,71 @@ struct DecorativeSpinner: View {
     }
 }
 
+struct TouchTargetButton<Content: View>: View {
+    let role: ButtonRole?
+    let expandedAlignment: HorizontalAlignment?
+    let action: () -> Void
+    let label: Content
+
+    init(
+        role: ButtonRole? = nil,
+        expandedAlignment: HorizontalAlignment? = nil,
+        action: @escaping () -> Void,
+        @ViewBuilder label: () -> Content
+    ) {
+        self.role = role
+        self.expandedAlignment = expandedAlignment
+        self.action = action
+        self.label = label()
+    }
+
+    var body: some View {
+        Button(role: role, action: action) {
+            if let expandedAlignment {
+                label
+                    .frame(
+                        minWidth: Palette.Spacing.touchTarget,
+                        maxWidth: .infinity,
+                        minHeight: Palette.Spacing.touchTarget,
+                        alignment: Alignment(horizontal: expandedAlignment, vertical: .center)
+                    )
+                    .contentShape(Rectangle())
+            } else {
+                label
+                    .touchTarget()
+            }
+        }
+    }
+}
+
+extension TouchTargetButton where Content == Text {
+    init(
+        _ titleKey: LocalizedStringKey,
+        role: ButtonRole? = nil,
+        expandedAlignment: HorizontalAlignment? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.init(role: role, expandedAlignment: expandedAlignment, action: action) {
+            Text(titleKey)
+        }
+    }
+}
+
+extension TouchTargetButton where Content == Label<Text, Image> {
+    init(
+        _ titleKey: LocalizedStringKey,
+        systemImage: String,
+        role: ButtonRole? = nil,
+        expandedAlignment: HorizontalAlignment? = nil,
+        action: @escaping () -> Void
+    ) {
+        precondition(!systemImage.isEmpty, "system image name must not be empty")
+        self.init(role: role, expandedAlignment: expandedAlignment, action: action) {
+            Label(titleKey, systemImage: systemImage)
+        }
+    }
+}
+
 struct AdaptiveLineLimit: ViewModifier {
     let standard: Int
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize

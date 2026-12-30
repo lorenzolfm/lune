@@ -189,7 +189,9 @@ struct AgentView: View {
                 }
             }
             Section("Actions") {
-                Button("Escape", systemImage: "escape", role: .destructive) {
+                TouchTargetButton(
+                    "Escape", systemImage: "escape", role: .destructive, expandedAlignment: .leading
+                ) {
                     let state = currentState()
                     guard let agent = state.agent, state.availability.canInteract else { return }
                     let targetID = agent.identity
@@ -199,8 +201,6 @@ struct AgentView: View {
                         answer(.escape, on: screen)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .touchTarget()
             }
             .disabled(disabled)
         } else if let placeholder = screenState.placeholder(for: availability) {

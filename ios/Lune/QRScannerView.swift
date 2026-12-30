@@ -84,12 +84,10 @@ struct QRScannerSheet: View {
             if reason.canOpenSettings,
                 let settingsURL = URL(string: UIApplication.openSettingsURLString)
             {
-                Button("Open Settings") { openURL(settingsURL) }
+                TouchTargetButton("Open Settings") { openURL(settingsURL) }
                     .prominentAction()
-                    .touchTarget()
             }
-            Button("Enter manually") { dismiss() }
-                .touchTarget()
+            TouchTargetButton("Enter manually") { dismiss() }
         }
         .moonlit()
     }

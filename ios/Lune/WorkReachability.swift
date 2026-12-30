@@ -153,7 +153,7 @@ struct WorkUnavailableNotice: View {
             case .reaching, .offline:
                 EmptyView()
             case .removed:
-                Button(action: refresh) {
+                TouchTargetButton(action: refresh) {
                     if isRefreshing {
                         HStack(spacing: 6) {
                             DecorativeSpinner(controlSize: .small)
@@ -164,7 +164,6 @@ struct WorkUnavailableNotice: View {
                         Text("Refresh")
                     }
                 }
-                .touchTarget()
                 .disabled(isRefreshing)
             }
         }
