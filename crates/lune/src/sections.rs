@@ -535,6 +535,7 @@ impl EntrySpan {
 
 struct SheetGeometry {
     width: usize,
+    day_start: SystemTime,
     header: Vec<Line<'static>>,
     total_lines: usize,
     entries: Vec<EntrySpan>,
@@ -583,7 +584,8 @@ fn fill_shown(
 }
 
 impl SheetGeometry {
-    fn build<E: Entry>(header: &[String], entries: &[E], width: usize) -> Self {
+    fn build<E: Entry>(header: &[String], entries: &[E], width: usize, wall: SystemTime) -> Self {
+        let day_start = crate::local_time::day_start(wall);
         let header = header_lines(header, width);
         let counts = group_counts(entries);
         let mut entry_spans: Vec<EntrySpan> = Vec::with_capacity(entries.len());
@@ -609,7 +611,7 @@ impl SheetGeometry {
                 group = Some(this.clone());
             }
             let start = cursor;
-            let height = entry.lines(width, SystemTime::UNIX_EPOCH).len();
+            let height = entry.lines(width, wall).len();
             assert!(height > 0, "an entry takes a line at least");
             cursor += height;
             let opens_group = at == 0 || entries[at - 1].group() != this;
@@ -626,6 +628,7 @@ impl SheetGeometry {
         assert_eq!(entry_spans.len(), entries.len());
         SheetGeometry {
             width,
+            day_start,
             header,
             total_lines: cursor,
             entries: entry_spans,
@@ -738,9 +741,11 @@ impl<E: Entry> Sheet<E> {
     }
 
     fn geometry_at(&mut self, width: usize) -> &SheetGeometry {
+        let now = SystemTime::now();
+        let day_start = crate::local_time::day_start(now);
         let geometry = match self.geometry.take() {
-            Some(cached) if cached.width == width => cached,
-            Some(_) | None => SheetGeometry::build(&self.header, &self.entries, width),
+            Some(cached) if cached.width == width && cached.day_start == day_start => cached,
+            Some(_) | None => SheetGeometry::build(&self.header, &self.entries, width, now),
         };
         self.geometry.insert(geometry)
     }
@@ -824,10 +829,13 @@ impl<E: Entry> Sheet<E> {
                 sinces: Vec::new(),
             };
         }
+        let day_start = crate::local_time::day_start(wall);
         match &self.geometry {
-            Some(cached) if cached.width == width => self.render_in_geometry(cached, room, wall),
+            Some(cached) if cached.width == width && cached.day_start == day_start => {
+                self.render_in_geometry(cached, room, wall)
+            }
             Some(_) | None => {
-                let built = SheetGeometry::build(&self.header, &self.entries, width);
+                let built = SheetGeometry::build(&self.header, &self.entries, width, wall);
                 self.render_in_geometry(&built, room, wall)
             }
         }
@@ -3452,7 +3460,7 @@ mod tests {
         );
 
         let before_viewport = count();
-        let viewport = sheet.render_viewport(32, 6, SystemTime::UNIX_EPOCH, "");
+        let viewport = sheet.render_viewport(32, 6, SystemTime::now(), "");
         assert_eq!(viewport.lines.len(), 6);
         let formatted = count() - before_viewport;
         assert!(
@@ -3642,6 +3650,66 @@ mod tests {
                 let cell = colourless.cell((x, y)).unwrap();
                 assert_eq!(cell.fg, Color::Reset, "colourless resets ({x}, {y}) fg");
                 assert_eq!(cell.bg, Color::Reset, "colourless resets ({x}, {y}) bg");
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limited_flow_sheet_renders_across_same_day_widths_and_midnight_rollover() {
+        let today_start = crate::local_time::day_start(SystemTime::now());
+        let same_day_wall = today_start + Duration::from_hours(12);
+        let reset_at = today_start + Duration::from_mins(14 * 60 + 30);
+        let next_day_wall = today_start + Duration::from_hours(26);
+        assert_eq!(crate::local_time::day_start(same_day_wall), today_start);
+        assert_ne!(crate::local_time::day_start(next_day_wall), today_start);
+
+        for reason in [
+            PauseReason::AgentQuotaLimited,
+            PauseReason::GitHubRateLimited,
+        ] {
+            let mut limited = flow(
+                1,
+                "fix-rate-limit",
+                FlowStatus::Paused {
+                    reason,
+                    taken_over: false,
+                    notice_dismissed: false,
+                },
+                100,
+            );
+            limited.limit_resets_at = Some(reset_at);
+
+            let mut boundary_widths = Vec::new();
+            for width in 20..=60 {
+                if limited.lines(width, same_day_wall).len()
+                    != limited.lines(width, next_day_wall).len()
+                {
+                    boundary_widths.push(width);
+                }
+            }
+            assert!(
+                !boundary_widths.is_empty(),
+                "expected at least one width where omitting the weekday changes wrapping"
+            );
+
+            let mut sheet = Sheet::default();
+            sheet.set(vec![limited]);
+
+            for width in [30, 38, 54].into_iter().chain(boundary_widths) {
+                sheet.reveal(width, 20, true);
+                let same_day = sheet.render_viewport(width, 20, same_day_wall, "");
+                let laid_same_day = sheet.laid(width, same_day_wall, "");
+                assert_eq!(
+                    same_day.lines, laid_same_day.lines,
+                    "same-day viewport mismatch at width={width}"
+                );
+
+                let next_day = sheet.render_viewport(width, 20, next_day_wall, "");
+                let laid_next_day = sheet.laid(width, next_day_wall, "");
+                assert_eq!(
+                    next_day.lines, laid_next_day.lines,
+                    "next-day rollover viewport mismatch at width={width}"
+                );
             }
         }
     }
