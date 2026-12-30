@@ -38,11 +38,11 @@ struct TerminalControls: View {
                     Button("Page down", systemImage: "chevron.down") {
                         scroll(-store.halfPage)
                     }
-                    .disabled(store.scrolledBack == 0)
+                    .disabled(!store.isScrolledBack)
                     Button("Now", systemImage: "arrow.down.to.line") {
                         scroll(store.toNow)
                     }
-                    .disabled(store.scrolledBack == 0)
+                    .disabled(!store.isScrolledBack)
                 }
             }
         }

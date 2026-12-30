@@ -2,19 +2,9 @@ import LunePhone
 import SwiftUI
 
 extension TerminalGrid {
-    var halfPage: Int32 {
-        Int32(clamping: max(rows.count / 2, 1))
-    }
-
-    var toNow: Int32 {
-        -Int32(clamping: scrolledBack)
-    }
-
-    var atOldest: Bool {
-        scrolledBack >= scrollback
-    }
-
-    mutating func apply(_ delta: GridDelta) {
+    static func applyRows(_ delta: GridDelta, to rows: inout [Row], width: UInt16) {
+        precondition(width > 0, "terminal width must be positive")
+        precondition(!rows.isEmpty, "terminal rows must not be empty")
         precondition(
             delta.scrolledBack <= delta.scrollback,
             "delta scrolledBack exceeds scrollback")
@@ -61,6 +51,10 @@ extension TerminalGrid {
             rows[index] = changed.row
         }
         precondition(coveredRevealed == revealed.count, "delta missing revealed rows")
+    }
+
+    mutating func apply(_ delta: GridDelta) {
+        Self.applyRows(delta, to: &rows, width: width)
         cursor = delta.cursor
         scrolledBack = delta.scrolledBack
         scrollback = delta.scrollback
@@ -116,8 +110,9 @@ struct GridCanvas: View {
 
     var body: some View {
         let font = Font.system(size: size, design: .monospaced)
-        let drawn = store.drawnRows(for: visibleRows)
+        _ = store.revision
         Canvas { context, _ in
+            let drawn = store.clampedRows(for: visibleRows)
             for index in drawn {
                 let row = store.row(at: index)
                 let top = CGFloat(index) * cell.height

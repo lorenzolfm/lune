@@ -292,13 +292,8 @@ extension TerminalContent {
     }
 
     private func applyShown(_ grid: TerminalGrid, through view: TerminalView) {
-        if case .shown(let store, let shownBy) = seeing, shownBy === view {
-            store.replace(with: grid)
-        } else if let store = seeing.store {
-            store.replace(with: grid)
-            seeing = .shown(store, through: view)
-        } else {
-            seeing = .shown(TerminalGridStore(grid), through: view)
+        if let next = seeing.shown(grid, through: view) {
+            seeing = next
         }
     }
 

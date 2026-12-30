@@ -71,7 +71,9 @@ struct TerminalGridBenchmarkTests {
             for delta in deltas {
                 let retained = baseline
                 var mutated = retained
-                mutated.apply(delta)
+                withExtendedLifetime(retained) {
+                    mutated.apply(delta)
+                }
                 baseline = mutated
             }
         }

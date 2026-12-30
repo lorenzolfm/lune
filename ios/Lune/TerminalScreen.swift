@@ -165,7 +165,7 @@ extension TerminalScreen {
         if pull.pastTop >= far {
             pulled = true
             scroll(page)
-        } else if pull.pastBottom >= far && store.scrolledBack > 0 {
+        } else if pull.pastBottom >= far && store.isScrolledBack {
             pulled = true
             scroll(-page)
         }

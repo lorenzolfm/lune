@@ -164,6 +164,14 @@ struct TerminalScreenTests {
         #expect(stage.viewport == tall)
     }
 
+    private func trackInvalidations(_ read: () -> Void) -> LockedBox<Int> {
+        let count = LockedBox(0)
+        withObservationTracking(read) {
+            count.withLock { $0 += 1 }
+        }
+        return count
+    }
+
     @Test func deltasInvalidateGridCanvasWithoutReevaluatingControlsOrOverlay() {
         let store = sampleStore(
             rowCount: 20, cursor: TerminalCursor(row: 2, column: 4, shape: .block))
@@ -175,20 +183,11 @@ struct TerminalScreenTests {
             store: store, font: TerminalFont(dynamicTypeSize: .large),
             textSize: .constant(.automatic), scroll: { _ in }, paste: {})
         let overlay = TerminalScrolledBackOverlay(store: store, input: nil)
+        let announcer = TerminalScrollbackAnnouncer(store: store, isActive: true)
         let canvasInvalidations = LockedBox(0)
-        let controlsInvalidations = LockedBox(0)
-        let overlayInvalidations = LockedBox(0)
-
-        withObservationTracking {
-            _ = controls.body
-        } onChange: {
-            controlsInvalidations.withLock { $0 += 1 }
-        }
-        withObservationTracking {
-            _ = overlay.body
-        } onChange: {
-            overlayInvalidations.withLock { $0 += 1 }
-        }
+        let controlsInvalidations = trackInvalidations { _ = controls.body }
+        let overlayInvalidations = trackInvalidations { _ = overlay.body }
+        let announcerInvalidations = trackInvalidations { _ = announcer.body }
 
         for frame in 0..<5 {
             withObservationTracking {
@@ -200,14 +199,16 @@ struct TerminalScreenTests {
                 GridDelta(
                     scroll: nil,
                     rows: [ChangedRow(index: 0, row: Row(runs: [], text: "frame-\(frame)"))],
-                    cursor: store.cursor, scrolledBack: store.scrolledBack,
-                    scrollback: store.scrollback),
+                    cursor: TerminalCursor(row: 2, column: UInt16(5 + frame), shape: .block),
+                    scrolledBack: 0,
+                    scrollback: 10 + UInt32(frame + 1)),
                 from: view)
         }
 
         #expect(canvasInvalidations.withLock { $0 } == 5)
         #expect(controlsInvalidations.withLock { $0 } == 0)
         #expect(overlayInvalidations.withLock { $0 } == 0)
+        #expect(announcerInvalidations.withLock { $0 } == 0)
 
         seeing.apply(
             GridDelta(
@@ -217,6 +218,7 @@ struct TerminalScreenTests {
             from: view)
         #expect(controlsInvalidations.withLock { $0 } == 1)
         #expect(overlayInvalidations.withLock { $0 } == 1)
+        #expect(announcerInvalidations.withLock { $0 } == 1)
     }
 
     @Test func deltasDoNotReevaluateTerminalHostOrKeyBar() async throws {

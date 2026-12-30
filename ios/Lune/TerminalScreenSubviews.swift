@@ -46,9 +46,17 @@ struct TerminalScrollbackAnnouncer: View {
     var surface: UUID?
 
     var body: some View {
+        let scrollback: Scrollback? =
+            if isActive {
+                store.isScrolledBack
+                    ? Scrollback(back: store.scrolledBack, total: store.scrollback)
+                    : Scrollback(back: 0, total: 0)
+            } else {
+                nil
+            }
         Color.clear
             .announceScrollback(
-                isActive ? Scrollback(back: store.scrolledBack, total: store.scrollback) : nil,
+                scrollback,
                 isActive: isActive,
                 surface: surface.map(AnnouncementSurface.borrowed) ?? .owned()
             )
@@ -60,7 +68,7 @@ struct TerminalScrolledBackOverlay: View {
     let input: TerminalInput?
 
     var body: some View {
-        if store.scrolledBack > 0 {
+        if store.isScrolledBack {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     scrolledBackLabel
@@ -121,6 +129,37 @@ struct TerminalScrolledBackOverlay: View {
     }
 }
 
+@ViewBuilder
+private func terminalAccessibilityActions(
+    store: TerminalGridStore,
+    typing: Binding<Bool>,
+    input: TerminalInput?,
+    scrollToCursor: @escaping () -> Void
+) -> some View {
+    if let input {
+        Button(typing.wrappedValue ? "Hide keyboard" : "Show keyboard") {
+            typing.wrappedValue.toggle()
+        }
+        Button("Paste", action: input.pasted)
+        if !store.atOldest {
+            Button("Page up") {
+                input.scroll(store.halfPage)
+            }
+        }
+        if store.isScrolledBack {
+            Button("Page down") {
+                input.scroll(-store.halfPage)
+            }
+            Button("Jump to live output") {
+                input.scroll(store.toNow)
+            }
+        }
+    }
+    if store.hasCursor {
+        Button("Jump to cursor", action: scrollToCursor)
+    }
+}
+
 struct TerminalAccessibilityContent: View {
     let store: TerminalGridStore
     let cell: CGSize
@@ -145,12 +184,11 @@ struct TerminalAccessibilityContent: View {
                 .accessibilityElement()
                 .accessibilityLabel("Terminal")
                 .accessibilityActions {
-                    if let input {
-                        Button(typing ? "Hide keyboard" : "Show keyboard") {
-                            typing.toggle()
-                        }
-                        Button("Paste", action: input.pasted)
-                    }
+                    terminalAccessibilityActions(
+                        store: store,
+                        typing: $typing,
+                        input: input,
+                        scrollToCursor: scrollToCursor)
                 }
         }
     }
@@ -174,6 +212,7 @@ struct TerminalAccessibilityRows: View {
 
     var body: some View {
         let rows = rowIndices
+        let trailingRows = store.rowCount - rows.upperBound
         let lineWidth = cell.width * CGFloat(store.width)
         VStack(alignment: .leading, spacing: 0) {
             if rows.lowerBound > 0 {
@@ -185,37 +224,20 @@ struct TerminalAccessibilityRows: View {
                 Text(store.spokenLine(at: index))
                     .frame(width: lineWidth, height: cell.height, alignment: .leading)
                     .accessibilityActions {
-                        accessibilityActions
+                        terminalAccessibilityActions(
+                            store: store,
+                            typing: $typing,
+                            input: input,
+                            scrollToCursor: scrollToCursor)
                     }
+            }
+            if trailingRows > 0 {
+                Color.clear
+                    .frame(width: 1, height: CGFloat(trailingRows) * cell.height)
+                    .accessibilityHidden(true)
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Terminal")
-    }
-
-    @ViewBuilder
-    private var accessibilityActions: some View {
-        if let input {
-            Button(typing ? "Hide keyboard" : "Show keyboard") {
-                typing.toggle()
-            }
-            Button("Paste", action: input.pasted)
-            if !store.atOldest {
-                Button("Page up") {
-                    input.scroll(store.halfPage)
-                }
-            }
-            if store.scrolledBack > 0 {
-                Button("Page down") {
-                    input.scroll(-store.halfPage)
-                }
-                Button("Jump to live output") {
-                    input.scroll(store.toNow)
-                }
-            }
-        }
-        if store.cursor != nil {
-            Button("Jump to cursor", action: scrollToCursor)
-        }
     }
 }
