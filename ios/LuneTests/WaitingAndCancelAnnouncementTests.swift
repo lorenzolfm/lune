@@ -9,6 +9,8 @@ nonisolated private final class GatedAsking: Asking, @unchecked Sendable {
     private enum State {
         case idle
         case waiting(CheckedContinuation<Void, Error>)
+        case arrived
+        case streaming(CheckedContinuation<Step?, Error>)
         case stopped
     }
 
@@ -28,6 +30,37 @@ nonisolated private final class GatedAsking: Asking, @unchecked Sendable {
         }
     }
 
+    var isStreaming: Bool {
+        state.withLock {
+            if case .streaming = $0 { true } else { false }
+        }
+    }
+
+    func finishArrival() {
+        let waiter = state.withLock { current -> CheckedContinuation<Void, Error>? in
+            guard case .waiting(let continuation) = current else { return nil }
+            current = .arrived
+            return continuation
+        }
+        waiter?.resume()
+    }
+
+    func finishStream() {
+        let waiter = state.withLock { current -> CheckedContinuation<Step?, Error>? in
+            switch current {
+            case .streaming(let continuation):
+                current = .stopped
+                return continuation
+            case .arrived, .idle, .stopped:
+                current = .stopped
+                return nil
+            case .waiting:
+                preconditionFailure("cannot finish stream while awaiting arrival")
+            }
+        }
+        waiter?.resume(returning: nil)
+    }
+
     override func arrived() async throws {
         try await withCheckedThrowingContinuation { continuation in
             let alreadyStopped = state.withLock { current -> Bool in
@@ -37,7 +70,7 @@ nonisolated private final class GatedAsking: Asking, @unchecked Sendable {
                     return false
                 case .stopped:
                     return true
-                case .waiting:
+                case .waiting, .arrived, .streaming:
                     preconditionFailure("gated asking can only await arrival once")
                 }
             }
@@ -48,44 +81,80 @@ nonisolated private final class GatedAsking: Asking, @unchecked Sendable {
     }
 
     override func next() async throws -> Step? {
-        nil
+        try await withCheckedThrowingContinuation { continuation in
+            let finishImmediately = state.withLock { current -> Bool in
+                switch current {
+                case .arrived:
+                    current = .streaming(continuation)
+                    return false
+                case .stopped:
+                    return true
+                case .idle, .waiting, .streaming:
+                    preconditionFailure("gated asking can only stream once after arrival")
+                }
+            }
+            if finishImmediately {
+                continuation.resume(returning: nil)
+            }
+        }
     }
 
     override func stop() {
-        let waiter = state.withLock { current -> CheckedContinuation<Void, Error>? in
+        enum ResumeTarget {
+            case none
+            case arrival(CheckedContinuation<Void, Error>)
+            case stream(CheckedContinuation<Step?, Error>)
+        }
+        let target = state.withLock { current -> ResumeTarget in
             switch current {
             case .waiting(let continuation):
                 current = .stopped
-                return continuation
-            case .idle:
+                return .arrival(continuation)
+            case .streaming(let continuation):
                 current = .stopped
-                return nil
+                return .stream(continuation)
+            case .idle, .arrived:
+                current = .stopped
+                return .none
             case .stopped:
-                return nil
+                return .none
             }
         }
-        waiter?.resume(throwing: CancellationError())
+        switch target {
+        case .none:
+            break
+        case .arrival(let continuation):
+            continuation.resume(throwing: CancellationError())
+        case .stream(let continuation):
+            continuation.resume(throwing: CancellationError())
+        }
     }
 }
 
 @MainActor
 struct WaitingAndCancelAnnouncementTests {
+    private static let waitsMax = 200
+
     private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<200 where !condition() {
+        for _ in 0..<Self.waitsMax where !condition() {
             try await Task.sleep(for: .milliseconds(5))
         }
         try #require(condition())
     }
 
-    @Test func waitingNoticeSettlesAfterSentWithoutInterruptingConfirmation() async {
+    @Test func askViewWaitingAnnouncementSettlesAfterSentWithoutInterruptingConfirmation()
+        async throws
+    {
         var posted: [Spoken] = []
         let sleeps = TestSleeps()
         let bus = AnnouncementBus(
             deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
         let surface = UUID()
         let tracker = SettledAnnouncementTracker()
-        let waiting = SettledSpoken(
-            Spoken("Waiting for Claude", .low), settles: AnnouncementBus.busySettle)
+        let waiting = try #require(AskView.waitingAnnouncement(isWaiting: true))
+
+        #expect(AskView.waitingAnnouncement(isWaiting: false) == nil)
+        #expect(waiting.settles == AnnouncementBus.busySettle)
 
         bus.uncover(surface)
         bus.post(Spoken("Sent"), on: surface)
@@ -98,24 +167,50 @@ struct WaitingAndCancelAnnouncementTests {
         #expect(posted == [Spoken("Sent"), Spoken("Waiting for Claude", .low)])
     }
 
-    @Test func fastTurnClearsWaitingBeforeBusySettleWithoutSpeaking() async {
+    @Test func chatThreadWaitingAnnouncementTracksStreamingAndClearsBeforeBusySettle()
+        async throws
+    {
         var posted: [Spoken] = []
         let sleeps = TestSleeps()
         let bus = AnnouncementBus(
             deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
         let surface = UUID()
         let tracker = SettledAnnouncementTracker()
-        let waiting = SettledSpoken(
-            Spoken("Waiting for Codex", .low), settles: AnnouncementBus.busySettle)
+        let thread = ChatThread(machine: "mac", harness: .codex)
+        let gated = GatedAsking()
+        defer {
+            thread.cancel()
+            gated.stop()
+        }
 
         bus.uncover(surface)
+        #expect(thread.waitingAnnouncement == nil)
+
+        thread.outbox.typed = "hello"
+        thread.send(announcements: bus, surface: surface) { _ in gated }
+        try await waitUntil { gated.isWaiting }
+        #expect(thread.outbox.locked)
+        #expect(thread.waitingAnnouncement == nil)
+
+        gated.finishArrival()
+        try await waitUntil { gated.isStreaming }
+        let waiting = try #require(thread.waitingAnnouncement)
+        #expect(
+            waiting
+                == SettledSpoken(
+                    Spoken("Waiting for Codex", .low), settles: AnnouncementBus.busySettle))
+
         bus.post(Spoken("Sent"), on: surface)
         tracker.sync(waiting, isActive: true, surface: surface, in: bus)
         await Task.yield()
         #expect(posted == [Spoken("Sent")])
 
-        tracker.cancelIfChanged(nil, in: bus)
-        tracker.sync(nil, isActive: true, surface: surface, in: bus)
+        gated.finishStream()
+        try await waitUntil { !thread.busy }
+        #expect(thread.waitingAnnouncement == nil)
+
+        tracker.cancelIfChanged(thread.waitingAnnouncement, in: bus)
+        tracker.sync(thread.waitingAnnouncement, isActive: true, surface: surface, in: bus)
         sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("Sent")])
@@ -127,18 +222,44 @@ struct WaitingAndCancelAnnouncementTests {
         let surface = UUID()
         let thread = ChatThread(machine: "mac", harness: .claudeCode)
         let gated = GatedAsking()
+        defer {
+            thread.cancel()
+            gated.stop()
+        }
 
         bus.uncover(surface)
         thread.outbox.typed = "hello"
-        let delivery = Task {
-            await thread.deliver(announcements: bus, surface: surface) { _ in gated }
-        }
+        thread.send(announcements: bus, surface: surface) { _ in gated }
         try await waitUntil { gated.isWaiting }
 
-        delivery.cancel()
-        await delivery.value
+        thread.cancel(on: surface)
+        try await waitUntil { !thread.busy }
         #expect(posted == [Spoken.cancelled])
-        #expect(!thread.busy)
+    }
+
+    @Test func chatThreadCancelOnRemountedSurfaceSpeaksCancelledWhenFrontmost() async throws {
+        var posted: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { posted.append($0) })
+        let initialSurface = UUID()
+        let remountedSurface = UUID()
+        let thread = ChatThread(machine: "mac", harness: .claudeCode)
+        let gated = GatedAsking()
+        defer {
+            thread.cancel()
+            gated.stop()
+        }
+
+        bus.uncover(initialSurface)
+        thread.outbox.typed = "hello"
+        thread.send(announcements: bus, surface: initialSurface) { _ in gated }
+        try await waitUntil { gated.isWaiting }
+
+        bus.close(initialSurface)
+        bus.uncover(remountedSurface)
+
+        thread.cancel(on: remountedSurface)
+        try await waitUntil { !thread.busy }
+        #expect(posted == [Spoken.cancelled])
     }
 
     @Test func chatThreadCancelWhileCoveredSuppressesCancelledAndPreservesFrontPending()
@@ -153,25 +274,58 @@ struct WaitingAndCancelAnnouncementTests {
         let sheetNotice = Spoken("Loading brief…", .low)
         let thread = ChatThread(machine: "mac", harness: .claudeCode)
         let gated = GatedAsking()
+        defer {
+            thread.cancel()
+            gated.stop()
+        }
 
         bus.uncover(chatSurface)
         thread.outbox.typed = "hello"
-        let delivery = Task {
-            await thread.deliver(announcements: bus, surface: chatSurface) { _ in gated }
-        }
+        thread.send(announcements: bus, surface: chatSurface) { _ in gated }
         try await waitUntil { gated.isWaiting }
 
         bus.uncover(sheetSurface)
         bus.post(sheetNotice, settles: AnnouncementBus.busySettle, on: sheetSurface)
         await Task.yield()
 
-        delivery.cancel()
-        await delivery.value
+        thread.cancel()
+        try await waitUntil { !thread.busy }
         #expect(posted.isEmpty)
 
         sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [sheetNotice])
+    }
+
+    @Test func chatThreadIgnoresReentrantSendWhileBusyWithoutClobberingActiveDelivery() async throws
+    {
+        var posted: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { posted.append($0) })
+        let surface = UUID()
+        let thread = ChatThread(machine: "mac", harness: .claudeCode)
+        let gated = GatedAsking()
+        var secondAsked = false
+        defer {
+            thread.cancel()
+            gated.stop()
+        }
+
+        bus.uncover(surface)
+        thread.outbox.typed = "first"
+        thread.send(announcements: bus, surface: surface) { _ in gated }
+        try await waitUntil { gated.isWaiting }
+
+        thread.send(announcements: bus, surface: surface) { _ in
+            secondAsked = true
+            return GatedAsking()
+        }
+        await Task.yield()
+        #expect(!secondAsked)
+        #expect(thread.busy)
+
+        thread.cancel(on: surface)
+        try await waitUntil { !thread.busy }
+        #expect(posted == [Spoken.cancelled])
     }
 
     @Test func closedAskSurfaceSuppressesCancelledAndPreservesUnderlyingPending() async {

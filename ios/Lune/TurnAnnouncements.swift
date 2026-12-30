@@ -98,6 +98,20 @@ struct TurnAnnouncementKey: Equatable {
     }
 }
 
+extension SettledSpoken {
+    static func waiting(for target: String) -> SettledSpoken {
+        precondition(!target.isEmpty, "waiting announcement target must not be empty")
+        return SettledSpoken(
+            Spoken("Waiting for \(target)", .low), settles: AnnouncementBus.busySettle)
+    }
+}
+
+extension AskView {
+    static func waitingAnnouncement(isWaiting: Bool) -> SettledSpoken? {
+        isWaiting ? .waiting(for: "Claude") : nil
+    }
+}
+
 extension AskTurn {
     func spoken(since before: TurnAnnouncementKey) -> [Spoken] {
         let sameTurn = before.turnID == id

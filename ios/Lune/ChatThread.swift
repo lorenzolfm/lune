@@ -4,6 +4,12 @@ import Observation
 
 @Observable
 final class ChatThread: Identifiable {
+    private enum ActiveDelivery {
+        case idle
+        case sending(task: Task<Void, Never>, surface: UUID)
+        case retrying(task: Task<Void, Never>)
+    }
+
     private static let turnsMax = 100
     private static let transcriptBytesMax = 2 * 1024 * 1024
 
@@ -14,8 +20,7 @@ final class ChatThread: Identifiable {
     private let chat: LunePhone.Chat
     private(set) var trimmed = false
     private(set) var turns: [AskTurn] = []
-    private(set) var busy = false
-    @ObservationIgnored private var delivery: Task<Void, Never>?
+    private var activeDelivery: ActiveDelivery = .idle
 
     init(machine: String, harness: Harness) {
         self.machine = machine
@@ -23,26 +28,60 @@ final class ChatThread: Identifiable {
         self.chat = LunePhone.Chat(harness: harness)
     }
 
+    var busy: Bool {
+        if case .idle = activeDelivery { false } else { true }
+    }
+
+    var waiting: Bool { busy && !outbox.locked }
+
+    var waitingAnnouncement: SettledSpoken? {
+        waiting ? .waiting(for: harness.title) : nil
+    }
+
     var canDiscard: Bool { !busy && outbox.typed.isEmpty }
     var unsent: Bool { turns.isEmpty && !busy }
     var empty: Bool { turns.isEmpty && canDiscard }
 
     func send(using luned: Luned, announcements: AnnouncementBus, surface: UUID) {
-        guard access(in: luned).canSend, outbox.ready else { return }
-        busy = true
-        delivery = Task {
-            await deliver(using: luned, announcements: announcements, surface: surface)
+        guard access(in: luned).canSend else { return }
+        send(announcements: announcements, surface: surface) { [self] words in
+            try luned.send(words, to: chat, on: machine)
         }
     }
 
-    func cancel() {
-        delivery?.cancel()
+    func send(
+        announcements: AnnouncementBus,
+        surface: UUID,
+        asking: @escaping (String) throws -> Asking
+    ) {
+        guard !busy, outbox.ready else { return }
+        activeDelivery = .sending(
+            task: Task {
+                await deliver(announcements: announcements, asking: asking)
+            },
+            surface: surface
+        )
+    }
+
+    func cancel(on surface: UUID? = nil) {
+        switch activeDelivery {
+        case .idle:
+            return
+        case .sending(let task, let current):
+            if let surface, surface != current {
+                activeDelivery = .sending(task: task, surface: surface)
+            }
+            task.cancel()
+        case .retrying(let task):
+            task.cancel()
+        }
     }
 
     func retry(_ turn: AskTurn, using luned: Luned) {
         guard access(in: luned).canSend, let index = turns.restart(turn) else { return }
-        busy = true
-        delivery = Task { await redeliver(words: turn.words, into: index, using: luned) }
+        activeDelivery = .retrying(
+            task: Task { await redeliver(words: turn.words, into: index, using: luned) }
+        )
     }
 
     private func access(in luned: Luned) -> ComposerAccess {
@@ -52,23 +91,12 @@ final class ChatThread: Identifiable {
         )
     }
 
-    private func deliver(using luned: Luned, announcements: AnnouncementBus, surface: UUID) async {
-        precondition(busy)
-        await deliver(announcements: announcements, surface: surface) { [self] words in
-            try luned.send(words, to: chat, on: machine)
-        }
-    }
-
-    func deliver(
+    private func deliver(
         announcements: AnnouncementBus,
-        surface: UUID,
         asking: (String) throws -> Asking
     ) async {
-        busy = true
-        defer {
-            delivery = nil
-            busy = false
-        }
+        precondition(busy, "deliver requires an active sending delivery")
+        defer { activeDelivery = .idle }
         var accepted: Asking?
         let outcome = await outbox.send { [self] words in
             let turn = try asking(words)
@@ -76,7 +104,13 @@ final class ChatThread: Identifiable {
             turns.append(AskTurn(words: words))
             accepted = turn
         }
-        if outcome == .cancelled { announcements.post(.cancelled, on: surface) }
+        if outcome == .cancelled {
+            if case .sending(_, let surface) = activeDelivery {
+                announcements.post(.cancelled, on: surface)
+            } else {
+                assertionFailure("chat delivery must be in sending state")
+            }
+        }
         guard let accepted else { return }
         outbox.movedOn()
         precondition(!turns.isEmpty)
@@ -84,11 +118,8 @@ final class ChatThread: Identifiable {
     }
 
     private func redeliver(words: String, into index: Int, using luned: Luned) async {
-        precondition(busy)
-        defer {
-            delivery = nil
-            busy = false
-        }
+        precondition(busy, "redeliver requires an active retrying delivery")
+        defer { activeDelivery = .idle }
         do {
             let turn = try luned.send(words, to: chat, on: machine)
             try await turn.arrivedUnlessCancelled()
