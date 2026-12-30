@@ -19,8 +19,10 @@ use crate::projects::{
     ViewId,
 };
 use crate::projects::{
-    CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
+    CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, PROJECTS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
+
+const _: () = assert!(WORKTREES_MAX <= u32::MAX as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -817,6 +819,12 @@ impl Project {
 }
 
 pub fn listed(kept: &[api::Project]) -> Result<Listed, String> {
+    if kept.len() > PROJECTS_MAX {
+        return Err(format!(
+            "they hold {} projects, over the {PROJECTS_MAX} kept",
+            kept.len()
+        ));
+    }
     let mut worktree_count: usize = 0;
     let mut view_count: usize = 0;
     for held in kept {
@@ -854,6 +862,10 @@ pub fn listed(kept: &[api::Project]) -> Result<Listed, String> {
         .map(project)
         .collect::<Result<Vec<Project>, String>>()?;
     let worktrees: Vec<&Worktree> = projects.iter().flat_map(Project::worktrees).collect();
+    assert!(
+        projects.len() <= PROJECTS_MAX,
+        "parsed projects stay within the kept bound"
+    );
     assert_eq!(
         worktrees.len(),
         worktree_count,
@@ -1030,7 +1042,12 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
             "terminal {id}: ship's log cannot also carry ask view metadata"
         ));
     }
-    Ok(Terminal {
+    if orchestrator.is_some() && terminal.ship_log == Some(true) {
+        return Err(format!(
+            "terminal {id}: orchestrator terminal cannot also be a ship's log"
+        ));
+    }
+    let parsed = Terminal {
         id,
         name: terminal.name.clone().and_then(Said::new),
         cwd,
@@ -1038,7 +1055,15 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
         orchestrator,
         ask,
         ship_log: terminal.ship_log,
-    })
+    };
+    if parsed.ask.is_some() {
+        assert!(parsed.orchestrator.is_none());
+        assert!(!parsed.ship_log());
+    }
+    if parsed.orchestrator.is_some() {
+        assert!(!parsed.ship_log());
+    }
+    Ok(parsed)
 }
 
 fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, String> {
@@ -1142,6 +1167,16 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
         .ok_or_else(|| format!("worktree {id} of project {of} has an empty name"))?;
     let named = name.as_str();
     let views = parse_views(worktree, named)?;
+    let ship_logs = views
+        .iter()
+        .filter_map(View::terminal)
+        .filter(|terminal| terminal.ship_log())
+        .count();
+    if ship_logs > 1 {
+        return Err(format!("worktree {named} holds more than one ship's log"));
+    }
+    assert!(views.len() <= LAYOUT_VIEWS_MAX);
+    assert!(ship_logs <= 1);
     let folder = Dir::parse(&worktree.folder);
     let folder = folder.map_err(|why| format!("worktree {named}'s folder: {why}"))?;
     let used = worktree.used_at.map(Used::of_api).transpose();
@@ -1233,6 +1268,8 @@ fn own_worktree(own: &api::Worktree, dir: &Dir, named: &str) -> Result<Worktree,
             parsed.name, parsed.folder
         ));
     }
+    assert_eq!(parsed.folder, *dir);
+    assert_eq!(parsed.tab, 0);
     Ok(parsed)
 }
 
@@ -1245,6 +1282,7 @@ fn project(project: &api::Project) -> Result<Project, String> {
         Some(api::project::Holds::Scratch(own)) => Holds::Scratch(own_worktree(own, &dir, named)?),
         Some(api::project::Holds::Visit(own)) => Holds::Visit(own_worktree(own, &dir, named)?),
         Some(api::project::Holds::Clone(clone)) => {
+            assert!(clone.worktrees.len() <= WORKTREES_MAX);
             let rows = clone
                 .worktrees
                 .iter()
@@ -1260,6 +1298,11 @@ fn project(project: &api::Project) -> Result<Project, String> {
                     ));
                 }
             }
+            assert_eq!(
+                open_folders.len(),
+                worktrees.len(),
+                "every open worktree in a clone has a distinct folder"
+            );
             let unopened = unopened(clone, &dir, &worktrees);
             let unopened = unopened.map_err(|why| format!("project {named}'s clone: {why}"))?;
             Holds::Clone {
@@ -2937,6 +2980,103 @@ mod tests {
         assert_eq!(
             err,
             "project bitwarden backup holds two worktrees at /w/main"
+        );
+    }
+
+    #[test]
+    fn listed_enforces_projects_max_bound() {
+        let empty_clone = |index: usize| api::Project {
+            id: u64::try_from(index + 1).unwrap(),
+            name: format!("p{index}"),
+            dir: format!("/w/p{index}"),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: Vec::new(),
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let at_limit: Vec<api::Project> = (0..PROJECTS_MAX).map(empty_clone).collect();
+        assert_eq!(listed(&at_limit).unwrap().len(), PROJECTS_MAX);
+
+        let over_limit: Vec<api::Project> = (0..=PROJECTS_MAX).map(empty_clone).collect();
+        let err = listed(&over_limit).unwrap_err();
+        assert!(
+            err.contains(&format!("over the {PROJECTS_MAX} kept")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ship_log_rejects_orchestrator_and_duplicate_ship_logs_and_preserves_tristate() {
+        let mut tristate = kept();
+        let first = &mut rows(&mut tristate)[0];
+        first.terminals[0].ship_log = Some(true);
+        first.terminals[1].ship_log = Some(false);
+        rows(&mut tristate)[1].terminals[0].ship_log = None;
+        let parsed = read(&tristate).unwrap();
+        let first_terms: Vec<&Terminal> = parsed.worktrees()[0].terminals().collect();
+        assert!(first_terms[0].ship_log());
+        assert_eq!(first_terms[0].ship_log_said(), Some(true));
+        assert!(!first_terms[1].ship_log());
+        assert_eq!(first_terms[1].ship_log_said(), Some(false));
+        let second_term = parsed.worktrees()[1].terminals().next().unwrap();
+        assert!(!second_term.ship_log());
+        assert_eq!(second_term.ship_log_said(), None);
+
+        let mut orch_log = kept();
+        let term = &mut rows(&mut orch_log)[0].terminals[0];
+        term.role = Some(api::TerminalRole::ProjectOrchestrator.into());
+        term.ship_log = Some(true);
+        let err = read(&orch_log).unwrap_err();
+        assert!(
+            err.contains("orchestrator terminal cannot also be a ship's log"),
+            "unexpected error: {err}"
+        );
+
+        let mut two_logs = kept();
+        let first = &mut rows(&mut two_logs)[0];
+        first.terminals[0].ship_log = Some(true);
+        first.terminals[1].ship_log = Some(true);
+        let err = read(&two_logs).unwrap_err();
+        assert!(
+            err.contains("holds more than one ship's log"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn worktree_rejects_flow_with_zero_or_mismatched_worktree_id() {
+        let flow = |worktree_id: u64| api::FlowSummary {
+            worktree: worktree_id,
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: api::Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "implement".to_owned(),
+            badge: "running".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            ..api::FlowSummary::default()
+        };
+
+        let mut valid = kept();
+        rows(&mut valid)[0].flow = Some(flow(11));
+        assert!(read(&valid).is_ok());
+
+        let mut zero_owner = kept();
+        rows(&mut zero_owner)[0].flow = Some(flow(0));
+        let err = read(&zero_owner).unwrap_err();
+        assert!(
+            err.contains("flow has no worktree"),
+            "unexpected error: {err}"
+        );
+
+        let mut wrong_owner = kept();
+        rows(&mut wrong_owner)[0].flow = Some(flow(12));
+        let err = read(&wrong_owner).unwrap_err();
+        assert!(
+            err.contains("flow belongs to worktree"),
+            "unexpected error: {err}"
         );
     }
 }

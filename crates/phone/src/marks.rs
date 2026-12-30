@@ -230,7 +230,7 @@ pub(crate) fn of_shell(told: &Told) -> Option<Stamp> {
         }
         Told::Doing(doing) => doing,
     };
-    match doing {
+    let result = match doing {
         Doing::Going { since, front, .. } => {
             let mark = match front {
                 Front::Working => Mark::Busy,
@@ -259,7 +259,13 @@ pub(crate) fn of_shell(told: &Told) -> Option<Stamp> {
             })
         }
         Doing::Stopped { .. } | Doing::Ready => None,
+    };
+    if let Some(stamp) = &result
+        && stamp.mark.is_news()
+    {
+        assert!(stamp.since.is_some(), "shell news carries when it ended");
     }
+    result
 }
 
 fn initial(word: &str) -> Option<String> {

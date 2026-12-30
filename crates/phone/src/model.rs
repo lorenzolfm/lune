@@ -1246,6 +1246,7 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator
         Ok(listed) => listed,
         Err(why) => return (Held::Unkept { why }, None),
     };
+    assert!(listed.len() <= lune_domain::projects::PROJECTS_MAX);
     let statuses = ParsedGitStatuses::of_api(seat.git_statuses);
     let checkouts: HashMap<&str, Checkout> = statuses
         .by_dir
@@ -1299,6 +1300,7 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator
             }
         }
     }
+    assert!(projects.len() <= listed.len());
     (Held::Kept { projects }, main_orchestrator)
 }
 
@@ -1318,6 +1320,7 @@ fn project_of(
     noting: &Noting,
     has_main: bool,
 ) -> BuiltProject {
+    assert!(!machine.is_empty(), "a machine has a name");
     let id = project.id().get();
     let tag = ProjectTag {
         id,
@@ -1329,27 +1332,38 @@ fn project_of(
     let mut take_pinned = |worktree: &mut Worktree| {
         let mut kept = Vec::with_capacity(worktree.views.len());
         for view in std::mem::take(&mut worktree.views) {
-            let pin = view
-                .orchestrator
-                .and_then(|orchestrator| match orchestrator.role {
-                    OrchestratorRole::Main if !has_main && main_orchestrator.is_none() => {
-                        Some(OrchestratorRole::Main)
-                    }
-                    OrchestratorRole::Project if project_orchestrator.is_none() => {
-                        Some(OrchestratorRole::Project)
-                    }
-                    OrchestratorRole::Main | OrchestratorRole::Project => None,
-                });
-            if let Some(role) = pin {
+            if let Some(orchestrator) = view.orchestrator {
                 let pinned = PinnedOrchestrator {
                     project: tag.clone(),
                     worktree: worktree.id,
                     worktree_name: worktree.name.clone(),
                     view,
                 };
-                match role {
-                    OrchestratorRole::Main => main_orchestrator = Some(pinned),
-                    OrchestratorRole::Project => project_orchestrator = Some(pinned),
+                match orchestrator.role {
+                    OrchestratorRole::Main => {
+                        assert!(
+                            !has_main,
+                            "rows::listed keeps at most one main orchestrator"
+                        );
+                        assert!(
+                            main_orchestrator.replace(pinned).is_none(),
+                            "rows::listed keeps at most one orchestrator per project"
+                        );
+                        assert!(
+                            project_orchestrator.is_none(),
+                            "rows::listed keeps at most one orchestrator per project"
+                        );
+                    }
+                    OrchestratorRole::Project => {
+                        assert!(
+                            project_orchestrator.replace(pinned).is_none(),
+                            "rows::listed keeps at most one orchestrator per project"
+                        );
+                        assert!(
+                            main_orchestrator.is_none(),
+                            "rows::listed keeps at most one orchestrator per project"
+                        );
+                    }
                 }
             } else {
                 kept.push(view);
@@ -1432,6 +1446,7 @@ fn worktree_of(
     conflicts: &HashSet<&str>,
     noting: &Noting,
 ) -> Worktree {
+    assert!(!machine.is_empty(), "a machine has a name");
     let folder = worktree.folder().as_str();
     let conflicting = conflicts.contains(folder);
     let seen = match worktree.seen() {
@@ -1522,7 +1537,7 @@ fn flow_of_row(row: &rows::FlowRow) -> Flow {
         .map(str::trim)
         .filter(|text| !text.is_empty() && start_detail.as_deref() != Some(*text))
         .map(str::to_owned);
-    Flow {
+    let flow = Flow {
         harness: row.harness.map(Into::into),
         harness_next: row.harness_next.map(|next| next.harness().into()),
         title: row.title.as_ref().map(ToString::to_string),
@@ -1547,7 +1562,16 @@ fn flow_of_row(row: &rows::FlowRow) -> Flow {
         up_next: row.up_next.map(NonZeroU32::get),
         start_after: row.start_after.as_ref().map(|after| after.target.clone()),
         land_after: row.land_after.as_ref().map(|after| after.target.clone()),
-    }
+    };
+    assert!(flow.controls.len() <= lune_domain::flows::FlowControl::ALL.len());
+    assert!(
+        flow.limit_resets_at.is_none()
+            || matches!(
+                flow.state,
+                FlowState::WaitingForGithub | FlowState::WaitingForAgentQuota
+            )
+    );
+    flow
 }
 
 pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, String> {
@@ -1562,6 +1586,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
 }
 
 fn view_of(machine: &str, view: &rows::Terminal, noting: &Noting) -> View {
+    assert!(!machine.is_empty(), "a machine has a name");
     let (found, topic, command, told) = match view.found() {
         rows::Found::Running {
             key,
@@ -1607,6 +1632,7 @@ fn view_of(machine: &str, view: &rows::Terminal, noting: &Noting) -> View {
             None,
         ),
     };
+    assert_eq!(matches!(found, Found::Key { .. }), view.key().is_some());
     let stamp = match &found {
         Found::Key { key } => noting.stamp(key, told),
         Found::Lost
@@ -1708,7 +1734,11 @@ impl<'a> Placements<'a> {
         let mut record = |view: &View, placement: Placement<'a>| {
             if let Some(key) = view.key() {
                 assert_eq!(key.machine_name(), machine);
-                by_spot.entry(key.spot()).or_insert(placement);
+                let previous = by_spot.insert(key.spot(), placement);
+                assert!(
+                    previous.is_none(),
+                    "every view on a machine holds a distinct terminal key"
+                );
             }
         };
         if let Some(main) = main_orchestrator {

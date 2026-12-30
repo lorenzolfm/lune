@@ -2974,7 +2974,7 @@ mod tests {
         let local_project = luned::api::Project {
             id: 2,
             name: "lune".to_owned(),
-            dir: "/w/lune".to_owned(),
+            dir: "/w/lune/main".to_owned(),
             holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
                 id: 20,
                 name: "main".to_owned(),

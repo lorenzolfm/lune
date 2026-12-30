@@ -18370,20 +18370,24 @@ mod tests {
                 let tab = api::ListedTab {
                     views: vec![terminal.id],
                 };
-                match worktrees.iter_mut().find(|it| it.id == id) {
-                    Some(worktree) => {
-                        worktree.terminals.push(terminal);
-                        worktree.tabs.push(tab);
-                    }
-                    None => worktrees.push(api::Worktree {
+                if let Some(worktree) = worktrees.iter_mut().find(|it| it.id == id) {
+                    worktree.terminals.push(terminal);
+                    worktree.tabs.push(tab);
+                } else {
+                    let folder = if worktrees.iter().any(|it| it.folder == view.cwd) {
+                        format!("{}/tab-{}", view.cwd, view.tab)
+                    } else {
+                        view.cwd.clone()
+                    };
+                    worktrees.push(api::Worktree {
                         id,
                         name: view.tab_name.clone(),
-                        folder: view.cwd.clone(),
+                        folder,
                         seen: Some(api::worktree::Seen::Unread(())),
                         terminals: vec![terminal],
                         tabs: vec![tab],
                         ..api::Worktree::default()
-                    }),
+                    });
                 }
             }
             api::Project {
