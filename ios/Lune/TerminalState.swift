@@ -20,6 +20,54 @@ struct TerminalLifecycle {
     }
 }
 
+enum TerminalRetryRun: Equatable {
+    case idle
+    case scheduled(attempt: Int, opens: UInt64, delay: Duration)
+}
+
+struct TerminalAutoRetry: Equatable {
+    static let defaultDelays: [Duration] = [
+        .milliseconds(500),
+        .seconds(1),
+        .seconds(2),
+    ]
+
+    let delays: [Duration]
+    private(set) var attempts: Int = 0
+
+    init(delays: [Duration] = TerminalAutoRetry.defaultDelays) {
+        precondition(!delays.isEmpty, "auto-retry delays must not be empty")
+        self.delays = delays
+    }
+
+    var maxAttempts: Int { delays.count }
+
+    var canRetry: Bool { attempts < delays.count }
+
+    func run(
+        seeing: Seeing,
+        isActive: Bool,
+        isSceneActive: Bool,
+        hasRoute: Bool,
+        opens: UInt64
+    ) -> TerminalRetryRun {
+        guard isActive, isSceneActive, hasRoute, seeing.isEnded, attempts < delays.count else {
+            return .idle
+        }
+        return .scheduled(attempt: attempts, opens: opens, delay: delays[attempts])
+    }
+
+    mutating func recordAttempt() -> Bool {
+        guard attempts < delays.count else { return false }
+        attempts += 1
+        return true
+    }
+
+    mutating func reset() {
+        attempts = 0
+    }
+}
+
 enum Seeing {
     case opening
     case shown(TerminalGridStore, through: TerminalView)
@@ -34,6 +82,10 @@ enum Seeing {
         case .ended(_, let last): last
         case .opening, .closed: nil
         }
+    }
+
+    var isEnded: Bool {
+        if case .ended = self { true } else { false }
     }
 
     var awaitsFrames: Bool {

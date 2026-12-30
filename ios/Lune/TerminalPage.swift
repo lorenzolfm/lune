@@ -39,6 +39,7 @@ struct TerminalContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
+    @State private var autoRetry = TerminalAutoRetry()
     @State private var typing = false
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
@@ -58,6 +59,15 @@ struct TerminalContent: View {
     private var sizeHolding: TerminalRun {
         lifecycle.sizeHolding(
             sizeMode: sizeMode, isShown: isShown, hasViewport: viewport != nil)
+    }
+
+    private var retryRun: TerminalRetryRun {
+        autoRetry.run(
+            seeing: seeing,
+            isActive: isActive,
+            isSceneActive: phase == .active,
+            hasRoute: luned.reachedRoute(to: terminal) != nil,
+            opens: opens)
     }
 
     private var font: TerminalFont {
@@ -100,7 +110,11 @@ struct TerminalContent: View {
                 }
             }
             .onChange(of: phase) { _, now in
-                if now != .active { forgetHiddenViewport() }
+                if now == .active {
+                    autoRetry.reset()
+                } else {
+                    forgetHiddenViewport()
+                }
             }
             .onDisappear { forgetHiddenViewport() }
             .onChange(of: viewport) { _, updated in
@@ -108,12 +122,16 @@ struct TerminalContent: View {
                 resizeHold(hold, to: updated)
             }
             .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
-                if route != nil, phase == .active, seeing.awaitsFrames {
-                    retry()
+                if route != nil {
+                    autoRetry.reset()
+                    if phase == .active, seeing.awaitsFrames {
+                        reopen()
+                    }
                 }
             }
             .task(id: lifecycle.viewing) { await show() }
             .task(id: sizeHolding) { await holdSize() }
+            .task(id: retryRun) { await retryEnded(retryRun) }
     }
 
     @ViewBuilder
@@ -179,9 +197,21 @@ struct TerminalContent: View {
 
 extension TerminalContent {
     private func retry() {
+        autoRetry.reset()
+        reopen()
+    }
+
+    private func reopen() {
         seeing = seeing.store.map(Seeing.reopening) ?? .opening
         sizeMode = sizeMode.retried
         opens += 1
+    }
+
+    private func retryEnded(_ scheduled: TerminalRetryRun) async {
+        guard case .scheduled(_, _, let delay) = scheduled else { return }
+        guard (try? await Task.sleep(for: delay)) != nil else { return }
+        guard !Task.isCancelled, retryRun == scheduled, autoRetry.recordAttempt() else { return }
+        reopen()
     }
 
     private func forgetHiddenViewport() {
@@ -312,6 +342,7 @@ extension TerminalContent {
     private func applyShown(_ grid: TerminalGrid, through view: TerminalView) {
         if let next = seeing.shown(grid, through: view) {
             seeing = next
+            autoRetry.reset()
         }
     }
 

@@ -58,8 +58,8 @@ struct Reach: Identifiable {
         switch wire {
         case .refused(let why, _, let since): .unreached(why: why, since: since)
         case .watching(_, .lost(_, let why, let since)): .unreached(why: why, since: since)
-        case .watching(_, .reaching): .reaching
-        case .watching(_, .told), .watching(_, .stale): .reached
+        case .watching(_, .reaching), .watching(_, .stale): .reaching
+        case .watching(_, .told): .reached
         }
     }
 

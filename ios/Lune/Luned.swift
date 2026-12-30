@@ -34,6 +34,7 @@ final class Luned: OvernightQueueFetching {
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
+    private var paused = false
     var push = LunedPushState()
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
@@ -105,10 +106,14 @@ final class Luned: OvernightQueueFetching {
 
     func watch() {
         guard !watching else { return }
+        let resuming = paused
         watching = true
+        paused = false
         watches += 1
         for index in wires.indices {
-            if case .refused = wires[index].wire {
+            if resuming {
+                restart(at: index)
+            } else if case .refused = wires[index].wire {
                 restart(at: index)
             } else {
                 start(wires[index])
@@ -218,6 +223,7 @@ final class Luned: OvernightQueueFetching {
 
     func unwatch() {
         watching = false
+        paused = true
         watches += 1
         push.clearAll()
         finishRefreshes()
