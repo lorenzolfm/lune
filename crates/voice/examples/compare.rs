@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -13,10 +14,19 @@ const FORMAT_IEEE_FLOAT: u16 = 3;
 
 struct Args {
     wav: PathBuf,
-    language: SpeechLanguage,
-    parakeet: Option<PathBuf>,
-    tinyasr_model: Option<PathBuf>,
-    tinyasr_vad: Option<PathBuf>,
+    target: Target,
+}
+
+enum Target {
+    Parakeet(SpeechFile),
+    TinyAsr {
+        files: TinyAsrFiles,
+        language: SpeechLanguage,
+    },
+    Both {
+        parakeet: SpeechFile,
+        tinyasr: TinyAsrFiles,
+    },
 }
 
 fn main() -> ExitCode {
@@ -30,79 +40,51 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let args = parse_args(env::args().skip(1))?;
-    let has_parakeet = args.parakeet.is_some();
-    let has_tinyasr = args.tinyasr_model.is_some() || args.tinyasr_vad.is_some();
-    if !has_parakeet && !has_tinyasr {
-        return Err(
-            "pass --parakeet <path>, --tinyasr-model <path> --tinyasr-vad <path>, or both"
-                .to_owned(),
-        );
-    }
-    let tinyasr = match (args.tinyasr_model, args.tinyasr_vad) {
-        (Some(model), Some(vad)) => Some(TinyAsrFiles::new(model, vad)?),
-        (None, None) => None,
-        _ => return Err("--tinyasr-model and --tinyasr-vad must be passed together".to_owned()),
-    };
-    if has_parakeet && args.language != SpeechLanguage::En {
-        return Err("parakeet only supports language \"en\"".to_owned());
-    }
-
-    if let (Some(parakeet), Some(_)) = (&args.parakeet, &tinyasr) {
-        let exe =
-            env::current_exe().map_err(|error| format!("cannot locate compare binary: {error}"))?;
-        run_child(
-            &exe,
-            &args.wav,
-            args.language,
-            &["--parakeet", &parakeet.to_string_lossy()],
-        )?;
-        println!();
-        let raw_args: Vec<String> = env::args().skip(1).collect();
-        let tinyasr_flags = tinyasr_flags_from(&raw_args)?;
-        run_child(&exe, &args.wav, args.language, &tinyasr_flags)?;
-        return Ok(());
-    }
-
-    let samples = read_wav_16k_mono(&args.wav)?;
-    if let Some(path) = args.parakeet {
-        let model = SpeechModel::Parakeet(SpeechFile::new(path)?);
-        benchmark("parakeet", args.language, &model, &samples)?;
-    } else if let Some(files) = tinyasr {
-        let model = SpeechModel::TinyAsr {
-            files,
-            language: args.language,
-        };
-        benchmark("tinyasr", args.language, &model, &samples)?;
-    }
-    Ok(())
-}
-
-fn tinyasr_flags_from(raw: &[String]) -> Result<Vec<&str>, String> {
-    let mut flags = Vec::new();
-    let mut index = 0;
-    while index < raw.len() {
-        match raw[index].as_str() {
-            "--tinyasr-model" | "--tinyasr-vad" => {
-                let value = raw
-                    .get(index + 1)
-                    .ok_or_else(|| format!("missing value for {}", raw[index]))?;
-                flags.push(raw[index].as_str());
-                flags.push(value.as_str());
-                index += 2;
-            }
-            _ => index += 1,
+    let args = parse_args(env::args_os().skip(1))?;
+    match args.target {
+        Target::Both { parakeet, tinyasr } => {
+            let exe = env::current_exe()
+                .map_err(|error| format!("cannot locate compare binary: {error}"))?;
+            run_child(
+                &exe,
+                &args.wav,
+                SpeechLanguage::En,
+                &[OsStr::new("--parakeet"), parakeet.as_path().as_os_str()],
+            )?;
+            println!();
+            run_child(
+                &exe,
+                &args.wav,
+                SpeechLanguage::En,
+                &[
+                    OsStr::new("--tinyasr-model"),
+                    tinyasr.asr().as_os_str(),
+                    OsStr::new("--tinyasr-vad"),
+                    tinyasr.vad().as_os_str(),
+                ],
+            )?;
+            Ok(())
+        }
+        Target::Parakeet(file) => {
+            let samples = read_wav_16k_mono(&args.wav)?;
+            let model = SpeechModel::Parakeet(file);
+            benchmark("parakeet", SpeechLanguage::En, &model, &samples)
+        }
+        Target::TinyAsr { files, language } => {
+            let samples = read_wav_16k_mono(&args.wav)?;
+            let model = SpeechModel::TinyAsr { files, language };
+            benchmark("tinyasr", language, &model, &samples)
         }
     }
-    Ok(flags)
 }
 
 fn run_child(
     exe: &Path,
     wav: &Path,
     language: SpeechLanguage,
-    extra: &[&str],
+    extra: &[&OsStr],
 ) -> Result<(), String> {
+    assert!(!extra.is_empty(), "child benchmark receives model flags");
     let status = Command::new(exe)
         .arg("--wav")
         .arg(wav)
@@ -123,6 +105,7 @@ fn benchmark(
     model: &SpeechModel,
     samples: &[f32],
 ) -> Result<(), String> {
+    assert!(!name.is_empty(), "benchmark engine name is non-empty");
     let load_start = Instant::now();
     let mut recognizer = Recognizer::load(model)?;
     let load_elapsed = load_start.elapsed();
@@ -147,38 +130,87 @@ fn benchmark(
     Ok(())
 }
 
-fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<Args, String> {
+fn set_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate argument {flag}"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_args(mut iter: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut wav = None;
-    let mut language = SpeechLanguage::En;
+    let mut language = None;
     let mut parakeet = None;
     let mut tinyasr_model = None;
     let mut tinyasr_vad = None;
 
-    while let Some(flag) = iter.next() {
-        let next_value = |flag: &str, iter: &mut dyn Iterator<Item = String>| {
+    while let Some(raw_flag) = iter.next() {
+        let Some(flag) = raw_flag.to_str() else {
+            return Err(format!("unknown argument {}", raw_flag.to_string_lossy()));
+        };
+        let next_value = |flag: &str, iter: &mut dyn Iterator<Item = OsString>| {
             iter.next()
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
-        match flag.as_str() {
-            "--wav" => wav = Some(PathBuf::from(next_value(&flag, &mut iter)?)),
-            "--lang" => language = parse_language(&next_value(&flag, &mut iter)?)?,
-            "--parakeet" => parakeet = Some(PathBuf::from(next_value(&flag, &mut iter)?)),
-            "--tinyasr-model" => {
-                tinyasr_model = Some(PathBuf::from(next_value(&flag, &mut iter)?));
+        match flag {
+            "--wav" => set_once(&mut wav, flag, PathBuf::from(next_value(flag, &mut iter)?))?,
+            "--lang" => {
+                let raw = next_value(flag, &mut iter)?;
+                let code = raw.to_str().ok_or_else(|| {
+                    "language must be \"en\", \"es\", \"it\" or \"pt\"".to_owned()
+                })?;
+                set_once(&mut language, flag, parse_language(code)?)?;
             }
-            "--tinyasr-vad" => tinyasr_vad = Some(PathBuf::from(next_value(&flag, &mut iter)?)),
+            "--parakeet" => {
+                set_once(
+                    &mut parakeet,
+                    flag,
+                    PathBuf::from(next_value(flag, &mut iter)?),
+                )?;
+            }
+            "--tinyasr-model" => {
+                set_once(
+                    &mut tinyasr_model,
+                    flag,
+                    PathBuf::from(next_value(flag, &mut iter)?),
+                )?;
+            }
+            "--tinyasr-vad" => {
+                set_once(
+                    &mut tinyasr_vad,
+                    flag,
+                    PathBuf::from(next_value(flag, &mut iter)?),
+                )?;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
 
     let wav = wav.ok_or_else(|| "missing required --wav <path>".to_owned())?;
-    Ok(Args {
-        wav,
-        language,
-        parakeet,
-        tinyasr_model,
-        tinyasr_vad,
-    })
+    let language = language.unwrap_or(SpeechLanguage::En);
+    let parakeet = parakeet.map(SpeechFile::new).transpose()?;
+    let tinyasr = match (tinyasr_model, tinyasr_vad) {
+        (Some(model), Some(vad)) => Some(TinyAsrFiles::new(model, vad)?),
+        (None, None) => None,
+        _ => return Err("--tinyasr-model and --tinyasr-vad must be passed together".to_owned()),
+    };
+    let target = match (parakeet, tinyasr) {
+        (None, None) => {
+            return Err(
+                "pass --parakeet <path>, --tinyasr-model <path> --tinyasr-vad <path>, or both"
+                    .to_owned(),
+            );
+        }
+        (Some(_), _) if language != SpeechLanguage::En => {
+            return Err("parakeet only supports language \"en\"".to_owned());
+        }
+        (Some(file), None) => Target::Parakeet(file),
+        (None, Some(files)) => Target::TinyAsr { files, language },
+        (Some(parakeet), Some(tinyasr)) => Target::Both { parakeet, tinyasr },
+    };
+
+    Ok(Args { wav, target })
 }
 
 fn parse_language(code: &str) -> Result<SpeechLanguage, String> {
@@ -201,7 +233,7 @@ fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
     let mut format: Option<(u16, u16, u32, u16)> = None;
     let mut data: Option<&[u8]> = None;
 
-    while offset + 8 <= bytes.len() {
+    while offset.saturating_add(8) <= bytes.len() {
         let id = &bytes[offset..offset + 4];
         let size = u32::from_le_bytes([
             bytes[offset + 4],
@@ -209,11 +241,14 @@ fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
             bytes[offset + 6],
             bytes[offset + 7],
         ]) as usize;
-        offset += 8;
-        if offset.saturating_add(size) > bytes.len() {
+        let data_start = offset + 8;
+        let Some(data_end) = data_start.checked_add(size) else {
+            return Err("WAV chunk exceeds file length".to_owned());
+        };
+        if data_end > bytes.len() {
             return Err("WAV chunk exceeds file length".to_owned());
         }
-        let chunk = &bytes[offset..offset + size];
+        let chunk = &bytes[data_start..data_end];
         if id == b"fmt " {
             if chunk.len() < 16 {
                 return Err("WAV fmt chunk is truncated".to_owned());
@@ -226,7 +261,9 @@ fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
         } else if id == b"data" {
             data = Some(chunk);
         }
-        offset += size + (size & 1);
+        let next_offset = data_end.saturating_add(size & 1);
+        assert!(next_offset > offset);
+        offset = next_offset;
     }
 
     let (audio_format, channels, sample_rate, bits_per_sample) =

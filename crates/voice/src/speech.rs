@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
@@ -46,6 +46,8 @@ const PARAKEET_THREADS: usize = 16;
 
 const TINYASR_THREADS: usize = 4;
 
+const TINYASR_DECODE_RTF: f32 = 0.1;
+
 const TINYASR_FRAME_SAMPLES: usize = 640;
 
 const TINYASR_FRAME_MS: usize = 40;
@@ -56,11 +58,16 @@ pub const TINYASR_VAD_UNZIPPED_MAX: usize = 2_204_103;
 
 const GUNZIP_CHUNK_BYTES: usize = 64 * 1024;
 
+const GUNZIP_INTERRUPTS_MAX: usize = 64;
+
 const _: () = assert!(PARAKEET_THREADS >= 1);
 const _: () = assert!(PARAKEET_THREADS <= i32::MAX as usize);
 const _: () = assert!(TINYASR_THREADS >= 1);
 const _: () = assert!(TINYASR_FRAME_SAMPLES == (mic::RATE as usize * TINYASR_FRAME_MS) / 1000);
+const _: () = assert!(TINYASR_MODEL_UNZIPPED_MAX > 0);
+const _: () = assert!(TINYASR_VAD_UNZIPPED_MAX > 0);
 const _: () = assert!(GUNZIP_CHUNK_BYTES > 0);
+const _: () = assert!(GUNZIP_INTERRUPTS_MAX > 0);
 
 const UNHEARD: &str = "the microphone heard nothing: is it muted?";
 
@@ -201,6 +208,11 @@ impl SpeechFile {
         }
         Ok(Self(path))
     }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        self.0.as_path()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +229,16 @@ impl TinyAsrFiles {
             return Err("speech model files must be distinct".to_owned());
         }
         Ok(Self { asr, vad })
+    }
+
+    #[must_use]
+    pub fn asr(&self) -> &Path {
+        self.asr.as_path()
+    }
+
+    #[must_use]
+    pub fn vad(&self) -> &Path {
+        self.vad.as_path()
     }
 }
 
@@ -242,16 +264,19 @@ impl Recognizer {
 
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
         let mut stream = self.engine.start()?;
-        let mut fed = 0;
+        let mut fed = 0usize;
         for chunk in samples.chunks(BATCH) {
             stream.feed(chunk)?;
-            fed += chunk.len();
+            fed = fed.saturating_add(chunk.len());
         }
+        assert_eq!(fed, samples.len());
         let minimum = stream.min_samples().saturating_sub(fed);
         if minimum > 0 {
             let pad = vec![0.0; minimum];
             stream.feed(&pad)?;
+            fed = fed.saturating_add(minimum);
         }
+        assert!(fed >= stream.min_samples());
         Ok(stream.finalize()?.trim().to_owned())
     }
 }
@@ -316,7 +341,9 @@ impl Engine {
                 let origin = Instant::now();
                 let options = tinyasr::Options {
                     clock: Some(Box::new(move || origin.elapsed().as_secs_f64())),
-                    ..tinyasr::Options::default()
+                    decode_rtf: TINYASR_DECODE_RTF,
+                    beam: tinyasr::DEFAULT_BEAM,
+                    low_cpu: false,
                 };
                 let session = tinyasr::Session::new(models, language.code(), options)
                     .map_err(|error| format!("the speech model does not start: {error}"))?;
@@ -341,12 +368,13 @@ enum EngineStream<'a> {
     TinyAsr {
         session: Box<tinyasr::Session<'a>>,
         transcript: TinyAsrTranscript,
-        samples_fed: usize,
+        samples_fed: u64,
     },
 }
 
 impl EngineStream<'_> {
     fn feed(&mut self, samples: &[f32]) -> Result<FeedUpdate, String> {
+        assert!(!samples.is_empty(), "speech stream is fed non-empty audio");
         match self {
             Self::Parakeet(stream) => {
                 let update = stream
@@ -365,9 +393,13 @@ impl EngineStream<'_> {
                 samples_fed,
             } => {
                 let events = session.push(samples);
-                *samples_fed = samples_fed.saturating_add(samples.len());
+                let added = u64::try_from(samples.len()).unwrap_or(u64::MAX);
+                *samples_fed = samples_fed.saturating_add(added);
                 let words = transcript.apply(events);
-                let decoded_ms = ((*samples_fed / TINYASR_FRAME_SAMPLES) * TINYASR_FRAME_MS) as i64;
+                let frames = *samples_fed / TINYASR_FRAME_SAMPLES as u64;
+                let decoded_ms = i64::try_from(frames.saturating_mul(TINYASR_FRAME_MS as u64))
+                    .unwrap_or(i64::MAX);
+                assert!(decoded_ms >= 0);
                 Ok(FeedUpdate { words, decoded_ms })
             }
         }
@@ -380,21 +412,29 @@ impl EngineStream<'_> {
         }
     }
 
-    fn finalize(&mut self) -> Result<String, String> {
+    fn finalize(self) -> Result<String, String> {
         match self {
-            Self::Parakeet(stream) => {
+            Self::Parakeet(mut stream) => {
                 stream
                     .finalize()
                     .map_err(|error| format!("the speech model failed: {error}"))?;
                 Ok(stream.text().full)
             }
             Self::TinyAsr {
-                session,
-                transcript,
+                mut session,
+                mut transcript,
                 ..
             } => {
                 let events = session.finish();
                 transcript.apply(events);
+                assert!(
+                    transcript.open.is_empty(),
+                    "tinyasr finish commits all open words"
+                );
+                assert!(
+                    transcript.tail.is_empty(),
+                    "tinyasr finish clears all streaming tail words"
+                );
                 Ok(transcript.text())
             }
         }
@@ -550,7 +590,7 @@ fn transcribe(
                 }
             }
             let Some(samples) = next(&turn.pause)? else {
-                return finish(&mut stream, turn, ends, said);
+                return finish(stream, turn, ends, said);
             };
             turn.push(&samples);
         }
@@ -563,7 +603,7 @@ fn transcribe(
 }
 
 fn finish(
-    stream: &mut EngineStream<'_>,
+    mut stream: EngineStream<'_>,
     mut turn: Turn<'_>,
     ends: Ends,
     said: &dyn Fn(Hearing),
@@ -573,7 +613,7 @@ fn finish(
         turn.batch.resize(minimum, 0.0);
     }
     if !turn.batch.is_empty() {
-        turn.feed(stream, said)?;
+        turn.feed(&mut stream, said)?;
     }
     assert!(turn.fed >= stream.min_samples());
     let text = stream.finalize()?.trim().to_owned();
@@ -604,8 +644,10 @@ fn load_parakeet(model: &SpeechFile) -> Result<ParakeetSession, String> {
 }
 
 fn load_tinyasr(files: &TinyAsrFiles) -> Result<tinyasr::Models, String> {
-    let asr = gunzip_bounded(files.asr.0.as_path(), TINYASR_MODEL_UNZIPPED_MAX)?;
-    let vad = gunzip_bounded(files.vad.0.as_path(), TINYASR_VAD_UNZIPPED_MAX)?;
+    let asr = gunzip_bounded(files.asr(), TINYASR_MODEL_UNZIPPED_MAX)?;
+    let vad = gunzip_bounded(files.vad(), TINYASR_VAD_UNZIPPED_MAX)?;
+    assert!(!asr.is_empty(), "gunzipped tinyasr model is non-empty");
+    assert!(!vad.is_empty(), "gunzipped tinyasr vad is non-empty");
     let mut models = tinyasr::Models::load(tinyasr::Files {
         asr: &asr,
         vad: &vad,
@@ -614,18 +656,41 @@ fn load_tinyasr(files: &TinyAsrFiles) -> Result<tinyasr::Models, String> {
     let threads = thread::available_parallelism()
         .map_or(1, usize::from)
         .min(TINYASR_THREADS);
+    assert!((1..=TINYASR_THREADS).contains(&threads));
     models.set_threads(threads);
     Ok(models)
 }
 
 fn gunzip_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    assert!(max_bytes > 0);
     let file = File::open(path).map_err(|error| {
         format!(
             "the speech model cannot be read in, {}: {error}",
             path.display()
         )
     })?;
-    gunzip_reader(BufReader::new(file), max_bytes).map_err(|error| {
+    let metadata = file.metadata().map_err(|error| {
+        format!(
+            "the speech model cannot be read in, {}: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "the speech model cannot be read in, {}: not a regular file",
+            path.display()
+        ));
+    }
+    let compressed_max = u64::try_from(max_bytes)
+        .expect("max_bytes fits in u64")
+        .saturating_add(GUNZIP_CHUNK_BYTES as u64);
+    if metadata.len() > compressed_max {
+        return Err(format!(
+            "the speech model cannot be read in, {}: compressed archive exceeds limit of {compressed_max} bytes",
+            path.display()
+        ));
+    }
+    gunzip_reader(BufReader::new(file.take(compressed_max)), max_bytes).map_err(|error| {
         format!(
             "the speech model cannot be read in, {}: {error}",
             path.display()
@@ -638,11 +703,25 @@ fn gunzip_reader(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String>
     let mut decoder = GzDecoder::new(reader);
     let mut out = Vec::new();
     let mut buf = vec![0u8; GUNZIP_CHUNK_BYTES].into_boxed_slice();
-    loop {
-        let read = decoder
-            .read(&mut buf)
-            .map_err(|error| format!("damaged gzip archive: {error}"))?;
+    let reads_max = max_bytes
+        .saturating_add(GUNZIP_INTERRUPTS_MAX)
+        .saturating_add(1);
+    let mut interrupts = 0usize;
+    let mut eof = false;
+    for _ in 0..reads_max {
+        let read = match decoder.read(&mut buf) {
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                interrupts += 1;
+                if interrupts > GUNZIP_INTERRUPTS_MAX {
+                    return Err("damaged gzip archive: interrupted too many times".to_owned());
+                }
+                continue;
+            }
+            Err(error) => return Err(format!("damaged gzip archive: {error}")),
+        };
         if read == 0 {
+            eof = true;
             break;
         }
         if out.len().saturating_add(read) > max_bytes {
@@ -652,9 +731,11 @@ fn gunzip_reader(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String>
         }
         out.extend_from_slice(&buf[..read]);
     }
+    assert!(eof, "bounded gunzip loop terminates at EOF or errors");
     if out.is_empty() {
         return Err("gzip archive is empty".to_owned());
     }
+    assert!(out.len() <= max_bytes);
     Ok(out)
 }
 
@@ -1083,16 +1164,103 @@ mod tests {
     }
 
     #[test]
+    fn gunzip_retries_interrupted_reads_within_bound() {
+        struct InterruptingReader<'a> {
+            bytes: &'a [u8],
+            position: usize,
+            interrupts_left: usize,
+        }
+
+        impl Read for InterruptingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.position >= 10 && self.interrupts_left > 0 {
+                    self.interrupts_left -= 1;
+                    return Err(std::io::Error::from(ErrorKind::Interrupted));
+                }
+                let remaining = &self.bytes[self.position..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let step = if self.position < 10 {
+                    (10 - self.position).min(buf.len())
+                } else {
+                    remaining.len().min(buf.len())
+                };
+                buf[..step].copy_from_slice(&remaining[..step]);
+                self.position += step;
+                Ok(step)
+            }
+        }
+
+        let payload = b"tinyasr interrupted recovery";
+        let compressed = gzip(payload);
+        let recovered = gunzip_reader(
+            InterruptingReader {
+                bytes: &compressed,
+                position: 0,
+                interrupts_left: 3,
+            },
+            payload.len(),
+        )
+        .expect("bounded interrupts recover");
+        assert_eq!(recovered, payload);
+
+        let too_many = gunzip_reader(
+            InterruptingReader {
+                bytes: &compressed,
+                position: 0,
+                interrupts_left: GUNZIP_INTERRUPTS_MAX + 1,
+            },
+            payload.len(),
+        )
+        .unwrap_err();
+        assert!(
+            too_many.contains("interrupted too many times"),
+            "{too_many}"
+        );
+    }
+
+    #[test]
     fn loading_damaged_or_oversized_tinyasr_files_returns_error_not_panic() {
-        let temp = std::env::temp_dir().join(format!("lune-tinyasr-bad-gz-{}", std::process::id()));
-        std::fs::create_dir_all(&temp).expect("temp dir");
-        let asr_path = temp.join("asr.tzf.gz");
-        let vad_path = temp.join("vad.onnx.gz");
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new() -> Self {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("lune-tinyasr-bad-gz-{}-{id}", std::process::id()));
+                std::fs::create_dir_all(&path).expect("temp dir");
+                Self(path)
+            }
+
+            fn path(&self) -> &Path {
+                self.0.as_path()
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = TempDir::new();
+        let asr_path = temp.path().join("asr.tzf.gz");
+        let vad_path = temp.path().join("vad.onnx.gz");
 
         std::fs::write(&asr_path, b"corrupt gzip bytes").expect("write corrupt asr");
         std::fs::write(&vad_path, gzip(b"small")).expect("write vad");
         let files = TinyAsrFiles::new(asr_path.clone(), vad_path.clone()).expect("distinct paths");
         let error = load_tinyasr(&files).err().expect("corrupt gzip fails");
+        assert!(error.contains("cannot be read in"), "{error}");
+
+        std::fs::write(&asr_path, gzip(b"not a tzf model")).expect("write corrupt tzf");
+        std::fs::write(&vad_path, gzip(b"not an onnx model")).expect("write corrupt onnx");
+        let error = load_tinyasr(&files).err().expect("corrupt tzf fails");
         assert!(error.contains("cannot be read in"), "{error}");
 
         let oversized_vad = vec![0u8; TINYASR_VAD_UNZIPPED_MAX + 1];
@@ -1101,7 +1269,20 @@ mod tests {
         let error = load_tinyasr(&files).err().expect("oversized vad fails");
         assert!(error.contains("exceeds limit"), "{error}");
 
-        let _ = std::fs::remove_dir_all(&temp);
+        let directory_error = gunzip_bounded(temp.path(), 1024).unwrap_err();
+        assert!(
+            directory_error.contains("not a regular file"),
+            "{directory_error}"
+        );
+
+        let oversized_compressed = temp.path().join("huge.gz");
+        std::fs::write(&oversized_compressed, vec![0u8; GUNZIP_CHUNK_BYTES + 17])
+            .expect("write oversized compressed");
+        let compressed_error = gunzip_bounded(&oversized_compressed, 16).unwrap_err();
+        assert!(
+            compressed_error.contains("compressed archive exceeds limit"),
+            "{compressed_error}"
+        );
     }
 
     #[test]

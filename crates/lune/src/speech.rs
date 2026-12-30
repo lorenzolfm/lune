@@ -50,6 +50,38 @@ const TINYASR_VAD: Pin = Pin {
 
 const TINYASR_PINS: [Pin; 2] = [TINYASR_MODEL, TINYASR_VAD];
 
+const fn pin_valid(pin: &Pin) -> bool {
+    !pin.file.is_empty() && pin.bytes > 0 && pin.sha256.len() == 64
+}
+
+const fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = assert!(pin_valid(&PARAKEET_PINS[0]));
+const _: () = assert!(pin_valid(&TINYASR_MODEL));
+const _: () = assert!(pin_valid(&TINYASR_VAD));
+const _: () = assert!(!bytes_equal(
+    TINYASR_MODEL.file.as_bytes(),
+    TINYASR_VAD.file.as_bytes()
+));
+const _: () = assert!(!bytes_equal(
+    TINYASR_MODEL.sha256.as_bytes(),
+    TINYASR_VAD.sha256.as_bytes()
+));
+const _: () = assert!(bytes(DictationModel::Parakeet) >= 1_000_000);
+const _: () = assert!(bytes(DictationModel::TinyAsr) >= 1_000_000);
+
 const fn pins(model: DictationModel) -> &'static [Pin] {
     match model {
         DictationModel::Parakeet => &PARAKEET_PINS,

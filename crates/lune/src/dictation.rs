@@ -114,11 +114,20 @@ pub struct Dictation {
 
 #[derive(Debug)]
 enum Stage {
-    Confirm(Voiced, DictationModel),
-    Fetching { got: u64, model: DictationModel },
+    Confirm {
+        voiced: Voiced,
+        model: DictationModel,
+    },
+    Fetching {
+        got: u64,
+        model: DictationModel,
+    },
     Fetched,
     Hearing(Hearing),
-    Naming { said: String, ending: Ending },
+    Naming {
+        said: String,
+        ending: Ending,
+    },
     Wrong(String),
 }
 
@@ -127,7 +136,7 @@ impl Stage {
         match self {
             Self::Fetching { .. } => Some(menu::OverlayDismiss::ExceptEsc),
             Self::Fetched | Self::Wrong(_) => Some(menu::OverlayDismiss::OtherKeys),
-            Self::Confirm(_, _) | Self::Hearing(_) | Self::Naming { .. } => None,
+            Self::Confirm { .. } | Self::Hearing(_) | Self::Naming { .. } => None,
         }
     }
 }
@@ -212,7 +221,7 @@ impl Dictation {
     pub fn confirm(voiced: Voiced, number: NonZeroU64, model: DictationModel) -> Self {
         Dictation {
             number,
-            stage: Stage::Confirm(voiced, model),
+            stage: Stage::Confirm { voiced, model },
         }
     }
 
@@ -253,7 +262,7 @@ impl Dictation {
                     Keyed::Nothing
                 };
             }
-            Stage::Confirm(voiced, _) => {
+            Stage::Confirm { voiced, .. } => {
                 return if !pressed {
                     Keyed::Nothing
                 } else if chord == (KeyCode::Enter, KeyModifiers::NONE) {
@@ -371,7 +380,7 @@ impl Dictation {
                 None
             }
             Stage::Naming { said, ending } => Some(Dictated::of(said.clone(), &skills, ending)),
-            Stage::Confirm(_, _) | Stage::Fetching { .. } | Stage::Fetched | Stage::Wrong(_) => {
+            Stage::Confirm { .. } | Stage::Fetching { .. } | Stage::Fetched | Stage::Wrong(_) => {
                 None
             }
         }
@@ -416,7 +425,7 @@ impl Dictation {
         };
         let dismiss = self.stage.dismiss();
         let ((mut lines, keys, right), spinner) = match &self.stage {
-            Stage::Confirm(_, model) => (confirm(inner, *model), None),
+            Stage::Confirm { model, .. } => (confirm(inner, *model), None),
             Stage::Fetching { got, model } => (
                 fetching(
                     *got,
@@ -618,7 +627,7 @@ fn fetching(
     let mut lines = menu::wrap(&said, inner, Style::new());
     lines.push(Line::default());
     lines.push(progress(got, total, inner));
-    let percent = got.saturating_mul(100) / total.max(1);
+    let percent = got.min(total).saturating_mul(100) / total.max(1);
     (
         lines,
         vec![(Hint::Esc, "Cancel"), (dismiss.hint(shortcuts), "Close")],

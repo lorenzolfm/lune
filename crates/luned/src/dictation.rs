@@ -80,6 +80,10 @@ pub enum Setting {
 
 impl Setting {
     fn invalid(why: &str) -> Self {
+        assert!(
+            !why.trim().is_empty(),
+            "an invalid dictation setting says why"
+        );
         let warning = format!("lune uses default dictation settings: {why}");
         let warning = Said::new(warning).expect("an invalid dictation setting says why");
         Self::Invalid { warning }

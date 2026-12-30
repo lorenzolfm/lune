@@ -13708,6 +13708,14 @@ impl App {
     }
 
     fn apply_dictation(&mut self, setting: &luned::dictation::Setting) {
+        assert!(
+            self.speech.is_none(),
+            "dictation config is applied before speech starts"
+        );
+        assert!(
+            self.fetching.is_none(),
+            "dictation config is applied before any speech model fetch starts"
+        );
         self.dictation = setting.config();
         if let Some(why) = setting.warning() {
             self.sidebar.notify(Level::Warn, why.to_owned());

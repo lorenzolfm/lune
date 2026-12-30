@@ -692,8 +692,10 @@
 
           tests = pkgs.linkFarm "lune-tests" testChecks;
 
-          clippyRun = "--all-targets --workspace --no-deps";
-          vendoredClippyRun = "${clippyRun} --exclude ${unvendored}";
+          workspaceRun = "--all-targets --workspace";
+          clippyRun = "${workspaceRun} --no-deps";
+          vendoredCheckRun = "${workspaceRun} --exclude ${unvendored}";
+          vendoredClippyRun = "${vendoredCheckRun} --no-deps";
 
           clippy = craneLib.cargoClippy (
             checksArgs
@@ -769,7 +771,7 @@
           clippyCrossDeps = craneCross.buildDepsOnly (
             clippyCrossArgs
             // {
-              buildPhaseCargoCommand = "cargoWithProfile check ${clippyCrossArgs.cargoExtraArgs} ${vendoredClippyRun}";
+              buildPhaseCargoCommand = "cargoWithProfile check ${clippyCrossArgs.cargoExtraArgs} ${vendoredCheckRun}";
               disallowedRequisites = [
                 toolchain
                 cross.toolchain
