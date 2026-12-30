@@ -30443,4 +30443,146 @@ mod tests {
             assert_paused(&timed_out, &effects, expected_reason);
         }
     }
+
+    #[test]
+    fn batch_external_merge_only_completes_riders_when_merged_head_matches_stack() {
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
+        };
+        let snap = |id, head, state, merge_state| PrSnapshot {
+            location: location(&format!("feature-{id}")),
+            url: pr_url(id),
+            ..pr(head, state, Mergeable::Mergeable, merge_state, 0, 0, 3)
+        };
+        let merge_alerted = |effects: &[FlowEffect]| -> Vec<WorktreeId> {
+            effects
+                .iter()
+                .map(|effect| match effect {
+                    FlowEffect::Alert {
+                        worktree,
+                        about: Alerted::Done(FlowDone::Merged),
+                        ..
+                    } => *worktree,
+                    other => panic!("expected only merge alerts, got {other:?}"),
+                })
+                .collect()
+        };
+        let waiting_batch = || {
+            let mut registry = FlowRegistry::default();
+            landing_in(&mut registry, 99, FlowMode::Unattended, 'f');
+            assert_eq!(
+                polled(
+                    &mut registry,
+                    99,
+                    snap(99, 'f', PrState::Open, MergeStateStatus::Behind),
+                    1050,
+                ),
+                rebases(99)
+            );
+            for (id, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
+                landing_in(&mut registry, id, FlowMode::Unattended, head);
+                assert_eq!(
+                    polled(
+                        &mut registry,
+                        id,
+                        snap(id, head, PrState::Open, MergeStateStatus::Behind),
+                        1100 + id,
+                    ),
+                    vec![]
+                );
+            }
+            registry.control(wt(99), FlowControl::Abort, 1200).unwrap();
+            let stack_effects = polled(
+                &mut registry,
+                1,
+                snap(1, 'a', PrState::Open, MergeStateStatus::Behind),
+                1210,
+            );
+            assert!(
+                matches!(
+                    stack_effects.as_slice(),
+                    [FlowEffect::StackBatch { worktree, riders, .. }]
+                        if *worktree == wt(1)
+                            && riders.len() == 2
+                            && riders[0].worktree == wt(2)
+                            && riders[1].worktree == wt(3)
+                ),
+                "{stack_effects:?}"
+            );
+            let stacked_effects = registry.handle(
+                wt(1),
+                FlowEvent::BatchStacked {
+                    outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
+                        stack_head: oid('e'),
+                        included: vec![stacked(2, pr_url(2)), stacked(3, pr_url(3))],
+                        excluded: Vec::new(),
+                    },
+                    now_secs: 1220,
+                },
+                1220,
+            );
+            assert_eq!(
+                stacked_effects,
+                vec![FlowEffect::PollPr { worktree: wt(1) }]
+            );
+            assert!(matches!(
+                registry.get(wt(1)).unwrap().phase(),
+                FlowPhase::Landing(LandState::WaitingBatchPr { expected_head, .. })
+                    if *expected_head == oid('e')
+            ));
+            for id in [2, 3] {
+                assert_eq!(
+                    registry.get(wt(id)).unwrap().phase().batch_leader(),
+                    Some(wt(1))
+                );
+            }
+            registry.validate().unwrap();
+            registry
+        };
+
+        let mut mismatched = waiting_batch();
+        let mismatched_effects = polled(
+            &mut mismatched,
+            1,
+            snap(1, 'a', PrState::Merged, MergeStateStatus::Clean),
+            1260,
+        );
+        assert_eq!(merge_alerted(&mismatched_effects), [wt(1)]);
+        let leader = mismatched.get(wt(1)).unwrap();
+        assert_eq!(leader.phase(), &FlowPhase::Done(FlowDone::Merged));
+        assert_eq!(leader.batch_pushed_head(), None);
+        assert_eq!(leader.merged_cleanup(), None);
+        for id in [2, 3] {
+            let rider = mismatched.get(wt(id)).unwrap();
+            assert!(matches!(
+                rider.phase(),
+                FlowPhase::Landing(LandState::WaitingPr {
+                    turn: WaitTurn::InLine(_),
+                    ..
+                })
+            ));
+            assert_eq!(rider.merged_cleanup(), None);
+        }
+        mismatched.validate().unwrap();
+
+        let mut matched = waiting_batch();
+        let matched_effects = polled(
+            &mut matched,
+            1,
+            snap(1, 'e', PrState::Merged, MergeStateStatus::Clean),
+            1260,
+        );
+        assert_eq!(merge_alerted(&matched_effects), [wt(1), wt(2), wt(3)]);
+        for id in [1, 2, 3] {
+            let run = matched.get(wt(id)).unwrap();
+            assert_eq!(run.phase(), &FlowPhase::Done(FlowDone::Merged));
+            assert_eq!(run.batch_pushed_head(), None);
+            assert_eq!(
+                run.merged_cleanup(),
+                Some(&MergedCleanup::Remove(checkout(id)))
+            );
+        }
+        matched.validate().unwrap();
+    }
 }
