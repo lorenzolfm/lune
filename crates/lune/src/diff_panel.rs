@@ -1555,6 +1555,10 @@ impl DiffPanel {
             MouseEventKind::ScrollUp => rows.move_by(patch, comments, -3, body),
             MouseEventKind::Down(MouseButton::Left) => {
                 assert!(at.y >= body.y, "body.contains guarantees y >= body.y");
+                assert!(
+                    at.y < body.bottom(),
+                    "body.contains guarantees y < body.bottom()"
+                );
                 let offset = usize::from(at.y - body.y);
                 rows.click_at(patch, comments, body, offset);
             }
@@ -4503,9 +4507,44 @@ index 3333333..5555555 100644
         let body = panel.content_body();
         assert!(!body.is_empty());
         let at = Position::new(body.x + 2, body.y);
-        let before = panel.cursor_location();
+        let initial = panel.cursor_location();
         assert!(!panel.is_folded("crates/alpha/src/first.rs"));
 
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+        ] {
+            let event = MouseEvent {
+                kind,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            panel.mouse(event, at);
+            assert_eq!(panel.cursor_location(), initial);
+            assert!(!panel.is_folded("crates/alpha/src/first.rs"));
+        }
+
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::None);
+        assert!(!panel.source_control().has_modal());
+        assert!(!panel.is_capturing_keys());
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            at,
+        );
+        let moved = panel.cursor_location();
+        assert_ne!(moved, initial);
+        assert!(panel.cursor() > 0);
+        assert!(panel.cursor() + 1 < panel.row_count());
+
+        assert_eq!(panel.key(&key(KeyCode::Char('c'))), DiffPanelAction::None);
+        assert!(panel.source_control().has_modal());
+        assert!(panel.is_capturing_keys());
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::ScrollDown,
@@ -4518,9 +4557,22 @@ index 3333333..5555555 100644
                 modifiers: KeyModifiers::NONE,
             };
             panel.mouse(event, at);
-            assert_eq!(panel.cursor_location(), before);
+            assert_eq!(panel.cursor_location(), moved);
             assert!(!panel.is_folded("crates/alpha/src/first.rs"));
         }
+
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::None);
+        assert!(!panel.source_control().has_modal());
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            at,
+        );
+        assert_eq!(panel.cursor_location(), initial);
     }
 
     #[test]
@@ -4541,13 +4593,15 @@ index 3333333..5555555 100644
         assert!(!drawer_area.is_empty());
         assert_eq!(panel.content_body(), body);
 
-        let initial = panel.cursor_location();
-        for outside in [
+        let outside_positions = [
             Position::new(area.x, body.y),
             Position::new(inner.x + 2, inner.y),
             Position::new(inner.x + 2, inner.bottom() - 1),
             Position::new(drawer_area.x + 2, drawer_area.y),
-        ] {
+        ];
+
+        let initial = panel.cursor_location();
+        for outside in outside_positions {
             let scroll = MouseEvent {
                 kind: MouseEventKind::ScrollDown,
                 column: outside.x,
@@ -4568,7 +4622,26 @@ index 3333333..5555555 100644
             },
             inside,
         );
-        assert_ne!(panel.cursor_location(), initial);
+        let moved = panel.cursor_location();
+        assert_ne!(moved, initial);
+
+        for outside in outside_positions {
+            for kind in [
+                MouseEventKind::ScrollUp,
+                MouseEventKind::Down(MouseButton::Left),
+            ] {
+                panel.mouse(
+                    MouseEvent {
+                        kind,
+                        column: outside.x,
+                        row: outside.y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    outside,
+                );
+                assert_eq!(panel.cursor_location(), moved);
+            }
+        }
 
         panel.mouse(
             MouseEvent {
@@ -4623,16 +4696,22 @@ index 3333333..5555555 100644
 
         panel.resize(Rect::new(0, 0, 72, 3));
         assert!(panel.content_body().is_empty());
-        panel.mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 2,
-                row: 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            Position::new(2, 1),
-        );
-        assert_eq!(panel.cursor_location(), after_scroll);
+        for kind in [
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollUp,
+            MouseEventKind::Down(MouseButton::Left),
+        ] {
+            panel.mouse(
+                MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                Position::new(2, 1),
+            );
+            assert_eq!(panel.cursor_location(), after_scroll);
+        }
     }
 
     #[test]
