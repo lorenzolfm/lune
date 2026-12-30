@@ -1,5 +1,7 @@
 use std::env;
+use std::sync::atomic::{AtomicU8, Ordering};
 
+use lune_diff::ribbon::{Rgb as RibbonRgb, RibbonPalette};
 use lune_protocol::moonlight::{self, ColorScheme, Contrast, Hue, Rgb, Theme};
 use luned::theme::Chosen;
 use ratatui::buffer::{Buffer, Cell};
@@ -453,10 +455,105 @@ pub enum Look {
     Colourless,
 }
 
+const RIBBON_FILL_ALPHA: u8 = 225;
+
+const LOOK_UNSET: u8 = 0;
+const LOOK_DARK: u8 = 1;
+const LOOK_LIGHT: u8 = 2;
+const LOOK_HIGH_CONTRAST_DARK: u8 = 3;
+const LOOK_HIGH_CONTRAST_LIGHT: u8 = 4;
+const LOOK_COLOURLESS: u8 = 5;
+
+const _: () = assert!(LOOK_UNSET == 0);
+const _: () = assert!(LOOK_COLOURLESS < 8);
+
+#[cfg(not(test))]
+static ACTIVE_LOOK: AtomicU8 = AtomicU8::new(LOOK_UNSET);
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_LOOK: AtomicU8 = const { AtomicU8::new(LOOK_UNSET) };
+}
+
+fn with_active_look<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        f(&ACTIVE_LOOK)
+    }
+    #[cfg(test)]
+    {
+        ACTIVE_LOOK.with(f)
+    }
+}
+
+const fn ribbon_rgb(Rgb { red, green, blue }: Rgb) -> RibbonRgb {
+    RibbonRgb::new(red, green, blue)
+}
+
+#[must_use]
+pub const fn ribbon_palette(look: Look) -> Option<RibbonPalette> {
+    match look {
+        Look::Moonlight(scheme, contrast) => {
+            let theme = Theme::of(scheme, contrast);
+            let tints = Tints::of(scheme, contrast);
+            Some(RibbonPalette {
+                red_fill: ribbon_rgb(tints.deleted_emphasis),
+                green_fill: ribbon_rgb(tints.added_emphasis),
+                red_edge: ribbon_rgb(theme.red),
+                green_edge: ribbon_rgb(theme.green),
+                fill_alpha: RIBBON_FILL_ALPHA,
+            })
+        }
+        Look::Colourless => None,
+    }
+}
+
+#[must_use]
+pub fn active_look() -> Look {
+    with_active_look(|slot| {
+        if let Some(look) = Look::from_tag(slot.load(Ordering::Relaxed)) {
+            return look;
+        }
+        let initial = Appearance::of_env(Chosen::Auto).look(None);
+        match slot.compare_exchange(
+            LOOK_UNSET,
+            initial.tag(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => initial,
+            Err(existing) => Look::from_tag(existing).unwrap_or(initial),
+        }
+    })
+}
+
 impl Look {
     pub const DARK: Look = Look::Moonlight(ColorScheme::Dark, Contrast::Standard);
 
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Look::Moonlight(ColorScheme::Dark, Contrast::Standard) => LOOK_DARK,
+            Look::Moonlight(ColorScheme::Light, Contrast::Standard) => LOOK_LIGHT,
+            Look::Moonlight(ColorScheme::Dark, Contrast::High) => LOOK_HIGH_CONTRAST_DARK,
+            Look::Moonlight(ColorScheme::Light, Contrast::High) => LOOK_HIGH_CONTRAST_LIGHT,
+            Look::Colourless => LOOK_COLOURLESS,
+        }
+    }
+
+    const fn from_tag(tag: u8) -> Option<Look> {
+        match tag {
+            LOOK_DARK => Some(Look::Moonlight(ColorScheme::Dark, Contrast::Standard)),
+            LOOK_LIGHT => Some(Look::Moonlight(ColorScheme::Light, Contrast::Standard)),
+            LOOK_HIGH_CONTRAST_DARK => Some(Look::Moonlight(ColorScheme::Dark, Contrast::High)),
+            LOOK_HIGH_CONTRAST_LIGHT => Some(Look::Moonlight(ColorScheme::Light, Contrast::High)),
+            LOOK_COLOURLESS => Some(Look::Colourless),
+            _ => None,
+        }
+    }
+
     pub fn recolour(self, buffer: &mut Buffer) {
+        with_active_look(|slot| slot.store(self.tag(), Ordering::Relaxed));
         match self {
             Look::DARK => {}
             Look::Moonlight(scheme, contrast) => {
@@ -1294,5 +1391,65 @@ mod tests {
             assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
             assert_buffer_contrast(&buffer, "muted moonlight ground cell");
         }
+    }
+
+    #[test]
+    fn ribbon_palette_uses_theme_and_tint_tokens_and_none_for_colourless() {
+        assert!(ribbon_palette(Look::Colourless).is_none());
+
+        let dark = ribbon_palette(Look::DARK).expect("dark look has ribbon palette");
+        assert_eq!(
+            Color::Rgb(dark.red_fill.r, dark.red_fill.g, dark.red_fill.b),
+            DELETED_EMPHASIS
+        );
+        assert_eq!(
+            Color::Rgb(dark.green_fill.r, dark.green_fill.g, dark.green_fill.b),
+            ADDED_EMPHASIS
+        );
+        assert_eq!(
+            Color::Rgb(dark.red_edge.r, dark.red_edge.g, dark.red_edge.b),
+            RED
+        );
+        assert_eq!(
+            Color::Rgb(dark.green_edge.r, dark.green_edge.g, dark.green_edge.b),
+            GREEN
+        );
+
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let look = Look::Moonlight(scheme, contrast);
+                let pal = ribbon_palette(look).expect("moonlight look has ribbon palette");
+                let theme = Theme::of(scheme, contrast);
+                let tints = Tints::of(scheme, contrast);
+                assert_eq!(pal.red_fill, ribbon_rgb(tints.deleted_emphasis));
+                assert_eq!(pal.green_fill, ribbon_rgb(tints.added_emphasis));
+                assert_eq!(pal.red_edge, ribbon_rgb(theme.red));
+                assert_eq!(pal.green_edge, ribbon_rgb(theme.green));
+
+                let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
+                buf[(0, 0)].set_style(Style::new().fg(DELETED_EMPHASIS));
+                buf[(1, 0)].set_style(Style::new().fg(ADDED_EMPHASIS));
+                look.recolour(&mut buf);
+                assert_eq!(
+                    buf[(0, 0)].fg,
+                    Color::Rgb(pal.red_fill.r, pal.red_fill.g, pal.red_fill.b)
+                );
+                assert_eq!(
+                    buf[(1, 0)].fg,
+                    Color::Rgb(pal.green_fill.r, pal.green_fill.g, pal.green_fill.b)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_look_tracks_latest_recolour() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 1, 1));
+        for look in LOOKS {
+            look.recolour(&mut buf);
+            assert_eq!(active_look(), look);
+        }
+        Look::DARK.recolour(&mut buf);
+        assert_eq!(active_look(), Look::DARK);
     }
 }

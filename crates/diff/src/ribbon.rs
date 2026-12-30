@@ -107,6 +107,20 @@ fn ribbon_color(kind: RibbonKind, ratio: f32, palette: RibbonPalette) -> Rgb {
     }
 }
 
+fn cell_ribbon_color(kind: RibbonKind, ratio: f32, palette: RibbonPalette) -> Rgb {
+    match kind {
+        RibbonKind::Modified => {
+            if ratio < 0.5 {
+                palette.red_fill
+            } else {
+                palette.green_fill
+            }
+        }
+        RibbonKind::Inserted => palette.green_fill,
+        RibbonKind::Deleted => palette.red_fill,
+    }
+}
+
 fn edge_color(kind: RibbonKind, ratio: f32, palette: RibbonPalette) -> Rgb {
     match kind {
         RibbonKind::Modified => palette.red_edge.lerp(palette.green_edge, ratio),
@@ -427,7 +441,7 @@ pub fn rasterize_cells(
                 let hit_top = sample.top_y >= lo && sample.top_y <= hi;
                 let hit_bottom = sample.bottom_y >= lo && sample.bottom_y <= hi;
                 if hit_top || hit_bottom {
-                    let color = ribbon_color(ribbon.kind, ratio, palette);
+                    let color = cell_ribbon_color(ribbon.kind, ratio, palette);
                     if hit_top {
                         top_color = Some(color);
                     }
@@ -596,5 +610,32 @@ mod tests {
             non_empty > 0,
             "expected non-empty cells across ribbon shapes"
         );
+    }
+
+    #[test]
+    fn cell_rasterizer_uses_discrete_palette_tokens_for_modified_ribbons() {
+        let ribbons = vec![Ribbon {
+            shape: RibbonShape::Modified {
+                left: RowSpan::from_range(0, 2).unwrap(),
+                right: RowSpan::from_range(0, 2).unwrap(),
+            },
+            file: 0,
+            hunk: 0,
+        }];
+        let pal = palette();
+        let grid = rasterize_cells(&ribbons, 0, 2, GUTTER_COLS, pal);
+        let half = usize::from(GUTTER_COLS) / 2;
+        for row in &grid {
+            for (col, cell) in row.iter().enumerate() {
+                assert_ne!(*cell, RibbonCell::EMPTY);
+                let expected = if col < half {
+                    pal.red_fill
+                } else {
+                    pal.green_fill
+                };
+                assert_eq!(cell.fg, Some(expected));
+                assert!(cell.bg.is_none() || cell.bg == Some(expected));
+            }
+        }
     }
 }
