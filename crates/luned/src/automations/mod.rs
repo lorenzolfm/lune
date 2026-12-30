@@ -1922,14 +1922,13 @@ mod tests {
 
     #[test]
     fn show_run_finds_in_flight_newest_older_beyond_200_and_missing_and_rejects_blank() {
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
+        let berlin = "CET-1CEST,M3.5.0,M10.5.0/3";
+        let tokyo = "JST-9";
         let (mut actor, _core_rx) = test_actor();
         let dir = tempfile::tempdir().unwrap();
         let created_at = utc_time(2026, 3, 10, 8, 0, 0);
-        let specs = [
-            ("job-ny", "America/New_York"),
-            ("job-berlin", "Europe/Berlin"),
-            ("job-tokyo", "Asia/Tokyo"),
-        ];
+        let specs = [("job-ny", ny), ("job-berlin", berlin), ("job-tokyo", tokyo)];
         let mut jobs = Vec::new();
         for (name, timezone) in specs {
             let created = actor
@@ -2014,24 +2013,21 @@ mod tests {
             found_in_flight.status,
             i32::from(api::AutomationRunStatus::Running)
         );
-        assert_eq!(
-            found_in_flight.timezone.as_deref(),
-            Some("America/New_York")
-        );
+        assert_eq!(found_in_flight.timezone.as_deref(), Some(ny));
 
         let found_newest = actor
             .show_run(&RunId::parse(&newest_id).unwrap())
             .run
             .unwrap();
         assert_eq!(found_newest.id, newest_id);
-        assert_eq!(found_newest.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(found_newest.timezone.as_deref(), Some(tokyo));
 
         let found_oldest = actor
             .show_run(&RunId::parse(&oldest_id).unwrap())
             .run
             .unwrap();
         assert_eq!(found_oldest.id, oldest_id);
-        assert_eq!(found_oldest.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(found_oldest.timezone.as_deref(), Some(ny));
         assert_eq!(found_oldest.summary.as_deref(), Some("summary 0-0"));
 
         let missing = actor.show_run(&RunId::parse("run-does-not-exist").unwrap());
