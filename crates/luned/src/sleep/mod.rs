@@ -125,11 +125,13 @@ pub struct SessionLookup {
     pub projects_modified_at: Option<SystemTime>,
 }
 
+#[derive(Clone)]
 struct MissedLookup {
     lookup: SessionLookup,
     missed_at: Instant,
 }
 
+#[derive(Clone)]
 struct Tracked {
     key: TerminalKey,
     agent_pid: AgentPid,
@@ -139,6 +141,73 @@ struct Tracked {
     eligible_since: Option<Instant>,
 }
 
+fn missed_lately_in(
+    missed_lookups: &BTreeMap<TerminalViewId, MissedLookup>,
+    terminal: TerminalViewId,
+    lookup: &SessionLookup,
+    now: Instant,
+) -> bool {
+    missed_lookups.get(&terminal).is_some_and(|missed| {
+        missed.lookup == *lookup
+            && now.saturating_duration_since(missed.missed_at) < NEGATIVE_SESSION_COOLDOWN
+    })
+}
+
+fn saw_working_in(
+    tracked: &BTreeMap<TerminalViewId, Tracked>,
+    terminal: TerminalViewId,
+    key: TerminalKey,
+    pid: AgentPid,
+) -> bool {
+    tracked
+        .get(&terminal)
+        .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saw_working)
+}
+
+fn has_saved_session_in(
+    tracked: &BTreeMap<TerminalViewId, Tracked>,
+    terminal: TerminalViewId,
+    key: TerminalKey,
+    pid: AgentPid,
+) -> bool {
+    tracked
+        .get(&terminal)
+        .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saved_session)
+}
+
+#[derive(Clone, Default)]
+pub struct IdleProbeSnapshot {
+    tracked: BTreeMap<TerminalViewId, Tracked>,
+    missed_lookups: BTreeMap<TerminalViewId, MissedLookup>,
+}
+
+impl IdleProbeSnapshot {
+    #[must_use]
+    pub fn missed_lately(
+        &self,
+        terminal: TerminalViewId,
+        lookup: &SessionLookup,
+        now: Instant,
+    ) -> bool {
+        missed_lately_in(&self.missed_lookups, terminal, lookup, now)
+    }
+
+    #[must_use]
+    pub fn saw_working(&self, terminal: TerminalViewId, key: TerminalKey, pid: AgentPid) -> bool {
+        saw_working_in(&self.tracked, terminal, key, pid)
+    }
+
+    #[must_use]
+    pub fn has_saved_session(
+        &self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        pid: AgentPid,
+    ) -> bool {
+        has_saved_session_in(&self.tracked, terminal, key, pid)
+    }
+}
+
 #[derive(Default)]
 pub struct IdleTracker {
     tracked: BTreeMap<TerminalViewId, Tracked>,
@@ -146,6 +215,16 @@ pub struct IdleTracker {
 }
 
 impl IdleTracker {
+    #[must_use]
+    pub fn probe_snapshot(&self) -> IdleProbeSnapshot {
+        assert!(self.tracked.len() <= VIEWS_MAX);
+        assert!(self.missed_lookups.len() <= VIEWS_MAX);
+        IdleProbeSnapshot {
+            tracked: self.tracked.clone(),
+            missed_lookups: self.missed_lookups.clone(),
+        }
+    }
+
     pub fn remove(&mut self, terminal: TerminalViewId) {
         self.tracked.remove(&terminal);
         self.missed_lookups.remove(&terminal);
@@ -164,10 +243,7 @@ impl IdleTracker {
         lookup: &SessionLookup,
         now: Instant,
     ) -> bool {
-        self.missed_lookups.get(&terminal).is_some_and(|missed| {
-            missed.lookup == *lookup
-                && now.saturating_duration_since(missed.missed_at) < NEGATIVE_SESSION_COOLDOWN
-        })
+        missed_lately_in(&self.missed_lookups, terminal, lookup, now)
     }
 
     pub fn missed(&mut self, terminal: TerminalViewId, lookup: SessionLookup, now: Instant) {
@@ -183,9 +259,7 @@ impl IdleTracker {
 
     #[must_use]
     pub fn saw_working(&self, terminal: TerminalViewId, key: TerminalKey, pid: AgentPid) -> bool {
-        self.tracked
-            .get(&terminal)
-            .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saw_working)
+        saw_working_in(&self.tracked, terminal, key, pid)
     }
 
     #[must_use]
@@ -195,9 +269,7 @@ impl IdleTracker {
         key: TerminalKey,
         pid: AgentPid,
     ) -> bool {
-        self.tracked
-            .get(&terminal)
-            .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saved_session)
+        has_saved_session_in(&self.tracked, terminal, key, pid)
     }
 
     pub fn check<'a>(
@@ -206,13 +278,38 @@ impl IdleTracker {
         observations: &'a [Observation],
         now: Instant,
     ) -> Vec<&'a Observation> {
+        let empty = BTreeMap::new();
+        self.check_probed(config, observations, &empty, now)
+    }
+
+    pub fn check_probed<'a>(
+        &mut self,
+        config: &SleepConfig,
+        observations: &'a [Observation],
+        unprobed: &BTreeMap<TerminalViewId, TerminalKey>,
+        now: Instant,
+    ) -> Vec<&'a Observation> {
         assert!(observations.len() <= VIEWS_MAX);
+        assert!(unprobed.len() <= VIEWS_MAX);
         let seen: BTreeSet<TerminalViewId> = observations
             .iter()
             .map(|observation| observation.terminal)
             .collect();
         assert_eq!(seen.len(), observations.len());
-        self.retain(|terminal| seen.contains(&terminal));
+        assert!(seen.len() + unprobed.len() <= VIEWS_MAX);
+        self.tracked.retain(|terminal, entry| {
+            if seen.contains(terminal) {
+                return true;
+            }
+            if unprobed.get(terminal) == Some(&entry.key) {
+                entry.eligible_since = None;
+                return true;
+            }
+            false
+        });
+        self.missed_lookups.retain(|terminal, missed| {
+            seen.contains(terminal) || unprobed.get(terminal) == Some(&missed.lookup.key)
+        });
 
         let enabled_after = config.enabled_after();
         let mut due = Vec::new();
@@ -648,5 +745,71 @@ mod tests {
 
         let _ = tracker.check(&cfg, &[], t0);
         assert!(!tracker.missed_lately(tid, &lookup, t0));
+    }
+
+    #[test]
+    fn check_probed_preserves_history_and_resets_eligibility_for_unprobed_terminals() {
+        let cfg = SleepConfig::Enabled {
+            after: SleepAfter::from_secs(60).unwrap(),
+        };
+        let t1 = terminal_id(1);
+        let t2 = terminal_id(2);
+        let t0 = Instant::now();
+        let mut tracker = IdleTracker::default();
+
+        let working1 = Observation {
+            status: Some(ActiveStatus::Working),
+            has_saved_session: false,
+            ..obs(t1, Harness::ClaudeCode)
+        };
+        let idle1 = Observation {
+            status: Some(ActiveStatus::Idle),
+            has_saved_session: false,
+            ..working1.clone()
+        };
+        let done2 = obs(t2, Harness::Codex);
+
+        assert!(
+            tracker
+                .check(&cfg, &[working1.clone(), done2.clone()], t0)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    &[idle1.clone(), done2.clone()],
+                    t0 + Duration::from_secs(10)
+                )
+                .is_empty()
+        );
+        assert!(tracker.saw_working(t1, idle1.key, idle1.agent_pid));
+
+        let unprobed = BTreeMap::from([(t1, idle1.key)]);
+        assert!(
+            tracker
+                .check_probed(&cfg, &[], &unprobed, t0 + Duration::from_secs(50))
+                .is_empty()
+        );
+        assert!(tracker.saw_working(t1, idle1.key, idle1.agent_pid));
+        assert!(!tracker.has_saved_session(t2, done2.key, done2.agent_pid));
+
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    std::slice::from_ref(&idle1),
+                    t0 + Duration::from_secs(80)
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            due_terminals(tracker.check(
+                &cfg,
+                std::slice::from_ref(&idle1),
+                t0 + Duration::from_secs(140)
+            )),
+            vec![t1]
+        );
     }
 }

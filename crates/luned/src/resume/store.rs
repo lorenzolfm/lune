@@ -454,6 +454,87 @@ impl ResumeStore {
         self.persist(next).map_err(PrivateFileError::into_string)
     }
 
+    pub fn apply_batch(&mut self, changes: BTreeMap<ViewId, BatchChange>) -> Result<(), String> {
+        assert!(changes.len() <= VIEWS_MAX);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let next = match &mut self.state {
+            StoreState::Unkept(why) => return Err(why.clone()),
+            #[cfg(test)]
+            StoreState::Memory(records) => {
+                assert!(records.len() <= VIEWS_MAX);
+                let mut upserts = Vec::new();
+                for (terminal, change) in changes {
+                    match change {
+                        BatchChange::Remove => {
+                            records.remove(&terminal);
+                        }
+                        BatchChange::Upsert {
+                            source,
+                            record,
+                            was_working,
+                        } => upserts.push((terminal, source, record, was_working)),
+                    }
+                }
+                for (terminal, source, record, was_working) in upserts {
+                    if is_same_pending(
+                        records.get(&terminal),
+                        source,
+                        record.as_record(),
+                        was_working,
+                    ) {
+                        continue;
+                    }
+                    insert_bounded(records, terminal, source, record, was_working);
+                }
+                assert!(records.len() <= VIEWS_MAX);
+                return Ok(());
+            }
+            StoreState::Kept { records, .. } => {
+                assert!(records.len() <= VIEWS_MAX);
+                let mut next: Option<BTreeMap<ViewId, StoredResume>> = None;
+                let mut upserts = Vec::new();
+                for (terminal, change) in changes {
+                    match change {
+                        BatchChange::Remove => {
+                            let current = next.as_ref().unwrap_or(records);
+                            if !current.contains_key(&terminal) {
+                                continue;
+                            }
+                            let target = next.get_or_insert_with(|| records.clone());
+                            let removed = target.remove(&terminal);
+                            assert!(removed.is_some());
+                        }
+                        BatchChange::Upsert {
+                            source,
+                            record,
+                            was_working,
+                        } => upserts.push((terminal, source, record, was_working)),
+                    }
+                }
+                for (terminal, source, record, was_working) in upserts {
+                    let current = next.as_ref().unwrap_or(records);
+                    if is_same_pending(
+                        current.get(&terminal),
+                        source,
+                        record.as_record(),
+                        was_working,
+                    ) {
+                        continue;
+                    }
+                    let target = next.get_or_insert_with(|| records.clone());
+                    insert_bounded(target, terminal, source, record, was_working);
+                }
+                let Some(next) = next else {
+                    return Ok(());
+                };
+                next
+            }
+        };
+        self.persist(next).map_err(PrivateFileError::into_string)
+    }
+
     pub fn retain_views(&mut self, live: &BTreeSet<ViewId>) -> Result<usize, String> {
         let (next, removed) = match &mut self.state {
             StoreState::Unkept(why) => return Err(why.clone()),
@@ -476,6 +557,15 @@ impl ResumeStore {
         self.persist(next).map_err(PrivateFileError::into_string)?;
         Ok(removed)
     }
+}
+
+pub enum BatchChange {
+    Upsert {
+        source: RecordSource,
+        record: OwnedResumeRecord,
+        was_working: bool,
+    },
+    Remove,
 }
 
 fn is_same_pending(
@@ -961,5 +1051,134 @@ mod tests {
         let (loaded, warning) = ResumeStore::open_at(file);
         assert!(loaded.all().unwrap().is_empty());
         assert!(warning.unwrap().contains("discarded 3"));
+    }
+
+    #[test]
+    fn apply_batch_persists_mixed_upserts_and_removals_and_skips_noop_batches() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("resume").join("records.json");
+        let (mut store, warning) = ResumeStore::open_at(file.clone());
+        assert_eq!(warning, None);
+
+        let initial: BTreeMap<ViewId, BatchChange> = (1..=32)
+            .map(|raw_id| {
+                (
+                    terminal_id(raw_id),
+                    BatchChange::Upsert {
+                        source: RecordSource::Osc7577,
+                        record: owned_record_at("claude", 1_800_000_000 + raw_id),
+                        was_working: raw_id % 2 == 0,
+                    },
+                )
+            })
+            .collect();
+        store.apply_batch(initial).unwrap();
+        assert_eq!(store.all().unwrap().len(), 32);
+
+        let mixed = BTreeMap::from([
+            (
+                terminal_id(1),
+                BatchChange::Upsert {
+                    source: RecordSource::Osc7577,
+                    record: owned_record_at("codex", 1_800_000_500),
+                    was_working: true,
+                },
+            ),
+            (terminal_id(2), BatchChange::Remove),
+            (terminal_id(999), BatchChange::Remove),
+            (
+                terminal_id(33),
+                BatchChange::Upsert {
+                    source: RecordSource::Synthesized,
+                    record: owned_record_at("claude", 1_800_000_501),
+                    was_working: false,
+                },
+            ),
+        ]);
+        store.apply_batch(mixed).unwrap();
+        assert_eq!(store.all().unwrap().len(), 32);
+        assert_eq!(
+            store
+                .get(terminal_id(1))
+                .unwrap()
+                .record
+                .as_record()
+                .argv()
+                .program(),
+            "codex"
+        );
+        assert!(store.get(terminal_id(1)).unwrap().was_working);
+        assert!(store.get(terminal_id(2)).is_none());
+        assert_eq!(
+            store.get(terminal_id(33)).unwrap().source,
+            RecordSource::Synthesized
+        );
+
+        let external = br#"{"version":1,"records":{}}"#;
+        fs::write(&file, external).unwrap();
+        let noop = BTreeMap::from([
+            (
+                terminal_id(1),
+                BatchChange::Upsert {
+                    source: RecordSource::Osc7577,
+                    record: owned_record_at("codex", 1_800_000_500),
+                    was_working: true,
+                },
+            ),
+            (terminal_id(2), BatchChange::Remove),
+        ]);
+        store.apply_batch(noop).unwrap();
+        assert_eq!(store.unkept(), None);
+
+        let err = store
+            .apply_batch(BTreeMap::from([(
+                terminal_id(34),
+                BatchChange::Upsert {
+                    source: RecordSource::Osc7577,
+                    record: owned_record_at("nvim", 1_800_000_600),
+                    was_working: false,
+                },
+            )]))
+            .unwrap_err();
+        assert!(err.contains("changed"));
+        assert!(store.unkept().is_some());
+        assert_eq!(fs::read(&file).unwrap(), external);
+    }
+
+    #[test]
+    fn apply_batch_applies_removals_before_upserts_at_capacity() {
+        let mut store = ResumeStore::in_memory();
+        let cap = u64::try_from(VIEWS_MAX).unwrap();
+        let initial: BTreeMap<ViewId, BatchChange> = (2..=(cap + 1))
+            .map(|raw_id| {
+                (
+                    terminal_id(raw_id),
+                    BatchChange::Upsert {
+                        source: RecordSource::Osc7577,
+                        record: owned_record_at("claude", 1_800_000_000 + raw_id),
+                        was_working: false,
+                    },
+                )
+            })
+            .collect();
+        store.apply_batch(initial).unwrap();
+        assert_eq!(store.all().unwrap().len(), VIEWS_MAX);
+
+        let batch = BTreeMap::from([
+            (
+                terminal_id(1),
+                BatchChange::Upsert {
+                    source: RecordSource::Osc7577,
+                    record: owned_record_at("codex", 1_800_010_000),
+                    was_working: true,
+                },
+            ),
+            (terminal_id(cap + 1), BatchChange::Remove),
+        ]);
+        store.apply_batch(batch).unwrap();
+        assert_eq!(store.all().unwrap().len(), VIEWS_MAX);
+        assert!(store.get(terminal_id(1)).is_some());
+        assert!(store.get(terminal_id(2)).is_some());
+        assert!(store.get(terminal_id(cap + 1)).is_none());
     }
 }
