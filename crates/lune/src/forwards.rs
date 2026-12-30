@@ -19,6 +19,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cadence::Cadence;
 use crate::fuzzy::SingleLine;
@@ -839,7 +841,7 @@ impl ForwardsModal {
                     let highlight = Rect::new(box_rect.x + 1, row_y, box_rect.width - 2, 1);
                     buffer.set_style(highlight, Style::new().bg(menu::BOX_HIGHLIGHT));
                 }
-                let line = render_row(row, state, row_bg);
+                let line = render_row(row, state, row_bg, inner_width_usize);
                 buffer.set_line(inner_x, row_y, &line, inner_width);
             }
             if let Some(why) = scan_error {
@@ -853,24 +855,31 @@ impl ForwardsModal {
             }
         }
 
+        let active_selected = matches!(rows.get(self.cursor), Some(Row::Active { .. }));
         let mut hints: Vec<(Hint, &str)> = vec![
             (Hint::Enter, "open"),
             (Hint::Ctrl('f'), "toggle"),
             (Hint::Ctrl('y'), "yank"),
-            (Hint::Ctrl('d'), "stop"),
-            (Hint::Ctrl('r'), "refresh"),
         ];
+        if active_selected {
+            hints.push((Hint::Ctrl('d'), "stop"));
+        }
+        hints.push((Hint::Ctrl('r'), "refresh"));
         if self.remotes.len() > 1 {
             hints.push((Hint::Tab, "machine"));
         }
         hints.push((Hint::Esc, "dismiss"));
+        let footer_x = box_rect.x + 1;
+        let footer_area_width = box_rect.width.saturating_sub(2);
+        let footer_area_width_usize = usize::from(footer_area_width);
+        let hints = fit_footer_hints(footer_area_width_usize, hints);
         let footer = moonlight::line_on(
-            menu::keys_line(inner_width_usize, &hints),
+            menu::keys_line(footer_area_width_usize, &hints),
             moonlight::LIFTED,
         );
-        let footer_width = u16::try_from(footer.width().min(inner_width_usize))
-            .expect("footer width <= inner_width <= WIDTH_MAX");
-        buffer.set_line(inner_x, footer_y, &footer, footer_width);
+        let footer_width = u16::try_from(footer.width().min(footer_area_width_usize))
+            .expect("footer width <= footer_area_width <= WIDTH_MAX");
+        buffer.set_line(footer_x, footer_y, &footer, footer_width);
         let input_area = Rect::new(inner_x, input_y, inner_width, 1);
         let input_col = 2u16.saturating_add(viewport_cursor_col);
         let cursor = crate::cursor::CursorPlacement::text_input(
@@ -919,15 +928,16 @@ fn render_row(
     row: &Row,
     state: moonlight::SelectionState,
     row_bg: ratatui::style::Color,
+    inner_width: usize,
 ) -> Line<'static> {
     let base = moonlight::on(moonlight::TEXT, row_bg);
     let mute = moonlight::on(moonlight::MUTE, row_bg);
     let accent = moonlight::on(ACCENT, row_bg).add_modifier(Modifier::BOLD);
-    let line = match row {
-        Row::Manual { label, .. } => Line::from(vec![
+    let spans = match row {
+        Row::Manual { label, .. } => vec![
             Span::styled("+ ", accent),
             Span::styled(label.clone(), base),
-        ]),
+        ],
         Row::Active { forward, detail } => {
             let local = format!(
                 "{}:{}",
@@ -971,7 +981,7 @@ fn render_row(
             if !detail.is_empty() {
                 spans.push(Span::styled(format!("  {detail}"), mute));
             }
-            Line::from(spans)
+            spans
         }
         Row::Listening { port, detail } => {
             let mut spans = vec![
@@ -981,10 +991,98 @@ fn render_row(
             if !detail.is_empty() {
                 spans.push(Span::styled(format!("  {detail}"), mute));
             }
-            Line::from(spans)
+            spans
         }
     };
-    moonlight::selection_line(line, state, row_bg)
+    let line = moonlight::selection_line(Line::from(spans), state, row_bg);
+    truncate_spans(line.spans, inner_width)
+}
+
+fn truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> Line<'static> {
+    let total: usize = spans.iter().map(Span::width).sum();
+    if total <= max_width {
+        return Line::from(spans);
+    }
+    if max_width == 0 {
+        return Line::default();
+    }
+    let mut budget = max_width - 1;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let width = span.width();
+        if width <= budget {
+            out.push(span);
+            budget -= width;
+        } else {
+            let style = span.style;
+            let mut text = String::new();
+            for grapheme in span.content.graphemes(true) {
+                let grapheme_width = grapheme.width();
+                if grapheme_width > budget {
+                    break;
+                }
+                text.push_str(grapheme);
+                budget -= grapheme_width;
+            }
+            text.push('…');
+            out.push(Span::styled(text, style));
+            break;
+        }
+    }
+    Line::from(out)
+}
+
+fn hint_label_width(hint: Hint) -> usize {
+    match hint {
+        Hint::Esc | Hint::Tab | Hint::Delete => 5,
+        Hint::Backspace | Hint::Moves => 4,
+        Hint::Enter | Hint::Space => 7,
+        Hint::Pages => 6,
+        Hint::Char(c) => 2 + c.width().unwrap_or(0),
+        Hint::Ctrl(c) => 7 + c.width().unwrap_or(0),
+        Hint::Alt(c) => 6 + c.width().unwrap_or(0),
+        Hint::AnyKey => 9,
+        Hint::AnyOtherKey => 15,
+    }
+}
+
+fn shortest_labeled_width(hints: &[(Hint, &str)]) -> usize {
+    if hints.is_empty() {
+        return 0;
+    }
+    let items: usize = hints
+        .iter()
+        .map(|(hint, label)| hint_label_width(*hint) + 1 + label.width())
+        .sum();
+    items + hints.len() - 1
+}
+
+fn hint_drop_rank(hint: Hint) -> u8 {
+    match hint {
+        Hint::Ctrl('r') => 6,
+        Hint::Tab => 4,
+        Hint::Ctrl('f') => 3,
+        Hint::Ctrl('d') => 2,
+        Hint::Enter => 1,
+        Hint::Esc => 0,
+        _ => 5,
+    }
+}
+
+fn fit_footer_hints(width: usize, mut hints: Vec<(Hint, &str)>) -> Vec<(Hint, &str)> {
+    let room = width.saturating_sub(1);
+    while hints.len() > 1 && shortest_labeled_width(&hints) > room {
+        let Some(drop_at) = hints
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, (hint, _))| (hint_drop_rank(*hint), *index))
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        hints.remove(drop_at);
+    }
+    hints
 }
 
 fn port_detail(port: &ListeningPort) -> String {
@@ -1762,9 +1860,12 @@ mod tests {
         let wide_lines = buffer_lines(&wide_buffer, wide);
         let footer = wide_lines
             .iter()
-            .find(|line| line.contains("stop") || line.contains("dismiss"))
+            .find(|line| line.contains("dismiss"))
             .expect("footer line should render");
-        assert!(footer.contains("stop"), "footer missing 'stop': {footer}");
+        assert!(
+            !footer.contains("stop"),
+            "empty modal must omit 'stop' label: {footer}"
+        );
         assert!(
             footer.contains("dismiss"),
             "footer missing 'dismiss': {footer}"
@@ -1772,6 +1873,44 @@ mod tests {
         assert!(
             !footer.contains("close"),
             "footer must not contain ambiguous 'close' label: {footer}"
+        );
+
+        let (mut active_modal, _) = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![ForwardEntry {
+                id: ForwardId::new(1).unwrap(),
+                destination: destination("vps"),
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(3000).unwrap(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                process_name: None,
+                terminal: None,
+                health: ForwardHealth::Healthy,
+            }],
+        )
+        .unwrap();
+        let mut active_buffer = Buffer::empty(wide);
+        active_modal.draw(&mut active_buffer, wide, SystemTime::UNIX_EPOCH);
+        let active_lines = buffer_lines(&active_buffer, wide);
+        let active_footer = active_lines
+            .iter()
+            .find(|line| line.contains("dismiss"))
+            .expect("active footer line should render");
+        assert!(
+            active_footer.contains("stop"),
+            "active footer missing 'stop': {active_footer}"
+        );
+        assert!(
+            active_footer.contains("dismiss"),
+            "active footer missing 'dismiss': {active_footer}"
+        );
+        assert!(
+            !active_footer.contains("close"),
+            "active footer must not contain ambiguous 'close' label: {active_footer}"
         );
     }
 
@@ -1949,5 +2088,192 @@ mod tests {
         let cursor_home = cursor_home.expect("expected text input cursor at home");
         assert_eq!(cursor_home.role, crate::cursor::CursorRole::TextInput);
         assert_eq!(cursor_home.position.x, area.x + 1 + 2 + 2);
+    }
+
+    #[test]
+    fn forwards_footer_guards_stop_aligns_with_prompt_and_fits_across_widths() {
+        let (mut listening_modal, token) =
+            ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
+        listening_modal.heard_ports(
+            &destination("vps"),
+            token,
+            Ok(vec![ListeningPort {
+                port: Port::new(3000).unwrap(),
+                bind_address: BindAddress::localhost(),
+                pid: AgentPid::new(42).unwrap(),
+                process_name: SafeLabel::clean("node"),
+                terminal: terminal_key(1),
+                project_name: None,
+                worktree_name: None,
+                terminal_name: None,
+            }]),
+        );
+
+        for width in [80u16, 120, 200] {
+            let area = Rect::new(0, 0, width, HEIGHT_MAX);
+            let mut buffer = Buffer::empty(area);
+            listening_modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let lines = buffer_lines(&buffer, area);
+            let prompt_line = lines
+                .iter()
+                .find(|line| line.contains("> "))
+                .expect("prompt line should render");
+            let footer_line = lines
+                .iter()
+                .find(|line| line.contains("<ENTER>"))
+                .expect("footer line should render");
+            assert_eq!(
+                prompt_line.find('>'),
+                footer_line.find("<ENTER>"),
+                "footer must align with prompt at {width} cols:\n{prompt_line}\n{footer_line}"
+            );
+            assert!(
+                !footer_line.contains(">/<"),
+                "listening footer collapsed to bare keycaps at {width} cols: {footer_line}"
+            );
+            assert!(
+                !footer_line.contains("<Ctrl d>") && !footer_line.contains("stop"),
+                "listening row must omit stop hint at {width} cols: {footer_line}"
+            );
+            assert!(
+                footer_line.contains("<ESC>") && footer_line.contains("dismiss"),
+                "listening footer clipped ESC at {width} cols: {footer_line}"
+            );
+        }
+
+        let area_80 = Rect::new(0, 0, 80, HEIGHT_MAX);
+        let mut buf_80 = Buffer::empty(area_80);
+        listening_modal.draw(&mut buf_80, area_80, SystemTime::UNIX_EPOCH);
+        let lines_80 = buffer_lines(&buf_80, area_80);
+        let footer_80 = lines_80
+            .iter()
+            .find(|line| line.contains("<ENTER>"))
+            .expect("80-col footer should render");
+        assert!(
+            footer_80.contains(
+                "<ENTER> open <Ctrl f> toggle <Ctrl y> yank <Ctrl r> refresh <ESC> dismiss"
+            ),
+            "unexpected 80-col listening footer: {footer_80}"
+        );
+
+        let (mut active_multi, _) = ForwardsModal::open(
+            vec![destination("vps"), destination("mac")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![ForwardEntry {
+                id: ForwardId::new(1).unwrap(),
+                destination: destination("vps"),
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(3000).unwrap(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                process_name: SafeLabel::clean("node"),
+                terminal: None,
+                health: ForwardHealth::Healthy,
+            }],
+        )
+        .unwrap();
+
+        for width in [80u16, 120, 200] {
+            let area = Rect::new(0, 0, width, HEIGHT_MAX);
+            let mut buffer = Buffer::empty(area);
+            active_multi.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            let lines = buffer_lines(&buffer, area);
+            let footer_line = lines
+                .iter()
+                .find(|line| line.contains("<ENTER>"))
+                .expect("active footer should render");
+            assert!(
+                !footer_line.contains(">/<"),
+                "active footer collapsed to bare keycaps at {width} cols: {footer_line}"
+            );
+            assert!(
+                footer_line.contains("<Ctrl d> stop"),
+                "active row must show stop hint at {width} cols: {footer_line}"
+            );
+            assert!(
+                footer_line.contains("<ESC> dismiss"),
+                "active footer clipped ESC at {width} cols: {footer_line}"
+            );
+            if width >= 120 {
+                assert!(
+                    footer_line.contains(
+                        "<ENTER> open <Ctrl f> toggle <Ctrl y> yank <Ctrl d> stop <Ctrl r> refresh <TAB> machine <ESC> dismiss"
+                    ),
+                    "expected all 7 labeled hints at {width} cols: {footer_line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forwards_render_row_truncates_overflowing_details_and_status_with_ellipsis() {
+        let long_detail =
+            "node /srv/demo-app/packages/web/server.mjs --port 3000 --host 0.0.0.0 --watch";
+        let listening_row = Row::Listening {
+            port: ListeningPort {
+                port: Port::new(3000).unwrap(),
+                bind_address: BindAddress::localhost(),
+                pid: AgentPid::new(42).unwrap(),
+                process_name: None,
+                terminal: terminal_key(1),
+                project_name: None,
+                worktree_name: None,
+                terminal_name: None,
+            },
+            detail: long_detail.to_owned(),
+        };
+        let rendered_listening = render_row(
+            &listening_row,
+            moonlight::SelectionState::None,
+            moonlight::LIFTED,
+            74,
+        );
+        assert!(rendered_listening.width() <= 74);
+        let listening_text: String = rendered_listening
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            listening_text.ends_with('…'),
+            "expected overflowing listening row to end with ellipsis: {listening_text:?}"
+        );
+
+        let active_row = Row::Active {
+            forward: ForwardEntry {
+                id: ForwardId::new(2).unwrap(),
+                destination: destination("vps"),
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(3000).unwrap(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                process_name: None,
+                terminal: None,
+                health: ForwardHealth::Error(ForwardReason::clean(
+                    "connection refused while tunneling upstream socket",
+                )),
+            },
+            detail: long_detail.to_owned(),
+        };
+        for max_width in [36usize, 74] {
+            let rendered_active = render_row(
+                &active_row,
+                moonlight::SelectionState::Focused,
+                menu::BOX_HIGHLIGHT,
+                max_width,
+            );
+            assert!(rendered_active.width() <= max_width);
+            let active_text: String = rendered_active
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(
+                active_text.ends_with('…'),
+                "expected overflowing active row at width {max_width} to end with ellipsis: {active_text:?}"
+            );
+        }
     }
 }
