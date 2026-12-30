@@ -1,6 +1,9 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
+use std::time::SystemTime;
+
+use prost_types::Timestamp;
 
 use crate::v1::{self, watch_local_response, watch_response};
 
@@ -168,17 +171,23 @@ impl WatchedAfter {
 pub struct VersionedLocalHost {
     version: LocalVersion,
     host: Box<v1::remote::Host>,
+    server_now: Option<Timestamp>,
 }
 
 impl VersionedLocalHost {
     pub fn of_api(local: v1::LocalHost) -> Result<Self, &'static str> {
-        let v1::LocalHost { version, host } = local;
+        let v1::LocalHost {
+            version,
+            host,
+            server_now,
+        } = local;
         let raw = version.ok_or("an answer with no version")?;
         let version = LocalVersion::of_api(raw).map_err(|_| "an answer with pid 0")?;
         let host = host.ok_or("an answer with no host")?;
         Ok(Self {
             version,
             host: Box::new(host),
+            server_now,
         })
     }
 
@@ -193,8 +202,18 @@ impl VersionedLocalHost {
     }
 
     #[must_use]
+    pub const fn server_now(&self) -> Option<Timestamp> {
+        self.server_now
+    }
+
+    #[must_use]
     pub fn into_parts(self) -> (LocalVersion, v1::remote::Host) {
         (self.version, *self.host)
+    }
+
+    #[must_use]
+    pub fn into_parts_stamped(self) -> (LocalVersion, v1::remote::Host, Option<Timestamp>) {
+        (self.version, *self.host, self.server_now)
     }
 }
 
@@ -211,6 +230,12 @@ impl v1::WatchResponse {
         v1::WatchResponse {
             answer: Some(watch_response::Answer::Host(Box::new(host))),
         }
+    }
+
+    #[must_use]
+    pub fn host_at(version: HostVersion, mut host: v1::Host, server_now: SystemTime) -> Self {
+        host.server_now = Some(Timestamp::from(server_now));
+        Self::host(version, host)
     }
 
     #[must_use]
@@ -255,6 +280,19 @@ impl v1::WatchLocalResponse {
         let local = v1::LocalHost {
             version: Some(version.to_api()),
             host: Some(host),
+            server_now: None,
+        };
+        v1::WatchLocalResponse {
+            answer: Some(watch_local_response::Answer::Host(Box::new(local))),
+        }
+    }
+
+    #[must_use]
+    pub fn host_at(version: LocalVersion, host: v1::remote::Host, server_now: SystemTime) -> Self {
+        let local = v1::LocalHost {
+            version: Some(version.to_api()),
+            host: Some(host),
+            server_now: Some(Timestamp::from(server_now)),
         };
         v1::WatchLocalResponse {
             answer: Some(watch_local_response::Answer::Host(Box::new(local))),
@@ -435,6 +473,7 @@ mod tests {
                 v1::LocalHost {
                     version: Some(first.to_api()),
                     host: None,
+                    server_now: None,
                 },
             ))),
         };

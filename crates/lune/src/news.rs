@@ -297,8 +297,8 @@ impl News {
         let _ = self.ledgers.unread_set(key, Some(now));
     }
 
-    pub fn read(&mut self, key: Key, finished: Option<SystemTime>, now: SystemTime) {
-        let _ = self.saw(key, finished, now);
+    pub fn read(&mut self, key: Key, finished: Option<SystemTime>, _now: SystemTime) {
+        let _ = self.saw(key, finished);
         if self.is_unread(key) {
             let _ = self.ledgers.unread_set(key, None);
         }
@@ -347,7 +347,7 @@ impl News {
         {
             lost |= self.ledgers.stayed_set(key.session, Some(now));
         }
-        let mut dwell = self.saw(key, finished, now);
+        let mut dwell = self.saw(key, finished);
         dwell.lost |= lost;
         if self
             .ledgers
@@ -360,13 +360,11 @@ impl News {
         dwell
     }
 
-    fn saw(&mut self, key: Key, finished: Option<SystemTime>, now: SystemTime) -> Dwell {
+    fn saw(&mut self, key: Key, finished: Option<SystemTime>) -> Dwell {
         if !self.is_new(key, finished) {
             return Dwell::default();
         }
-        let lost = self
-            .ledgers
-            .seen_set(key, finished.map(|finished| finished.max(now)));
+        let lost = self.ledgers.seen_set(key, finished);
         Dwell { rows: true, lost }
     }
 
@@ -747,6 +745,34 @@ mod tests {
         let mut news = News::default();
         news.read(view(1), finished(view(1)), at(200));
         assert_eq!(news.last_seen(session(10)), None);
+    }
+
+    #[test]
+    fn remote_completions_remain_detectable_and_clearable_under_leading_and_lagging_clock_skew() {
+        let mut news = News::default();
+        let local_now = at(10_000);
+
+        let lagging_first = local_now - Duration::from_mins(5);
+        assert!(news.is_new(view(1), Some(lagging_first)));
+        news.read(view(1), Some(lagging_first), local_now);
+        assert!(!news.is_new(view(1), Some(lagging_first)));
+
+        let lagging_second = lagging_first + Duration::from_secs(10);
+        assert!(news.is_new(view(1), Some(lagging_second)));
+        news.read(
+            view(1),
+            Some(lagging_second),
+            local_now + Duration::from_secs(10),
+        );
+        assert!(!news.is_new(view(1), Some(lagging_second)));
+
+        let leading_first = local_now + Duration::from_mins(5);
+        assert!(news.is_new(view(2), Some(leading_first)));
+        news.read(view(2), Some(leading_first), local_now);
+        assert!(!news.is_new(view(2), Some(leading_first)));
+
+        let leading_second = leading_first + Duration::from_secs(10);
+        assert!(news.is_new(view(2), Some(leading_second)));
     }
 
     #[test]

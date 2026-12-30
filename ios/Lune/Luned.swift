@@ -243,9 +243,47 @@ final class Luned: OvernightQueueFetching {
     }
 
     func saw(_ terminal: TerminalKey) {
-        visits = visits.noted(terminal: terminal, at: .now)
+        let at = endedAt(terminal) ?? .now
+        visits = visits.noted(terminal: terminal, at: at)
         visitsPersistence.schedule(visits)
         regather()
+    }
+
+    private func endedAt(_ terminal: TerminalKey) -> Date? {
+        guard let indexed else { return nil }
+        if let agent = indexed.agent(at: terminal), agent.mark.isNews, let since = agent.since {
+            return since
+        }
+        let target = terminal.terminalID
+        for machine in indexed.model.machines where machine.name == target.machine {
+            if let orch = machine.mainOrchestrator,
+                orch.view.key?.terminalID == target,
+                let stamp = orch.view.stamp,
+                stamp.mark.isNews,
+                let since = stamp.since
+            {
+                return since
+            }
+            guard case .kept(let projects) = machine.held else { continue }
+            for project in projects {
+                if let orch = project.orchestrator,
+                    orch.view.key?.terminalID == target,
+                    let stamp = orch.view.stamp,
+                    stamp.mark.isNews,
+                    let since = stamp.since
+                {
+                    return since
+                }
+                for worktree in project.holds.worktrees {
+                    for view in worktree.views where view.key?.terminalID == target {
+                        if let stamp = view.stamp, stamp.mark.isNews, let since = stamp.since {
+                            return since
+                        }
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     func waitForGather() async {

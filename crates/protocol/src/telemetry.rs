@@ -329,6 +329,17 @@ impl AgentUsage {
         !self.windows.is_empty()
     }
 
+    pub fn rebase(&mut self, offset: crate::clock::ClockOffset) {
+        if offset.is_zero() {
+            return;
+        }
+        for window in &mut self.windows {
+            if let Some(at) = window.resets_at.as_mut() {
+                *at = offset.rebase_system_time(*at);
+            }
+        }
+    }
+
     pub fn running(&self, wall: SystemTime) -> impl Iterator<Item = &UsageWindow> {
         self.windows
             .iter()

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use lune_domain::rows::Told;
 use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::clock::ClockOffset;
 use lune_protocol::made::Made;
 use lune_protocol::shell::{Doing, Ending, Front};
 
@@ -194,7 +195,7 @@ impl Visits {
 
 pub(crate) type Spot = (NonZeroU32, Made);
 
-pub(crate) fn of_agent(agent: &api::Agent) -> Stamp {
+pub(crate) fn of_agent(agent: &api::Agent, offset: ClockOffset) -> Stamp {
     let status = AgentStatus::of_api(agent);
     let standing = match &status {
         AgentStatus::Blocked { .. } => Mark::Waiting,
@@ -209,7 +210,8 @@ pub(crate) fn of_agent(agent: &api::Agent) -> Stamp {
     };
     let since = agent
         .status_since
-        .and_then(|since| SystemTime::try_from(since).ok());
+        .and_then(|since| SystemTime::try_from(since).ok())
+        .map(|since| offset.rebase_system_time(since));
     let ended = since.is_some() && (status.is_finished_turn() || standing == Mark::Error);
     let mark = match standing {
         Mark::Error if ended => Mark::Failed,
@@ -219,7 +221,7 @@ pub(crate) fn of_agent(agent: &api::Agent) -> Stamp {
     Stamp { mark, since }
 }
 
-pub(crate) fn of_shell(told: &Told) -> Option<Stamp> {
+pub(crate) fn of_shell(told: &Told, offset: ClockOffset) -> Option<Stamp> {
     let doing = match told {
         Told::Unhooked => return None,
         Told::Unread => {
@@ -239,7 +241,7 @@ pub(crate) fn of_shell(told: &Told) -> Option<Stamp> {
             };
             Some(Stamp {
                 mark,
-                since: Some(*since),
+                since: Some(offset.rebase_system_time(*since)),
             })
         }
         Doing::Ended {
@@ -255,7 +257,7 @@ pub(crate) fn of_shell(told: &Told) -> Option<Stamp> {
             };
             Some(Stamp {
                 mark,
-                since: Some(*at),
+                since: Some(offset.rebase_system_time(*at)),
             })
         }
         Doing::Stopped { .. } | Doing::Ready => None,
@@ -444,5 +446,84 @@ mod tests {
         let kept = Visits::kept(many).listed();
         assert_eq!(kept.len(), VISITS_MAX);
         assert_eq!(kept.last(), Some(&visit("nixos", "1", 1)));
+    }
+
+    #[test]
+    fn visiting_clears_unread_under_leading_and_lagging_remote_clock_skew() {
+        use lune_protocol::clock::ClockSkew;
+        use prost_types::Timestamp;
+
+        let phone_now = at(10_000);
+        let key = TerminalKey::of(
+            "nixos",
+            &api::TerminalKey {
+                id: 7,
+                made_at: Some(Timestamp::from(at(1_000))),
+            },
+        )
+        .unwrap();
+
+        let mut clock = ClockSkew::new();
+        let leading_server = phone_now + Duration::from_mins(5);
+        let leading_ended = leading_server - Duration::from_secs(12);
+        let offset = clock.observe(phone_now, Some(Timestamp::from(leading_server)));
+        let stamp = of_agent(
+            &api::Agent {
+                reported_status: Some(api::agent::ReportedStatus::Done(api::DoneStatus::default())),
+                status_since: Some(Timestamp::from(leading_ended)),
+                ..api::Agent::default()
+            },
+            offset,
+        );
+        assert_eq!(stamp.mark, Mark::Finished);
+        assert_eq!(stamp.since, Some(phone_now - Duration::from_secs(12)));
+
+        let visits = Visits::default().noted(&key, stamp.since.unwrap());
+        let visited = Visited::of(&visits);
+        assert!(visited.read(&key, &stamp.mark, stamp.since).is_some());
+
+        let legacy_stamp = of_agent(
+            &api::Agent {
+                reported_status: Some(api::agent::ReportedStatus::Done(api::DoneStatus::default())),
+                status_since: Some(Timestamp::from(leading_ended)),
+                ..api::Agent::default()
+            },
+            ClockOffset::ZERO,
+        );
+        let legacy_visits = Visits::default().noted(&key, legacy_stamp.since.unwrap());
+        assert!(
+            Visited::of(&legacy_visits)
+                .read(&key, &legacy_stamp.mark, legacy_stamp.since)
+                .is_some()
+        );
+
+        let after_reconnect = phone_now + Duration::from_secs(20);
+        let lagging_server = after_reconnect - Duration::from_mins(5);
+        let lagging_ended = lagging_server - Duration::from_secs(5);
+        let lagging_offset = clock.observe(after_reconnect, Some(Timestamp::from(lagging_server)));
+        let next_stamp = of_agent(
+            &api::Agent {
+                reported_status: Some(api::agent::ReportedStatus::Done(api::DoneStatus::default())),
+                status_since: Some(Timestamp::from(lagging_ended)),
+                ..api::Agent::default()
+            },
+            lagging_offset,
+        );
+        assert_eq!(
+            next_stamp.since,
+            Some(after_reconnect - Duration::from_secs(5))
+        );
+        assert!(
+            visited
+                .read(&key, &next_stamp.mark, next_stamp.since)
+                .is_none()
+        );
+
+        let next_visits = visits.noted(&key, next_stamp.since.unwrap());
+        assert!(
+            Visited::of(&next_visits)
+                .read(&key, &next_stamp.mark, next_stamp.since)
+                .is_some()
+        );
     }
 }

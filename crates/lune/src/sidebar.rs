@@ -18429,6 +18429,7 @@ mod tests {
             restart_notice: None,
             launch_warnings: Vec::new(),
             automations: Vec::new(),
+            server_now: None,
         }
     }
 

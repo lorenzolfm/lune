@@ -496,6 +496,7 @@ message WatchResponse {
 message LocalHost {
   LocalVersion version = 1;
   Remote.Host host = 2;
+  optional google.protobuf.Timestamp server_now = 3;
 }
 
 message WatchLocalResponse {
@@ -530,6 +531,7 @@ message Host {
   optional RestartNotice restart_notice = 17;
   repeated AutomationSummary automations = 18;
   repeated LaunchWarning launch_warnings = 19;
+  optional google.protobuf.Timestamp server_now = 20;
 }
 
 message LaunchWarning {

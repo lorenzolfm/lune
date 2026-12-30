@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use hyper_util::rt::TokioIo;
 use lune_domain::flows::{
@@ -14,6 +14,7 @@ use lune_domain::flows::{
 };
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
+use lune_protocol::clock::ClockSkew;
 use lune_protocol::copy::ServiceState;
 use lune_protocol::turn::{SessionId, Turn};
 use lune_protocol::watch::{HostVersion, WatchedAfter};
@@ -1226,6 +1227,7 @@ async fn watched(
     backoff: Backoff,
 ) {
     let mut watch = Watch::Fresh;
+    let mut clock = ClockSkew::new();
     loop {
         let asked_at = Instant::now();
         let deadline = asked_at + patience.get();
@@ -1235,7 +1237,11 @@ async fn watched(
         }
         let why = match poll_watch(&mut daemon, deadline, patience, poll).await {
             Ok(WatchedAfter::Host(host)) => {
-                let (next, telling) = watch.heard(host.version(), Telling::of(&luned, host.host()));
+                let offset = clock.observe(SystemTime::now(), host.host().server_now);
+                let (next, telling) = watch.heard(
+                    host.version(),
+                    Telling::of_rebased(&luned, host.host(), offset),
+                );
                 watch = next;
                 if let Some(telling) = telling {
                     observer.changed(telling);

@@ -8,6 +8,7 @@ use lune_domain::flows::{AskedDependency, DependencySummary, flow_lands};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
+use lune_protocol::clock::ClockOffset;
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::{ParsedPullRequests, PullPage};
 use lune_protocol::launch_warnings;
@@ -111,7 +112,7 @@ impl TerminalKey {
         })
     }
 
-    fn of(machine: &str, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
+    pub(crate) fn of(machine: &str, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
         let key = lune_domain::mux::TerminalKey::of(said)?;
         let built = TerminalKey::from_domain(machine, key);
         assert_eq!(built.to_api(), *said);
@@ -801,6 +802,7 @@ struct Seat<'a> {
     name: &'a str,
     id: Option<MachineId>,
     at: At,
+    offset: ClockOffset,
     agents: &'a [api::Agent],
     git_statuses: &'a [api::GitStatus],
     pull_requests: &'a [api::PullRequest],
@@ -812,10 +814,16 @@ struct Seat<'a> {
 impl Telling {
     #[must_use]
     pub fn of(luned: &str, host: &api::Host) -> Telling {
+        Self::of_rebased(luned, host, ClockOffset::ZERO)
+    }
+
+    #[must_use]
+    pub(crate) fn of_rebased(luned: &str, host: &api::Host, offset: ClockOffset) -> Telling {
         let here = Seat {
             name: luned,
             id: MachineId::of(host.id),
             at: At::luned(luned),
+            offset,
             agents: &host.agents,
             git_statuses: &host.git_statuses,
             pull_requests: &host.pull_requests,
@@ -836,6 +844,7 @@ impl Telling {
                     name: on,
                     id,
                     at: At::bridged(luned, on),
+                    offset,
                     agents,
                     git_statuses,
                     pull_requests,
@@ -860,7 +869,8 @@ impl Telling {
                 Some(remote::Reached::Unreached(unreached)) => {
                     let since = unreached
                         .since
-                        .and_then(|since| SystemTime::try_from(since).ok());
+                        .and_then(|since| SystemTime::try_from(since).ok())
+                        .map(|since| offset.rebase_system_time(since));
                     let why = Explained::plain(unreached.why.clone());
                     let seat = seat(None, &[], &[], &[], unreached.projects.as_ref(), &[], &[]);
                     bridged.push(seated(&seat, Reached::Unreached { why, since }));
@@ -893,6 +903,7 @@ struct NotedAgent {
 
 #[derive(Default)]
 struct Noting {
+    offset: ClockOffset,
     agents: Vec<NotedAgent>,
     at: HashMap<Spot, Stamp>,
 }
@@ -902,7 +913,7 @@ impl Noting {
         let mut agents = Vec::with_capacity(seat.agents.len());
         let mut seats: HashMap<Spot, usize> = HashMap::with_capacity(seat.agents.len());
         for (index, agent) in seat.agents.iter().enumerate() {
-            let stamp = marks::of_agent(agent);
+            let stamp = marks::of_agent(agent, seat.offset);
             let agent_seat = match agent
                 .terminal
                 .as_ref()
@@ -948,7 +959,11 @@ impl Noting {
                 .iter()
                 .any(|agent| matches!(agent.seat, AgentSeat::Attached { .. }))
         );
-        Noting { agents, at }
+        Noting {
+            offset: seat.offset,
+            agents,
+            at,
+        }
     }
 
     fn has_terminals(&self) -> bool {
@@ -958,7 +973,7 @@ impl Noting {
     fn stamp(&self, key: &TerminalKey, told: Option<&rows::Told>) -> Option<Stamp> {
         match self.at.get(&key.spot()) {
             Some(stamp) => Some(stamp.clone()),
-            None => told.and_then(marks::of_shell),
+            None => told.and_then(|told| marks::of_shell(told, self.offset)),
         }
     }
 }
@@ -995,7 +1010,7 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
         tally: Tally::default(),
     };
     marks::tallied(&mut machine);
-    let needs = needs_of(&machine, seat.needs);
+    let needs = needs_of(&machine, seat.needs, seat.offset);
     let launch_warnings = launch_warnings_of(&machine.name, seat.launch_warnings);
     assert_eq!(agents.len(), seat.agents.len());
     Seated {
@@ -1117,7 +1132,7 @@ fn project_orchestrators_of<'a>(
     by_name
 }
 
-fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
+fn needs_of(machine: &Machine, needs: &[api::Need], offset: ClockOffset) -> Vec<Need> {
     let open: Vec<_> = lune_protocol::needs::open(needs).collect();
     if open.is_empty() {
         return Vec::new();
@@ -1162,7 +1177,8 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
                 action: need.action.clone(),
                 since: need
                     .since
-                    .and_then(|since| SystemTime::try_from(since).ok()),
+                    .and_then(|since| SystemTime::try_from(since).ok())
+                    .map(|since| offset.rebase_system_time(since)),
                 terminal,
             }
         })
@@ -1476,7 +1492,7 @@ fn worktree_of(
         flow: match worktree.flow() {
             None => WorktreeFlow::None,
             Some(row) => WorktreeFlow::Active {
-                flow: Box::new(flow_of_row(row)),
+                flow: Box::new(flow_of_row(row, noting.offset)),
             },
         },
         tally: Tally::default(),
@@ -1523,7 +1539,7 @@ fn flow_control_of(control: lune_domain::flows::FlowControl) -> FlowControl {
     }
 }
 
-fn flow_of_row(row: &rows::FlowRow) -> Flow {
+fn flow_of_row(row: &rows::FlowRow, offset: ClockOffset) -> Flow {
     let state = flow_state_of(row);
     let controls = row.controls.iter().copied().map(flow_control_of).collect();
     let interactive = row.mode == lune_domain::flows::FlowMode::Interactive;
@@ -1548,12 +1564,12 @@ fn flow_of_row(row: &rows::FlowRow) -> Flow {
             format!("{} {} · {}", row.step, row.stage_label, row.badge)
         },
         active_view: row.active_view.map(ViewId::get),
-        since: row.since,
+        since: row.since.map(|at| offset.rebase_system_time(at)),
         badge: row.badge.clone(),
         state,
         detail,
         awaiting_idle: row.awaiting_idle.clone(),
-        limit_resets_at: row.limit_resets_at,
+        limit_resets_at: row.limit_resets_at.map(|at| offset.rebase_system_time(at)),
         controls,
         interactive,
         overnight: row.overnight,
@@ -1575,6 +1591,14 @@ fn flow_of_row(row: &rows::FlowRow) -> Flow {
 }
 
 pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, String> {
+    flow_of_rebased(worktree, said, ClockOffset::ZERO)
+}
+
+fn flow_of_rebased(
+    worktree: u64,
+    said: &api::FlowSummary,
+    offset: ClockOffset,
+) -> Result<Flow, String> {
     let owner = WorktreeId::of(said.worktree).ok_or("flow has no worktree")?;
     if owner.get() != worktree {
         return Err(format!(
@@ -1582,7 +1606,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         ));
     }
     let row = rows::FlowRow::of_api(said)?;
-    Ok(flow_of_row(&row))
+    Ok(flow_of_row(&row, offset))
 }
 
 fn view_of(machine: &str, view: &rows::Terminal, noting: &Noting) -> View {
@@ -1643,7 +1667,12 @@ fn view_of(machine: &str, view: &rows::Terminal, noting: &Noting) -> View {
     };
     let orchestrator = view.orchestrator().map(|orch| {
         let (pacing, last_pass) = match orch.status {
-            Some(status) => (status.pacing, status.last_pass),
+            Some(status) => (
+                status.pacing,
+                status
+                    .last_pass
+                    .map(|at| noting.offset.rebase_system_time(at)),
+            ),
             None => (false, None),
         };
         Orchestrator {
@@ -1804,17 +1833,21 @@ fn agent_of(
         }
         AgentSeat::Unattached => (None, None, false),
     };
-    let usage = agent
+    let mut usage = agent
         .telemetry
         .as_ref()
         .and_then(|telemetry| telemetry.usage.as_ref())
         .and_then(AgentUsage::of_api);
+    if let Some(usage) = usage.as_mut() {
+        usage.rebase(seat.offset);
+    }
     let row = Agent {
         machine: seat.name.to_owned(),
         pid: agent.pid,
         started_at: agent
             .started_at
-            .and_then(|at| SystemTime::try_from(at).ok()),
+            .and_then(|at| SystemTime::try_from(at).ok())
+            .map(|at| seat.offset.rebase_system_time(at)),
         harness: lune_domain::agent::Harness::said(agent.harness)
             .ok()
             .map(Into::into),
@@ -5135,6 +5168,116 @@ mod tests {
             },
         );
         assert_eq!(flooded.launch_warnings.len(), launch_warnings::MAX);
+    }
+
+    #[test]
+    fn telling_rebases_own_bridged_and_unreached_timestamps_once() {
+        use lune_protocol::clock::ClockSkew;
+        use prost_types::Timestamp;
+
+        let phone_now = UNIX_EPOCH + Duration::from_secs(20_000);
+        let gateway_now = phone_now + Duration::from_mins(5);
+        let remote_now = gateway_now - Duration::from_mins(5);
+
+        let mut gateway_clock = ClockSkew::new();
+        let gw_offset = gateway_clock.observe(gateway_now, Some(Timestamp::from(remote_now)));
+        let mut bridged_host = remote::Host {
+            agents: vec![api::Agent {
+                pid: 42,
+                reported_status: Some(api::agent::ReportedStatus::Blocked(api::BlockedStatus {
+                    reason: Some(api::blocked_status::Reason::Known(
+                        api::WaitingFor::PermissionPrompt.into(),
+                    )),
+                    message: None,
+                })),
+                status_since: Some(Timestamp::from(remote_now - Duration::from_secs(30))),
+                started_at: Some(Timestamp::from(remote_now - Duration::from_secs(90))),
+                ..api::Agent::default()
+            }],
+            needs: vec![api::Need {
+                id: 1,
+                project: "lune".to_owned(),
+                what: "approve".to_owned(),
+                action: "open".to_owned(),
+                since: Some(Timestamp::from(remote_now - Duration::from_secs(45))),
+            }],
+            ..remote::Host::default()
+        };
+        gw_offset.rebase_remote_host(&mut bridged_host);
+
+        let host = api::Host {
+            server_now: Some(Timestamp::from(gateway_now)),
+            agents: vec![api::Agent {
+                pid: 7,
+                reported_status: Some(api::agent::ReportedStatus::Working(())),
+                status_since: Some(Timestamp::from(gateway_now - Duration::from_secs(15))),
+                started_at: Some(Timestamp::from(gateway_now - Duration::from_secs(60))),
+                ..api::Agent::default()
+            }],
+            needs: vec![api::Need {
+                id: 2,
+                project: "lune".to_owned(),
+                what: "review".to_owned(),
+                action: "open".to_owned(),
+                since: Some(Timestamp::from(gateway_now - Duration::from_secs(25))),
+            }],
+            remotes: vec![
+                api::Remote {
+                    destination: "far".to_owned(),
+                    reached: Some(remote::Reached::Host(bridged_host)),
+                },
+                api::Remote {
+                    destination: "away".to_owned(),
+                    reached: Some(remote::Reached::Unreached(remote::Unreached {
+                        since: Some(Timestamp::from(gateway_now - Duration::from_secs(50))),
+                        why: "offline".to_owned(),
+                        ..remote::Unreached::default()
+                    })),
+                },
+            ],
+            ..api::Host::default()
+        };
+
+        let mut phone_clock = ClockSkew::new();
+        let phone_offset = phone_clock.observe(phone_now, host.server_now);
+        let telling = Telling::of_rebased("gateway", &host, phone_offset);
+
+        assert_eq!(
+            telling.own.agents[0].since,
+            Some(phone_now - Duration::from_secs(15))
+        );
+        assert_eq!(
+            telling.own.agents[0].started_at,
+            Some(phone_now - Duration::from_secs(60))
+        );
+        assert_eq!(
+            telling.own.needs[0].since,
+            Some(phone_now - Duration::from_secs(25))
+        );
+
+        let far = telling
+            .bridged
+            .iter()
+            .find(|seat| seat.machine.name == "far")
+            .unwrap();
+        assert_eq!(
+            far.agents[0].since,
+            Some(phone_now - Duration::from_secs(30))
+        );
+        assert_eq!(
+            far.needs[0].since,
+            Some(phone_now - Duration::from_secs(45))
+        );
+
+        let away = telling
+            .bridged
+            .iter()
+            .find(|seat| seat.machine.name == "away")
+            .unwrap();
+        let Reached::Unreached { since, .. } = &away.machine.reached else {
+            panic!("away is unreached");
+        };
+        assert_eq!(*since, Some(phone_now - Duration::from_secs(50)));
     }
 
     #[test]
