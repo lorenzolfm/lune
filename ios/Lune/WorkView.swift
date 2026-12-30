@@ -5,9 +5,14 @@ struct WorkView: View {
     let machine: String
     let project: Project
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
     @State private var request = WorkRequest.due
+    @State private var retryAttempt: UUID?
+    @State private var refreshingHost = false
+    @State private var hostRefreshAttempt: UUID?
+    @State private var sensory = SensoryCue()
     @State private var tackling: Marked?
     @State private var surface = UUID()
 
@@ -15,13 +20,8 @@ struct WorkView: View {
         WorkReachability(machine: machine, in: luned.machineReaches)
     }
 
-    private var visibleError: String? {
-        hostReachability.visibleError(request.failure)
-    }
-
-    private var hasSelectableItems: Bool {
-        listing?.hasSelectableItems == true
-    }
+    private var visibleError: String? { hostReachability.visibleError(request.failure) }
+    private var hasSelectableItems: Bool { listing?.hasSelectableItems == true }
 
     private var searchAnnouncement: Spoken? {
         guard hasSelectableItems else { return nil }
@@ -78,7 +78,7 @@ struct WorkView: View {
                     onDismissSheet: { dismiss() }
                 )
             }
-            .announce(visibleError.map(Spoken.error), surface: surface)
+            .sensoryCue(sensory)
             .announceReachability(of: hostReachability.reach, surface: surface)
             .announce(
                 hostReachability.unavailableState == .removed
@@ -86,8 +86,8 @@ struct WorkView: View {
                 surface: surface
             )
             .announce(
-                listing == nil && request.isLoading
-                    ? Spoken("Loading issues and pull requests", .low) : nil,
+                hostReachability.busyAnnouncement(
+                    for: request, hasListing: listing != nil, isRefreshingHost: refreshingHost),
                 settles: AnnouncementBus.busySettle,
                 surface: surface
             )
@@ -97,7 +97,7 @@ struct WorkView: View {
                     await reload()
                 } else {
                     request = .due
-                    await luned.refresh()
+                    await refreshHost()
                 }
             }
             .task(id: hostReachability.isReached) { [isReached = hostReachability.isReached] in
@@ -107,6 +107,19 @@ struct WorkView: View {
                 }
                 if request.needsLoad { await load() }
             }
+            .task(id: retryAttempt) {
+                guard let attempt = retryAttempt else { return }
+                await performLoad(attempt: attempt)
+            }
+            .task(id: hostRefreshAttempt) {
+                guard let attempt = hostRefreshAttempt, refreshingHost else { return }
+                defer {
+                    if hostRefreshAttempt == attempt {
+                        refreshingHost = false
+                    }
+                }
+                await luned.refresh()
+            }
     }
 
     @ViewBuilder
@@ -114,7 +127,11 @@ struct WorkView: View {
         MoonList {
             if let failed = visibleError {
                 Section {
-                    ErrorNotice(failed, retry: { Task { await reload() } })
+                    ErrorNotice(
+                        failed,
+                        retry: startRetry,
+                        retryStatus: hostReachability.retryStatus(isLoading: request.isLoading)
+                    )
                 }
             } else if !request.isLoading,
                 let unavailable = hostReachability.placeholder(hasListing: listing != nil)
@@ -123,7 +140,8 @@ struct WorkView: View {
                     WorkUnavailableNotice(
                         machine: machine,
                         state: unavailable,
-                        refresh: { Task { await luned.refresh() } }
+                        isRefreshing: refreshingHost,
+                        refresh: startHostRefresh
                     )
                 }
             }
@@ -139,46 +157,15 @@ struct WorkView: View {
                         }
                     } else {
                         issuesSection(
-                            filtered.issues,
-                            isFiltering: filtered.isFiltering,
-                            current: current
-                        )
+                            filtered.issues, isFiltering: filtered.isFiltering, current: current)
                         pullsSection(
-                            filtered.pulls,
-                            morePulls: filtered.morePulls,
-                            isFiltering: filtered.isFiltering,
-                            current: current
-                        )
+                            filtered.pulls, morePulls: filtered.morePulls,
+                            isFiltering: filtered.isFiltering, current: current)
                     }
                 }
-            } else if request.isLoading {
+            } else if request.isLoading, hostReachability.isReached, visibleError == nil {
                 LabeledProgressView("Loading issues and pull requests")
             }
-        }
-    }
-
-    private func emptyState(for listed: Listed) -> some View {
-        switch listed {
-        case .unhosted:
-            return ContentUnavailableView(
-                "No GitHub repository",
-                systemImage: "folder.badge.questionmark",
-                description: Text("\(project.tag.name) has no repository on GitHub.")
-            )
-        case .work(let open, let pulls, _):
-            if case .open(let shown, _) = open {
-                assert(shown.isEmpty, "empty state must not render with open issues")
-            }
-            assert(pulls.isEmpty, "empty state must not render with open pull requests")
-            return ContentUnavailableView(
-                "No open work",
-                systemImage: "checkmark.circle",
-                description: Text(
-                    open.isOff
-                        ? "Issues are turned off and there are no open pull requests."
-                        : "There are no open issues or pull requests in \(project.tag.name)."
-                )
-            )
         }
     }
 
@@ -254,23 +241,89 @@ struct WorkView: View {
 }
 
 extension WorkView {
+    private func emptyState(for listed: Listed) -> some View {
+        switch listed {
+        case .unhosted:
+            return ContentUnavailableView(
+                "No GitHub repository",
+                systemImage: "folder.badge.questionmark",
+                description: Text("\(project.tag.name) has no repository on GitHub.")
+            )
+        case .work(let open, let pulls, _):
+            if case .open(let shown, _) = open {
+                assert(shown.isEmpty, "empty state must not render with open issues")
+            }
+            assert(pulls.isEmpty, "empty state must not render with open pull requests")
+            return ContentUnavailableView(
+                "No open work",
+                systemImage: "checkmark.circle",
+                description: Text(
+                    open.isOff
+                        ? "Issues are turned off and there are no open pull requests."
+                        : "There are no open issues or pull requests in \(project.tag.name)."
+                )
+            )
+        }
+    }
+
     private func reload() async {
         guard !request.isLoading else { return }
         await load()
     }
 
+    private func startRetry() {
+        guard hostReachability.retryStatus(isLoading: request.isLoading) == .ready else { return }
+        let attempt = UUID()
+        request = request.starting(attempt)
+        sensory.fire(.impact(weight: .light))
+        retryAttempt = attempt
+    }
+
+    private func startHostRefresh() {
+        guard !refreshingHost else { return }
+        let attempt = UUID()
+        refreshingHost = true
+        hostRefreshAttempt = attempt
+        sensory.fire(.impact(weight: .light))
+    }
+
+    private func refreshHost() async {
+        guard !refreshingHost else { return }
+        refreshingHost = true
+        defer { refreshingHost = false }
+        await luned.refresh()
+    }
+
     private func load() async {
         let attempt = UUID()
-        request = .loading(attempt)
+        request = request.starting(attempt)
+        await performLoad(attempt: attempt)
+    }
+
+    private func performLoad(attempt: UUID) async {
+        guard request.awaits(attempt) else { return }
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
             guard request.awaits(attempt) else { return }
             listing = Listing(listed, keeping: listing)
-            request = .settled
+            apply(hostReachability.resolveLoadSuccess(from: request))
         } catch {
             guard request.awaits(attempt) else { return }
             let cancelled = Task.isCancelled || error is CancellationError
-            request = cancelled ? .due : .failed(reason(error))
+            apply(
+                hostReachability.resolveLoadFailure(
+                    from: request,
+                    reason: reason(error),
+                    cancelled: cancelled
+                )
+            )
+        }
+    }
+
+    private func apply(_ outcome: WorkLoadOutcome) {
+        request = outcome.request
+        if let announcement = outcome.announcement {
+            announcements.post(announcement, on: surface)
         }
     }
 }
@@ -278,43 +331,9 @@ extension WorkView {
 extension View {
     @ViewBuilder
     fileprivate func searchableWhen(
-        _ enabled: Bool,
-        text: Binding<String>,
-        prompt: String
+        _ enabled: Bool, text: Binding<String>, prompt: String
     ) -> some View {
-        if enabled {
-            searchable(text: text, prompt: prompt)
-        } else {
-            self
-        }
-    }
-}
-
-private struct TackleBar: View {
-    let selectedCount: Int
-    let isEnabled: Bool
-    let action: () -> Void
-
-    init(selectedCount: Int, isEnabled: Bool, action: @escaping () -> Void) {
-        precondition(selectedCount >= 0, "selected count must be non-negative")
-        self.selectedCount = selectedCount
-        self.isEnabled = isEnabled
-        self.action = action
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Button(action: action) {
-                Text(selectedCount > 0 ? "Tackle (\(selectedCount))" : "Tackle")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .touchTarget()
-            }
-            .prominentAction()
-            .disabled(!isEnabled)
-            .padding()
-        }
-        .background(Palette.surface)
+        if enabled { searchable(text: text, prompt: prompt) } else { self }
     }
 }
 
