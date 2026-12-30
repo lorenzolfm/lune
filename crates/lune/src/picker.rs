@@ -187,8 +187,53 @@ impl Listing {
     }
 }
 
+const UNREACHED_DETAIL_CHARS_MAX: usize = 512;
+const _: () = assert!(UNREACHED_DETAIL_CHARS_MAX > 1);
+
+fn sanitize_unreached_text(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count == UNREACHED_DETAIL_CHARS_MAX {
+                truncated = true;
+                break;
+            }
+            cleaned.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == UNREACHED_DETAIL_CHARS_MAX {
+            truncated = true;
+            break;
+        }
+        cleaned.push(ch);
+        count += 1;
+    }
+    if truncated {
+        let popped = cleaned.pop();
+        assert!(popped.is_some());
+        cleaned.push('…');
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    assert!(!cleaned.chars().any(char::is_control));
+    assert!(cleaned.chars().count() <= UNREACHED_DETAIL_CHARS_MAX);
+    Some(cleaned)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnreachedReason {
+    LocalDaemon,
     Unreachable,
     NoLuneThere,
     LuneFailed,
@@ -206,7 +251,7 @@ impl UnreachedReason {
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
-            UnreachedReason::Unreachable => "unreachable",
+            UnreachedReason::LocalDaemon | UnreachedReason::Unreachable => "unreachable",
             UnreachedReason::NoLuneThere => "no lune there",
             UnreachedReason::LuneFailed => "lune there failed",
             UnreachedReason::SshEnded => "ssh ended",
@@ -223,6 +268,9 @@ impl UnreachedReason {
     #[must_use]
     pub const fn recovery_hint(self) -> &'static str {
         match self {
+            UnreachedReason::LocalDaemon => {
+                "Check that the local luned daemon is running and reachable, then press Ctrl+r to retry."
+            }
             UnreachedReason::Unreachable => {
                 "Check network connectivity, SSH config, and authentication, then press Ctrl+r to retry."
             }
@@ -262,19 +310,34 @@ impl UnreachedReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreachedDetail {
-    pub reason: UnreachedReason,
-    pub why: String,
-    pub ssh_said: Option<String>,
+    reason: UnreachedReason,
+    why: Option<String>,
+    ssh_said: Option<String>,
 }
 
 impl UnreachedDetail {
     #[must_use]
-    pub fn new(reason: UnreachedReason, why: String, ssh_said: Option<String>) -> Self {
+    pub fn new(reason: UnreachedReason, why: &str, ssh_said: Option<&str>) -> Self {
         Self {
             reason,
-            why,
-            ssh_said,
+            why: sanitize_unreached_text(why),
+            ssh_said: ssh_said.and_then(sanitize_unreached_text),
         }
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> UnreachedReason {
+        self.reason
+    }
+
+    #[must_use]
+    pub fn why(&self) -> Option<&str> {
+        self.why.as_deref()
+    }
+
+    #[must_use]
+    pub fn ssh_said(&self) -> Option<&str> {
+        self.ssh_said.as_deref()
     }
 }
 
@@ -285,13 +348,15 @@ pub enum MachineReach {
     Reaching,
     Reconnecting,
     Here,
-    Unreached(UnreachedDetail),
+    Unreached(Box<UnreachedDetail>),
 }
+
+const _: () = assert!(std::mem::size_of::<MachineReach>() <= 16);
 
 impl MachineReach {
     #[must_use]
-    pub fn unreached(reason: UnreachedReason, why: String, ssh_said: Option<String>) -> Self {
-        Self::Unreached(UnreachedDetail::new(reason, why, ssh_said))
+    pub fn unreached(reason: UnreachedReason, why: &str, ssh_said: Option<&str>) -> Self {
+        Self::Unreached(Box::new(UnreachedDetail::new(reason, why, ssh_said)))
     }
 
     #[must_use]
@@ -301,7 +366,7 @@ impl MachineReach {
             MachineReach::Reaching => Some("reaching…"),
             MachineReach::Reconnecting => Some("reconnecting…"),
             MachineReach::Here => Some("this machine"),
-            MachineReach::Unreached(detail) => Some(detail.reason.word()),
+            MachineReach::Unreached(detail) => Some(detail.reason().word()),
         }
     }
 
@@ -326,7 +391,7 @@ impl MachineReach {
             MachineReach::Reaching => ("reaching…", Style::new().fg(moonlight::YELLOW)),
             MachineReach::Reconnecting => ("reconnecting…", Style::new().fg(moonlight::YELLOW)),
             MachineReach::Here => ("this machine", Style::new().fg(moonlight::MUTE)),
-            MachineReach::Unreached(detail) => (detail.reason.word(), Style::new().fg(ERROR)),
+            MachineReach::Unreached(detail) => (detail.reason().word(), Style::new().fg(ERROR)),
         }
     }
 }
@@ -7329,7 +7394,7 @@ impl Picker {
                 let reach = if shelved.on == Machine::Local
                     && let Some(why) = local_away
                 {
-                    MachineReach::unreached(UnreachedReason::Unreachable, why.to_owned(), None)
+                    MachineReach::unreached(UnreachedReason::LocalDaemon, why, None)
                 } else {
                     shelved.reach.clone()
                 };
@@ -7346,9 +7411,7 @@ impl Picker {
             .collect();
         if entries.is_empty() {
             let reach = match local_away {
-                Some(why) => {
-                    MachineReach::unreached(UnreachedReason::Unreachable, why.to_owned(), None)
-                }
+                Some(why) => MachineReach::unreached(UnreachedReason::LocalDaemon, why, None),
                 None => MachineReach::Reachable,
             };
             entries.push((
@@ -8711,20 +8774,20 @@ impl Picker {
                             inner,
                             grey,
                         ));
-                        if !detail.why.is_empty() {
+                        if let Some(why) = detail.why() {
+                            assert_ne!(why, "");
+                            assert!(!why.chars().any(char::is_control));
                             lines.push(Line::default());
-                            lines.extend(menu::wrap(
-                                &format!("Reason: {}", detail.why),
-                                inner,
-                                text_style,
-                            ));
+                            lines.extend(menu::wrap(&format!("Reason: {why}"), inner, text_style));
                         }
-                        if let Some(said) = detail.ssh_said.as_deref().filter(|s| !s.is_empty()) {
+                        if let Some(said) = detail.ssh_said() {
+                            assert_ne!(said, "");
+                            assert!(!said.chars().any(char::is_control));
                             lines.extend(menu::wrap(&format!("SSH said: {said}"), inner, grey));
                         }
                         lines.push(Line::default());
                         lines.extend(menu::wrap(
-                            &format!("Recovery: {}", detail.reason.recovery_hint()),
+                            &format!("Recovery: {}", detail.reason().recovery_hint()),
                             inner,
                             hint_style,
                         ));
@@ -12486,7 +12549,7 @@ mod tests {
                 vec![worktree(worktree_id(5, 1), "stale", Some(10), &[7])],
             )],
         );
-        far.reach = MachineReach::unreached(UnreachedReason::Unreachable, String::new(), None);
+        far.reach = MachineReach::unreached(UnreachedReason::Unreachable, "", None);
         let gateway = worktree(worktree_id(4, 1), "gateway", Some(60), &[6]);
         let shelves = vec![
             shelved(Machine::Local, vec![lune()]),
@@ -12805,8 +12868,7 @@ mod tests {
                 housed("notes", 20, Vec::new()),
             ],
         );
-        mac_shelf.reach =
-            MachineReach::unreached(UnreachedReason::Unreachable, String::new(), None);
+        mac_shelf.reach = MachineReach::unreached(UnreachedReason::Unreachable, "", None);
         let listing = Listing {
             this: "here".to_owned(),
             shown: Some((Machine::Local, shown_place)),
@@ -19351,7 +19413,7 @@ mod tests {
                     on: Machine::Remote(away_dest.clone()),
                     reach: MachineReach::unreached(
                         UnreachedReason::Unreachable,
-                        "ssh exited with 255".to_owned(),
+                        "ssh exited with 255",
                         None,
                     ),
                     projects: Vec::new(),
@@ -19410,7 +19472,7 @@ mod tests {
                     on: Machine::Remote(away_dest.clone()),
                     reach: MachineReach::unreached(
                         UnreachedReason::Unreachable,
-                        "connection timed out".to_owned(),
+                        "connection timed out",
                         None,
                     ),
                     projects: Vec::new(),
@@ -19536,7 +19598,7 @@ mod tests {
                     on: Machine::Remote(missing_lune_dest.clone()),
                     reach: MachineReach::unreached(
                         UnreachedReason::NoLuneThere,
-                        "lune not found".to_owned(),
+                        "lune not found",
                         None,
                     ),
                     projects: Vec::new(),
@@ -19574,7 +19636,7 @@ mod tests {
             Picked::ReconnectMachine(Machine::Remote(missing_lune_dest))
         );
         assert_eq!(
-            MachineReach::unreached(UnreachedReason::NoLuneThere, String::new(), None).badge(),
+            MachineReach::unreached(UnreachedReason::NoLuneThere, "", None).badge(),
             ("no lune there", Style::new().fg(ERROR))
         );
         assert_eq!(
@@ -19597,7 +19659,7 @@ mod tests {
         let row = Row::named(
             MachineKey::Machine {
                 on: Machine::Remote(dest),
-                reach: MachineReach::unreached(UnreachedReason::LuneFailed, String::new(), None),
+                reach: MachineReach::unreached(UnreachedReason::LuneFailed, "", None),
                 projects: 12,
             },
             label::Named::whole("alice@very-long-build-machine.example.com".to_owned()),
@@ -19751,8 +19813,8 @@ mod tests {
                     on: Machine::Remote(away_dest.clone()),
                     reach: MachineReach::unreached(
                         UnreachedReason::LoginPrints,
-                        "login shell wrote banner".to_owned(),
-                        Some("Welcome to Ubuntu".to_owned()),
+                        "login shell wrote banner",
+                        Some("Welcome to Ubuntu"),
                     ),
                     projects: Vec::new(),
                 },
@@ -19819,6 +19881,7 @@ mod tests {
     #[test]
     fn unreached_reason_maps_every_variant_to_word_and_recovery_hint() {
         let reasons = [
+            UnreachedReason::LocalDaemon,
             UnreachedReason::Unreachable,
             UnreachedReason::NoLuneThere,
             UnreachedReason::LuneFailed,
@@ -19835,5 +19898,46 @@ mod tests {
             assert!(!reason.word().is_empty(), "{reason:?}");
             assert!(!reason.recovery_hint().is_empty(), "{reason:?}");
         }
+        assert!(
+            UnreachedReason::LocalDaemon
+                .recovery_hint()
+                .contains("luned")
+        );
+        assert!(!UnreachedReason::LocalDaemon.recovery_hint().contains("SSH"));
+    }
+
+    #[test]
+    fn unreached_detail_sanitizes_control_chars_bounds_length_and_normalizes_blank_fields() {
+        let blank =
+            UnreachedDetail::new(UnreachedReason::Unreachable, "  \n\t\x1b ", Some("\r\n  "));
+        assert_eq!(blank.why(), None);
+        assert_eq!(blank.ssh_said(), None);
+
+        let noisy = UnreachedDetail::new(
+            UnreachedReason::LoginPrints,
+            "  ssh\x1b[31mfailed\nline2\t ",
+            Some("Welcome\r\n\x07banner"),
+        );
+        assert_eq!(noisy.why(), Some("ssh [31mfailed line2"));
+        assert_eq!(noisy.ssh_said(), Some("Welcome banner"));
+        assert!(!noisy.why().unwrap().chars().any(char::is_control));
+        assert!(!noisy.ssh_said().unwrap().chars().any(char::is_control));
+
+        let oversized = "x".repeat(UNREACHED_DETAIL_CHARS_MAX + 50);
+        let bounded = UnreachedDetail::new(UnreachedReason::Other, &oversized, None);
+        let why = bounded.why().unwrap();
+        assert_eq!(why.chars().count(), UNREACHED_DETAIL_CHARS_MAX);
+        assert!(why.ends_with('…'));
+
+        let local_offline = Listing {
+            this: "workstation".to_owned(),
+            away: Some("local socket gone".to_owned()),
+            ..Listing::default()
+        };
+        let picker = Picker::open(1, List::Machines, local_offline, Machine::Local, at_host());
+        let screen = said(&picker);
+        assert!(screen.contains("local socket gone"), "{screen}");
+        assert!(screen.contains("local luned daemon"), "{screen}");
+        assert!(!screen.contains("SSH config"), "{screen}");
     }
 }
