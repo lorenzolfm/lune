@@ -2,12 +2,15 @@ use std::cmp::Ordering;
 
 use lune_domain::flows::{FlowBadgeKind, FlowStatus};
 use lune_protocol::github::{IssueNumber, IssueState, PullNumber, PullRequest, State, Verdict};
+use lune_protocol::moonlight::Hue;
 use luned::forwards::ForwardHealth;
+use luned::journal::Kind as JournalKind;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 use crate::icons;
 use crate::moonlight;
+use crate::sections::{OvernightOrderState, ReviewGroup};
 use crate::sidebar::{Mark, SpinnerFrame};
 
 pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
@@ -29,6 +32,174 @@ pub const FLOW_CONFIRM_MERGE_GLYPH: &str = "⇡";
 
 pub const STEP_COMPLETED_GLYPH: &str = "■";
 pub const STEP_PENDING_GLYPH: &str = "□";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemanticStatus {
+    Waiting,
+    NeedsYou,
+    Held,
+    OpenPullRequest,
+    Completed,
+    MergedPullRequest,
+    ClosedPullRequest,
+    DraftPullRequest,
+    Queued,
+    Hidden,
+    Starting,
+    ReadyToPost,
+}
+
+impl SemanticStatus {
+    #[must_use]
+    pub const fn hue(self) -> Hue {
+        match self {
+            Self::Waiting | Self::NeedsYou | Self::Held => Hue::Yellow,
+            Self::OpenPullRequest | Self::Completed => Hue::Green,
+            Self::MergedPullRequest => Hue::Mauve,
+            Self::ClosedPullRequest => Hue::Red,
+            Self::DraftPullRequest | Self::Queued | Self::Hidden => Hue::Mute,
+            Self::Starting | Self::ReadyToPost => Hue::Accent,
+        }
+    }
+
+    #[must_use]
+    pub const fn colour(self) -> Color {
+        moonlight::hue(self.hue())
+    }
+
+    #[must_use]
+    pub const fn style(self) -> Style {
+        Style::new().fg(self.colour())
+    }
+
+    #[must_use]
+    pub const fn bold_style(self) -> Style {
+        Style::new().fg(self.colour()).add_modifier(Modifier::BOLD)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusToken {
+    pub glyph: &'static str,
+    pub status: SemanticStatus,
+    pub bold: bool,
+}
+
+impl StatusToken {
+    #[must_use]
+    pub const fn hue(self) -> Hue {
+        self.status.hue()
+    }
+
+    #[must_use]
+    pub const fn style(self) -> Style {
+        if self.bold {
+            self.status.bold_style()
+        } else {
+            self.status.style()
+        }
+    }
+
+    #[must_use]
+    pub fn glyph_span(self) -> Span<'static> {
+        Span::styled(format!("{} ", self.glyph), self.style())
+    }
+}
+
+#[must_use]
+pub const fn overnight_order_token(state: &OvernightOrderState) -> StatusToken {
+    match state {
+        OvernightOrderState::Queued => StatusToken {
+            glyph: FLOW_QUEUED_GLYPH,
+            status: SemanticStatus::Queued,
+            bold: false,
+        },
+        OvernightOrderState::Held(_) => StatusToken {
+            glyph: FLOW_PAUSED_GLYPH,
+            status: SemanticStatus::Held,
+            bold: false,
+        },
+        OvernightOrderState::Starting => StatusToken {
+            glyph: IDLE_GLYPH,
+            status: SemanticStatus::Starting,
+            bold: true,
+        },
+        OvernightOrderState::Left(_) => StatusToken {
+            glyph: FLOW_PAUSED_GLYPH,
+            status: SemanticStatus::NeedsYou,
+            bold: true,
+        },
+    }
+}
+
+#[must_use]
+pub const fn review_group_token(group: ReviewGroup) -> StatusToken {
+    match group {
+        ReviewGroup::NeedsPass => StatusToken {
+            glyph: WAITING_GLYPH,
+            status: SemanticStatus::Waiting,
+            bold: true,
+        },
+        ReviewGroup::Findings => StatusToken {
+            glyph: IDLE_GLYPH,
+            status: SemanticStatus::NeedsYou,
+            bold: true,
+        },
+        ReviewGroup::ReadyToPost => StatusToken {
+            glyph: FLOW_CONFIRM_MERGE_GLYPH,
+            status: SemanticStatus::ReadyToPost,
+            bold: true,
+        },
+        ReviewGroup::Posted | ReviewGroup::Acked => StatusToken {
+            glyph: DONE_GLYPH,
+            status: SemanticStatus::Completed,
+            bold: false,
+        },
+        ReviewGroup::Hidden => StatusToken {
+            glyph: ENDED_GLYPH,
+            status: SemanticStatus::Hidden,
+            bold: false,
+        },
+    }
+}
+
+#[must_use]
+pub const fn journal_event_status(kind: JournalKind) -> Option<SemanticStatus> {
+    match kind {
+        JournalKind::AgentWaiting | JournalKind::NeedsYou | JournalKind::FlowPaused => {
+            Some(SemanticStatus::Waiting)
+        }
+        JournalKind::AgentEnded
+        | JournalKind::AgentStoppedWaiting
+        | JournalKind::NeedsYouDone
+        | JournalKind::FlowLanded
+        | JournalKind::FlowDone
+        | JournalKind::ChecksPassing => Some(SemanticStatus::Completed),
+        JournalKind::PrOpened | JournalKind::IssueFiled => Some(SemanticStatus::OpenPullRequest),
+        JournalKind::PrMerged => Some(SemanticStatus::MergedPullRequest),
+        JournalKind::PrClosed
+        | JournalKind::ChecksFailing
+        | JournalKind::FlowAborted
+        | JournalKind::FlowNotStarted => Some(SemanticStatus::ClosedPullRequest),
+        JournalKind::RestartResumed | JournalKind::TalkQueue => Some(SemanticStatus::Queued),
+        JournalKind::OrchestratorNote
+        | JournalKind::OrchestratorEnded
+        | JournalKind::FlowStarted
+        | JournalKind::StepStarted
+        | JournalKind::FlowResumed
+        | JournalKind::FlowRetried
+        | JournalKind::FlowSwitched
+        | JournalKind::FlowTakenOver
+        | JournalKind::StepReported
+        | JournalKind::AutomationCreated
+        | JournalKind::AutomationUpdated
+        | JournalKind::AutomationRemoved
+        | JournalKind::AutomationRunStarted
+        | JournalKind::AutomationRunFinished
+        | JournalKind::ReviewPosted
+        | JournalKind::AckPosted => None,
+    }
+}
 
 #[must_use]
 pub fn agent_mark_glyph(mark: &Mark, spinner_frame: SpinnerFrame) -> String {
@@ -115,13 +286,13 @@ impl PullRequestState {
     }
 
     pub fn badge(self, number: PullNumber) -> impl Iterator<Item = Span<'static>> {
-        let (colour, marker) = match self {
-            Self::Open(_) => (moonlight::GREEN, None),
-            Self::Draft(_) => (moonlight::MUTE, Some("◌")),
-            Self::Merged => (moonlight::MAUVE, Some("✓")),
-            Self::Closed => (moonlight::RED, Some("×")),
+        let (status, marker) = match self {
+            Self::Open(_) => (SemanticStatus::OpenPullRequest, None),
+            Self::Draft(_) => (SemanticStatus::DraftPullRequest, Some("◌")),
+            Self::Merged => (SemanticStatus::MergedPullRequest, Some("✓")),
+            Self::Closed => (SemanticStatus::ClosedPullRequest, Some("×")),
         };
-        let style = Style::new().fg(colour);
+        let style = status.style();
         std::iter::once(Span::styled(icons::PULL_REQUEST, style))
             .chain(marker.map(|mark| Span::styled(mark, style)))
             .chain(std::iter::once(Span::styled(
@@ -146,11 +317,11 @@ impl PullRequestState {
 
 #[must_use]
 pub fn github_issue_span(number: IssueNumber, state: IssueState) -> Span<'static> {
-    let (colour, marker) = match state {
-        IssueState::Open => (moonlight::GREEN, ""),
-        IssueState::Closed => (moonlight::MAUVE, "✓"),
+    let (status, marker) = match state {
+        IssueState::Open => (SemanticStatus::OpenPullRequest, ""),
+        IssueState::Closed => (SemanticStatus::MergedPullRequest, "✓"),
     };
-    Span::styled(format!("{number}{marker}"), Style::new().fg(colour))
+    Span::styled(format!("{number}{marker}"), status.style())
 }
 
 #[must_use]
@@ -534,6 +705,93 @@ mod tests {
             assert_eq!(glyph.width(), 1, "{glyph:?} must be single-width");
             assert!(!glyph.contains('\u{fe0f}'));
             assert!(!glyph.contains('\u{fe0e}'));
+        }
+    }
+
+    #[test]
+    fn semantic_status_tokens_assign_one_hue_per_meaning_and_recolour_cleanly() {
+        use lune_protocol::moonlight::{ColorScheme, Contrast};
+
+        assert_eq!(SemanticStatus::Waiting.colour(), moonlight::YELLOW);
+        assert_eq!(SemanticStatus::NeedsYou.colour(), moonlight::YELLOW);
+        assert_eq!(SemanticStatus::Held.colour(), moonlight::YELLOW);
+        assert_eq!(SemanticStatus::OpenPullRequest.colour(), moonlight::GREEN);
+        assert_eq!(SemanticStatus::Completed.colour(), moonlight::GREEN);
+        assert_eq!(SemanticStatus::MergedPullRequest.colour(), moonlight::MAUVE);
+        assert_eq!(SemanticStatus::ClosedPullRequest.colour(), moonlight::RED);
+        assert_eq!(SemanticStatus::DraftPullRequest.colour(), moonlight::MUTE);
+        assert_eq!(SemanticStatus::Queued.colour(), moonlight::MUTE);
+        assert_eq!(SemanticStatus::Hidden.colour(), moonlight::MUTE);
+        assert_eq!(SemanticStatus::Starting.colour(), moonlight::ACCENT);
+        assert_eq!(SemanticStatus::ReadyToPost.colour(), moonlight::ACCENT);
+
+        let left = overnight_order_token(&OvernightOrderState::Left("stopped".to_owned()));
+        assert_eq!(left.glyph, FLOW_PAUSED_GLYPH);
+        assert_eq!(left.status.colour(), moonlight::YELLOW);
+        assert!(left.bold);
+
+        let starting = overnight_order_token(&OvernightOrderState::Starting);
+        assert_eq!(starting.glyph, IDLE_GLYPH);
+        assert_eq!(starting.status.colour(), moonlight::ACCENT);
+        assert!(starting.bold);
+
+        let queued = overnight_order_token(&OvernightOrderState::Queued);
+        assert_eq!(queued.glyph, FLOW_QUEUED_GLYPH);
+        assert_eq!(queued.status.colour(), moonlight::MUTE);
+        assert!(!queued.bold);
+
+        let held = overnight_order_token(&OvernightOrderState::Held("frozen".to_owned()));
+        assert_eq!(held.glyph, FLOW_PAUSED_GLYPH);
+        assert_eq!(held.status.colour(), moonlight::YELLOW);
+        assert!(!held.bold);
+
+        let needs_pass = review_group_token(ReviewGroup::NeedsPass);
+        assert_eq!(needs_pass.glyph, WAITING_GLYPH);
+        assert_eq!(needs_pass.status.colour(), moonlight::YELLOW);
+        assert!(needs_pass.bold);
+
+        let posted = review_group_token(ReviewGroup::Posted);
+        let acked = review_group_token(ReviewGroup::Acked);
+        assert_eq!(posted.glyph, DONE_GLYPH);
+        assert_eq!(posted.status.colour(), moonlight::GREEN);
+        assert_eq!(acked, posted);
+
+        assert_eq!(
+            journal_event_status(JournalKind::PrOpened),
+            Some(SemanticStatus::OpenPullRequest)
+        );
+        assert_eq!(
+            journal_event_status(JournalKind::PrMerged),
+            Some(SemanticStatus::MergedPullRequest)
+        );
+
+        let spans = vec![
+            left.glyph_span(),
+            starting.glyph_span(),
+            queued.glyph_span(),
+            held.glyph_span(),
+            needs_pass.glyph_span(),
+            acked.glyph_span(),
+        ];
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 1));
+        buffer.set_line(0, 0, &ratatui::text::Line::from(spans), 20);
+
+        let mut light = buffer.clone();
+        moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
+        for x in 0..12 {
+            let dark_fg = buffer.cell((x, 0)).unwrap().fg;
+            let light_fg = light.cell((x, 0)).unwrap().fg;
+            assert_ne!(light_fg, dark_fg, "light theme recolours col {x}");
+        }
+
+        let mut colourless = buffer;
+        moonlight::Look::Colourless.recolour(&mut colourless);
+        for x in 0..12 {
+            assert_eq!(
+                colourless.cell((x, 0)).unwrap().fg,
+                Color::Reset,
+                "colourless resets col {x}"
+            );
         }
     }
 }

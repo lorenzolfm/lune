@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use crate::agents;
 use crate::dashboard::NeedTarget;
 use crate::icons;
+use crate::indicators;
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::sections::{self, DETAIL_INDENT, DONE_FOR, DOT, ENTRIES_MAX, Entry, Piece};
@@ -701,71 +702,58 @@ impl InboxEntry {
 
 fn activity_glyph(kind: &EventKind) -> Span<'static> {
     match kind {
-        EventKind::Known(known) => match known {
-            Kind::AgentWaiting | Kind::NeedsYou => Span::styled(
-                format!("{} ", icons::INBOX),
-                Style::new()
-                    .fg(moonlight::YELLOW)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Kind::AgentEnded | Kind::AgentStoppedWaiting | Kind::NeedsYouDone => Span::styled(
-                format!("{} ", icons::INBOX),
-                Style::new().fg(moonlight::GREEN),
-            ),
-            Kind::OrchestratorNote | Kind::OrchestratorEnded => Span::styled(
-                format!("{} ", icons::ORCHESTRATOR),
-                Style::new().fg(moonlight::CYAN),
-            ),
-            Kind::FlowAborted | Kind::FlowNotStarted => {
-                Span::styled(format!("{} ", icons::FLOW), Style::new().fg(moonlight::RED))
-            }
-            Kind::FlowPaused => Span::styled(
-                format!("{} ", icons::FLOW),
-                Style::new().fg(moonlight::YELLOW),
-            ),
-            Kind::FlowLanded | Kind::FlowDone => Span::styled(
-                format!("{} ", icons::FLOW),
-                Style::new().fg(moonlight::GREEN),
-            ),
-            Kind::FlowStarted
-            | Kind::StepStarted
-            | Kind::FlowResumed
-            | Kind::FlowRetried
-            | Kind::FlowSwitched
-            | Kind::FlowTakenOver
-            | Kind::StepReported
-            | Kind::AutomationCreated
-            | Kind::AutomationUpdated
-            | Kind::AutomationRemoved
-            | Kind::AutomationRunStarted
-            | Kind::AutomationRunFinished => Span::styled(
-                format!("{} ", icons::FLOW),
-                Style::new().fg(moonlight::BLUE),
-            ),
-            Kind::ChecksFailing | Kind::PrClosed => Span::styled(
-                format!("{} ", icons::PULL_REQUEST),
-                Style::new().fg(moonlight::RED),
-            ),
-            Kind::ChecksPassing | Kind::PrMerged => Span::styled(
-                format!("{} ", icons::PULL_REQUEST),
-                Style::new().fg(moonlight::GREEN),
-            ),
-            Kind::PrOpened | Kind::IssueFiled => Span::styled(
-                format!("{} ", icons::PULL_REQUEST),
-                Style::new().fg(moonlight::MAUVE),
-            ),
-            Kind::ReviewPosted | Kind::AckPosted => Span::styled(
-                format!("{} ", icons::REVIEW),
-                Style::new().fg(moonlight::CYAN),
-            ),
-            Kind::RestartResumed | Kind::TalkQueue => Span::styled(
-                format!("{} ", icons::WORKTREE),
-                Style::new().fg(moonlight::MUTE),
-            ),
-        },
+        EventKind::Known(known) => {
+            let icon = match known {
+                Kind::AgentWaiting
+                | Kind::NeedsYou
+                | Kind::AgentEnded
+                | Kind::AgentStoppedWaiting
+                | Kind::NeedsYouDone => icons::INBOX,
+                Kind::OrchestratorNote | Kind::OrchestratorEnded => icons::ORCHESTRATOR,
+                Kind::FlowAborted
+                | Kind::FlowNotStarted
+                | Kind::FlowPaused
+                | Kind::FlowLanded
+                | Kind::FlowDone
+                | Kind::FlowStarted
+                | Kind::StepStarted
+                | Kind::FlowResumed
+                | Kind::FlowRetried
+                | Kind::FlowSwitched
+                | Kind::FlowTakenOver
+                | Kind::StepReported
+                | Kind::AutomationCreated
+                | Kind::AutomationUpdated
+                | Kind::AutomationRemoved
+                | Kind::AutomationRunStarted
+                | Kind::AutomationRunFinished => icons::FLOW,
+                Kind::ChecksFailing
+                | Kind::PrClosed
+                | Kind::ChecksPassing
+                | Kind::PrMerged
+                | Kind::PrOpened
+                | Kind::IssueFiled => icons::PULL_REQUEST,
+                Kind::ReviewPosted | Kind::AckPosted => icons::REVIEW,
+                Kind::RestartResumed | Kind::TalkQueue => icons::WORKTREE,
+            };
+            let style = match indicators::journal_event_status(*known) {
+                Some(status) => match known {
+                    Kind::AgentWaiting | Kind::NeedsYou => status.bold_style(),
+                    _ => status.style(),
+                },
+                None => match known {
+                    Kind::OrchestratorNote
+                    | Kind::OrchestratorEnded
+                    | Kind::ReviewPosted
+                    | Kind::AckPosted => Style::new().fg(moonlight::CYAN),
+                    _ => Style::new().fg(moonlight::BLUE),
+                },
+            };
+            Span::styled(format!("{icon} "), style)
+        }
         EventKind::Unknown(_) | EventKind::Unspecified => Span::styled(
             format!("{} ", icons::WORKTREE),
-            Style::new().fg(moonlight::MUTE),
+            indicators::SemanticStatus::Queued.style(),
         ),
     }
 }
@@ -773,15 +761,20 @@ fn activity_glyph(kind: &EventKind) -> Span<'static> {
 fn activity_preview_style(kind: &EventKind) -> Style {
     match kind {
         EventKind::Known(known) => match known {
-            Kind::ChecksFailing | Kind::FlowAborted | Kind::FlowNotStarted | Kind::PrClosed => {
-                Style::new().fg(moonlight::RED)
-            }
-            Kind::AgentWaiting | Kind::FlowPaused | Kind::NeedsYou => {
-                Style::new().fg(moonlight::YELLOW)
-            }
-            Kind::ChecksPassing | Kind::PrMerged | Kind::FlowLanded | Kind::FlowDone => {
-                Style::new().fg(moonlight::GREEN)
-            }
+            Kind::ChecksFailing
+            | Kind::FlowAborted
+            | Kind::FlowNotStarted
+            | Kind::PrClosed
+            | Kind::AgentWaiting
+            | Kind::FlowPaused
+            | Kind::NeedsYou
+            | Kind::ChecksPassing
+            | Kind::PrMerged
+            | Kind::FlowLanded
+            | Kind::FlowDone => indicators::journal_event_status(*known).map_or_else(
+                || indicators::SemanticStatus::Queued.style(),
+                indicators::SemanticStatus::style,
+            ),
             Kind::FlowStarted
             | Kind::StepStarted
             | Kind::FlowResumed
@@ -804,9 +797,11 @@ fn activity_preview_style(kind: &EventKind) -> Style {
             | Kind::AutomationUpdated
             | Kind::AutomationRemoved
             | Kind::AutomationRunStarted
-            | Kind::AutomationRunFinished => Style::new().fg(moonlight::MUTE),
+            | Kind::AutomationRunFinished => indicators::SemanticStatus::Queued.style(),
         },
-        EventKind::Unknown(_) | EventKind::Unspecified => Style::new().fg(moonlight::MUTE),
+        EventKind::Unknown(_) | EventKind::Unspecified => {
+            indicators::SemanticStatus::Queued.style()
+        }
     }
 }
 
@@ -2656,5 +2651,61 @@ mod tests {
             ),
             "no Reviews activity in filtered project · press Alt c to switch filter"
         );
+    }
+
+    #[test]
+    fn activity_pull_request_and_waiting_colours_match_indicators_and_recolour() {
+        use lune_protocol::github::PullNumber;
+        use lune_protocol::moonlight::{ColorScheme, Contrast};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Color;
+
+        let number = PullNumber::of(18).unwrap();
+        let open_badge: Vec<_> = indicators::PullRequestState::Open(indicators::PullChecks {
+            verdict: None,
+            conflicting: false,
+            stale: false,
+        })
+        .badge(number)
+        .collect();
+        let merged_badge: Vec<_> = indicators::PullRequestState::Merged.badge(number).collect();
+
+        let opened = activity_glyph(&EventKind::Known(Kind::PrOpened));
+        let merged = activity_glyph(&EventKind::Known(Kind::PrMerged));
+        let closed = activity_glyph(&EventKind::Known(Kind::PrClosed));
+        let waiting = activity_glyph(&EventKind::Known(Kind::NeedsYou));
+
+        assert_eq!(opened.style.fg, Some(moonlight::GREEN));
+        assert_eq!(opened.style.fg, open_badge[0].style.fg);
+        assert_eq!(merged.style.fg, Some(moonlight::MAUVE));
+        assert_eq!(merged.style.fg, merged_badge[0].style.fg);
+        assert_eq!(closed.style.fg, Some(moonlight::RED));
+        assert_eq!(waiting.style.fg, Some(moonlight::YELLOW));
+        assert!(waiting.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            activity_preview_style(&EventKind::Known(Kind::PrMerged)).fg,
+            Some(moonlight::MAUVE)
+        );
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 1));
+        let line = Line::from(vec![opened, merged, closed, waiting]);
+        buffer.set_line(0, 0, &line, 20);
+
+        let mut light = buffer.clone();
+        moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
+        for x in [0, 2, 4, 6] {
+            let dark_fg = buffer.cell((x, 0)).unwrap().fg;
+            let light_fg = light.cell((x, 0)).unwrap().fg;
+            assert_ne!(light_fg, dark_fg, "light theme recolours col {x}");
+        }
+
+        let mut colourless = buffer;
+        moonlight::Look::Colourless.recolour(&mut colourless);
+        for x in 0..20 {
+            let cell = colourless.cell((x, 0)).unwrap();
+            assert_eq!(cell.fg, Color::Reset, "colourless resets col {x} fg");
+            assert_eq!(cell.bg, Color::Reset, "colourless resets col {x} bg");
+        }
     }
 }

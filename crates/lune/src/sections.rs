@@ -1652,23 +1652,17 @@ impl OvernightOrderEntry {
     }
 
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        let (glyph, hue, bold, label, detail) = match &self.state {
-            OvernightOrderState::Queued => ("◦ ", moonlight::MUTE, false, "queued", None),
-            OvernightOrderState::Held(why) => ("⏸ ", moonlight::YELLOW, false, "held", Some(why)),
-            OvernightOrderState::Starting => ("● ", moonlight::ACCENT, true, "starting", None),
-            OvernightOrderState::Left(why) => {
-                ("● ", moonlight::ACCENT, true, "needs you", Some(why))
-            }
+        let token = indicators::overnight_order_token(&self.state);
+        let (label, detail) = match &self.state {
+            OvernightOrderState::Queued => ("queued", None),
+            OvernightOrderState::Held(why) => ("held", Some(why)),
+            OvernightOrderState::Starting => ("starting", None),
+            OvernightOrderState::Left(why) => ("needs you", Some(why)),
         };
-        let weight = if bold {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        };
-        let style = Style::new().fg(hue).add_modifier(weight);
+        let style = token.style();
         let name = format!("{} #{}", self.issue.repository(), self.issue.number().get());
         let mut lines = named_lines(
-            &Span::styled(glyph, style),
+            &token.glyph_span(),
             &name,
             Style::new().fg(moonlight::TEXT),
             width,
@@ -2094,47 +2088,18 @@ impl Entry for ReviewEntry {
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
         let group = self.group();
-        let (glyph, glyph_style, name_style) = match group {
-            ReviewGroup::NeedsPass => (
-                format!("{} ", indicators::WAITING_GLYPH),
-                Style::new()
-                    .fg(moonlight::GREEN)
-                    .add_modifier(Modifier::BOLD),
-                Style::new()
-                    .fg(moonlight::TEXT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            ReviewGroup::Findings => (
-                "● ".to_owned(),
-                Style::new()
-                    .fg(moonlight::YELLOW)
-                    .add_modifier(Modifier::BOLD),
-                Style::new().fg(moonlight::TEXT),
-            ),
-            ReviewGroup::ReadyToPost => (
-                "⇡ ".to_owned(),
-                Style::new()
-                    .fg(moonlight::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-                Style::new().fg(moonlight::TEXT),
-            ),
-            ReviewGroup::Posted => (
-                "✓ ".to_owned(),
-                Style::new().fg(moonlight::GREEN),
-                Style::new().fg(moonlight::TEXT),
-            ),
-            ReviewGroup::Acked => (
-                "✓ ".to_owned(),
-                Style::new().fg(moonlight::BLUE),
-                Style::new().fg(moonlight::TEXT),
-            ),
-            ReviewGroup::Hidden => (
-                format!("{} ", indicators::ENDED_GLYPH),
-                Style::new().fg(moonlight::MUTE),
-                Style::new().fg(moonlight::MUTE),
-            ),
+        let token = indicators::review_group_token(group);
+        let name_style = match group {
+            ReviewGroup::NeedsPass => Style::new()
+                .fg(moonlight::TEXT)
+                .add_modifier(Modifier::BOLD),
+            ReviewGroup::Hidden => Style::new().fg(moonlight::MUTE),
+            ReviewGroup::Findings
+            | ReviewGroup::ReadyToPost
+            | ReviewGroup::Posted
+            | ReviewGroup::Acked => Style::new().fg(moonlight::TEXT),
         };
-        let glyph = Span::styled(glyph, glyph_style);
+        let glyph = token.glyph_span();
         let mut lines = named_lines(&glyph, &self.named(), name_style, width);
         let mute = Style::new().fg(moonlight::MUTE);
         let counts = self.saved.counts;
@@ -2146,9 +2111,7 @@ impl Entry for ReviewEntry {
         if let Some(step) = self.ready_step() {
             pieces.push(Piece::kept(
                 step.sidebar_badge(),
-                Style::new()
-                    .fg(moonlight::GREEN)
-                    .add_modifier(Modifier::BOLD),
+                indicators::review_group_token(ReviewGroup::NeedsPass).style(),
             ));
             pieces.push(Piece::shed(found, mute));
         } else if self.is_hidden() {
@@ -3516,5 +3479,172 @@ mod tests {
             12,
             "next reveal rebuilds geometry for updated entries"
         );
+    }
+
+    #[test]
+    fn overnight_order_and_review_group_rows_match_shared_indicators_and_recolour() {
+        use lune_protocol::moonlight::{ColorScheme, Contrast};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Color;
+
+        let make_order = |state: OvernightOrderState| OvernightOrderEntry {
+            on: Machine::Local,
+            repo: "/w/lune".to_owned(),
+            issue: GitHubIssuePage::parse("https://github.com/o/r/issues/42").unwrap(),
+            night: "tonight".to_owned(),
+            state,
+        };
+
+        let cases = [
+            (
+                OvernightOrderState::Queued,
+                format!("{} ", indicators::FLOW_QUEUED_GLYPH),
+                moonlight::MUTE,
+                false,
+            ),
+            (
+                OvernightOrderState::Held("paused".to_owned()),
+                format!("{} ", indicators::FLOW_PAUSED_GLYPH),
+                moonlight::YELLOW,
+                false,
+            ),
+            (
+                OvernightOrderState::Starting,
+                format!("{} ", indicators::IDLE_GLYPH),
+                moonlight::ACCENT,
+                true,
+            ),
+            (
+                OvernightOrderState::Left("needs input".to_owned()),
+                format!("{} ", indicators::FLOW_PAUSED_GLYPH),
+                moonlight::YELLOW,
+                true,
+            ),
+        ];
+
+        let mut all_lines = Vec::new();
+        for (state, expected_glyph, expected_fg, expected_bold) in cases {
+            let entry = make_order(state);
+            let lines = entry.lines(60);
+            let glyph = &lines[0].spans[1];
+            assert_eq!(glyph.content.as_ref(), expected_glyph);
+            assert_eq!(glyph.style.fg, Some(expected_fg));
+            assert_eq!(
+                glyph.style.add_modifier.contains(Modifier::BOLD),
+                expected_bold
+            );
+            all_lines.push(lines[0].clone());
+        }
+
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let review_cases = [
+            (
+                ReviewEntry {
+                    saved: Arc::new(review(1, ReviewStage::Posted, 10)),
+                    worktree: None,
+                    watch: Some(ReviewWatchInfo {
+                        state: WatchedReviewRowState::Ready {
+                            head_sha: sha,
+                            step: CycleStepReady::reply(1, 0).unwrap(),
+                        },
+                        hidden: false,
+                    }),
+                },
+                format!("{} ", indicators::WAITING_GLYPH),
+                moonlight::YELLOW,
+                true,
+            ),
+            (
+                ReviewEntry {
+                    saved: Arc::new(review(2, ReviewStage::Findings, 20)),
+                    worktree: None,
+                    watch: None,
+                },
+                format!("{} ", indicators::IDLE_GLYPH),
+                moonlight::YELLOW,
+                true,
+            ),
+            (
+                ReviewEntry {
+                    saved: Arc::new(review(3, ReviewStage::ReadyToPost, 30)),
+                    worktree: None,
+                    watch: None,
+                },
+                format!("{} ", indicators::FLOW_CONFIRM_MERGE_GLYPH),
+                moonlight::ACCENT,
+                true,
+            ),
+            (
+                ReviewEntry {
+                    saved: Arc::new(review(4, ReviewStage::Posted, 40)),
+                    worktree: None,
+                    watch: None,
+                },
+                format!("{} ", indicators::DONE_GLYPH),
+                moonlight::GREEN,
+                false,
+            ),
+            (
+                ReviewEntry {
+                    saved: Arc::new(review(5, ReviewStage::Acked, 50)),
+                    worktree: None,
+                    watch: None,
+                },
+                format!("{} ", indicators::DONE_GLYPH),
+                moonlight::GREEN,
+                false,
+            ),
+            (
+                ReviewEntry {
+                    saved: Arc::new(review(6, ReviewStage::Findings, 60)),
+                    worktree: None,
+                    watch: Some(ReviewWatchInfo {
+                        state: WatchedReviewRowState::Quiet,
+                        hidden: true,
+                    }),
+                },
+                format!("{} ", indicators::ENDED_GLYPH),
+                moonlight::MUTE,
+                false,
+            ),
+        ];
+
+        for (entry, expected_glyph, expected_fg, expected_bold) in review_cases {
+            let lines = entry.lines(60, wall);
+            let glyph = &lines[0].spans[1];
+            assert_eq!(glyph.content.as_ref(), expected_glyph);
+            assert_eq!(glyph.style.fg, Some(expected_fg));
+            assert_eq!(
+                glyph.style.add_modifier.contains(Modifier::BOLD),
+                expected_bold
+            );
+            all_lines.push(lines[0].clone());
+        }
+
+        let height = u16::try_from(all_lines.len()).unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, height));
+        for (row, line) in all_lines.iter().enumerate() {
+            buffer.set_line(0, u16::try_from(row).unwrap(), line, 60);
+        }
+
+        let mut light = buffer.clone();
+        moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
+        for y in 0..height {
+            let dark_fg = buffer.cell((1, y)).unwrap().fg;
+            let light_fg = light.cell((1, y)).unwrap().fg;
+            assert_ne!(light_fg, dark_fg, "light theme recolours row {y}");
+        }
+
+        let mut colourless = buffer;
+        moonlight::Look::Colourless.recolour(&mut colourless);
+        for y in 0..height {
+            for x in 0..60 {
+                let cell = colourless.cell((x, y)).unwrap();
+                assert_eq!(cell.fg, Color::Reset, "colourless resets ({x}, {y}) fg");
+                assert_eq!(cell.bg, Color::Reset, "colourless resets ({x}, {y}) bg");
+            }
+        }
     }
 }

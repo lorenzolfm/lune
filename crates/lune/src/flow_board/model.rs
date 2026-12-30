@@ -409,7 +409,7 @@ impl Card {
             spins: flow.status.kind() == FlowBadgeKind::Running,
             number,
             hue: if attention.stands_out() {
-                Hue::Yellow
+                indicators::SemanticStatus::NeedsYou.hue()
             } else {
                 flow.status.hue()
             },
@@ -436,11 +436,11 @@ impl Card {
     }
 
     fn of_order(order: &OvernightOrderEntry) -> Card {
-        let (glyph, hue, attention, why) = match &order.state {
-            OvernightOrderState::Queued => ("◦", Hue::Mute, Attention::Quiet, None),
-            OvernightOrderState::Starting => ("●", Hue::Accent, Attention::Quiet, None),
-            OvernightOrderState::Held(why) => ("⏸", Hue::Yellow, Attention::Stopped, Some(why)),
-            OvernightOrderState::Left(why) => ("⏸", Hue::Yellow, Attention::NeedsYou, Some(why)),
+        let token = indicators::overnight_order_token(&order.state);
+        let (attention, why) = match &order.state {
+            OvernightOrderState::Queued | OvernightOrderState::Starting => (Attention::Quiet, None),
+            OvernightOrderState::Held(why) => (Attention::Stopped, Some(why)),
+            OvernightOrderState::Left(why) => (Attention::NeedsYou, Some(why)),
         };
         let doing = match &order.state {
             OvernightOrderState::Queued => "queued",
@@ -453,10 +453,10 @@ impl Card {
             key: CardKey::Order(order.on.clone(), order.issue.clone()),
             on: order.on.clone(),
             title: format!("{} #{number}", order.issue.repository()),
-            glyph,
+            glyph: token.glyph,
             spins: false,
             number: None,
-            hue,
+            hue: token.hue(),
             attention,
             holds_up: false,
             project: None,
@@ -993,6 +993,70 @@ impl Source<'_> {
                     }
                 })
                 .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lune_protocol::moonlight::{ColorScheme, Contrast};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line as TextLine, Span};
+
+    use super::*;
+    use crate::moonlight;
+
+    #[test]
+    fn order_cards_match_shared_indicator_tokens_and_recolour_cleanly() {
+        let states = [
+            OvernightOrderState::Queued,
+            OvernightOrderState::Starting,
+            OvernightOrderState::Held("frozen".to_owned()),
+            OvernightOrderState::Left("needs you".to_owned()),
+        ];
+
+        let mut spans = Vec::new();
+        for (idx, state) in states.into_iter().enumerate() {
+            let expected = indicators::overnight_order_token(&state);
+            let order = OvernightOrderEntry {
+                on: Machine::Local,
+                repo: "/w/lune".to_owned(),
+                issue: GitHubIssuePage::parse(&format!(
+                    "https://github.com/acme/lune/issues/{}",
+                    idx + 1
+                ))
+                .unwrap(),
+                night: "tonight".to_owned(),
+                state,
+            };
+            let card = Card::of_order(&order);
+            assert_eq!(card.glyph, expected.glyph);
+            assert_eq!(card.hue, expected.hue());
+            spans.push(Span::styled(
+                format!("{} ", card.glyph),
+                Style::new().fg(moonlight::hue(card.hue)),
+            ));
+        }
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
+        buffer.set_line(0, 0, &TextLine::from(spans), 12);
+
+        let mut light = buffer.clone();
+        moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
+        for x in [0, 2, 4, 6] {
+            let dark_fg = buffer.cell((x, 0)).unwrap().fg;
+            let light_fg = light.cell((x, 0)).unwrap().fg;
+            assert_ne!(light_fg, dark_fg, "light theme recolours col {x}");
+        }
+
+        let mut colourless = buffer;
+        moonlight::Look::Colourless.recolour(&mut colourless);
+        for x in 0..12 {
+            let cell = colourless.cell((x, 0)).unwrap();
+            assert_eq!(cell.fg, Color::Reset, "colourless resets col {x} fg");
+            assert_eq!(cell.bg, Color::Reset, "colourless resets col {x} bg");
         }
     }
 }
