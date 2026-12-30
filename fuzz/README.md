@@ -1,4 +1,4 @@
-# Scheduled mux checks
+# Scheduled fuzz and mutation checks
 
 From the repository root on Linux, build both images with Nix and run the same offline check as the publisher. Docker loads the images as `lune-fuzz:local` and `lune-mutants:local`.
 
@@ -7,7 +7,7 @@ nix build -L -f nix/garimpo.nix smoke
 ./result/bin/check-garimpo-images
 ```
 
-The check runs both fuzzers briefly, then runs the clean mux tests and one mutation shard. A mutant that survives or times out (cargo-mutants exit codes 2 and 3) does not stop the images from being published; any other failure does. The mutation image includes the Cargo sources, toolchain, Ghostty library, nextest and the repository's `.cargo/mutants.toml`. Both containers run as UID 65532 with a read-only root, writable `/tmp` and `/data`, and no network.
+Pull requests run only the fuzz checks (`fuzzSmoke`). On `main`, `smoke` also runs a small mutation shard through the Garimpo entrypoint before publishing. A surviving mutant or timeout (cargo-mutants exit code 2 or 3) does not block publication. A failed clean baseline does. The images run as UID 65532 with a read-only root, writable `/tmp` and `/data`, and no network.
 
 ## Select a slot
 
@@ -17,11 +17,32 @@ The Garimpo images workflow pushes both the commit and `main` tags to GHCR after
 | --- | --- | --- | --- | --- |
 | `screen_write` | Writes, resizes, scrolling, cell widths and cursor bounds | 30 min | 1 | 1 GiB |
 | `frame_delta` | Applying changed rows to a prior frame gives the full frame, including for lagging and scrolled viewers | 30 min | 1 | 1 GiB |
-| `lune-mux-mutants` | The mux tests catch changes to mux code | 60 min | 2 | 4 GiB |
+| `lune-mux-mutants` | Each crate’s own tests against changes to that crate | 60 min | 12 | 16 GiB |
 
-The fuzz harness is excluded in `.cargo/mutants.toml`, so `dev mutants` skips it too. `garimpo.toml` also excludes `process/macos.rs`, because the Linux image never compiles it.
+The fuzzers have a 10-second timeout per input.
 
-Use Garimpo's rotating shards for the mutation schedule. Start with 16 shards so a slot runs about 100 mutants. Garimpo enforces the slot deadline and stops mutations at the end of the slot. The fuzzers also have a 10-second timeout per input.
+## Nightly mutation rotation
+
+Keep the existing target name when syncing `garimpo.toml`. On the desktop batch lane, select **31 rotating shards**, one per idle night. After shard `30/31`, start again at `0/31`. Garimpo supplies the zero-based `--shard` argument. Round-robin assignment spreads the larger crates across nights. The slot ends at its deadline (`kill_at_end`). No schedule is enabled here.
+
+On 2026-12-30, cargo-mutants 27.1.0 listed **13,038 mutants** against the sources at `f2c17ab6` with this scope. That gives 420 or 421 per night. Shard `0/31` ran from a cold build on the x86_64 Linux desktop in **37m 26s**, with a cgroup `memory.peak` of **8.84 GiB**. The run used the Nix-built image and Garimpo entrypoint under rootless Podman with the worker’s confinement, outside the scheduler while other builds were running.
+
+| Shard | Clean build | Clean tests | Caught | Survived | Did not compile | Timed out |
+| --- | --- | --- | --- | --- | --- | --- |
+| `0/31` | 126 s | 15 s | 238 | 103 | 79 | 1 |
+
+Three parallel mutants with four build jobs or test threads each fit 12 CPUs. Keep 16 GiB for the three build trees on executable `/tmp` and compiler peaks, with swap disabled. The hour leaves about 22 minutes for variation in compilation and test timeouts. Only one full shard was measured.
+
+To recount, run `cargo mutants --list --shard 0/1` with the target’s `scope` arguments in `/workspace`. For a run, the entrypoint takes `cargo mutants --shard 0/31` followed by the same arguments. Mount a writable report directory at `/data/projects/lune/reports/$GARIMPO_RUN_ID`. Match `mutants.json` against `outcomes.json` and check `missed.txt` and `diff/` for each survivor’s file, line and change.
+
+The image carries the pinned Rust toolchain, vendored Cargo sources, nextest, Protobuf, Ghostty, CMake, Make and ALSA development files. The target covers `lune-diff`, `lune-domain`, `lune-mux`, `lune-phone`, `lune-protocol`, `lune-voice` and `lune-waits`. The phone crate is the Rust client and its tests run on Linux. The mux and protocol fuzz harnesses and macOS-specific process, terminal and audio code are excluded. The terminal helpers have the same names on both platforms, so the filter also skips their Linux implementations.
+
+| Crate left out | Reason |
+| --- | --- |
+| `lune` | The CLI integration tests invoke Git and Node.js, neither installed in the image. |
+| `luned` | Daemon tests use Git worktrees and read `nix/dev/installed.nix`, which is outside the packaged sources. |
+| `lune-macos-proc` | The whole crate is gated on macOS. |
+| `lune-phone-bindgen` | The Swift binding generator has no tests and is excluded from the vendored test set. |
 
 ## Replay a fuzz finding
 
