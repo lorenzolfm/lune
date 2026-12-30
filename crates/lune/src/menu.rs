@@ -701,13 +701,10 @@ impl Pull {
             .any(|(pull, _)| matches!(pull, Pull::Agent))
     }
 
-    fn pressed(key: &KeyEvent, work: &Work) -> Option<Pull> {
-        let KeyCode::Char(c) = key.code else {
+    fn pressed(key: &KeyEvent, work: &Work, shortcuts: SingleKeyShortcuts) -> Option<Pull> {
+        let PaneKey::Shortcut(c) = PaneKey::of(key, shortcuts) else {
             return None;
         };
-        if !bare(key) {
-            return None;
-        }
         let mut offered = Pull::offered(work).into_iter();
         offered
             .find(|(_, pasted)| pasted.key() == c)
@@ -810,6 +807,9 @@ enum KeysAt {
 struct Keys {
     root: Vec<RootEntry>,
     at: KeysAt,
+    root_selected: usize,
+    sub_selected: usize,
+    navigated: bool,
     agent: Picked,
     launch: LaunchForm,
 }
@@ -823,6 +823,9 @@ impl Keys {
         Keys {
             root: domain_tree(context),
             at: KeysAt::Root,
+            root_selected: 0,
+            sub_selected: 0,
+            navigated: false,
             agent,
             launch: LaunchForm::new(launch),
         }
@@ -849,28 +852,130 @@ impl Keys {
             .is_some_and(|(domain, _, _, _)| domain.launches_agent())
     }
 
-    fn key(&mut self, key: &KeyEvent) -> Pressed {
-        if key.code == KeyCode::Tab && bare(key) && self.starts() {
-            self.agent = self.agent.next();
-            return Pressed::Switched(self.agent.harness());
+    fn entry_count(&self) -> usize {
+        match self.at {
+            KeysAt::Root => self.root.len(),
+            KeysAt::Domain(idx) => match self.root.get(idx) {
+                Some(RootEntry::Group { entries, .. }) => entries.len(),
+                Some(RootEntry::Leaf { .. }) | None => 0,
+            },
         }
+    }
+
+    fn selected(&self) -> usize {
+        let count = self.entry_count();
+        if count == 0 {
+            return 0;
+        }
+        match self.at {
+            KeysAt::Root => self.root_selected.min(count - 1),
+            KeysAt::Domain(_) => self.sub_selected.min(count - 1),
+        }
+    }
+
+    fn set_selected(&mut self, index: usize) {
+        match self.at {
+            KeysAt::Root => self.root_selected = index,
+            KeysAt::Domain(_) => self.sub_selected = index,
+        }
+        self.navigated = true;
+    }
+
+    fn activate_selected(&mut self) -> Pressed {
+        match self.at {
+            KeysAt::Root => {
+                let Some(entry) = self.root.get(self.selected()) else {
+                    return Pressed::Nothing;
+                };
+                match entry {
+                    RootEntry::Leaf { action, .. } => Pressed::Act(*action),
+                    RootEntry::Group { .. } => {
+                        let idx = self.selected();
+                        self.root_selected = idx;
+                        self.sub_selected = 0;
+                        self.at = KeysAt::Domain(idx);
+                        Pressed::Moved
+                    }
+                }
+            }
+            KeysAt::Domain(idx) => {
+                let selected = self.selected();
+                let Some(RootEntry::Group { entries, .. }) = self.root.get(idx) else {
+                    return Pressed::Nothing;
+                };
+                entries
+                    .get(selected)
+                    .map_or(Pressed::Nothing, |entry| Pressed::Act(entry.action))
+            }
+        }
+    }
+
+    fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> Pressed {
         if closes(key) {
             return Pressed::Close;
         }
-        if !bare(key) {
-            return Pressed::Nothing;
+        if is_activate_key(key) {
+            return self.activate_selected();
         }
-        match key.code {
-            KeyCode::Backspace => match self.at {
+        match PaneKey::of(key, shortcuts) {
+            PaneKey::Bare(KeyCode::Tab) if self.starts() => {
+                self.agent = self.agent.next();
+                Pressed::Switched(self.agent.harness())
+            }
+            PaneKey::Bare(KeyCode::Backspace) => match self.at {
                 KeysAt::Domain(_) => {
                     self.at = KeysAt::Root;
                     Pressed::Moved
                 }
                 KeysAt::Root => Pressed::Close,
             },
-            KeyCode::Char(c) => self.press(c),
+            PaneKey::Bare(KeyCode::Down) => {
+                let count = self.entry_count();
+                if count == 0 {
+                    return Pressed::Nothing;
+                }
+                self.set_selected(step_index(self.selected(), count, true));
+                Pressed::Moved
+            }
+            PaneKey::Bare(KeyCode::Up) => {
+                let count = self.entry_count();
+                if count == 0 {
+                    return Pressed::Nothing;
+                }
+                self.set_selected(step_index(self.selected(), count, false));
+                Pressed::Moved
+            }
+            PaneKey::Bare(KeyCode::Home) => {
+                let count = self.entry_count();
+                if count == 0 {
+                    return Pressed::Nothing;
+                }
+                self.set_selected(0);
+                Pressed::Moved
+            }
+            PaneKey::Bare(KeyCode::End) => {
+                let count = self.entry_count();
+                if count == 0 {
+                    return Pressed::Nothing;
+                }
+                self.set_selected(count - 1);
+                Pressed::Moved
+            }
+            PaneKey::Shortcut(c) => self.press_shortcut(c, shortcuts),
             _ => Pressed::Nothing,
         }
+    }
+
+    fn press_shortcut(&mut self, key: char, shortcuts: SingleKeyShortcuts) -> Pressed {
+        let direct = self.press(key);
+        if direct != Pressed::Nothing || shortcuts != SingleKeyShortcuts::Alt {
+            return direct;
+        }
+        let alternate = alt_char(&PANE_ALT_REMAPS, key);
+        if alternate == key {
+            return Pressed::Nothing;
+        }
+        self.press(alternate)
     }
 
     fn press(&mut self, key: char) -> Pressed {
@@ -882,6 +987,8 @@ impl Keys {
                 match &self.root[at] {
                     RootEntry::Leaf { action, .. } => Pressed::Act(*action),
                     RootEntry::Group { .. } => {
+                        self.root_selected = at;
+                        self.sub_selected = 0;
                         self.at = KeysAt::Domain(at);
                         Pressed::Moved
                     }
@@ -898,6 +1005,61 @@ impl Keys {
             }
         }
     }
+}
+
+fn is_activate_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.is_empty()
+        && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+}
+
+const fn step_index(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % len
+    } else if current == 0 {
+        len - 1
+    } else {
+        current - 1
+    }
+}
+
+fn alt_key_collides(key: char, all_keys: &[char]) -> bool {
+    PANE_ALT_REMAPS
+        .iter()
+        .any(|&(primary, alternate)| alternate == key && all_keys.contains(&primary))
+}
+
+fn menu_key_badges(
+    keys: &[char],
+    selected: usize,
+    show_cursor: bool,
+    shortcuts: SingleKeyShortcuts,
+) -> (Vec<String>, usize) {
+    let labels: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(row, &key)| {
+            let label = match shortcuts {
+                SingleKeyShortcuts::Alt if alt_key_collides(key, keys) => None,
+                _ => pane_key_label(key, shortcuts),
+            };
+            match label {
+                Some(label) => label,
+                None if show_cursor && row == selected => GROUP.to_owned(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    let column = labels
+        .iter()
+        .map(|label| label.width())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    (labels, column)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5117,6 +5279,13 @@ pub enum Briefed {
     Agent(Machine, SessionName, TerminalKey),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchOption {
+    Model,
+    Effort,
+    Mode,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Key(KeyEvent),
@@ -5124,6 +5293,9 @@ pub enum Choice {
     Skill(Name),
     Flow(WorktreeId),
     FlowHarness(FlowHarness),
+    MenuEntry(char),
+    Launch(LaunchOption),
+    Pull(Pull),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -5340,9 +5512,47 @@ impl ModelEdit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LaunchFocus {
+    #[default]
+    Submit,
+    Agent,
+    Model,
+    Effort,
+    Mode,
+}
+
+impl LaunchFocus {
+    const ALL: [LaunchFocus; 5] = [
+        LaunchFocus::Submit,
+        LaunchFocus::Agent,
+        LaunchFocus::Model,
+        LaunchFocus::Effort,
+        LaunchFocus::Mode,
+    ];
+
+    fn step(self, forward: bool) -> LaunchFocus {
+        let index = LaunchFocus::ALL
+            .into_iter()
+            .position(|item| item == self)
+            .unwrap_or(0);
+        LaunchFocus::ALL[step_index(index, LaunchFocus::ALL.len(), forward)]
+    }
+
+    const fn option(self) -> Option<LaunchOption> {
+        match self {
+            LaunchFocus::Model => Some(LaunchOption::Model),
+            LaunchFocus::Effort => Some(LaunchOption::Effort),
+            LaunchFocus::Mode => Some(LaunchOption::Mode),
+            LaunchFocus::Submit | LaunchFocus::Agent => None,
+        }
+    }
+}
+
 struct LaunchForm {
     choices: LaunchChoices,
     editing: Option<ModelEdit>,
+    focus: LaunchFocus,
 }
 
 impl LaunchForm {
@@ -5350,11 +5560,16 @@ impl LaunchForm {
         LaunchForm {
             choices,
             editing: None,
+            focus: LaunchFocus::Submit,
         }
     }
 
     const fn editing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    const fn reset_focus(&mut self) {
+        self.focus = LaunchFocus::Submit;
     }
 
     fn pick(
@@ -5370,28 +5585,38 @@ impl LaunchForm {
         InteractiveWants::KeepLaunch(harness, options)
     }
 
-    fn key(&mut self, harness: Harness, key: &KeyEvent) -> Option<InteractiveWants> {
-        if let Some(edit) = self.editing.take() {
-            return Some(self.key_editing(harness, edit, key));
-        }
-        if !bare(key) {
-            return None;
-        }
-        match key.code {
-            KeyCode::Char('m') => {
+    fn activate(&mut self, harness: Harness, option: LaunchOption) -> InteractiveWants {
+        match option {
+            LaunchOption::Model => {
                 let model = self.choices.picked(harness).model.as_ref();
                 self.editing = Some(ModelEdit {
                     input: model.map(ModelName::to_string).unwrap_or_default(),
                     wrong: None,
                 });
-                Some(InteractiveWants::Nothing)
+                InteractiveWants::Nothing
             }
-            KeyCode::Char('e') => Some(self.pick(harness, |options| {
+            LaunchOption::Effort => self.pick(harness, |options| {
                 options.effort = Effort::next_for_harness(options.effort, harness);
-            })),
-            KeyCode::Char('p') => Some(self.pick(harness, |options| {
+            }),
+            LaunchOption::Mode => self.pick(harness, |options| {
                 options.permission_mode = PermissionMode::next_of(options.permission_mode);
-            })),
+            }),
+        }
+    }
+
+    fn key(
+        &mut self,
+        harness: Harness,
+        key: &KeyEvent,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<InteractiveWants> {
+        if let Some(edit) = self.editing.take() {
+            return Some(self.key_editing(harness, edit, key));
+        }
+        match PaneKey::of(key, shortcuts) {
+            PaneKey::Shortcut('m') => Some(self.activate(harness, LaunchOption::Model)),
+            PaneKey::Shortcut('e') => Some(self.activate(harness, LaunchOption::Effort)),
+            PaneKey::Shortcut('p') => Some(self.activate(harness, LaunchOption::Mode)),
             _ => None,
         }
     }
@@ -5435,49 +5660,67 @@ impl LaunchForm {
         true
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders launch option rows with shortcut mode and focus state"
+    )]
     fn render_lines(
         &self,
         harness: Harness,
         inner: usize,
         width: usize,
+        shortcuts: SingleKeyShortcuts,
+        focused: Option<LaunchOption>,
         body: &mut Vec<Line<'static>>,
         spots: &mut Spots<Choice>,
     ) -> Option<(usize, u16)> {
+        let options = [
+            ('m', LaunchOption::Model, "Model"),
+            ('e', LaunchOption::Effort, "Effort"),
+            ('p', LaunchOption::Mode, "Mode"),
+        ];
+        let keys = ['m', 'e', 'p'];
+        let focused_index = focused.map_or(usize::MAX, |opt| match opt {
+            LaunchOption::Model => 0,
+            LaunchOption::Effort => 1,
+            LaunchOption::Mode => 2,
+        });
+        let (key_labels, column) =
+            menu_key_badges(&keys, focused_index, focused.is_some(), shortcuts);
         let picked = self.choices.picked(harness);
         let default = self.choices.default_of(harness);
         let model = match &self.editing {
-            Some(edit) => edit.shown(launch_option_room("Model", inner).saturating_sub(1)),
+            Some(edit) => edit.shown(launch_option_room("Model", column, inner).saturating_sub(1)),
             None => picked_or_default(
                 picked.model.as_ref().map(ModelName::as_str),
                 default.model.as_ref().map(ModelName::as_str),
-                launch_option_room("Model", inner),
+                launch_option_room("Model", column, inner),
             ),
         };
         let text_cursor = self.editing.as_ref().map(|_| {
-            let column = launch_option_lead("Model") + model.width();
-            (body.len(), u16::try_from(column).unwrap_or(u16::MAX))
+            let column_at = launch_option_lead("Model", column) + model.width();
+            (body.len(), u16::try_from(column_at).unwrap_or(u16::MAX))
         });
         let effort = picked_or_default(
             picked.effort.map(Effort::as_str),
             default.effort.map(Effort::as_str),
-            launch_option_room("Effort", inner),
+            launch_option_room("Effort", column, inner),
         );
         let mode = picked_or_default(
             picked.permission_mode.map(PermissionMode::label),
             default.permission_mode.map(PermissionMode::label),
-            launch_option_room("Mode", inner),
+            launch_option_room("Mode", column, inner),
         );
-        for (key, label, value) in [
-            ('m', "Model", model),
-            ('e', "Effort", effort),
-            ('p', "Mode", mode),
-        ] {
-            spots.add(
-                body.len(),
-                0..width,
-                Choice::Key(KeyEvent::from(KeyCode::Char(key))),
-            );
-            body.push(launch_option_line(key, label, &value, inner));
+        let values = [model, effort, mode];
+        for (((_, option, label), key_label), value) in
+            options.into_iter().zip(key_labels).zip(values)
+        {
+            spots.add(body.len(), 0..width, Choice::Launch(option));
+            let mut line = launch_option_line(&key_label, column, label, &value, inner);
+            if focused == Some(option) {
+                line = line.style(Style::new().bg(BOX_HIGHLIGHT));
+            }
+            body.push(line);
         }
         if let Some(notice) = self.choices.resolved(harness).permission_notice(harness) {
             body.extend(wrap(&notice, width, Style::new().fg(TAG)));
@@ -5504,20 +5747,27 @@ fn picked_or_default(picked: Option<&str>, default: Option<&str>, room: usize) -
     }
 }
 
-fn launch_option_lead(label: &str) -> usize {
-    " m  : ".len() + label.width()
+fn launch_option_lead(label: &str, column: usize) -> usize {
+    1 + column + GAP + label.width() + 2
 }
 
-fn launch_option_room(label: &str, inner: usize) -> usize {
-    inner.saturating_sub(launch_option_lead(label))
+fn launch_option_room(label: &str, column: usize, inner: usize) -> usize {
+    inner.saturating_sub(launch_option_lead(label, column))
 }
 
-fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line<'static> {
-    let shown = sidebar::cut(value, launch_option_room(label, inner));
+fn launch_option_line(
+    key_label: &str,
+    column: usize,
+    label: &str,
+    value: &str,
+    inner: usize,
+) -> Line<'static> {
+    let shown = sidebar::cut(value, launch_option_room(label, column, inner));
+    let pad = column.saturating_sub(key_label.width()) + GAP;
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(key.to_string(), Style::new().fg(ACCENT)),
-        Span::raw("  "),
+        Span::styled(key_label.to_owned(), Style::new().fg(ACCENT)),
+        Span::raw(" ".repeat(pad)),
         Span::styled(format!("{label}: "), Style::new().fg(NAME)),
         Span::raw(shown),
     ])
@@ -5762,6 +6012,8 @@ enum InteractiveStage {
         agent: Harness,
         launch: LaunchForm,
         wrong: Option<String>,
+        selected: usize,
+        navigated: bool,
     },
     Typing {
         keys: Keys,
@@ -6000,6 +6252,8 @@ impl InteractiveMenu {
                 agent,
                 launch: LaunchForm::new(launch),
                 wrong: None,
+                selected: 0,
+                navigated: false,
             },
             skills_asked: None,
         }
@@ -6221,6 +6475,8 @@ impl InteractiveMenu {
                 placing,
             )),
             Offer::NewAgent(place) => {
+                let mut keys = keys;
+                keys.launch.reset_focus();
                 let resolves = place.resolves();
                 stays(
                     InteractiveStage::NewAgent { keys, resolves },
@@ -6228,16 +6484,20 @@ impl InteractiveMenu {
                     skills_asked,
                 )
             }
-            Offer::SwitchHarness(beside, dir, pr_page) => stays(
-                InteractiveStage::SwitchHarness {
-                    keys,
-                    beside,
-                    dir,
-                    pr_page,
-                },
-                InteractiveWants::Nothing,
-                skills_asked,
-            ),
+            Offer::SwitchHarness(beside, dir, pr_page) => {
+                let mut keys = keys;
+                keys.launch.reset_focus();
+                stays(
+                    InteractiveStage::SwitchHarness {
+                        keys,
+                        beside,
+                        dir,
+                        pr_page,
+                    },
+                    InteractiveWants::Nothing,
+                    skills_asked,
+                )
+            }
             Offer::SleepView(view) => {
                 InteractiveDid::Closed(Done::SleepView(context.machine().clone(), view))
             }
@@ -6543,7 +6803,7 @@ impl InteractiveMenu {
             )
         };
         match stage {
-            InteractiveStage::Choosing(mut keys) => match keys.key(key) {
+            InteractiveStage::Choosing(mut keys) => match keys.key(key, shortcuts) {
                 Pressed::Close => InteractiveDid::Closed(Done::Nothing),
                 Pressed::Switched(agent) => stays(
                     InteractiveStage::Choosing(keys),
@@ -6638,31 +6898,69 @@ impl InteractiveMenu {
             }
             InteractiveStage::NewAgent { mut keys, resolves } => {
                 let harness = keys.agent.harness();
-                let wants = if let Some(wants) = keys.launch.key(harness, key) {
-                    wants
+                let wants = if keys.launch.editing() {
+                    keys.launch
+                        .key(harness, key, shortcuts)
+                        .unwrap_or(InteractiveWants::Nothing)
                 } else if closes(key) {
                     return InteractiveDid::Closed(Done::Nothing);
-                } else if !bare(key) {
-                    InteractiveWants::Nothing
-                } else if key.code == KeyCode::Backspace {
-                    return stays(
-                        InteractiveStage::Choosing(keys),
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    );
-                } else if key.code == KeyCode::Tab {
-                    keys.agent = keys.agent.next();
-                    InteractiveWants::Keep(keys.agent.harness())
-                } else if key.code == KeyCode::Enter {
-                    let options = keys.launch.choices.resolved(harness);
-                    return InteractiveDid::Closed(match Argv::launch(harness, &options, None) {
-                        Ok(argv) => {
-                            resolves.open(context.machine(), Opens::Command(argv), Placing::Tab)
+                } else if is_activate_key(key) {
+                    match keys.launch.focus {
+                        LaunchFocus::Submit => {
+                            let options = keys.launch.choices.resolved(harness);
+                            return InteractiveDid::Closed(
+                                match Argv::launch(harness, &options, None) {
+                                    Ok(argv) => resolves.open(
+                                        context.machine(),
+                                        Opens::Command(argv),
+                                        Placing::Tab,
+                                    ),
+                                    Err(why) => unstarted(agents::name(harness), &why),
+                                },
+                            );
                         }
-                        Err(why) => unstarted(agents::name(harness), &why),
-                    });
+                        LaunchFocus::Agent => {
+                            keys.agent = keys.agent.next();
+                            InteractiveWants::Keep(keys.agent.harness())
+                        }
+                        LaunchFocus::Model => keys.launch.activate(harness, LaunchOption::Model),
+                        LaunchFocus::Effort => keys.launch.activate(harness, LaunchOption::Effort),
+                        LaunchFocus::Mode => keys.launch.activate(harness, LaunchOption::Mode),
+                    }
+                } else if let Some(wants) = keys.launch.key(harness, key, shortcuts) {
+                    wants
                 } else {
-                    InteractiveWants::Nothing
+                    match PaneKey::of(key, shortcuts) {
+                        PaneKey::Bare(KeyCode::Backspace) => {
+                            keys.launch.reset_focus();
+                            return stays(
+                                InteractiveStage::Choosing(keys),
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            );
+                        }
+                        PaneKey::Bare(KeyCode::Tab) => {
+                            keys.agent = keys.agent.next();
+                            InteractiveWants::Keep(keys.agent.harness())
+                        }
+                        PaneKey::Bare(KeyCode::Down) => {
+                            keys.launch.focus = keys.launch.focus.step(true);
+                            InteractiveWants::Nothing
+                        }
+                        PaneKey::Bare(KeyCode::Up) => {
+                            keys.launch.focus = keys.launch.focus.step(false);
+                            InteractiveWants::Nothing
+                        }
+                        PaneKey::Bare(KeyCode::Home) => {
+                            keys.launch.focus = LaunchFocus::Agent;
+                            InteractiveWants::Nothing
+                        }
+                        PaneKey::Bare(KeyCode::End) => {
+                            keys.launch.focus = LaunchFocus::Mode;
+                            InteractiveWants::Nothing
+                        }
+                        _ => InteractiveWants::Nothing,
+                    }
                 };
                 stays(
                     InteractiveStage::NewAgent { keys, resolves },
@@ -6677,36 +6975,70 @@ impl InteractiveMenu {
                 pr_page,
             } => {
                 let harness = keys.agent.harness();
-                let wants = if let Some(wants) = keys.launch.key(harness, key) {
-                    wants
+                let wants = if keys.launch.editing() {
+                    keys.launch
+                        .key(harness, key, shortcuts)
+                        .unwrap_or(InteractiveWants::Nothing)
                 } else if closes(key) {
                     return InteractiveDid::Closed(Done::Nothing);
-                } else if !bare(key) {
-                    InteractiveWants::Nothing
-                } else if key.code == KeyCode::Backspace {
-                    return stays(
-                        InteractiveStage::Choosing(keys),
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    );
-                } else if key.code == KeyCode::Tab {
-                    keys.agent = keys.agent.next();
-                    InteractiveWants::Keep(keys.agent.harness())
-                } else if key.code == KeyCode::Enter {
-                    let options = keys.launch.choices.resolved(harness);
-                    return pending(
-                        keys,
-                        StartWait(StartWaitKind::Handoff {
-                            beside,
-                            dir,
-                            pr_page,
-                            harness,
-                            options,
-                        }),
-                        skills_asked,
-                    );
+                } else if is_activate_key(key) {
+                    match keys.launch.focus {
+                        LaunchFocus::Submit => {
+                            let options = keys.launch.choices.resolved(harness);
+                            return pending(
+                                keys,
+                                StartWait(StartWaitKind::Handoff {
+                                    beside,
+                                    dir,
+                                    pr_page,
+                                    harness,
+                                    options,
+                                }),
+                                skills_asked,
+                            );
+                        }
+                        LaunchFocus::Agent => {
+                            keys.agent = keys.agent.next();
+                            InteractiveWants::Keep(keys.agent.harness())
+                        }
+                        LaunchFocus::Model => keys.launch.activate(harness, LaunchOption::Model),
+                        LaunchFocus::Effort => keys.launch.activate(harness, LaunchOption::Effort),
+                        LaunchFocus::Mode => keys.launch.activate(harness, LaunchOption::Mode),
+                    }
+                } else if let Some(wants) = keys.launch.key(harness, key, shortcuts) {
+                    wants
                 } else {
-                    InteractiveWants::Nothing
+                    match PaneKey::of(key, shortcuts) {
+                        PaneKey::Bare(KeyCode::Backspace) => {
+                            keys.launch.reset_focus();
+                            return stays(
+                                InteractiveStage::Choosing(keys),
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            );
+                        }
+                        PaneKey::Bare(KeyCode::Tab) => {
+                            keys.agent = keys.agent.next();
+                            InteractiveWants::Keep(keys.agent.harness())
+                        }
+                        PaneKey::Bare(KeyCode::Down) => {
+                            keys.launch.focus = keys.launch.focus.step(true);
+                            InteractiveWants::Nothing
+                        }
+                        PaneKey::Bare(KeyCode::Up) => {
+                            keys.launch.focus = keys.launch.focus.step(false);
+                            InteractiveWants::Nothing
+                        }
+                        PaneKey::Bare(KeyCode::Home) => {
+                            keys.launch.focus = LaunchFocus::Agent;
+                            InteractiveWants::Nothing
+                        }
+                        PaneKey::Bare(KeyCode::End) => {
+                            keys.launch.focus = LaunchFocus::Mode;
+                            InteractiveWants::Nothing
+                        }
+                        _ => InteractiveWants::Nothing,
+                    }
                 };
                 stays(
                     InteractiveStage::SwitchHarness {
@@ -6724,9 +7056,87 @@ impl InteractiveMenu {
                 agent,
                 mut launch,
                 wrong,
+                mut selected,
+                mut navigated,
             } => {
-                let tuned = if Pull::launches_agent(&work) {
-                    launch.key(agent, key)
+                let launches_agent = Pull::launches_agent(&work);
+                let row_count = if launches_agent { 7 } else { 4 };
+                selected = selected.min(row_count - 1);
+                if launch.editing() {
+                    let wants = launch
+                        .key(agent, key, shortcuts)
+                        .unwrap_or(InteractiveWants::Nothing);
+                    return stays(
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent,
+                            launch,
+                            wrong,
+                            selected,
+                            navigated,
+                        },
+                        wants,
+                        skills_asked,
+                    );
+                }
+                if closes(key) {
+                    return InteractiveDid::Closed(Done::Nothing);
+                }
+                if is_activate_key(key) {
+                    let offered = Pull::offered(&work);
+                    if let Some((pull, _)) = offered.get(selected).copied() {
+                        return match Pulls::of(pull, agent).map(|it| it.launching(&launch.choices))
+                        {
+                            Ok(pulls) => InteractiveDid::Pulls(MakingMenu::start_pull(
+                                number,
+                                context.clone(),
+                                work,
+                                pulls,
+                            )),
+                            Err(why) => InteractiveDid::Closed(unstarted(&work, &why)),
+                        };
+                    }
+                    if selected == 3 {
+                        let agent = agents::next(agent);
+                        return stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Keep(agent),
+                            skills_asked,
+                        );
+                    }
+                    if launches_agent {
+                        let option = match selected {
+                            4 => Some(LaunchOption::Model),
+                            5 => Some(LaunchOption::Effort),
+                            6 => Some(LaunchOption::Mode),
+                            _ => None,
+                        };
+                        if let Some(option) = option {
+                            let wants = launch.activate(agent, option);
+                            return stays(
+                                InteractiveStage::PullChoosing {
+                                    work,
+                                    agent,
+                                    launch,
+                                    wrong,
+                                    selected,
+                                    navigated,
+                                },
+                                wants,
+                                skills_asked,
+                            );
+                        }
+                    }
+                }
+                let tuned = if launches_agent {
+                    launch.key(agent, key, shortcuts)
                 } else {
                     None
                 };
@@ -6737,47 +7147,117 @@ impl InteractiveMenu {
                             agent,
                             launch,
                             wrong,
+                            selected,
+                            navigated,
                         },
                         wants,
                         skills_asked,
                     );
                 }
-                if closes(key) || (key.code == KeyCode::Backspace && bare(key)) {
-                    return InteractiveDid::Closed(Done::Nothing);
-                }
-                if key.code == KeyCode::Tab && bare(key) {
-                    let agent = agents::next(agent);
-                    return stays(
-                        InteractiveStage::PullChoosing {
+                match PaneKey::of(key, shortcuts) {
+                    PaneKey::Bare(KeyCode::Backspace) => InteractiveDid::Closed(Done::Nothing),
+                    PaneKey::Bare(KeyCode::Tab) => {
+                        let agent = agents::next(agent);
+                        stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Keep(agent),
+                            skills_asked,
+                        )
+                    }
+                    PaneKey::Bare(KeyCode::Down) => {
+                        selected = step_index(selected, row_count, true);
+                        navigated = true;
+                        stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        )
+                    }
+                    PaneKey::Bare(KeyCode::Up) => {
+                        selected = step_index(selected, row_count, false);
+                        navigated = true;
+                        stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        )
+                    }
+                    PaneKey::Bare(KeyCode::Home) => {
+                        selected = 0;
+                        navigated = true;
+                        stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        )
+                    }
+                    PaneKey::Bare(KeyCode::End) => {
+                        selected = row_count - 1;
+                        navigated = true;
+                        stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        )
+                    }
+                    _ => match Pull::pressed(key, &work, shortcuts)
+                        .map(|pull| Pulls::of(pull, agent).map(|it| it.launching(&launch.choices)))
+                    {
+                        Some(Ok(pulls)) => InteractiveDid::Pulls(MakingMenu::start_pull(
+                            number,
+                            context.clone(),
                             work,
-                            agent,
-                            launch,
-                            wrong,
-                        },
-                        InteractiveWants::Keep(agent),
-                        skills_asked,
-                    );
-                }
-                match Pull::pressed(key, &work)
-                    .map(|pull| Pulls::of(pull, agent).map(|it| it.launching(&launch.choices)))
-                {
-                    Some(Ok(pulls)) => InteractiveDid::Pulls(MakingMenu::start_pull(
-                        number,
-                        context.clone(),
-                        work,
-                        pulls,
-                    )),
-                    Some(Err(why)) => InteractiveDid::Closed(unstarted(&work, &why)),
-                    None => stays(
-                        InteractiveStage::PullChoosing {
-                            work,
-                            agent,
-                            launch,
-                            wrong,
-                        },
-                        InteractiveWants::Nothing,
-                        skills_asked,
-                    ),
+                            pulls,
+                        )),
+                        Some(Err(why)) => InteractiveDid::Closed(unstarted(&work, &why)),
+                        None => stays(
+                            InteractiveStage::PullChoosing {
+                                work,
+                                agent,
+                                launch,
+                                wrong,
+                                selected,
+                                navigated,
+                            },
+                            InteractiveWants::Nothing,
+                            skills_asked,
+                        ),
+                    },
                 }
             }
             InteractiveStage::Swept { keys, dir, plan } => {
@@ -7067,6 +7547,142 @@ impl InteractiveMenu {
         InteractiveDid::Interactive(self, InteractiveWants::Nothing)
     }
 
+    pub fn pick_menu_entry(self, key: char) -> InteractiveDid {
+        let InteractiveMenu {
+            number,
+            context,
+            stage,
+            skills_asked,
+        } = self;
+        let InteractiveStage::Choosing(mut keys) = stage else {
+            return InteractiveDid::Interactive(
+                InteractiveMenu {
+                    number,
+                    context,
+                    stage,
+                    skills_asked,
+                },
+                InteractiveWants::Nothing,
+            );
+        };
+        match keys.press(key) {
+            Pressed::Close => InteractiveDid::Closed(Done::Nothing),
+            Pressed::Switched(agent) => InteractiveDid::Interactive(
+                InteractiveMenu {
+                    number,
+                    context: context.choosing(),
+                    stage: InteractiveStage::Choosing(keys),
+                    skills_asked,
+                },
+                InteractiveWants::Keep(agent),
+            ),
+            Pressed::Moved | Pressed::Nothing => InteractiveDid::Interactive(
+                InteractiveMenu {
+                    number,
+                    context: context.choosing(),
+                    stage: InteractiveStage::Choosing(keys),
+                    skills_asked,
+                },
+                InteractiveWants::Nothing,
+            ),
+            Pressed::Act(action) => {
+                let acting = context.acting(action);
+                match acting.own_offer(action) {
+                    Some(offer) => InteractiveMenu::act(
+                        number,
+                        &acting,
+                        keys,
+                        offer,
+                        Begun::Menu,
+                        skills_asked,
+                    ),
+                    None => InteractiveDid::Interactive(
+                        InteractiveMenu {
+                            number,
+                            context: context.choosing(),
+                            stage: InteractiveStage::Choosing(keys),
+                            skills_asked,
+                        },
+                        InteractiveWants::Nothing,
+                    ),
+                }
+            }
+        }
+    }
+
+    pub fn pick_launch_option(mut self, option: LaunchOption) -> InteractiveDid {
+        let wants = match &mut self.stage {
+            InteractiveStage::NewAgent { keys, .. }
+            | InteractiveStage::SwitchHarness { keys, .. } => {
+                let harness = keys.agent.harness();
+                keys.launch.activate(harness, option)
+            }
+            InteractiveStage::PullChoosing {
+                work,
+                agent,
+                launch,
+                ..
+            } if Pull::launches_agent(work) => launch.activate(*agent, option),
+            _ => InteractiveWants::Nothing,
+        };
+        InteractiveDid::Interactive(self, wants)
+    }
+
+    pub fn pick_pull(self, pull: Pull) -> InteractiveDid {
+        let InteractiveMenu {
+            number,
+            context,
+            stage,
+            skills_asked,
+        } = self;
+        let InteractiveStage::PullChoosing {
+            work,
+            agent,
+            launch,
+            wrong,
+            selected,
+            navigated,
+        } = stage
+        else {
+            return InteractiveDid::Interactive(
+                InteractiveMenu {
+                    number,
+                    context,
+                    stage,
+                    skills_asked,
+                },
+                InteractiveWants::Nothing,
+            );
+        };
+        if !Pull::offered(&work)
+            .into_iter()
+            .any(|(offered, _)| offered == pull)
+        {
+            return InteractiveDid::Interactive(
+                InteractiveMenu {
+                    number,
+                    context,
+                    stage: InteractiveStage::PullChoosing {
+                        work,
+                        agent,
+                        launch,
+                        wrong,
+                        selected,
+                        navigated,
+                    },
+                    skills_asked,
+                },
+                InteractiveWants::Nothing,
+            );
+        }
+        match Pulls::of(pull, agent).map(|it| it.launching(&launch.choices)) {
+            Ok(pulls) => {
+                InteractiveDid::Pulls(MakingMenu::start_pull(number, context, work, pulls))
+            }
+            Err(why) => InteractiveDid::Closed(unstarted(&work, &why)),
+        }
+    }
+
     pub fn scroll(&mut self, by: isize) {
         if let InteractiveStage::Skills { skills, .. } = &mut self.stage {
             skills.scroll(by);
@@ -7155,13 +7771,39 @@ impl InteractiveMenu {
                     0..width,
                     Choice::Key(KeyEvent::from(KeyCode::Tab)),
                 );
-                body.push(agent_line(keys.agent, inner));
+                let mut agent_row = agent_line(keys.agent, inner);
+                if keys.launch.focus == LaunchFocus::Agent {
+                    agent_row = agent_row.style(Style::new().bg(BOX_HIGHLIGHT));
+                }
+                body.push(agent_row);
                 let harness = keys.agent.harness();
-                text_cursor = keys
-                    .launch
-                    .render_lines(harness, inner, width, &mut body, &mut spots);
+                text_cursor = keys.launch.render_lines(
+                    harness,
+                    inner,
+                    width,
+                    shortcuts,
+                    keys.launch.focus.option(),
+                    &mut body,
+                    &mut spots,
+                );
+                let cursor_active = shortcuts != SingleKeyShortcuts::Enabled
+                    || keys.launch.focus != LaunchFocus::Submit;
                 let hints: &[(Hint, &str)] = if keys.launch.editing() {
                     &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
+                } else if cursor_active && keys.launch.focus != LaunchFocus::Submit {
+                    &[
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Select"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Close"),
+                    ]
+                } else if cursor_active {
+                    &[
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Launch"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Close"),
+                    ]
                 } else {
                     &[
                         (Hint::Enter, "Launch"),
@@ -7178,13 +7820,39 @@ impl InteractiveMenu {
                     0..width,
                     Choice::Key(KeyEvent::from(KeyCode::Tab)),
                 );
-                body.push(agent_line(keys.agent, inner));
+                let mut agent_row = agent_line(keys.agent, inner);
+                if keys.launch.focus == LaunchFocus::Agent {
+                    agent_row = agent_row.style(Style::new().bg(BOX_HIGHLIGHT));
+                }
+                body.push(agent_row);
                 let harness = keys.agent.harness();
-                text_cursor = keys
-                    .launch
-                    .render_lines(harness, inner, width, &mut body, &mut spots);
+                text_cursor = keys.launch.render_lines(
+                    harness,
+                    inner,
+                    width,
+                    shortcuts,
+                    keys.launch.focus.option(),
+                    &mut body,
+                    &mut spots,
+                );
+                let cursor_active = shortcuts != SingleKeyShortcuts::Enabled
+                    || keys.launch.focus != LaunchFocus::Submit;
                 let hints: &[(Hint, &str)] = if keys.launch.editing() {
                     &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
+                } else if cursor_active && keys.launch.focus != LaunchFocus::Submit {
+                    &[
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Select"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Close"),
+                    ]
+                } else if cursor_active {
+                    &[
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Switch"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Close"),
+                    ]
                 } else {
                     &[
                         (Hint::Enter, "Switch"),
@@ -7204,36 +7872,74 @@ impl InteractiveMenu {
                 agent,
                 launch,
                 wrong,
+                selected,
+                navigated,
             } => {
-                let entry = |(_, pasted): (Pull, Pasted)| SubEntry {
-                    key: pasted.key(),
-                    label: pasted.action().name(),
-                    action: pasted.action(),
-                };
-                let entries = Pull::offered(work).map(entry);
-                spots = sub_spots(&entries, width).map(Choice::Key);
-                let mut body: Vec<_> = entries.iter().map(|entry| sub_line(entry, inner)).collect();
+                let offered = Pull::offered(work);
+                let cursor_active = shortcuts != SingleKeyShortcuts::Enabled || *navigated;
+                let entry_keys: [char; 3] = offered.map(|(_, pasted)| pasted.key());
+                let (key_labels, column) =
+                    menu_key_badges(&entry_keys, *selected, cursor_active, shortcuts);
+                let mut body = Vec::with_capacity(offered.len() + 4);
+                for (row, ((pull, pasted), key_label)) in
+                    offered.into_iter().zip(key_labels).enumerate()
+                {
+                    spots.add(row, 0..width, Choice::Pull(pull));
+                    let mut line = keys_line_of(&key_label, column, pasted.action().name(), inner);
+                    if cursor_active && *selected == row {
+                        line = line.style(Style::new().bg(BOX_HIGHLIGHT));
+                    }
+                    body.push(line);
+                }
                 spots.add(
                     body.len(),
                     0..width,
                     Choice::Key(KeyEvent::from(KeyCode::Tab)),
                 );
-                body.push(agent_line(Picked::ByYou(*agent), inner));
+                let mut agent_row = agent_line(Picked::ByYou(*agent), inner);
+                if cursor_active && *selected == 3 {
+                    agent_row = agent_row.style(Style::new().bg(BOX_HIGHLIGHT));
+                }
+                body.push(agent_row);
                 if Pull::launches_agent(work) {
-                    text_cursor = launch.render_lines(*agent, inner, width, &mut body, &mut spots);
+                    let focused_option = if cursor_active {
+                        match *selected {
+                            4 => Some(LaunchOption::Model),
+                            5 => Some(LaunchOption::Effort),
+                            6 => Some(LaunchOption::Mode),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    text_cursor = launch.render_lines(
+                        *agent,
+                        inner,
+                        width,
+                        shortcuts,
+                        focused_option,
+                        &mut body,
+                        &mut spots,
+                    );
                 }
                 if let Some(wrong) = wrong {
                     body.extend(wrap(wrong, width, Style::new().fg(moonlight::RED)));
                 }
                 let hints: &[(Hint, &str)] = if launch.editing() {
                     &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
+                } else if cursor_active {
+                    &[
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Select"),
+                        (Hint::Esc, "Close"),
+                    ]
                 } else {
                     &[(Hint::Esc, "Close")]
                 };
                 (work.tab(), whence(work), body, keyed(width, hints))
             }
             InteractiveStage::Choosing(keys) => {
-                return shown_keys(keys, true, right, width);
+                return shown_keys(keys, true, right, width, shortcuts);
             }
             InteractiveStage::Asking { keys, asks, .. } => {
                 let yes = pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'));
@@ -7632,7 +8338,7 @@ impl WaitingMenu {
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let (title, right, body, (footer, keys)) = match &self.wait.0 {
             WaitKind::Reading { .. } => {
-                return shown_keys(&self.keys, false, right, width);
+                return shown_keys(&self.keys, false, right, width, SingleKeyShortcuts::Enabled);
             }
             WaitKind::Sweeping { .. } | WaitKind::Pruning { .. } => {
                 let repository = self
@@ -8195,6 +8901,8 @@ impl PullingMenu {
                 agent,
                 launch: LaunchForm::new(LaunchChoices::default()),
                 wrong,
+                selected: 0,
+                navigated: false,
             };
             return PulledDid::Ask(Box::new(InteractiveMenu {
                 number,
@@ -8398,39 +9106,88 @@ fn render_draw(
     )
 }
 
-fn shown_keys(keys: &Keys, choosing: bool, right: String, width: usize) -> Shown {
+fn shown_keys(
+    keys: &Keys,
+    choosing: bool,
+    right: String,
+    width: usize,
+    shortcuts: SingleKeyShortcuts,
+) -> Shown {
     let inner = width.saturating_sub(1);
     let mut spots = Spots::default();
     let tab = Choice::Key(KeyEvent::from(KeyCode::Tab));
-    let (title, body, (footer, footer_keys)) =
-        if let Some((_, _, entries, note)) = keys.open_group() {
-            let back: &[(Hint, &str)] = &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")];
-            let mut body: Vec<_> = entries.iter().map(|entry| sub_line(entry, inner)).collect();
-            if choosing {
-                spots = sub_spots(entries, width).map(Choice::Key);
-            }
-            if let Some(note) = note {
-                body.extend(wrap(note, inner, Style::new().fg(TAG)));
-            }
-            if keys.starts() {
-                if choosing {
-                    spots.add(body.len(), 0..width, tab);
-                }
-                body.push(agent_line(keys.agent, inner));
-            }
-            (title(keys), body, keyed(width, back))
+    let cursor_active = choosing && (shortcuts != SingleKeyShortcuts::Enabled || keys.navigated);
+    let selected = keys.selected();
+    let (title, body, (footer, footer_keys)) = if let Some((_, _, entries, note)) =
+        keys.open_group()
+    {
+        let back: &[(Hint, &str)] = if cursor_active {
+            &[
+                (Hint::Moves, "Move"),
+                (Hint::Enter, "Select"),
+                (Hint::Backspace, "Back"),
+                (Hint::Esc, "Close"),
+            ]
         } else {
-            let back: &[(Hint, &str)] = &[(Hint::Esc, "Close")];
-            let body: Vec<_> = keys
-                .root
-                .iter()
-                .map(|entry| root_line(entry, inner))
-                .collect();
-            if choosing {
-                spots = root_spots(&keys.root, width).map(Choice::Key);
-            }
-            (title(keys), body, keyed(width, back))
+            &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]
         };
+        let entry_keys: Vec<char> = entries.iter().map(|entry| entry.key).collect();
+        let (key_labels, column) = menu_key_badges(&entry_keys, selected, cursor_active, shortcuts);
+        let mut body: Vec<_> = entries
+            .iter()
+            .zip(key_labels)
+            .enumerate()
+            .map(|(row, (entry, key_label))| {
+                let mut line = keys_line_of(&key_label, column, entry.label, inner);
+                if cursor_active && row == selected {
+                    line = line.style(Style::new().bg(BOX_HIGHLIGHT));
+                }
+                line
+            })
+            .collect();
+        if choosing {
+            spots = sub_spots(entries, width);
+        }
+        if let Some(note) = note {
+            body.extend(wrap(note, inner, Style::new().fg(TAG)));
+        }
+        if keys.starts() {
+            if choosing {
+                spots.add(body.len(), 0..width, tab);
+            }
+            body.push(agent_line(keys.agent, inner));
+        }
+        (title(keys), body, keyed(width, back))
+    } else {
+        let back: &[(Hint, &str)] = if cursor_active {
+            &[
+                (Hint::Moves, "Move"),
+                (Hint::Enter, "Select"),
+                (Hint::Esc, "Close"),
+            ]
+        } else {
+            &[(Hint::Esc, "Close")]
+        };
+        let entry_keys: Vec<char> = keys.root.iter().map(RootEntry::key).collect();
+        let (key_labels, column) = menu_key_badges(&entry_keys, selected, cursor_active, shortcuts);
+        let body: Vec<_> = keys
+            .root
+            .iter()
+            .zip(key_labels)
+            .enumerate()
+            .map(|(row, (entry, key_label))| {
+                let mut line = root_line(entry, &key_label, column, inner);
+                if cursor_active && row == selected {
+                    line = line.style(Style::new().bg(BOX_HIGHLIGHT));
+                }
+                line
+            })
+            .collect();
+        if choosing {
+            spots = root_spots(&keys.root, width);
+        }
+        (title(keys), body, keyed(width, back))
+    };
     Shown {
         title,
         right,
@@ -9520,18 +10277,18 @@ impl AllKeys {
     }
 }
 
-fn root_spots(entries: &[RootEntry], width: usize) -> Spots<KeyEvent> {
+fn root_spots(entries: &[RootEntry], width: usize) -> Spots<Choice> {
     let mut spots = Spots::default();
     for (line, entry) in entries.iter().enumerate() {
-        spots.add(line, 0..width, KeyEvent::from(KeyCode::Char(entry.key())));
+        spots.add(line, 0..width, Choice::MenuEntry(entry.key()));
     }
     spots
 }
 
-fn sub_spots(entries: &[SubEntry], width: usize) -> Spots<KeyEvent> {
+fn sub_spots(entries: &[SubEntry], width: usize) -> Spots<Choice> {
     let mut spots = Spots::default();
     for (line, entry) in entries.iter().enumerate() {
-        spots.add(line, 0..width, KeyEvent::from(KeyCode::Char(entry.key)));
+        spots.add(line, 0..width, Choice::MenuEntry(entry.key));
     }
     spots
 }
@@ -9577,27 +10334,22 @@ pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn root_line(entry: &RootEntry, inner: usize) -> Line<'static> {
-    let key = entry.key().to_string();
+fn root_line(entry: &RootEntry, key_label: &str, column: usize, inner: usize) -> Line<'static> {
     match entry {
-        RootEntry::Leaf { label, .. } => keys_line_of(&key, key.width(), label, inner),
+        RootEntry::Leaf { label, .. } => keys_line_of(key_label, column, label, inner),
         RootEntry::Group { name, .. } => {
-            let room = inner.saturating_sub(key.width() + GAP);
+            let room = inner.saturating_sub(column + GAP);
+            let pad = column.saturating_sub(key_label.width()) + GAP;
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(key, Style::new().fg(ACCENT)),
-                Span::raw(" ".repeat(GAP)),
+                Span::styled(key_label.to_owned(), Style::new().fg(ACCENT)),
+                Span::raw(" ".repeat(pad)),
                 Span::raw(sidebar::cut(name, room.saturating_sub(1 + GROUP.width()))),
                 Span::raw(" "),
                 Span::styled(GROUP, Style::new().fg(TAG)),
             ])
         }
     }
-}
-
-fn sub_line(entry: &SubEntry, inner: usize) -> Line<'static> {
-    let key = entry.key.to_string();
-    keys_line_of(&key, key.width(), entry.label, inner)
 }
 
 const fn flow_harness_key(harness: FlowHarness) -> char {
@@ -13536,21 +14288,15 @@ mod tests {
     #[test]
     fn a_click_on_an_entry_or_a_key_of_the_menu_presses_its_key() {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
-        assert_eq!(clicked(&menu, "Agent ▸"), Some(pressed(KeyCode::Char('c'))));
-        assert_eq!(
-            clicked(&menu, " t  Terminal"),
-            Some(pressed(KeyCode::Char('t')))
-        );
+        assert_eq!(clicked(&menu, "Agent ▸"), Some(Choice::MenuEntry('c')));
+        assert_eq!(clicked(&menu, " t  Terminal"), Some(Choice::MenuEntry('t')));
         assert_eq!(clicked(&menu, "<ESC>"), Some(pressed(KeyCode::Esc)));
         assert_eq!(clicked(&menu, "- Close"), Some(pressed(KeyCode::Esc)));
-        assert_eq!(clicked(&menu, "Ask"), Some(pressed(KeyCode::Char('a'))));
+        assert_eq!(clicked(&menu, "Ask"), Some(Choice::MenuEntry('a')));
         assert_eq!(clicked(&menu, "─ lune"), None);
 
         let (menu, _) = stays(menu.key(&char('c'), luned::keys::SingleKeyShortcuts::Enabled));
-        assert_eq!(
-            clicked(&menu, "/tigerstyle"),
-            Some(pressed(KeyCode::Char('t')))
-        );
+        assert_eq!(clicked(&menu, "/tigerstyle"), Some(Choice::MenuEntry('t')));
         assert_eq!(
             clicked(&menu, "<BS> - Back"),
             Some(pressed(KeyCode::Backspace))
@@ -13560,7 +14306,7 @@ mod tests {
     #[test]
     fn a_click_on_a_close_asks_first_as_its_key_does() {
         let (menu, _) = stays(opened(view_row(), Some('t')));
-        assert_eq!(clicked(&menu, "Close"), Some(pressed(KeyCode::Char('d'))));
+        assert_eq!(clicked(&menu, "Close"), Some(Choice::MenuEntry('d')));
         let menu = planning(menu.key(&char('d'), luned::keys::SingleKeyShortcuts::Enabled));
         let busy = vec![(4, Doing::Busy)];
         let menu = planned_asks(menu.planned(Ok(plan(busy))));
@@ -13963,7 +14709,7 @@ mod tests {
         assert_eq!(text(&lines), refused);
         assert_eq!(
             spots.at(Position::new(4, 3)),
-            Some(&pressed(KeyCode::Char('w')))
+            Some(&Choice::Pull(Pull::Worktree))
         );
 
         let (menu, wants) = stays(menu.key(&char('x'), luned::keys::SingleKeyShortcuts::Enabled));
@@ -18353,5 +19099,490 @@ mod tests {
             panic!("expected compact-prompt fallback to succeed");
         };
         assert!(argv.args().iter().any(|arg| arg.contains(&long_path)));
+    }
+
+    fn agent_view_context() -> Context {
+        let mut agent_row = row();
+        agent_row.shelved.as_mut().unwrap().has_agent = true;
+        Context::of_view(
+            Machine::Local,
+            directory("/w/lune"),
+            worktree_row_data(),
+            agent_row,
+            Origin::Sidebar,
+        )
+    }
+
+    fn issue_work() -> Work {
+        Work::Link(Link::parse("https://github.com/cashubtc/cdk/issues/2736").unwrap())
+    }
+
+    fn alt_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn choosing_new_agent_switch_harness_and_pull_choosing_ignore_bare_letters_in_alt_and_disabled()
+    {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled};
+
+        for mode in [Alt, Disabled] {
+            let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+            let (menu, wants) = stays(menu.key(&char('t'), mode));
+            assert_eq!(wants, InteractiveWants::Nothing);
+            assert!(
+                text(&menu.lines(40, 20, SpinnerFrame::REST, mode).0)[0].contains("lune"),
+                "bare t must not open Terminal in {mode:?}"
+            );
+            let (menu, wants) = stays(menu.key(&char('q'), mode));
+            assert_eq!(wants, InteractiveWants::Nothing);
+            let (menu, _) = stays(menu.pick_menu_entry('t'));
+            let (menu, wants) = stays(menu.key(&char('s'), mode));
+            assert_eq!(wants, InteractiveWants::Nothing);
+            assert!(
+                text(&menu.lines(40, 20, SpinnerFrame::REST, mode).0)[0].contains("Terminal"),
+                "bare s must not trigger Split in {mode:?}"
+            );
+
+            let (mut new_agent, _) = stays(Menu::acting(
+                id(),
+                &view_row(),
+                Action::NewAgent,
+                PICKED,
+                Begun::Menu,
+            ));
+            let (mut switch_menu, _) = stays(Menu::acting(
+                id(),
+                &agent_view_context(),
+                Action::SwitchHarness,
+                PICKED,
+                Begun::Menu,
+            ));
+            let mut pull_issue = InteractiveMenu::pull(id(), view_row(), issue_work(), CLAUDE);
+            for ch in ['m', 'e', 'p'] {
+                let (next, wants) = stays(new_agent.key(&char(ch), mode));
+                assert_eq!(wants, InteractiveWants::Nothing);
+                assert!(!next.searching());
+                new_agent = next;
+                let (next_switch, wants) = stays(switch_menu.key(&char(ch), mode));
+                assert_eq!(wants, InteractiveWants::Nothing);
+                assert!(!next_switch.searching());
+                switch_menu = next_switch;
+                let (next_pull, wants) = stays(pull_issue.key(&char(ch), mode));
+                assert_eq!(wants, InteractiveWants::Nothing);
+                assert!(!next_pull.searching());
+                pull_issue = next_pull;
+            }
+
+            let mut pull_pr = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
+            for ch in ['r', 's', 'w'] {
+                let (next, wants) = stays(pull_pr.key(&char(ch), mode));
+                assert_eq!(wants, InteractiveWants::Nothing);
+                pull_pr = next;
+            }
+            for ch in ['t', 's', 'w'] {
+                let (next, wants) = stays(pull_issue.key(&char(ch), mode));
+                assert_eq!(wants, InteractiveWants::Nothing);
+                pull_issue = next;
+            }
+        }
+    }
+
+    #[test]
+    fn alt_shortcuts_and_labels_work_across_all_four_menu_stages() {
+        use luned::keys::SingleKeyShortcuts::Alt;
+
+        let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+        let root_text = text(&menu.lines(56, 24, SpinnerFrame::REST, Alt).0).join("\n");
+        assert!(root_text.contains("Alt t"), "{root_text}");
+        assert!(root_text.contains("Alt o"), "{root_text}");
+        assert!(root_text.contains("Alt R"), "{root_text}");
+
+        let (menu, _) = stays(menu.key(&alt_key('t'), Alt));
+        let sub_text = text(&menu.lines(56, 24, SpinnerFrame::REST, Alt).0).join("\n");
+        assert!(sub_text.contains("Terminal"), "{sub_text}");
+        assert!(sub_text.contains("Alt s"), "{sub_text}");
+        assert!(sub_text.contains("Alt R"), "{sub_text}");
+        assert!(sub_text.contains("Alt z"), "{sub_text}");
+        assert!(matches!(
+            closed(menu.key(&alt_key('s'), Alt)),
+            Done::Open { .. }
+        ));
+
+        let log_menu = InteractiveMenu::new(id(), view_row(), PICKED);
+        let (log_menu, _) = stays(log_menu.key(&alt_key('n'), Alt));
+        let log_lines = text(&log_menu.lines(56, 16, SpinnerFrame::REST, Alt).0);
+        let alt_o_count = log_lines.iter().filter(|l| l.contains("Alt o")).count();
+        assert!(alt_o_count <= 1, "duplicate Alt o labels: {log_lines:?}");
+
+        let (new_agent, _) = stays(Menu::acting(
+            id(),
+            &view_row(),
+            Action::NewAgent,
+            PICKED,
+            Begun::Menu,
+        ));
+        let new_agent_text = text(&new_agent.lines(56, 12, SpinnerFrame::REST, Alt).0).join("\n");
+        assert!(new_agent_text.contains("Alt m"), "{new_agent_text}");
+        assert!(new_agent_text.contains("Alt e"), "{new_agent_text}");
+        assert!(new_agent_text.contains("Alt o"), "{new_agent_text}");
+
+        let (new_agent, wants) = stays(new_agent.key(&alt_key('e'), Alt));
+        assert!(matches!(wants, InteractiveWants::KeepLaunch(_, _)));
+        let (new_agent, wants) = stays(new_agent.key(&alt_key('o'), Alt));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..
+                }
+            )
+        ));
+        let (new_agent, _) = stays(new_agent.key(&alt_key('m'), Alt));
+        assert!(new_agent.searching());
+
+        let (switch_menu, _) = stays(Menu::acting(
+            id(),
+            &agent_view_context(),
+            Action::SwitchHarness,
+            PICKED,
+            Begun::Menu,
+        ));
+        let (_, wants) = stays(switch_menu.key(&alt_key('o'), Alt));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..
+                }
+            )
+        ));
+
+        let pull_pr = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
+        let pr_text = text(&pull_pr.lines(56, 12, SpinnerFrame::REST, Alt).0).join("\n");
+        assert!(pr_text.contains("Alt R"), "{pr_text}");
+        assert!(pr_text.contains("Alt s"), "{pr_text}");
+        assert!(pr_text.contains("Alt w"), "{pr_text}");
+        let (_, wants) = pulls(pull_pr.key(&alt_key('R'), Alt));
+        assert_eq!(wants, PullWants::Pull(link(), Wanted::AtHead));
+
+        let pull_issue = InteractiveMenu::pull(id(), view_row(), issue_work(), CLAUDE);
+        let (pull_issue, wants) = stays(pull_issue.key(&alt_key('o'), Alt));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..
+                }
+            )
+        ));
+        let (making, _) = pulls(pull_issue.key(&alt_key('t'), Alt));
+        assert!(making.pulling());
+    }
+
+    #[test]
+    fn disabled_mode_cursor_navigation_activates_every_entry_and_preserves_immediate_enter() {
+        use luned::keys::SingleKeyShortcuts::Disabled;
+
+        let down = KeyEvent::from(KeyCode::Down);
+        let up = KeyEvent::from(KeyCode::Up);
+        let home = KeyEvent::from(KeyCode::Home);
+        let end = KeyEvent::from(KeyCode::End);
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let space = KeyEvent::from(KeyCode::Char(' '));
+        let bs = KeyEvent::from(KeyCode::Backspace);
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+        let rendered = menu.lines(56, 24, SpinnerFrame::REST, Disabled).0;
+        assert_eq!(rendered[1].style.bg, Some(BOX_HIGHLIGHT));
+        let rendered_text = text(&rendered).join("\n");
+        assert!(rendered_text.contains(GROUP), "{rendered_text}");
+        assert!(rendered_text.contains("<↓↑>"), "{rendered_text}");
+        assert!(rendered_text.contains("<ENTER>"), "{rendered_text}");
+
+        let (menu, _) = stays(menu.key(&end, Disabled));
+        assert_eq!(closed(menu.key(&enter, Disabled)), Done::Quit);
+
+        let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+        let (menu, _) = stays(menu.key(&down, Disabled));
+        let (menu, _) = stays(menu.key(&home, Disabled));
+        let (menu, _) = stays(menu.key(&space, Disabled));
+        let sub_text = text(&menu.lines(56, 20, SpinnerFrame::REST, Disabled).0).join("\n");
+        assert!(sub_text.contains("Terminal"), "{sub_text}");
+        let (menu, _) = stays(menu.key(&bs, Disabled));
+        assert!(text(&menu.lines(56, 20, SpinnerFrame::REST, Disabled).0)[0].contains("lune"));
+        let (menu, _) = stays(menu.key(&enter, Disabled));
+        assert!(matches!(
+            closed(menu.key(&enter, Disabled)),
+            Done::Open { .. }
+        ));
+        let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+        assert_eq!(closed(menu.key(&esc, Disabled)), Done::Nothing);
+
+        let (immediate_new, _) = stays(Menu::acting(
+            id(),
+            &view_row(),
+            Action::NewAgent,
+            PICKED,
+            Begun::Menu,
+        ));
+        assert!(matches!(
+            closed(immediate_new.key(&enter, Disabled)),
+            Done::Open {
+                opens: Opens::Command(_),
+                ..
+            }
+        ));
+
+        let (new_agent, _) = stays(Menu::acting(
+            id(),
+            &view_row(),
+            Action::NewAgent,
+            PICKED,
+            Begun::Menu,
+        ));
+        let na_text = text(&new_agent.lines(56, 12, SpinnerFrame::REST, Disabled).0).join("\n");
+        assert!(na_text.contains("<↓↑>"), "{na_text}");
+        assert!(na_text.contains("<ENTER>"), "{na_text}");
+        assert!(na_text.contains("Launch"), "{na_text}");
+
+        let (new_agent, _) = stays(new_agent.key(&down, Disabled));
+        let (new_agent, wants) = stays(new_agent.key(&space, Disabled));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
+        let (new_agent, _) = stays(new_agent.key(&down, Disabled));
+        let (new_agent, _) = stays(new_agent.key(&enter, Disabled));
+        assert!(new_agent.searching());
+        let (new_agent, _) = stays(new_agent.key(&esc, Disabled));
+        assert!(!new_agent.searching());
+        let (new_agent, _) = stays(new_agent.key(&down, Disabled));
+        let (new_agent, wants) = stays(new_agent.key(&enter, Disabled));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(Harness::Pi, _)
+        ));
+        let (new_agent, _) = stays(new_agent.key(&end, Disabled));
+        let (new_agent, wants) = stays(new_agent.key(&space, Disabled));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::Pi,
+                LaunchOptions {
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..
+                }
+            )
+        ));
+        let (new_agent, _) = stays(new_agent.key(&down, Disabled));
+        assert!(matches!(
+            closed(new_agent.key(&enter, Disabled)),
+            Done::Open {
+                opens: Opens::Command(_),
+                ..
+            }
+        ));
+
+        let (immediate_switch, _) = stays(Menu::acting(
+            id(),
+            &agent_view_context(),
+            Action::SwitchHarness,
+            PICKED,
+            Begun::Menu,
+        ));
+        let (_, wants) = waits(immediate_switch.key(&enter, Disabled));
+        assert!(matches!(wants, WaitingWants::Handoff { .. }));
+
+        let (switch_menu, _) = stays(Menu::acting(
+            id(),
+            &agent_view_context(),
+            Action::SwitchHarness,
+            PICKED,
+            Begun::Menu,
+        ));
+        let (switch_menu, _) = stays(switch_menu.key(&up, Disabled));
+        let (switch_menu, wants) = stays(switch_menu.key(&enter, Disabled));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..
+                }
+            )
+        ));
+        let (switch_menu, _) = stays(switch_menu.key(&down, Disabled));
+        let (_, wants) = waits(switch_menu.key(&enter, Disabled));
+        assert!(matches!(wants, WaitingWants::Handoff { .. }));
+
+        let pull_issue = InteractiveMenu::pull(id(), view_row(), issue_work(), CLAUDE);
+        let pull_lines = pull_issue.lines(56, 14, SpinnerFrame::REST, Disabled).0;
+        assert_eq!(pull_lines[1].style.bg, Some(BOX_HIGHLIGHT));
+        let pull_text = text(&pull_lines).join("\n");
+        assert!(pull_text.contains(GROUP), "{pull_text}");
+        assert!(pull_text.contains("<↓↑>"), "{pull_text}");
+        assert!(pull_text.contains("<ENTER>"), "{pull_text}");
+
+        let (pull_issue, _) = stays(pull_issue.key(&end, Disabled));
+        let (pull_issue, wants) = stays(pull_issue.key(&enter, Disabled));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..
+                }
+            )
+        ));
+        let (pull_issue, _) = stays(pull_issue.key(&up, Disabled));
+        let (pull_issue, wants) = stays(pull_issue.key(&space, Disabled));
+        assert!(matches!(
+            wants,
+            InteractiveWants::KeepLaunch(Harness::ClaudeCode, _)
+        ));
+        let (pull_issue, _) = stays(pull_issue.key(&home, Disabled));
+        let (pull_issue, _) = stays(pull_issue.key(&down, Disabled));
+        let (pull_issue, _) = stays(pull_issue.key(&down, Disabled));
+        let (making, wants) = pulls(pull_issue.key(&enter, Disabled));
+        assert!(making.pulling());
+        assert_eq!(wants, PullWants::Pull(issue_work(), Wanted::AsItIs));
+    }
+
+    #[test]
+    fn launch_form_model_editing_accepts_plain_characters_in_disabled_mode() {
+        use luned::keys::SingleKeyShortcuts::Disabled;
+
+        let down = KeyEvent::from(KeyCode::Down);
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let bs = KeyEvent::from(KeyCode::Backspace);
+
+        let (menu, _) = stays(Menu::acting(
+            id(),
+            &view_row(),
+            Action::NewAgent,
+            PICKED,
+            Begun::Menu,
+        ));
+        let (menu, _) = stays(menu.key(&down, Disabled));
+        let (menu, _) = stays(menu.key(&down, Disabled));
+        let (mut menu, _) = stays(menu.key(&enter, Disabled));
+        assert!(menu.searching());
+        for ch in "opux".chars() {
+            menu = stays(menu.key(&char(ch), Disabled)).0;
+        }
+        menu = stays(menu.key(&bs, Disabled)).0;
+        menu = stays(menu.key(&char('s'), Disabled)).0;
+        let (menu, wants) = stays(menu.key(&enter, Disabled));
+        assert!(!menu.searching());
+        assert_eq!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    model: Some("opus".parse().unwrap()),
+                    effort: None,
+                    permission_mode: None,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn pointer_click_choices_work_in_enabled_alt_and_disabled_modes() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        for mode in [Enabled, Alt, Disabled] {
+            let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+            let (lines, spots, _, _) = menu.lines(56, 24, SpinnerFrame::REST, mode);
+            let term_row = lines
+                .iter()
+                .position(|line| line.to_string().contains("Terminal"))
+                .expect("Terminal row");
+            let choice = spots
+                .at(Position::new(4, u16::try_from(term_row).unwrap()))
+                .cloned();
+            assert_eq!(choice, Some(Choice::MenuEntry('t')));
+            let (menu, _) = stays(menu.pick_menu_entry('t'));
+            let (sub_lines, sub_spots, _, _) = menu.lines(56, 24, SpinnerFrame::REST, mode);
+            let split_row = sub_lines
+                .iter()
+                .position(|line| line.to_string().contains("Split"))
+                .expect("Split row");
+            assert_eq!(
+                sub_spots.at(Position::new(4, u16::try_from(split_row).unwrap())),
+                Some(&Choice::MenuEntry('s'))
+            );
+            assert!(matches!(
+                closed(menu.pick_menu_entry('s')),
+                Done::Open { .. }
+            ));
+
+            let (new_agent, _) = stays(Menu::acting(
+                id(),
+                &view_row(),
+                Action::NewAgent,
+                PICKED,
+                Begun::Menu,
+            ));
+            let (na_lines, na_spots, _, _) = new_agent.lines(56, 12, SpinnerFrame::REST, mode);
+            let mode_row = na_lines
+                .iter()
+                .position(|line| line.to_string().contains("Mode:"))
+                .expect("Mode row");
+            assert_eq!(
+                na_spots.at(Position::new(4, u16::try_from(mode_row).unwrap())),
+                Some(&Choice::Launch(LaunchOption::Mode))
+            );
+            let (_, wants) = stays(new_agent.pick_launch_option(LaunchOption::Mode));
+            assert!(matches!(
+                wants,
+                InteractiveWants::KeepLaunch(
+                    Harness::ClaudeCode,
+                    LaunchOptions {
+                        permission_mode: Some(PermissionMode::Supervised),
+                        ..
+                    }
+                )
+            ));
+
+            let (switch_menu, _) = stays(Menu::acting(
+                id(),
+                &agent_view_context(),
+                Action::SwitchHarness,
+                PICKED,
+                Begun::Menu,
+            ));
+            let (sw_lines, sw_spots, _, _) = switch_menu.lines(56, 12, SpinnerFrame::REST, mode);
+            let effort_row = sw_lines
+                .iter()
+                .position(|line| line.to_string().contains("Effort:"))
+                .expect("Effort row");
+            assert_eq!(
+                sw_spots.at(Position::new(4, u16::try_from(effort_row).unwrap())),
+                Some(&Choice::Launch(LaunchOption::Effort))
+            );
+            let (_, wants) = stays(switch_menu.pick_launch_option(LaunchOption::Effort));
+            assert!(matches!(wants, InteractiveWants::KeepLaunch(_, _)));
+
+            let pull_issue = InteractiveMenu::pull(id(), view_row(), issue_work(), CLAUDE);
+            let (p_lines, p_spots, _, _) = pull_issue.lines(56, 14, SpinnerFrame::REST, mode);
+            let worktree_row = p_lines
+                .iter()
+                .position(|line| line.to_string().contains("Worktree"))
+                .expect("Worktree row");
+            assert_eq!(
+                p_spots.at(Position::new(4, u16::try_from(worktree_row).unwrap())),
+                Some(&Choice::Pull(Pull::Worktree))
+            );
+            let (making, _) = pulls(pull_issue.pick_pull(Pull::Worktree));
+            assert!(making.pulling());
+        }
     }
 }

@@ -41813,6 +41813,15 @@ diff --git a/src/lib.rs b/src/lib.rs
         for key in [' ', 'p', 'f'] {
             let _ = app.key(&KeyEvent::from(KeyCode::Char(key)), now);
         }
+        assert!(
+            sidebar_text(&mut app, now).contains("Filter ·"),
+            "bare letters must not trigger menu entries in Disabled mode"
+        );
+        let _ = app.key(&KeyEvent::from(KeyCode::Down), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Down), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Enter), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Down), now);
+        let _ = app.key(&KeyEvent::from(KeyCode::Enter), now);
 
         let cleared = sidebar_text(&mut app, now);
         assert!(!cleared.contains("Filter ·"), "{cleared}");
