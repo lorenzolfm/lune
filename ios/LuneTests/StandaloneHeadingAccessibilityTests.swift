@@ -11,6 +11,8 @@ private struct StagedChatView: View {
     @State private var chats: ChatHistory
 
     init(machines: [MachineReach], chats: ChatHistory) {
+        precondition(!machines.isEmpty, "staged chat view requires at least one machine")
+        precondition(chats.current != nil, "staged chat view requires an active thread")
         self.machines = machines
         _chats = State(initialValue: chats)
     }
@@ -22,10 +24,32 @@ private struct StagedChatView: View {
     }
 }
 
+private enum LabelMatch {
+    case exact
+    case caseInsensitive
+}
+
+private struct ChatWelcomeNodes {
+    let heading: NSObject
+    let footnote: NSObject
+}
+
+private struct MachineOnboardingNodes {
+    let heading: NSObject
+    let bodyCopy: NSObject
+    let addHeader: NSObject
+}
+
+private struct WatchedMachineNodes {
+    let watchedHeader: NSObject
+    let allNodes: [NSObject]
+}
+
 @Suite(.serialized)
 @MainActor
 struct StandaloneHeadingAccessibilityTests {
     private static let waitsMax = 200
+    private static let waitInterval = Duration.milliseconds(10)
     private static let visitedNodesMax = 4_096
 
     private static let chatWelcomeHeading = "Who would you like to chat with?"
@@ -50,15 +74,16 @@ struct StandaloneHeadingAccessibilityTests {
             .environment(AnnouncementBus(deliver: { _ in }))
 
             try await withMountedWindow(view) { window in
-                try await until {
-                    node(labeled: Self.chatWelcomeHeading, in: window) != nil
-                        && node(labeled: Self.chatWelcomeFootnote, in: window) != nil
+                let matched = try await waitFor(in: window) { nodes -> ChatWelcomeNodes? in
+                    guard
+                        let heading = node(labeled: Self.chatWelcomeHeading, in: nodes),
+                        let footnote = node(labeled: Self.chatWelcomeFootnote, in: nodes)
+                    else { return nil }
+                    return ChatWelcomeNodes(heading: heading, footnote: footnote)
                 }
 
-                let heading = try #require(node(labeled: Self.chatWelcomeHeading, in: window))
-                let footnote = try #require(node(labeled: Self.chatWelcomeFootnote, in: window))
-                #expect(heading.accessibilityTraits.contains(.header))
-                #expect(!footnote.accessibilityTraits.contains(.header))
+                #expect(matched.heading.accessibilityTraits.contains(.header))
+                #expect(!matched.footnote.accessibilityTraits.contains(.header))
             }
         }
     }
@@ -74,20 +99,23 @@ struct StandaloneHeadingAccessibilityTests {
             .environment(AnnouncementBus(deliver: { _ in }))
 
             try await withMountedWindow(view) { window in
-                try await until {
-                    node(labeled: Self.machineOnboardingHeading, in: window) != nil
-                        && node(labeled: Self.machineOnboardingBody, in: window) != nil
-                        && sectionHeaderNode(labeled: "Add a machine", in: window) != nil
+                let matched = try await waitFor(in: window) { nodes -> MachineOnboardingNodes? in
+                    guard
+                        let heading = node(labeled: Self.machineOnboardingHeading, in: nodes),
+                        let bodyCopy = node(labeled: Self.machineOnboardingBody, in: nodes),
+                        let addHeader = node(
+                            labeled: "Add a machine",
+                            matching: .caseInsensitive,
+                            in: nodes
+                        )
+                    else { return nil }
+                    return MachineOnboardingNodes(
+                        heading: heading, bodyCopy: bodyCopy, addHeader: addHeader)
                 }
 
-                let heading = try #require(
-                    node(labeled: Self.machineOnboardingHeading, in: window))
-                let bodyCopy = try #require(node(labeled: Self.machineOnboardingBody, in: window))
-                let addHeader = try #require(
-                    sectionHeaderNode(labeled: "Add a machine", in: window))
-                #expect(heading.accessibilityTraits.contains(.header))
-                #expect(!bodyCopy.accessibilityTraits.contains(.header))
-                #expect(addHeader.accessibilityTraits.contains(.header))
+                #expect(matched.heading.accessibilityTraits.contains(.header))
+                #expect(!matched.bodyCopy.accessibilityTraits.contains(.header))
+                #expect(matched.addHeader.accessibilityTraits.contains(.header))
             }
         }
     }
@@ -108,13 +136,19 @@ struct StandaloneHeadingAccessibilityTests {
             .environment(AnnouncementBus(deliver: { _ in }))
 
             try await withMountedWindow(view) { window in
-                try await until {
-                    sectionHeaderNode(labeled: "Watched", in: window) != nil
+                let matched = try await waitFor(in: window) { nodes -> WatchedMachineNodes? in
+                    guard
+                        let watchedHeader = node(
+                            labeled: "Watched",
+                            matching: .caseInsensitive,
+                            in: nodes
+                        )
+                    else { return nil }
+                    return WatchedMachineNodes(watchedHeader: watchedHeader, allNodes: nodes)
                 }
 
-                let watchedHeader = try #require(sectionHeaderNode(labeled: "Watched", in: window))
-                #expect(watchedHeader.accessibilityTraits.contains(.header))
-                #expect(node(labeled: Self.machineOnboardingHeading, in: window) == nil)
+                #expect(matched.watchedHeader.accessibilityTraits.contains(.header))
+                #expect(node(labeled: Self.machineOnboardingHeading, in: matched.allNodes) == nil)
             }
         }
     }
@@ -123,14 +157,15 @@ struct StandaloneHeadingAccessibilityTests {
         let suiteName = "lune-tests-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let model = Model(
-            machines: [], inbox: [], flows: [], needs: [], subscriptions: [])
+
         let luned = Luned(
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
             initialVisits: FakeVisits(),
-            gatherCompute: { _ in model })
+            gatherCompute: { _ in nil })
+        assert(luned.reaches.isEmpty)
+        assert(!luned.hasModel)
         try await body(luned)
     }
 
@@ -147,28 +182,43 @@ struct StandaloneHeadingAccessibilityTests {
             window.isHidden = true
             window.rootViewController = nil
         }
+
         try await body(window)
     }
 
-    private func until(_ reached: () -> Bool) async throws {
-        for _ in 0..<Self.waitsMax where !reached() {
-            try await Task.sleep(for: .milliseconds(10))
+    private func waitFor<Value>(
+        in window: UIWindow,
+        _ resolve: ([NSObject]) -> Value?
+    ) async throws -> Value {
+        precondition(Self.waitsMax > 0, "wait bound must be positive")
+        for _ in 0..<Self.waitsMax {
+            if let value = resolve(accessibilityNodes(in: window)) {
+                return value
+            }
+            try await Task.sleep(for: Self.waitInterval)
         }
-        try #require(reached())
+        return try #require(resolve(accessibilityNodes(in: window)))
     }
 
-    private func node(labeled label: String, in window: UIWindow) -> NSObject? {
-        accessibilityNodes(in: window).first { $0.accessibilityLabel == label }
-    }
-
-    private func sectionHeaderNode(labeled label: String, in window: UIWindow) -> NSObject? {
-        accessibilityNodes(in: window).first {
-            $0.accessibilityLabel?.localizedCaseInsensitiveCompare(label) == .orderedSame
+    private func node(
+        labeled label: String,
+        matching match: LabelMatch = .exact,
+        in nodes: [NSObject]
+    ) -> NSObject? {
+        precondition(!label.isEmpty, "accessibility label query must not be empty")
+        switch match {
+        case .exact:
+            return nodes.first { $0.accessibilityLabel == label }
+        case .caseInsensitive:
+            return nodes.first {
+                $0.accessibilityLabel?.localizedCaseInsensitiveCompare(label) == .orderedSame
+            }
         }
     }
 
     private func accessibilityNodes(in root: NSObject) -> [NSObject] {
         var stack: [NSObject] = [root]
+        var visited: Set<ObjectIdentifier> = []
         var nodes: [NSObject] = []
         var visitedCount = 0
 
@@ -179,6 +229,9 @@ struct StandaloneHeadingAccessibilityTests {
             )
             visitedCount += 1
 
+            guard visited.insert(ObjectIdentifier(object)).inserted else {
+                continue
+            }
             if object.isAccessibilityElement {
                 nodes.append(object)
             }
@@ -192,7 +245,8 @@ struct StandaloneHeadingAccessibilityTests {
                 }
             }
         }
-        assert(nodes.count <= visitedCount)
+        assert(visited.count <= visitedCount)
+        assert(nodes.count <= visited.count)
         return nodes
     }
 }
