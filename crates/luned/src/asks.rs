@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::mem;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -931,6 +932,7 @@ enum AskKind {
     Chat {
         words: Said,
         resumed: Option<SessionId>,
+        turn: Turn,
         harness: Harness,
     },
     General {
@@ -1355,6 +1357,14 @@ impl Asked {
     }
 
     #[must_use]
+    pub fn chat_turn(&self) -> Option<NonZeroU64> {
+        match &self.kind {
+            AskKind::Chat { turn, .. } => NonZeroU64::new(turn.key()),
+            AskKind::General { .. } | AskKind::Talk { .. } | AskKind::Review { .. } => None,
+        }
+    }
+
+    #[must_use]
     pub const fn runner(&self) -> Harness {
         match &self.kind {
             AskKind::General { harness, .. } | AskKind::Talk { harness, .. } => harness.harness(),
@@ -1433,9 +1443,7 @@ impl Asked {
                 || !highlighted.is_empty()
                 || !marked_issues.is_empty()
                 || !marked_pulls.is_empty()
-                || harness.is_none()
-                || turn != 0
-                || before.is_some())
+                || harness.is_none())
         {
             return Err(
                 "chat requires an explicit agent and only chat words and an optional session"
@@ -1486,6 +1494,7 @@ impl Asked {
         };
         if let Some(chat) = chat_words {
             let words = parse_trimmed_said("chat_words", &chat, "nothing asked")?;
+            let turn = Turn::new(turn, before)?;
             return Ok((
                 on,
                 Asked {
@@ -1493,6 +1502,7 @@ impl Asked {
                     kind: AskKind::Chat {
                         words,
                         resumed,
+                        turn,
                         harness,
                     },
                     launch_options,
@@ -1553,11 +1563,14 @@ impl Asked {
             AskKind::Chat {
                 words,
                 resumed,
+                turn,
                 harness,
             } => AskWire::General(AskRequest {
                 on,
                 chat_words: Some(words.as_str().to_owned()),
                 resumed: resumed.as_ref().map(|session| session.as_str().to_owned()),
+                turn: turn.key(),
+                before: turn.before(),
                 harness: Some(harness.to_api().into()),
                 launch_options: self.launch_options.to_api(),
                 ..AskRequest::default()
@@ -1759,6 +1772,7 @@ impl Asked {
             AskKind::Chat {
                 words,
                 resumed,
+                turn: _,
                 harness,
             } => self.run_without_tools(
                 *harness,
@@ -5123,6 +5137,40 @@ console.log(JSON.stringify(results));
         ] {
             assert!(restored.check_resume(&id, mode).is_err());
         }
+    }
+
+    #[test]
+    fn chat_round_trips_turn_and_before_and_accepts_legacy_zero_turn() {
+        let legacy = AskRequest {
+            harness: Some(Harness::Codex.to_api().into()),
+            chat_words: Some("hello".into()),
+            turn: 0,
+            before: None,
+            ..AskRequest::default()
+        };
+        let (_, parsed_legacy) = Asked::of(legacy).unwrap();
+        assert_eq!(parsed_legacy.chat_turn(), None);
+        let wire_legacy = parsed_legacy.asked(None).unwrap();
+        assert_eq!((wire_legacy.turn, wire_legacy.before), (0, None));
+
+        let keyed = AskRequest {
+            harness: Some(Harness::Codex.to_api().into()),
+            chat_words: Some("hello".into()),
+            turn: 99,
+            before: Some(42),
+            ..AskRequest::default()
+        };
+        let (_, parsed) = Asked::of(keyed.clone()).unwrap();
+        assert_eq!(parsed.chat_turn(), NonZeroU64::new(99));
+        let wire = parsed.asked(None).unwrap();
+        assert_eq!((wire.turn, wire.before), (99, Some(42)));
+        assert_eq!(Asked::of(wire).unwrap().1, parsed);
+
+        let self_before = AskRequest {
+            before: Some(99),
+            ..keyed
+        };
+        assert!(Asked::of(self_before).is_err());
     }
 
     #[test]

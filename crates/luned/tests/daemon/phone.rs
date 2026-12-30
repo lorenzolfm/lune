@@ -1689,3 +1689,137 @@ echo '{{"type":"thread.started","thread_id":"{id}"}}
     assert!(args.windows(2).any(|pair| pair == ["resume", "1234"]));
     assert!(!claude.exists());
 }
+
+#[test]
+fn chat_deduplicates_retried_turns_across_dropped_connections() {
+    let host = Host::new();
+    let codex = host.bin().join("codex");
+    script(
+        &codex,
+        r#"cat > /dev/null
+count=$(wc -l < "$HOME/runs" 2>/dev/null || echo 0)
+count=$((count + 1))
+printf 'run-%s\n' "$count" >> "$HOME/runs"
+touch "$HOME/started-$count"
+while [ ! -f "$HOME/release-$count" ]; do
+    sleep 0.02
+done
+printf '{"type":"thread.started","thread_id":"1234"}\n'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"reply-%s"}}\n' "$count"
+printf '{"type":"turn.completed"}\n'
+touch "$HOME/done-$count""#,
+    );
+    let _daemon = start(host.vars()).unwrap();
+    let phone = Phone::of(&host);
+    let chat = Chat::new(Harness::Codex);
+    let home = host.home.path();
+
+    let first = chat
+        .ask(phone.core.clone(), None, "hello".to_owned())
+        .unwrap();
+    phone
+        .block_on(Patience::begun().awaited("first turn accepted", first.arrived()))
+        .unwrap();
+    eventually("first codex process starts", || {
+        home.join("started-1").exists().then_some(())
+    });
+    first.stop();
+    assert!(matches!(
+        phone.steps(&first),
+        Err(Unanswered::InDoubt { .. })
+    ));
+
+    let retried_in_flight = chat
+        .ask(phone.core.clone(), None, "hello".to_owned())
+        .unwrap();
+    phone
+        .block_on(
+            Patience::begun().awaited("in-flight retry accepted", retried_in_flight.arrived()),
+        )
+        .unwrap();
+    fs::write(home.join("release-1"), "").unwrap();
+    assert_eq!(
+        phone.steps(&retried_in_flight).unwrap(),
+        [Step::Said {
+            text: "reply-1".to_owned()
+        }]
+    );
+    assert!(chat.resumes());
+    assert_eq!(
+        fs::read_to_string(home.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let second = chat
+        .ask(phone.core.clone(), None, "follow up".to_owned())
+        .unwrap();
+    phone
+        .block_on(Patience::begun().awaited("second turn accepted", second.arrived()))
+        .unwrap();
+    eventually("second codex process starts", || {
+        home.join("started-2").exists().then_some(())
+    });
+    fs::write(home.join("release-2"), "").unwrap();
+    eventually("second codex process finishes", || {
+        home.join("done-2").exists().then_some(())
+    });
+    second.stop();
+    assert!(matches!(
+        phone.steps(&second),
+        Err(Unanswered::InDoubt { .. })
+    ));
+
+    let retried_completed = chat
+        .ask(phone.core.clone(), None, "follow up".to_owned())
+        .unwrap();
+    assert_eq!(
+        phone.steps(&retried_completed).unwrap(),
+        [Step::Said {
+            text: "reply-2".to_owned()
+        }]
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    let dropped_other = chat
+        .ask(phone.core.clone(), None, "abandoned".to_owned())
+        .unwrap();
+    phone
+        .block_on(Patience::begun().awaited("third turn accepted", dropped_other.arrived()))
+        .unwrap();
+    eventually("third codex process starts", || {
+        home.join("started-3").exists().then_some(())
+    });
+    dropped_other.stop();
+    assert!(matches!(
+        phone.steps(&dropped_other),
+        Err(Unanswered::InDoubt { .. })
+    ));
+    fs::write(home.join("release-3"), "").unwrap();
+
+    fs::write(home.join("release-4"), "").unwrap();
+    let fresh_prompt = chat
+        .ask(phone.core.clone(), None, "different".to_owned())
+        .unwrap();
+    assert_eq!(
+        phone.steps(&fresh_prompt).unwrap(),
+        [Step::Said {
+            text: "reply-4".to_owned()
+        }]
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+}

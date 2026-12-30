@@ -271,22 +271,42 @@ impl Drop for Core {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingTurn {
+    turn: Turn,
+    words: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Rest {
-    Fresh,
-    Idle { session: String, read: Option<u64> },
+    Fresh {
+        pending: Option<PendingTurn>,
+    },
+    Idle {
+        session: String,
+        read: Option<u64>,
+        pending: Option<PendingTurn>,
+    },
 }
 
 impl Rest {
-    fn after(session: Option<String>, read: Option<u64>) -> Rest {
+    fn fresh() -> Rest {
+        Rest::Fresh { pending: None }
+    }
+
+    fn after(session: Option<String>, read: Option<u64>, pending: Option<PendingTurn>) -> Rest {
         match session {
-            Some(session) => Rest::Idle { session, read },
-            None => Rest::Fresh,
+            Some(session) => Rest::Idle {
+                session,
+                read,
+                pending,
+            },
+            None => Rest::Fresh { pending },
         }
     }
 
     fn session(&self) -> Option<&str> {
         match self {
-            Rest::Fresh => None,
+            Rest::Fresh { .. } => None,
             Rest::Idle { session, .. } => Some(session),
         }
     }
@@ -312,7 +332,8 @@ impl Ending {
 enum Talked {
     At(Rest),
     Running {
-        turn: u64,
+        turn: Turn,
+        words: String,
         was: Rest,
         session: Option<String>,
         heard: bool,
@@ -320,19 +341,27 @@ enum Talked {
 }
 
 impl Talked {
-    fn begin(&mut self) -> Result<(Turn, Option<String>), Unanswered> {
+    fn begin(&mut self, words: &str) -> Result<(Turn, Option<String>), Unanswered> {
         let Talked::At(rest) = self else {
             let why = "a turn of this conversation still runs: read it to its end first";
             return Err(Unanswered::refused(why));
         };
         let was = rest.clone();
-        let (resumed, before) = match &was {
-            Rest::Fresh => (None, None),
-            Rest::Idle { session, read } => (Some(session.clone()), *read),
+        let (resumed, before, pending) = match &was {
+            Rest::Fresh { pending } => (None, None, pending.as_ref()),
+            Rest::Idle {
+                session,
+                read,
+                pending,
+            } => (Some(session.clone()), *read, pending.as_ref()),
         };
-        let turn = Turn::after(before);
+        let turn = match pending {
+            Some(pending) if pending.words == words => pending.turn,
+            _ => Turn::after(before),
+        };
         *self = Talked::Running {
-            turn: turn.key(),
+            turn,
+            words: words.to_owned(),
             was,
             session: None,
             heard: false,
@@ -347,7 +376,7 @@ impl Talked {
             heard,
             ..
         } = self
-            && *turn == of
+            && turn.key() == of
         {
             *heard = true;
             if named.is_some() {
@@ -359,6 +388,7 @@ impl Talked {
     fn end(&mut self, of: u64, ending: Ending) {
         let Talked::Running {
             turn,
+            words,
             was,
             session,
             heard,
@@ -366,14 +396,22 @@ impl Talked {
         else {
             return;
         };
-        if *turn != of {
+        if turn.key() != of {
             return;
         }
         let session = session.take().or_else(|| was.session().map(str::to_owned));
         let rest = match ending {
             Ending::Refused if !*heard => was.clone(),
-            Ending::Read => Rest::after(session, Some(of)),
-            Ending::Refused | Ending::Unread => Rest::after(session, None),
+            Ending::Read => Rest::after(session, Some(of), None),
+            Ending::Refused => Rest::after(session, None, None),
+            Ending::Unread => Rest::after(
+                session,
+                None,
+                Some(PendingTurn {
+                    turn: *turn,
+                    words: std::mem::take(words),
+                }),
+            ),
         };
         *self = Talked::At(rest);
     }
@@ -705,7 +743,7 @@ impl Core {
 
     #[must_use]
     pub fn converse(self: Arc<Self>, on: Option<String>, cwd: Option<String>) -> Arc<Conversation> {
-        let talked = Arc::new(Mutex::new(Talked::At(Rest::Fresh)));
+        let talked = Arc::new(Mutex::new(Talked::At(Rest::fresh())));
         Arc::new(Conversation {
             core: self,
             on,
@@ -716,7 +754,7 @@ impl Core {
 
     #[must_use]
     pub fn talk(self: Arc<Self>, on: Option<String>) -> Arc<Conversation> {
-        let talked = Arc::new(Mutex::new(Talked::At(Rest::Fresh)));
+        let talked = Arc::new(Mutex::new(Talked::At(Rest::fresh())));
         Arc::new(Conversation {
             core: self,
             on,
@@ -1296,7 +1334,7 @@ impl Chat {
     pub fn new(harness: Harness) -> Arc<Self> {
         Arc::new(Self {
             harness,
-            talked: Arc::new(Mutex::new(Talked::At(Rest::Fresh))),
+            talked: Arc::new(Mutex::new(Talked::At(Rest::fresh()))),
         })
     }
 
@@ -1338,7 +1376,7 @@ pub struct Conversation {
 
 impl Conversation {
     fn asked(self: Arc<Self>, words: String, marked: Marked) -> Result<Arc<Asking>, Unanswered> {
-        let (turn, resumed) = held(&self.talked).begin()?;
+        let (turn, resumed) = held(&self.talked).begin(&words)?;
         let on = on(self.on.clone());
         let request = match &self.kind {
             ConversationKind::Chat(harness) => api::AskRequest {
@@ -1346,6 +1384,8 @@ impl Conversation {
                 chat_words: Some(words),
                 harness: Some(api::Harness::from(*harness).into()),
                 resumed,
+                turn: turn.key(),
+                before: turn.before(),
                 ..api::AskRequest::default()
             },
             ConversationKind::General { cwd } => api::AskRequest {
@@ -1894,24 +1934,25 @@ mod tests {
         Talked::At(Rest::Idle {
             session: session.to_owned(),
             read,
+            pending: None,
         })
     }
 
     #[test]
     fn a_turn_is_the_one_before_only_once_it_was_read_to_its_end() {
-        let mut talked = Talked::At(Rest::Fresh);
-        let (first, resumed) = talked.begin().unwrap();
+        let mut talked = Talked::At(Rest::fresh());
+        let (first, resumed) = talked.begin("first").unwrap();
         assert_eq!((first.before(), resumed), (None, None));
         talked.heard(first.key(), Some("7c22".to_owned()));
         talked.end(first.key(), Ending::Read);
         assert_eq!(talked, idle("7c22", Some(first.key())));
-        let (read, resumed) = talked.begin().unwrap();
+        let (read, resumed) = talked.begin("second").unwrap();
         assert_eq!(
             (read.before(), resumed.as_deref()),
             (Some(first.key()), Some("7c22"))
         );
         talked.end(read.key(), Ending::Unread);
-        let (unread, _) = talked.begin().unwrap();
+        let (unread, _) = talked.begin("third").unwrap();
         assert_eq!(
             unread.before(),
             None,
@@ -1921,29 +1962,32 @@ mod tests {
 
     #[test]
     fn a_conversation_takes_one_turn_at_a_time_and_an_old_turn_ends_none_after_it() {
-        let mut talked = Talked::At(Rest::Fresh);
-        let (first, _) = talked.begin().unwrap();
-        assert!(matches!(talked.begin(), Err(Unanswered::Refused { .. })));
+        let mut talked = Talked::At(Rest::fresh());
+        let (first, _) = talked.begin("first").unwrap();
+        assert!(matches!(
+            talked.begin("overlap"),
+            Err(Unanswered::Refused { .. })
+        ));
         talked.heard(first.key(), Some("7c22".to_owned()));
         talked.end(first.key(), Ending::Unread);
-        let (second, resumed) = talked.begin().unwrap();
+        let (second, resumed) = talked.begin("second").unwrap();
         assert_eq!(
             resumed.as_deref(),
             Some("7c22"),
             "a turn left unread still names its session"
         );
         talked.end(first.key(), Ending::Read);
-        assert!(matches!(talked, Talked::Running { turn, .. } if turn == second.key()));
+        assert!(matches!(talked, Talked::Running { turn, .. } if turn.key() == second.key()));
         assert_eq!(talked.session(), Some("7c22"));
     }
 
     #[test]
     fn a_turn_refused_before_luned_said_anything_leaves_the_conversation_as_it_was() {
         let mut talked = idle("7c22", Some(5));
-        let (refused, _) = talked.begin().unwrap();
+        let (refused, _) = talked.begin("first").unwrap();
         talked.end(refused.key(), Ending::Refused);
         assert_eq!(talked, idle("7c22", Some(5)));
-        let (heard, _) = talked.begin().unwrap();
+        let (heard, _) = talked.begin("second").unwrap();
         assert_eq!(heard.before(), Some(5));
         talked.heard(heard.key(), Some("7c22".to_owned()));
         talked.end(heard.key(), Ending::Refused);
@@ -1952,14 +1996,51 @@ mod tests {
             idle("7c22", None),
             "a turn luned began was a turn, refused or not"
         );
-        let mut fresh = Talked::At(Rest::Fresh);
-        let (first, _) = fresh.begin().unwrap();
+        let mut fresh = Talked::At(Rest::fresh());
+        let (first, _) = fresh.begin("first").unwrap();
         fresh.end(first.key(), Ending::Read);
         assert_eq!(
             fresh,
-            Talked::At(Rest::Fresh),
+            Talked::At(Rest::fresh()),
             "a turn that named no session has none to resume"
         );
+    }
+
+    #[test]
+    fn retrying_the_same_prompt_after_unread_reuses_the_pending_turn_key() {
+        let mut fresh = Talked::At(Rest::fresh());
+        let (first, resumed) = fresh.begin("hello").unwrap();
+        assert_eq!((first.before(), resumed), (None, None));
+        fresh.end(first.key(), Ending::Unread);
+
+        let (retried, resumed) = fresh.begin("hello").unwrap();
+        assert_eq!(retried, first);
+        assert_eq!(resumed, None);
+        fresh.heard(retried.key(), Some("7c22".to_owned()));
+        fresh.end(retried.key(), Ending::Unread);
+
+        let (retried_again, resumed) = fresh.begin("hello").unwrap();
+        assert_eq!(retried_again, first);
+        assert_eq!(resumed.as_deref(), Some("7c22"));
+        fresh.end(retried_again.key(), Ending::Read);
+        assert_eq!(fresh, idle("7c22", Some(first.key())));
+
+        let (second, resumed) = fresh.begin("follow up").unwrap();
+        assert_eq!(second.before(), Some(first.key()));
+        assert_eq!(resumed.as_deref(), Some("7c22"));
+        fresh.end(second.key(), Ending::Unread);
+
+        let (retried_second, resumed) = fresh.begin("follow up").unwrap();
+        assert_eq!(retried_second, second);
+        assert_eq!(resumed.as_deref(), Some("7c22"));
+        fresh.end(retried_second.key(), Ending::Unread);
+
+        let (different, resumed) = fresh.begin("something else").unwrap();
+        assert_ne!(different.key(), second.key());
+        assert_eq!(different.before(), None);
+        assert_eq!(resumed.as_deref(), Some("7c22"));
+        fresh.end(different.key(), Ending::Read);
+        assert_eq!(fresh, idle("7c22", Some(different.key())));
     }
 
     #[test]
@@ -1973,7 +2054,7 @@ mod tests {
         );
         assert_eq!(
             *held(&conversation.talked),
-            Talked::At(Rest::Fresh),
+            Talked::At(Rest::fresh()),
             "and starts no turn"
         );
     }
