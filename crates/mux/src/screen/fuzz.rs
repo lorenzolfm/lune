@@ -656,7 +656,17 @@ fn check_scrolled_frame(
     };
     let (since, previous_frame) = match watcher.as_ref() {
         None => (Since::Whole, None),
-        Some(before) => (scrolled.since(&before.scrolled), Some(&before.frame)),
+        Some(before) => {
+            let since = scrolled.since(&before.scrolled);
+            if before.scrolled.view().size() != screen.size() {
+                assert_eq!(
+                    since,
+                    Since::Whole,
+                    "a scrolled size change must produce Since::Whole"
+                );
+            }
+            (since, Some(&before.frame))
+        }
     };
     let incremental = frame::said(key, view, &since, flags);
     let expected_wire = frame::said(key, view, &Since::Whole, flags);
@@ -668,6 +678,20 @@ fn check_scrolled_frame(
         applied, expected_whole,
         "scrolled changed-row frame diverged from whole frame"
     );
+    if let Some(before) = watcher.as_ref() {
+        let legacy = scrolled.since_changed(&before.scrolled);
+        assert!(
+            !matches!(legacy, Since::Scrolled { .. }),
+            "a legacy scrolled viewer got {legacy:?}"
+        );
+        let legacy_frame = frame::said(key, view, &legacy, flags);
+        let applied_legacy = apply_frame(Some(&before.frame), &legacy_frame)
+            .expect("legacy scrolled frame applies cleanly");
+        assert_eq!(
+            applied_legacy, expected_whole,
+            "legacy scrolled frame diverged from whole frame"
+        );
+    }
     let cloned = view.clone();
     *watcher = Some(ScrolledSeen {
         scrolled,

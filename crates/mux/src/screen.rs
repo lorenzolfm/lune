@@ -302,30 +302,20 @@ impl ScrolledView {
 
     #[must_use]
     pub fn since(&self, before: &ScrolledView) -> Since {
-        self.since_with(before, true)
-    }
-
-    #[must_use]
-    pub fn since_changed(&self, before: &ScrolledView) -> Since {
-        self.since_with(before, false)
-    }
-
-    fn since_with(&self, before: &ScrolledView, allow_scroll: bool) -> Since {
         if before.view.size != self.view.size {
             return Since::Whole;
         }
         assert_eq!(self.view.lines.len(), before.view.lines.len());
         let row_count = self.view.lines.len();
         assert_eq!(row_count, usize::from(self.view.size.get().1));
-        if !allow_scroll
-            || self.screen_id != before.screen_id
-            || self.generation != before.generation
-        {
-            return self.view.since_with(&before.view, allow_scroll);
+        assert!(self.anchor.scrollback_rows.get() <= row_count);
+        assert!(before.anchor.scrollback_rows.get() <= row_count);
+        if self.screen_id != before.screen_id || self.generation != before.generation {
+            return self.view.since(&before.view);
         }
         let delta = self.anchor.top.abs_diff(before.anchor.top);
         if delta == 0 || delta >= row_count {
-            return self.view.since_with(&before.view, true);
+            return self.view.since(&before.view);
         }
         let count = NonZeroU16::new(row_index(delta))
             .expect("an anchor shift between 1 and row_count - 1 is non-zero");
@@ -334,24 +324,44 @@ impl ScrolledView {
         } else {
             RowShift::Down(count)
         };
-        let rows: Vec<u16> = (0..row_count)
-            .filter(|&row| {
-                shift
-                    .source(row, row_count)
-                    .is_none_or(|source| self.view.lines[row] != before.view.lines[source])
-            })
-            .map(row_index)
-            .collect();
-        let mut changed = Vec::new();
-        for (row, (after, before)) in self.view.lines.iter().zip(&before.view.lines).enumerate() {
-            if after != before {
-                changed.push(row_index(row));
-                if changed.len() > rows.len() {
+        let mut rows = Vec::with_capacity(delta);
+        for row in 0..row_count {
+            let differs = shift
+                .source(row, row_count)
+                .is_none_or(|source| self.view.lines[row] != before.view.lines[source]);
+            if differs {
+                rows.push(row_index(row));
+            }
+        }
+        assert!(rows.len() >= delta);
+        assert!(rows.len() <= row_count);
+        let mut changed_count = 0;
+        for (after_line, before_line) in self.view.lines.iter().zip(&before.view.lines) {
+            if after_line != before_line {
+                changed_count += 1;
+                if changed_count > rows.len() {
                     return Since::Scrolled { by: shift, rows };
                 }
             }
         }
-        Since::Changed(changed)
+        if changed_count == 0 {
+            return Since::Changed(Vec::new());
+        }
+        rows.clear();
+        for (row, (after_line, before_line)) in
+            self.view.lines.iter().zip(&before.view.lines).enumerate()
+        {
+            if after_line != before_line {
+                rows.push(row_index(row));
+            }
+        }
+        assert_eq!(rows.len(), changed_count);
+        Since::Changed(rows)
+    }
+
+    #[must_use]
+    pub fn since_changed(&self, before: &ScrolledView) -> Since {
+        self.view.since_changed(&before.view)
     }
 }
 
@@ -904,7 +914,7 @@ impl Screen {
                 )?;
                 let existing = &kept.view.lines[y];
                 if existing.ending != ending || existing.cells() != self.scratch_cells.as_slice() {
-                    let cells = Arc::from(std::mem::take(&mut self.scratch_cells));
+                    let cells = Arc::from_iter(self.scratch_cells.drain(..));
                     updates.push((y, Line { cells, ending }));
                     changed = true;
                 }
@@ -948,6 +958,7 @@ impl Screen {
                 &mut iteration,
                 &mut self.cells,
                 &mut self.scratch_text,
+                &mut self.scratch_cells,
                 column_count,
                 row_count,
             )?;
@@ -1031,10 +1042,12 @@ impl Screen {
                     columns,
                     RowPoint::Screen(y),
                     &mut self.scratch_text,
+                    &mut self.scratch_cells,
                 )?);
             }
         }
         self.scratch_text.clear();
+        self.scratch_cells.clear();
         let cursor = if back < row_count {
             let drawn = self.drawn()?;
             let active_count = row_count - back;
@@ -1077,10 +1090,12 @@ impl Screen {
             &mut self.rows.update(&snapshot)?,
             &mut self.cells,
             &mut self.scratch_text,
+            &mut self.scratch_cells,
             column_count,
             row_count,
         )?;
         self.scratch_text.clear();
+        self.scratch_cells.clear();
         snapshot.clean()?;
         Ok(View {
             size: self.size,
@@ -1124,6 +1139,8 @@ impl Screen {
         assert!(expected <= READ_ROWS_MAX);
         let terminal = self.answering.terminal();
         let mut lines = Vec::with_capacity(expected);
+        let mut scratch_text = String::new();
+        let mut scratch_cells = Vec::with_capacity(usize::from(columns));
         for row_index in from..end {
             let point_row = if row_index >= scrollback {
                 let y = u32::try_from(row_index - scrollback).map_err(|_| Error::InvalidValue)?;
@@ -1132,7 +1149,13 @@ impl Screen {
                 let y = u32::try_from(row_index).map_err(|_| Error::InvalidValue)?;
                 RowPoint::Screen(y)
             };
-            lines.push(read_row(terminal, columns, point_row)?);
+            lines.push(read_row(
+                terminal,
+                columns,
+                point_row,
+                &mut scratch_text,
+                &mut scratch_cells,
+            )?);
         }
         assert_eq!(lines.len(), expected);
         Ok(lines)
@@ -1306,6 +1329,7 @@ fn lines(
     rows: &mut RowIteration<'static, '_>,
     cells: &mut CellIterator<'static>,
     scratch_text: &mut String,
+    scratch_cells: &mut Vec<Cell>,
     column_count: usize,
     row_count: usize,
 ) -> Result<Vec<Line>, Error> {
@@ -1316,16 +1340,15 @@ fn lines(
             "more lines than the screen's {row_count}"
         );
         let wraps = row.raw_row()?.is_wrapped()?;
-        let mut kept = Vec::with_capacity(column_count);
         let ending = line(
             &mut cells.update(row)?,
             column_count,
             wraps,
             scratch_text,
-            &mut kept,
+            scratch_cells,
         )?;
         lines.push(Line {
-            cells: Arc::from(kept),
+            cells: Arc::from_iter(scratch_cells.drain(..)),
             ending,
         });
     }
@@ -1425,15 +1448,15 @@ fn finish_ending(
 }
 
 fn finish_line(
-    kept: Vec<Cell>,
+    kept: &mut Vec<Cell>,
     column: usize,
     column_count: usize,
     wraps: bool,
     padded: bool,
 ) -> Line {
-    let ending = finish_ending(&kept, column, column_count, wraps, padded);
+    let ending = finish_ending(kept, column, column_count, wraps, padded);
     Line {
-        cells: Arc::from(kept),
+        cells: Arc::from_iter(kept.drain(..)),
         ending,
     }
 }
@@ -1459,9 +1482,14 @@ enum RowStyle {
     Styled,
 }
 
-fn read_row(terminal: &Terminal<'_, '_>, columns: u16, row: RowPoint) -> Result<Line, Error> {
-    let mut text = String::new();
-    read_row_with_style(terminal, columns, row, RowStyle::Plain, &mut text)
+fn read_row(
+    terminal: &Terminal<'_, '_>,
+    columns: u16,
+    row: RowPoint,
+    text: &mut String,
+    kept: &mut Vec<Cell>,
+) -> Result<Line, Error> {
+    read_row_with_style(terminal, columns, row, RowStyle::Plain, text, kept)
 }
 
 fn read_styled_row(
@@ -1469,8 +1497,9 @@ fn read_styled_row(
     columns: u16,
     row: RowPoint,
     text: &mut String,
+    kept: &mut Vec<Cell>,
 ) -> Result<Line, Error> {
-    read_row_with_style(terminal, columns, row, RowStyle::Styled, text)
+    read_row_with_style(terminal, columns, row, RowStyle::Styled, text, kept)
 }
 
 fn read_row_with_style(
@@ -1479,11 +1508,13 @@ fn read_row_with_style(
     row: RowPoint,
     row_style: RowStyle,
     text: &mut String,
+    kept: &mut Vec<Cell>,
 ) -> Result<Line, Error> {
     assert!(columns > 0);
     assert!(columns <= crate::asked::SIDE_MAX);
     let column_count = usize::from(columns);
-    let mut kept = Vec::with_capacity(column_count);
+    kept.clear();
+    kept.reserve(column_count);
     let mut visited = 0usize;
     let mut spacer_owed = false;
     let mut padded = false;
@@ -3063,6 +3094,13 @@ mod tests {
             &third.view().lines()[5].cells,
             &drawn.view().lines()[3].cells
         ));
+        let scratch_capacity = screen.scratch_cells.capacity();
+        assert!(scratch_capacity >= 20);
+        assert_eq!(answered(&mut screen, b"\x1b[1;1Hupdated"), b"");
+        let _ = screen.drawn().unwrap();
+        assert_eq!(screen.scratch_cells.capacity(), scratch_capacity);
+        let _ = screen.scrolled_from(6, None).unwrap();
+        assert_eq!(screen.scratch_cells.capacity(), scratch_capacity);
     }
 
     #[test]
@@ -3146,6 +3184,35 @@ mod tests {
         assert_eq!(
             blank_6.since(&blank_4),
             blank_6.view().since(blank_4.view())
+        );
+
+        let mut sparse = scrolling(20, 6);
+        assert_eq!(answered(&mut sparse, b"only-line"), b"");
+        for _ in 0..12 {
+            assert_eq!(answered(&mut sparse, b"\r\n"), b"");
+        }
+        let sparse_scrollback = sparse.scrollback();
+        let sparse_before = sparse.scrolled_from(sparse_scrollback - 1, None).unwrap();
+        let sparse_after = sparse
+            .scrolled_from(sparse_scrollback, Some(&sparse_before))
+            .unwrap();
+        assert_eq!(sparse_after.since(&sparse_before), Since::Changed(vec![0]));
+        assert_eq!(
+            sparse_after.since(&sparse_before),
+            sparse_after.view().since(sparse_before.view())
+        );
+
+        let sparse_tie_before = sparse.scrolled_from(sparse_scrollback, None).unwrap();
+        let sparse_tie_after = sparse
+            .scrolled_from(sparse_scrollback - 2, Some(&sparse_tie_before))
+            .unwrap();
+        assert_eq!(
+            sparse_tie_after.since(&sparse_tie_before),
+            Since::Changed(vec![0])
+        );
+        assert_eq!(
+            sparse_tie_after.since(&sparse_tie_before),
+            sparse_tie_after.view().since(sparse_tie_before.view())
         );
     }
 
