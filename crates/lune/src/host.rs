@@ -10922,7 +10922,7 @@ impl App {
         let within = worktree
             .and_then(|worktree| self.projected.holding(on, worktree))
             .map_or(Within::Machine, |(project, worktree)| {
-                Within::Worktree(project.id, worktree.id)
+                Within::Worktree(project.id(), worktree.id())
             });
         self.alerts.silenced(on, within).is_none()
     }
@@ -12879,7 +12879,7 @@ impl App {
                     let worktree_pr = self
                         .projected
                         .holding(&on, wt_id)
-                        .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, &wt.folder))
+                        .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, wt.folder()))
                         .and_then(|page| GitHubPullPage::from_pull_page(page).ok());
                     (on, wt_id, worktree_pr)
                 });
@@ -12997,7 +12997,7 @@ impl App {
         };
         let held = self.projected.holding(shown.machine(), shown.worktree());
         let beside = held.and_then(|(_, worktree)| {
-            let mut views = worktree.views.iter();
+            let mut views = worktree.views().iter();
             views.find(|view| !is_board(view)).map(rows::View::id)
         });
         match beside {
@@ -13135,8 +13135,8 @@ impl App {
                     .projects(&on)
                     .iter()
                     .flat_map(rows::Project::worktrees)
-                    .find(|it| !it.views.is_empty())
-                    .map(|it| it.id);
+                    .find(|it| !it.views().is_empty())
+                    .map(rows::Worktree::id);
                 if let Some(worktree) = open {
                     self.go_worktree(&on, worktree, None, now);
                 } else {
@@ -13276,7 +13276,7 @@ impl App {
         let home = self.homes.shown_mut(shown);
         match self.projected.project(&shown.on, shown.project) {
             Some(project) => {
-                let changed = home.named(project.name.as_str(), &project.dir);
+                let changed = home.named(project.name().as_str(), project.dir());
                 Some(Homed::Named { changed })
             }
             None if gone(&self.projected, home) => Some(Homed::Gone {
@@ -13450,7 +13450,7 @@ impl App {
         if let Some(turn) = dropped.turning_ask_turn() {
             self.effects.cancel_ask(turn);
             let project = self.projected.project(dropped.machine(), dropped.project());
-            let name = project.map_or("a project", |project| project.name.as_str());
+            let name = project.map_or("a project", |project| project.name().as_str());
             let most = home::KEPT_MAX;
             self.sidebar.notify(
                 Level::Warn,
@@ -15246,7 +15246,7 @@ impl App {
         worktree: WorktreeId,
     ) -> Option<GitStatus> {
         let (_, worktree_row) = self.projected.holding(on, worktree)?;
-        let directory = worktree_row.folder.as_str();
+        let directory = worktree_row.folder().as_str();
         let statuses = match on {
             Machine::Local => host.git_statuses.as_slice(),
             Machine::Remote(destination) => {
@@ -15313,9 +15313,10 @@ impl App {
         self.clear_window_moves();
         self.diff_panel = None;
         let (label, folder) = match self.projected.holding(&on, worktree) {
-            Some((_, worktree_row)) => {
-                (worktree_row.name.clone(), Some(worktree_row.folder.clone()))
-            }
+            Some((_, worktree_row)) => (
+                worktree_row.name().clone(),
+                Some(worktree_row.folder().clone()),
+            ),
             None => (
                 Said::new(format!("worktree {}", worktree.get()))
                     .expect("fallback worktree label is non-empty"),
@@ -15570,8 +15571,8 @@ impl App {
             self.close_diff_panel(wall);
             return true;
         };
-        let name = worktree_row.name.clone();
-        let folder = worktree_row.folder.clone();
+        let name = worktree_row.name().clone();
+        let folder = worktree_row.folder().clone();
         let open = self
             .diff_panel
             .as_mut()
@@ -15644,7 +15645,7 @@ impl App {
     fn worktree_dir(&self, on: &Machine, worktree: WorktreeId) -> Option<Dir> {
         self.projected
             .holding(on, worktree)
-            .map(|(_, row)| row.folder.clone())
+            .map(|(_, row)| row.folder().clone())
     }
 
     fn ask_source_control(
@@ -16069,7 +16070,7 @@ impl App {
         let resolved_pr = self
             .projected
             .holding(&current_machine, current_worktree)
-            .and_then(|(_, wt)| self.sidebar.pull_request_for(&current_machine, &wt.folder))
+            .and_then(|(_, wt)| self.sidebar.pull_request_for(&current_machine, wt.folder()))
             .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
 
         let remote_unreached = match &current_machine {
@@ -16348,8 +16349,8 @@ impl App {
             let projects = self.projected.projects(&machine).iter();
             let mut worktrees = projects.flat_map(rows::Project::worktrees);
             worktrees.find_map(|worktree| {
-                let board = worktree.views.iter().find(|view| is_board(view))?;
-                Some((machine.clone(), worktree.id, board.id()))
+                let board = worktree.views().iter().find(|view| is_board(view))?;
+                Some((machine.clone(), worktree.id(), board.id()))
             })
         })
     }
@@ -16392,13 +16393,13 @@ impl App {
         let mut projects = self.projected.projects(on).iter();
         let beside = projects.find_map(|project| {
             let held = project.worktrees();
-            held.iter().any(|it| it.id == worktree).then_some(held)
+            held.iter().any(|it| it.id() == worktree).then_some(held)
         })?;
-        let ships = |it: &&rows::Worktree| it.flow.is_some();
-        beside.iter().find(|it| it.id == worktree && ships(it))?;
+        let ships = |it: &&rows::Worktree| it.flow().is_some();
+        beside.iter().find(|it| it.id() == worktree && ships(it))?;
         let stays = beside.iter().filter(|it| !ships(it));
-        let stays = stays.min_by_key(|it| it.views.is_empty())?;
-        Some(stays.id)
+        let stays = stays.min_by_key(|it| it.views().is_empty())?;
+        Some(stays.id())
     }
 
     fn held_worktree(
@@ -16414,8 +16415,8 @@ impl App {
                 .projects(machine)
                 .iter()
                 .flat_map(rows::Project::worktrees)
-                .find(|it| !it.views.is_empty())
-                .map(|it| (machine.clone(), it.id))
+                .find(|it| !it.views().is_empty())
+                .map(|it| (machine.clone(), it.id()))
         };
         worktree
             .map(|worktree| (on.clone(), worktree))
@@ -16555,7 +16556,7 @@ impl App {
         let current_pr = self.viewed().and_then(|right| {
             let machine = right.machine();
             let (_, wt) = self.projected.holding(machine, right.worktree())?;
-            let pr = self.sidebar.pull_request_for(machine, &wt.folder)?;
+            let pr = self.sidebar.pull_request_for(machine, wt.folder())?;
             GitHubPullPage::from_pull_page(pr).ok()
         });
         let picker = PastReviewsPicker::loading(token, current_pr);
@@ -16580,9 +16581,9 @@ impl App {
                 .iter()
                 .flat_map(lune_domain::rows::Project::worktrees)
                 .find_map(|wt| {
-                    let pr = self.sidebar.pull_request_for(&machine, &wt.folder)?;
+                    let pr = self.sidebar.pull_request_for(&machine, wt.folder())?;
                     let page = GitHubPullPage::from_pull_page(pr).ok()?;
-                    (page == saved.pr).then_some((machine.clone(), wt.id))
+                    (page == saved.pr).then_some((machine.clone(), wt.id()))
                 })
         });
         if let Some((on, worktree)) = matching_worktree {
@@ -16619,7 +16620,7 @@ impl App {
             let worktree_pr = self
                 .projected
                 .holding(&on, wt_id)
-                .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, &wt.folder))
+                .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, wt.folder()))
                 .and_then(|page| GitHubPullPage::from_pull_page(page).ok());
             (on, wt_id, worktree_pr)
         }) else {
@@ -16696,10 +16697,10 @@ impl App {
             let wt_id = right.worktree();
             let (_, wt) = self.projected.holding(&on, wt_id)?;
             let page = pr.or_else(|| {
-                let page = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                let page = self.sidebar.pull_request_for(&on, wt.folder())?;
                 GitHubPullPage::from_pull_page(page).ok()
             })?;
-            Some((on, page, wt.folder.clone()))
+            Some((on, page, wt.folder().clone()))
         });
         let Some((on, page, dir)) = target else {
             self.sidebar.notify(
@@ -16718,8 +16719,8 @@ impl App {
             let (_, wt) = self.projected.holding(&on, wt_id)?;
             let page = pr
                 .map(GitHubPullPage::into_pull_page)
-                .or_else(|| self.sidebar.pull_request_for(&on, &wt.folder))?;
-            Some((on, page, wt.folder.clone()))
+                .or_else(|| self.sidebar.pull_request_for(&on, wt.folder()))?;
+            Some((on, page, wt.folder().clone()))
         });
         let Some((on, page, dir)) = target else {
             self.sidebar.notify(
@@ -16794,13 +16795,13 @@ impl App {
         let on = source.machine();
         let matching_pr_repo = self.projected.projects(&on).iter().find_map(|project| {
             project.worktrees().iter().find_map(|wt| {
-                let wt_pr = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                let wt_pr = self.sidebar.pull_request_for(&on, wt.folder())?;
                 let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
                 (gh_pr == *pr).then(|| issue::Repository {
                     on: on.clone(),
-                    dir: wt.folder.clone(),
-                    home: project.dir.as_str().to_owned(),
-                    name: project.name.to_string(),
+                    dir: wt.folder().clone(),
+                    home: project.dir().as_str().to_owned(),
+                    name: project.name().to_string(),
                 })
             })
         });
@@ -16814,9 +16815,9 @@ impl App {
             let (project, wt) = self.projected.holding(&on, right.worktree())?;
             Some(issue::Repository {
                 on: on.clone(),
-                dir: wt.folder.clone(),
-                home: project.dir.as_str().to_owned(),
-                name: project.name.to_string(),
+                dir: wt.folder().clone(),
+                home: project.dir().as_str().to_owned(),
+                name: project.name().to_string(),
             })
         });
         if let Some(repo) = viewed_on_machine {
@@ -16825,9 +16826,9 @@ impl App {
         let any_on_machine = self.projected.projects(&on).iter().find_map(|project| {
             project.worktrees().first().map(|wt| issue::Repository {
                 on: on.clone(),
-                dir: wt.folder.clone(),
-                home: project.dir.as_str().to_owned(),
-                name: project.name.to_string(),
+                dir: wt.folder().clone(),
+                home: project.dir().as_str().to_owned(),
+                name: project.name().to_string(),
             })
         });
         if let Some(repo) = any_on_machine {
@@ -16861,7 +16862,7 @@ impl App {
             self.viewed().and_then(|right| {
                 let on = right.machine();
                 let (_, wt) = self.projected.holding(on, right.worktree())?;
-                let page = self.sidebar.pull_request_for(on, &wt.folder)?;
+                let page = self.sidebar.pull_request_for(on, wt.folder())?;
                 GitHubPullPage::from_pull_page(page).ok()
             })
         });
@@ -17000,7 +17001,7 @@ impl App {
             );
             return;
         };
-        let dir = worktree.folder.clone();
+        let dir = worktree.folder().clone();
         let number = self.next_ask();
         let initial = send_now.then_some(EXPLAIN_PROMPT);
         let mut ask = Ask::reviewed(number, &on, &dir, excerpt, initial);
@@ -18411,11 +18412,11 @@ impl App {
         let projects = self.projected.projects(&Machine::Local);
         *viewed.machine() == Machine::Local
             && projects.iter().any(|project| {
-                project.dir == *at
+                project.dir() == at
                     && project
                         .worktrees()
                         .iter()
-                        .any(|worktree| worktree.id == viewed.worktree())
+                        .any(|worktree| worktree.id() == viewed.worktree())
             })
     }
 
@@ -18710,9 +18711,12 @@ impl App {
                 .is_some_and(|right| right.machine() == machine && right.worktree() == worktree)
         };
         match place {
-            Place::Session(_) => self.go_home(machine, project.id, now),
+            Place::Session(_) => self.go_home(machine, project.id(), now),
             Place::Worktree(place) => {
-                let held = project.worktrees().iter().any(|it| it.id == place.worktree);
+                let held = project
+                    .worktrees()
+                    .iter()
+                    .any(|it| it.id() == place.worktree);
                 if !held {
                     return Err(format!("{session} holds no such worktree"));
                 }
@@ -18730,7 +18734,7 @@ impl App {
                 let held = project
                     .worktrees()
                     .iter()
-                    .any(|it| it.id == place.worktree.worktree);
+                    .any(|it| it.id() == place.worktree.worktree);
                 if !held {
                     return Err(format!("{session} holds no such worktree"));
                 }
@@ -18740,7 +18744,7 @@ impl App {
                 let held = project
                     .worktrees()
                     .iter()
-                    .find(|it| it.id == place.worktree.worktree)
+                    .find(|it| it.id() == place.worktree.worktree)
                     .is_some_and(|it| {
                         matches!(
                             it.view(place.view),
@@ -18823,9 +18827,9 @@ impl App {
         let held = |machine: &Machine| {
             let projects = self.projected.projects(machine).iter();
             let worktrees = projects.flat_map(rows::Project::worktrees);
-            let open = worktrees.filter(|it| !it.views.is_empty());
-            let others = open.filter(|it| machine != on || Some(it.id) != left);
-            projects::last_used(others.map(|it| (it.id, it.used)))
+            let open = worktrees.filter(|it| !it.views().is_empty());
+            let others = open.filter(|it| machine != on || Some(it.id()) != left);
+            projects::last_used(others.map(|it| (it.id(), it.used())))
         };
         let other = held(on).map(|id| (on.clone(), id));
         let other = other.or_else(|| held(&Machine::Local).map(|id| (Machine::Local, id)));
@@ -18898,7 +18902,7 @@ impl App {
         self.sidebar.sit(
             Seat {
                 on,
-                project: project.id,
+                project: project.id(),
                 at,
             },
             now,
@@ -28284,7 +28288,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             .holding(&on, worktree)
             .unwrap()
             .1
-            .folder
+            .folder()
             .clone();
         let _ = app.take_effects();
 

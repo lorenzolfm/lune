@@ -286,7 +286,7 @@ impl AskLine {
         let jump = match crate::projected::orchestrator(projects, &need.project) {
             Some((_, worktree, view)) => Jump::View {
                 on: on.clone(),
-                worktree: worktree.id,
+                worktree: worktree.id(),
                 view,
             },
             None => Jump::Machine(on.clone()),
@@ -570,12 +570,12 @@ fn machine_work(
             let worktree = project
                 .worktrees()
                 .iter()
-                .find(|it| it.folder.as_str() == folder)?;
+                .find(|it| it.folder().as_str() == folder)?;
             Some(Spot {
                 place: place(project, worktree),
                 jump: Jump::Worktree {
                     on: on.clone(),
-                    worktree: worktree.id,
+                    worktree: worktree.id(),
                 },
             })
         })
@@ -589,7 +589,7 @@ fn machine_work(
     let mut flows = Vec::new();
     for project in projects {
         for worktree in project.worktrees() {
-            let Some(flow) = &worktree.flow else {
+            let Some(flow) = worktree.flow() else {
                 continue;
             };
             flows.push(flow_line(on, project, worktree, flow));
@@ -647,12 +647,9 @@ fn machine_work(
 
 fn place(project: &rows::Project, worktree: &rows::Worktree) -> Place {
     Place {
-        project: project.name.to_string(),
-        worktree: worktree.name.to_string(),
-        flow: worktree
-            .flow
-            .as_ref()
-            .map(|flow| flow.flow_name.to_string()),
+        project: project.name().to_string(),
+        worktree: worktree.name().to_string(),
+        flow: worktree.flow().map(|flow| flow.flow_name.to_string()),
     }
 }
 
@@ -688,7 +685,7 @@ fn agent_line(on: &Machine, agent: &api::Agent, projects: &[rows::Project]) -> O
     let spot = key.and_then(|key| {
         projects.iter().find_map(|project| {
             let (worktree, view) = project.view_of(key)?;
-            let held = project.worktrees().iter().find(|it| it.id == worktree)?;
+            let held = project.worktrees().iter().find(|it| it.id() == worktree)?;
             Some(Spot {
                 place: place(project, held),
                 jump: Jump::View {
@@ -765,18 +762,18 @@ fn flow_line(
     let jump = match flow.active_view {
         Some(view) if worktree.view(view).is_some() => Jump::View {
             on: on.clone(),
-            worktree: worktree.id,
+            worktree: worktree.id(),
             view,
         },
         Some(_) | None => Jump::Worktree {
             on: on.clone(),
-            worktree: worktree.id,
+            worktree: worktree.id(),
         },
     };
     FlowLine {
         harness: flow.harness,
         harness_next: flow.harness_next,
-        name: sanitize_inline(flow.title_or(worktree.name.as_str())),
+        name: sanitize_inline(flow.title_or(worktree.name().as_str())),
         place: place(project, worktree),
         step: flow.step,
         stage: sanitize_inline(flow.stage_label.as_ref()),

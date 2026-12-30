@@ -210,7 +210,7 @@ pub(crate) struct ResolvedTerminal {
 }
 
 pub(crate) struct Snapshot {
-    pub(crate) projects: Vec<Project>,
+    pub(crate) projects: rows::Listed,
     pub(crate) names: HashMap<ViewId, String>,
 }
 
@@ -423,7 +423,7 @@ pub(crate) fn resolve_terminal(
                 };
                 if target.names(key) {
                     return Ok(ResolvedTerminal {
-                        worktree: worktree.id,
+                        worktree: worktree.id(),
                         key,
                     });
                 }
@@ -463,7 +463,7 @@ pub(crate) fn resolve_worktree_by_dir(
     };
     let mut best = None;
     for worktree in projects.iter().flat_map(Project::worktrees) {
-        let folder = worktree.folder.as_path();
+        let folder = worktree.folder().as_path();
         let canonical;
         let root = if remote {
             folder
@@ -477,7 +477,7 @@ pub(crate) fn resolve_worktree_by_dir(
         if target.starts_with(root) {
             let depth = root.as_os_str().len();
             if best.is_none_or(|(length, _)| depth > length) {
-                best = Some((depth, worktree.id));
+                best = Some((depth, worktree.id()));
             }
         }
     }
@@ -509,7 +509,7 @@ pub(crate) fn resolve_open_target(
     }
     let mut worktrees = projects.iter().flat_map(Project::worktrees);
     if let (Some(only), None) = (worktrees.next(), worktrees.next()) {
-        return Ok((only.id, None));
+        return Ok((only.id(), None));
     }
     Err("cannot determine remote worktree: pass `--dir <absolute path>`".to_owned())
 }
@@ -520,8 +520,8 @@ fn list_rows(snapshot: &Snapshot) -> Vec<String> {
         for worktree in project.worktrees() {
             let where_label = escape_for_display(&format!(
                 "{}/{}",
-                project.name.as_str(),
-                worktree.name.as_str()
+                project.name().as_str(),
+                worktree.name().as_str()
             ));
             for terminal in worktree.terminals() {
                 let Some(key) = terminal.key() else {
@@ -529,7 +529,7 @@ fn list_rows(snapshot: &Snapshot) -> Vec<String> {
                 };
                 let key_str = format_key(key);
                 let status = terminal_status(terminal);
-                let label = terminal_label(terminal, snapshot.names.get(&terminal.id));
+                let label = terminal_label(terminal, snapshot.names.get(&terminal.id()));
                 entries.push((
                     key_str,
                     status.to_owned(),
@@ -557,7 +557,7 @@ fn list_rows(snapshot: &Snapshot) -> Vec<String> {
 }
 
 fn terminal_status(terminal: &Terminal) -> &'static str {
-    match &terminal.found {
+    match terminal.found() {
         Found::Running { .. } => "running",
         Found::Ended { .. } => "ended",
         Found::Unlisted(_) => "unlisted",
@@ -571,7 +571,7 @@ fn terminal_label(terminal: &Terminal, name: Option<&String>) -> String {
     if let Some(name) = name {
         return name.clone();
     }
-    match &terminal.found {
+    match terminal.found() {
         Found::Running {
             command: Some(command),
             ..
@@ -584,10 +584,10 @@ fn terminal_label(terminal: &Terminal, name: Option<&String>) -> String {
             titled: Some(titled),
             ..
         } => titled.topic.as_ref().map_or_else(
-            || terminal.cwd.as_str().to_owned(),
+            || terminal.cwd().as_str().to_owned(),
             |t| t.as_str().to_owned(),
         ),
-        _ => terminal.cwd.as_str().to_owned(),
+        _ => terminal.cwd().as_str().to_owned(),
     }
 }
 
@@ -979,9 +979,6 @@ mod tests {
 
     use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
     use lune_domain::mux::OwnMade;
-    use lune_domain::projects::{ProjectId, ProjectName, Seen};
-    use lune_domain::rows::{Holds, Told, Worktree};
-    use lune_protocol::said::Said;
 
     use super::*;
 
@@ -991,38 +988,35 @@ mod tests {
         action: Action,
     }
 
-    fn sample_projects(key: TerminalKey) -> Vec<Project> {
-        let dir = Dir::parse("/tmp/demo").expect("valid dir");
-        let worktree = Worktree {
-            id: WorktreeId::of(10).expect("non-zero worktree"),
-            name: Said::new("main".to_owned()).expect("valid name"),
-            folder: dir.clone(),
-            tab: 0,
-            views: vec![rows::View::Terminal(Box::new(Terminal {
-                ship_log: false,
-                id: ViewId::of(20).expect("non-zero view"),
-                name: None,
-                cwd: dir.clone(),
-                found: Found::Running {
-                    key,
-                    command: Some(Said::new("fish".to_owned()).expect("valid command")),
-                    titled: None,
-                    told: Told::Unhooked,
-                },
-                orchestrator: None,
-                ask: None,
-            }))],
-            used: None,
-            seen: Seen::Missing,
-            arranged: None,
-            flow: None,
+    fn sample_projects(key: TerminalKey) -> rows::Listed {
+        let project = api::Project {
+            id: 1,
+            name: "demo".to_owned(),
+            dir: "/tmp/demo".to_owned(),
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                id: 10,
+                name: "main".to_owned(),
+                folder: "/tmp/demo".to_owned(),
+                terminals: vec![api::Terminal {
+                    id: 20,
+                    folder: "/tmp/demo".to_owned(),
+                    state: Some(api::terminal::State::Running(api::terminal::Running {
+                        key: Some(api::TerminalKey {
+                            id: key.id.get(),
+                            made_at: Some(key.made.into()),
+                        }),
+                        command: Some("fish".to_owned()),
+                        titled: None,
+                        shell: None,
+                    })),
+                    ..api::Terminal::default()
+                }],
+                seen: Some(api::worktree::Seen::Missing(())),
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
         };
-        vec![Project {
-            id: ProjectId::of(1).expect("non-zero project"),
-            name: ProjectName::parse("demo").expect("valid project name"),
-            dir,
-            holds: Holds::Folder(worktree),
-        }]
+        rows::listed(&[project]).expect("valid sample projects")
     }
 
     #[test]

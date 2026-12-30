@@ -26,7 +26,7 @@ pub fn route_terminal(on: &Machine, key: TerminalKey) -> Result<TerminalKey, Str
 enum Holding {
     #[default]
     Unread,
-    Read(Vec<Project>),
+    Read(rows::Listed),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl Projected {
     #[must_use]
     pub fn lacks(&self, on: &Machine, id: ProjectId) -> bool {
         let holding = self.held_on(on);
-        matches!(holding, Some(Holding::Read(projects)) if projects.iter().all(|it| it.id != id))
+        matches!(holding, Some(Holding::Read(projects)) if projects.iter().all(|it| it.id() != id))
     }
 
     #[must_use]
@@ -119,13 +119,13 @@ impl Projected {
 
     #[must_use]
     pub fn project(&self, on: &Machine, id: ProjectId) -> Option<&Project> {
-        self.projects(on).iter().find(|project| project.id == id)
+        self.projects(on).iter().find(|project| project.id() == id)
     }
 
     #[must_use]
     pub fn holding(&self, on: &Machine, worktree: WorktreeId) -> Option<(&Project, &Worktree)> {
         self.projects(on).iter().find_map(|project| {
-            let found = project.worktrees().iter().find(|it| it.id == worktree)?;
+            let found = project.worktrees().iter().find(|it| it.id() == worktree)?;
             Some((project, found))
         })
     }
@@ -149,7 +149,7 @@ impl Projected {
         let present = projects
             .iter()
             .flat_map(Project::worktrees)
-            .find(|it| it.id == worktree)
+            .find(|it| it.id() == worktree)
             .is_some_and(|it| it.terminal(view).is_some());
         if present {
             TerminalPresence::Present
@@ -170,7 +170,7 @@ impl Projected {
                 project
                     .worktrees()
                     .iter()
-                    .position(|it| it.id == worktree)?,
+                    .position(|it| it.id() == worktree)?,
             ))
         });
         let Some((project, at)) = held else {
@@ -179,7 +179,7 @@ impl Projected {
         let worktrees = project.worktrees();
         let before = at.checked_sub(1).and_then(|it| worktrees.get(it));
         let after = worktrees.get(at + 1);
-        (before.map(|it| it.id), after.map(|it| it.id))
+        (before.map(Worktree::id), after.map(Worktree::id))
     }
 
     pub fn whole(&self, on: &Machine, project: ProjectId) -> Result<TerminalKey, String> {
@@ -189,7 +189,7 @@ impl Projected {
         let project = self
             .project(on, project)
             .ok_or("luned keeps no such project")?;
-        let unshown = || format!("{} has no terminal to show", project.name);
+        let unshown = || format!("{} has no terminal to show", project.name());
         project.first_keyed().ok_or_else(unshown)
     }
 
@@ -197,8 +197,8 @@ impl Projected {
     pub fn tabs(&self, on: &Machine, worktree: WorktreeId) -> Option<WorktreeTabs> {
         let (project, held) = self.holding(on, worktree)?;
         let tab = |it: &Worktree| Tab {
-            worktree: it.id,
-            name: it.name.as_str().to_owned(),
+            worktree: it.id(),
+            name: it.name().as_str().to_owned(),
         };
         let tabs: Vec<Tab> = project.worktrees().iter().map(tab).collect();
         assert!(
@@ -206,8 +206,8 @@ impl Projected {
             "the tabs hold the worktree held"
         );
         Some(WorktreeTabs {
-            active_agent: held.flow.as_ref().and_then(|flow| flow.active_agent()),
-            project: project.id,
+            active_agent: held.flow().and_then(rows::FlowRow::active_agent),
+            project: project.id(),
             tabs,
         })
     }
@@ -220,7 +220,7 @@ impl Projected {
         );
         held.flat_map(|(machine, holding)| {
             let projects = match holding {
-                Holding::Read(projects) => projects.as_slice(),
+                Holding::Read(projects) => projects.projects(),
                 Holding::Unread => &[],
             };
             projects
@@ -234,7 +234,7 @@ impl Projected {
         let mut ends = Vec::new();
         for (on, project) in self.each_project() {
             for terminal in project.worktrees().iter().flat_map(Worktree::terminals) {
-                let Some(orchestrator) = terminal.orchestrator else {
+                let Some(orchestrator) = terminal.orchestrator() else {
                     continue;
                 };
                 let Some(at) = orchestrator
@@ -245,11 +245,11 @@ impl Projected {
                 };
                 let target = match orchestrator.role {
                     Role::MainOrchestrator => Target::Main,
-                    Role::ProjectOrchestrator => Target::Project(project.name.to_string()),
+                    Role::ProjectOrchestrator => Target::Project(project.name().to_string()),
                 };
                 ends.push(OrchestratorEnd {
                     on: on.clone(),
-                    view: terminal.id,
+                    view: terminal.id(),
                     at,
                     target,
                 });
@@ -263,8 +263,13 @@ impl Projected {
         let mut out = Vec::new();
         for (machine, project) in self.each_project() {
             for worktree in project.worktrees() {
-                if let Some(flow) = worktree.flow.as_deref() {
-                    out.push((machine.clone(), worktree.id, worktree.name.as_str(), flow));
+                if let Some(flow) = worktree.flow() {
+                    out.push((
+                        machine.clone(),
+                        worktree.id(),
+                        worktree.name().as_str(),
+                        flow,
+                    ));
                 }
             }
         }
@@ -282,15 +287,17 @@ pub fn orchestrator<'a>(
         Role::ProjectOrchestrator
     };
     projects.iter().find_map(|project| {
-        if role == Role::ProjectOrchestrator && project.name.as_str() != name {
+        if role == Role::ProjectOrchestrator && project.name().as_str() != name {
             return None;
         }
         project.worktrees().iter().find_map(|worktree| {
             let terminal = worktree.terminals().find(|terminal| {
-                terminal.orchestrator.is_some_and(|orch| orch.role == role)
-                    && matches!(terminal.found, rows::Found::Running { .. })
+                terminal
+                    .orchestrator()
+                    .is_some_and(|orch| orch.role == role)
+                    && matches!(terminal.found(), rows::Found::Running { .. })
             })?;
-            Some((project, worktree, terminal.id))
+            Some((project, worktree, terminal.id()))
         })
     })
 }
@@ -421,7 +428,7 @@ mod tests {
             projected
                 .projects(on)
                 .iter()
-                .map(|it| it.name.as_str())
+                .map(|it| it.name().as_str())
                 .collect()
         };
         let both = (vec!["bitwarden backup"], vec!["bitwarden backup"]);

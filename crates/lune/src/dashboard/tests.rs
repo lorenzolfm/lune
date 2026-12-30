@@ -2695,7 +2695,7 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
         holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
             id: 20,
             name: "main".to_owned(),
-            folder: "/w/lune/main".to_owned(),
+            folder: "/w/lune".to_owned(),
             seen: Some(luned::api::worktree::Seen::Unread(())),
             terminals: vec![project_orch],
             ..luned::api::Worktree::default()
