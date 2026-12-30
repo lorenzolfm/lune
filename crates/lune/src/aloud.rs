@@ -210,13 +210,20 @@ impl Shown {
     }
 
     fn said(&self, width: usize) -> Line<'static> {
-        let mark = Span::styled(MARK, Style::new().fg(ACCENT));
-        let room = width.saturating_sub(2);
+        let paused = self.paused();
         let dim = Style::new().fg(crate::moonlight::MUTE);
+        let mark_style = if paused { dim } else { Style::new().fg(ACCENT) };
+        let mark = Span::styled(MARK, mark_style);
+        let room = width.saturating_sub(2);
         match self {
             Shown::Fetching { got, .. } => {
                 let (got, of) = (got / 1_000_000, voice::BYTES / 1_000_000);
-                let said = cut(&format!("voice: {got} of {of} MB"), room);
+                let status = if paused {
+                    format!("paused · voice: {got} of {of} MB")
+                } else {
+                    format!("voice: {got} of {of} MB")
+                };
+                let said = cut(&status, room);
                 Line::from(vec![mark, Span::raw(" "), Span::styled(said, dim)])
             }
             Shown::Reading { whose, text, .. } => {
@@ -232,10 +239,20 @@ impl Shown {
                 };
                 let who = cut(&who, room);
                 let rest = room.saturating_sub(who.width() + 3);
-                let name = Span::styled(who, Style::new().fg(NAME));
+                let name_style = if paused { dim } else { Style::new().fg(NAME) };
+                let name = Span::styled(who, name_style);
                 let mut said = vec![mark, Span::raw(" "), name];
                 if rest > 0 {
-                    said.push(Span::styled(format!(" · {}", cut(text, rest)), dim));
+                    let status = if paused {
+                        if text.is_empty() {
+                            "paused".to_owned()
+                        } else {
+                            format!("paused · {text}")
+                        }
+                    } else {
+                        text.clone()
+                    };
+                    said.push(Span::styled(format!(" · {}", cut(&status, rest)), dim));
                 }
                 Line::from(said)
             }
@@ -829,7 +846,7 @@ impl Aloud {
     }
 
     fn read_written(&mut self, whose: Whose, written: &str) -> Result<(), Unread> {
-        let text = sentences(written);
+        let text = heard(written, usize::MAX);
         if text.is_empty() {
             return Err(Unread::Nothing(NothingToRead));
         }
@@ -1915,6 +1932,156 @@ mod tests {
                 .expect("stop icon drawn");
             assert_eq!(placed.at(Position::new(pause_x, 0)), Some(&Button::Pause));
             assert_eq!(placed.at(Position::new(stop_x, 0)), Some(&Button::Stop));
+        }
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn brief_and_ask_strip_fences_links_urls_paths_and_hex_ids() {
+        let written = "## Summary\n\
+                       - Fixed [issue #1034](https://github.com/lorenzolfm/lune/issues/1034) in \
+                       crates/lune/src/aloud.rs as f3ba9a55.\n\
+                       - See https://example.com/logs for details.\n\
+                       ```rust\n\
+                       fn ignored() {}\n\
+                       ```\n\
+                       Ready to ship.\n";
+        let expected = "Summary. Fixed issue #1034 in as. See for details. Ready to ship.";
+
+        let (mut aloud, _quiet) = aloud_reading();
+        assert_eq!(aloud.brief(written), Ok(()));
+        let next = aloud.queue.next(Instant::now()).expect("brief waits");
+        assert_eq!(next.whose, Whose::Brief);
+        assert_eq!(next.spoken, expected);
+
+        assert_eq!(aloud.ask(written), Ok(()));
+        let next = aloud.queue.next(Instant::now()).expect("ask waits");
+        assert_eq!(next.whose, Whose::Ask);
+        assert_eq!(next.spoken, expected);
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn unsayable_brief_or_ask_returns_nothing_without_queueing_or_unpausing() {
+        let unsayable = [
+            "```rust\nlet x = 1;\n```\n",
+            "https://github.com/lorenzolfm/lune/issues/1034",
+            "crates/lune/src/aloud.rs f3ba9a55",
+        ];
+        for input in unsayable {
+            let (mut aloud, quiet) = aloud_reading();
+            aloud.press(Button::Pause);
+            assert!(aloud.paused());
+            assert!(quiet.held.load(Ordering::Relaxed));
+
+            assert_eq!(aloud.brief(input), Err(Unread::Nothing(NothingToRead)));
+            assert!(aloud.paused());
+            assert!(quiet.held.load(Ordering::Relaxed));
+            assert!(!aloud.queue.waits());
+
+            assert_eq!(aloud.ask(input), Err(Unread::Nothing(NothingToRead)));
+            assert!(aloud.paused());
+            assert!(quiet.held.load(Ordering::Relaxed));
+            assert!(!aloud.queue.waits());
+        }
+    }
+
+    #[test]
+    fn paused_said_shows_paused_cue_and_muted_style_for_reading_and_fetching() {
+        let muted = Style::new().fg(crate::moonlight::MUTE);
+
+        let reading = Shown::Reading {
+            whose: Whose::Brief,
+            text: "the tests pass".to_owned(),
+            speed: Percent::NORMAL,
+            paused: true,
+        }
+        .said(40);
+        let reading_text: String = reading
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(
+            reading_text,
+            format!("{MARK} brief · paused · the tests pass")
+        );
+        assert_eq!(reading.spans[0].style, muted);
+        assert_eq!(reading.spans[2].style, muted);
+
+        let empty_reading = Shown::Reading {
+            whose: Whose::Ask,
+            text: String::new(),
+            speed: Percent::NORMAL,
+            paused: true,
+        }
+        .said(40);
+        let empty_text: String = empty_reading
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(empty_text, format!("{MARK} ask · paused"));
+        assert_eq!(empty_reading.spans[0].style, muted);
+        assert_eq!(empty_reading.spans[2].style, muted);
+
+        let fetching = Shown::Fetching {
+            got: 12_000_000,
+            paused: true,
+        }
+        .said(40);
+        let fetching_text: String = fetching
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(
+            fetching_text,
+            format!(
+                "{MARK} paused · voice: 12 of {} MB",
+                voice::BYTES / 1_000_000
+            )
+        );
+        assert_eq!(fetching.spans[0].style, muted);
+        assert_eq!(fetching.spans[2].style, muted);
+    }
+
+    #[test]
+    fn paused_line_keeps_go_on_and_stop_hit_targets_aligned_across_widths() {
+        let speed = Percent::parse("125").unwrap();
+        let cases = [
+            Shown::Reading {
+                whose: Whose::Selection,
+                text: "a long sentence that truncates cleanly when paused".to_owned(),
+                speed,
+                paused: true,
+            },
+            Shown::Fetching {
+                got: 12_000_000,
+                paused: true,
+            },
+        ];
+        for shown in cases {
+            for width in [0u16, 6, 12, 20, 28, 40, 48] {
+                let (line, spots) = shown.line(usize::from(width));
+                let area = Rect::new(0, 0, width, 1);
+                let mut buffer = Buffer::empty(area);
+                buffer.set_line(0, 0, &line, width);
+                let row: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+                if width >= 40 {
+                    assert!(row.contains("paused"), "width {width}: {row:?}");
+                }
+                let placed = spots.placed(area);
+                for button in [Button::GoOn, Button::Stop] {
+                    let icon = (0..width).find(|x| buffer[(*x, 0)].symbol() == button.icon());
+                    let hit = |x| placed.at(Position::new(x, 0)) == Some(&button);
+                    let spot = (0..width).any(hit);
+                    assert_eq!(icon.is_some(), spot, "{button:?} in {width}: {row:?}");
+                    if let Some(icon) = icon {
+                        assert!(hit(icon), "{button:?} at {icon} in {width}: {row:?}");
+                    }
+                }
+            }
         }
     }
 }
