@@ -28,13 +28,13 @@ extension Luned {
             push.clearAll()
         }
         push.registration = next
-        for reach in reaches {
+        for reach in wires {
             registerPushIfNeeded(for: reach)
         }
     }
 
     func registerPushIfNeeded(reachId: UInt64) {
-        if let updated = reaches.first(where: { $0.id == reachId }) {
+        if let updated = wires.first(where: { $0.id == reachId }) {
             registerPushIfNeeded(for: updated)
         }
     }
@@ -73,7 +73,7 @@ extension Luned {
 
     func resolveTerminal(for deepLink: PushDeepLink.Terminal) -> TerminalKey? {
         if let machineId = deepLink.machineId,
-            let host = reaches.first(where: { ids[$0.host] == machineId })?.host
+            let host = wires.first(where: { ids[$0.host] == machineId })?.host
         {
             return deepLink.terminalKey(on: host)
         }

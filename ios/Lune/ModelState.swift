@@ -7,70 +7,25 @@ struct ProjectSeat: Hashable {
     let project: UInt64
 }
 
-struct WorktreeKey: Hashable {
+nonisolated struct WorktreeKey: Hashable, Sendable {
     let machine: String
     let id: UInt64
 }
 
-struct IndexedModel {
-    let model: Model
-    private let agents: [TerminalID: Agent]
-    private let worktrees: [WorktreeKey: Worktree]
-    private let reachedByMachine: [String: Reached]
+struct WatchedReach: Identifiable, Equatable {
+    let host: String
+    let reached: Reached
 
-    init(_ model: Model) {
-        self.model = model
-        agents = IndexedModel.agents(in: model.inbox)
-        worktrees = IndexedModel.worktrees(in: model.machines)
-        reachedByMachine = IndexedModel.reachedByMachine(in: model.machines)
+    var id: String { host }
+
+    init(host: String, reached: Reached) {
+        precondition(!host.isEmpty, "watched host must not be empty")
+        self.host = host
+        self.reached = reached
     }
 
-    func agent(at terminal: TerminalKey) -> Agent? {
-        agents[terminal.terminalID]
-    }
-
-    func worktree(_ id: UInt64, on machine: String) -> Worktree? {
-        worktrees[WorktreeKey(machine: machine, id: id)]
-    }
-
-    func reached(_ machine: String) -> Reached? {
-        reachedByMachine[machine]
-    }
-
-    private static func agents(in inbox: [Agent]) -> [TerminalID: Agent] {
-        var agents: [TerminalID: Agent] = [:]
-        agents.reserveCapacity(inbox.count)
-        for agent in inbox {
-            guard let id = agent.seatedTerminal?.terminalID, agents[id] == nil else { continue }
-            agents[id] = agent
-        }
-        return agents
-    }
-
-    private static func worktrees(in machines: [Machine]) -> [WorktreeKey: Worktree] {
-        var machinesSeen: Set<String> = []
-        var worktrees: [WorktreeKey: Worktree] = [:]
-        for machine in machines {
-            guard machinesSeen.insert(machine.name).inserted,
-                case .kept(let projects) = machine.held
-            else { continue }
-            for worktree in projects.lazy.flatMap(\.holds.worktrees) {
-                let key = WorktreeKey(machine: machine.name, id: worktree.id)
-                guard worktrees[key] == nil else { continue }
-                worktrees[key] = worktree
-            }
-        }
-        return worktrees
-    }
-
-    private static func reachedByMachine(in machines: [Machine]) -> [String: Reached] {
-        var reached: [String: Reached] = [:]
-        reached.reserveCapacity(machines.count)
-        for machine in machines {
-            guard reached[machine.name] == nil else { continue }
-            reached[machine.name] = machine.reached
-        }
-        return reached
+    init(_ reach: Reach) {
+        self.init(host: reach.host, reached: reach.reached)
     }
 }
 
@@ -126,6 +81,29 @@ nonisolated struct GatherInput: Sendable {
     let visits: Visits
 }
 
+nonisolated final class ReachWatcher: Observer {
+    private let onChanged: @MainActor @Sendable (Telling) -> Void
+    private let onLost: @MainActor @Sendable (Explained) -> Void
+
+    init(
+        onChanged: @escaping @MainActor @Sendable (Telling) -> Void,
+        onLost: @escaping @MainActor @Sendable (Explained) -> Void
+    ) {
+        self.onChanged = onChanged
+        self.onLost = onLost
+    }
+
+    func changed(telling: Telling) {
+        let onChanged = self.onChanged
+        Task { @MainActor in onChanged(telling) }
+    }
+
+    func lost(why: Explained) {
+        let onLost = self.onLost
+        Task { @MainActor in onLost(why) }
+    }
+}
+
 nonisolated struct TerminalID: Hashable, Sendable {
     let machine: String
     let visitKey: String
@@ -179,22 +157,10 @@ nonisolated private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) 
 }
 
 nonisolated func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
-    switch (lhs, rhs) {
-    case (nil, nil):
-        return true
-    case (let left?, let right?):
-        return sameAgents(left.inbox, right.inbox)
-            && sameFlows(left.flows, right.flows)
-            && sameNeeds(left.needs, right.needs)
-            && sameMachines(left.machines, right.machines)
-            && left.subscriptions == right.subscriptions
-            && left.launchWarnings == right.launchWarnings
-    case (nil, _), (_, nil):
-        return false
-    }
+    !ModelDiff.between(lhs, rhs).hasChanges
 }
 
-nonisolated private func sameNeeds(_ lhs: [Need], _ rhs: [Need]) -> Bool {
+nonisolated func sameNeeds(_ lhs: [Need], _ rhs: [Need]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameNeed)
 }
@@ -209,7 +175,7 @@ nonisolated private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
         && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
-nonisolated private func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
+nonisolated func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameFlow)
 }
@@ -224,7 +190,7 @@ nonisolated private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
         && lhs.terminal?.title == rhs.terminal?.title
 }
 
-nonisolated private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
+nonisolated func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameAgent)
 }
@@ -245,7 +211,7 @@ nonisolated private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
         && lhs.seated == rhs.seated
 }
 
-nonisolated private func sameMachines(_ lhs: [Machine], _ rhs: [Machine]) -> Bool {
+nonisolated func sameMachines(_ lhs: [Machine], _ rhs: [Machine]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameMachine)
 }

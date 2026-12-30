@@ -1,11 +1,14 @@
 import Foundation
 
+nonisolated private enum GatherResult<Output: Sendable>: Sendable {
+    case unchanged
+    case changed(Output)
+}
+
 @MainActor
 final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private let window: Duration
-    private let compute: @Sendable (Input) -> Output
-    private let isEqual: @Sendable (Output, Output) -> Bool
-    private let current: () -> Output
+    private let makeWork: (Input) -> @Sendable () -> GatherResult<Output>
     private let apply: (Output) -> Void
     private var generation: UInt64 = 0
     private var pendingCoalesce: Task<Void, Never>?
@@ -19,9 +22,32 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
         apply: @escaping (Output) -> Void
     ) {
         self.window = window
-        self.compute = compute
-        self.isEqual = isEqual
-        self.current = current
+        self.makeWork = { input in
+            let baseline = current()
+            return {
+                let output = compute(input)
+                return isEqual(baseline, output) ? .unchanged : .changed(output)
+            }
+        }
+        self.apply = apply
+    }
+
+    init<Baseline: Sendable>(
+        window: Duration = .milliseconds(75),
+        current: @escaping () -> Baseline,
+        produce: @escaping @Sendable (Input, Baseline) -> Output?,
+        apply: @escaping (Output) -> Void
+    ) {
+        self.window = window
+        self.makeWork = { input in
+            let baseline = current()
+            return {
+                if let output = produce(input, baseline) {
+                    return .changed(output)
+                }
+                return .unchanged
+            }
+        }
         self.apply = apply
     }
 
@@ -68,20 +94,17 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private func launch(_ snapshot: Input) {
         generation += 1
         let targetGeneration = generation
-        let work = compute
-        let compare = isEqual
-        let baseline = current()
+        let work = makeWork(snapshot)
         inFlight?.cancel()
         inFlight = Task { @MainActor [weak self] in
             let detached = Task.detached(priority: .userInitiated) {
-                let output = work(snapshot)
-                return (output, compare(baseline, output))
+                work()
             }
-            let (output, unchanged) = await detached.value
+            let result = await detached.value
             guard let self else { return }
             guard targetGeneration == self.generation else { return }
             self.inFlight = nil
-            if !unchanged {
+            if case .changed(let output) = result {
                 self.apply(output)
             }
         }

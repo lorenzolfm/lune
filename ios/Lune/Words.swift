@@ -195,17 +195,17 @@ enum AgentAvailability: Equatable {
 extension Agent {
     var identity: AgentID { AgentID(machine: machine, pid: pid, startedAt: startedAt) }
 
-    var seatedTerminal: TerminalKey? { seated ? terminal : nil }
+    nonisolated var seatedTerminal: TerminalKey? { seated ? terminal : nil }
 
     var headline: String { flowTitle ?? name }
 
-    var waits: Bool {
+    nonisolated var waits: Bool {
         if case .waiting = status { true } else { false }
     }
 }
 
 extension Reached {
-    var isReached: Bool {
+    nonisolated var isReached: Bool {
         if case .reached = self { true } else { false }
     }
 }
@@ -240,7 +240,7 @@ extension Why {
 }
 
 extension Holds {
-    var worktrees: [Worktree] {
+    nonisolated var worktrees: [Worktree] {
         switch self {
         case .folder(let worktree): [worktree]
         case .clone(let worktrees, _): worktrees

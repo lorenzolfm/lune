@@ -97,14 +97,14 @@ enum UsageEmptyState: Equatable {
 }
 
 struct UsageView: View {
-    let model: Model
+    let slice: UsageSlice
     @Environment(Luned.self) private var luned
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
-            let away = model.machines.filter { !$0.reached.isReached }
-            let coverage = UsageMachineCoverage(machines: model.machines)
-            let subscriptions = model.subscriptions.compactMap { subscription in
+            let away = slice.machines.filter { !$0.reached.isReached }
+            let coverage = UsageMachineCoverage(machines: slice.machines)
+            let subscriptions = slice.subscriptions.compactMap { subscription in
                 let windows = subscription.windows.filter { window in
                     guard let reset = window.resetsAt else { return true }
                     return reset > clock.date
@@ -112,7 +112,7 @@ struct UsageView: View {
                 return windows.isEmpty
                     ? nil : Subscription(harness: subscription.harness, windows: windows)
             }
-            let hasStaleCosts = model.inbox.contains { agent in
+            let hasStaleCosts = slice.inbox.contains { agent in
                 away.contains { $0.name == agent.machine }
             }
             MoonList {
@@ -146,7 +146,7 @@ struct UsageView: View {
                     }
                 }
                 Section("Session cost · USD") {
-                    if model.inbox.isEmpty {
+                    if slice.inbox.isEmpty {
                         let empty = UsageEmptyState.sessionCosts(coverage)
                         ContentUnavailableView {
                             Label(empty.title, systemImage: empty.systemImage)
@@ -154,7 +154,7 @@ struct UsageView: View {
                             Text(empty.description)
                         }
                     } else {
-                        ForEach(model.inbox, id: \.identity) { agent in
+                        ForEach(slice.inbox, id: \.identity) { agent in
                             CostRow(agent: agent)
                         }
                     }
@@ -162,7 +162,7 @@ struct UsageView: View {
             }
             .refreshable { await luned.refresh() }
         }
-        .announceOfflineMachines(model.machines)
+        .announceOfflineMachines(slice.machines)
     }
 }
 

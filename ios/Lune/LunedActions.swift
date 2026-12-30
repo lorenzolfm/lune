@@ -1,6 +1,40 @@
+import Foundation
 import LunePhone
 
 extension Luned {
+    convenience init() {
+        self.init(defaults: .standard, visitsPersistence: VisitsPersistence())
+    }
+
+    nonisolated static func defaultGather(_ input: GatherInput) -> Model? {
+        input.watched.isEmpty ? nil : gathered(watched: input.watched, visits: input.visits)
+    }
+
+    var model: Model? { indexed?.model }
+
+    var hosts: [String] { reaches.map(\.host) }
+
+    func directReach(via host: String) -> Reached? {
+        reaches.first { $0.host == host }?.reached
+    }
+
+    func assertModelInvariants() {
+        assert(hasModel == (indexed != nil))
+        assert((inboxSlice != nil) == hasModel)
+        assert((treeSlice != nil) == hasModel)
+        assert((flowsSlice != nil) == hasModel)
+        assert((usageSlice != nil) == hasModel)
+        assert(waitingBadgeCount == (indexed?.waitingBadgeCount ?? 0))
+        assert(flowsBadgeCount == (indexed?.flowsBadgeCount ?? 0))
+        assert(machineReaches == (indexed?.model.machines.map(MachineReach.init) ?? []))
+        if let next = indexed {
+            assert(inboxSlice == InboxSlice(next))
+            assert(treeSlice == TreeSlice(next.model))
+            assert(flowsSlice == FlowsSlice(next.model))
+            assert(usageSlice == UsageSlice(next.model))
+        }
+    }
+
     func agent(at terminal: TerminalKey) -> Agent? {
         indexed?.agent(at: terminal)
     }
@@ -193,7 +227,7 @@ extension Luned {
         guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
             throw Unanswered.Refused(why: Explained("the phone no longer shows \(machine)"))
         }
-        guard let reach = reaches.first(where: { $0.host == route.via }) else {
+        guard let reach = wires.first(where: { $0.host == route.via }) else {
             throw Unanswered.Refused(why: Explained("the phone no longer watches \(route.via)"))
         }
         switch reach.wire {

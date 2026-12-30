@@ -228,8 +228,8 @@ private struct InboxTab: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
-        if let model = luned.model {
-            InboxView(model: model)
+        if let slice = luned.inboxSlice {
+            InboxView(slice: slice)
         }
     }
 }
@@ -238,8 +238,8 @@ private struct TreeTab: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
-        if let model = luned.model {
-            TreeView(model: model)
+        if let slice = luned.treeSlice {
+            TreeView(slice: slice)
         }
     }
 }
@@ -248,8 +248,8 @@ private struct FlowsTab: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
-        if let model = luned.model {
-            FlowsView(model: model)
+        if let slice = luned.flowsSlice {
+            FlowsView(slice: slice)
         }
     }
 }
@@ -258,8 +258,8 @@ private struct UsageTab: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
-        if let model = luned.model {
-            UsageView(model: model)
+        if let slice = luned.usageSlice {
+            UsageView(slice: slice)
         }
     }
 }

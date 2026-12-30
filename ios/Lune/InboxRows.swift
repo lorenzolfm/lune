@@ -25,21 +25,6 @@ struct InboxSectionHeader: View {
     }
 }
 
-private struct AgentSection: Hashable {
-    let machine: String
-    let project: ProjectTag?
-
-    init(_ agent: Agent) {
-        machine = agent.machine
-        project = agent.placed?.project
-    }
-
-    func precedes(_ other: Self) -> Bool {
-        (project?.name ?? "", machine, project?.id ?? 0)
-            < (other.project?.name ?? "", other.machine, other.project?.id ?? 0)
-    }
-}
-
 private enum Resolution {
     case open
     case marking
@@ -105,8 +90,15 @@ enum InboxTerminalDestination: Hashable {
     }
 
     static func forNeed(_ need: Need, title: String, in index: IndexedModel?) -> Self? {
+        forNeed(
+            need,
+            title: title,
+            hasSeatedAgent: need.terminal.flatMap { index?.agent(at: $0) } != nil)
+    }
+
+    static func forNeed(_ need: Need, title: String, hasSeatedAgent: Bool) -> Self? {
         guard let terminal = need.terminal else { return nil }
-        if index?.agent(at: terminal) != nil {
+        if hasSeatedAgent {
             return .session(terminal)
         }
         return .terminal(TerminalPlace(terminal: terminal, title: title))
@@ -138,6 +130,8 @@ struct AgentRowLink<Label: View>: View {
 
 struct NeedRow: View {
     let need: Need
+    let hasSeatedAgent: Bool
+    let isMachineReached: Bool
     @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
@@ -147,7 +141,7 @@ struct NeedRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let destination = InboxTerminalDestination.forNeed(
-                need, title: title, in: luned.indexed)
+                need, title: title, hasSeatedAgent: hasSeatedAgent)
             {
                 NavigationLink(value: destination.inboxRoute) { row }
             } else {
@@ -175,7 +169,7 @@ struct NeedRow: View {
 
     private var canResolve: Bool {
         MachineReachability.canMutate(
-            reached: luned.isMachineReached(need.machine), busy: resolution != .open)
+            reached: isMachineReached, busy: resolution != .open)
     }
 
     private var title: String {
@@ -257,15 +251,13 @@ struct NeedRow: View {
 }
 
 struct ProjectSections<Row: View>: View {
-    let agents: [Agent]
+    let sections: [InboxProjectSection]
     @ViewBuilder let row: (Agent) -> Row
 
     var body: some View {
-        let grouped = Dictionary(grouping: agents, by: AgentSection.init)
-        let sections = grouped.sorted { $0.key.precedes($1.key) }
         ForEach(sections, id: \.key) { section in
             Section {
-                ForEach(section.value, id: \.identity, content: row)
+                ForEach(section.agents, id: \.identity, content: row)
             } header: {
                 AdaptiveRowHeader {
                     if let project = section.key.project {
