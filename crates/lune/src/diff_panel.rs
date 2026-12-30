@@ -1518,7 +1518,7 @@ impl DiffPanel {
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, at: Position) {
-        if self.editor.is_some() {
+        if self.is_capturing_keys() {
             return;
         }
         let area = self.last_area;
@@ -1526,6 +1526,9 @@ impl DiffPanel {
             return;
         }
         let body = self.content_body();
+        if body.is_empty() || !body.contains(at) {
+            return;
+        }
         if !matches!(
             self.state,
             PanelState::Loaded(LoadedState {
@@ -1550,8 +1553,12 @@ impl DiffPanel {
         match mouse.kind {
             MouseEventKind::ScrollDown => rows.move_by(patch, comments, 3, body),
             MouseEventKind::ScrollUp => rows.move_by(patch, comments, -3, body),
-            MouseEventKind::Down(MouseButton::Left) if body.contains(at) => {
+            MouseEventKind::Down(MouseButton::Left) => {
                 assert!(at.y >= body.y, "body.contains guarantees y >= body.y");
+                assert!(
+                    at.y < body.bottom(),
+                    "body.contains guarantees y < body.bottom()"
+                );
                 let offset = usize::from(at.y - body.y);
                 rows.click_at(patch, comments, body, offset);
             }
@@ -4482,6 +4489,229 @@ index 3333333..5555555 100644
             panel.is_folded(long_path),
             "clicking wrapped file header folds without needing a prior draw"
         );
+    }
+
+    #[test]
+    fn mouse_ignores_clicks_and_scrolls_while_source_control_modal_is_open() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('s'))),
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
+        );
+        assert_eq!(panel.key(&key(KeyCode::Char('c'))), DiffPanelAction::None);
+        assert!(panel.source_control().has_modal());
+        assert!(panel.is_capturing_keys());
+
+        let body = panel.content_body();
+        assert!(!body.is_empty());
+        let at = Position::new(body.x + 2, body.y);
+        let initial = panel.cursor_location();
+        assert!(!panel.is_folded("crates/alpha/src/first.rs"));
+
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+        ] {
+            let event = MouseEvent {
+                kind,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            panel.mouse(event, at);
+            assert_eq!(panel.cursor_location(), initial);
+            assert!(!panel.is_folded("crates/alpha/src/first.rs"));
+        }
+
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::None);
+        assert!(!panel.source_control().has_modal());
+        assert!(!panel.is_capturing_keys());
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            at,
+        );
+        let moved = panel.cursor_location();
+        assert_ne!(moved, initial);
+        assert!(panel.cursor() > 0);
+        assert!(panel.cursor() + 1 < panel.row_count());
+
+        assert_eq!(panel.key(&key(KeyCode::Char('c'))), DiffPanelAction::None);
+        assert!(panel.source_control().has_modal());
+        assert!(panel.is_capturing_keys());
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollUp,
+        ] {
+            let event = MouseEvent {
+                kind,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            panel.mouse(event, at);
+            assert_eq!(panel.cursor_location(), moved);
+            assert!(!panel.is_folded("crates/alpha/src/first.rs"));
+        }
+
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::None);
+        assert!(!panel.source_control().has_modal());
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            at,
+        );
+        assert_eq!(panel.cursor_location(), initial);
+    }
+
+    #[test]
+    fn mouse_scroll_ignores_drawer_area_and_panel_chrome_but_scrolls_body() {
+        let area = Rect::new(0, 0, 72, 24);
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(area);
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('s'))),
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
+        );
+
+        let inner = inner_rect(area);
+        let full_body = body_rect(inner);
+        let (body, drawer_area) = panel.source_control.split_body(full_body);
+        assert!(!body.is_empty());
+        assert!(!drawer_area.is_empty());
+        assert_eq!(panel.content_body(), body);
+
+        let outside_positions = [
+            Position::new(area.x, body.y),
+            Position::new(inner.x + 2, inner.y),
+            Position::new(inner.x + 2, inner.bottom() - 1),
+            Position::new(drawer_area.x + 2, drawer_area.y),
+        ];
+
+        let initial = panel.cursor_location();
+        for outside in outside_positions {
+            let scroll = MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: outside.x,
+                row: outside.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            panel.mouse(scroll, outside);
+            assert_eq!(panel.cursor_location(), initial);
+        }
+
+        let inside = Position::new(body.x + 2, body.y);
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: inside.x,
+                row: inside.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            inside,
+        );
+        let moved = panel.cursor_location();
+        assert_ne!(moved, initial);
+
+        for outside in outside_positions {
+            for kind in [
+                MouseEventKind::ScrollUp,
+                MouseEventKind::Down(MouseButton::Left),
+            ] {
+                panel.mouse(
+                    MouseEvent {
+                        kind,
+                        column: outside.x,
+                        row: outside.y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    outside,
+                );
+                assert_eq!(panel.cursor_location(), moved);
+            }
+        }
+
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: inside.x,
+                row: inside.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            inside,
+        );
+        assert_eq!(panel.cursor_location(), initial);
+    }
+
+    #[test]
+    fn mouse_scroll_ignores_stale_banner_and_empty_body() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        assert!(panel.loaded(
+            Err("refresh timed out".to_owned()),
+            NonZeroU64::new(2).unwrap()
+        ));
+        assert!(panel.is_stale());
+
+        let body = panel.content_body();
+        assert!(!body.is_empty());
+        let banner_pos = Position::new(body.x + 2, body.y - 1);
+        let initial = panel.cursor_location();
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: banner_pos.x,
+                row: banner_pos.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            banner_pos,
+        );
+        assert_eq!(panel.cursor_location(), initial);
+
+        let body_pos = Position::new(body.x + 2, body.y);
+        panel.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: body_pos.x,
+                row: body_pos.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            body_pos,
+        );
+        let after_scroll = panel.cursor_location();
+        assert_ne!(after_scroll, initial);
+
+        panel.resize(Rect::new(0, 0, 72, 3));
+        assert!(panel.content_body().is_empty());
+        for kind in [
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollUp,
+            MouseEventKind::Down(MouseButton::Left),
+        ] {
+            panel.mouse(
+                MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                Position::new(2, 1),
+            );
+            assert_eq!(panel.cursor_location(), after_scroll);
+        }
     }
 
     #[test]
