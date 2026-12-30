@@ -38,7 +38,7 @@ struct AskView: View {
             ForEach(turns) { turn in
                 TurnSection(turn: turn, retry: retrying(turn), edit: editing(turn))
             }
-            if asking != nil || resending {
+            if waiting {
                 LabeledProgressView("Waiting for Claude")
             }
         }
@@ -46,10 +46,7 @@ struct AskView: View {
             briefStatus, gate: briefAnnouncement, isTalk: place.isTalk,
             isReached: activeMachineIsReached, surface: surface
         )
-        .announce(
-            asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil,
-            surface: surface
-        )
+        .announce(Self.waitingAnnouncement(isWaiting: waiting), surface: surface)
         .announceReachability(of: activeMachineReach, surface: surface)
         .announceNews(of: turns.last, surface: surface)
         .outboxFeedback(outbox, surface: surface)
@@ -157,7 +154,8 @@ extension AskView {
         return HostSwitchAction(target: target) { requestHostSwitch(to: target) }
     }
 
-    private var busy: Bool { asking != nil || resending || outbox.locked }
+    private var waiting: Bool { asking != nil || resending }
+    private var busy: Bool { waiting || outbox.locked }
 
     private var access: ComposerAccess {
         ComposerAccess(busy: busy, reach: activeMachineReach)
@@ -334,7 +332,7 @@ extension AskView {
             let outcome = await currentOutbox.send(going)
             guard hostEpoch == epoch else { return }
             if outcome == .cancelled {
-                announcements.post(.cancelled)
+                announcements.post(.cancelled, on: surface)
             } else if !Task.isCancelled, keyboard {
                 typing = true
             }

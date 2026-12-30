@@ -177,7 +177,7 @@ private struct ChatTranscript: View {
                             edit: thread.busy ? nil : { edit(turn.words) }
                         )
                     }
-                    if waiting {
+                    if thread.waiting {
                         LabeledProgressView("Waiting for \(thread.harness.title)")
                             .foregroundStyle(Palette.mute)
                     }
@@ -192,7 +192,9 @@ private struct ChatTranscript: View {
                 TapGesture().onEnded { _ in typing = false },
                 including: typing ? .all : .subviews
             )
-            .onChange(of: ScrollFollow(lastTurn: thread.turns.last, waiting: waiting)) { old, new in
+            .onChange(
+                of: ScrollFollow(lastTurn: thread.turns.last, waiting: thread.waiting)
+            ) { old, new in
                 if new.shouldScroll(from: old, awayFromEnd: awayFromEnd) {
                     reader.scrollTo("end", anchor: .bottom)
                 }
@@ -238,19 +240,19 @@ private struct ChatTranscript: View {
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
-                    thread.send(using: luned, announcements: announcements)
+                    thread.send(using: luned, announcements: announcements, surface: surface)
                 },
                 toggleDictation: {
                     typing = false
                     dictation.toggle(
                         into: thread.outbox, announcements: announcements, surface: surface)
                 },
-                stop: thread.busy ? { thread.cancel() } : nil
+                stop: thread.busy ? { thread.cancel(on: surface) } : nil
             )
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
         .announce(
-            waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil,
+            thread.waitingAnnouncement,
             surface: surface
         )
         .announceReachability(of: activeMachine, surface: surface)
@@ -286,8 +288,6 @@ private struct ChatTranscript: View {
             switchOfflineHost(target, thread.harness)
         }
     }
-
-    private var waiting: Bool { thread.busy && !thread.outbox.locked }
 
     private var welcomeColumns: [GridItem] {
         if dynamicTypeSize.isAccessibilitySize {
