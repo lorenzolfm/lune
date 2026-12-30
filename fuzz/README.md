@@ -23,7 +23,7 @@ The fuzzers have a 10-second timeout per input.
 
 ## Nightly mutation rotation
 
-Keep the existing target name when syncing `garimpo.toml`. On the desktop batch lane, select **31 rotating shards**, one per idle night. After shard `30/31`, start again at `0/31`. Garimpo supplies the zero-based `--shard` argument. Round-robin assignment spreads the larger crates across nights. The slot ends at its deadline (`kill_at_end`). No schedule is enabled here.
+Keep the existing target name when syncing `garimpo.toml`. On the desktop batch lane, select **31 rotating shards**, one per idle night. After shard `30/31`, start again at `0/31`. Garimpo supplies the zero-based `--shard` argument for scheduled runs. The image sets `sharding = "round-robin"` in its cargo-mutants configuration to spread the larger crates across nights. Ad hoc runs can omit `--shard`. The slot ends at its deadline (`kill_at_end`). No schedule is enabled here.
 
 On 2026-12-30, cargo-mutants 27.1.0 listed **13,038 mutants** against the sources at `f2c17ab6` with this scope. That gives 420 or 421 per night. Shard `0/31` ran from a cold build on the x86_64 Linux desktop in **37m 26s**, with a cgroup `memory.peak` of **8.84 GiB**. The run used the Nix-built image and Garimpo entrypoint under rootless Podman with the worker’s confinement, outside the scheduler while other builds were running.
 

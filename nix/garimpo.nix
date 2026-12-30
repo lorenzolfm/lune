@@ -180,7 +180,8 @@ let
     cp -r --no-preserve=mode ${src} "$out"
     cd "$out"
     mkdir -p .cargo .config
-    cp ${../.cargo/mutants.toml} .cargo/mutants.toml
+    printf 'sharding = "round-robin"\n' > .cargo/mutants.toml
+    cat ${../.cargo/mutants.toml} >> .cargo/mutants.toml
     cp ${../.config/nextest.toml} .config/nextest.toml
     cp ${cargoVendorDir}/config.toml .cargo/config.toml
     export HOME="$TMPDIR" CARGO_NET_OFFLINE=true
@@ -190,7 +191,7 @@ let
       assert target.image == "ghcr.io/lorenzolfm/${mutantsName}:main";
       assert target.tool == "cargo_mutants";
       ''
-        cargo mutants --list --shard 0/1 ${lib.escapeShellArgs target.scope} > "$TMPDIR/list"
+        cargo mutants --list ${lib.escapeShellArgs target.scope} > "$TMPDIR/list"
         test -s "$TMPDIR/list"
       ''
     ) manifest.mutation_targets}

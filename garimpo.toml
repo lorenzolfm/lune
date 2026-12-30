@@ -51,7 +51,6 @@ scope = [
   "--exclude", "crates/protocol/src/wire_fuzz.rs",
   "--exclude-re", "Echo::(cpal_playing|attach_vpio_)|Drop for (Input|Output)Lease| in Mic::open_for|replace (device_of|path_of) ->",
   "--test-workspace=false",
-  "--sharding", "round-robin",
   "--jobs", "3",
 ]
 default_duration_seconds = 3600
