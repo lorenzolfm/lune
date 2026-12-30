@@ -11,7 +11,8 @@ use lune_protocol::grapheme::Grapheme;
 use lune_protocol::moonlight;
 use lune_protocol::mux::v1 as mux;
 use lune_protocol::packed_frame::{
-    DecodedCell, PackedColour, PackedEnding, StyleSpec, decode_line, decode_styles_with,
+    DecodedCell, PACKED_STYLES_MAX, PackedColour, PackedEnding, StyleSpec, decode_line,
+    decode_styles_with,
 };
 use lune_protocol::row_shift::RowShift;
 use tokio::runtime::Handle;
@@ -44,6 +45,7 @@ const _: () = assert!(FIRST_WORDS <= SAID_HELD);
 const _: () = assert!(SIZE_SAID_HELD > 1);
 const _: () = assert!(PASTED_BYTES_MAX < lune_protocol::CLIPBOARD_BYTES_MAX);
 const _: () = assert!(SIDE_MAX < u16::MAX);
+const _: () = assert!((SIDE_MAX as usize) * (SIDE_MAX as usize) <= PACKED_STYLES_MAX);
 const _: () = assert!(HOLD_EVENTS_MAX == 2);
 const _: () = assert!(HOLD_TRANSITIONS_MAX == HOLD_EVENTS_MAX + 1);
 const _: () = assert!(NEXT_ATTEMPTS_MAX == 2);
@@ -386,6 +388,23 @@ fn packed_colour(colour: Option<PackedColour>) -> Option<Rgb> {
     }
 }
 
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent terminal display attribute"
+)]
+struct LookAttrs {
+    foreground: Option<Rgb>,
+    background: Option<Rgb>,
+    bold: bool,
+    italic: bool,
+    faint: bool,
+    inverse: bool,
+    invisible: bool,
+    underlined: bool,
+    struck: bool,
+}
+
 impl Look {
     const PLAIN: Look = Look {
         foreground: MOONLIGHT.foreground,
@@ -396,59 +415,63 @@ impl Look {
         struck: false,
     };
 
-    fn of(style: Option<&mux::Style>) -> Result<Look, String> {
-        let Some(style) = style else {
-            return Ok(Look::PLAIN);
-        };
-        let mut foreground = colour(style.foreground.as_ref())?.unwrap_or(MOONLIGHT.foreground);
-        let mut background = colour(style.background.as_ref())?;
-        if style.inverse {
+    fn resolve(attrs: LookAttrs) -> Look {
+        let mut foreground = attrs.foreground.unwrap_or(MOONLIGHT.foreground);
+        let mut background = attrs.background;
+        if attrs.inverse {
             (foreground, background) =
                 (background.unwrap_or(MOONLIGHT.background), Some(foreground));
         }
         let behind = background.unwrap_or(MOONLIGHT.background);
-        if style.faint {
+        if attrs.faint {
             foreground = halfway(foreground, behind);
         }
-        if style.invisible {
-            foreground = behind;
-        }
-        let underlined = !matches!(
-            mux::Underline::try_from(style.underline),
-            Ok(mux::Underline::None | mux::Underline::Unspecified) | Err(_)
-        );
-        Ok(Look {
-            foreground,
-            background,
-            bold: style.bold,
-            italic: style.italic,
-            underlined,
-            struck: style.strikethrough,
-        })
-    }
-
-    fn from_spec(spec: StyleSpec) -> Look {
-        let mut foreground = packed_colour(spec.foreground).unwrap_or(MOONLIGHT.foreground);
-        let mut background = packed_colour(spec.background);
-        if spec.inverse {
-            (foreground, background) =
-                (background.unwrap_or(MOONLIGHT.background), Some(foreground));
-        }
-        let behind = background.unwrap_or(MOONLIGHT.background);
-        if spec.faint {
-            foreground = halfway(foreground, behind);
-        }
-        if spec.invisible {
+        if attrs.invisible {
             foreground = behind;
         }
         Look {
             foreground,
             background,
+            bold: attrs.bold,
+            italic: attrs.italic,
+            underlined: attrs.underlined,
+            struck: attrs.struck,
+        }
+    }
+
+    fn of(style: Option<&mux::Style>) -> Result<Look, String> {
+        let Some(style) = style else {
+            return Ok(Look::PLAIN);
+        };
+        let underlined = !matches!(
+            mux::Underline::try_from(style.underline),
+            Ok(mux::Underline::None | mux::Underline::Unspecified) | Err(_)
+        );
+        Ok(Look::resolve(LookAttrs {
+            foreground: colour(style.foreground.as_ref())?,
+            background: colour(style.background.as_ref())?,
+            bold: style.bold,
+            italic: style.italic,
+            faint: style.faint,
+            inverse: style.inverse,
+            invisible: style.invisible,
+            underlined,
+            struck: style.strikethrough,
+        }))
+    }
+
+    fn from_spec(spec: StyleSpec) -> Look {
+        Look::resolve(LookAttrs {
+            foreground: packed_colour(spec.foreground),
+            background: packed_colour(spec.background),
             bold: spec.bold,
             italic: spec.italic,
+            faint: spec.faint,
+            inverse: spec.inverse,
+            invisible: spec.invisible,
             underlined: spec.underline.is_underlined(),
             struck: spec.strikethrough,
-        }
+        })
     }
 
     fn draws(self, text: &str) -> bool {
@@ -499,7 +522,23 @@ impl Open {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellWidth {
+    Narrow,
+    Wide,
+}
+
+impl CellWidth {
+    const fn cells(self) -> u16 {
+        match self {
+            CellWidth::Narrow => 1,
+            CellWidth::Wide => 2,
+        }
+    }
+}
+
 struct RowBuilder {
+    width: Side,
     runs: Vec<Run>,
     open: Option<Open>,
     column: u16,
@@ -507,45 +546,71 @@ struct RowBuilder {
 }
 
 impl RowBuilder {
-    fn new(width: u16) -> RowBuilder {
+    fn new(width: Side) -> RowBuilder {
+        let columns = width.get();
+        assert!(columns > 0);
+        assert!(columns <= SIDE_MAX);
         RowBuilder {
+            width,
             runs: Vec::new(),
             open: None,
             column: 0,
-            said: String::with_capacity(usize::from(width)),
+            said: String::with_capacity(usize::from(columns)),
         }
     }
 
-    fn push(&mut self, text: &str, glyph_width: u16, look: Look, width: u16) -> Result<(), String> {
+    fn push(
+        &mut self,
+        text: Cow<'_, str>,
+        cell_width: CellWidth,
+        look: Look,
+    ) -> Result<(), String> {
+        let width = self.width.get();
+        assert!(self.column <= width);
+        let glyph_width = cell_width.cells();
         let past = self
             .column
             .checked_add(glyph_width)
             .filter(|past| *past <= width)
             .ok_or_else(|| format!("a row of {width} columns has glyphs past it"))?;
-        self.said.push_str(text);
-        match &mut self.open {
-            Some(held) if glyph_width == 1 && held.look == look => {
-                held.text.push_str(text);
+        self.said.push_str(&text);
+        match (cell_width, &mut self.open) {
+            (CellWidth::Narrow, Some(held)) if held.look == look => {
+                held.text.push_str(&text);
                 held.width += 1;
             }
-            _ => {
+            (CellWidth::Narrow, _) => {
                 self.runs.extend(self.open.take().and_then(Open::run));
                 self.open = Some(Open {
                     look,
                     column: self.column,
-                    text: text.to_owned(),
-                    width: glyph_width,
+                    text: text.into_owned(),
+                    width: 1,
                 });
             }
-        }
-        if glyph_width == 2 {
-            self.runs.extend(self.open.take().and_then(Open::run));
+            (CellWidth::Wide, _) => {
+                self.runs.extend(self.open.take().and_then(Open::run));
+                let wide = Open {
+                    look,
+                    column: self.column,
+                    text: text.into_owned(),
+                    width: 2,
+                };
+                self.runs.extend(wide.run());
+            }
         }
         self.column = past;
+        assert!(self.column <= width);
         Ok(())
     }
 
-    fn finish(mut self, width: u16, blank_end: u16) -> Result<Row, String> {
+    fn finish(mut self, ending: PackedEnding) -> Result<Row, String> {
+        let width = self.width.get();
+        assert!(self.column <= width);
+        let blank_end = match ending {
+            PackedEnding::Here | PackedEnding::Wraps => 0,
+            PackedEnding::WrapsWide => 1,
+        };
         self.runs.extend(self.open.take().and_then(Open::run));
         if self.column + blank_end != width {
             return Err(format!(
@@ -581,29 +646,20 @@ impl RowBuilder {
     }
 }
 
-fn row(line: mux::Line, width: u16) -> Result<Row, String> {
-    assert!(width > 0);
-    assert!(width <= SIDE_MAX);
-    let ending = mux::Ending::try_from(line.ending).unwrap_or(mux::Ending::Unspecified);
-    let blank_end = match ending {
-        mux::Ending::Here | mux::Ending::Wraps => 0,
-        mux::Ending::WrapsWide => 1,
-        mux::Ending::Unspecified => {
-            return Err("a row of a frame does not say how it ends".to_owned());
-        }
-    };
+fn row(line: mux::Line, width: Side) -> Result<Row, String> {
+    let ending = PackedEnding::from_api(line.ending)?;
     let mut builder = RowBuilder::new(width);
     for glyph in line.glyphs {
         let look = Look::of(glyph.style.as_ref())?;
-        let (text, glyph_width) = match glyph.shows.ok_or("a glyph shows nothing")? {
-            mux::glyph::Shows::Blank(mux::Blank {}) => (Cow::Borrowed(" "), 1),
+        let (text, cell_width) = match glyph.shows.ok_or("a glyph shows nothing")? {
+            mux::glyph::Shows::Blank(mux::Blank {}) => (Cow::Borrowed(" "), CellWidth::Narrow),
             mux::glyph::Shows::Narrow(mux::Narrow { grapheme: given }) => (
                 Cow::Owned(
                     Grapheme::new(given)
                         .map_err(|error| error.to_string())?
                         .into_string(),
                 ),
-                1,
+                CellWidth::Narrow,
             ),
             mux::glyph::Shows::Wide(mux::Wide { grapheme: given }) => (
                 Cow::Owned(
@@ -611,33 +667,33 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
                         .map_err(|error| error.to_string())?
                         .into_string(),
                 ),
-                2,
+                CellWidth::Wide,
             ),
         };
-        builder.push(&text, glyph_width, look, width)?;
+        builder.push(text, cell_width, look)?;
     }
-    builder.finish(width, blank_end)
+    builder.finish(ending)
 }
 
-fn packed_row(line: &mux::PackedLine, columns: NonZeroU16, styles: &[Look]) -> Result<Row, String> {
-    let width = columns.get();
-    assert!(width <= SIDE_MAX);
+fn packed_row(line: &mux::PackedLine, width: Side, styles: &[Look]) -> Result<Row, String> {
+    let columns = width.cells();
+    assert!(columns.get() <= SIDE_MAX);
     let mut builder = RowBuilder::new(width);
-    let mut overflow = Ok(());
     let ending = decode_line(line, columns, styles, &Look::PLAIN, |cell, &look| {
-        if overflow.is_err() {
-            return;
-        }
-        let (text, glyph_width) = match &cell {
-            DecodedCell::Blank => (" ", 1),
-            DecodedCell::Narrow(grapheme) => (grapheme.as_str(), 1),
-            DecodedCell::Wide(grapheme) => (grapheme.as_str(), 2),
+        let (text, cell_width) = match cell {
+            DecodedCell::Blank => (Cow::Borrowed(" "), CellWidth::Narrow),
+            DecodedCell::Narrow(grapheme) => {
+                (Cow::Owned(grapheme.into_string()), CellWidth::Narrow)
+            }
+            DecodedCell::Wide(grapheme) => (Cow::Owned(grapheme.into_string()), CellWidth::Wide),
         };
-        overflow = builder.push(text, glyph_width, look, width);
+        builder
+            .push(text, cell_width, look)
+            .expect("decode_line bounds cells to row columns");
     })?;
-    overflow?;
-    let blank_end = u16::from(ending == PackedEnding::WrapsWide);
-    builder.finish(width, blank_end)
+    Ok(builder
+        .finish(ending)
+        .expect("decode_line fills every column up to ending"))
 }
 
 struct ChangedRows {
@@ -645,19 +701,44 @@ struct ChangedRows {
     painted: Vec<(usize, Row)>,
 }
 
-fn changed_rows(rows: Vec<mux::Row>, size: Size) -> Result<ChangedRows, String> {
-    let (width, height) = size.get();
-    let mut dirty = vec![false; usize::from(height)];
-    let mut painted = Vec::with_capacity(rows.len().min(dirty.len()));
-    for mux::Row { index, line } in rows {
+fn collect_changed_rows<R, L>(
+    rows: Vec<R>,
+    size: Size,
+    mut split: impl FnMut(R) -> (u32, Option<L>),
+    mut decode: impl FnMut(L) -> Result<Row, String>,
+) -> Result<ChangedRows, String> {
+    let height = size.rows.get();
+    let rows_max = usize::from(height);
+    if rows.len() > rows_max {
+        return Err(format!("a frame of {height} rows changes {}", rows.len()));
+    }
+    let expected_count = rows.len();
+    assert!(expected_count <= rows_max);
+    assert!(rows_max <= usize::from(SIDE_MAX));
+    let mut dirty = vec![false; rows_max];
+    let mut painted = Vec::with_capacity(expected_count);
+    for item in rows {
+        let (index, line) = split(item);
         let at = usize::try_from(index).ok().filter(|at| *at < dirty.len());
         let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
         if std::mem::replace(&mut dirty[at], true) {
             return Err(format!("a frame changes row {index} twice"));
         }
-        painted.push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
+        let line = line.ok_or("a row of a frame has no line")?;
+        painted.push((at, decode(line)?));
     }
+    assert_eq!(painted.len(), expected_count);
+    assert!(painted.len() <= rows_max);
     Ok(ChangedRows { dirty, painted })
+}
+
+fn changed_rows(rows: Vec<mux::Row>, size: Size) -> Result<ChangedRows, String> {
+    collect_changed_rows(
+        rows,
+        size,
+        |mux::Row { index, line }| (index, line),
+        |line| row(line, size.columns),
+    )
 }
 
 fn changed_packed_rows(
@@ -665,20 +746,12 @@ fn changed_packed_rows(
     size: Size,
     styles: &[Look],
 ) -> Result<ChangedRows, String> {
-    let height = size.rows.get();
-    let columns = size.columns.cells();
-    let mut dirty = vec![false; usize::from(height)];
-    let mut painted = Vec::with_capacity(rows.len().min(dirty.len()));
-    for mux::PackedRow { index, line } in rows {
-        let at = usize::try_from(index).ok().filter(|at| *at < dirty.len());
-        let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
-        if std::mem::replace(&mut dirty[at], true) {
-            return Err(format!("a frame changes row {index} twice"));
-        }
-        let line = line.ok_or("a row of a frame has no line")?;
-        painted.push((at, packed_row(&line, columns, styles)?));
-    }
-    Ok(ChangedRows { dirty, painted })
+    collect_changed_rows(
+        rows,
+        size,
+        |mux::PackedRow { index, line }| (index, line),
+        |line| packed_row(&line, size.columns, styles),
+    )
 }
 
 fn frame_size(size: Option<mux::Size>) -> Result<Size, String> {
@@ -781,6 +854,8 @@ impl Painter {
     }
 
     fn apply_whole(seen: &mut Seen, meta: FrameMeta, rows: Vec<Row>) {
+        assert_eq!(rows.len(), usize::from(meta.size.rows.get()));
+        assert!(meta.scrolled_back <= meta.scrollback);
         let (foreground, background) = (MOONLIGHT.foreground, MOONLIGHT.background);
         let grid = Grid {
             width: meta.size.columns.get(),
@@ -802,6 +877,7 @@ impl Painter {
         meta: FrameMeta,
         decode: impl FnOnce(Size) -> Result<ChangedRows, String>,
     ) -> Result<(), String> {
+        assert!(meta.scrolled_back <= meta.scrollback);
         let (width, height) = meta.size.get();
         let shown = match seen {
             Seen::Shown(shown) if shown_size(&shown.grid) == meta.size => shown,
@@ -811,10 +887,12 @@ impl Painter {
                 ));
             }
         };
+        assert_eq!(shown.grid.rows.len(), usize::from(height));
         let ChangedRows {
             dirty: changed,
             painted,
         } = decode(meta.size)?;
+        assert_eq!(changed.len(), shown.grid.rows.len());
         match &mut shown.pending {
             Pending::Whole => {
                 for (at, row) in painted {
@@ -852,6 +930,7 @@ impl Painter {
         by: i32,
         decode: impl FnOnce(Size) -> Result<ChangedRows, String>,
     ) -> Result<(), String> {
+        assert!(meta.scrolled_back <= meta.scrollback);
         let (width, height) = meta.size.get();
         let shown = match seen {
             Seen::Shown(shown) if shown_size(&shown.grid) == meta.size => shown,
@@ -861,12 +940,14 @@ impl Painter {
                 ));
             }
         };
+        assert_eq!(shown.grid.rows.len(), usize::from(height));
         let shift =
             RowShift::within(by, meta.size.rows.cells()).map_err(|error| error.to_string())?;
         let ChangedRows {
             dirty: changed,
             painted,
         } = decode(meta.size)?;
+        assert_eq!(changed.len(), shown.grid.rows.len());
         shift
             .said_by(painted.iter().map(|(at, _)| *at), usize::from(height))
             .map_err(|error| error.to_string())?;
@@ -926,13 +1007,13 @@ impl Painter {
             frame.scrollback,
             frame.cursor.as_ref(),
         )?;
-        let (width, height) = meta.size.get();
+        let height = meta.size.rows.get();
         match frame.rows.ok_or("a frame has no rows")? {
             mux::frame::Rows::Whole(mux::Whole { lines }) => {
                 if lines.len() != usize::from(height) {
                     return Err(format!("a frame of {height} rows has {}", lines.len()));
                 }
-                let rows = lines.into_iter().map(|line| row(line, width));
+                let rows = lines.into_iter().map(|line| row(line, meta.size.columns));
                 let rows = rows.collect::<Result<_, _>>()?;
                 Painter::apply_whole(seen, meta, rows);
             }
@@ -957,28 +1038,31 @@ impl Painter {
             frame.scrollback,
             frame.cursor.as_ref(),
         )?;
+        let raw_rows = frame.rows.ok_or("a frame has no rows")?;
         let (width, height) = meta.size.get();
-        let columns = meta.size.columns.cells();
         let max_styles = usize::from(width) * usize::from(height);
-        let styles = decode_styles_with(&frame.styles, max_styles, Look::from_spec)?;
-        match frame.rows.ok_or("a frame has no rows")? {
+        assert!(max_styles <= PACKED_STYLES_MAX);
+        match raw_rows {
             mux::packed_frame::Rows::Whole(mux::PackedWhole { lines }) => {
                 if lines.len() != usize::from(height) {
                     return Err(format!("a frame of {height} rows has {}", lines.len()));
                 }
+                let styles = decode_styles_with(&frame.styles, max_styles, Look::from_spec)?;
                 let rows = lines
                     .iter()
-                    .map(|line| packed_row(line, columns, &styles))
+                    .map(|line| packed_row(line, meta.size.columns, &styles))
                     .collect::<Result<Vec<_>, _>>()?;
                 Painter::apply_whole(seen, meta, rows);
             }
             mux::packed_frame::Rows::Changed(mux::PackedChanged { rows }) => {
                 Painter::apply_changed(seen, meta, |size| {
+                    let styles = decode_styles_with(&frame.styles, max_styles, Look::from_spec)?;
                     changed_packed_rows(rows, size, &styles)
                 })?;
             }
             mux::packed_frame::Rows::Scrolled(mux::PackedScrolled { by, rows }) => {
                 Painter::apply_scrolled(seen, meta, by, |size| {
+                    let styles = decode_styles_with(&frame.styles, max_styles, Look::from_spec)?;
                     changed_packed_rows(rows, size, &styles)
                 })?;
             }
@@ -1126,41 +1210,85 @@ impl Stream for LiveWords {
     type Item = api::FramesRequest;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            match &mut *self {
-                LiveWords::Waiting(attach) => match Pin::new(attach).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(words)) => *self = LiveWords::Live(words),
-                    Poll::Ready(Err(_)) => {
-                        *self = LiveWords::Done;
-                        return Poll::Ready(None);
+        match &mut *self {
+            LiveWords::Waiting(attach) => match Pin::new(attach).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(mut words)) => match words.poll_recv(cx) {
+                    Poll::Pending => {
+                        *self = LiveWords::Live(words);
+                        Poll::Pending
                     }
-                },
-                LiveWords::Live(words) => match words.poll_recv(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(word)) => return Poll::Ready(Some(word)),
+                    Poll::Ready(Some(word)) => {
+                        *self = LiveWords::Live(words);
+                        Poll::Ready(Some(word))
+                    }
                     Poll::Ready(None) => {
                         *self = LiveWords::Done;
-                        return Poll::Ready(None);
+                        Poll::Ready(None)
                     }
                 },
-                LiveWords::Done => return Poll::Ready(None),
-            }
+                Poll::Ready(Err(_)) => {
+                    *self = LiveWords::Done;
+                    Poll::Ready(None)
+                }
+            },
+            LiveWords::Live(words) => match words.poll_recv(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(word)) => Poll::Ready(Some(word)),
+                Poll::Ready(None) => {
+                    *self = LiveWords::Done;
+                    Poll::Ready(None)
+                }
+            },
+            LiveWords::Done => Poll::Ready(None),
         }
     }
 }
 
-async fn read_legacy(
-    mut frames: Streaming<mux::ToViewer>,
+enum WireEvent {
+    Legacy(mux::Frame),
+    Packed(mux::PackedFrame),
+    Closed(Option<mux::TerminalKey>),
+    Refused(String),
+    Copied,
+}
+
+impl WireEvent {
+    fn from_legacy(word: mux::ToViewer) -> Option<WireEvent> {
+        Some(match word.event? {
+            mux::to_viewer::Event::Frame(frame) => WireEvent::Legacy(frame),
+            mux::to_viewer::Event::Closed(mux::Closed { terminal }) => WireEvent::Closed(terminal),
+            mux::to_viewer::Event::Refused(mux::Refused { reason }) => WireEvent::Refused(reason),
+            mux::to_viewer::Event::Copied(_) => WireEvent::Copied,
+        })
+    }
+
+    fn from_packed(word: mux::PackedToViewer) -> Option<WireEvent> {
+        Some(match word.event? {
+            mux::packed_to_viewer::Event::Frame(frame) => WireEvent::Packed(frame),
+            mux::packed_to_viewer::Event::Closed(mux::Closed { terminal }) => {
+                WireEvent::Closed(terminal)
+            }
+            mux::packed_to_viewer::Event::Refused(mux::Refused { reason }) => {
+                WireEvent::Refused(reason)
+            }
+            mux::packed_to_viewer::Event::Copied(_) => WireEvent::Copied,
+        })
+    }
+}
+
+async fn read_stream<M>(
+    mut frames: Streaming<M>,
+    decode: fn(M) -> Option<WireEvent>,
     painter: &Painter,
     tell: &watch::Sender<Seen>,
 ) -> End {
     loop {
         let event = match frames.message().await {
-            Ok(Some(mux::ToViewer { event: Some(event) })) => event,
-            Ok(Some(mux::ToViewer { event: None })) => {
-                return End::unread("a word of the frames says nothing");
-            }
+            Ok(Some(word)) => match decode(word) {
+                Some(event) => event,
+                None => return End::unread("a word of the frames says nothing"),
+            },
             Ok(None) => {
                 return End::Lost {
                     why: "luned ended the terminal's frames".to_owned(),
@@ -1169,52 +1297,17 @@ async fn read_legacy(
             Err(status) => return End::of(&status),
         };
         match event {
-            mux::to_viewer::Event::Frame(frame) => {
+            WireEvent::Legacy(frame) => {
                 if let Err(why) = shown(tell, painter, frame) {
                     return End::unread(why);
                 }
             }
-            mux::to_viewer::Event::Closed(mux::Closed { terminal }) => {
-                if terminal.as_ref() == Some(&painter.terminal) {
-                    return End::Closed;
-                }
-                return End::unread(format!(
-                    "{terminal:?} closed, which the phone does not show"
-                ));
-            }
-            mux::to_viewer::Event::Refused(mux::Refused { reason }) => {
-                return End::Refused { why: reason };
-            }
-            mux::to_viewer::Event::Copied(_) => {}
-        }
-    }
-}
-
-async fn read_packed(
-    mut frames: Streaming<mux::PackedToViewer>,
-    painter: &Painter,
-    tell: &watch::Sender<Seen>,
-) -> End {
-    loop {
-        let event = match frames.message().await {
-            Ok(Some(mux::PackedToViewer { event: Some(event) })) => event,
-            Ok(Some(mux::PackedToViewer { event: None })) => {
-                return End::unread("a word of the frames says nothing");
-            }
-            Ok(None) => {
-                return End::Lost {
-                    why: "luned ended the terminal's frames".to_owned(),
-                };
-            }
-            Err(status) => return End::of(&status),
-        };
-        match event {
-            mux::packed_to_viewer::Event::Frame(frame) => {
+            WireEvent::Packed(frame) => {
                 if let Err(why) = shown_packed(tell, painter, frame) {
                     return End::unread(why);
                 }
             }
-            mux::packed_to_viewer::Event::Closed(mux::Closed { terminal }) => {
+            WireEvent::Closed(terminal) => {
                 if terminal.as_ref() == Some(&painter.terminal) {
                     return End::Closed;
                 }
@@ -1222,10 +1315,10 @@ async fn read_packed(
                     "{terminal:?} closed, which the phone does not show"
                 ));
             }
-            mux::packed_to_viewer::Event::Refused(mux::Refused { reason }) => {
+            WireEvent::Refused(reason) => {
                 return End::Refused { why: reason };
             }
-            mux::packed_to_viewer::Event::Copied(_) => {}
+            WireEvent::Copied => {}
         }
     }
 }
@@ -1247,8 +1340,11 @@ async fn read(
         .await;
     match packed {
         Ok(Some(frames)) => {
-            let _ = attach_packed.send(words);
-            read_packed(frames, &painter, tell).await
+            match attach_packed.send(words) {
+                Ok(()) => {}
+                Err(unsent) => drop(unsent),
+            }
+            read_stream(frames, WireEvent::from_packed, &painter, tell).await
         }
         Ok(None) => {
             drop(attach_packed);
@@ -1262,7 +1358,7 @@ async fn read(
                 Ok(frames) => frames,
                 Err(unanswered) => return End::unanswered(unanswered),
             };
-            read_legacy(frames, &painter, tell).await
+            read_stream(frames, WireEvent::from_legacy, &painter, tell).await
         }
         Err(unanswered) => End::unanswered(unanswered),
     }
@@ -3085,7 +3181,7 @@ mod tests {
                 blank(),
                 blank(),
             ]),
-            12,
+            Side::of("columns", 12).unwrap(),
         )
         .unwrap();
         assert_eq!(built.text, "  hi 漢  z");
@@ -3113,7 +3209,7 @@ mod tests {
             ]
         );
 
-        let all_blank = row(line(vec![blank(); 8]), 8).unwrap();
+        let all_blank = row(line(vec![blank(); 8]), Side::of("columns", 8).unwrap()).unwrap();
         assert_eq!(all_blank.runs, Vec::new());
         assert_eq!(all_blank.text, "");
     }
@@ -3718,6 +3814,61 @@ mod tests {
                 .unwrap_err()
                 .contains("does not say how it ends")
         );
+
+        let missing_rows = mux::PackedFrame {
+            terminal: Some(key_of()),
+            size: Some(mux::Size {
+                columns: 4,
+                rows: 1,
+            }),
+            rows: None,
+            styles: vec![mux::PackedStyle::default(); 5],
+            ..mux::PackedFrame::default()
+        };
+        assert_eq!(
+            painter.painted_packed(&mut seen, missing_rows).unwrap_err(),
+            "a frame has no rows"
+        );
+
+        painter
+            .painted_packed(
+                &mut seen,
+                base(
+                    vec![mux::PackedLine {
+                        ending: mux::Ending::Here.into(),
+                        text: Vec::new(),
+                        ops: Vec::new(),
+                    }],
+                    Vec::new(),
+                ),
+            )
+            .unwrap();
+        let too_many_changed_rows = mux::PackedFrame {
+            terminal: Some(key_of()),
+            size: Some(mux::Size {
+                columns: 4,
+                rows: 1,
+            }),
+            rows: Some(mux::packed_frame::Rows::Changed(mux::PackedChanged {
+                rows: vec![
+                    mux::PackedRow {
+                        index: 0,
+                        line: None,
+                    },
+                    mux::PackedRow {
+                        index: 0,
+                        line: None,
+                    },
+                ],
+            })),
+            ..mux::PackedFrame::default()
+        };
+        assert_eq!(
+            painter
+                .painted_packed(&mut seen, too_many_changed_rows)
+                .unwrap_err(),
+            "a frame of 1 rows changes 2"
+        );
     }
 
     struct TcpIncoming(tokio::net::TcpListener);
@@ -3826,18 +3977,18 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct UnimplementedPackedRouter {
+    struct RejectPackedRouter {
         packed_hits: Arc<std::sync::atomic::AtomicUsize>,
+        hit: Arc<tokio::sync::Notify>,
         gate: Arc<tokio::sync::Notify>,
+        status: Status,
     }
 
-    impl tonic::server::NamedService for UnimplementedPackedRouter {
+    impl tonic::server::NamedService for RejectPackedRouter {
         const NAME: &'static str = "lune.v1.DaemonFrames";
     }
 
-    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>>
-        for UnimplementedPackedRouter
-    {
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for RejectPackedRouter {
         type Response = tonic::codegen::http::Response<tonic::body::Body>;
         type Error = std::convert::Infallible;
         type Future =
@@ -3849,11 +4000,14 @@ mod tests {
 
         fn call(&mut self, _req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let hits = Arc::clone(&self.packed_hits);
+            let hit = Arc::clone(&self.hit);
             let gate = Arc::clone(&self.gate);
+            let status = self.status.clone();
             Box::pin(async move {
                 hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hit.notify_one();
                 gate.notified().await;
-                Ok(Status::unimplemented("legacy daemon").into_http())
+                Ok(status.into_http())
             })
         }
     }
@@ -3965,6 +4119,7 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
             let packed_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hit = Arc::new(tokio::sync::Notify::new());
             let gate = Arc::new(tokio::sync::Notify::new());
             let frame = whole(
                 4,
@@ -3978,9 +4133,11 @@ mod tests {
             let server = tokio::spawn(
                 tonic::transport::Server::builder()
                     .add_service(FakeDaemonRouter { legacy: legacy_svc })
-                    .add_service(UnimplementedPackedRouter {
+                    .add_service(RejectPackedRouter {
                         packed_hits: Arc::clone(&packed_hits),
+                        hit: Arc::clone(&hit),
                         gate: Arc::clone(&gate),
+                        status: Status::unimplemented("legacy daemon"),
                     })
                     .serve_with_incoming(TcpIncoming(listener)),
             );
@@ -4004,9 +4161,9 @@ mod tests {
                 &key,
             );
 
-            while packed_hits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
+            lune_waits::Patience::begun()
+                .awaited("packed_frames attempt reaches server", hit.notified())
+                .await;
             view.typed("a", false).unwrap();
             view.pressed(KeyName::Enter, false).unwrap();
             gate.notify_one();
@@ -4054,7 +4211,79 @@ mod tests {
                     })),
                 }))
             ));
+            assert!(matches!(
+                got[4].event,
+                Some(frames_request::Event::Said(mux::FromViewer {
+                    event: Some(mux::from_viewer::Event::Typed(mux::Typed {
+                        event: Some(mux::typed::Event::Key(mux::Key { ref text, .. })),
+                        ..
+                    })),
+                })) if text == "b"
+            ));
             assert_eq!(packed_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn packed_frames_non_unimplemented_error_does_not_fall_back_to_legacy() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let packed_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hit = Arc::new(tokio::sync::Notify::new());
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let frame = whole(
+                4,
+                vec![line(vec![narrow("o"), narrow("k"), blank(), blank()])],
+            );
+            let legacy_svc = FakeLegacySvc {
+                received: Arc::clone(&received),
+                frame,
+                expected_key: key_of(),
+            };
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(FakeDaemonRouter { legacy: legacy_svc })
+                    .add_service(RejectPackedRouter {
+                        packed_hits: Arc::clone(&packed_hits),
+                        hit: Arc::clone(&hit),
+                        gate: Arc::clone(&gate),
+                        status: Status::permission_denied("denied"),
+                    })
+                    .serve_with_incoming(TcpIncoming(listener)),
+            );
+
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let rpc = Rpc::new(
+                channel,
+                crate::waits::NonZeroDuration::new(std::time::Duration::from_secs(5)).unwrap(),
+            );
+            let key = crate::model::terminal_key_from_parts("box", 2, 60_000_000_000).unwrap();
+            let view = TerminalView::open(rpc, &Handle::current(), None, &key);
+
+            lune_waits::Patience::begun()
+                .awaited("packed_frames attempt reaches server", hit.notified())
+                .await;
+            gate.notify_one();
+
+            let Framed::Refused { why } = view.next().await else {
+                panic!("permission denied must surface Framed::Refused without fallback");
+            };
+            assert!(why.contains("denied"));
+            assert_eq!(packed_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(received.lock().unwrap().is_empty());
 
             server.abort();
         });
