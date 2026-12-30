@@ -190,16 +190,24 @@ impl Label {
         )
     }
 
-    pub const fn pair(
-        first_code: KeyCode,
-        first_modifiers: KeyModifiers,
-        second_code: KeyCode,
-        second_modifiers: KeyModifiers,
-    ) -> Label {
-        Label::Pair(
-            (first_code, first_modifiers),
-            (second_code, second_modifiers),
-        )
+    pub const fn pair(first: (KeyCode, KeyModifiers), second: (KeyCode, KeyModifiers)) -> Label {
+        assert!(
+            !matches!(first.0, KeyCode::Modifier(_)),
+            "label pair keys are not bare modifiers"
+        );
+        assert!(
+            !matches!(second.0, KeyCode::Modifier(_)),
+            "label pair keys are not bare modifiers"
+        );
+        assert!(
+            !matches!(first, (KeyCode::Char(_), KeyModifiers::NONE)),
+            "unmodified character key pairs use Label::two"
+        );
+        assert!(
+            !matches!(second, (KeyCode::Char(_), KeyModifiers::NONE)),
+            "unmodified character key pairs use Label::two"
+        );
+        Label::Pair(first, second)
     }
 
     fn pressed(self) -> Option<KeyEvent> {
@@ -3029,14 +3037,6 @@ impl Default for Toggles {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReorderTarget {
-    #[default]
-    None,
-    Work,
-    Flow,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReorderKind {
     Work,
@@ -3049,7 +3049,7 @@ pub struct Context {
     focus: Focus,
     origin: Origin,
     pane: ActivePane,
-    reorder: ReorderTarget,
+    reorder: Option<ReorderKind>,
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: Toggle,
@@ -3382,7 +3382,7 @@ impl Context {
             focus,
             origin,
             pane: ActivePane::Plain,
-            reorder: ReorderTarget::None,
+            reorder: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: Toggle::Off,
@@ -3494,7 +3494,25 @@ impl Context {
     }
 
     #[must_use]
-    pub fn with_reorder(mut self, reorder: ReorderTarget) -> Context {
+    pub fn with_reorder(mut self, reorder: Option<ReorderKind>) -> Context {
+        if let Some(kind) = reorder {
+            assert_eq!(
+                self.origin,
+                Origin::Sidebar,
+                "reorder applies only to sidebar contexts"
+            );
+            match kind {
+                ReorderKind::Work => assert_eq!(
+                    self.pane,
+                    ActivePane::Plain,
+                    "work reorder applies only on a plain sidebar pane"
+                ),
+                ReorderKind::Flow => assert!(
+                    matches!(self.pane, ActivePane::Plain | ActivePane::WaitingOrders),
+                    "flow reorder applies only on a flows sidebar pane"
+                ),
+            }
+        }
         self.reorder = reorder;
         self
     }
@@ -3735,6 +3753,7 @@ impl Context {
     #[must_use]
     pub fn with_pane(mut self, pane: ActivePane) -> Context {
         self.pane = pane;
+        self.reorder = None;
         self
     }
 
@@ -3828,6 +3847,9 @@ impl Context {
     #[must_use]
     pub fn with_origin(mut self, origin: Origin) -> Context {
         self.origin = origin;
+        if origin != Origin::Sidebar {
+            self.reorder = None;
+        }
         self
     }
 
@@ -4620,11 +4642,12 @@ impl Context {
             Action::LogOpen => Offer::Log(LogCommand::Open),
             Action::LogClose => Offer::Log(LogCommand::Close),
             Action::LogYank => Offer::Log(LogCommand::Yank),
-            Action::Reorder => match self.reorder {
-                ReorderTarget::Work => Offer::Reorder(ReorderKind::Work),
-                ReorderTarget::Flow => Offer::Reorder(ReorderKind::Flow),
-                ReorderTarget::None => return None,
-            },
+            Action::Reorder => {
+                if self.origin != Origin::Sidebar {
+                    return None;
+                }
+                Offer::Reorder(self.reorder?)
+            }
             Action::Search
             | Action::NeedsYou
             | Action::PastedWorktree
@@ -10136,7 +10159,21 @@ fn format_single_key_label(
             let first = alt_char(remaps, first.get());
             format!("Alt {first} {second}")
         }
-        _ => label.to_string(),
+        (Label::Pair(first, second), _) => {
+            assert!(
+                !matches!(first, (KeyCode::Char(_), KeyModifiers::NONE)),
+                "Label::Pair first key is non-character or modified"
+            );
+            assert!(
+                !matches!(second, (KeyCode::Char(_), KeyModifiers::NONE)),
+                "Label::Pair second key is non-character or modified"
+            );
+            label.to_string()
+        }
+        (
+            Label::Key(..) | Label::Two(..) | Label::Chord(..),
+            SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt | SingleKeyShortcuts::Disabled,
+        ) => label.to_string(),
     }
 }
 
@@ -10163,7 +10200,7 @@ fn normal_key_has_menu_fallback(label: Label) -> bool {
             ),
             KeyModifiers::NONE
         )
-    )
+    ) || label == Label::char(Command::Reorder.key())
 }
 
 fn visual_key_has_menu_fallback(label: Label) -> bool {
@@ -11881,7 +11918,7 @@ mod tests {
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
-            worktree_on(Machine::Local).with_reorder(ReorderTarget::Work),
+            worktree_on(Machine::Local).with_reorder(Some(ReorderKind::Work)),
             worktree_on(Machine::Local)
                 .with_pane(ActivePane::Findings(ReviewFindingsContext::OnFinding)),
             worktree_on(Machine::Local).with_pane(full_diff_panel()),
@@ -18796,6 +18833,7 @@ mod tests {
     fn disabled_mode_keys_with_a_menu_action_name_the_menu() {
         let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
         for (group_name, expected_desc) in [
+            ("Flows", "Hold a flow of Up next"),
             ("Overnight queue", "Clear orders that need you"),
             ("Reviews", "Show or hide hidden reviews"),
             ("Inbox", "Mark need done"),
@@ -19299,19 +19337,35 @@ mod tests {
         let plain = worktree_on(Machine::Local);
         assert!(!plain.fits(Action::Reorder));
 
-        let work = worktree_on(Machine::Local).with_reorder(ReorderTarget::Work);
+        let work = worktree_on(Machine::Local).with_reorder(Some(ReorderKind::Work));
         assert!(work.fits(Action::Reorder));
         assert!(matches!(
             Menu::acting(MenuId::first(), &work, Action::Reorder, PICKED, Begun::Menu),
             InteractiveDid::Reorder(ReorderKind::Work)
         ));
+        assert!(
+            !work
+                .clone()
+                .with_pane(ActivePane::Plain)
+                .fits(Action::Reorder)
+        );
+        assert!(
+            !work
+                .clone()
+                .with_origin(Origin::Views)
+                .fits(Action::Reorder)
+        );
 
-        let flow = worktree_on(Machine::Local).with_reorder(ReorderTarget::Flow);
+        let flow = worktree_on(Machine::Local)
+            .with_pane(ActivePane::WaitingOrders)
+            .with_reorder(Some(ReorderKind::Flow));
         assert!(flow.fits(Action::Reorder));
+        assert!(flow.fits(Action::ClearOvernightOrders));
         assert!(matches!(
             Menu::acting(MenuId::first(), &flow, Action::Reorder, PICKED, Begun::Menu),
             InteractiveDid::Reorder(ReorderKind::Flow)
         ));
+        assert!(!flow.with_pane(full_diff_panel()).fits(Action::Reorder));
     }
 
     #[test]
@@ -19319,19 +19373,15 @@ mod tests {
         let disabled_keys = [
             (
                 Label::pair(
-                    KeyCode::Up,
-                    KeyModifiers::NONE,
-                    KeyCode::Down,
-                    KeyModifiers::NONE,
+                    (KeyCode::Up, KeyModifiers::NONE),
+                    (KeyCode::Down, KeyModifiers::NONE),
                 ),
                 "Grow",
             ),
             (
                 Label::pair(
-                    KeyCode::Up,
-                    KeyModifiers::SHIFT,
-                    KeyCode::Down,
-                    KeyModifiers::SHIFT,
+                    (KeyCode::Up, KeyModifiers::SHIFT),
+                    (KeyCode::Down, KeyModifiers::SHIFT),
                 ),
                 "Move",
             ),

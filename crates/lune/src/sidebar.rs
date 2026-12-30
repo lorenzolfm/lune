@@ -102,8 +102,8 @@ use crate::menu::{
     HiddenReviewsToggle, Hint, InboxPaneContext, InteractiveDid, InteractiveMenu, InteractiveWants,
     Label, MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid,
     ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ReorderKind,
-    ReorderTarget, ShelvedTerminal, SidebarChord, SweptDid, Toggles, Top, ViewRow, WaitingMenu,
-    WaitingWants, Watched, WatchedPrContext, WorktreeRow,
+    ShelvedTerminal, SidebarChord, SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants,
+    Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
 use crate::mutes::Within;
@@ -168,19 +168,15 @@ const SELECTED_KEYS: [(Label, &str); 4] = [
 const SELECTED_KEYS_DISABLED: [(Label, &str); 4] = [
     (
         Label::pair(
-            KeyCode::Up,
-            KeyModifiers::NONE,
-            KeyCode::Down,
-            KeyModifiers::NONE,
+            (KeyCode::Up, KeyModifiers::NONE),
+            (KeyCode::Down, KeyModifiers::NONE),
         ),
         "Grow",
     ),
     (
         Label::pair(
-            KeyCode::Up,
-            KeyModifiers::SHIFT,
-            KeyCode::Down,
-            KeyModifiers::SHIFT,
+            (KeyCode::Up, KeyModifiers::SHIFT),
+            (KeyCode::Down, KeyModifiers::SHIFT),
         ),
         "Move",
     ),
@@ -198,19 +194,15 @@ const SELECTED_TERMINAL_KEYS: [(Label, &str); 4] = [
 const SELECTED_TERMINAL_KEYS_DISABLED: [(Label, &str); 4] = [
     (
         Label::pair(
-            KeyCode::Up,
-            KeyModifiers::NONE,
-            KeyCode::Down,
-            KeyModifiers::NONE,
+            (KeyCode::Up, KeyModifiers::NONE),
+            (KeyCode::Down, KeyModifiers::NONE),
         ),
         "Grow",
     ),
     (
         Label::pair(
-            KeyCode::Up,
-            KeyModifiers::SHIFT,
-            KeyCode::Down,
-            KeyModifiers::SHIFT,
+            (KeyCode::Up, KeyModifiers::SHIFT),
+            (KeyCode::Down, KeyModifiers::SHIFT),
         ),
         "Move",
     ),
@@ -227,19 +219,15 @@ const HELD_FLOW_KEYS: [(Label, &str); 3] = [
 const HELD_FLOW_KEYS_DISABLED: [(Label, &str); 3] = [
     (
         Label::pair(
-            KeyCode::Up,
-            KeyModifiers::SHIFT,
-            KeyCode::Down,
-            KeyModifiers::SHIFT,
+            (KeyCode::Up, KeyModifiers::SHIFT),
+            (KeyCode::Down, KeyModifiers::SHIFT),
         ),
-        "Later, sooner",
+        "Sooner, later",
     ),
     (
         Label::pair(
-            KeyCode::Up,
-            KeyModifiers::NONE,
-            KeyCode::Down,
-            KeyModifiers::NONE,
+            (KeyCode::Up, KeyModifiers::NONE),
+            (KeyCode::Down, KeyModifiers::NONE),
         ),
         "Another flow",
     ),
@@ -6519,11 +6507,10 @@ impl SidebarState {
     }
 
     fn hold_flow(&mut self) {
-        let Some(at) = self.flows.lit_index() else {
+        if self.flows.lit_index().is_none() {
             return;
-        };
-        let lit = self.flows.entries()[at].flow();
-        let Some(held) = lit.filter(|flow| flow.up_next.is_some()).map(HeldFlow::of) else {
+        }
+        let Some((at, held)) = self.lit_movable_flow() else {
             self.notify(Level::Info, ONLY_UP_NEXT_MOVES.to_owned());
             return;
         };
@@ -10681,6 +10668,9 @@ impl SidebarState {
             }
             Mode::Idle => {
                 if let Some(by) = menu::vertical_shift(key) {
+                    if key.kind == KeyEventKind::Repeat {
+                        return Asked::Nothing;
+                    }
                     return self.quick_reorder(by, now.system);
                 }
                 let Some(bare) = BareKey::shortcut(key, shortcuts) else {
@@ -11126,6 +11116,7 @@ impl SidebarState {
         match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
+            KeyCode::Tab if key.is_repeat() => {}
             KeyCode::Tab => self.widen(),
             KeyCode::Esc => {
                 let _ = self.unselect();
@@ -11144,27 +11135,34 @@ impl SidebarState {
         SelectedKey::Handled(Asked::Nothing)
     }
 
-    fn can_reorder_work(&self) -> bool {
-        let Some(spot) = self.lit_spot() else {
-            return false;
-        };
-        if self
-            .row_of(spot)
-            .is_some_and(|at| self.rows[at].is_pinned_orchestrator())
-        {
-            return false;
+    fn lit_movable(&self) -> Option<Movable> {
+        let spot = self.lit_spot()?;
+        let at = self.row_of(spot)?;
+        if self.rows[at].is_pinned_orchestrator() {
+            return None;
         }
-        Movable::of(spot.clone()).is_some()
+        Movable::of(spot.clone())
+    }
+
+    fn lit_movable_flow(&self) -> Option<(usize, HeldFlow)> {
+        let at = self.flows.lit_index()?;
+        let held = self.flows.entries()[at]
+            .flow()
+            .filter(|flow| flow.up_next.is_some())
+            .map(HeldFlow::of)?;
+        Some((at, held))
+    }
+
+    fn can_reorder_work(&self) -> bool {
+        self.lit_movable().is_some()
     }
 
     fn can_reorder_flow(&self) -> bool {
-        self.flows
-            .lit()
-            .and_then(FlowItem::flow)
-            .is_some_and(|flow| flow.up_next.is_some())
+        self.lit_movable_flow().is_some()
     }
 
     fn quick_reorder(&mut self, by: isize, wall: SystemTime) -> Asked {
+        assert!(matches!(by, -1 | 1), "a shift steps one row up or down");
         match self.showing {
             Showing::Work if self.can_reorder_work() => {
                 self.select();
@@ -11179,16 +11177,7 @@ impl SidebarState {
     }
 
     fn select(&mut self) {
-        let Some(spot) = self.lit_spot().cloned() else {
-            return;
-        };
-        if self
-            .row_of(&spot)
-            .is_some_and(|at| self.rows[at].is_pinned_orchestrator())
-        {
-            return;
-        }
-        let Some(movable) = Movable::of(spot) else {
+        let Some(movable) = self.lit_movable() else {
             return;
         };
         let movable = match movable.wider() {
@@ -11218,6 +11207,7 @@ impl SidebarState {
     }
 
     fn shift(&mut self, by: isize, now: SystemTime) -> Asked {
+        assert!(matches!(by, -1 | 1), "a shift steps one row up or down");
         let Some((spans, held)) = self.selected() else {
             return Asked::Nothing;
         };
@@ -11876,9 +11866,9 @@ impl SidebarState {
             context = context.with_pane(ActivePane::WaitingOrders);
         }
         if self.showing == Showing::Work && self.can_reorder_work() {
-            context = context.with_reorder(ReorderTarget::Work);
+            context = context.with_reorder(Some(ReorderKind::Work));
         } else if self.showing == Showing::Flows && self.can_reorder_flow() {
-            context = context.with_reorder(ReorderTarget::Flow);
+            context = context.with_reorder(Some(ReorderKind::Flow));
         }
         assert_eq!(
             context.origin(),
@@ -12936,12 +12926,14 @@ impl SidebarState {
                 Asked::Nothing
             }
             InteractiveDid::ClearOvernightOrders => self.clear_left_orders(),
-            InteractiveDid::Reorder(ReorderKind::Work) => {
-                self.select();
-                Asked::Nothing
-            }
-            InteractiveDid::Reorder(ReorderKind::Flow) => {
-                self.hold_flow();
+            InteractiveDid::Reorder(kind) => {
+                if self.has_keys() {
+                    match (self.showing, kind) {
+                        (Showing::Work, ReorderKind::Work) => self.select(),
+                        (Showing::Flows, ReorderKind::Flow) => self.hold_flow(),
+                        _ => {}
+                    }
+                }
                 Asked::Nothing
             }
             InteractiveDid::Closed(done) => self.menu_closed(slot.taken(), done),
@@ -38288,6 +38280,7 @@ mod tests {
             flow_legend.contains("Shift Up / Shift Down"),
             "{flow_legend}"
         );
+        assert!(flow_legend.contains("Sooner, later"), "{flow_legend}");
         assert!(flow_legend.contains("Up / Down"), "{flow_legend}");
         assert!(flow_legend.contains("Esc"), "{flow_legend}");
         assert!(!flow_legend.contains("off"), "{flow_legend}");
@@ -38437,6 +38430,94 @@ mod tests {
             ));
             assert_eq!(
                 sidebar.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now),
+                Asked::Nothing
+            );
+            assert_eq!(sidebar.holding(), Holding::Nothing);
+        }
+    }
+
+    #[test]
+    fn reorder_guards_repeats_and_unfocused_or_mismatched_sections() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![
+                session(
+                    "alpha",
+                    10,
+                    vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+                ),
+                session("beta", 20, vec![view(3, 0, "/w/b", "nvim")]),
+            ],
+            Vec::new(),
+        ));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        let now = moment(160_000);
+
+        let last_in_alpha = Spot::Local(view_of("alpha", 10, 2));
+        sidebar.light(last_in_alpha.clone());
+        let shift_down_repeat =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::SHIFT, KeyEventKind::Repeat);
+        assert_eq!(sidebar.key(&shift_down_repeat, now), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert_eq!(sidebar.lit_spot(), Some(&last_in_alpha));
+
+        let work_context = sidebar.row_context();
+        assert!(work_context.fits(Action::Reorder));
+
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), now),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(10, 2),
+                worktree: tab_of(20, 0),
+            }
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert_eq!(sidebar.key(&shift_down_repeat, now), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert_eq!(sidebar.lit_spot(), Some(&last_in_alpha));
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 1)));
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('V'), now),
+            Asked::Nothing
+        );
+        assert!(matches!(
+            sidebar.state().modes.mode(),
+            Mode::Reorder(Movable::View(..))
+        ));
+        let tab_repeat =
+            KeyEvent::new_with_kind(KeyCode::Tab, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(sidebar.key(&tab_repeat, now), Asked::Nothing);
+        assert!(matches!(
+            sidebar.state().modes.mode(),
+            Mode::Reorder(Movable::View(..))
+        ));
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+
+        let agent = agents::Picked::ByYou(agents::Harness::ClaudeCode);
+        sidebar.show_section(Showing::Flows, now.system);
+        assert_eq!(
+            sidebar.act_in_menu(&work_context, Action::Reorder, agent, now.system),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        sidebar.show_section(Showing::Work, now.system);
+        for unfocused in [Keys::Lent, Keys::Terminal] {
+            sidebar.focus(unfocused, now.system);
+            assert_eq!(
+                sidebar.act_in_menu(&work_context, Action::Reorder, agent, now.system),
                 Asked::Nothing
             );
             assert_eq!(sidebar.holding(), Holding::Nothing);
