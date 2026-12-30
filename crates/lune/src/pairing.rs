@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 use tokio_stream::StreamExt as _;
 
 use crate::cadence::Cadence;
+use crate::cursor::{self, CursorPlacement};
 use crate::daemon;
 use crate::devices_cli::pairing_url;
 use crate::host::{Event, Events};
@@ -370,10 +371,10 @@ impl PairingModal {
         wall: SystemTime,
         shortcuts: SingleKeyShortcuts,
         colourless: bool,
-    ) -> Cadence {
+    ) -> (Cadence, Option<CursorPlacement>) {
         let mut cadence = Cadence::default();
         if over.width < 10 || over.height < HEIGHT_MIN {
-            return cadence;
+            return (cadence, None);
         }
 
         let max_w = over.width.saturating_sub(MARGIN * 2).max(10);
@@ -472,8 +473,10 @@ impl PairingModal {
         let body_top = box_rect.y + 1;
         let footer_y = box_rect.y + box_rect.height - 2;
         let body_rows = footer_y.saturating_sub(body_top);
+        assert!(footer_y > body_top);
+        assert!(body_rows > 0);
 
-        match &self.state {
+        let focus_y = match &self.state {
             PairingState::Starting => {
                 cadence.spin();
                 let spin = SpinnerFrame::at(wall).glyph();
@@ -481,10 +484,10 @@ impl PairingModal {
                     format!("{spin} Starting pairing session…"),
                     moonlight::on(moonlight::MUTE, moonlight::LIFTED),
                 ));
-                if body_rows > 0 {
-                    buffer.set_line(inner_x, body_top + body_rows / 2, &line, inner_width);
-                }
+                let row = body_top + body_rows / 2;
+                buffer.set_line(inner_x, row, &line, inner_width);
                 draw_footer_actions(buffer, inner_x, footer_y, inner_width, &[("Esc", "cancel")]);
+                row
             }
             PairingState::Ready {
                 url,
@@ -524,7 +527,7 @@ impl PairingModal {
                     false
                 };
 
-                if let (Ok(code), true) = (qr, qr_fits) {
+                let focus_y = if let (Ok(code), true) = (qr, qr_fits) {
                     let qr_w = u16::try_from(code.rendered_width()).expect("qr width fits in u16");
                     let qr_h =
                         u16::try_from(code.rendered_height()).expect("qr height fits in u16");
@@ -545,7 +548,8 @@ impl PairingModal {
                             }
                         }
                     }
-                    let mut row_y = body_top + qr_h + QR_GAP_ROWS;
+                    let url_y = body_top + qr_h + QR_GAP_ROWS;
+                    let mut row_y = url_y;
                     for line in &url_lines {
                         if row_y >= footer_y {
                             break;
@@ -560,6 +564,9 @@ impl PairingModal {
                         ));
                         buffer.set_line(inner_x, row_y, &timer_line, inner_width);
                     }
+                    assert!(url_y >= body_top + qr_h);
+                    assert!(url_y < footer_y);
+                    url_y
                 } else {
                     let hint = fallback_hint(colourless, qr, url_str);
                     let mut row_y = body_top;
@@ -588,7 +595,8 @@ impl PairingModal {
                         ));
                         buffer.set_line(inner_x, row_y, &timer_line, inner_width);
                     }
-                }
+                    body_top
+                };
 
                 let copy_key = shortcut_or_ctrl('y', "Ctrl+y", shortcuts);
                 draw_footer_actions(
@@ -598,6 +606,7 @@ impl PairingModal {
                     inner_width,
                     &[(&copy_key, "copy link"), ("Esc", "cancel")],
                 );
+                focus_y
             }
             PairingState::Claimed(device) => {
                 let text = if device.label.is_empty() {
@@ -621,15 +630,14 @@ impl PairingModal {
                     inner_width,
                     &[("Enter", "done"), ("Esc", "close")],
                 );
+                body_top
             }
             PairingState::Expired => {
                 let line = Line::from(Span::styled(
                     "Pairing token expired.",
                     moonlight::on(ERROR, moonlight::LIFTED),
                 ));
-                if body_rows > 0 {
-                    buffer.set_line(inner_x, body_top, &line, inner_width);
-                }
+                buffer.set_line(inner_x, body_top, &line, inner_width);
                 let retry_key = shortcut_or_ctrl('r', "Ctrl+r", shortcuts);
                 draw_footer_actions(
                     buffer,
@@ -638,6 +646,7 @@ impl PairingModal {
                     inner_width,
                     &[(&retry_key, "retry"), ("Esc", "close")],
                 );
+                body_top
             }
             PairingState::Failed(why) => {
                 let wrapped = menu::wrap(
@@ -645,6 +654,7 @@ impl PairingModal {
                     inner_width_usize,
                     moonlight::on(ERROR, moonlight::LIFTED),
                 );
+                let has_body = !wrapped.is_empty();
                 for (offset, line) in wrapped.into_iter().take(usize::from(body_rows)).enumerate() {
                     let row_y = body_top + u16::try_from(offset).expect("row offset fits in u16");
                     buffer.set_line(inner_x, row_y, &line, inner_width);
@@ -657,10 +667,18 @@ impl PairingModal {
                     inner_width,
                     &[(&retry_key, "retry"), ("Esc", "close")],
                 );
+                if has_body { body_top } else { footer_y }
             }
-        }
+        };
 
-        cadence
+        assert!(focus_y >= body_top);
+        assert!(focus_y <= footer_y);
+        let content = cursor::box_content(box_rect);
+        let cursor = cursor::navigation_on_row(buffer, content, focus_y)
+            .expect("non-empty pairing modal box places a navigation cursor");
+        assert_eq!(cursor.position.y, focus_y);
+        assert!(content.contains(cursor.position));
+        (cadence, Some(cursor))
     }
 }
 
@@ -942,7 +960,7 @@ mod tests {
 
         let area = Rect::new(0, 0, 100, 40);
         let mut buffer = Buffer::empty(area);
-        let cadence = modal.draw(
+        let (cadence, cursor) = modal.draw(
             &mut buffer,
             area,
             now,
@@ -951,6 +969,7 @@ mod tests {
             false,
         );
         assert!(!cadence.spinning());
+        assert!(cursor.is_some());
 
         let mut qr_cells = 0usize;
         for y in 0..area.height {
@@ -993,7 +1012,7 @@ mod tests {
 
         let large = Rect::new(0, 0, 100, 40);
         let mut no_color_buf = Buffer::empty(large);
-        modal.draw(
+        let (_, no_color_cursor) = modal.draw(
             &mut no_color_buf,
             large,
             now,
@@ -1001,6 +1020,7 @@ mod tests {
             SingleKeyShortcuts::Enabled,
             true,
         );
+        assert!(no_color_cursor.is_some());
         for y in 0..large.height {
             for x in 0..large.width {
                 let cell = no_color_buf.cell((x, y)).unwrap();
@@ -1016,7 +1036,7 @@ mod tests {
 
         let small = Rect::new(0, 0, 40, 12);
         let mut small_buf = Buffer::empty(small);
-        modal.draw(
+        let (_, small_cursor) = modal.draw(
             &mut small_buf,
             small,
             now,
@@ -1024,6 +1044,7 @@ mod tests {
             SingleKeyShortcuts::Enabled,
             false,
         );
+        assert!(small_cursor.is_some());
         for y in 0..small.height {
             for x in 0..small.width {
                 let cell = small_buf.cell((x, y)).unwrap();
@@ -1042,7 +1063,7 @@ mod tests {
         let (need_w, need_h) = min_viewport_for_qr(&qr, &url);
         let exact = Rect::new(0, 0, need_w, need_h);
         let mut exact_buf = Buffer::empty(exact);
-        modal.draw(
+        let (_, exact_cursor) = modal.draw(
             &mut exact_buf,
             exact,
             now,
@@ -1050,6 +1071,7 @@ mod tests {
             SingleKeyShortcuts::Enabled,
             false,
         );
+        assert!(exact_cursor.is_some());
         let exact_qr_cells = exact
             .positions()
             .filter(|pos| {
@@ -1176,7 +1198,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 80, 20);
         let mut claimed_buf = Buffer::empty(area);
-        modal.draw(
+        let (_, claimed_cursor) = modal.draw(
             &mut claimed_buf,
             area,
             now,
@@ -1184,7 +1206,229 @@ mod tests {
             SingleKeyShortcuts::Enabled,
             false,
         );
+        assert!(claimed_cursor.is_some());
         assert!(buffer_text(&claimed_buf).contains("Paired node1 (iPhone)."));
+    }
+
+    #[test]
+    fn draw_places_navigation_cursor_in_every_state_outside_qr_and_none_when_undersized() {
+        use crate::cursor::CursorRole;
+
+        let mut counter = 0;
+        let id = next_id(&mut counter);
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let area = Rect::new(0, 0, 100, 40);
+
+        let starting = PairingModal::open(id);
+        let mut starting_buf = Buffer::empty(area);
+        let (_, starting_cursor) = starting.draw(
+            &mut starting_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let starting_cursor = starting_cursor.expect("Starting places a cursor");
+        assert_eq!(starting_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(starting_cursor.position));
+
+        for undersized in [
+            Rect::new(0, 0, 9, 20),
+            Rect::new(0, 0, 40, HEIGHT_MIN - 1),
+            Rect::new(0, 0, 0, 0),
+        ] {
+            let mut buf = Buffer::empty(undersized);
+            let (_, cursor) = starting.draw(
+                &mut buf,
+                undersized,
+                now,
+                wall,
+                SingleKeyShortcuts::Enabled,
+                false,
+            );
+            assert_eq!(cursor, None, "undersized {undersized:?} returns None");
+        }
+
+        let host = "mac.tail1234.ts.net";
+        let token = "abcdefghijklmnopqrstuvwxyz012345";
+        let started = StartedPairing::parse(host, token, 300).unwrap();
+
+        let mut ready = PairingModal::open(id);
+        assert!(ready.apply_update(id, PairingUpdate::Started(started.clone()), now));
+
+        let mut qr_buf = Buffer::empty(area);
+        let (_, qr_cursor) = ready.draw(
+            &mut qr_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let qr_cursor = qr_cursor.expect("Ready QR places a cursor");
+        assert_eq!(qr_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(qr_cursor.position));
+        let cursor_cell = qr_buf.cell(qr_cursor.position).unwrap();
+        assert!(
+            !(cursor_cell.fg == QR_DARK && cursor_cell.bg == QR_LIGHT),
+            "Ready QR cursor must not land on a QR cell"
+        );
+        let mut cursor_row = String::new();
+        for x in area.left()..area.right() {
+            cursor_row.push_str(qr_buf.cell((x, qr_cursor.position.y)).unwrap().symbol());
+        }
+        assert!(
+            cursor_row.contains("lune://pair?"),
+            "Ready QR cursor row should be the URL row: {cursor_row:?}"
+        );
+
+        let offset_over = Rect::new(20, 2, 80, 36);
+        let mut offset_buf = Buffer::empty(area);
+        let (_, offset_cursor) = ready.draw(
+            &mut offset_buf,
+            offset_over,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let offset_cursor = offset_cursor.expect("offset Ready QR places a cursor");
+        assert_eq!(offset_cursor.role, CursorRole::NavigationRow);
+        assert!(offset_over.contains(offset_cursor.position));
+        let offset_cell = offset_buf.cell(offset_cursor.position).unwrap();
+        assert!(
+            !(offset_cell.fg == QR_DARK && offset_cell.bg == QR_LIGHT),
+            "offset Ready QR cursor must not land on a QR cell"
+        );
+
+        let min_accepted = Rect::new(0, 0, 10, HEIGHT_MIN);
+        let mut min_buf = Buffer::empty(min_accepted);
+        let (_, min_cursor) = starting.draw(
+            &mut min_buf,
+            min_accepted,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let min_cursor = min_cursor.expect("minimum accepted viewport places a cursor");
+        assert_eq!(min_cursor.role, CursorRole::NavigationRow);
+        assert!(min_accepted.contains(min_cursor.position));
+
+        let mut no_color_buf = Buffer::empty(area);
+        let (_, no_color_cursor) = ready.draw(
+            &mut no_color_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            true,
+        );
+        let no_color_cursor = no_color_cursor.expect("Ready NO_COLOR places a cursor");
+        assert_eq!(no_color_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(no_color_cursor.position));
+
+        let small = Rect::new(0, 0, 40, 12);
+        let mut small_buf = Buffer::empty(small);
+        let (_, small_cursor) = ready.draw(
+            &mut small_buf,
+            small,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let small_cursor = small_cursor.expect("Ready small-viewport fallback places a cursor");
+        assert_eq!(small_cursor.role, CursorRole::NavigationRow);
+        assert!(small.contains(small_cursor.position));
+
+        let mut claimed = PairingModal::open(id);
+        assert!(claimed.apply_update(id, PairingUpdate::Started(started.clone()), now));
+        assert!(claimed.apply_update(
+            id,
+            PairingUpdate::Claimed(ListedDevice {
+                id: DeviceId::parse("node1").unwrap(),
+                label: "iPhone".to_owned(),
+            }),
+            now,
+        ));
+        let mut claimed_buf = Buffer::empty(area);
+        let (_, claimed_cursor) = claimed.draw(
+            &mut claimed_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let claimed_cursor = claimed_cursor.expect("Claimed places a cursor");
+        assert_eq!(claimed_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(claimed_cursor.position));
+
+        let mut expired = PairingModal::open(id);
+        assert!(expired.apply_update(id, PairingUpdate::Started(started), now));
+        assert!(expired.apply_update(id, PairingUpdate::Expired, now));
+        let mut expired_buf = Buffer::empty(area);
+        let (_, expired_cursor) = expired.draw(
+            &mut expired_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let expired_cursor = expired_cursor.expect("Expired places a cursor");
+        assert_eq!(expired_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(expired_cursor.position));
+
+        let mut failed = PairingModal::open(id);
+        assert!(failed.apply_update(
+            id,
+            PairingUpdate::Failed("Tailscale is not ready".to_owned()),
+            now,
+        ));
+        let mut failed_buf = Buffer::empty(area);
+        let (_, failed_cursor) = failed.draw(
+            &mut failed_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let failed_cursor = failed_cursor.expect("Failed places a cursor");
+        assert_eq!(failed_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(failed_cursor.position));
+
+        let mut empty_failed = PairingModal::open(id);
+        assert!(empty_failed.apply_update(id, PairingUpdate::Failed(String::new()), now));
+        let mut empty_failed_buf = Buffer::empty(area);
+        let (_, empty_failed_cursor) = empty_failed.draw(
+            &mut empty_failed_buf,
+            area,
+            now,
+            wall,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let empty_failed_cursor = empty_failed_cursor.expect("empty Failed places a cursor");
+        assert_eq!(empty_failed_cursor.role, CursorRole::NavigationRow);
+        assert!(area.contains(empty_failed_cursor.position));
+        let mut empty_failed_row = String::new();
+        for x in area.left()..area.right() {
+            empty_failed_row.push_str(
+                empty_failed_buf
+                    .cell((x, empty_failed_cursor.position.y))
+                    .unwrap()
+                    .symbol(),
+            );
+        }
+        assert!(
+            empty_failed_row.contains("retry"),
+            "empty Failed cursor should fall back to footer row: {empty_failed_row:?}"
+        );
     }
 
     #[test]

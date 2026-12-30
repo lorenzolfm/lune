@@ -19703,10 +19703,10 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::Pairing(modal)) => {
-                let modal_cadence =
+                let (modal_cadence, cursor) =
                     modal.draw(buffer, right, now.steady, now.system, shortcuts, colourless);
                 cadence.merge(modal_cadence);
-                (Drawn::Nothing, None, None)
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Update(modal)) => {
                 let cursor = modal.draw(buffer, right, shortcuts);
@@ -44000,6 +44000,73 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         let rendered = painted_text(&painted_buffer(&mut app, 120, 40, now)).join("\n");
         assert!(rendered.contains("Paired dev9 (My Phone)."), "{rendered}");
+    }
+
+    #[test]
+    fn pairing_modal_reports_navigation_cursor_through_host_paint() {
+        use crate::cursor::CursorRole;
+
+        let (mut terminal, written) = test_terminal(120, 40);
+        let (mut app, _inbox, _state) = test_app(120, 40);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        let _ = app.take_effects();
+
+        let paint_cursor = |app: &mut App, terminal: &mut TestTerminal| {
+            let area = terminal.current_buffer_mut().area;
+            app.resize_frame(area, now.system);
+            let mut frame = terminal.get_frame();
+            let (_, cursor, _) = app.paint_at(&mut frame, now);
+            cursor
+        };
+
+        app.open_pairing(now.system);
+        let started_id = app
+            .take_effects()
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartPairing { id } => Some(*id),
+                _ => None,
+            })
+            .expect("open_pairing queues Effect::StartPairing");
+
+        let starting_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("Starting pairing modal reports hardware cursor");
+        assert_eq!(starting_cursor.role, CursorRole::NavigationRow);
+        assert!(Rect::new(0, 0, 120, 40).contains(starting_cursor.position));
+        written.borrow_mut().clear();
+        let _painted = app
+            .frame_at(&mut terminal, now)
+            .expect("frame_at renders pairing modal");
+        let out: String = written
+            .borrow_mut()
+            .drain(..)
+            .flat_map(Vec::into_iter)
+            .map(char::from)
+            .collect();
+        assert!(
+            out.contains("\x1b[4 q"),
+            "pairing modal sets steady underline cursor style"
+        );
+
+        let started = pairing::StartedPairing::parse(
+            "mac.tail1234.ts.net",
+            "abcdefghijklmnopqrstuvwxyz012345",
+            300,
+        )
+        .unwrap();
+        app.handle_at(
+            Event::Pairing {
+                id: started_id,
+                update: pairing::PairingUpdate::Started(started),
+            },
+            now,
+        );
+        let ready_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("Ready pairing modal reports hardware cursor");
+        assert_eq!(ready_cursor.role, CursorRole::NavigationRow);
+        assert!(Rect::new(0, 0, 120, 40).contains(ready_cursor.position));
     }
 
     #[test]
