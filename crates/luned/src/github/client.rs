@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU32;
@@ -28,7 +29,23 @@ pub const REST_CAPACITY: u32 = 40;
 pub const REST_REFILL_PER_MIN: u32 = 180;
 
 pub const GRAPHQL_CAPACITY: u32 = 40;
-pub const GRAPHQL_REFILL_PER_MIN: u32 = 120;
+pub const GRAPHQL_REFILL_PER_MIN: u32 = 80;
+
+pub const GRAPHQL_USAGE_WINDOW_SECS: u32 = 3600;
+const USAGE_BUCKETS: usize = 60;
+const USAGE_BUCKET_SECS: u64 = 60;
+const USAGE_CALLERS_MAX: usize = 64;
+const USAGE_CALLER_OVERFLOW: &str = "other";
+
+const QUOTA_COUNTERS_MAX: usize = 8;
+const QUOTA_WINDOW_SECS: u64 = 3600;
+const QUOTA_RESERVE_PERCENT: u64 = 5;
+const QUOTA_RESERVE_TRICKLE_PERMILLE: u64 = 100;
+const QUOTA_SHARE_PERCENT_MAX: u64 = 50;
+const QUOTA_PROBE_IDLE_AFTER_SECS: u64 = 300;
+const BACKGROUND_FULL_HEALTH_PERMILLE: u64 = 850;
+const BACKGROUND_STOP_HEALTH_PERMILLE: u64 = 350;
+const PACED_REFILL_MILLI_PER_SEC_MIN: u64 = 17;
 
 pub const BACKOFF_INITIAL: Duration = Duration::from_secs(15);
 pub const BACKOFF_MAX: Duration = Duration::from_mins(5);
@@ -67,6 +84,19 @@ const _: () = assert!(BATCH_REPOS_MAX > 0);
 const _: () = assert!(UNSUPPORTED_HOSTS_MAX > 0);
 const _: () = assert!(BRANCHES_PER_BATCH_MAX > 0);
 const _: () = assert!(HEADS_PER_BRANCH_MAX > 0);
+const _: () = assert!(USAGE_BUCKETS as u64 * USAGE_BUCKET_SECS == GRAPHQL_USAGE_WINDOW_SECS as u64);
+const _: () = assert!(USAGE_CALLERS_MAX > 0);
+const _: () = assert!(QUOTA_COUNTERS_MAX >= 2);
+const _: () = assert!(QUOTA_RESERVE_PERCENT > 0);
+const _: () = assert!(QUOTA_RESERVE_PERCENT < 50);
+const _: () = assert!(QUOTA_RESERVE_TRICKLE_PERMILLE > 0);
+const _: () = assert!(QUOTA_RESERVE_TRICKLE_PERMILLE <= 250);
+const _: () = assert!(QUOTA_SHARE_PERCENT_MAX > 0);
+const _: () = assert!(QUOTA_SHARE_PERCENT_MAX <= 50);
+const _: () = assert!(QUOTA_PROBE_IDLE_AFTER_SECS > 0);
+const _: () = assert!(BACKGROUND_STOP_HEALTH_PERMILLE < BACKGROUND_FULL_HEALTH_PERMILLE);
+const _: () = assert!(BACKGROUND_FULL_HEALTH_PERMILLE <= 1000);
+const _: () = assert!(PACED_REFILL_MILLI_PER_SEC_MIN > 0);
 
 const RATE_LIMIT_MARKERS: [&str; 10] = [
     "api rate limit already exceeded",
@@ -189,6 +219,64 @@ fn branch_pulls_query(aliases: &[String]) -> String {
             headRepositoryOwner {{ login }} \
         }}"
     )
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn unix_secs(&self) -> u64;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn unix_secs(&self) -> u64 {
+        unix_now_secs()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollTier {
+    Landing,
+    Background,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerUsage {
+    pub caller: String,
+    pub requests: u64,
+    pub points: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphQlUsageSnapshot {
+    pub window_secs: u32,
+    pub requests: u64,
+    pub points: u64,
+    pub callers: Vec<CallerUsage>,
+}
+
+impl GraphQlUsageSnapshot {
+    #[must_use]
+    pub fn to_api(&self) -> api::GraphQlUsage {
+        api::GraphQlUsage {
+            window_secs: self.window_secs,
+            requests: self.requests,
+            points: self.points,
+            callers: self
+                .callers
+                .iter()
+                .map(|entry| api::GraphQlCallerUsage {
+                    caller: entry.caller.clone(),
+                    requests: entry.requests,
+                    points: entry.points,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,7 +634,7 @@ impl TokenBucket {
         }
     }
 
-    fn refill(&mut self, now: Instant) {
+    fn refill_with_rate(&mut self, now: Instant, refill_per_sec_milli: u64) {
         if now <= self.last_refill {
             return;
         }
@@ -558,7 +646,7 @@ impl TokenBucket {
             return;
         }
         let added = elapsed_ms
-            .saturating_mul(self.refill_per_sec_milli)
+            .saturating_mul(refill_per_sec_milli.max(1))
             .div_euclid(1000);
         if added > 0 {
             self.tokens_milli = self
@@ -569,8 +657,29 @@ impl TokenBucket {
         }
     }
 
-    fn try_take(&mut self, cost: u32, now: Instant) -> Result<(), Duration> {
-        self.refill(now);
+    fn cap_tokens(&mut self, max_tokens_milli: u64, now: Instant) {
+        if self.tokens_milli > max_tokens_milli {
+            self.tokens_milli = max_tokens_milli;
+            if now > self.last_refill {
+                self.last_refill = now;
+            }
+        }
+        assert!(self.tokens_milli <= self.capacity_milli);
+    }
+
+    fn try_take_with_rate(
+        &mut self,
+        cost: u32,
+        now: Instant,
+        rate_cap_milli: Option<u64>,
+    ) -> Result<(), Duration> {
+        let effective_rate = rate_cap_milli
+            .map_or(self.refill_per_sec_milli, |cap| {
+                self.refill_per_sec_milli.min(cap.max(1))
+            })
+            .max(1);
+        assert!(effective_rate > 0);
+        self.refill_with_rate(now, effective_rate);
         let needed = u64::from(cost.max(1)) * 1000;
         let capped = needed.min(self.capacity_milli);
         if self.tokens_milli >= capped {
@@ -578,10 +687,421 @@ impl TokenBucket {
             return Ok(());
         }
         let deficit = capped - self.tokens_milli;
-        let wait_ms = deficit
-            .saturating_mul(1000)
-            .div_ceil(self.refill_per_sec_milli.max(1));
+        let wait_ms = deficit.saturating_mul(1000).div_ceil(effective_rate);
         Err(Duration::from_millis(wait_ms.max(1)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrackedCounter {
+    limit: u32,
+    observed_remaining: u32,
+    unreported_spent: u32,
+    reset_secs: u64,
+}
+
+impl TrackedCounter {
+    fn from_info(info: QuotaInfo) -> TrackedCounter {
+        assert!(info.limit > 0);
+        assert!(info.remaining <= info.limit);
+        TrackedCounter {
+            limit: info.limit,
+            observed_remaining: info.remaining,
+            unreported_spent: 0,
+            reset_secs: info.reset_secs,
+        }
+    }
+
+    fn effective_remaining(self) -> u32 {
+        self.observed_remaining
+            .saturating_sub(self.unreported_spent)
+    }
+
+    fn to_quota_info(self) -> QuotaInfo {
+        let remaining = self.effective_remaining();
+        assert!(remaining <= self.limit);
+        QuotaInfo {
+            limit: self.limit,
+            remaining,
+            reset_secs: self.reset_secs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct QuotaTracker {
+    counters: Vec<TrackedCounter>,
+    last: Option<QuotaInfo>,
+    last_observed_secs: Option<u64>,
+}
+
+impl QuotaTracker {
+    fn observe(&mut self, info: QuotaInfo, now_secs: u64) {
+        assert!(info.limit > 0);
+        assert!(info.remaining <= info.limit);
+        self.last = Some(info);
+        self.last_observed_secs = Some(now_secs);
+        self.counters.retain(|entry| entry.reset_secs > now_secs);
+        if info.reset_secs > now_secs {
+            if let Some(existing) = self
+                .counters
+                .iter_mut()
+                .find(|entry| entry.reset_secs == info.reset_secs)
+            {
+                existing.limit = info.limit;
+                existing.observed_remaining = existing.observed_remaining.min(info.limit);
+                if info.remaining <= existing.observed_remaining {
+                    existing.observed_remaining = info.remaining;
+                    existing.unreported_spent = 0;
+                } else {
+                    existing.unreported_spent =
+                        existing.unreported_spent.min(existing.observed_remaining);
+                }
+                assert!(existing.observed_remaining <= existing.limit);
+                assert!(existing.unreported_spent <= existing.observed_remaining);
+            } else if self.counters.len() < QUOTA_COUNTERS_MAX {
+                self.counters.push(TrackedCounter::from_info(info));
+            } else if let Some((evict_index, evict_entry)) =
+                self.counters.iter().enumerate().max_by_key(|(_, entry)| {
+                    (entry.effective_remaining(), Reverse(entry.reset_secs))
+                })
+                && (info.remaining, Reverse(info.reset_secs))
+                    < (
+                        evict_entry.effective_remaining(),
+                        Reverse(evict_entry.reset_secs),
+                    )
+            {
+                self.counters.swap_remove(evict_index);
+                self.counters.push(TrackedCounter::from_info(info));
+            }
+            assert!(self.active(now_secs).is_some());
+        }
+        assert!(self.counters.len() <= QUOTA_COUNTERS_MAX);
+    }
+
+    fn spend(&mut self, cost: u32, now_secs: u64) {
+        self.counters.retain(|entry| entry.reset_secs > now_secs);
+        for entry in &mut self.counters {
+            entry.unreported_spent = entry
+                .unreported_spent
+                .saturating_add(cost)
+                .min(entry.observed_remaining);
+            assert!(entry.unreported_spent <= entry.observed_remaining);
+            assert!(entry.observed_remaining <= entry.limit);
+        }
+        assert!(self.counters.len() <= QUOTA_COUNTERS_MAX);
+    }
+
+    fn active(&self, now_secs: u64) -> Option<QuotaInfo> {
+        self.counters
+            .iter()
+            .copied()
+            .filter(|entry| entry.reset_secs > now_secs)
+            .map(TrackedCounter::to_quota_info)
+            .min_by_key(|entry| (entry.remaining, Reverse(entry.reset_secs)))
+    }
+
+    fn snapshot(&self, now_secs: u64) -> Option<QuotaInfo> {
+        self.active(now_secs).or(self.last)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuotaPace {
+    Exhausted {
+        secs_left: u64,
+    },
+    ReserveOnly {
+        secs_left: u64,
+        allowed_milli_per_sec: u64,
+    },
+    Active {
+        secs_left: u64,
+        health_permille: u64,
+        allowed_milli_per_sec: u64,
+    },
+}
+
+impl QuotaPace {
+    fn allowed_milli_per_sec(self) -> u64 {
+        match self {
+            QuotaPace::Exhausted { .. } => 0,
+            QuotaPace::ReserveOnly {
+                allowed_milli_per_sec,
+                ..
+            }
+            | QuotaPace::Active {
+                allowed_milli_per_sec,
+                ..
+            } => allowed_milli_per_sec,
+        }
+    }
+}
+
+fn compute_quota_pace(quota: QuotaInfo, now_secs: u64) -> Option<QuotaPace> {
+    if quota.reset_secs <= now_secs {
+        return None;
+    }
+    let secs_left = (quota.reset_secs - now_secs).clamp(1, QUOTA_WINDOW_SECS);
+    assert!(secs_left >= 1);
+    assert!(secs_left <= QUOTA_WINDOW_SECS);
+    let limit = u64::from(quota.limit);
+    assert!(limit > 0);
+    let remaining = u64::from(quota.remaining);
+    assert!(remaining <= limit);
+    if remaining == 0 {
+        return Some(QuotaPace::Exhausted { secs_left });
+    }
+    let reserve = (limit.saturating_mul(QUOTA_RESERVE_PERCENT) / 100)
+        .max(1)
+        .min(limit / 2);
+    let reserve_trickle_milli = remaining
+        .min(reserve)
+        .saturating_mul(QUOTA_RESERVE_TRICKLE_PERMILLE)
+        / secs_left;
+    if remaining <= reserve {
+        return Some(QuotaPace::ReserveOnly {
+            secs_left,
+            allowed_milli_per_sec: reserve_trickle_milli,
+        });
+    }
+    let spendable = remaining - reserve;
+    let sustainable_milli = spendable.saturating_mul(1000) / secs_left;
+    let nominal_milli = limit
+        .saturating_mul(1000)
+        .div_ceil(QUOTA_WINDOW_SECS)
+        .max(1);
+    let health_permille = sustainable_milli
+        .saturating_mul(1000)
+        .div_euclid(nominal_milli)
+        .min(1000);
+    assert!(health_permille <= 1000);
+    let share_permille = QUOTA_SHARE_PERCENT_MAX
+        .saturating_mul(10)
+        .saturating_mul(health_permille)
+        / 1000;
+    let budgeted_milli = sustainable_milli.saturating_mul(share_permille) / 1000;
+    let allowed_milli_per_sec = budgeted_milli.max(reserve_trickle_milli);
+    Some(QuotaPace::Active {
+        secs_left,
+        health_permille,
+        allowed_milli_per_sec,
+    })
+}
+
+fn paced_interval_for_quota(
+    quota: QuotaInfo,
+    now_secs: u64,
+    tier: PollTier,
+    base: Duration,
+    active_pollers: usize,
+) -> Duration {
+    let Some(pace) = compute_quota_pace(quota, now_secs) else {
+        return base;
+    };
+    let active = u64::try_from(active_pollers.max(1)).unwrap_or(u64::MAX);
+    let (secs_left, paced) = match (tier, pace) {
+        (_, QuotaPace::Exhausted { secs_left })
+        | (PollTier::Background, QuotaPace::ReserveOnly { secs_left, .. }) => {
+            let max_wait = Duration::from_secs(secs_left).max(base);
+            (secs_left, max_wait)
+        }
+        (
+            PollTier::Landing,
+            QuotaPace::ReserveOnly {
+                secs_left,
+                allowed_milli_per_sec,
+            }
+            | QuotaPace::Active {
+                secs_left,
+                allowed_milli_per_sec,
+                ..
+            },
+        ) => {
+            let max_wait = Duration::from_secs(secs_left).max(base);
+            let paced = if allowed_milli_per_sec == 0 {
+                max_wait
+            } else {
+                let paced_secs = active.saturating_mul(1000).div_ceil(allowed_milli_per_sec);
+                Duration::from_secs(paced_secs).clamp(base, max_wait)
+            };
+            (secs_left, paced)
+        }
+        (
+            PollTier::Background,
+            QuotaPace::Active {
+                secs_left,
+                health_permille,
+                allowed_milli_per_sec,
+            },
+        ) => {
+            let max_wait = Duration::from_secs(secs_left).max(base);
+            if health_permille < BACKGROUND_STOP_HEALTH_PERMILLE {
+                (secs_left, max_wait)
+            } else {
+                let (scaled_base_secs, background_allowed_milli) =
+                    if health_permille >= BACKGROUND_FULL_HEALTH_PERMILLE {
+                        (base.as_secs(), allowed_milli_per_sec / 2)
+                    } else {
+                        let ratio_permille = BACKGROUND_FULL_HEALTH_PERMILLE
+                            .saturating_mul(1000)
+                            .div_ceil(health_permille.max(1));
+                        let factor_permille =
+                            ratio_permille.saturating_mul(ratio_permille).div_ceil(1000);
+                        let scaled = base
+                            .as_secs()
+                            .max(1)
+                            .saturating_mul(factor_permille)
+                            .div_ceil(1000);
+                        let head = health_permille - BACKGROUND_STOP_HEALTH_PERMILLE;
+                        let allowed = allowed_milli_per_sec.saturating_mul(head) / 1000;
+                        (scaled, allowed)
+                    };
+                let paced = if background_allowed_milli == 0 {
+                    max_wait
+                } else {
+                    let rate_secs = active
+                        .saturating_mul(1000)
+                        .div_ceil(background_allowed_milli);
+                    Duration::from_secs(scaled_base_secs.max(rate_secs)).clamp(base, max_wait)
+                };
+                (secs_left, paced)
+            }
+        }
+    };
+    let max_wait = Duration::from_secs(secs_left).max(base);
+    assert!(paced >= base);
+    assert!(paced <= max_wait);
+    paced
+}
+
+#[derive(Clone, Copy, Default)]
+struct UsageCounts {
+    requests: u64,
+    points: u64,
+}
+
+impl UsageCounts {
+    fn add(&mut self, requests: u64, points: u64) {
+        self.requests = self.requests.saturating_add(requests);
+        self.points = self.points.saturating_add(points);
+    }
+}
+
+struct UsageBucket {
+    minute: u64,
+    callers: HashMap<String, UsageCounts>,
+}
+
+impl UsageBucket {
+    fn new(minute: u64) -> UsageBucket {
+        UsageBucket {
+            minute,
+            callers: HashMap::new(),
+        }
+    }
+}
+
+struct GraphQlUsageTracker {
+    buckets: [Option<UsageBucket>; USAGE_BUCKETS],
+}
+
+impl Default for GraphQlUsageTracker {
+    fn default() -> GraphQlUsageTracker {
+        GraphQlUsageTracker {
+            buckets: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl GraphQlUsageTracker {
+    fn record(&mut self, caller: &str, requests: u64, points: u64, now_secs: u64) {
+        assert_ne!(caller, "");
+        let minute = now_secs / USAGE_BUCKET_SECS;
+        let slot =
+            usize::try_from(minute % USAGE_BUCKETS as u64).expect("usage bucket slot fits usize");
+        assert!(slot < USAGE_BUCKETS);
+        let bucket = match &mut self.buckets[slot] {
+            Some(existing) if existing.minute == minute => existing,
+            empty_or_stale => empty_or_stale.insert(UsageBucket::new(minute)),
+        };
+        let key = if bucket.callers.contains_key(caller) || bucket.callers.len() < USAGE_CALLERS_MAX
+        {
+            caller
+        } else {
+            USAGE_CALLER_OVERFLOW
+        };
+        if let Some(counts) = bucket.callers.get_mut(key) {
+            counts.add(requests, points);
+        } else {
+            bucket
+                .callers
+                .insert(key.to_owned(), UsageCounts { requests, points });
+        }
+        assert!(bucket.callers.len() <= USAGE_CALLERS_MAX + 1);
+    }
+
+    fn snapshot(&self, now_secs: u64) -> GraphQlUsageSnapshot {
+        let current_minute = now_secs / USAGE_BUCKET_SECS;
+        let mut by_caller: HashMap<&str, UsageCounts> = HashMap::new();
+        let mut total_requests: u64 = 0;
+        let mut total_points: u64 = 0;
+        for bucket in self.buckets.iter().flatten() {
+            if bucket.minute > current_minute
+                || current_minute - bucket.minute >= USAGE_BUCKETS as u64
+            {
+                continue;
+            }
+            for (caller, counts) in &bucket.callers {
+                total_requests = total_requests.saturating_add(counts.requests);
+                total_points = total_points.saturating_add(counts.points);
+                let key = if by_caller.contains_key(caller.as_str())
+                    || by_caller.len() < USAGE_CALLERS_MAX
+                {
+                    caller.as_str()
+                } else {
+                    USAGE_CALLER_OVERFLOW
+                };
+                by_caller
+                    .entry(key)
+                    .or_default()
+                    .add(counts.requests, counts.points);
+            }
+        }
+        assert!(by_caller.len() <= USAGE_CALLERS_MAX + 1);
+        let mut callers: Vec<CallerUsage> = by_caller
+            .into_iter()
+            .map(|(caller, counts)| CallerUsage {
+                caller: caller.to_owned(),
+                requests: counts.requests,
+                points: counts.points,
+            })
+            .collect();
+        callers.sort_by(|a, b| {
+            b.points
+                .cmp(&a.points)
+                .then_with(|| b.requests.cmp(&a.requests))
+                .then_with(|| a.caller.cmp(&b.caller))
+        });
+        assert!(callers.len() <= USAGE_CALLERS_MAX + 1);
+        assert_eq!(
+            callers
+                .iter()
+                .fold(0_u64, |acc, entry| acc.saturating_add(entry.requests)),
+            total_requests
+        );
+        assert_eq!(
+            callers
+                .iter()
+                .fold(0_u64, |acc, entry| acc.saturating_add(entry.points)),
+            total_points
+        );
+        GraphQlUsageSnapshot {
+            window_secs: GRAPHQL_USAGE_WINDOW_SECS,
+            requests: total_requests,
+            points: total_points,
+            callers,
+        }
     }
 }
 
@@ -603,8 +1123,11 @@ struct BudgetState {
     graphql_bucket: TokenBucket,
     rest_backoff: BackoffState,
     graphql_backoff: BackoffState,
-    rest_quota: Option<QuotaInfo>,
-    graphql_quota: Option<QuotaInfo>,
+    rest_quota: QuotaTracker,
+    graphql_quota: QuotaTracker,
+    graphql_usage: GraphQlUsageTracker,
+    first_graphql_request_secs: Option<u64>,
+    last_graphql_request_secs: Option<u64>,
     rate_limit_hits: u64,
     requests_total: u64,
     cache_hits: u64,
@@ -624,8 +1147,11 @@ impl BudgetState {
             ),
             rest_backoff: BackoffState::default(),
             graphql_backoff: BackoffState::default(),
-            rest_quota: None,
-            graphql_quota: None,
+            rest_quota: QuotaTracker::default(),
+            graphql_quota: QuotaTracker::default(),
+            graphql_usage: GraphQlUsageTracker::default(),
+            first_graphql_request_secs: None,
+            last_graphql_request_secs: None,
             rate_limit_hits: 0,
             requests_total: 0,
             cache_hits: 0,
@@ -655,31 +1181,71 @@ impl BudgetState {
         }
     }
 
-    fn apply_headers(&mut self, default_resource: Resource, headers: &ResponseHeaders) {
+    fn graphql_rate_cap_milli(&self, now_secs: u64) -> Option<u64> {
+        let quota = self.graphql_quota.active(now_secs)?;
+        let pace = compute_quota_pace(quota, now_secs)?;
+        Some(
+            pace.allowed_milli_per_sec()
+                .max(PACED_REFILL_MILLI_PER_SEC_MIN),
+        )
+    }
+
+    fn sync_graphql_bucket_cap(&mut self, now: Instant, now_secs: u64) {
+        if let Some(quota) = self.graphql_quota.active(now_secs) {
+            let remaining_milli = u64::from(quota.remaining).saturating_mul(1000);
+            self.graphql_bucket.cap_tokens(remaining_milli, now);
+        }
+    }
+
+    fn observe_graphql_quota(&mut self, info: QuotaInfo, now: Instant, now_secs: u64) {
+        self.graphql_quota.observe(info, now_secs);
+        self.sync_graphql_bucket_cap(now, now_secs);
+    }
+
+    fn apply_headers(
+        &mut self,
+        default_resource: Resource,
+        headers: &ResponseHeaders,
+        now: Instant,
+        now_secs: u64,
+    ) -> bool {
         let (Some(limit), Some(remaining), Some(reset_secs)) = (
             headers.ratelimit_limit,
             headers.ratelimit_remaining,
             headers.ratelimit_reset_secs,
         ) else {
-            return;
+            return false;
         };
         let Some(info) = QuotaInfo::try_new(limit, remaining, reset_secs) else {
-            return;
+            return false;
         };
-        match headers
+        let observed_resource = match headers
             .ratelimit_resource
             .as_deref()
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("graphql") => self.graphql_quota = Some(info),
-            Some("core") => self.rest_quota = Some(info),
-            Some(_) => {}
+            Some("graphql") => {
+                self.observe_graphql_quota(info, now, now_secs);
+                Some(Resource::GraphQl)
+            }
+            Some("core") => {
+                self.rest_quota.observe(info, now_secs);
+                Some(Resource::Rest)
+            }
+            Some(_) => None,
             None => match default_resource {
-                Resource::Rest => self.rest_quota = Some(info),
-                Resource::GraphQl => self.graphql_quota = Some(info),
+                Resource::Rest => {
+                    self.rest_quota.observe(info, now_secs);
+                    Some(Resource::Rest)
+                }
+                Resource::GraphQl => {
+                    self.observe_graphql_quota(info, now, now_secs);
+                    Some(Resource::GraphQl)
+                }
             },
-        }
+        };
+        observed_resource == Some(default_resource)
     }
     fn record_batch_unsupported(&mut self, host_lower: String) {
         if self.batch_unsupported_hosts.contains(&host_lower) {
@@ -1048,6 +1614,7 @@ impl FinishedPulls {
 pub struct GitHubClient {
     config: BudgetConfig,
     transport: Arc<dyn Transport>,
+    clock: Arc<dyn Clock>,
     budget: Mutex<BudgetState>,
     ready: Arc<Condvar>,
     etags: Mutex<EtagCache>,
@@ -1068,17 +1635,27 @@ pub fn shared() -> &'static GitHubClient {
 impl GitHubClient {
     #[must_use]
     pub fn new(config: BudgetConfig, transport: Arc<dyn Transport>) -> GitHubClient {
+        GitHubClient::with_clock(config, transport, Arc::new(SystemClock))
+    }
+
+    #[must_use]
+    pub fn with_clock(
+        config: BudgetConfig,
+        transport: Arc<dyn Transport>,
+        clock: Arc<dyn Clock>,
+    ) -> GitHubClient {
         assert!(config.concurrent_max > 0);
         assert!(config.rest_capacity > 0);
         assert!(config.rest_refill_per_min > 0);
         assert!(config.graphql_capacity > 0);
         assert!(config.graphql_refill_per_min > 0);
         assert!(config.backoff_initial <= config.backoff_max);
-        let now = Instant::now();
+        let now = clock.now();
         GitHubClient {
             budget: Mutex::new(BudgetState::new(&config, now)),
             config,
             transport,
+            clock,
             ready: Arc::new(Condvar::new()),
             etags: Mutex::new(EtagCache::default()),
             pulls: Mutex::new(PrCache::default()),
@@ -1095,7 +1672,8 @@ impl GitHubClient {
 
     #[must_use]
     pub fn snapshot(&self) -> BudgetSnapshot {
-        let now = Instant::now();
+        let now = self.clock.now();
+        let now_secs = self.clock.unix_secs();
         let state = locked(&self.budget);
         let rest_until = state
             .rest_backoff
@@ -1112,8 +1690,8 @@ impl GitHubClient {
             (a, b) => a.or(b),
         };
         BudgetSnapshot {
-            rest: state.rest_quota,
-            graphql: state.graphql_quota,
+            rest: state.rest_quota.snapshot(now_secs),
+            graphql: state.graphql_quota.snapshot(now_secs),
             in_flight: u32::try_from(state.in_flight).unwrap_or(u32::MAX),
             concurrent_max: u32::try_from(self.config.concurrent_max).unwrap_or(u32::MAX),
             backoff_until_secs,
@@ -1122,6 +1700,101 @@ impl GitHubClient {
             cache_hits: state.cache_hits,
             etag_304s: state.etag_304s,
         }
+    }
+
+    #[must_use]
+    pub fn graphql_usage(&self) -> GraphQlUsageSnapshot {
+        let now_secs = self.clock.unix_secs();
+        locked(&self.budget).graphql_usage.snapshot(now_secs)
+    }
+
+    pub fn observe_graphql_quota(&self, quota: QuotaInfo) {
+        let now = self.clock.now();
+        let now_secs = self.clock.unix_secs();
+        locked(&self.budget).observe_graphql_quota(quota, now, now_secs);
+    }
+
+    pub fn observe_quotas(&self, quotas: super::quota::Quotas) {
+        let now = self.clock.now();
+        let now_secs = self.clock.unix_secs();
+        let mut state = locked(&self.budget);
+        if let Some(rest) = QuotaInfo::try_new(
+            u32::try_from(quotas.core.limit).unwrap_or(u32::MAX),
+            u32::try_from(quotas.core.remaining).unwrap_or(u32::MAX),
+            quotas.core.reset,
+        ) {
+            state.rest_quota.observe(rest, now_secs);
+        }
+        if let Some(graphql) = QuotaInfo::try_new(
+            u32::try_from(quotas.graphql.limit).unwrap_or(u32::MAX),
+            u32::try_from(quotas.graphql.remaining).unwrap_or(u32::MAX),
+            quotas.graphql.reset,
+        ) {
+            state.observe_graphql_quota(graphql, now, now_secs);
+        }
+    }
+
+    #[must_use]
+    pub fn graphql_quota_probe_wait(&self, interval: Duration) -> Option<Duration> {
+        assert!(!interval.is_zero());
+        let now = self.clock.now();
+        let now_secs = self.clock.unix_secs();
+        let state = locked(&self.budget);
+        if state
+            .graphql_backoff
+            .active
+            .is_some_and(|active| active.until > now)
+        {
+            return None;
+        }
+        let first = state.first_graphql_request_secs?;
+        let last = state.last_graphql_request_secs?;
+        if now_secs.saturating_sub(last) > QUOTA_PROBE_IDLE_AFTER_SECS {
+            return None;
+        }
+        let interval_secs = interval.as_secs().max(1);
+        let first_due = first.saturating_add(interval_secs);
+        let stale_due = state
+            .graphql_quota
+            .last_observed_secs
+            .map_or(first_due, |observed| observed.saturating_add(interval_secs));
+        let due_secs = first_due.max(stale_due);
+        Some(Duration::from_secs(due_secs.saturating_sub(now_secs)))
+    }
+
+    #[must_use]
+    pub fn should_probe_graphql_quota(&self, max_age: Duration) -> bool {
+        self.graphql_quota_probe_wait(max_age) == Some(Duration::ZERO)
+    }
+
+    pub fn add_graphql_points(&self, caller: &str, extra_points: u32) {
+        if extra_points == 0 {
+            return;
+        }
+        let now_secs = self.clock.unix_secs();
+        locked(&self.budget)
+            .graphql_usage
+            .record(caller, 0, u64::from(extra_points), now_secs);
+    }
+
+    #[must_use]
+    pub fn poll_interval(&self, tier: PollTier, base: Duration, active_pollers: usize) -> Duration {
+        let now_secs = self.clock.unix_secs();
+        let quota = locked(&self.budget).graphql_quota.active(now_secs);
+        match quota {
+            Some(quota) => paced_interval_for_quota(quota, now_secs, tier, base, active_pollers),
+            None => base,
+        }
+    }
+
+    fn record_graphql_call(&self, caller: &str, points: u32) {
+        let now_secs = self.clock.unix_secs();
+        let mut state = locked(&self.budget);
+        state.first_graphql_request_secs.get_or_insert(now_secs);
+        state.last_graphql_request_secs = Some(now_secs);
+        state
+            .graphql_usage
+            .record(caller, 1, u64::from(points), now_secs);
     }
 
     pub fn set_stream_listening(&self, url: &str, listening: bool) {
@@ -1154,7 +1827,7 @@ impl GitHubClient {
 
     #[must_use]
     pub fn backoff_remaining(&self, resource: Resource) -> Option<Duration> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let state = locked(&self.budget);
         let active = state.backoff(resource).active?;
         (active.until > now).then(|| active.until.duration_since(now))
@@ -1200,14 +1873,15 @@ impl GitHubClient {
             let ready = Arc::clone(&self.ready);
             wanted.on_give_up(move || ready.notify_all())
         });
-        let start = Instant::now();
+        let start = self.clock.now();
         let deadline = start + max_wait;
         let mut state = locked(&self.budget);
         loop {
             if wanted.is_some_and(|w| !w.still()) {
                 return Ok(None);
             }
-            let now = Instant::now();
+            let now = self.clock.now();
+            let now_secs = self.clock.unix_secs();
             if let Some(active) = state.backoff(resource).active
                 && active.until > now
             {
@@ -1230,7 +1904,7 @@ impl GitHubClient {
                     return Err(RateLimitHit {
                         resource,
                         retry_after: Duration::from_secs(2),
-                        reset_secs: Some(unix_now_secs().saturating_add(2)),
+                        reset_secs: Some(now_secs.saturating_add(2)),
                         caller: caller.to_owned(),
                         why: format!(
                             "GitHub concurrency limit ({}) saturated",
@@ -1244,7 +1918,14 @@ impl GitHubClient {
                 state = self.wait_ready(state, wait, wanted);
                 continue;
             }
-            match state.bucket_mut(resource).try_take(cost, now) {
+            let rate_cap = match resource {
+                Resource::GraphQl => state.graphql_rate_cap_milli(now_secs),
+                Resource::Rest => None,
+            };
+            match state
+                .bucket_mut(resource)
+                .try_take_with_rate(cost, now, rate_cap)
+            {
                 Ok(()) => {
                     state.in_flight += 1;
                     state.requests_total = state.requests_total.saturating_add(1);
@@ -1256,9 +1937,7 @@ impl GitHubClient {
                         return Err(RateLimitHit {
                             resource,
                             retry_after: wait_needed.max(Duration::from_secs(1)),
-                            reset_secs: Some(
-                                unix_now_secs().saturating_add(wait_needed.as_secs().max(1)),
-                            ),
+                            reset_secs: Some(now_secs.saturating_add(wait_needed.as_secs().max(1))),
                             caller: caller.to_owned(),
                             why: format!("local {resource} token bucket empty"),
                         });
@@ -1270,16 +1949,20 @@ impl GitHubClient {
     }
 
     pub fn record_success(&self, resource: Resource, headers: &ResponseHeaders) {
+        let _ = self.record_success_observing(resource, headers);
+    }
+
+    fn record_success_observing(&self, resource: Resource, headers: &ResponseHeaders) -> bool {
+        let now = self.clock.now();
+        let now_secs = self.clock.unix_secs();
         let mut state = locked(&self.budget);
-        state.apply_headers(resource, headers);
+        let observed = state.apply_headers(resource, headers, now, now_secs);
         let backoff = state.backoff_mut(resource);
         backoff.streak = 0;
-        if backoff
-            .active
-            .is_some_and(|active| active.until <= Instant::now())
-        {
+        if backoff.active.is_some_and(|active| active.until <= now) {
             backoff.active = None;
         }
+        observed
     }
 
     pub fn record_rate_limit(
@@ -1289,10 +1972,10 @@ impl GitHubClient {
         headers: &ResponseHeaders,
         why: String,
     ) -> RateLimitHit {
-        let now = Instant::now();
-        let now_secs = unix_now_secs();
+        let now = self.clock.now();
+        let now_secs = self.clock.unix_secs();
         let mut state = locked(&self.budget);
-        state.apply_headers(resource, headers);
+        let _ = state.apply_headers(resource, headers, now, now_secs);
         state.rate_limit_hits = state.rate_limit_hits.saturating_add(1);
         let backoff = state.backoff_mut(resource);
         let streak = backoff.streak;
@@ -1454,6 +2137,7 @@ impl GitHubClient {
             .map_err(GitHubError::Failed)?;
 
         if let Some(why) = detect_rate_limit(Resource::GraphQl, &response) {
+            self.record_graphql_call(caller, 1);
             return Err(GitHubError::RateLimited(self.record_rate_limit(
                 Resource::GraphQl,
                 caller,
@@ -1462,6 +2146,7 @@ impl GitHubClient {
             )));
         }
         if !response.success && response.status != Some(200) {
+            self.record_graphql_call(caller, 1);
             return Err(GitHubError::Failed(format!(
                 "gh api --hostname {} graphql: {}",
                 repo.host(),
@@ -1511,12 +2196,24 @@ impl GitHubClient {
             return Ok(BatchOutcome::Unsupported);
         };
         let repo_key = repo_name_key(repo);
-        let parsed = parse_batch_open_pulls(&response).map_err(GitHubError::Failed)?;
-        self.record_success(Resource::GraphQl, &response.headers);
+        let parsed = match parse_batch_open_pulls(&response) {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                self.record_graphql_call(caller, 1);
+                return Err(GitHubError::Failed(why));
+            }
+        };
+        let points = parsed.cost.unwrap_or(5);
+        self.record_graphql_call(caller, points);
+        let observed_from_headers =
+            self.record_success_observing(Resource::GraphQl, &response.headers);
         if let Some(quota) = parsed.quota {
-            locked(&self.budget).graphql_quota = Some(quota);
+            self.observe_graphql_quota(quota);
+        } else if !observed_from_headers {
+            let now_secs = self.clock.unix_secs();
+            locked(&self.budget).graphql_quota.spend(points, now_secs);
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         {
             let mut cache = locked(&self.pulls);
             cache.evict_open_and_missing_for_repo(&repo_key);
@@ -1561,10 +2258,22 @@ impl GitHubClient {
         let Some(response) = self.supported_batch(repo, batch, caller, limit)? else {
             return Ok(BranchPullsOutcome::Unsupported);
         };
-        let mut parsed = parse_branch_pulls(&response).map_err(GitHubError::Failed)?;
-        self.record_success(Resource::GraphQl, &response.headers);
+        let mut parsed = match parse_branch_pulls(&response) {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                self.record_graphql_call(caller, 1);
+                return Err(GitHubError::Failed(why));
+            }
+        };
+        let points = parsed.cost.unwrap_or(1);
+        self.record_graphql_call(caller, points);
+        let observed_from_headers =
+            self.record_success_observing(Resource::GraphQl, &response.headers);
         if let Some(quota) = parsed.quota {
-            locked(&self.budget).graphql_quota = Some(quota);
+            self.observe_graphql_quota(quota);
+        } else if !observed_from_headers {
+            let now_secs = self.clock.unix_secs();
+            locked(&self.budget).graphql_quota.spend(points, now_secs);
         }
         named
             .map(|(alias, branch)| {
@@ -1579,7 +2288,7 @@ impl GitHubClient {
 
     pub fn batch_is_fresh(&self, repo: &RepositoryName, max_age: Duration) -> bool {
         let repo_key = repo_name_key(repo);
-        locked(&self.pulls).batch_is_fresh(&repo_key, Instant::now(), max_age)
+        locked(&self.pulls).batch_is_fresh(&repo_key, self.clock.now(), max_age)
     }
 
     #[must_use]
@@ -1590,7 +2299,8 @@ impl GitHubClient {
         max_age: Duration,
     ) -> Option<CachedPull> {
         let repo_key = repo_name_key(repo);
-        let found = locked(&self.pulls).get_branch(&repo_key, branch_key, Instant::now(), max_age);
+        let found =
+            locked(&self.pulls).get_branch(&repo_key, branch_key, self.clock.now(), max_age);
         if found.is_some() {
             let mut state = locked(&self.budget);
             state.cache_hits = state.cache_hits.saturating_add(1);
@@ -1604,7 +2314,7 @@ impl GitHubClient {
         page: &PullPage,
         max_age: Duration,
     ) -> Option<CachedPagePull> {
-        let found = locked(&self.pulls).get_page(page, Instant::now(), max_age);
+        let found = locked(&self.pulls).get_page(page, self.clock.now(), max_age);
         if found.is_some() {
             let mut state = locked(&self.budget);
             state.cache_hits = state.cache_hits.saturating_add(1);
@@ -1624,7 +2334,7 @@ impl GitHubClient {
             branch_key.to_owned(),
             pulled,
             true,
-            Instant::now(),
+            self.clock.now(),
         );
     }
 
@@ -1633,7 +2343,7 @@ impl GitHubClient {
             &pulled.pull_request.page,
             PullStanding::of_open(pulled.pull_request.is_open()),
         );
-        locked(&self.pulls).insert_pulled(pulled, true, Instant::now());
+        locked(&self.pulls).insert_pulled(pulled, true, self.clock.now());
     }
 
     pub(super) fn cache_unfinished_suites(
@@ -1749,9 +2459,16 @@ impl GitHubClient {
         asked: &str,
         ran: Ran,
     ) -> Result<Vec<u8>, GitHubError> {
+        if resource == Resource::GraphQl {
+            self.record_graphql_call(caller, 1);
+        }
         match ran {
             Ran::Ended { status, stdout, .. } if status.success() => {
                 self.record_success(resource, &ResponseHeaders::default());
+                if resource == Resource::GraphQl {
+                    let now_secs = self.clock.unix_secs();
+                    locked(&self.budget).graphql_quota.spend(1, now_secs);
+                }
                 Ok(stdout)
             }
             Ran::Ended {
@@ -2041,10 +2758,12 @@ struct BatchRateLimit {
     limit: u32,
     remaining: u32,
     reset_at: String,
+    #[serde(default)]
+    cost: Option<u32>,
 }
 
 impl BatchRateLimit {
-    fn quota(self) -> Option<QuotaInfo> {
+    fn quota(&self) -> Option<QuotaInfo> {
         let reset = parse_rfc3339_utc(&self.reset_at)?;
         let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
         QuotaInfo::try_new(self.limit, self.remaining, reset_secs)
@@ -2167,6 +2886,7 @@ struct ParsedBatch {
     pulls: Vec<CachedPagePull>,
     has_more: bool,
     quota: Option<QuotaInfo>,
+    cost: Option<u32>,
 }
 
 fn suite_error_pull(path: &serde_json::Value) -> Option<usize> {
@@ -2217,7 +2937,11 @@ fn parse_batch_open_pulls(response: &RawResponse) -> Result<ParsedBatch, String>
             |err| err.message,
         ));
     };
-    let quota = data.rate_limit.and_then(BatchRateLimit::quota);
+    let cost = data
+        .rate_limit
+        .as_ref()
+        .and_then(|rate_limit| rate_limit.cost);
+    let quota = data.rate_limit.as_ref().and_then(BatchRateLimit::quota);
     let Some(mut conn) = data.repository.and_then(|repo| repo.pull_requests) else {
         return Err(envelope.errors.into_iter().next().map_or_else(
             || "batch GraphQL response omitted repository pullRequests".to_owned(),
@@ -2260,6 +2984,7 @@ fn parse_batch_open_pulls(response: &RawResponse) -> Result<ParsedBatch, String>
         has_more: conn.page_info.has_next_page || pulls.len() < returned,
         pulls,
         quota,
+        cost,
     })
 }
 
@@ -2489,6 +3214,7 @@ impl SaidOfBranch {
 struct ParsedBranchPulls {
     branches: HashMap<String, Option<SaidOfBranch>>,
     quota: Option<QuotaInfo>,
+    cost: Option<u32>,
 }
 
 fn parse_branch_pulls(response: &RawResponse) -> Result<ParsedBranchPulls, String> {
@@ -2510,7 +3236,11 @@ fn parse_branch_pulls(response: &RawResponse) -> Result<ParsedBranchPulls, Strin
         return Err("branch pulls GraphQL response omitted data".to_owned());
     };
     Ok(ParsedBranchPulls {
-        quota: data.rate_limit.and_then(BatchRateLimit::quota),
+        cost: data
+            .rate_limit
+            .as_ref()
+            .and_then(|rate_limit| rate_limit.cost),
+        quota: data.rate_limit.as_ref().and_then(BatchRateLimit::quota),
         branches: data.branches,
     })
 }
@@ -4050,5 +4780,547 @@ mod tests {
         .unwrap();
         assert!(!client.is_pull_finished(&evicted));
         assert!(client.is_pull_finished(&kept));
+    }
+
+    struct FakeClock {
+        origin: std::time::Instant,
+        unix_origin: u64,
+        elapsed_secs: Mutex<u64>,
+    }
+
+    impl FakeClock {
+        fn new(unix_origin: u64) -> Arc<FakeClock> {
+            Arc::new(FakeClock {
+                origin: std::time::Instant::now(),
+                unix_origin,
+                elapsed_secs: Mutex::new(0),
+            })
+        }
+
+        fn advance(&self, secs: u64) {
+            let mut offset = self.elapsed_secs.lock().unwrap();
+            *offset = offset.saturating_add(secs);
+        }
+    }
+
+    impl super::Clock for FakeClock {
+        fn now(&self) -> std::time::Instant {
+            let secs = *self.elapsed_secs.lock().unwrap();
+            self.origin + Duration::from_secs(secs)
+        }
+
+        fn unix_secs(&self) -> u64 {
+            let secs = *self.elapsed_secs.lock().unwrap();
+            self.unix_origin.saturating_add(secs)
+        }
+    }
+
+    #[test]
+    fn two_counters_keep_separate_reset_times_and_use_the_lower_remaining() {
+        let start = 1_800_000_000_u64;
+        let clock = FakeClock::new(start);
+        let client = GitHubClient::with_clock(
+            BudgetConfig::default(),
+            ScriptedTransport::new(Vec::new()),
+            clock.clone(),
+        );
+
+        let reset_a = start + 3500;
+        let reset_b = start + 3545;
+        let low = super::QuotaInfo::try_new(5000, 400, reset_a).unwrap();
+        let high = super::QuotaInfo::try_new(5000, 4800, reset_b).unwrap();
+
+        client.observe_graphql_quota(low);
+        assert_eq!(client.snapshot().graphql, Some(low));
+
+        clock.advance(1);
+        client.observe_graphql_quota(high);
+        assert_eq!(
+            client.snapshot().graphql,
+            Some(low),
+            "a higher counter with a different reset time must not mask the lower counter"
+        );
+
+        let landing_low =
+            client.poll_interval(super::PollTier::Landing, Duration::from_secs(10), 14);
+        assert!(
+            landing_low > Duration::from_secs(60),
+            "pacing must follow the 400-remaining counter, got {landing_low:?}"
+        );
+
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 420, reset_a).unwrap());
+        assert_eq!(
+            client.snapshot().graphql.unwrap().remaining,
+            400,
+            "stale out-of-order answers from the same counter never raise remaining"
+        );
+
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 4799, reset_b).unwrap());
+        assert_eq!(client.snapshot().graphql.unwrap().remaining, 400);
+
+        clock.advance(3505);
+        let after_a_reset = client.snapshot().graphql.unwrap();
+        assert_eq!(after_a_reset.reset_secs, reset_b);
+        assert_eq!(after_a_reset.remaining, 4799);
+    }
+
+    #[test]
+    fn plenty_of_points_keeps_landing_fast_and_background_slows_down_first() {
+        let start = 1_800_000_000_u64;
+        let clock = FakeClock::new(start);
+        let client = GitHubClient::with_clock(
+            BudgetConfig::default(),
+            ScriptedTransport::new(Vec::new()),
+            clock,
+        );
+
+        let base_landing = Duration::from_secs(10);
+        let base_background = Duration::from_mins(2);
+
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 4800, start + 3500).unwrap());
+        assert_eq!(
+            client.poll_interval(super::PollTier::Landing, base_landing, 1),
+            base_landing
+        );
+        assert_eq!(
+            client.poll_interval(super::PollTier::Landing, base_landing, 5),
+            base_landing
+        );
+        assert_eq!(
+            client.poll_interval(super::PollTier::Background, base_background, 1),
+            base_background
+        );
+
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 1800, start + 1800).unwrap());
+        assert_eq!(
+            client.poll_interval(super::PollTier::Landing, base_landing, 1),
+            base_landing
+        );
+        assert!(
+            client.poll_interval(super::PollTier::Background, base_background, 1) > base_background,
+            "background worktrees slow down before a landing flow"
+        );
+
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 1000, start + 1800).unwrap());
+        let landing_tight = client.poll_interval(super::PollTier::Landing, base_landing, 1);
+        let bg_tight = client.poll_interval(super::PollTier::Background, base_background, 1);
+        assert!(landing_tight < Duration::from_mins(1));
+        assert_eq!(bg_tight, Duration::from_mins(30));
+    }
+
+    #[test]
+    fn graphql_usage_counts_requests_and_points_by_caller_over_the_last_hour() {
+        let start = 1_800_000_000_u64;
+        let clock = FakeClock::new(start);
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": {
+                    "limit": 5000,
+                    "remaining": 4996,
+                    "resetAt": "2030-01-01T00:00:00Z",
+                    "cost": 4
+                },
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": []
+                    }
+                }
+            }
+        })
+        .to_string();
+        let transport = ScriptedTransport::new(vec![
+            Box::new({
+                let payload = payload.clone();
+                move |_| Ok(ok_response(&payload, ResponseHeaders::default()))
+            }),
+            Box::new(move |_| Ok(ok_response(&payload, ResponseHeaders::default()))),
+        ]);
+        let client = GitHubClient::with_clock(BudgetConfig::default(), transport, clock.clone());
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        client
+            .batch_open_pulls(&repo, "github::follow_batch", Duration::from_secs(5))
+            .unwrap();
+        client.record_graphql_call("flows::poll_pr", 1);
+        client.record_graphql_call("flows::poll_pr", 1);
+        client.record_graphql_call("review_watch::fetch_pull_activity", 1);
+        client.add_graphql_points("review_watch::fetch_pull_activity", 2);
+
+        let snap = client.graphql_usage();
+        assert_eq!(snap.window_secs, super::GRAPHQL_USAGE_WINDOW_SECS);
+        assert_eq!(snap.requests, 4);
+        assert_eq!(snap.points, 9);
+        assert_eq!(
+            snap.callers,
+            vec![
+                super::CallerUsage {
+                    caller: "github::follow_batch".to_owned(),
+                    requests: 1,
+                    points: 4,
+                },
+                super::CallerUsage {
+                    caller: "review_watch::fetch_pull_activity".to_owned(),
+                    requests: 1,
+                    points: 3,
+                },
+                super::CallerUsage {
+                    caller: "flows::poll_pr".to_owned(),
+                    requests: 2,
+                    points: 2,
+                },
+            ]
+        );
+
+        clock.advance(61 * 60);
+        client
+            .batch_open_pulls(&repo, "github::follow_batch", Duration::from_secs(5))
+            .unwrap();
+        let after = client.graphql_usage();
+        assert_eq!(after.requests, 1);
+        assert_eq!(after.points, 4);
+        assert_eq!(after.callers.len(), 1);
+        assert_eq!(after.callers[0].caller, "github::follow_batch");
+    }
+
+    #[test]
+    fn fourteen_landing_flows_without_streams_stay_under_shared_hourly_limit() {
+        struct SharedLimitGh {
+            limit: u32,
+            reset_secs: u64,
+            reset_at: String,
+            remaining: Mutex<u32>,
+            min_remaining: Mutex<u32>,
+            our_calls: AtomicUsize,
+            exceeded: AtomicUsize,
+        }
+
+        impl SharedLimitGh {
+            fn new(limit: u32, reset_secs: u64, reset_at: &str) -> Arc<SharedLimitGh> {
+                Arc::new(SharedLimitGh {
+                    limit,
+                    reset_secs,
+                    reset_at: reset_at.to_owned(),
+                    remaining: Mutex::new(limit),
+                    min_remaining: Mutex::new(limit),
+                    our_calls: AtomicUsize::new(0),
+                    exceeded: AtomicUsize::new(0),
+                })
+            }
+
+            fn spend_other_machines(&self, points: u32) {
+                let mut rem = self.remaining.lock().unwrap();
+                *rem = rem.saturating_sub(points);
+                let mut min = self.min_remaining.lock().unwrap();
+                *min = (*min).min(*rem);
+            }
+        }
+
+        impl Transport for SharedLimitGh {
+            fn execute(
+                &self,
+                _request: &RestRequest<'_>,
+                _limit: Duration,
+            ) -> Result<RawResponse, String> {
+                self.our_calls.fetch_add(1, Ordering::SeqCst);
+                let mut rem = self.remaining.lock().unwrap();
+                if *rem == 0 {
+                    self.exceeded.fetch_add(1, Ordering::SeqCst);
+                    return Ok(RawResponse {
+                        status: Some(403),
+                        headers: ResponseHeaders {
+                            ratelimit_limit: Some(self.limit),
+                            ratelimit_remaining: Some(0),
+                            ratelimit_reset_secs: Some(self.reset_secs),
+                            ratelimit_resource: Some("graphql".to_owned()),
+                            ..ResponseHeaders::default()
+                        },
+                        body: br#"{"errors":[{"type":"RATE_LIMIT","message":"API rate limit exceeded"}]}"#
+                            .to_vec(),
+                        stderr: b"GraphQL: API rate limit exceeded".to_vec(),
+                        success: false,
+                    });
+                }
+                *rem -= 1;
+                let left = *rem;
+                let mut min = self.min_remaining.lock().unwrap();
+                *min = (*min).min(left);
+                drop(min);
+                drop(rem);
+                let body = serde_json::json!({
+                    "data": {
+                        "rateLimit": {
+                            "limit": self.limit,
+                            "remaining": left,
+                            "resetAt": self.reset_at,
+                            "cost": 1
+                        },
+                        "b0": {
+                            "heads": { "nodes": [] },
+                            "open": { "nodes": [] },
+                            "merged": { "nodes": [] }
+                        }
+                    }
+                })
+                .to_string();
+                Ok(ok_response(
+                    &body,
+                    ResponseHeaders {
+                        ratelimit_limit: Some(self.limit),
+                        ratelimit_remaining: Some(left),
+                        ratelimit_reset_secs: Some(self.reset_secs),
+                        ratelimit_resource: Some("graphql".to_owned()),
+                        ..ResponseHeaders::default()
+                    },
+                ))
+            }
+        }
+
+        let start = 1_798_624_800_u64;
+        let hour = 3600_u64;
+        let clock = FakeClock::new(start);
+        let fake_gh = SharedLimitGh::new(5000, start + hour, "2026-12-30T11:00:00Z");
+        let client = GitHubClient::with_clock(
+            BudgetConfig {
+                acquire_wait_max: Duration::ZERO,
+                ..BudgetConfig::default()
+            },
+            fake_gh.clone(),
+            clock.clone(),
+        );
+
+        let flows_count = 14usize;
+        let base_interval = Duration::from_secs(10);
+        let repos: Vec<RepositoryName> = (0..flows_count)
+            .map(|i| RepositoryName::parse("github.com", "acme", &format!("repo-{i}")).unwrap())
+            .collect();
+        let mut last_polled: Vec<Option<u64>> = vec![None; flows_count];
+        let mut polls_per_flow = vec![0usize; flows_count];
+        let mut other_spent_total = 0u32;
+
+        for second in 0..hour {
+            if second > 0 {
+                clock.advance(1);
+            }
+            let target_other = u32::try_from((second + 1) * 2500 / hour).unwrap();
+            let delta = target_other.saturating_sub(other_spent_total);
+            if delta > 0 {
+                fake_gh.spend_other_machines(delta);
+                other_spent_total = target_other;
+            }
+            for flow in 0..flows_count {
+                let cadence = client
+                    .poll_interval(super::PollTier::Landing, base_interval, flows_count)
+                    .as_secs();
+                let due = last_polled[flow].is_none_or(|at| second.saturating_sub(at) >= cadence);
+                if due {
+                    let result = client.branch_pulls(
+                        &repos[flow],
+                        &["feat"],
+                        "flows::poll_pr",
+                        Duration::from_secs(5),
+                    );
+                    assert!(
+                        result.is_ok(),
+                        "flow {flow} at {second}s hit error: {result:?}"
+                    );
+                    last_polled[flow] = Some(second);
+                    polls_per_flow[flow] += 1;
+                }
+            }
+        }
+
+        assert_eq!(other_spent_total, 2500);
+        assert_eq!(fake_gh.exceeded.load(Ordering::SeqCst), 0);
+        assert_eq!(client.snapshot().rate_limit_hits, 0);
+        let min_left = *fake_gh.min_remaining.lock().unwrap();
+        assert!(
+            min_left > 0,
+            "shared 5000-point limit must never reach 0 (min remaining: {min_left})"
+        );
+        for (flow, &count) in polls_per_flow.iter().enumerate() {
+            assert!(
+                count >= 100,
+                "flow {flow} should keep polling steadily through the hour (got {count} polls)"
+            );
+        }
+        let usage = client.graphql_usage();
+        assert_eq!(
+            usage.requests,
+            fake_gh.our_calls.load(Ordering::SeqCst) as u64
+        );
+        assert_eq!(usage.callers.len(), 1);
+        assert_eq!(usage.callers[0].caller, "flows::poll_pr");
+    }
+
+    #[test]
+    fn quota_pace_is_monotonic_across_reserve_boundary() {
+        let now_secs = 1_800_000_000_u64;
+        let limit = 5000_u32;
+        let base_landing = Duration::from_secs(10);
+        let base_background = Duration::from_mins(2);
+        for secs_left in [60_u64, 900, 1800, 3600] {
+            let mut prev_allowed = 0_u64;
+            let mut prev_landing = Duration::MAX;
+            let mut prev_background = Duration::MAX;
+            for remaining in 0..=limit {
+                let quota = super::QuotaInfo::try_new(limit, remaining, now_secs + secs_left)
+                    .expect("limit is positive");
+                let pace = super::compute_quota_pace(quota, now_secs).expect("reset is in future");
+                let allowed = pace.allowed_milli_per_sec();
+                assert!(
+                    allowed >= prev_allowed,
+                    "allowed rate dropped at remaining={remaining}, secs_left={secs_left}: \
+                     {allowed} < {prev_allowed}"
+                );
+                let landing = super::paced_interval_for_quota(
+                    quota,
+                    now_secs,
+                    super::PollTier::Landing,
+                    base_landing,
+                    14,
+                );
+                assert!(
+                    landing <= prev_landing,
+                    "landing interval grew at remaining={remaining}, secs_left={secs_left}: \
+                     {landing:?} > {prev_landing:?}"
+                );
+                let background = super::paced_interval_for_quota(
+                    quota,
+                    now_secs,
+                    super::PollTier::Background,
+                    base_background,
+                    14,
+                );
+                assert!(
+                    background <= prev_background,
+                    "background interval grew at remaining={remaining}, secs_left={secs_left}: \
+                     {background:?} > {prev_background:?}"
+                );
+                prev_allowed = allowed;
+                prev_landing = landing;
+                prev_background = background;
+            }
+        }
+    }
+
+    #[test]
+    fn spend_recovers_on_fresh_observation_and_eviction_keeps_lowest_counters() {
+        let now = 1_800_000_000_u64;
+        let mut tracker = super::QuotaTracker::default();
+        let reset_a = now + 3500;
+        let reset_b = now + 3545;
+        tracker.observe(super::QuotaInfo::try_new(5000, 1000, reset_a).unwrap(), now);
+        tracker.observe(super::QuotaInfo::try_new(5000, 4900, reset_b).unwrap(), now);
+
+        tracker.spend(1000, now + 1);
+        assert_eq!(tracker.active(now + 1).unwrap().remaining, 0);
+
+        tracker.observe(
+            super::QuotaInfo::try_new(5000, 1050, reset_a).unwrap(),
+            now + 2,
+        );
+        assert_eq!(
+            tracker.active(now + 2).unwrap().remaining,
+            0,
+            "stale out-of-order observation above observed_remaining must not clear spend"
+        );
+
+        tracker.observe(
+            super::QuotaInfo::try_new(5000, 1000, reset_a).unwrap(),
+            now + 3,
+        );
+        assert_eq!(
+            tracker.active(now + 3).unwrap().remaining,
+            1000,
+            "fresh observation reconciles unreported spend"
+        );
+
+        let mut full = super::QuotaTracker::default();
+        for index in 0..super::QUOTA_COUNTERS_MAX {
+            let offset = u64::try_from(index).unwrap();
+            let remaining = u32::try_from((index + 1) * 100).unwrap();
+            full.observe(
+                super::QuotaInfo::try_new(5000, remaining, now + 1000 + offset).unwrap(),
+                now,
+            );
+        }
+        full.observe(
+            super::QuotaInfo::try_new(5000, 4900, now + 2000).unwrap(),
+            now,
+        );
+        assert!(
+            full.counters
+                .iter()
+                .all(|entry| entry.observed_remaining <= 800),
+            "a high-remaining counter must not evict a lower tracked counter"
+        );
+        full.observe(
+            super::QuotaInfo::try_new(5000, 50, now + 2001).unwrap(),
+            now,
+        );
+        assert_eq!(full.active(now).unwrap().remaining, 50);
+    }
+
+    #[test]
+    fn observing_exhausted_graphql_quota_caps_local_burst_tokens() {
+        let start = 1_800_000_000_u64;
+        let clock = FakeClock::new(start);
+        let client = GitHubClient::with_clock(
+            BudgetConfig {
+                acquire_wait_max: Duration::ZERO,
+                ..BudgetConfig::default()
+            },
+            ScriptedTransport::new(Vec::new()),
+            clock,
+        );
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 0, start + 1800).unwrap());
+        let acquired = client.acquire(Resource::GraphQl, 1, "test::burst", Duration::ZERO);
+        assert!(
+            acquired.is_err(),
+            "exhausted shared quota must cap local burst tokens immediately"
+        );
+    }
+
+    #[test]
+    fn graphql_quota_probe_wait_tracks_startup_freshness_and_idle_timeout() {
+        let start = 1_800_000_000_u64;
+        let clock = FakeClock::new(start);
+        let client = GitHubClient::with_clock(
+            BudgetConfig::default(),
+            ScriptedTransport::new(Vec::new()),
+            clock.clone(),
+        );
+        let probe_period = Duration::from_secs(60);
+
+        assert_eq!(client.graphql_quota_probe_wait(probe_period), None);
+        assert!(!client.should_probe_graphql_quota(probe_period));
+
+        client.record_graphql_call("flows::poll_pr", 1);
+        assert_eq!(
+            client.graphql_quota_probe_wait(probe_period),
+            Some(probe_period)
+        );
+        assert!(!client.should_probe_graphql_quota(probe_period));
+
+        clock.advance(60);
+        assert_eq!(
+            client.graphql_quota_probe_wait(probe_period),
+            Some(Duration::ZERO)
+        );
+        assert!(client.should_probe_graphql_quota(probe_period));
+
+        client.observe_graphql_quota(super::QuotaInfo::try_new(5000, 4999, start + 3600).unwrap());
+        assert_eq!(
+            client.graphql_quota_probe_wait(probe_period),
+            Some(probe_period)
+        );
+
+        clock.advance(super::QUOTA_PROBE_IDLE_AFTER_SECS);
+        assert_eq!(
+            client.graphql_quota_probe_wait(probe_period),
+            None,
+            "idle daemon must stop probing gh api rate_limit"
+        );
     }
 }

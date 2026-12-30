@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
+use lune_domain::flows::GitOid;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
@@ -396,6 +397,12 @@ impl FollowDirs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchHead {
+    pub name: Said,
+    pub head: Option<GitOid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitStatusStored {
     Published {
         version: LocalVersion,
@@ -417,6 +424,7 @@ pub enum Command {
     GitStatus {
         dir: Dir,
         status: GitStatus,
+        head: Option<GitOid>,
         why: Option<git::Why>,
         answer: oneshot::Sender<GitStatusStored>,
     },
@@ -457,7 +465,7 @@ pub enum Command {
     },
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
-    Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
+    Branches(oneshot::Sender<BTreeMap<Dir, BranchHead>>),
     Tracking(oneshot::Sender<BTreeMap<Dir, Branch>>),
     AllAgents(oneshot::Sender<Vec<Agent>>),
     AgentPresence(oneshot::Sender<watch::Receiver<bool>>),
@@ -1091,6 +1099,7 @@ struct Known {
     agent_presence: watch::Sender<bool>,
     terminals: BTreeMap<ViewId, Located>,
     statuses: BTreeMap<Dir, GitStatus>,
+    heads: HashMap<Dir, GitOid>,
     swept_unheard: BTreeSet<Dir>,
     on_github: BTreeMap<Dir, Found>,
     topics: [HashMap<SessionId, Said>; TranscriptHarness::ALL.len()],
@@ -1176,6 +1185,7 @@ impl Known {
             agent_presence: watch::Sender::default(),
             terminals: BTreeMap::new(),
             statuses: BTreeMap::new(),
+            heads: HashMap::new(),
             swept_unheard: BTreeSet::new(),
             on_github: BTreeMap::new(),
             topics: std::array::from_fn(|_| HashMap::new()),
@@ -1336,6 +1346,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::GitStatus {
                 dir,
                 status,
+                head,
                 why,
                 answer,
             } => {
@@ -1343,7 +1354,25 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     let _ = answer.send(GitStatusStored::Untracked);
                     continue;
                 }
-                if known.statuses.get(&dir) == Some(&status) {
+                let head = match &status {
+                    GitStatus::Checkout {
+                        head: Head::Branch { .. },
+                        ..
+                    } => head,
+                    GitStatus::Checkout {
+                        head: Head::Rebasing { .. },
+                        ..
+                    } => known.heads.get(&dir).cloned(),
+                    GitStatus::Checkout {
+                        head: Head::Detached,
+                        ..
+                    }
+                    | GitStatus::NoCheckout { .. }
+                    | GitStatus::Outside => None,
+                };
+                let status_same = known.statuses.get(&dir) == Some(&status);
+                let head_changed = known.heads.get(&dir) != head.as_ref();
+                if status_same && !head_changed {
                     known.retry_flows_if_owed();
                     let heard_late =
                         why == Some(git::Why::Heard) && known.swept_unheard.remove(&dir);
@@ -1353,29 +1382,44 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     });
                     continue;
                 }
+                if let Some(oid) = head {
+                    known.heads.insert(dir.clone(), oid);
+                } else {
+                    known.heads.remove(&dir);
+                }
                 let was_absent = !known.statuses.contains_key(&dir);
                 let before = known.branch(&dir).map(str::to_owned);
-                known.statuses.insert(dir.clone(), status);
-                if !was_absent && why == Some(git::Why::Swept) {
-                    known.swept_unheard.insert(dir.clone());
+                let log = if status_same {
+                    known.retry_flows_if_owed();
+                    let heard_late =
+                        why == Some(git::Why::Heard) && known.swept_unheard.remove(&dir);
+                    heard_late.then(|| git::heard_late(&dir))
                 } else {
-                    known.swept_unheard.remove(&dir);
-                }
+                    known.statuses.insert(dir.clone(), status);
+                    if !was_absent && why == Some(git::Why::Swept) {
+                        known.swept_unheard.insert(dir.clone());
+                    } else {
+                        known.swept_unheard.remove(&dir);
+                    }
+                    let after = known.branch(&dir);
+                    let branch_changed = before.as_deref() != after;
+                    known.update_git_status(was_absent, branch_changed);
+                    why.filter(|_| !was_absent).map(|why| why.said(&dir))
+                };
                 let after = known.branch(&dir);
-                let branch_changed = before.as_deref() != after;
-                let notify_github = after.is_some_and(|now| before.as_deref() != Some(now));
-                known.update_git_status(was_absent, branch_changed);
+                let notify_github =
+                    after.is_some_and(|now| before.as_deref() != Some(now) || head_changed);
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
+                assert!(known.heads.len() <= known.statuses.len());
                 assert!(known.swept_unheard.len() <= known.statuses.len());
-                let log = why.filter(|_| !was_absent).map(|why| why.said(&dir));
+                if notify_github {
+                    wake(&wakes.github);
+                }
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
                     log,
                 });
-                if notify_github {
-                    wake(&wakes.github);
-                }
             }
             Command::OnGitHub(now) => known.update_github(now),
             Command::Topics(now) => {
@@ -1716,6 +1760,7 @@ impl Known {
         let dirs = self.dirs();
         let before = self.statuses.len();
         self.statuses.retain(|dir, _| dirs.contains(dir));
+        self.heads.retain(|dir, _| dirs.contains(dir));
         self.swept_unheard.retain(|dir| dirs.contains(dir));
         if before == self.statuses.len() {
             return false;
@@ -1757,8 +1802,16 @@ impl Known {
         self.found_on_branch(dir)?.issue()
     }
 
-    fn branches(&self) -> BTreeMap<Dir, Said> {
-        let branch = |dir: &Dir| Some((dir.clone(), self.branch_named(dir)?.clone()));
+    fn branches(&self) -> BTreeMap<Dir, BranchHead> {
+        let branch = |dir: &Dir| {
+            Some((
+                dir.clone(),
+                BranchHead {
+                    name: self.branch_named(dir)?.clone(),
+                    head: self.heads.get(dir).cloned(),
+                },
+            ))
+        };
         self.statuses.keys().filter_map(branch).collect()
     }
 
@@ -4596,6 +4649,7 @@ osc_7501_app = "opencode"
         let stored = ask(&core, |answer| Command::GitStatus {
             dir: expected.clone(),
             status: GitStatus::Outside,
+            head: None,
             why: Some(git::Why::Swept),
             answer,
         })
@@ -4609,6 +4663,7 @@ osc_7501_app = "opencode"
         let untracked = ask(&core, |answer| Command::GitStatus {
             dir: Dir::parse("/w/other").unwrap(),
             status: GitStatus::Outside,
+            head: None,
             why: None,
             answer,
         })
@@ -5506,6 +5561,7 @@ osc_7501_app = "opencode"
         let first = ask(&core, |answer| Command::GitStatus {
             dir: dir.clone(),
             status: checkout(1),
+            head: None,
             why: Some(git::Why::Swept),
             answer,
         })
@@ -5539,6 +5595,7 @@ osc_7501_app = "opencode"
         let repeated = ask(&core, |answer| Command::GitStatus {
             dir: dir.clone(),
             status: checkout(1),
+            head: None,
             why: Some(git::Why::Swept),
             answer,
         })
@@ -5557,6 +5614,7 @@ osc_7501_app = "opencode"
         let modified = ask(&core, |answer| Command::GitStatus {
             dir: dir.clone(),
             status: checkout(2),
+            head: None,
             why: Some(git::Why::Swept),
             answer,
         })
@@ -5573,6 +5631,7 @@ osc_7501_app = "opencode"
             let same = ask(&core, |answer| Command::GitStatus {
                 dir: dir.clone(),
                 status: checkout(2),
+                head: None,
                 why: Some(why),
                 answer,
             })
@@ -5636,6 +5695,7 @@ osc_7501_app = "opencode"
         let owed_repeat = ask(&core, |answer| Command::GitStatus {
             dir,
             status: checkout(2),
+            head: None,
             why: Some(git::Why::Swept),
             answer,
         })
@@ -6235,5 +6295,126 @@ osc_7501_app = "opencode"
                 assert!(!unlisted.matches_listed(*right_key, right_terminal));
             }
         }
+    }
+
+    #[test]
+    fn branch_head_change_wakes_github_and_reports_updated_head() {
+        use lune_protocol::git::{Changes, Head};
+
+        let wake = || mpsc::sync_channel(4).0;
+        let (github, heard_github) = mpsc::sync_channel(4);
+        let core = start(Wakes {
+            git: wake(),
+            github,
+            projects: wake(),
+        })
+        .unwrap();
+
+        let dir = Dir::parse("/w/head-watch").unwrap();
+        let terminal = server::Terminal {
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
+            size: None,
+            cwd: Some(Cwd::Folder(dir.clone())),
+            title: String::new(),
+            is: Is::Ended {
+                exit: lune_domain::flows::TerminalExit::Code(0),
+                statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+            },
+        };
+        let terminals = BTreeMap::from([(
+            ViewId::of(1).unwrap(),
+            Located::Shown(Shown::listed(key(1), &terminal)),
+        )]);
+        core.send(Command::Terminals(terminals)).unwrap();
+
+        let checkout = || GitStatus::Checkout {
+            repository: Some(Said::new("repo".to_owned()).unwrap()),
+            head: Head::Branch {
+                name: Said::new("feat".to_owned()).unwrap(),
+                upstream: None,
+                changed: None,
+            },
+            changes: Changes::default(),
+            stashes: 0,
+        };
+        let oid_a = GitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let oid_b = GitOid::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+
+        ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(),
+            head: Some(oid_a.clone()),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        while heard_github.try_recv().is_ok() {}
+        let before = ask(&core, Command::Branches).unwrap();
+        assert_eq!(before[&dir].head.as_ref(), Some(&oid_a));
+
+        ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(),
+            head: Some(oid_a),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        assert!(heard_github.try_recv().is_err());
+
+        ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(),
+            head: Some(oid_b.clone()),
+            why: Some(git::Why::Heard),
+            answer,
+        })
+        .unwrap();
+        assert!(
+            heard_github.try_recv().is_ok(),
+            "changing the branch head must wake github follow even when GitStatus is unchanged"
+        );
+        let after = ask(&core, Command::Branches).unwrap();
+        assert_eq!(after[&dir].head.as_ref(), Some(&oid_b));
+
+        let rebasing = GitStatus::Checkout {
+            repository: Some(Said::new("repo".to_owned()).unwrap()),
+            head: Head::Rebasing {
+                name: Said::new("feat".to_owned()).unwrap(),
+                changed: None,
+            },
+            changes: Changes::default(),
+            stashes: 0,
+        };
+        let oid_rebase_onto = GitOid::parse("cccccccccccccccccccccccccccccccccccccccc").unwrap();
+        ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: rebasing,
+            head: Some(oid_rebase_onto),
+            why: Some(git::Why::Heard),
+            answer,
+        })
+        .unwrap();
+        assert!(
+            heard_github.try_recv().is_err(),
+            "entering mid-rebase must keep the branch head and not wake github follow"
+        );
+        let mid_rebase = ask(&core, Command::Branches).unwrap();
+        assert_eq!(mid_rebase[&dir].head.as_ref(), Some(&oid_b));
+
+        ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(),
+            head: Some(oid_b.clone()),
+            why: Some(git::Why::Heard),
+            answer,
+        })
+        .unwrap();
+        assert!(
+            heard_github.try_recv().is_err(),
+            "aborting a rebase back to the same head must not wake github follow"
+        );
+        let aborted = ask(&core, Command::Branches).unwrap();
+        assert_eq!(aborted[&dir].head.as_ref(), Some(&oid_b));
     }
 }

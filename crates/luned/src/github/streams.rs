@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read};
 use std::mem;
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
@@ -29,7 +30,7 @@ pub(super) const EVENTS: [&str; 5] = [
 
 const EVENT_PREFIX: &str = "com.github.pull_request.";
 
-pub(super) const STREAMS_MAX: usize = 8;
+pub(super) const STREAMS_MAX: usize = 32;
 
 pub(super) const GATHER: Duration = Duration::from_millis(750);
 
@@ -82,6 +83,7 @@ const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
 const CLEANUP_BATCH_LIMIT: Duration = Duration::from_secs(60);
 
 const _: () = assert!(STREAMS_MAX > 0);
+const _: () = assert!(STREAMS_MAX <= 32);
 const _: () = assert!(RETRY_FIRST.as_nanos() <= RETRY_MAX.as_nanos());
 const _: () = assert!(GATHER.as_nanos() < RETRY_FIRST.as_nanos());
 const _: () = assert!(SAID_LINES_MAX > 0);
@@ -103,9 +105,17 @@ pub(super) enum Heard {
     Ended(Failure),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Priority {
+    Watched,
+    PendingChecks,
+    FlowWaiting,
+    Landing,
+}
+
 pub(super) struct Wanted {
     pub(super) page: PullPage,
-    pub(super) pending: bool,
+    pub(super) priority: Priority,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,6 +547,7 @@ pub(super) struct Streams {
     cleanup: Cleanup,
     tell: Sender<Answered>,
     wake: SyncSender<()>,
+    gh_program: PathBuf,
     ids: Id,
     followed: HashMap<GitHubPullPage, Followed>,
     followed_order: u64,
@@ -549,6 +560,14 @@ pub(super) struct Streams {
 
 impl Streams {
     pub(super) fn new(tell: Sender<Answered>, wake: SyncSender<()>) -> Streams {
+        Streams::with_gh(tell, wake, PathBuf::from("gh"))
+    }
+
+    pub(super) fn with_gh(
+        tell: Sender<Answered>,
+        wake: SyncSender<()>,
+        gh_program: PathBuf,
+    ) -> Streams {
         let (children, cleanup_wanted) = Listeners::new();
         let cleanup = Cleanup::new(cleanup_wanted, tell.clone(), wake.clone());
         Streams {
@@ -556,6 +575,7 @@ impl Streams {
             cleanup,
             tell,
             wake,
+            gh_program,
             ids: 0,
             followed: HashMap::new(),
             followed_order: 0,
@@ -592,7 +612,16 @@ impl Streams {
             }
         }
         self.cleanup.drop_wanted(&self.wanted_keys);
-        let is_wanted = |url: &str| wanted.iter().any(|it| it.page.url() == url);
+        let mut wanted_by_url: BTreeMap<&str, (&PullPage, Priority)> = BTreeMap::new();
+        for it in wanted {
+            let entry = wanted_by_url
+                .entry(it.page.url())
+                .or_insert((&it.page, it.priority));
+            if it.priority > entry.1 {
+                entry.1 = it.priority;
+            }
+        }
+        let is_wanted = |url: &str| wanted_by_url.contains_key(url);
         let unwanted = |live: &mut HashMap<String, Live>| {
             let unwanted: Vec<Live> = live
                 .extract_if(|url, _| !is_wanted(url))
@@ -628,22 +657,50 @@ impl Streams {
                 usize::from(off.probe_slot(now, live_has))
             }
         };
-        let mut fresh: BTreeMap<&str, (&PullPage, bool)> = BTreeMap::new();
-        for it in wanted {
-            if self.startable(&it.page, now) {
-                fresh.entry(it.page.url()).or_insert((&it.page, false)).1 |= it.pending;
-            }
-        }
-        let mut fresh: Vec<(&PullPage, bool)> = fresh.into_values().collect();
-        fresh.sort_by_key(|&(_, pending)| Reverse(pending));
+        let mut fresh: Vec<(&PullPage, Priority)> = wanted_by_url
+            .values()
+            .copied()
+            .filter(|&(page, _)| self.startable(page, now))
+            .collect();
+        fresh.sort_by(|(a_page, a_priority), (b_page, b_priority)| {
+            Reverse(*a_priority)
+                .cmp(&Reverse(*b_priority))
+                .then_with(|| a_page.url().cmp(b_page.url()))
+        });
         let mut started: usize = 0;
-        for (page, _) in fresh {
+        for (page, priority) in fresh {
             if started >= start_limit {
                 break;
             }
             let room = |live: &mut HashMap<String, Live>| live.len() < STREAMS_MAX;
             if self.children.live(room) != Some(true) {
-                break;
+                if self.off.is_some() {
+                    break;
+                }
+                let preempted = self
+                    .children
+                    .live(|live| {
+                        let victim_url = live
+                            .keys()
+                            .filter_map(|url| {
+                                let &(_, live_priority) = wanted_by_url
+                                    .get(url.as_str())
+                                    .expect("every live stream is wanted");
+                                (live_priority < priority).then_some((live_priority, url.as_str()))
+                            })
+                            .min_by(|(a_priority, a_url), (b_priority, b_url)| {
+                                a_priority.cmp(b_priority).then_with(|| b_url.cmp(a_url))
+                            })
+                            .map(|(_, url)| url.to_owned())?;
+                        live.remove(&victim_url)
+                    })
+                    .flatten();
+                if let Some(live) = preempted {
+                    super::client::shared().set_stream_listening(live.page.url(), false);
+                    stop(live.alone);
+                } else {
+                    break;
+                }
             }
             if let Some(id) = self.start(page, now) {
                 started += 1;
@@ -919,7 +976,7 @@ impl Streams {
         let url = page.url();
         let lasts = format!("{}s", LASTS.as_secs());
         let events = EVENTS.join(",");
-        let mut gh = Command::new("gh");
+        let mut gh = Command::new(&self.gh_program);
         git::local(gh.args(["event", "listen", "--follow", "--resource", url]))
             .args(["--event", &events, "--timeout", &lasts])
             .stdin(Stdio::null())
@@ -1408,9 +1465,9 @@ mod tests {
 
     use super::{
         CleanKind, EVENTS, Failure, FollowedState, Heard, LINE_BYTES_MAX, Line, ListedSubscription,
-        Live, MatchedSubscription, OFF, Off, RETRY_FIRST, SAID_LINE_CHARS_MAX, Stderr, Streams,
-        SubscriptionId, Told, Wanted, each_line, event_said, failure, locked_cleanup,
-        matching_subscriptions,
+        Live, MatchedSubscription, OFF, Off, Priority, RETRY_FIRST, SAID_LINE_CHARS_MAX,
+        STREAMS_MAX, Stderr, Streams, SubscriptionId, Told, Wanted, each_line, event_said, failure,
+        locked_cleanup, matching_subscriptions,
     };
     use crate::github::{Closes, Pulled, RepositoryName, client};
     use crate::program::Alone;
@@ -1609,7 +1666,7 @@ mod tests {
         let page = PullPage::parse("https://github.com/owner/repo/pull/7").unwrap();
         let wanted = [Wanted {
             page: page.clone(),
-            pending: false,
+            priority: Priority::Watched,
         }];
         let t0 = Instant::now();
         streams.failed(0, &page, Failure::Broke("reset".to_owned()), t0);
@@ -2029,6 +2086,103 @@ mod tests {
                 .contains(&confirmed_page),
             "reopening a pull request drops it from queued cleanup targets"
         );
+        streams.children.end();
+    }
+
+    #[test]
+    fn landing_flows_get_streams_first_and_streams_stay_bounded() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_gh = dir.path().join("gh");
+        std::fs::write(
+            &fake_gh,
+            "#!/bin/sh\necho 'Listening for events.' >&2\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tell, _answers) = mpsc::channel();
+        let (wake, _woken) = mpsc::sync_channel(128);
+        let mut streams = Streams::with_gh(tell, wake, fake_gh);
+        let now = Instant::now();
+
+        let landing_count = 16usize;
+        let watched_count = STREAMS_MAX;
+        let mut wanted = Vec::with_capacity(landing_count + watched_count);
+        let mut landing_urls = HashSet::new();
+        for n in 1..=watched_count {
+            let page = PullPage::parse(&format!("https://github.com/acme/repo/pull/{n}")).unwrap();
+            wanted.push(Wanted {
+                page,
+                priority: Priority::Watched,
+            });
+        }
+        for n in 1..=landing_count {
+            let num = watched_count + n;
+            let page =
+                PullPage::parse(&format!("https://github.com/acme/repo/pull/{num}")).unwrap();
+            landing_urls.insert(page.url().to_owned());
+            wanted.push(Wanted {
+                page,
+                priority: Priority::Landing,
+            });
+        }
+
+        streams.want(&wanted, now);
+        let live_urls: HashSet<String> = streams
+            .children
+            .live(|live| live.keys().cloned().collect())
+            .unwrap();
+        assert_eq!(live_urls.len(), STREAMS_MAX);
+        const { assert!(STREAMS_MAX >= 16 && STREAMS_MAX <= 32) };
+        for url in &landing_urls {
+            assert!(
+                live_urls.contains(url),
+                "landing pull request {url} must get a stream before watched ones"
+            );
+        }
+
+        let mut watched_only = Vec::with_capacity(STREAMS_MAX);
+        for n in 1..=STREAMS_MAX {
+            let page = PullPage::parse(&format!("https://github.com/acme/repo/pull/{n}")).unwrap();
+            watched_only.push(Wanted {
+                page,
+                priority: Priority::Watched,
+            });
+        }
+        streams.want(&watched_only, now + Duration::from_secs(1));
+        assert_eq!(
+            streams.children.live(|live| live.len()),
+            Some(STREAMS_MAX),
+            "watched pull requests fill available stream slots"
+        );
+
+        let mut with_late_landing = watched_only;
+        let mut late_landing_urls = HashSet::new();
+        for n in 1..=10 {
+            let num = 1000 + n;
+            let page =
+                PullPage::parse(&format!("https://github.com/acme/repo/pull/{num}")).unwrap();
+            late_landing_urls.insert(page.url().to_owned());
+            with_late_landing.push(Wanted {
+                page,
+                priority: Priority::Landing,
+            });
+        }
+        streams.want(&with_late_landing, now + Duration::from_secs(2));
+        let after_preempt: HashSet<String> = streams
+            .children
+            .live(|live| live.keys().cloned().collect())
+            .unwrap();
+        assert_eq!(after_preempt.len(), STREAMS_MAX);
+        for url in &late_landing_urls {
+            assert!(
+                after_preempt.contains(url),
+                "late landing pull request {url} must preempt watched streams"
+            );
+        }
+
         streams.children.end();
     }
 }

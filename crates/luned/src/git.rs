@@ -522,6 +522,7 @@ fn config_count(inherited: Option<&OsStr>) -> Option<usize> {
 
 struct Stands {
     status: GitStatus,
+    head_oid: Option<GitOid>,
     uncounted: Option<String>,
     refs: WantedRefs,
 }
@@ -530,6 +531,7 @@ impl Stands {
     fn uncounted(status: GitStatus) -> Stands {
         Stands {
             status,
+            head_oid: None,
             uncounted: None,
             refs: WantedRefs::All,
         }
@@ -818,8 +820,10 @@ fn status_with_cache(
                             (None, WantedRefs::All)
                         }
                     };
+                    let head_oid = hints.head_oid.and_then(|oid| GitOid::parse(oid).ok());
                     Stands {
                         status,
+                        head_oid,
                         uncounted,
                         refs,
                     }
@@ -8531,11 +8535,13 @@ fn publish(
     core: &SyncSender<core::Command>,
     dir: Dir,
     status: GitStatus,
+    head: Option<GitOid>,
     why: Option<Why>,
 ) -> QueryResult {
     let stored = |answer| core::Command::GitStatus {
         dir,
         status,
+        head,
         why,
         answer,
     };
@@ -8936,7 +8942,13 @@ impl Follow {
                 }
                 for (dir, why) in publish_members {
                     let result = match &said {
-                        Ok(stands) => publish(core, dir.clone(), stands.status.clone(), why),
+                        Ok(stands) => publish(
+                            core,
+                            dir.clone(),
+                            stands.status.clone(),
+                            stands.head_oid.clone(),
+                            why,
+                        ),
                         Err(_) => QueryResult::Failed,
                     };
                     if result == QueryResult::CoreStopped {
@@ -12947,6 +12959,7 @@ mod tests {
                 changes: lune_protocol::git::Changes::default(),
                 stashes: 0,
             },
+            head: None,
             why: None,
             answer,
         });
@@ -12989,6 +13002,7 @@ mod tests {
                 changes: lune_protocol::git::Changes::default(),
                 stashes: 0,
             },
+            head: None,
             why: None,
             answer,
         });

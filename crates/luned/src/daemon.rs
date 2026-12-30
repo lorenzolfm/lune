@@ -156,9 +156,13 @@ const PENDING_CHECKS_SWEEP: Duration = Duration::from_secs(15);
 
 const STREAMED_SWEEP: Duration = Duration::from_mins(10);
 
+const FINISHED_PULL_REQUEST_SWEEP: Duration = Duration::from_hours(24);
+
 const PULL_REQUEST_RESTS: github::Rests =
     github::Rests::try_new(PENDING_CHECKS_SWEEP, PULL_REQUEST_SWEEP, STREAMED_SWEEP)
-        .expect("pending rest cannot exceed settled rest, nor settled the streamed one");
+        .expect("pending rest cannot exceed settled rest, nor settled the streamed one")
+        .with_finished(FINISHED_PULL_REQUEST_SWEEP)
+        .expect("finished rest cannot be shorter than streamed rest");
 
 const KEEPS_SWEEP: Duration = Duration::from_hours(1);
 
@@ -401,7 +405,7 @@ pub async fn serve(
     flows
         .send(flows::Command::AttachReviewWatch(review_watch.clone()))
         .map_err(|_| io::Error::other("flows stopped before attaching review watch"))?;
-    let listeners = github::follow(
+    let (listeners, github_wake) = github::follow(
         core.clone(),
         (wake_github, github_woken),
         PULL_REQUEST_RESTS,
@@ -470,6 +474,7 @@ pub async fn serve(
         talk,
         listings,
         git_refresher,
+        github_wake,
         ask_sessions,
         hardware: Arc::default(),
         cloning: Arc::default(),
@@ -904,6 +909,7 @@ struct Host {
     talk: talk::TalkHandle,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
+    github_wake: github::Wake,
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
@@ -1035,6 +1041,7 @@ impl Daemon for Host {
                 .agy
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
+            graphql_usage: Some(crate::github::client().graphql_usage().to_api()),
         }))
     }
 
@@ -1963,9 +1970,11 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(synced)));
         }
         let git_refresher = self.git_refresher.clone();
+        let github_wake = self.github_wake.clone();
         let answer = late(move || {
             let attempt = rebases::rebase_at(&dir, branch.as_ref());
             let refresh_dir = attempt.top.as_ref().unwrap_or(&dir);
+            github_wake.nudge_dir(refresh_dir);
             let refresh = match git_refresher.refresh(refresh_dir) {
                 git::RefreshOutcome::Refreshed(version) => {
                     rebases::StatusRefresh::Refreshed(version)
@@ -2068,9 +2077,14 @@ impl Daemon for Host {
                 .git_status(source_control::status_request(None, &dir))
                 .await;
         }
-        let status = blocking(move || git::worktree_status(&dir))
-            .await?
-            .map_err(PreconditionFailed::new)?;
+        let github_wake = self.github_wake.clone();
+        let status = blocking(move || {
+            let status = git::worktree_status(&dir)?;
+            github_wake.nudge_dir(&dir);
+            Ok::<_, String>(status)
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
         Ok(Response::new(status.into_api()))
     }
 
@@ -2124,9 +2138,11 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let git_refresher = self.git_refresher.clone();
+        let github_wake = self.github_wake.clone();
         let answer = late(move || {
             let committed = git::commit_changes(&dir, &message, amend)?;
             git_refresher.nudge(&dir);
+            github_wake.nudge_dir(&dir);
             Ok::<_, Uncommitted>(committed.into_api())
         });
         Ok(Response::new(self.counted(answer)))
@@ -2149,12 +2165,14 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let git_refresher = self.git_refresher.clone();
+        let github_wake = self.github_wake.clone();
         let answer = late(move || {
             let outcome = git::push_manually(&dir, &push)
                 .map_err(|rejection| PreconditionFailed::new(rejection.to_string()))?;
             if matches!(outcome, PushOutcome::Pushed { .. }) {
                 git_refresher.nudge(&dir);
                 source_control::forget_pulls(&dir);
+                github_wake.nudge_dir(&dir);
             }
             Ok::<_, PreconditionFailed>(outcome.into_api())
         });
@@ -2186,6 +2204,7 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let git_refresher = self.git_refresher.clone();
+        let github_wake = self.github_wake.clone();
         let answer = late(move || {
             let created = source_control::create_pull_request_at(
                 &dir,
@@ -2196,6 +2215,7 @@ impl Daemon for Host {
             )?;
             git_refresher.nudge(&dir);
             source_control::forget_pulls(&dir);
+            github_wake.nudge_dir(&dir);
             Ok::<_, Uncreated>(created.to_api())
         });
         Ok(Response::new(self.counted(answer)))
@@ -6437,6 +6457,7 @@ mod tests {
             talk: crate::talk::TalkHandle::disconnected(),
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),
+            github_wake: crate::github::Wake::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
             cloning: Arc::default(),
@@ -7392,6 +7413,7 @@ mod tests {
         let (git_refresher, pending) = crate::git::Refresher::stalled();
         let host = Host {
             git_refresher,
+            github_wake: crate::github::Wake::disconnected(),
             ..host_with(core, mpsc::sync_channel(1).0)
         };
 
