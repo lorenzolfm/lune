@@ -38,16 +38,41 @@ enum Order {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Told {
-    pub title: String,
-    pub body: String,
-    pub came: Came,
-    pub scope: Scope,
+    title: String,
+    body: String,
+    delivery: Delivery,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Local,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Delivery {
+    Local(Came),
     Shared,
+}
+
+impl Delivery {
+    const UNFILED: Came = Came::Unfiled;
+
+    const fn deliverable(&self, holding: bool) -> bool {
+        match self {
+            Delivery::Local(_) => true,
+            Delivery::Shared => holding,
+        }
+    }
+
+    fn came(&self) -> &Came {
+        match self {
+            Delivery::Local(came) => came,
+            Delivery::Shared => &Self::UNFILED,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn into_came(self) -> Came {
+        match self {
+            Delivery::Local(came) => came,
+            Delivery::Shared => Came::Unfiled,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,15 +111,13 @@ impl Told {
         let unfiled = |title: String, why: &str, then: String| Told {
             title,
             body: format!("{why}; {then}"),
-            came: Came::Unfiled,
-            scope: Scope::Local,
+            delivery: Delivery::Local(Came::Unfiled),
         };
         match filed {
             Ok(filed) => Told {
                 title: format!("Filed {} in {repository}", filed.number()),
                 body: filed.title().to_owned(),
-                came: Came::Filed(filed.link()),
-                scope: Scope::Local,
+                delivery: Delivery::Local(Came::Filed(filed.link())),
             },
             Err(Unfiled::Refused(why)) => unfiled(
                 format!("No issue filed in {repository}"),
@@ -116,12 +139,25 @@ impl Told {
     }
 
     pub fn flow(title: String, body: String) -> Told {
+        assert!(!title.is_empty(), "a desktop notification needs a title");
         Told {
             title,
             body,
-            came: Came::Unfiled,
-            scope: Scope::Shared,
+            delivery: Delivery::Shared,
         }
+    }
+
+    const fn deliverable(&self, holding: bool) -> bool {
+        self.delivery.deliverable(holding)
+    }
+
+    fn came(&self) -> &Came {
+        self.delivery.came()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn into_came(self) -> Came {
+        self.delivery.into_came()
     }
 }
 
@@ -290,10 +326,19 @@ impl Desktop {
     }
 
     pub fn tell(&self, told: Told) {
-        if told.scope == Scope::Shared && !matches!(self.role, Role::Holder(_)) {
-            return;
+        assert!(
+            !told.title.is_empty(),
+            "a desktop notification needs a title"
+        );
+        if matches!(self.role, Role::Elsewhere) {
+            assert!(
+                self.serving.is_none(),
+                "an elsewhere desktop has no notification worker"
+            );
         }
-        self.order(Order::Tell(told));
+        if told.deliverable(self.holds_lock()) {
+            self.order(Order::Tell(told));
+        }
     }
 
     fn order(&self, order: Order) {
@@ -426,7 +471,6 @@ impl Desktop {
         }
     }
 
-    #[cfg(all(test, not(feature = "voice")))]
     pub fn holds_lock(&self) -> bool {
         matches!(self.role, Role::Holder(_))
     }
@@ -722,7 +766,7 @@ mod freedesktop {
 
     use luned::notifications::{NotificationVolume, NotificationsConfig};
 
-    use super::{AudioWarn, Came, Order, Scope, SoundTheme, Sounds, Told, home_dir, say};
+    use super::{AudioWarn, Came, Order, SoundTheme, Sounds, Told, home_dir, say};
     use crate::alerts::{Alert, Key, Kind, Sound};
     use crate::host::{Event, ToLoop};
 
@@ -787,16 +831,16 @@ mod freedesktop {
                     }
                 }
                 Heard::Order(Order::Tell(telling)) => {
-                    if telling.scope == Scope::Shared && !holding {
+                    if !telling.deliverable(holding) {
                         continue;
                     }
                     match tell(&proxy, &telling).await {
                         Ok(posted) => {
                             told.retain(|(was, _)| was.by == posted.by);
-                            if let Some(sound) = telling.came.sound() {
+                            if let Some(sound) = telling.came().sound() {
                                 play(sound, &mut sounds, events, &audio_warn);
                             }
-                            told.push((posted, telling.came));
+                            told.push((posted, telling.into_came()));
                         }
                         Err(error) => say(events, &mut said, &why(&error)),
                     }
@@ -876,7 +920,7 @@ mod freedesktop {
     }
 
     async fn tell(proxy: &Proxy<'_>, told: &Told) -> zbus::Result<Posted> {
-        let (click, urgency) = match told.came {
+        let (click, urgency) = match told.came() {
             Came::Filed(_) => ("Open the issue", 1),
             Came::Unfiled => ("Go to lune", 2),
         };
@@ -2000,8 +2044,6 @@ mod notifier {
 
     use luned::notifications::{CustomSound, NotificationVolume, NotificationsConfig};
 
-    #[cfg(any(target_os = "macos", test))]
-    use super::Scope;
     #[cfg(target_os = "macos")]
     use super::{AudioWarn, home_dir};
     use super::{Came, SoundTheme, Sounds, Told};
@@ -2097,7 +2139,7 @@ mod notifier {
             ("-title", guarded(&told.title)),
             ("-message", guarded(&told.body)),
         ];
-        args.push(match &told.came {
+        args.push(match told.came() {
             Came::Filed(link) => ("-open", link.url()),
             Came::Unfiled => ("-activate", terminal_bundle.to_owned()),
         });
@@ -2241,11 +2283,11 @@ mod notifier {
                     }
                 }
                 Order::Tell(told) => {
-                    if told.scope == Scope::Shared && held.is_none() {
+                    if !told.deliverable(held.is_some()) {
                         continue;
                     }
                     let bundle = crate::terminal::macos_bundle_id();
-                    let sounding = Sounding::of(told.came.sound(), &mut sounds, events);
+                    let sounding = Sounding::of(told.came().sound(), &mut sounds, events);
                     let args = telling(&told, &bundle, sounding.notifier());
                     if let Err(why) = put_up(&args, &sounding, sounds.volume, events, &audio_warn) {
                         say(events, &mut said, &why);
@@ -2349,8 +2391,7 @@ mod notifier {
             let filed = Told {
                 title: "Filed #362 in owner/repo".to_owned(),
                 body: "[wip] a red button".to_owned(),
-                came: Came::Filed(link),
-                scope: Scope::Local,
+                delivery: super::super::Delivery::Local(Came::Filed(link)),
             };
             let pairs = |told: &Told, sound: Option<&str>| -> Vec<(String, String)> {
                 let args = telling(told, TERMINAL, sound);
@@ -2370,11 +2411,23 @@ mod notifier {
             ];
             assert_eq!(pairs(&filed, None), owned(&said));
             let refused = Told {
-                came: Came::Unfiled,
+                delivery: super::super::Delivery::Local(Came::Unfiled),
                 ..filed
             };
             let said = [("-activate", TERMINAL), ("-sound", "Ping")];
             assert_eq!(pairs(&refused, Some("Ping"))[2..], owned(&said));
+
+            let flow = Told::flow(
+                "Flow ready to merge — main".to_owned(),
+                "All checks passed".to_owned(),
+            );
+            let flow_said = [
+                ("-title", r"\Flow ready to merge — main"),
+                ("-message", r"\All checks passed"),
+                ("-activate", TERMINAL),
+                ("-sound", "Ping"),
+            ];
+            assert_eq!(pairs(&flow, Some("Ping")), owned(&flow_said));
 
             let custom_bundle = "com.googlecode.iterm2";
             let custom_post = posting(
@@ -2559,8 +2612,7 @@ mod tests {
         let said = Told {
             title: "Filed #362 in owner/repo".to_owned(),
             body: "A red button".to_owned(),
-            came: open,
-            scope: Scope::Local,
+            delivery: Delivery::Local(open),
         };
         assert_eq!(told, said);
 
@@ -2568,8 +2620,7 @@ mod tests {
         let said = Told {
             title: "No issue filed in lune".to_owned(),
             body: "gh: no labels; i has your words again".to_owned(),
-            came: Came::Unfiled,
-            scope: Scope::Local,
+            delivery: Delivery::Local(Came::Unfiled),
         };
         assert_eq!(refused, said);
 
@@ -2580,8 +2631,8 @@ mod tests {
             doubted.body,
             "gh: it did not answer in time; i has your words, look first"
         );
-        assert_eq!(doubted.came, Came::Unfiled);
-        assert_eq!(doubted.scope, Scope::Local);
+        assert_eq!(doubted.came(), &Came::Unfiled);
+        assert!(doubted.deliverable(false));
     }
 
     #[test]
@@ -2593,23 +2644,38 @@ mod tests {
             serving: Some((orders, thread::spawn(|| {}))),
             role: Role::Undecided,
             voice: Voice::Unavailable(Unavailable::NoVoice),
-            events,
+            events: events.clone(),
         };
 
         let flow = Told::flow(
             "Flow ready to merge — main".to_owned(),
             "All checks passed".to_owned(),
         );
-        assert_eq!(flow.scope, Scope::Shared);
+        assert!(!flow.deliverable(false));
+        assert!(flow.deliverable(true));
+        assert_eq!(flow.came(), &Came::Unfiled);
 
         let url = "https://github.com/owner/repo/issues/362";
         let filed = Filed::page(url, "A red button").expect("an issue");
         let issue = Told::issue("owner/repo", &Ok(filed.clone()));
-        assert_eq!(issue.scope, Scope::Local);
+        assert!(issue.deliverable(false));
+        assert!(issue.deliverable(true));
+
+        let refused_issue =
+            Told::issue("owner/repo", &Err(Unfiled::Refused("no labels".to_owned())));
+        assert!(refused_issue.deliverable(false));
 
         let finding = lune_domain::reviews::FindingId::parse("f1").expect("a finding id");
         let followup = Told::followup_issue("owner/repo", &finding, &Ok(filed));
-        assert_eq!(followup.scope, Scope::Local);
+        assert!(followup.deliverable(false));
+        assert!(followup.deliverable(true));
+
+        let refused_followup = Told::followup_issue(
+            "owner/repo",
+            &finding,
+            &Err(Unfiled::InDoubt("timed out".to_owned())),
+        );
+        assert!(refused_followup.deliverable(false));
 
         desktop.tell(flow.clone());
         assert!(taken.try_recv().is_err());
@@ -2625,6 +2691,7 @@ mod tests {
             Taken::Unchanged
         ));
         assert!(matches!(desktop.role, Role::Peer(_)));
+        assert!(!desktop.holds_lock());
 
         desktop.tell(flow.clone());
         assert!(taken.try_recv().is_err());
@@ -2646,10 +2713,45 @@ mod tests {
             ),
             Taken::Holding { clicks: Err(_) }
         ));
+        assert!(desktop.holds_lock());
         assert!(matches!(taken.try_recv(), Ok(Order::Hold(None))));
 
         desktop.tell(flow.clone());
         assert!(matches!(taken.try_recv(), Ok(Order::Tell(told)) if told == flow));
+
+        let (bound_orders, mut bound_taken) = channel::unbounded_channel();
+        let mut bound = Desktop {
+            serving: Some((bound_orders, thread::spawn(|| {}))),
+            role: Role::Undecided,
+            voice: Voice::Unavailable(Unavailable::NoVoice),
+            events: events.clone(),
+        };
+        let runtime = luned::folder::make(&folder.path().join("lune")).expect("a runtime folder");
+        let bound_lock = File::create(runtime.path().join("alerts.lock")).expect("a lock");
+        let expected_socket = runtime.path().join(peers::SOCKET);
+        assert!(matches!(
+            bound.heard(Heard::Holding(Held::Folder(bound_lock, runtime)), false),
+            Taken::Holding { clicks: Ok(()) }
+        ));
+        assert!(bound.holds_lock());
+        assert!(matches!(
+            bound_taken.try_recv(),
+            Ok(Order::Hold(Some(socket))) if socket == expected_socket
+        ));
+        bound.tell(flow.clone());
+        assert!(matches!(bound_taken.try_recv(), Ok(Order::Tell(told)) if told == flow));
+        bound.tell(issue.clone());
+        assert!(matches!(bound_taken.try_recv(), Ok(Order::Tell(told)) if told == issue));
+
+        let elsewhere = Desktop {
+            serving: None,
+            role: Role::Elsewhere,
+            voice: Voice::Unavailable(Unavailable::NoSpeakers),
+            events,
+        };
+        assert!(!elsewhere.holds_lock());
+        elsewhere.tell(flow);
+        elsewhere.tell(issue);
     }
 
     #[cfg(feature = "voice")]
