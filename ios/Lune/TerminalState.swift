@@ -22,15 +22,15 @@ struct TerminalLifecycle {
 
 enum Seeing {
     case opening
-    case shown(TerminalGrid, through: TerminalView)
-    case paused(TerminalGrid)
-    case reopening(TerminalGrid)
+    case shown(TerminalGridStore, through: TerminalView)
+    case paused(TerminalGridStore)
+    case reopening(TerminalGridStore)
     case closed
-    case ended(String, last: TerminalGrid?)
+    case ended(String, last: TerminalGridStore?)
 
-    var grid: TerminalGrid? {
+    var store: TerminalGridStore? {
         switch self {
-        case .shown(let grid, _), .paused(let grid), .reopening(let grid): grid
+        case .shown(let store, _), .paused(let store), .reopening(let store): store
         case .ended(_, let last): last
         case .opening, .closed: nil
         }
@@ -45,7 +45,7 @@ enum Seeing {
 
     var resumed: Seeing {
         switch self {
-        case .paused(let grid): .reopening(grid)
+        case .paused(let store): .reopening(store)
         case .opening, .shown, .reopening, .closed, .ended: self
         }
     }
@@ -59,12 +59,26 @@ enum Seeing {
         }
     }
 
-    mutating func apply(_ delta: GridDelta, from view: TerminalView) {
-        guard case .shown(var grid, let shownBy) = self, shownBy === view else {
+    func shown(_ grid: TerminalGrid, through view: TerminalView) -> Seeing? {
+        switch self {
+        case .shown(let store, let shownBy) where shownBy === view:
+            store.replace(with: grid)
+            return nil
+        case .shown(let store, _), .paused(let store), .reopening(let store), .ended(_, let store?):
+            store.replace(with: grid)
+            return .shown(store, through: view)
+        case .opening, .ended(_, nil):
+            return .shown(TerminalGridStore(grid), through: view)
+        case .closed:
+            preconditionFailure("terminal grid arrived after the terminal closed")
+        }
+    }
+
+    func apply(_ delta: GridDelta, from view: TerminalView) {
+        guard case .shown(let store, let shownBy) = self, shownBy === view else {
             preconditionFailure("terminal delta arrived before a shown grid from this view")
         }
-        grid.apply(delta)
-        self = .shown(grid, through: view)
+        store.apply(delta)
     }
 }
 

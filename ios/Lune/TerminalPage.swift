@@ -120,15 +120,15 @@ struct TerminalContent: View {
         switch seeing {
         case .opening:
             LabeledProgressView("Opening the terminal")
-        case .shown(let grid, let view):
+        case .shown(let store, let view):
             TerminalScreen(
-                grid: grid, font: font, textSize: $textSize,
+                store: store, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view),
                 surface: surface)
-        case .paused(let grid), .reopening(let grid), .ended(_, let grid?):
+        case .paused(let store), .reopening(let store), .ended(_, let store?):
             TerminalScreen(
-                grid: grid, font: font, textSize: $textSize,
+                store: store, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: false, isActive: isActive, input: nil,
                 surface: surface)
@@ -176,7 +176,7 @@ struct TerminalContent: View {
 
 extension TerminalContent {
     private func retry() {
-        seeing = seeing.grid.map(Seeing.reopening) ?? .opening
+        seeing = seeing.store.map(Seeing.reopening) ?? .opening
         sizeMode = sizeMode.retried
         opens += 1
     }
@@ -258,15 +258,15 @@ extension TerminalContent {
         do {
             view = try luned.terminal(terminal)
         } catch {
-            seeing = .ended(reason(error), last: seeing.grid)
+            seeing = .ended(reason(error), last: seeing.store)
             return
         }
         failed = nil
         seeing = seeing.resumed
         defer {
             view.close()
-            if case .shown(let grid, let shownBy) = seeing, shownBy === view {
-                seeing = .paused(grid)
+            if case .shown(let store, let shownBy) = seeing, shownBy === view {
+                seeing = .paused(store)
             }
         }
         while !Task.isCancelled {
@@ -277,15 +277,23 @@ extension TerminalContent {
             }
             guard !Task.isCancelled else { return }
             switch framed {
-            case .shown(let grid): seeing = .shown(grid, through: view)
-            case .changed(let delta): seeing.apply(delta, from: view)
+            case .shown(let grid):
+                applyShown(grid, through: view)
+            case .changed(let delta):
+                seeing.apply(delta, from: view)
             case .closed:
                 seeing = .closed
                 return
             case .lost(let why), .refused(let why):
-                seeing = .ended(why, last: seeing.grid)
+                seeing = .ended(why, last: seeing.store)
                 return
             }
+        }
+    }
+
+    private func applyShown(_ grid: TerminalGrid, through view: TerminalView) {
+        if let next = seeing.shown(grid, through: view) {
+            seeing = next
         }
     }
 

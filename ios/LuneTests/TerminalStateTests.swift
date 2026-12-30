@@ -14,8 +14,8 @@ private func sampleGrid() -> TerminalGrid {
 @MainActor
 struct TerminalStateTests {
     @Test func pausedTransitionsToReopeningOnResumeAndAnnouncesReconnecting() {
-        let grid = sampleGrid()
-        let paused = Seeing.paused(grid)
+        let store = TerminalGridStore(sampleGrid())
+        let paused = Seeing.paused(store)
         #expect(paused.status(failed: nil) == nil)
         #expect(paused.status(failed: "network lost") == .error("network lost"))
 
@@ -24,7 +24,7 @@ struct TerminalStateTests {
             Issue.record("expected paused to transition to reopening on resume")
             return
         }
-        #expect(reopened == grid)
+        #expect(reopened === store)
         #expect(resumed.status(failed: nil) == Spoken("Reconnecting to the terminal"))
         #expect(resumed.status(failed: "ignored") == Spoken("Reconnecting to the terminal"))
     }
@@ -39,15 +39,15 @@ struct TerminalStateTests {
     }
 
     @Test func endedNeverEntersReopeningOnResume() {
-        let grid = sampleGrid()
+        let store = TerminalGridStore(sampleGrid())
 
-        let endedWithGrid = Seeing.ended("timeout", last: grid).resumed
+        let endedWithGrid = Seeing.ended("timeout", last: store).resumed
         guard case .ended(let whyWithGrid, let lastWithGrid) = endedWithGrid else {
             Issue.record("expected ended with grid to remain ended on resume")
             return
         }
         #expect(whyWithGrid == "timeout")
-        #expect(lastWithGrid == grid)
+        #expect(lastWithGrid === store)
         #expect(endedWithGrid.status(failed: nil) == Spoken("Disconnected: timeout", .high))
 
         let endedWithoutGrid = Seeing.ended("refused", last: nil).resumed
@@ -61,7 +61,7 @@ struct TerminalStateTests {
     }
 
     @Test func openingAndReopeningStayUnchangedOnResume() {
-        let grid = sampleGrid()
+        let store = TerminalGridStore(sampleGrid())
 
         guard case .opening = Seeing.opening.resumed else {
             Issue.record("expected opening to remain opening on resume")
@@ -69,11 +69,11 @@ struct TerminalStateTests {
         }
         #expect(Seeing.opening.status(failed: nil) == nil)
 
-        guard case .reopening(let reopened) = Seeing.reopening(grid).resumed else {
+        guard case .reopening(let reopened) = Seeing.reopening(store).resumed else {
             Issue.record("expected reopening to remain reopening on resume")
             return
         }
-        #expect(reopened == grid)
+        #expect(reopened === store)
     }
 
     @Test func dismissingTakenBackSwitchesToDesktopAndKeepsFitPhoneAvailable() {

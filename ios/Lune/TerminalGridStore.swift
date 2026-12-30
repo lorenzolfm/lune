@@ -1,0 +1,150 @@
+import LunePhone
+import Observation
+
+@Observable
+@MainActor
+final class TerminalGridStore {
+    @ObservationIgnored private var rows: [Row]
+
+    private(set) var revision: UInt64 = 0
+    private(set) var cursor: TerminalCursor?
+    private(set) var hasCursor: Bool
+    private(set) var scrolledBack: UInt32
+    private(set) var scrollback: UInt32
+    private(set) var isScrolledBack: Bool
+    private(set) var atOldest: Bool
+    private(set) var width: UInt16
+    private(set) var rowCount: Int
+    private(set) var foreground: Rgb
+    private(set) var background: Rgb
+
+    init(_ grid: TerminalGrid) {
+        Self.validate(grid)
+        self.rows = grid.rows
+        self.cursor = grid.cursor
+        self.hasCursor = grid.cursor != nil
+        self.scrolledBack = grid.scrolledBack
+        self.scrollback = grid.scrollback
+        self.isScrolledBack = grid.scrolledBack > 0
+        self.atOldest = grid.scrolledBack == grid.scrollback
+        self.width = grid.width
+        self.rowCount = grid.rows.count
+        self.foreground = grid.foreground
+        self.background = grid.background
+        assertInvariants()
+    }
+
+    var halfPage: Int32 {
+        precondition(rowCount > 0, "terminal grid must have at least one row")
+        return Int32(clamping: max(rowCount / 2, 1))
+    }
+
+    var toNow: Int32 {
+        -Int32(clamping: scrolledBack)
+    }
+
+    func apply(_ delta: GridDelta) {
+        TerminalGrid.applyRows(delta, to: &rows, width: width)
+        updateCursor(delta.cursor)
+        updateScrollback(scrolledBack: delta.scrolledBack, scrollback: delta.scrollback)
+        revision &+= 1
+        assertInvariants()
+    }
+
+    func replace(with next: TerminalGrid) {
+        Self.validate(next)
+        rows = next.rows
+        updateCursor(next.cursor)
+        updateScrollback(scrolledBack: next.scrolledBack, scrollback: next.scrollback)
+        if width != next.width { width = next.width }
+        if rowCount != next.rows.count { rowCount = next.rows.count }
+        if foreground != next.foreground { foreground = next.foreground }
+        if background != next.background { background = next.background }
+        revision &+= 1
+        assertInvariants()
+    }
+
+    func row(at index: Int) -> Row {
+        precondition(rows.indices.contains(index), "terminal row index out of bounds")
+        return rows[index]
+    }
+
+    func drawnRows(for visibleRows: Range<Int>?) -> Range<Int> {
+        _ = revision
+        return clampedRows(for: visibleRows)
+    }
+
+    func clampedRows(for visibleRows: Range<Int>?) -> Range<Int> {
+        let count = rows.count
+        guard let visibleRows else { return 0..<count }
+        let lower = min(max(visibleRows.lowerBound, 0), count)
+        let upper = min(max(visibleRows.upperBound, lower), count)
+        precondition(lower >= 0, "clamped lower row bound must be non-negative")
+        precondition(lower <= upper, "clamped row bounds must be ordered")
+        precondition(upper <= count, "clamped upper row bound must not exceed row count")
+        return lower..<upper
+    }
+
+    func spokenLine(at index: Int) -> String {
+        precondition(rows.indices.contains(index), "spoken terminal row index out of bounds")
+        let text = rows[index].text
+        let line = text.isEmpty ? "Blank line" : text
+        guard let cursor, Int(cursor.row) == index else { return line }
+        return "\(line), cursor at column \(Int(cursor.column) + 1)"
+    }
+
+    func withRowsUnsafeBufferPointer<Result>(
+        _ body: (UnsafeBufferPointer<Row>) -> Result
+    ) -> Result {
+        rows.withUnsafeBufferPointer(body)
+    }
+
+    private func updateCursor(_ next: TerminalCursor?) {
+        if cursor != next { cursor = next }
+        let nextHasCursor = next != nil
+        if hasCursor != nextHasCursor { hasCursor = nextHasCursor }
+    }
+
+    private func updateScrollback(
+        scrolledBack nextScrolledBack: UInt32,
+        scrollback nextScrollback: UInt32
+    ) {
+        precondition(nextScrolledBack <= nextScrollback, "scrolledBack exceeds scrollback")
+        if scrolledBack != nextScrolledBack { scrolledBack = nextScrolledBack }
+        if scrollback != nextScrollback { scrollback = nextScrollback }
+        let nextIsScrolledBack = nextScrolledBack > 0
+        if isScrolledBack != nextIsScrolledBack { isScrolledBack = nextIsScrolledBack }
+        let nextAtOldest = nextScrolledBack == nextScrollback
+        if atOldest != nextAtOldest { atOldest = nextAtOldest }
+    }
+
+    private func assertInvariants() {
+        assert(width > 0, "terminal width must be positive")
+        assert(!rows.isEmpty, "terminal rows must not be empty")
+        assert(rowCount == rows.count, "terminal rowCount must match rows.count")
+        assert(scrolledBack <= scrollback, "terminal scrolledBack must not exceed scrollback")
+        assert(isScrolledBack == (scrolledBack > 0), "isScrolledBack must match scrolledBack")
+        assert(atOldest == (scrolledBack == scrollback), "atOldest must match scrollback bounds")
+        assert(hasCursor == (cursor != nil), "hasCursor must match cursor presence")
+        if let cursor {
+            assert(rows.indices.contains(Int(cursor.row)), "terminal cursor row out of bounds")
+            assert(cursor.column < width, "terminal cursor column out of bounds")
+        }
+    }
+
+    private static func validate(_ grid: TerminalGrid) {
+        precondition(grid.width > 0, "terminal width must be positive")
+        precondition(!grid.rows.isEmpty, "terminal rows must not be empty")
+        precondition(
+            grid.scrolledBack <= grid.scrollback,
+            "terminal scrolledBack exceeds scrollback")
+        if let cursor = grid.cursor {
+            precondition(
+                grid.rows.indices.contains(Int(cursor.row)),
+                "terminal cursor row out of bounds")
+            precondition(
+                cursor.column < grid.width,
+                "terminal cursor column out of bounds")
+        }
+    }
+}
