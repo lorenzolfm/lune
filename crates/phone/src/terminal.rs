@@ -2849,6 +2849,52 @@ mod tests {
     }
 
     #[test]
+    fn terminal_input_is_refused_rather_than_dropped_when_queue_fills_or_stream_closes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (says, mut heard) = mpsc::channel(SAID_HELD);
+        let (tell, seen) = watch::channel(Seen::Opening);
+        let view = TerminalView {
+            terminal: key_of(),
+            says,
+            tell: Arc::new(tell),
+            seen: tokio::sync::Mutex::new(seen),
+            reading: runtime.spawn(async {}),
+        };
+
+        for _ in 0..SAID_HELD {
+            view.typed("a", false).unwrap();
+        }
+
+        let Err(Unanswered::Refused { why }) = view.typed("b", false) else {
+            panic!("a full outbound queue must refuse typed input");
+        };
+        assert!(why.summary.contains("wait already"), "{}", why.summary);
+
+        let Err(Unanswered::Refused { why }) = view.pasted("prompt") else {
+            panic!("a full outbound queue must refuse pasted input");
+        };
+        assert!(why.summary.contains("wait already"), "{}", why.summary);
+
+        for _ in 0..SAID_HELD {
+            assert!(heard.try_recv().is_ok());
+        }
+        assert!(matches!(
+            heard.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        drop(heard);
+
+        let Err(Unanswered::Refused { why }) = view.pressed(KeyName::Enter, false) else {
+            panic!("a closed outbound stream must refuse key input");
+        };
+        assert_eq!(why.summary, "the terminal is shown no more");
+    }
+
+    #[test]
     fn size_hold_validates_deduplicates_resizes_and_reports_held_then_end() {
         assert!(TerminalSize::of(0, 24).is_err());
         assert!(TerminalSize::of(80, 0).is_err());
