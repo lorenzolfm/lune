@@ -666,7 +666,8 @@ Exit 0 without `--yes` means there is nothing to delete. Exit 1 means something
 failed: after `--yes`, it says which worktree stayed and why, and the others went.
 Tell the user. If it says it cannot tell where the views are, it deleted nothing.
 Don't delete worktrees or branches yourself instead: it has checked what git
-can't, and the files git ignores go with a worktree, build output included.
+can't, keeping ignored files that differ from the main worktree unless `[prune]`
+in `config.toml` (or its built-in rebuildable defaults) covers them.
 
 Never run it unless the user asked.
 

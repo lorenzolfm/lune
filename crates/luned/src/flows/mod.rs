@@ -833,6 +833,7 @@ impl Actor {
     ) -> Actor {
         registry.set_slots(config.loaded.slots.effective());
         registry.share_turns_in(config.loaded.shared_turns.effective());
+        let prune_config = config.loaded.prune.effective();
         let state_dir = store.state_dir();
         let ship_logs = ShipLogs::in_state(state_dir.clone());
         let shared_turns = shared_turn::SharedTurns::local_in(state_dir.as_deref());
@@ -841,6 +842,7 @@ impl Actor {
             store,
             folders: crate::transcripts::Folders::default(),
             config: config.loaded,
+            prune_config,
             config_stamp: config.stamp,
             #[cfg(test)]
             config_path: None,
@@ -1038,6 +1040,7 @@ struct Actor {
     store: FlowStore,
     folders: crate::transcripts::Folders,
     config: LoadedFlows,
+    prune_config: crate::prune_config::PruneConfig,
     config_stamp: Option<config::ConfigStamp>,
     #[cfg(test)]
     config_path: Option<PathBuf>,
@@ -2065,6 +2068,7 @@ impl Actor {
     fn load_config(&mut self) {
         let previous_slots = self.registry.slots();
         let previous_shared = self.registry.repositories_sharing_turns().clone();
+        let previous_prune = self.prune_config.clone();
         let stamped = self.resolved_config_path().map_or_else(
             || StampedConfig {
                 loaded: LoadedFlows::default(),
@@ -2074,6 +2078,7 @@ impl Actor {
         );
         let slots = stamped.loaded.slots.or_keep(previous_slots);
         let shared = stamped.loaded.shared_turns.or_keep(&previous_shared);
+        let prune = stamped.loaded.prune.or_keep(&previous_prune);
         self.config_stamp = stamped.stamp;
         self.config = stamped.loaded;
         if slots != previous_slots {
@@ -2082,6 +2087,13 @@ impl Actor {
         if shared != previous_shared {
             self.registry.change().share_turns_in(shared);
             self.last_pr_poll.clear();
+        }
+        if prune != previous_prune {
+            self.prune_config = prune;
+            self.cleaning.on_config_changed();
+            if self.registry.change().retry_kept_merged_checkouts() {
+                self.dirty = true;
+            }
         }
     }
 
@@ -4014,15 +4026,19 @@ impl Actor {
             let changed = self.cleaning.collect(registry, &self.worktrees);
             (changed, changed)
         });
-        if self
-            .registry
-            .iter()
-            .any(|(_, run)| run.merged_cleanup().is_some())
-        {
+        if self.registry.iter().any(|(_, run)| {
+            run.merged_cleanup()
+                .is_some_and(lune_domain::flows::MergedCleanup::is_active)
+        }) {
             self.flush_dirty();
             if !self.dirty && !self.persist_blocked {
-                self.cleaning
-                    .start_due(&self.registry, &self.worktrees, &self.core, &self.layouts);
+                self.cleaning.start_due(
+                    &self.registry,
+                    &self.worktrees,
+                    &self.core,
+                    &self.layouts,
+                    &self.prune_config,
+                );
             }
         }
         let due_retries: Vec<WorktreeId> = self

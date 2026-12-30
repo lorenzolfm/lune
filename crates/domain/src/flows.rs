@@ -3190,6 +3190,7 @@ pub enum MergedCleanup {
         submitted: SubmittedMerge,
     },
     Remove(LandingCheckout),
+    Kept(LandingCheckout),
     DeleteBranch(LandingCheckout),
     CloseRow(#[serde(with = "checkout_folder")] Dir),
 }
@@ -3200,9 +3201,15 @@ impl MergedCleanup {
         match self {
             Self::Confirm { checkout, .. }
             | Self::Remove(checkout)
+            | Self::Kept(checkout)
             | Self::DeleteBranch(checkout) => &checkout.location.folder,
             Self::CloseRow(folder) => folder,
         }
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self, Self::Kept(_))
     }
 }
 
@@ -14550,6 +14557,28 @@ impl FlowRegistry {
         true
     }
 
+    pub fn keep_merged_checkout(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::Remove(checkout)) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::Kept(checkout.clone()));
+        true
+    }
+
+    pub fn retry_kept_merged_checkouts(&mut self) -> bool {
+        let mut changed = false;
+        for run in self.flows.values_mut() {
+            if let Some(MergedCleanup::Kept(checkout)) = &run.merged_cleanup {
+                run.merged_cleanup = Some(MergedCleanup::Remove(checkout.clone()));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn settle_merged_checkout(&mut self, worktree: WorktreeId) -> bool {
         self.flows
             .get_mut(&worktree)
@@ -16158,11 +16187,15 @@ impl FlowRegistry {
                 .then_some(id)
             })
             .collect();
-        self.apply_daemon_restart(|run| {
+        let mut outcome = self.apply_daemon_restart(|run| {
             run.phase
                 .batch_leader()
                 .is_none_or(|leader| !waiting_batch_leaders.contains(&leader))
-        })
+        });
+        if self.retry_kept_merged_checkouts() {
+            outcome.changed = true;
+        }
+        outcome
     }
 
     pub fn on_mux_replaced(&mut self, lost_views: &BTreeSet<ViewId>) -> DaemonRestartOutcome {
@@ -20603,6 +20636,70 @@ mod tests {
         assert!(!restored.worktree_removed(wt(1)));
         assert!(restored.settle_merged_checkout(wt(1)));
         assert!(!restored.settle_merged_checkout(wt(1)));
+    }
+
+    #[test]
+    fn kept_merged_checkouts_persist_and_retry_on_config_change_or_daemon_restart() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Interactive, 'a');
+        let snapshot = green('a', MergeStateStatus::Clean);
+        polled(&mut registry, 1, snapshot.clone(), 1100);
+        let mut merged = snapshot;
+        merged.state = PrState::Merged;
+        polled(&mut registry, 1, merged, 1200);
+        assert_eq!(
+            registry.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Remove(pushed(oid('a'))))
+        );
+        assert!(registry.keep_merged_checkout(wt(1)));
+        assert!(!registry.keep_merged_checkout(wt(1)));
+        assert_eq!(
+            registry.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Kept(pushed(oid('a'))))
+        );
+        assert!(
+            !registry
+                .get(wt(1))
+                .unwrap()
+                .merged_cleanup()
+                .unwrap()
+                .is_active()
+        );
+        assert!(!registry.get(wt(1)).unwrap().recovers_missing_worktree());
+
+        let saved = serde_json::to_string(&registry).unwrap();
+        let mut reloaded: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            reloaded.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Kept(pushed(oid('a'))))
+        );
+
+        let restart = reloaded.on_daemon_restarted_detailed();
+        assert!(restart.changed);
+        assert_eq!(
+            reloaded.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Remove(pushed(oid('a'))))
+        );
+        assert!(
+            reloaded
+                .get(wt(1))
+                .unwrap()
+                .merged_cleanup()
+                .unwrap()
+                .is_active()
+        );
+
+        assert!(reloaded.keep_merged_checkout(wt(1)));
+        assert!(reloaded.retry_kept_merged_checkouts());
+        assert!(!reloaded.retry_kept_merged_checkouts());
+        assert_eq!(
+            reloaded.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Remove(pushed(oid('a'))))
+        );
+
+        assert!(reloaded.keep_merged_checkout(wt(1)));
+        assert_eq!(reloaded.retain_worktrees(|_| false), []);
+        assert!(reloaded.get(wt(1)).is_none());
     }
 
     #[test]

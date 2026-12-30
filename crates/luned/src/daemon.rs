@@ -1883,8 +1883,13 @@ impl Daemon for Host {
         }
         let local = self.host_local().await?.into_local();
         let answer = late(move || {
+            let loaded = crate::prune_config::load();
+            for warning in &loaded.warnings {
+                log::say(&format!("config.toml: {warning}"));
+            }
             let occupied = || Occupied::of(&local, Lunes::running()?);
-            let planned = prunes::plan(&dir, occupied).map_err(PreconditionFailed::new)?;
+            let planned =
+                prunes::plan(&dir, occupied, &loaded.config).map_err(PreconditionFailed::new)?;
             Ok::<_, PreconditionFailed>(PrunesResponse::from(planned.plan()))
         });
         Ok(Response::new(self.counted(answer)))
@@ -1914,13 +1919,17 @@ impl Daemon for Host {
             .map_err(InvalidRequest::new)?;
         let core = self.core.clone();
         let answer = late(move || {
+            let loaded = crate::prune_config::load();
+            for warning in &loaded.warnings {
+                log::say(&format!("config.toml: {warning}"));
+            }
             let occupied = || {
                 let local = core::ask(&core, Command::HostLocal)
                     .ok_or("luned's core did not say")?
                     .into_local();
                 Occupied::of(&local, Lunes::running()?)
             };
-            let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied)
+            let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied, &loaded.config)
                 .map_err(PreconditionFailed::new)?;
             if let prunes::Pruned::Went(outcomes) = &pruned {
                 let dropped: Vec<Dir> = outcomes

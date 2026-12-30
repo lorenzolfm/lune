@@ -421,6 +421,59 @@ Turn `shared_turns` on and update `lune` on every machine that ships the
 repository: a machine running an older `luned`, or without the repository
 listed, lands without waiting for the others.
 
+### Cleaning up merged worktrees
+
+When a ship flow lands, `luned` removes the merged worktree and its local
+branch, and `lune prune` uses the same rule so the two never disagree. A merged
+worktree stays if it has uncommitted changes, a commit that is not in the pull
+request, an active terminal or view (the finished ship's own log view does not
+count), or an ignored file that cannot be made again and differs from the main
+worktree.
+
+Ignored files do not keep a merged worktree when:
+
+- They match a rebuildable pattern (below), sit inside a directory marked with a
+  valid `CACHEDIR.TAG`, or are Nix `result` / `result-*` symlinks.
+- They are identical to the file or symlink at the same path in the main
+  worktree (such as a copied or symlinked `.env`).
+
+Any other ignored file keeps the worktree, and `luned` logs only the files that
+kept it. Kept merged worktrees are tried again automatically after `config.toml`
+changes and when `luned` starts.
+
+Configure the patterns under `[prune]` in `~/.config/lune/config.toml`:
+
+```toml
+[prune]
+extra_rebuildable = [".pre-commit-config.yaml"]
+
+[prune.projects.my-app]
+rebuildable = ["test.db", "web/generated/"]
+```
+
+- `rebuildable` replaces the built-in default list when set (an empty list `[]`
+  disables the default patterns, leaving `CACHEDIR.TAG`, Nix `result` links, and
+  main-worktree matches active).
+- `extra_rebuildable` adds patterns for every project on top of `rebuildable`.
+- `[prune.projects.<project>].rebuildable` adds patterns for one project, keyed
+  by the repository's folder name.
+
+Patterns follow `.gitignore` matching: `*` and `?` match within one path
+segment, `**` matches zero or more segments, a trailing `/` (or `/**`) matches
+directories only, and a leading or internal `/` anchors the pattern to the
+worktree root. Negation (`!`) is not supported.
+
+Default `rebuildable` patterns:
+
+`.DS_Store`, `.astro/`, `.build/`, `.cache/`, `.coverage`, `.direnv/`,
+`.eslintcache`, `.gradle/`, `.mypy_cache/`, `.next/`, `.nox/`, `.nuxt/`,
+`.output/`, `.parcel-cache/`, `.pnpm-store/`, `.pytest_cache/`, `.ruff_cache/`,
+`.svelte-kit/`, `.tox/`, `.turbo/`, `.venv/`, `.vite/`, `.wrangler/`,
+`.zig-cache/`, `DerivedData/`, `__pycache__/`, `build/`, `coverage/`, `dist/`,
+`htmlcov/`, `mutants.out/`, `node_modules/`, `out/`, `storybook-static/`,
+`target/`, `venv/`, `zig-out/`, `*.egg-info/`, `*.pb.go`, `*.pyc`, `*.pyo`,
+`*.tsbuildinfo`, `*_pb2.py`, `*_pb2.pyi`.
+
 ### Launch options for agents
 
 An agent you start yourself takes a model, a reasoning effort and a permission
