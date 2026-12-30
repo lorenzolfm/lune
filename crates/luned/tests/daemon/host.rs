@@ -258,6 +258,37 @@ if [ -f "$pulls/every-ask-limited" ] && [ "$*" != "api rate_limit" ]; then
     echo "GraphQL: API rate limit already exceeded for user ID 1." >&2
     exit 1
 fi
+if [ "$1 $2 $3" = "event subscription list" ]; then
+    if [ -f "$pulls/subscription-list-fails" ]; then
+        cat "$pulls/subscription-list-fails" >&2
+        exit 1
+    fi
+    subs="$pulls/subscriptions"
+    printf '['
+    first=1
+    if [ -d "$subs" ]; then
+        for file in "$subs"/*; do
+            [ -f "$file" ] || continue
+            id=${file##*/}
+            url=$(cat "$file")
+            [ "$first" = 1 ] || printf ','
+            first=0
+            printf '{"id":"%s","resourceUrl":"%s"}' "$id" "$url"
+        done
+    fi
+    printf ']\n'
+    exit 0
+fi
+if [ "$1 $2 $3" = "event subscription delete" ]; then
+    id=$4
+    echo "$id" >> "$pulls/subscriptions-deleted"
+    if [ -f "$pulls/subscription-delete-fails" ]; then
+        cat "$pulls/subscription-delete-fails" >&2
+        exit 1
+    fi
+    rm -f "$pulls/subscriptions/$id"
+    exit 0
+fi
 if [ "$1 $2" = "event listen" ]; then
     resource=
     for arg; do
@@ -275,6 +306,21 @@ if [ "$1 $2" = "event listen" ]; then
         while [ -d "$pulls" ]; do sleep 1; done
         exit 0
     fi
+    subs="$pulls/subscriptions"
+    mkdir -p "$subs"
+    if [ -f "$pulls/subscription-limit" ] && [ ! -f "$subs/sub-$number" ]; then
+        limit=$(cat "$pulls/subscription-limit")
+        count=0
+        for file in "$subs"/*; do
+            [ -f "$file" ] && count=$((count + 1))
+        done
+        if [ "$count" -ge "$limit" ]; then
+            echo "invalid subscription request: HTTP 422: Subscription limit exceeded. Delete a subscription, or wait for one to expire." >&2
+            exit 1
+        fi
+    fi
+    printf '%s' "$resource" > "$subs/.sub-$number.$$"
+    mv "$subs/.sub-$number.$$" "$subs/sub-$number"
     told=0
     while [ -f "$events/$number.$((told + 1))" ]; do told=$((told + 1)); done
     echo "Listening for events." >&2
@@ -556,6 +602,54 @@ finish_pr_view "$?"
 
     pub fn refuse_listens(&self, why: &str) {
         fs::write(self.pulls.join("listens-refused"), format!("{why}\n")).unwrap();
+    }
+
+    pub fn subscription(&self, id: &str, url: &str) {
+        let subs = self.pulls.join("subscriptions");
+        fs::create_dir_all(&subs).unwrap();
+        let writing = subs.join(format!(".{id}.writing"));
+        fs::write(&writing, url).unwrap();
+        fs::rename(writing, subs.join(id)).unwrap();
+    }
+
+    pub fn subscription_limit(&self, limit: usize) {
+        fs::write(self.pulls.join("subscription-limit"), format!("{limit}\n")).unwrap();
+    }
+
+    pub fn fail_subscription_deletes(&self, why: &str) {
+        fs::write(
+            self.pulls.join("subscription-delete-fails"),
+            format!("{why}\n"),
+        )
+        .unwrap();
+    }
+
+    pub fn subscriptions(&self) -> Vec<(String, String)> {
+        let subs = self.pulls.join("subscriptions");
+        let Ok(entries) = fs::read_dir(&subs) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = entries
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_str()?.to_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let url = fs::read_to_string(entry.path()).ok()?;
+                Some((name, url))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn deleted_subscriptions(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("subscriptions-deleted")) {
+            Ok(deleted) => deleted.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh deleted does not read: {error}"),
+        }
     }
 
     pub fn tell(&self, number: u32, event: &str) {

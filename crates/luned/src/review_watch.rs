@@ -459,7 +459,12 @@ fn fetch_pull_activity_with(
             github::LIMIT,
         )
         .map_err(|error| error.to_string())?;
-    parse_pull_activity(&stdout, pr)
+    let fetched = parse_pull_activity(&stdout, pr)?;
+    github::client().note_pull_state(
+        pr.as_pull_page(),
+        github::client::PullStanding::of_open(fetched.snapshot.state == PullActivityState::Open),
+    );
+    Ok(fetched)
 }
 
 pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPullActivity, String> {

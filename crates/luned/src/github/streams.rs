@@ -1,22 +1,23 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read};
 use std::mem;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_protocol::github::PullPage;
+use lune_protocol::github::{GitHubPullPage, PullPage};
 use rustix::process::Signal;
 use serde::Deserialize;
 
 use super::Answered;
 use crate::git;
 use crate::log;
-use crate::program::Alone;
+use crate::panics::{self, Panicked};
+use crate::program::{self, Alone, Cancel, Ran, Wanted as ProgramWanted};
 
 pub(super) const EVENTS: [&str; 5] = [
     "com.github.pull_request.check_suite.status.changed.v1",
@@ -64,12 +65,33 @@ const LAPSED: &str = "Timed out waiting for events";
 
 const UNSUPPORTED: &str = "unknown command \"event\"";
 
+const LIMIT_EXCEEDED: &str = "subscription limit exceeded";
+
 const REFUSED: [&str; 3] = ["HTTP 401", "HTTP 403", "HTTP 422"];
+
+const SUBSCRIPTIONS_LIMIT: usize = 500;
+
+const CLEANUP_PAGES_MAX: usize = 512;
+
+const FOLLOWED_MAX: usize = 512;
+
+const SUBSCRIPTION_ID_BYTES_MAX: usize = 256;
+
+const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
+
+const CLEANUP_BATCH_LIMIT: Duration = Duration::from_secs(60);
 
 const _: () = assert!(STREAMS_MAX > 0);
 const _: () = assert!(RETRY_FIRST.as_nanos() <= RETRY_MAX.as_nanos());
 const _: () = assert!(GATHER.as_nanos() < RETRY_FIRST.as_nanos());
 const _: () = assert!(SAID_LINES_MAX > 0);
+const _: () = assert!(SUBSCRIPTIONS_LIMIT > 0);
+const _: () = assert!(CLEANUP_PAGES_MAX > 0);
+const _: () = assert!(super::client::FINISHED_PULLS_MAX <= CLEANUP_PAGES_MAX);
+const _: () = assert!(FOLLOWED_MAX > 0);
+const _: () = assert!(SUBSCRIPTION_ID_BYTES_MAX > 0);
+const _: () = assert!(CLEANUP_LIMIT.as_secs() > 0);
+const _: () = assert!(CLEANUP_LIMIT.as_secs() <= CLEANUP_BATCH_LIMIT.as_secs());
 
 pub(super) type Id = u64;
 
@@ -86,23 +108,54 @@ pub(super) struct Wanted {
     pub(super) pending: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanKind {
+    Targeted,
+    Sweep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FollowedState {
+    Tentative,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Followed {
+    order: u64,
+    state: FollowedState,
+}
+
 enum Children {
     Running(HashMap<String, Live>),
     Ended,
 }
 
 #[derive(Clone)]
-pub struct Listeners(Arc<Mutex<Children>>);
+pub struct Listeners {
+    children: Arc<Mutex<Children>>,
+    cancel: Arc<Cancel>,
+}
 
 impl Default for Listeners {
     fn default() -> Listeners {
-        Listeners(Arc::new(Mutex::new(Children::Running(HashMap::new()))))
+        Listeners::new().0
     }
 }
 
 impl Listeners {
+    fn new() -> (Listeners, ProgramWanted) {
+        let (cancel, wanted) = program::cancel();
+        let listeners = Listeners {
+            children: Arc::new(Mutex::new(Children::Running(HashMap::new()))),
+            cancel: Arc::new(cancel),
+        };
+        (listeners, wanted)
+    }
+
     pub fn end(&self) {
-        let ended = mem::replace(&mut *locked(&self.0), Children::Ended);
+        self.cancel.give_up();
+        let ended = mem::replace(&mut *locked(&self.children), Children::Ended);
         if let Children::Running(live) = ended {
             for (_, live) in live {
                 super::client::shared().set_stream_listening(live.page.url(), false);
@@ -112,7 +165,7 @@ impl Listeners {
     }
 
     fn live<T>(&self, each: impl FnOnce(&mut HashMap<String, Live>) -> T) -> Option<T> {
-        match &mut *locked(&self.0) {
+        match &mut *locked(&self.children) {
             Children::Running(live) => Some(each(live)),
             Children::Ended => None,
         }
@@ -130,6 +183,232 @@ impl Listeners {
             live.remove(&url)
         };
         self.live(removed).flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CleanupWorker {
+    #[default]
+    Idle,
+    Running {
+        sweep: bool,
+    },
+}
+
+#[derive(Default)]
+struct CleanupState {
+    targets: HashSet<GitHubPullPage>,
+    worker: CleanupWorker,
+}
+
+impl CleanupState {
+    fn enqueue(&mut self, pages: &[GitHubPullPage]) {
+        for page in pages {
+            if self.targets.len() >= CLEANUP_PAGES_MAX {
+                break;
+            }
+            self.targets.insert(page.clone());
+        }
+        assert!(self.targets.len() <= CLEANUP_PAGES_MAX);
+    }
+}
+
+struct CleanupGuard {
+    state: Arc<Mutex<CleanupState>>,
+    wanted: ProgramWanted,
+    tell: Sender<Answered>,
+    wake: SyncSender<()>,
+    pending_sweep: bool,
+    finished: bool,
+}
+
+impl CleanupGuard {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let queued_sweep = {
+            let mut state = locked_cleanup(&self.state);
+            let queued = matches!(state.worker, CleanupWorker::Running { sweep: true });
+            state.worker = CleanupWorker::Idle;
+            queued
+        };
+        if (self.pending_sweep || queued_sweep)
+            && self.wanted.still()
+            && self
+                .tell
+                .send(Answered::StreamCleaned {
+                    kind: CleanKind::Sweep,
+                    deleted: 0,
+                })
+                .is_ok()
+        {
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
+struct Cleanup {
+    state: Arc<Mutex<CleanupState>>,
+    wanted: ProgramWanted,
+    tell: Sender<Answered>,
+    wake: SyncSender<()>,
+}
+
+impl Cleanup {
+    fn new(wanted: ProgramWanted, tell: Sender<Answered>, wake: SyncSender<()>) -> Cleanup {
+        Cleanup {
+            state: Arc::new(Mutex::new(CleanupState::default())),
+            wanted,
+            tell,
+            wake,
+        }
+    }
+
+    fn drop_wanted(&self, wanted: &HashSet<GitHubPullPage>) {
+        if wanted.is_empty() {
+            return;
+        }
+        let mut state = locked_cleanup(&self.state);
+        state.targets.retain(|page| !wanted.contains(page));
+    }
+
+    fn delete_all(&self, pages: &[GitHubPullPage]) {
+        if pages.is_empty() || !self.wanted.still() {
+            return;
+        }
+        let spawn = {
+            let mut state = locked_cleanup(&self.state);
+            state.enqueue(pages);
+            if state.targets.is_empty() || matches!(state.worker, CleanupWorker::Running { .. }) {
+                false
+            } else {
+                state.worker = CleanupWorker::Running { sweep: false };
+                true
+            }
+        };
+        if spawn && !self.spawn_worker() {
+            locked_cleanup(&self.state).worker = CleanupWorker::Idle;
+        }
+    }
+
+    fn sweep(&self, pages: &[GitHubPullPage]) -> bool {
+        if !self.wanted.still() {
+            return false;
+        }
+        let spawn = {
+            let mut state = locked_cleanup(&self.state);
+            state.enqueue(pages);
+            let empty = state.targets.is_empty();
+            match &mut state.worker {
+                CleanupWorker::Idle if empty => return false,
+                CleanupWorker::Idle => {
+                    state.worker = CleanupWorker::Running { sweep: true };
+                    true
+                }
+                CleanupWorker::Running { sweep } => {
+                    *sweep = true;
+                    false
+                }
+            }
+        };
+        if spawn && !self.spawn_worker() {
+            locked_cleanup(&self.state).worker = CleanupWorker::Idle;
+            return false;
+        }
+        true
+    }
+
+    fn spawn_worker(&self) -> bool {
+        let state = Arc::clone(&self.state);
+        let wanted = self.wanted.clone();
+        let tell = self.tell.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("gh event clean".to_owned())
+            .spawn(move || {
+                let mut guard = CleanupGuard {
+                    state,
+                    wanted,
+                    tell,
+                    wake,
+                    pending_sweep: false,
+                    finished: false,
+                };
+                loop {
+                    let (targets, kind) = {
+                        let mut state = locked_cleanup(&guard.state);
+                        let sweep = match &mut state.worker {
+                            CleanupWorker::Running { sweep } => mem::replace(sweep, false),
+                            CleanupWorker::Idle => {
+                                unreachable!("a running cleanup worker owns the running state");
+                            }
+                        };
+                        if !guard.wanted.still() || (state.targets.is_empty() && !sweep) {
+                            state.worker = CleanupWorker::Idle;
+                            drop(state);
+                            guard.finish();
+                            return;
+                        }
+                        let kind = if sweep {
+                            CleanKind::Sweep
+                        } else {
+                            CleanKind::Targeted
+                        };
+                        (mem::take(&mut state.targets), kind)
+                    };
+                    assert!(
+                        !targets.is_empty() || kind == CleanKind::Sweep,
+                        "cleanup worker wakes only for targets or a sweep"
+                    );
+                    guard.pending_sweep = kind == CleanKind::Sweep;
+                    let deleted = if targets.is_empty() {
+                        0
+                    } else {
+                        panics::contained(|| delete_subscriptions(&targets, &guard.wanted))
+                            .unwrap_or_else(|Panicked| {
+                                log::say("gh event subscription cleanup panicked");
+                                0
+                            })
+                    };
+                    if !guard.wanted.still() {
+                        locked_cleanup(&guard.state).worker = CleanupWorker::Idle;
+                        guard.finish();
+                        return;
+                    }
+                    if kind == CleanKind::Sweep || deleted > 0 {
+                        let sent = guard
+                            .tell
+                            .send(Answered::StreamCleaned { kind, deleted })
+                            .is_ok();
+                        guard.pending_sweep = false;
+                        if sent {
+                            let _ = guard.wake.try_send(());
+                        } else {
+                            locked_cleanup(&guard.state).worker = CleanupWorker::Idle;
+                            guard.finish();
+                            return;
+                        }
+                    } else {
+                        guard.pending_sweep = false;
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(error) => {
+                log::say(&format!(
+                    "gh event subscription cleanup could not start: {error}"
+                ));
+                false
+            }
+        }
     }
 }
 
@@ -156,14 +435,97 @@ struct Retry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Off {
-    until: Instant,
-    why: String,
+enum Off {
+    Refused {
+        until: Instant,
+        why: String,
+        probe: Option<Id>,
+        since_id: Id,
+    },
+    Sweeping {
+        fallback_until: Instant,
+        why: String,
+        freed: bool,
+    },
+    ProbingAfterSweep {
+        why: String,
+        probe: Option<Id>,
+        since_id: Id,
+    },
+    LimitExhausted {
+        until: Instant,
+        why: String,
+        probe: Option<Id>,
+        since_id: Id,
+    },
+}
+
+impl Off {
+    fn why(&self) -> &str {
+        match self {
+            Off::Refused { why, .. }
+            | Off::Sweeping { why, .. }
+            | Off::ProbingAfterSweep { why, .. }
+            | Off::LimitExhausted { why, .. } => why.as_str(),
+        }
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        match self {
+            Off::Refused { until, .. } | Off::LimitExhausted { until, .. } => Some(*until),
+            Off::Sweeping { .. } | Off::ProbingAfterSweep { .. } => None,
+        }
+    }
+
+    fn probe_slot(&mut self, now: Instant, live_has: impl Fn(Id) -> bool) -> bool {
+        match self {
+            Off::Sweeping { .. } => false,
+            Off::Refused { until, .. } | Off::LimitExhausted { until, .. } if now < *until => false,
+            Off::Refused { probe, .. }
+            | Off::ProbingAfterSweep { probe, .. }
+            | Off::LimitExhausted { probe, .. } => {
+                if let Some(id) = *probe
+                    && !live_has(id)
+                {
+                    *probe = None;
+                }
+                probe.is_none()
+            }
+        }
+    }
+
+    fn set_probe(&mut self, id: Id) {
+        match self {
+            Off::Refused { probe, .. }
+            | Off::ProbingAfterSweep { probe, .. }
+            | Off::LimitExhausted { probe, .. } => {
+                assert!(probe.is_none(), "at most one probe stream runs at a time");
+                *probe = Some(id);
+            }
+            Off::Sweeping { .. } => unreachable!("no stream starts while sweeping"),
+        }
+    }
+
+    fn allows_clear_on_listening(&self, id: Id) -> bool {
+        match self {
+            Off::Sweeping { .. } => false,
+            Off::Refused {
+                probe, since_id, ..
+            }
+            | Off::ProbingAfterSweep {
+                probe, since_id, ..
+            }
+            | Off::LimitExhausted {
+                probe, since_id, ..
+            } => probe.map_or(id >= *since_id, |probe_id| id == probe_id),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     Lapsed,
+    LimitExceeded(String),
     Refused(String),
     Broke(String),
     Silent,
@@ -172,23 +534,35 @@ pub(super) enum Failure {
 
 pub(super) struct Streams {
     children: Listeners,
+    cleanup: Cleanup,
     tell: Sender<Answered>,
     wake: SyncSender<()>,
     ids: Id,
+    followed: HashMap<GitHubPullPage, Followed>,
+    followed_order: u64,
+    wanted_keys: HashSet<GitHubPullPage>,
     retries: HashMap<String, Retry>,
     off: Option<Off>,
+    swept_before_id: Id,
     checked: Option<Instant>,
 }
 
 impl Streams {
     pub(super) fn new(tell: Sender<Answered>, wake: SyncSender<()>) -> Streams {
+        let (children, cleanup_wanted) = Listeners::new();
+        let cleanup = Cleanup::new(cleanup_wanted, tell.clone(), wake.clone());
         Streams {
-            children: Listeners::default(),
+            children,
+            cleanup,
             tell,
             wake,
             ids: 0,
+            followed: HashMap::new(),
+            followed_order: 0,
+            wanted_keys: HashSet::new(),
             retries: HashMap::new(),
             off: None,
+            swept_before_id: 0,
             checked: None,
         }
     }
@@ -211,6 +585,13 @@ impl Streams {
             "stream checks move forward in time"
         );
         self.checked = Some(now);
+        self.wanted_keys.clear();
+        for it in wanted {
+            if let Ok(page) = GitHubPullPage::from_pull_page(it.page.clone()) {
+                self.wanted_keys.insert(page);
+            }
+        }
+        self.cleanup.drop_wanted(&self.wanted_keys);
         let is_wanted = |url: &str| wanted.iter().any(|it| it.page.url() == url);
         let unwanted = |live: &mut HashMap<String, Live>| {
             let unwanted: Vec<Live> = live
@@ -223,11 +604,29 @@ impl Streams {
             super::client::shared().set_stream_listening(live.page.url(), false);
             stop(live.alone);
         }
+        let client = super::client::shared();
+        let mut to_delete = Vec::new();
+        self.followed.retain(|page, _| {
+            if !self.wanted_keys.contains(page) && client.is_pull_finished(page) {
+                to_delete.push(page.clone());
+                return false;
+            }
+            true
+        });
+        if !to_delete.is_empty() {
+            self.cleanup.delete_all(&to_delete);
+        }
         self.retries.retain(|url, _| is_wanted(url));
-        let most = match &self.off {
+        let start_limit = match &mut self.off {
             None => STREAMS_MAX,
-            Some(off) if now < off.until => 0,
-            Some(_) => 1,
+            Some(off) => {
+                let live_has = |id: Id| {
+                    self.children
+                        .live(|live| live.values().any(|it| it.id == id))
+                        == Some(true)
+                };
+                usize::from(off.probe_slot(now, live_has))
+            }
         };
         let mut fresh: BTreeMap<&str, (&PullPage, bool)> = BTreeMap::new();
         for it in wanted {
@@ -237,12 +636,23 @@ impl Streams {
         }
         let mut fresh: Vec<(&PullPage, bool)> = fresh.into_values().collect();
         fresh.sort_by_key(|&(_, pending)| Reverse(pending));
+        let mut started: usize = 0;
         for (page, _) in fresh {
-            let room = |live: &mut HashMap<String, Live>| live.len() < most;
+            if started >= start_limit {
+                break;
+            }
+            let room = |live: &mut HashMap<String, Live>| live.len() < STREAMS_MAX;
             if self.children.live(room) != Some(true) {
                 break;
             }
-            self.start(page, now);
+            if let Some(id) = self.start(page, now) {
+                started += 1;
+                if let Some(off) = &mut self.off {
+                    off.set_probe(id);
+                }
+            } else if self.off.is_some() {
+                break;
+            }
         }
         self.children.live(|live| {
             assert!(live.len() <= STREAMS_MAX, "streams are bounded");
@@ -260,10 +670,19 @@ impl Streams {
                     live.told.listening.swap(false, Ordering::AcqRel);
                     live.page.clone()
                 })?;
+                if let Ok(github_page) = GitHubPullPage::from_pull_page(page.clone()) {
+                    self.note_followed(&github_page, FollowedState::Confirmed);
+                }
                 super::client::shared().set_stream_listening(page.url(), true);
                 super::client::shared().invalidate_pull(&page);
                 self.retries.remove(page.url());
-                self.off = None;
+                if self
+                    .off
+                    .as_ref()
+                    .is_some_and(|off| off.allows_clear_on_listening(id))
+                {
+                    self.off = None;
+                }
                 Some(page)
             }
             Heard::Detached => {
@@ -284,15 +703,78 @@ impl Streams {
                 if let Some(ended) = self.children.remove(id) {
                     super::client::shared().set_stream_listening(ended.page.url(), false);
                     stop(ended.alone);
-                    self.failed(&ended.page, failure, now);
+                    if matches!(failure, Failure::Refused(_) | Failure::LimitExceeded(_))
+                        && let Ok(github_page) = GitHubPullPage::from_pull_page(ended.page.clone())
+                        && self
+                            .followed
+                            .get(&github_page)
+                            .is_some_and(|entry| entry.state == FollowedState::Tentative)
+                    {
+                        self.followed.remove(&github_page);
+                    }
+                    self.failed(ended.id, &ended.page, failure, now);
                 }
                 None
             }
         }
     }
 
+    pub(super) fn cleaned(&mut self, kind: CleanKind, deleted: usize, now: Instant) {
+        assert!(
+            self.checked.is_none_or(|was| was <= now),
+            "cleanup completions move forward in time"
+        );
+        assert!(deleted <= SUBSCRIPTIONS_LIMIT);
+        if deleted > 0 {
+            self.swept_before_id = self.ids;
+        }
+        let Some(off) = self.off.take() else {
+            return;
+        };
+        self.off = Some(match off {
+            Off::Sweeping {
+                fallback_until,
+                why,
+                mut freed,
+            } => {
+                if deleted > 0 {
+                    freed = true;
+                }
+                match kind {
+                    CleanKind::Targeted => Off::Sweeping {
+                        fallback_until,
+                        why,
+                        freed,
+                    },
+                    CleanKind::Sweep if freed => {
+                        self.swept_before_id = self.ids;
+                        Off::ProbingAfterSweep {
+                            why,
+                            probe: None,
+                            since_id: self.ids,
+                        }
+                    }
+                    CleanKind::Sweep => Off::LimitExhausted {
+                        until: fallback_until,
+                        why,
+                        probe: None,
+                        since_id: self.ids,
+                    },
+                }
+            }
+            Off::LimitExhausted { why, .. } if deleted > 0 => Off::ProbingAfterSweep {
+                why,
+                probe: None,
+                since_id: self.ids,
+            },
+            other @ (Off::Refused { .. }
+            | Off::ProbingAfterSweep { .. }
+            | Off::LimitExhausted { .. }) => other,
+        });
+    }
+
     pub(super) fn troubles(&self) -> impl Iterator<Item = &str> {
-        let off = self.off.iter().map(|off| off.why.as_str());
+        let off = self.off.iter().map(Off::why);
         off.chain(self.retries.values().map(|retry| retry.why.as_str()))
     }
 
@@ -300,10 +782,39 @@ impl Streams {
         let retries = self.retries.values().map(|retry| retry.at);
         self.off
             .iter()
-            .map(|off| off.until)
+            .filter_map(Off::wake_at)
             .chain(retries)
             .filter(|at| self.checked.is_none_or(|checked| checked < *at))
             .min()
+    }
+
+    fn note_followed(&mut self, page: &GitHubPullPage, state: FollowedState) {
+        self.followed_order = self
+            .followed_order
+            .checked_add(1)
+            .expect("followed pull order fits a u64");
+        let order = self.followed_order;
+        if let Some(entry) = self.followed.get_mut(page) {
+            entry.order = order;
+            if state == FollowedState::Confirmed {
+                entry.state = FollowedState::Confirmed;
+            }
+            return;
+        }
+        if self.followed.len() >= FOLLOWED_MAX
+            && let Some(oldest) = self
+                .followed
+                .iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(oldest, _)| oldest.clone())
+        {
+            self.followed.remove(&oldest);
+            assert!(self.followed.len() < FOLLOWED_MAX);
+        }
+        self.followed
+            .insert(page.clone(), Followed { order, state });
+        assert!(self.followed.contains_key(page));
+        assert!(self.followed.len() <= FOLLOWED_MAX);
     }
 
     fn startable(&self, page: &PullPage, now: Instant) -> bool {
@@ -319,15 +830,68 @@ impl Streams {
             .is_none_or(|retry| retry.at <= now)
     }
 
-    fn failed(&mut self, page: &PullPage, failure: Failure, now: Instant) {
+    fn sweep_candidates(&self) -> Vec<GitHubPullPage> {
+        let live_keys: HashSet<GitHubPullPage> = self
+            .children
+            .live(|live| {
+                live.values()
+                    .filter_map(|it| GitHubPullPage::from_pull_page(it.page.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        super::client::shared()
+            .finished_pulls()
+            .into_iter()
+            .filter(|page| !self.wanted_keys.contains(page) && !live_keys.contains(page))
+            .collect()
+    }
+
+    fn failed(&mut self, id: Id, page: &PullPage, failure: Failure, now: Instant) {
         let url = page.url();
         let ended = match failure {
             Failure::Lapsed => return,
+            Failure::LimitExceeded(why) => {
+                if id < self.swept_before_id {
+                    return;
+                }
+                if matches!(self.off, Some(Off::Sweeping { .. })) {
+                    return;
+                }
+                let why = format!("gh event listen said {why:?}, so pull requests are polled");
+                if matches!(self.off, Some(Off::ProbingAfterSweep { .. })) {
+                    self.off = Some(Off::LimitExhausted {
+                        until: now + OFF,
+                        why,
+                        probe: None,
+                        since_id: self.ids,
+                    });
+                    return;
+                }
+                let finished = self.sweep_candidates();
+                let started = self.cleanup.sweep(&finished);
+                self.off = Some(if started {
+                    Off::Sweeping {
+                        fallback_until: now + OFF,
+                        why,
+                        freed: false,
+                    }
+                } else {
+                    Off::LimitExhausted {
+                        until: now + OFF,
+                        why,
+                        probe: None,
+                        since_id: self.ids,
+                    }
+                });
+                return;
+            }
             Failure::Refused(why) => {
                 let why = format!("gh event listen said {why:?}, so pull requests are polled");
-                self.off = Some(Off {
+                self.off = Some(Off::Refused {
                     until: now + OFF,
                     why,
+                    probe: None,
+                    since_id: self.ids,
                 });
                 return;
             }
@@ -349,8 +913,9 @@ impl Streams {
         self.retries.insert(url.to_owned(), retry);
     }
 
-    fn start(&mut self, page: &PullPage, now: Instant) {
-        assert!(page.is_on_github(), "only github.com sends events");
+    fn start(&mut self, page: &PullPage, now: Instant) -> Option<Id> {
+        let github_page =
+            GitHubPullPage::from_pull_page(page.clone()).expect("only github.com sends events");
         let url = page.url();
         let lasts = format!("{}s", LASTS.as_secs());
         let events = EVENTS.join(",");
@@ -365,9 +930,9 @@ impl Streams {
         let id = self.ids;
         self.ids = self.ids.checked_add(1).expect("stream ids fit a u64");
         let told = Arc::new(Told::default());
-        let mut children = locked(&self.children.0);
+        let mut children = locked(&self.children.children);
         let Children::Running(live) = &mut *children else {
-            return;
+            return None;
         };
         assert!(!live.contains_key(url), "a pull request has one stream");
         assert!(live.len() < STREAMS_MAX, "streams are bounded");
@@ -375,13 +940,15 @@ impl Streams {
             Ok(alone) => alone,
             Err(error) => {
                 drop(children);
-                self.off = Some(Off {
+                self.off = Some(Off::Refused {
                     until: now + OFF,
                     why: format!(
                         "gh event listen could not start: {error}, so pull requests are polled"
                     ),
+                    probe: None,
+                    since_id: self.ids,
                 });
-                return;
+                return None;
             }
         };
         let child = alone.child();
@@ -394,8 +961,8 @@ impl Streams {
         if let Err(error) = said {
             drop(children);
             stop(alone);
-            self.failed(page, Failure::Unread(error.to_string()), now);
-            return;
+            self.failed(id, page, Failure::Unread(error.to_string()), now);
+            return None;
         }
         let started = Live {
             id,
@@ -404,6 +971,9 @@ impl Streams {
             alone,
         };
         live.insert(url.to_owned(), started);
+        drop(children);
+        self.note_followed(&github_page, FollowedState::Tentative);
+        Some(id)
     }
 }
 
@@ -420,11 +990,213 @@ fn failure(said: &[String]) -> Failure {
     let Some(first) = said.first() else {
         return Failure::Silent;
     };
+    if said
+        .iter()
+        .any(|line| line.to_ascii_lowercase().contains(LIMIT_EXCEEDED))
+    {
+        return Failure::LimitExceeded(first.clone());
+    }
     let refused = REFUSED.iter().any(|code| first.contains(code));
     if first.starts_with(UNSUPPORTED) || refused {
         return Failure::Refused(first.clone());
     }
     Failure::Broke(first.clone())
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedSubscription {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    resource_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SubscriptionId(String);
+
+impl SubscriptionId {
+    fn parse(raw: &str) -> Option<SubscriptionId> {
+        let valid = !raw.is_empty()
+            && raw.len() <= SUBSCRIPTION_ID_BYTES_MAX
+            && raw.is_ascii()
+            && !raw.starts_with('-')
+            && !raw.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+            });
+        valid.then(|| SubscriptionId(raw.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MatchedSubscription {
+    id: SubscriptionId,
+    page: GitHubPullPage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteResult {
+    Deleted,
+    Failed,
+    Stop,
+}
+
+fn matching_subscriptions(
+    listed: Vec<ListedSubscription>,
+    targets: &HashSet<GitHubPullPage>,
+) -> Vec<MatchedSubscription> {
+    assert!(targets.len() <= CLEANUP_PAGES_MAX);
+    let mut seen = HashSet::new();
+    let mut matched = Vec::new();
+    for item in listed.into_iter().take(SUBSCRIPTIONS_LIMIT) {
+        let (Some(raw_id), Some(raw_url)) = (item.id, item.resource_url) else {
+            continue;
+        };
+        let Some(id) = SubscriptionId::parse(&raw_id) else {
+            continue;
+        };
+        let Ok(page) = GitHubPullPage::parse(&raw_url) else {
+            continue;
+        };
+        if targets.contains(&page) && seen.insert(id.clone()) {
+            matched.push(MatchedSubscription { id, page });
+        }
+    }
+    assert!(matched.len() <= SUBSCRIPTIONS_LIMIT);
+    matched
+}
+
+fn error_said(stderr: &[u8], status: ExitStatus) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(bounded);
+    first.unwrap_or_else(|| format!("exited with {status}"))
+}
+
+fn list_subscriptions(wanted: &ProgramWanted) -> Option<Vec<ListedSubscription>> {
+    let limit = SUBSCRIPTIONS_LIMIT.to_string();
+    let mut gh = Command::new("gh");
+    git::local(gh.args([
+        "event",
+        "subscription",
+        "list",
+        "--limit",
+        &limit,
+        "--json",
+        "id,resourceUrl",
+    ]));
+    let ran = match program::run_while(&mut gh, CLEANUP_LIMIT, wanted) {
+        Ok(Some(ran)) => ran,
+        Ok(None) => return None,
+        Err(error) => {
+            log::say(&format!(
+                "gh event subscription list could not start: {error}"
+            ));
+            return None;
+        }
+    };
+    match ran {
+        Ran::Stuck => {
+            log::say("gh event subscription list did not answer in time");
+            None
+        }
+        Ran::Ended { status, stdout, .. } if status.success() => {
+            match serde_json::from_slice::<Vec<ListedSubscription>>(&stdout) {
+                Ok(listed) => Some(listed),
+                Err(error) => {
+                    log::say(&format!(
+                        "gh event subscription list said what does not read: {error}"
+                    ));
+                    None
+                }
+            }
+        }
+        Ran::Ended { status, stderr, .. } => {
+            log::say(&format!(
+                "gh event subscription list failed: {}",
+                error_said(&stderr, status)
+            ));
+            None
+        }
+    }
+}
+
+fn delete_subscription(subscription: &MatchedSubscription, wanted: &ProgramWanted) -> DeleteResult {
+    let id = subscription.id.as_str();
+    let resource_url = subscription.page.url();
+    let mut gh = Command::new("gh");
+    git::local(gh.args(["event", "subscription", "delete", id]));
+    let ran = match program::run_while(&mut gh, CLEANUP_LIMIT, wanted) {
+        Ok(Some(ran)) => ran,
+        Ok(None) => return DeleteResult::Stop,
+        Err(error) => {
+            log::say(&format!(
+                "gh event subscription delete {id} for {resource_url} could not start: {error}"
+            ));
+            return DeleteResult::Stop;
+        }
+    };
+    match ran {
+        Ran::Stuck => {
+            log::say(&format!(
+                "gh event subscription delete {id} for {resource_url} did not answer in time"
+            ));
+            DeleteResult::Stop
+        }
+        Ran::Ended { status, .. } if status.success() => DeleteResult::Deleted,
+        Ran::Ended { status, stderr, .. } => {
+            log::say(&format!(
+                "gh event subscription delete {id} for {resource_url} failed: {}",
+                error_said(&stderr, status)
+            ));
+            DeleteResult::Failed
+        }
+    }
+}
+
+fn delete_subscriptions(targets: &HashSet<GitHubPullPage>, wanted: &ProgramWanted) -> usize {
+    assert!(!targets.is_empty());
+    assert!(targets.len() <= CLEANUP_PAGES_MAX);
+    let client = super::client::shared();
+    let active_targets: HashSet<GitHubPullPage> = targets
+        .iter()
+        .filter(|page| {
+            client.is_pull_finished(page) && !client.is_stream_listening(page.as_pull_page())
+        })
+        .cloned()
+        .collect();
+    if active_targets.is_empty() {
+        return 0;
+    }
+    let Some(listed) = list_subscriptions(wanted) else {
+        return 0;
+    };
+    let deadline = Instant::now() + CLEANUP_BATCH_LIMIT;
+    let mut deleted: usize = 0;
+    for subscription in matching_subscriptions(listed, &active_targets) {
+        if !wanted.still() || Instant::now() >= deadline {
+            break;
+        }
+        if !client.is_pull_finished(&subscription.page)
+            || client.is_stream_listening(subscription.page.as_pull_page())
+        {
+            continue;
+        }
+        match delete_subscription(&subscription, wanted) {
+            DeleteResult::Deleted => deleted = deleted.saturating_add(1),
+            DeleteResult::Failed => {}
+            DeleteResult::Stop => break,
+        }
+    }
+    assert!(deleted <= SUBSCRIPTIONS_LIMIT);
+    deleted
 }
 
 fn stop(alone: Alone) {
@@ -619,19 +1391,26 @@ fn locked(children: &Mutex<Children>) -> MutexGuard<'_, Children> {
     children.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn locked_cleanup(state: &Mutex<CleanupState>) -> MutexGuard<'_, CleanupState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::{self, Read};
     use std::process::{Command, Stdio};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use lune_domain::flows::GitOid;
-    use lune_protocol::github::{PullPage, PullRequest, State};
+    use lune_protocol::github::{GitHubPullPage, PullPage, PullRequest, State};
 
     use super::{
-        EVENTS, Failure, Heard, LINE_BYTES_MAX, Line, Live, OFF, RETRY_FIRST, SAID_LINE_CHARS_MAX,
-        Stderr, Streams, Told, Wanted, each_line, event_said, failure,
+        CleanKind, EVENTS, Failure, FollowedState, Heard, LINE_BYTES_MAX, Line, ListedSubscription,
+        Live, MatchedSubscription, OFF, Off, RETRY_FIRST, SAID_LINE_CHARS_MAX, Stderr, Streams,
+        SubscriptionId, Told, Wanted, each_line, event_said, failure, locked_cleanup,
+        matching_subscriptions,
     };
     use crate::github::{Closes, Pulled, RepositoryName, client};
     use crate::program::Alone;
@@ -833,7 +1612,7 @@ mod tests {
             pending: false,
         }];
         let t0 = Instant::now();
-        streams.failed(&page, Failure::Broke("reset".to_owned()), t0);
+        streams.failed(0, &page, Failure::Broke("reset".to_owned()), t0);
         let retry_at = t0 + RETRY_FIRST;
         let before = retry_at.checked_sub(Duration::from_millis(1)).unwrap();
         let after = retry_at + Duration::from_millis(1);
@@ -857,7 +1636,7 @@ mod tests {
         let (tell, _answers) = mpsc::channel();
         let (wake, _woken) = mpsc::sync_channel(1);
         let mut streams = Streams::new(tell, wake);
-        streams.failed(&page, Failure::Refused("HTTP 403".to_owned()), t0);
+        streams.failed(0, &page, Failure::Refused("HTTP 403".to_owned()), t0);
         let off_until = t0 + OFF;
         streams.want(
             &wanted,
@@ -916,8 +1695,8 @@ mod tests {
         );
 
         let now = Instant::now();
-        streams.failed(&page, Failure::Broke("reset".to_owned()), now);
-        streams.failed(&page, Failure::Refused("HTTP 403".to_owned()), now);
+        streams.failed(0, &page, Failure::Broke("reset".to_owned()), now);
+        streams.failed(0, &page, Failure::Refused("HTTP 403".to_owned()), now);
         assert!(streams.troubles().next().is_some());
 
         let mut command = Command::new("cat");
@@ -961,5 +1740,295 @@ mod tests {
         streams.children.end();
         assert!(!client::shared().is_stream_listening(&page));
         client::shared().invalidate_pull(&page);
+    }
+
+    #[test]
+    fn a_subscription_limit_refusal_is_distinct_from_other_refusals() {
+        let limit = "invalid subscription request: HTTP 422: Subscription limit exceeded. \
+            Delete a subscription, or wait for one to expire.";
+        assert_eq!(
+            failure(&said(&[limit])),
+            Failure::LimitExceeded(limit.to_owned())
+        );
+        let other = "HTTP 422: Validation Failed (https://api.github.com/event-subscriptions)";
+        assert_eq!(failure(&said(&[other])), Failure::Refused(other.to_owned()));
+    }
+
+    #[test]
+    fn matching_subscriptions_picks_only_target_github_pull_requests() {
+        let merged = GitHubPullPage::parse("https://github.com/Owner/Repo/pull/7").unwrap();
+        let closed = GitHubPullPage::parse("https://github.com/owner/repo/pull/8").unwrap();
+        let targets = HashSet::from([merged, closed]);
+        let listed = vec![
+            ListedSubscription {
+                id: Some("sub_7".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/pull/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("sub_7".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/pull/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("sub_8".to_owned()),
+                resource_url: Some("https://github.com/OWNER/REPO/pull/8".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("sub_open".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/pull/9".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("sub_issue".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/issues/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("sub_ghe".to_owned()),
+                resource_url: Some("https://ghe.example.com/owner/repo/pull/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("-flag".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/pull/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("bad id".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/pull/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("../other".to_owned()),
+                resource_url: Some("https://github.com/owner/repo/pull/7".to_owned()),
+            },
+            ListedSubscription {
+                id: Some("sub_null_url".to_owned()),
+                resource_url: None,
+            },
+            ListedSubscription {
+                id: None,
+                resource_url: Some("https://github.com/owner/repo/pull/7".to_owned()),
+            },
+        ];
+        let matched = matching_subscriptions(listed, &targets);
+        assert_eq!(
+            matched,
+            vec![
+                MatchedSubscription {
+                    id: SubscriptionId::parse("sub_7").unwrap(),
+                    page: GitHubPullPage::parse("https://github.com/owner/repo/pull/7").unwrap(),
+                },
+                MatchedSubscription {
+                    id: SubscriptionId::parse("sub_8").unwrap(),
+                    page: GitHubPullPage::parse("https://github.com/OWNER/REPO/pull/8").unwrap(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn limit_exceeded_sweep_retries_soon_when_freed_and_backs_off_otherwise() {
+        let (tell, _answers) = mpsc::channel();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut streams = Streams::new(tell, wake);
+        let page = PullPage::parse("https://github.com/owner/repo/pull/77").unwrap();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        let t3 = t0 + Duration::from_secs(3);
+
+        streams.ids = 5;
+        streams.off = Some(Off::Sweeping {
+            fallback_until: t0 + OFF,
+            why: "limit".to_owned(),
+            freed: false,
+        });
+        assert_eq!(
+            streams.next(),
+            None,
+            "a running sweep waits for its result rather than scheduling OFF"
+        );
+
+        streams.cleaned(CleanKind::Targeted, 1, t1);
+        assert_eq!(
+            streams.off,
+            Some(Off::Sweeping {
+                fallback_until: t0 + OFF,
+                why: "limit".to_owned(),
+                freed: true,
+            })
+        );
+        streams.cleaned(CleanKind::Sweep, 0, t2);
+        assert_eq!(
+            streams.off,
+            Some(Off::ProbingAfterSweep {
+                why: "limit".to_owned(),
+                probe: None,
+                since_id: 5,
+            }),
+            "a subscription freed during the sweep triggers an immediate probe"
+        );
+        assert_eq!(streams.swept_before_id, 5);
+        assert!(
+            streams.off.as_mut().unwrap().probe_slot(t2, |id| id == 1),
+            "another live listener does not block probing after a sweep"
+        );
+        streams.off.as_mut().unwrap().set_probe(5);
+        assert!(
+            !streams.off.as_mut().unwrap().probe_slot(t2, |id| id == 5),
+            "a running probe prevents starting a second probe concurrently"
+        );
+        assert!(
+            streams.off.as_mut().unwrap().probe_slot(t2, |_| false),
+            "once the probe stream ends, another probe may run"
+        );
+
+        streams.failed(4, &page, Failure::LimitExceeded("limit".to_owned()), t2);
+        assert_eq!(
+            streams.off,
+            Some(Off::ProbingAfterSweep {
+                why: "limit".to_owned(),
+                probe: None,
+                since_id: 5,
+            }),
+            "a stale pre-sweep refusal does not cancel the post-sweep probe"
+        );
+
+        streams.failed(5, &page, Failure::LimitExceeded("limit".to_owned()), t3);
+        assert_eq!(
+            streams.off,
+            Some(Off::LimitExhausted {
+                until: t3 + OFF,
+                why: "gh event listen said \"limit\", so pull requests are polled".to_owned(),
+                probe: None,
+                since_id: 5,
+            }),
+            "a post-sweep probe that still hits the limit backs off for OFF"
+        );
+
+        let t4 = t0 + Duration::from_secs(4);
+        streams.cleaned(CleanKind::Targeted, 1, t4);
+        assert_eq!(
+            streams.off,
+            Some(Off::ProbingAfterSweep {
+                why: "gh event listen said \"limit\", so pull requests are polled".to_owned(),
+                probe: None,
+                since_id: 5,
+            }),
+            "a later merge delete frees a place and probes again"
+        );
+
+        streams.off = Some(Off::Sweeping {
+            fallback_until: t0 + OFF,
+            why: "limit".to_owned(),
+            freed: false,
+        });
+        streams.cleaned(CleanKind::Sweep, 0, t4);
+        assert_eq!(
+            streams.off,
+            Some(Off::LimitExhausted {
+                until: t0 + OFF,
+                why: "limit".to_owned(),
+                probe: None,
+                since_id: 5,
+            }),
+            "a sweep that frees nothing keeps waiting out OFF"
+        );
+
+        streams.off = None;
+        streams.ids = 10;
+        streams.cleaned(CleanKind::Targeted, 1, t4);
+        assert_eq!(streams.swept_before_id, 10);
+        streams.failed(9, &page, Failure::LimitExceeded("limit".to_owned()), t4);
+        assert_eq!(
+            streams.off, None,
+            "a refusal from before a completed targeted delete does not trip OFF"
+        );
+    }
+
+    #[test]
+    fn confirmed_followed_pull_survives_later_refusal_and_reopened_target_is_dropped() {
+        let (tell, _answers) = mpsc::channel();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut streams = Streams::new(tell, wake);
+        let confirmed_page =
+            GitHubPullPage::parse("https://github.com/owner/repo/pull/81").unwrap();
+        let tentative_page =
+            GitHubPullPage::parse("https://github.com/owner/repo/pull/82").unwrap();
+        let now = Instant::now();
+
+        streams.note_followed(&confirmed_page, FollowedState::Confirmed);
+        streams.note_followed(&confirmed_page, FollowedState::Tentative);
+        assert_eq!(
+            streams
+                .followed
+                .get(&confirmed_page)
+                .map(|entry| entry.state),
+            Some(FollowedState::Confirmed),
+            "restarting a listener never downgrades a confirmed subscription"
+        );
+
+        streams.note_followed(&tentative_page, FollowedState::Tentative);
+
+        let mut first = Command::new("cat");
+        first
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut second = Command::new("cat");
+        second
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let first_alone = Alone::started(&mut first).unwrap();
+        let second_alone = Alone::started(&mut second).unwrap();
+        streams.children.live(|live| {
+            live.insert(
+                confirmed_page.url().to_owned(),
+                Live {
+                    id: 1,
+                    page: confirmed_page.as_pull_page().clone(),
+                    told: Arc::new(Told::default()),
+                    alone: first_alone,
+                },
+            );
+            live.insert(
+                tentative_page.url().to_owned(),
+                Live {
+                    id: 2,
+                    page: tentative_page.as_pull_page().clone(),
+                    told: Arc::new(Told::default()),
+                    alone: second_alone,
+                },
+            );
+        });
+
+        streams.heard(
+            1,
+            Heard::Ended(Failure::Refused("HTTP 403".to_owned())),
+            now,
+        );
+        streams.heard(
+            2,
+            Heard::Ended(Failure::Refused("HTTP 403".to_owned())),
+            now,
+        );
+        assert!(
+            streams.followed.contains_key(&confirmed_page),
+            "a previously confirmed subscription stays tracked for cleanup"
+        );
+        assert!(
+            !streams.followed.contains_key(&tentative_page),
+            "an unconfirmed refused listener is not kept for cleanup"
+        );
+
+        locked_cleanup(&streams.cleanup.state)
+            .targets
+            .insert(confirmed_page.clone());
+        streams
+            .cleanup
+            .drop_wanted(&HashSet::from([confirmed_page.clone()]));
+        assert!(
+            !locked_cleanup(&streams.cleanup.state)
+                .targets
+                .contains(&confirmed_page),
+            "reopening a pull request drops it from queued cleanup targets"
+        );
+        streams.children.end();
     }
 }
