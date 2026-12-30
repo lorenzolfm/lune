@@ -161,12 +161,16 @@ impl ActivityFilter {
     pub const fn matches(self, kind: &EventKind) -> bool {
         match self {
             ActivityFilter::All => true,
-            ActivityFilter::Agents => matches!(ActivityBucket::of(kind), ActivityBucket::Agents),
-            ActivityFilter::Flows => matches!(ActivityBucket::of(kind), ActivityBucket::Flows),
-            ActivityFilter::PullRequests => {
-                matches!(ActivityBucket::of(kind), ActivityBucket::PullRequests)
-            }
-            ActivityFilter::Reviews => matches!(ActivityBucket::of(kind), ActivityBucket::Reviews),
+            ActivityFilter::Agents
+            | ActivityFilter::Flows
+            | ActivityFilter::PullRequests
+            | ActivityFilter::Reviews => match ActivityBucket::of(kind) {
+                ActivityBucket::Agents => matches!(self, ActivityFilter::Agents),
+                ActivityBucket::Flows => matches!(self, ActivityFilter::Flows),
+                ActivityBucket::PullRequests => matches!(self, ActivityFilter::PullRequests),
+                ActivityBucket::Reviews => matches!(self, ActivityFilter::Reviews),
+                ActivityBucket::Other => false,
+            },
         }
     }
 }
@@ -943,63 +947,104 @@ pub struct EndedInput<'a> {
     pub place: Option<Place>,
 }
 
-fn agent_entry(
-    input: AgentInput<'_>,
-    since: Option<SystemTime>,
-    ordinals: &mut HashMap<(Machine, AgentIdentity), usize>,
-    message: Option<&Message>,
-    fallback: impl FnOnce() -> String,
-    severity: Option<WaitingSeverity>,
-) -> InboxEntry {
-    let harness = agents::of(input.agent);
-    let agent = agent_label(input.agent, harness);
-    let identity = AgentIdentity {
-        terminal: input
-            .agent
-            .terminal
-            .as_ref()
-            .and_then(|raw| TerminalKey::of(raw).ok()),
-        pid: input.agent.pid,
-    };
-    let project = input
-        .project
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unplaced".to_owned());
-    let slot = ordinals
-        .entry((input.on.clone(), identity.clone()))
-        .or_insert(0);
-    let ordinal = *slot;
-    *slot += 1;
-    let preview = message
-        .map(|m| sanitize_line(m.as_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(fallback);
-    let kind = match severity {
-        Some(severity) => InboxKind::Waiting {
-            identity,
-            ordinal,
-            worktree: input.worktree,
-            agent,
-            harness,
-            severity,
-            since,
-        },
-        None => InboxKind::FinishedView {
-            identity,
-            ordinal,
-            worktree: input.worktree,
-            agent,
-            harness,
-            since,
-        },
-    };
-    InboxEntry {
-        on: input.on,
-        machine: input.machine,
-        project,
-        preview,
-        place: input.place,
-        kind,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentEntryKind {
+    Waiting(WaitingSeverity),
+    Finished,
+}
+
+#[derive(Default)]
+struct AgentEntries {
+    waiting: Vec<InboxEntry>,
+    waiting_ordinals: HashMap<(Machine, AgentIdentity), usize>,
+    finished: Vec<InboxEntry>,
+    finished_ordinals: HashMap<(Machine, AgentIdentity), usize>,
+}
+
+impl AgentEntries {
+    fn push(
+        &mut self,
+        input: AgentInput<'_>,
+        since: Option<SystemTime>,
+        kind: AgentEntryKind,
+        message: Option<&Message>,
+        fallback: impl FnOnce() -> String,
+    ) {
+        let harness = agents::of(input.agent);
+        let agent = agent_label(input.agent, harness);
+        let identity = AgentIdentity {
+            terminal: input
+                .agent
+                .terminal
+                .as_ref()
+                .and_then(|raw| TerminalKey::of(raw).ok()),
+            pid: input.agent.pid,
+        };
+        let project = input
+            .project
+            .filter(|project| !project.is_empty())
+            .unwrap_or_else(|| "unplaced".to_owned());
+        let preview = message
+            .map(|message| sanitize_line(message.as_str()))
+            .filter(|preview| !preview.is_empty())
+            .unwrap_or_else(fallback);
+        assert!(!project.is_empty(), "agent inbox entry has a project");
+        assert!(!preview.is_empty(), "agent inbox entry has a preview");
+
+        let (entries, entry_kind) = match kind {
+            AgentEntryKind::Waiting(severity) => {
+                let ordinal = Self::next_ordinal(&mut self.waiting_ordinals, &input.on, &identity);
+                (
+                    &mut self.waiting,
+                    InboxKind::Waiting {
+                        identity,
+                        ordinal,
+                        worktree: input.worktree,
+                        agent,
+                        harness,
+                        severity,
+                        since,
+                    },
+                )
+            }
+            AgentEntryKind::Finished => {
+                let ordinal = Self::next_ordinal(&mut self.finished_ordinals, &input.on, &identity);
+                (
+                    &mut self.finished,
+                    InboxKind::FinishedView {
+                        identity,
+                        ordinal,
+                        worktree: input.worktree,
+                        agent,
+                        harness,
+                        since,
+                    },
+                )
+            }
+        };
+        entries.push(InboxEntry {
+            on: input.on,
+            machine: input.machine,
+            project,
+            preview,
+            place: input.place,
+            kind: entry_kind,
+        });
+    }
+
+    fn next_ordinal(
+        ordinals: &mut HashMap<(Machine, AgentIdentity), usize>,
+        on: &Machine,
+        identity: &AgentIdentity,
+    ) -> usize {
+        let slot = ordinals.entry((on.clone(), identity.clone())).or_insert(0);
+        let ordinal = *slot;
+        assert!(
+            ordinal < usize::MAX,
+            "agent ordinal count stays within usize"
+        );
+        *slot = ordinal + 1;
+        ordinal
     }
 }
 
@@ -1046,12 +1091,8 @@ pub fn assemble(
         .collect();
     need_entries.sort_by_key(|entry| Reverse(entry.since()));
 
-    let mut waiting_entries = Vec::new();
-    let mut finished_entries = Vec::new();
     let cutoff = wall.checked_sub(DONE_FOR);
-    let mut waiting_ordinals: HashMap<(Machine, AgentIdentity), usize> = HashMap::new();
-    let mut finished_view_ordinals: HashMap<(Machine, AgentIdentity), usize> = HashMap::new();
-    let mut ended_ordinals: HashMap<(Machine, SystemTime), usize> = HashMap::new();
+    let mut agent_entries = AgentEntries::default();
 
     for input in agents_in {
         let status = AgentStatus::of_api(input.agent);
@@ -1062,24 +1103,22 @@ pub fn assemble(
 
         match status {
             AgentStatus::Blocked { reason, message } => {
-                waiting_entries.push(agent_entry(
+                agent_entries.push(
                     input,
                     since,
-                    &mut waiting_ordinals,
+                    AgentEntryKind::Waiting(WaitingSeverity::Blocked),
                     message.as_ref(),
                     || blocked_phrase(&reason),
-                    Some(WaitingSeverity::Blocked),
-                ));
+                );
             }
             AgentStatus::Error { message } => {
-                waiting_entries.push(agent_entry(
+                agent_entries.push(
                     input,
                     since,
-                    &mut waiting_ordinals,
+                    AgentEntryKind::Waiting(WaitingSeverity::Error),
                     message.as_ref(),
                     || "errored".to_owned(),
-                    Some(WaitingSeverity::Error),
-                ));
+                );
             }
             AgentStatus::Done { message } => {
                 if let (Some(cutoff), Some(at)) = (cutoff, since)
@@ -1087,14 +1126,13 @@ pub fn assemble(
                 {
                     continue;
                 }
-                finished_entries.push(agent_entry(
+                agent_entries.push(
                     input,
                     since,
-                    &mut finished_view_ordinals,
+                    AgentEntryKind::Finished,
                     message.as_ref(),
                     || "done".to_owned(),
-                    None,
-                ));
+                );
             }
             AgentStatus::Working
             | AgentStatus::Idle
@@ -1104,6 +1142,13 @@ pub fn assemble(
             | AgentStatus::Unreported => {}
         }
     }
+
+    let AgentEntries {
+        waiting: mut waiting_entries,
+        finished: mut finished_entries,
+        ..
+    } = agent_entries;
+    let mut ended_ordinals: HashMap<(Machine, SystemTime), usize> = HashMap::new();
 
     for input in ended {
         if !input.event.kind.is_agent_ended() {
@@ -1160,6 +1205,10 @@ pub fn assemble(
         }
         entries.push(entry);
     }
+    assert!(
+        entries.len() <= ENTRIES_MAX,
+        "assembled inbox entries stay bounded"
+    );
     entries
 }
 
@@ -2054,6 +2103,29 @@ mod tests {
         }
         assert_eq!(EventKind::parse("   "), EventKind::Unspecified);
         assert_eq!(EventKind::Unspecified.label(), "event");
+
+        let specific_filters = [
+            ActivityFilter::Agents,
+            ActivityFilter::Flows,
+            ActivityFilter::PullRequests,
+            ActivityFilter::Reviews,
+        ];
+        for known in Kind::ALL {
+            let kind = EventKind::Known(known);
+            assert!(ActivityFilter::All.matches(&kind), "{known:?}");
+            let matched = specific_filters
+                .into_iter()
+                .filter(|filter| filter.matches(&kind))
+                .count();
+            let expected = match ActivityBucket::of(&kind) {
+                ActivityBucket::Agents
+                | ActivityBucket::Flows
+                | ActivityBucket::PullRequests
+                | ActivityBucket::Reviews => 1,
+                ActivityBucket::Other => 0,
+            };
+            assert_eq!(matched, expected, "{known:?}");
+        }
     }
 
     #[test]
