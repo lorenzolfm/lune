@@ -14558,6 +14558,7 @@ impl FlowRegistry {
     }
 
     pub fn keep_merged_checkout(&mut self, worktree: WorktreeId) -> bool {
+        assert!(self.flows.len() <= FLOWS_MAX);
         let Some(run) = self.flows.get_mut(&worktree) else {
             return false;
         };
@@ -14565,10 +14566,12 @@ impl FlowRegistry {
             return false;
         };
         run.merged_cleanup = Some(MergedCleanup::Kept(checkout.clone()));
+        assert!(matches!(run.merged_cleanup, Some(MergedCleanup::Kept(_))));
         true
     }
 
     pub fn retry_kept_merged_checkouts(&mut self) -> bool {
+        assert!(self.flows.len() <= FLOWS_MAX);
         let mut changed = false;
         for run in self.flows.values_mut() {
             if let Some(MergedCleanup::Kept(checkout)) = &run.merged_cleanup {
@@ -14576,6 +14579,11 @@ impl FlowRegistry {
                 changed = true;
             }
         }
+        assert!(
+            self.flows
+                .values()
+                .all(|run| !matches!(run.merged_cleanup, Some(MergedCleanup::Kept(_))))
+        );
         changed
     }
 

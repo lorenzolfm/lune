@@ -3,7 +3,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lune_domain::flows::{FlowRegistry, MergedCleanup, SubmittedMerge};
+use lune_domain::flows::{FlowRegistry, LandingCheckout, MergedCleanup, SubmittedMerge};
 use lune_domain::projects::{Dir, WorktreeId};
 
 use super::{GITHUB_WATCH_INTERVAL, LAND_POLL_INTERVAL, flow_said, worktrees::Worktrees};
@@ -14,9 +14,68 @@ use crate::{core, layouts, panics};
 
 const CLEANUP_WORKERS_MAX: usize = 4;
 
+enum CleanupJob {
+    Confirm {
+        checkout: LandingCheckout,
+        submitted: SubmittedMerge,
+    },
+    Remove {
+        checkout: LandingCheckout,
+        rules: RebuildableRules,
+    },
+    DeleteBranch(LandingCheckout),
+    CloseRow(Dir),
+}
+
+impl CleanupJob {
+    fn from_cleanup(cleanup: &MergedCleanup, prune_config: &PruneConfig) -> Option<Self> {
+        match cleanup {
+            MergedCleanup::Confirm {
+                checkout,
+                submitted,
+            } => Some(Self::Confirm {
+                checkout: checkout.clone(),
+                submitted: submitted.clone(),
+            }),
+            MergedCleanup::Remove(checkout) => Some(Self::Remove {
+                checkout: checkout.clone(),
+                rules: prune_config.rules_for_common(&checkout.location.common_dir),
+            }),
+            MergedCleanup::Kept(_) => None,
+            MergedCleanup::DeleteBranch(checkout) => Some(Self::DeleteBranch(checkout.clone())),
+            MergedCleanup::CloseRow(folder) => Some(Self::CloseRow(folder.clone())),
+        }
+    }
+
+    fn folder(&self) -> &Dir {
+        match self {
+            Self::Confirm { checkout, .. }
+            | Self::Remove { checkout, .. }
+            | Self::DeleteBranch(checkout) => &checkout.location.folder,
+            Self::CloseRow(folder) => folder,
+        }
+    }
+
+    fn writing_common_dir(&self) -> Option<&crate::git::OsDir> {
+        match self {
+            Self::Remove { checkout, .. } | Self::DeleteBranch(checkout) => {
+                Some(&checkout.location.common_dir)
+            }
+            Self::Confirm { .. } | Self::CloseRow(_) => None,
+        }
+    }
+}
+
+struct ActiveWorker {
+    folder: Dir,
+    writing_common_dir: Option<crate::git::OsDir>,
+    started_generation: u64,
+    handle: JoinHandle<Outcome>,
+}
+
 #[derive(Default)]
 pub(super) struct Cleanups {
-    workers: BTreeMap<WorktreeId, (MergedCleanup, u64, JoinHandle<Outcome>)>,
+    workers: BTreeMap<WorktreeId, ActiveWorker>,
     retries: BTreeMap<WorktreeId, Instant>,
     config_generation: u64,
 }
@@ -33,10 +92,7 @@ enum Outcome {
 impl Cleanups {
     pub(super) fn holds(&self, id: WorktreeId, folder: &Dir) -> bool {
         self.workers.contains_key(&id)
-            || self
-                .workers
-                .values()
-                .any(|(job, _, _)| job.folder() == folder)
+            || self.workers.values().any(|worker| worker.folder == *folder)
     }
 
     pub(super) fn forget_retry(&mut self, id: WorktreeId) {
@@ -51,14 +107,18 @@ impl Cleanups {
     pub(super) fn collect(&mut self, registry: &mut FlowRegistry, worktrees: &Worktrees) -> bool {
         let now = Instant::now();
         let mut changed = false;
-        for (id, (_, started_gen, worker)) in self
+        for (id, worker) in self
             .workers
-            .extract_if(.., |_, (_, _, worker)| worker.is_finished())
+            .extract_if(.., |_, worker| worker.handle.is_finished())
         {
-            match worker.join().expect("cleanup worker contains panics") {
+            match worker
+                .handle
+                .join()
+                .expect("cleanup worker contains panics")
+            {
                 Outcome::Settled => changed |= registry.settle_merged_checkout(id),
                 Outcome::Kept => {
-                    if started_gen == self.config_generation {
+                    if worker.started_generation == self.config_generation {
                         changed |= registry.keep_merged_checkout(id);
                     }
                 }
@@ -102,78 +162,64 @@ impl Cleanups {
                 break;
             }
             if let Some(cleanup) = run.merged_cleanup()
-                && cleanup.is_active()
                 && (worktrees.holds(id)
                     || (worktrees.is_known() && run.recovers_missing_worktree()))
                 && !self.retries.contains_key(&id)
                 && !self.holds(id, cleanup.folder())
-                && !self.writing_repository(cleanup)
+                && let Some(job) = CleanupJob::from_cleanup(cleanup, prune_config)
+                && !self.writing_repository(&job)
             {
-                self.start(id, cleanup, core, layouts, prune_config);
+                self.start(id, job, core, layouts);
             }
         }
     }
 
-    fn writing_repository(&self, cleanup: &MergedCleanup) -> bool {
-        fn repository(job: &MergedCleanup) -> Option<&crate::git::OsDir> {
-            match job {
-                MergedCleanup::Remove(checkout) | MergedCleanup::DeleteBranch(checkout) => {
-                    Some(&checkout.location.common_dir)
-                }
-                MergedCleanup::Confirm { .. }
-                | MergedCleanup::Kept(_)
-                | MergedCleanup::CloseRow(_) => None,
-            }
-        }
-        let Some(common) = repository(cleanup) else {
+    fn writing_repository(&self, job: &CleanupJob) -> bool {
+        let Some(common) = job.writing_common_dir() else {
             return false;
         };
         self.workers
             .values()
-            .any(|(job, _, _)| repository(job) == Some(common))
+            .any(|worker| worker.writing_common_dir.as_ref() == Some(common))
     }
 
     fn start(
         &mut self,
         id: WorktreeId,
-        cleanup: &MergedCleanup,
+        job: CleanupJob,
         core: &SyncSender<core::Command>,
         layouts: &SyncSender<layouts::Command>,
-        prune_config: &PruneConfig,
     ) {
         assert!(self.workers.len() < CLEANUP_WORKERS_MAX);
-        assert!(!self.holds(id, cleanup.folder()));
-        assert!(cleanup.is_active());
-        let action = cleanup.clone();
-        let rules = match cleanup {
-            MergedCleanup::Remove(checkout) => {
-                Some(prune_config.rules_for_common(&checkout.location.common_dir))
-            }
-            MergedCleanup::Confirm { .. }
-            | MergedCleanup::Kept(_)
-            | MergedCleanup::DeleteBranch(_)
-            | MergedCleanup::CloseRow(_) => None,
-        };
+        assert!(!self.holds(id, job.folder()));
+        let folder = job.folder().clone();
+        let writing_common_dir = job.writing_common_dir().cloned();
         let layouts = layouts.clone();
         let core = core.clone();
-        let started_gen = self.config_generation;
-        let worker = thread::Builder::new()
+        let started_generation = self.config_generation;
+        let handle = thread::Builder::new()
             .name("merged worktree cleanup".to_owned())
             .spawn(move || {
-                panics::contained(|| clean(id, &action, rules.as_ref(), &core, &layouts))
-                    .unwrap_or_else(|_| {
-                        flow_said(action.folder().as_str(), "merged worktree cleanup panicked");
-                        Outcome::Settled
-                    })
+                panics::contained(|| clean(id, &job, &core, &layouts)).unwrap_or_else(|_| {
+                    flow_said(job.folder().as_str(), "merged worktree cleanup panicked");
+                    Outcome::Settled
+                })
             });
-        match worker {
-            Ok(worker) => {
-                self.workers
-                    .insert(id, (cleanup.clone(), started_gen, worker));
+        match handle {
+            Ok(handle) => {
+                self.workers.insert(
+                    id,
+                    ActiveWorker {
+                        folder,
+                        writing_common_dir,
+                        started_generation,
+                        handle,
+                    },
+                );
             }
             Err(error) => {
                 flow_said(
-                    cleanup.folder().as_str(),
+                    folder.as_str(),
                     &format!("could not start merged worktree cleanup: {error}"),
                 );
                 self.retries.insert(id, Instant::now() + LAND_POLL_INTERVAL);
@@ -208,16 +254,14 @@ fn confirm(folder: &Dir, submitted: &SubmittedMerge) -> Outcome {
 
 fn clean(
     id: WorktreeId,
-    cleanup: &MergedCleanup,
-    rules: Option<&RebuildableRules>,
+    job: &CleanupJob,
     core: &SyncSender<core::Command>,
     layouts: &SyncSender<layouts::Command>,
 ) -> Outcome {
-    let folder = cleanup.folder();
-    match cleanup {
-        MergedCleanup::Confirm { submitted, .. } => confirm(folder, submitted),
-        MergedCleanup::Kept(_) => Outcome::Kept,
-        MergedCleanup::Remove(checkout) => {
+    let folder = job.folder();
+    match job {
+        CleanupJob::Confirm { submitted, .. } => confirm(folder, submitted),
+        CleanupJob::Remove { checkout, rules } => {
             let ready = layouts::ask(layouts, |answer| {
                 layouts::Command::CanRemoveMergedWorktree {
                     worktree: id,
@@ -253,8 +297,6 @@ fn clean(
                     return Outcome::Retry(GITHUB_WATCH_INTERVAL);
                 }
             };
-            let default_rules = RebuildableRules::default();
-            let rules = rules.unwrap_or(&default_rules);
             match prunes::remove_landed(checkout, &occupied, rules) {
                 Err(why) => {
                     flow_said(folder.as_str(), &format!("merged worktree kept: {why}"));
@@ -263,7 +305,7 @@ fn clean(
                 Ok(()) => Outcome::Removed,
             }
         }
-        MergedCleanup::DeleteBranch(checkout) => match prunes::delete_landed_branch(checkout) {
+        CleanupJob::DeleteBranch(checkout) => match prunes::delete_landed_branch(checkout) {
             Ok(()) => Outcome::BranchSettled,
             Err(BranchError::Kept(why)) => {
                 flow_said(folder.as_str(), &why);
@@ -277,7 +319,7 @@ fn clean(
                 Outcome::Retry(LAND_POLL_INTERVAL)
             }
         },
-        MergedCleanup::CloseRow(folder) => {
+        CleanupJob::CloseRow(folder) => {
             let closed = layouts::ask(layouts, |answer| layouts::Command::CloseMergedWorktree {
                 worktree: id,
                 folder: folder.clone(),

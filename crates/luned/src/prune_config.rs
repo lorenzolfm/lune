@@ -55,6 +55,7 @@ pub const DEFAULT_REBUILDABLE: &[&str] = &[
 ];
 
 const PATTERNS_MAX: usize = 256;
+const EFFECTIVE_PATTERNS_MAX: usize = PATTERNS_MAX * 2;
 const PATTERN_BYTES_MAX: usize = 256;
 const PATTERN_SEGMENTS_MAX: usize = 32;
 const PROJECTS_MAX: usize = 256;
@@ -65,6 +66,7 @@ const PRUNE_KEYS: [&str; 3] = ["rebuildable", "extra_rebuildable", "projects"];
 const PROJECT_KEYS: [&str; 1] = ["rebuildable"];
 
 const _: () = assert!(PATTERNS_MAX >= DEFAULT_REBUILDABLE.len());
+const _: () = assert!(EFFECTIVE_PATTERNS_MAX == PATTERNS_MAX * 2);
 const _: () = assert!(PATTERN_BYTES_MAX > 0);
 const _: () = assert!(PATTERN_SEGMENTS_MAX > 0);
 const _: () = assert!(PROJECTS_MAX > 0);
@@ -95,11 +97,16 @@ enum Segment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum PatternMatcher {
+    AnyDepth(String),
+    Anchored(Vec<Segment>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RebuildablePattern {
     raw: String,
-    anchored: bool,
     dir_only: bool,
-    segments: Vec<Segment>,
+    matcher: PatternMatcher,
 }
 
 impl RebuildablePattern {
@@ -123,13 +130,14 @@ impl RebuildablePattern {
             Some(rest) => (true, rest),
             None => (false, raw),
         };
-        let (dir_only, body) = if let Some(rest) = without_leading.strip_suffix("/**") {
-            (true, rest)
-        } else if let Some(rest) = without_leading.strip_suffix('/') {
-            (true, rest)
-        } else {
-            (false, without_leading)
-        };
+        let (dir_only, has_globstar_suffix, body) =
+            if let Some(rest) = without_leading.strip_suffix("/**") {
+                (true, true, rest)
+            } else if let Some(rest) = without_leading.strip_suffix('/') {
+                (true, false, rest)
+            } else {
+                (false, false, without_leading)
+            };
         if body.is_empty() {
             return Err("pattern must name a path".to_owned());
         }
@@ -169,12 +177,24 @@ impl RebuildablePattern {
         {
             return Err("pattern must name a path, not only `**`".to_owned());
         }
-        let anchored = has_leading_slash || segments.len() > 1;
+        let anchored = has_leading_slash || has_globstar_suffix || segments.len() > 1;
+        let matcher = if anchored {
+            PatternMatcher::Anchored(segments)
+        } else {
+            assert_eq!(segments.len(), 1);
+            match segments.pop() {
+                Some(Segment::Glob(glob)) => PatternMatcher::AnyDepth(glob),
+                Some(Segment::GlobStar) | None => {
+                    unreachable!("unanchored pattern has one non-globstar segment")
+                }
+            }
+        };
+        assert_ne!(raw, "");
+        assert!(raw.len() <= PATTERN_BYTES_MAX);
         Ok(Self {
             raw: raw.to_owned(),
-            anchored,
             dir_only,
-            segments,
+            matcher,
         })
     }
 
@@ -208,42 +228,45 @@ impl RebuildablePattern {
         if self.dir_only && !is_dir {
             return false;
         }
-        if self.anchored {
-            segments_match(&self.segments, components)
-        } else {
-            assert_eq!(self.segments.len(), 1);
-            let Some(leaf) = components.last() else {
-                return false;
-            };
-            match &self.segments[0] {
-                Segment::GlobStar => true,
-                Segment::Glob(glob) => glob_match(glob, leaf),
+        match &self.matcher {
+            PatternMatcher::Anchored(segments) => segments_match(segments, components),
+            PatternMatcher::AnyDepth(glob) => {
+                let Some(leaf) = components.last() else {
+                    return false;
+                };
+                glob_match(glob, leaf)
             }
         }
     }
 }
 
 fn glob_match(pattern: &str, value: &str) -> bool {
-    let pattern_chars: Vec<char> = pattern.chars().collect();
-    let value_chars: Vec<char> = value.chars().collect();
     let mut pi = 0;
     let mut vi = 0;
     let mut star: Option<(usize, usize)> = None;
-    while vi < value_chars.len() {
-        if let Some(&pch) = pattern_chars.get(pi) {
+    while vi < value.len() {
+        assert!(pi <= pattern.len());
+        assert!(vi <= value.len());
+        if let Some(pch) = pattern[pi..].chars().next() {
             if pch == '*' {
                 star = Some((pi, vi));
                 pi += 1;
                 continue;
             }
-            if pch == '?' || pch == value_chars[vi] {
-                pi += 1;
-                vi += 1;
+            if let Some(vch) = value[vi..].chars().next()
+                && (pch == '?' || pch == vch)
+            {
+                pi += pch.len_utf8();
+                vi += vch.len_utf8();
                 continue;
             }
         }
         if let Some((star_pi, star_vi)) = star {
-            let next_vi = star_vi + 1;
+            let skipped = value[star_vi..]
+                .chars()
+                .next()
+                .expect("star_vi is strictly before value.len()");
+            let next_vi = star_vi + skipped.len_utf8();
             star = Some((star_pi, next_vi));
             pi = star_pi + 1;
             vi = next_vi;
@@ -251,17 +274,22 @@ fn glob_match(pattern: &str, value: &str) -> bool {
             return false;
         }
     }
-    while pattern_chars.get(pi) == Some(&'*') {
+    while pattern.as_bytes().get(pi) == Some(&b'*') {
         pi += 1;
     }
-    pi == pattern_chars.len()
+    assert!(pi <= pattern.len());
+    pi == pattern.len()
 }
 
 fn segments_match(pattern: &[Segment], path: &[&str]) -> bool {
+    assert_ne!(pattern, []);
+    assert!(pattern.len() <= PATTERN_SEGMENTS_MAX);
     let mut pi = 0;
     let mut ti = 0;
     let mut star: Option<(usize, usize)> = None;
     while ti < path.len() {
+        assert!(pi <= pattern.len());
+        assert!(ti <= path.len());
         if let Some(segment) = pattern.get(pi) {
             match segment {
                 Segment::GlobStar => {
@@ -289,6 +317,7 @@ fn segments_match(pattern: &[Segment], path: &[&str]) -> bool {
     while matches!(pattern.get(pi), Some(Segment::GlobStar)) {
         pi += 1;
     }
+    assert!(pi <= pattern.len());
     pi == pattern.len()
 }
 
@@ -308,6 +337,7 @@ impl Default for RebuildableRules {
 impl RebuildableRules {
     #[must_use]
     pub fn from_patterns(patterns: Vec<RebuildablePattern>) -> Self {
+        assert!(patterns.len() <= EFFECTIVE_PATTERNS_MAX);
         Self { patterns }
     }
 
@@ -333,8 +363,8 @@ impl RebuildableRules {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneConfig {
-    pub rebuildable: Vec<RebuildablePattern>,
-    pub projects: BTreeMap<String, Vec<RebuildablePattern>>,
+    rebuildable: Vec<RebuildablePattern>,
+    projects: BTreeMap<String, Vec<RebuildablePattern>>,
 }
 
 impl Default for PruneConfig {
@@ -348,14 +378,25 @@ impl Default for PruneConfig {
 
 impl PruneConfig {
     #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            rebuildable: Vec::new(),
+            projects: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
     pub fn rules_for_project(&self, project: Option<&str>) -> RebuildableRules {
+        assert!(self.rebuildable.len() <= PATTERNS_MAX);
         let extra = project.and_then(|name| self.projects.get(name));
         let capacity = self.rebuildable.len() + extra.map_or(0, Vec::len);
+        assert!(capacity <= EFFECTIVE_PATTERNS_MAX);
         let mut patterns = Vec::with_capacity(capacity);
         patterns.extend(self.rebuildable.iter().cloned());
         if let Some(extra) = extra {
             patterns.extend(extra.iter().cloned());
         }
+        assert_eq!(patterns.len(), capacity);
         RebuildableRules { patterns }
     }
 
@@ -378,7 +419,7 @@ impl LoadedPrune {
     pub fn effective(&self) -> PruneConfig {
         match self {
             LoadedPrune::Resolved(config) => config.clone(),
-            LoadedPrune::Fallback => PruneConfig::default(),
+            LoadedPrune::Fallback => PruneConfig::empty(),
         }
     }
 
@@ -428,7 +469,7 @@ pub fn load_from(path: &Path) -> LoadedPruneFile {
             warnings: Vec::new(),
         },
         Err(error) => LoadedPruneFile {
-            config: PruneConfig::default(),
+            config: LoadedPrune::Fallback.effective(),
             warnings: vec![format!("{}: {}", path.display(), error.format_reason())],
         },
     }
@@ -440,7 +481,7 @@ pub fn parse_toml(content: &str) -> LoadedPruneFile {
         Ok(value) => value,
         Err(error) => {
             return LoadedPruneFile {
-                config: PruneConfig::default(),
+                config: LoadedPrune::Fallback.effective(),
                 warnings: vec![format!("config.toml did not parse: {error}")],
             };
         }
@@ -492,7 +533,19 @@ pub fn parse_from_table(table: &Value) -> ParsedPrune {
     };
     if let Some(raw) = section.get("extra_rebuildable") {
         match parse_pattern_array(raw, "extra_rebuildable") {
-            Ok(extra) => rebuildable.extend(extra),
+            Ok(extra) => {
+                if rebuildable.len() + extra.len() > PATTERNS_MAX {
+                    return ParsedPrune {
+                        prune: LoadedPrune::Fallback,
+                        warnings: vec![format!(
+                            "[prune] rebuildable and extra_rebuildable combine to {} patterns, \
+                             exceeding limit of {PATTERNS_MAX}",
+                            rebuildable.len() + extra.len()
+                        )],
+                    };
+                }
+                rebuildable.extend(extra);
+            }
             Err(why) => {
                 return ParsedPrune {
                     prune: LoadedPrune::Fallback,
@@ -501,6 +554,7 @@ pub fn parse_from_table(table: &Value) -> ParsedPrune {
             }
         }
     }
+    assert!(rebuildable.len() <= PATTERNS_MAX);
     let mut projects = BTreeMap::new();
     if let Some(raw_projects) = section.get("projects") {
         let Some(projects_table) = raw_projects.as_table() else {
@@ -568,6 +622,9 @@ fn validate_project_name(raw: &str) -> Result<(), String> {
     }
     if raw.chars().any(char::is_control) {
         return Err("project name must not contain control characters".to_owned());
+    }
+    if raw.contains('/') || raw == "." || raw == ".." {
+        return Err("project name must be a repository folder name, not a path".to_owned());
     }
     Ok(())
 }
@@ -675,6 +732,18 @@ mod tests {
         assert!(!root_build.matches_entry(&["web", "build"], true));
         assert!(!root_build.matches_entry(&["build"], false));
 
+        let root_build_globstar = RebuildablePattern::parse("build/**").unwrap();
+        assert!(root_build_globstar.matches_entry(&["build"], true));
+        assert!(root_build_globstar.matches_entry(&["build", "out.js"], false));
+        assert!(!root_build_globstar.matches_entry(&["web", "build"], true));
+        assert!(!root_build_globstar.matches_entry(&["web", "build", "out.js"], false));
+        assert!(!root_build_globstar.matches_entry(&["build"], false));
+
+        let any_depth_build_globstar = RebuildablePattern::parse("**/build/**").unwrap();
+        assert!(any_depth_build_globstar.matches_entry(&["build"], true));
+        assert!(any_depth_build_globstar.matches_entry(&["web", "build"], true));
+        assert!(any_depth_build_globstar.matches_entry(&["web", "build", "out.js"], false));
+
         let web_build = RebuildablePattern::parse("web/build/").unwrap();
         assert!(web_build.matches_entry(&["web", "build"], true));
         assert!(web_build.matches_entry(&["web", "build", "index.html"], false));
@@ -700,6 +769,7 @@ mod tests {
 
         let single_char = RebuildablePattern::parse("test-?.sqlite").unwrap();
         assert!(single_char.matches_entry(&["test-1.sqlite"], false));
+        assert!(single_char.matches_entry(&["test-é.sqlite"], false));
         assert!(!single_char.matches_entry(&["test-12.sqlite"], false));
     }
 
@@ -783,8 +853,25 @@ rebuildable = ["custom/"]
             let value: Value = toml::from_str(broken).unwrap();
             let parsed = parse_from_table(&value);
             assert_eq!(parsed.prune, LoadedPrune::Fallback, "{broken}");
+            assert_eq!(parsed.prune.effective(), PruneConfig::empty(), "{broken}");
             assert_eq!(parsed.warnings.len(), 1, "{broken}: {:?}", parsed.warnings);
         }
+
+        let syntax_error = parse_toml("[prune\nrebuildable = []\n");
+        assert_eq!(syntax_error.config, PruneConfig::empty());
+        assert_eq!(syntax_error.warnings.len(), 1);
+
+        let too_many_extra = format!(
+            "[prune]\nextra_rebuildable = [{}]\n",
+            (0..PATTERNS_MAX)
+                .map(|idx| format!("\"p{idx}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let value: Value = toml::from_str(&too_many_extra).unwrap();
+        let parsed = parse_from_table(&value);
+        assert_eq!(parsed.prune, LoadedPrune::Fallback);
+        assert_eq!(parsed.warnings.len(), 1);
 
         let partial = parse_toml(
             r#"
@@ -793,9 +880,12 @@ rebuildable = ["good/"]
 
 [prune.projects.bad]
 rebuildable = ["../escape"]
+
+[prune.projects."owner/repo"]
+rebuildable = ["ignored/"]
 "#,
         );
-        assert_eq!(partial.warnings.len(), 1, "{:?}", partial.warnings);
+        assert_eq!(partial.warnings.len(), 2, "{:?}", partial.warnings);
         assert!(
             partial
                 .config
@@ -807,6 +897,12 @@ rebuildable = ["../escape"]
                 .config
                 .rules_for_project(Some("bad"))
                 .matches_entry(&["good"], true)
+        );
+        assert!(
+            !partial
+                .config
+                .rules_for_project(Some("owner/repo"))
+                .matches_entry(&["ignored"], true)
         );
     }
 }

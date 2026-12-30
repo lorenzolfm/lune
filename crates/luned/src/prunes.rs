@@ -84,6 +84,7 @@ const CACHEDIR_PROBE_BYTES: usize = CACHEDIR_SIGNATURE.len() + 2;
 const CACHEDIR_READ_ATTEMPTS_MAX: usize = CACHEDIR_PROBE_BYTES * 2;
 const IGNORED_PATH_COMPONENTS_MAX: usize = PATH_BYTES_MAX / 2 + 1;
 const IGNORED_DIR_ENTRIES_MAX: usize = 1024;
+const IGNORED_DIR_DEPTH_MAX: usize = 32;
 const KEPT_FILES_LOGGED_MAX: usize = 8;
 const COMPARE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
@@ -93,6 +94,8 @@ const _: () = assert!(CACHEDIR_PROBE_BYTES == CACHEDIR_SIGNATURE.len() + 2);
 const _: () = assert!(CACHEDIR_READ_ATTEMPTS_MAX >= CACHEDIR_PROBE_BYTES);
 const _: () = assert!(IGNORED_PATH_COMPONENTS_MAX > 0);
 const _: () = assert!(IGNORED_DIR_ENTRIES_MAX > 0);
+const _: () = assert!(IGNORED_DIR_DEPTH_MAX > 0);
+const _: () = assert!(IGNORED_DIR_DEPTH_MAX <= IGNORED_PATH_COMPONENTS_MAX);
 const _: () = assert!(KEPT_FILES_LOGGED_MAX > 0);
 const _: () = assert!(COMPARE_BYTES_MAX > 0);
 const _: () = assert!(COMPARE_CHUNK_BYTES > 0);
@@ -794,11 +797,15 @@ fn dir_has_cachedir_tag_fd(dir_fd: &OwnedFd) -> bool {
 }
 
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> Option<usize> {
+    assert_ne!(buf, [] as [u8; 0]);
     let mut filled = 0;
     for _ in 0..COMPARE_EINTR_MAX {
         while filled < buf.len() {
             match file.read(&mut buf[filled..]) {
-                Ok(0) => return Some(filled),
+                Ok(0) => {
+                    assert!(filled <= buf.len());
+                    return Some(filled);
+                }
                 Ok(read) => {
                     assert!(read <= buf.len() - filled);
                     filled += read;
@@ -820,6 +827,12 @@ fn same_regular_file_as_main(
     main_parent: &OwnedFd,
     leaf: &OsStr,
 ) -> bool {
+    assert_eq!(
+        FileType::from_raw_mode(wt_stat.st_mode),
+        FileType::RegularFile
+    );
+    assert!(!leaf.is_empty());
+    assert!(!leaf.as_bytes().contains(&b'/'));
     let Ok(main_stat) = rustix::fs::statat(main_parent, leaf, AtFlags::SYMLINK_NOFOLLOW) else {
         return false;
     };
@@ -851,17 +864,26 @@ fn same_regular_file_as_main(
     };
     if FileType::from_raw_mode(wt_opened.st_mode) != FileType::RegularFile
         || FileType::from_raw_mode(main_opened.st_mode) != FileType::RegularFile
+        || wt_opened.st_dev != wt_stat.st_dev
+        || wt_opened.st_ino != wt_stat.st_ino
+        || main_opened.st_dev != main_stat.st_dev
+        || main_opened.st_ino != main_stat.st_ino
         || wt_opened.st_size != wt_stat.st_size
         || main_opened.st_size != main_stat.st_size
     {
         return false;
     }
+    let chunk_bytes_u64 = u64::try_from(COMPARE_CHUNK_BYTES).expect("chunk size fits u64");
+    let buf_len = usize::try_from(expected.saturating_add(1).min(chunk_bytes_u64))
+        .expect("bounded by COMPARE_CHUNK_BYTES");
+    assert!(buf_len > 0);
+    assert!(buf_len <= COMPARE_CHUNK_BYTES);
     let mut wt_file = fs::File::from(wt_fd);
     let mut main_file = fs::File::from(main_fd);
-    let mut wt_buf = vec![0u8; COMPARE_CHUNK_BYTES];
-    let mut main_buf = vec![0u8; COMPARE_CHUNK_BYTES];
+    let mut wt_buf = vec![0u8; buf_len];
+    let mut main_buf = vec![0u8; buf_len];
     let mut compared: u64 = 0;
-    let chunks_max = expected / COMPARE_CHUNK_BYTES as u64 + 2;
+    let chunks_max = expected.div_ceil(chunk_bytes_u64).saturating_add(1);
     for _ in 0..chunks_max {
         let (Some(wt_read), Some(main_read)) = (
             read_chunk(&mut wt_file, &mut wt_buf),
@@ -875,7 +897,8 @@ fn same_regular_file_as_main(
         if wt_read == 0 {
             return compared == expected;
         }
-        compared = compared.saturating_add(wt_read as u64);
+        let read_u64 = u64::try_from(wt_read).expect("read count fits u64");
+        compared = compared.saturating_add(read_u64);
         if compared > expected {
             return false;
         }
@@ -883,27 +906,51 @@ fn same_regular_file_as_main(
     false
 }
 
+fn is_worktree_local_relative_link(target: &[u8]) -> bool {
+    !target.is_empty()
+        && !target.starts_with(b"/")
+        && !target.split(|&byte| byte == b'/').any(|part| part == b"..")
+}
+
 fn same_symlink_as_main(wt_parent: &OwnedFd, main_parent: &OwnedFd, leaf: &OsStr) -> bool {
+    assert!(!leaf.is_empty());
+    assert!(!leaf.as_bytes().contains(&b'/'));
     let Ok(main_stat) = rustix::fs::statat(main_parent, leaf, AtFlags::SYMLINK_NOFOLLOW) else {
         return false;
     };
     match FileType::from_raw_mode(main_stat.st_mode) {
         FileType::Symlink => {
-            if let (Ok(wt_link), Ok(main_link)) = (
-                rustix::fs::readlinkat(wt_parent, leaf, Vec::new()),
-                rustix::fs::readlinkat(main_parent, leaf, Vec::new()),
-            ) && wt_link.as_bytes() == main_link.as_bytes()
-            {
-                return true;
+            let wt_target = rustix::fs::statat(wt_parent, leaf, AtFlags::empty()).ok();
+            let main_target = rustix::fs::statat(main_parent, leaf, AtFlags::empty()).ok();
+            match (wt_target, main_target) {
+                (Some(wt_target), Some(main_target)) => {
+                    if wt_target.st_dev == main_target.st_dev
+                        && wt_target.st_ino == main_target.st_ino
+                    {
+                        return true;
+                    }
+                    let (Ok(wt_link), Ok(main_link)) = (
+                        rustix::fs::readlinkat(wt_parent, leaf, Vec::new()),
+                        rustix::fs::readlinkat(main_parent, leaf, Vec::new()),
+                    ) else {
+                        return false;
+                    };
+                    wt_link.as_bytes() == main_link.as_bytes()
+                        && is_worktree_local_relative_link(wt_link.as_bytes())
+                }
+                (None, None) => {
+                    let (Ok(wt_link), Ok(main_link)) = (
+                        rustix::fs::readlinkat(wt_parent, leaf, Vec::new()),
+                        rustix::fs::readlinkat(main_parent, leaf, Vec::new()),
+                    ) else {
+                        return false;
+                    };
+                    let raw = wt_link.as_bytes();
+                    raw == main_link.as_bytes()
+                        && (raw.starts_with(b"/") || is_worktree_local_relative_link(raw))
+                }
+                (Some(_), None) | (None, Some(_)) => false,
             }
-            if let (Ok(wt_target), Ok(main_target)) = (
-                rustix::fs::statat(wt_parent, leaf, AtFlags::empty()),
-                rustix::fs::statat(main_parent, leaf, AtFlags::empty()),
-            ) {
-                return wt_target.st_dev == main_target.st_dev
-                    && wt_target.st_ino == main_target.st_ino;
-            }
-            false
         }
         FileType::RegularFile | FileType::Directory => {
             let Ok(wt_target) = rustix::fs::statat(wt_parent, leaf, AtFlags::empty()) else {
@@ -916,6 +963,7 @@ fn same_symlink_as_main(wt_parent: &OwnedFd, main_parent: &OwnedFd, leaf: &OsStr
 }
 
 fn join_raw_path(components: &[&[u8]], trailing_slash: bool) -> Vec<u8> {
+    assert_ne!(components, [] as [&[u8]; 0]);
     let len: usize = components.iter().map(|part| part.len()).sum::<usize>()
         + components.len().saturating_sub(1)
         + usize::from(trailing_slash);
@@ -929,6 +977,8 @@ fn join_raw_path(components: &[&[u8]], trailing_slash: bool) -> Vec<u8> {
     if trailing_slash {
         joined.push(b'/');
     }
+    assert_ne!(joined, [] as [u8; 0]);
+    assert!(!joined.contains(&0));
     joined
 }
 
@@ -940,10 +990,15 @@ fn str_components<'a>(components: &'a [&'a [u8]]) -> Option<Vec<&'a str>> {
 }
 
 fn read_dir_child_names(dir_fd: &OwnedFd, remaining: &mut usize) -> Option<Vec<OsString>> {
+    assert!(*remaining <= IGNORED_DIR_ENTRIES_MAX);
     let duped = rustix::io::dup(dir_fd).ok()?;
     let dir = rustix::fs::Dir::new(duped).ok()?;
     let mut names = Vec::new();
-    for entry in dir {
+    let entries_seen_max = *remaining + 2;
+    for (seen, entry) in dir.enumerate() {
+        if seen >= entries_seen_max {
+            return None;
+        }
         let entry = entry.ok()?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
@@ -959,33 +1014,74 @@ fn read_dir_child_names(dir_fd: &OwnedFd, remaining: &mut usize) -> Option<Vec<O
     Some(names)
 }
 
+struct IgnoredDirFrame {
+    wt_dir: OwnedFd,
+    main_dir: Option<OwnedFd>,
+    children: std::vec::IntoIter<OsString>,
+    pushed_component: bool,
+}
+
 fn inspect_ignored_dir(
-    wt_dir: &OwnedFd,
-    main_dir: Option<&OwnedFd>,
+    wt_dir: OwnedFd,
+    main_dir: Option<OwnedFd>,
     components: &mut Vec<Vec<u8>>,
     rules: &RebuildableRules,
     remaining: &mut usize,
     kept: &mut KeptFiles,
 ) {
-    let dir_path = {
+    assert_ne!(components.as_slice(), [] as [Vec<u8>; 0]);
+    assert!(components.len() <= IGNORED_PATH_COMPONENTS_MAX);
+    assert!(*remaining <= IGNORED_DIR_ENTRIES_MAX);
+    let initial_depth = components.len();
+    let Some(initial_children) = read_dir_child_names(&wt_dir, remaining) else {
         let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-        join_raw_path(&refs, true)
-    };
-    let Some(children) = read_dir_child_names(wt_dir, remaining) else {
-        kept.push(&dir_path);
+        kept.push(&join_raw_path(&refs, true));
         return;
     };
-    if children.is_empty() {
+    if initial_children.is_empty() {
         return;
     }
-    for child in children {
-        let child_bytes = child.as_bytes();
+    let mut stack = Vec::with_capacity(IGNORED_DIR_DEPTH_MAX.min(8));
+    stack.push(IgnoredDirFrame {
+        wt_dir,
+        main_dir,
+        children: initial_children.into_iter(),
+        pushed_component: false,
+    });
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let steps_max = IGNORED_DIR_ENTRIES_MAX * 2 + 2;
+    for _ in 0..steps_max {
+        let depth = stack.len();
+        assert!(depth <= IGNORED_DIR_DEPTH_MAX);
+        let Some(frame) = stack.last_mut() else {
+            break;
+        };
+        let Some(child) = frame.children.next() else {
+            let popped = stack.pop().expect("stack is non-empty");
+            if popped.pushed_component {
+                let removed = components.pop();
+                assert!(removed.is_some());
+            }
+            if stack.is_empty() {
+                break;
+            }
+            continue;
+        };
         if components.len() >= IGNORED_PATH_COMPONENTS_MAX {
-            kept.push(&dir_path);
-            return;
+            let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
+            kept.push(&join_raw_path(&refs, true));
+            let popped = stack.pop().expect("stack is non-empty");
+            if popped.pushed_component {
+                let removed = components.pop();
+                assert!(removed.is_some());
+            }
+            if stack.is_empty() {
+                break;
+            }
+            continue;
         }
-        components.push(child_bytes.to_vec());
-        let Ok(stat) = rustix::fs::statat(wt_dir, &child, AtFlags::SYMLINK_NOFOLLOW) else {
+        components.push(child.as_bytes().to_vec());
+        let Ok(stat) = rustix::fs::statat(&frame.wt_dir, &child, AtFlags::SYMLINK_NOFOLLOW) else {
             let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
             kept.push(&join_raw_path(&refs, false));
             components.pop();
@@ -993,13 +1089,17 @@ fn inspect_ignored_dir(
         };
         let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
         let str_parts = str_components(&refs);
+        let mut child_frame = None;
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Symlink => {
                 let disposable = is_nix_result_link(&child)
                     || str_parts
                         .as_deref()
                         .is_some_and(|parts| rules.matches_entry(parts, false))
-                    || main_dir.is_some_and(|mp| same_symlink_as_main(wt_dir, mp, &child));
+                    || frame
+                        .main_dir
+                        .as_ref()
+                        .is_some_and(|mp| same_symlink_as_main(&frame.wt_dir, mp, &child));
                 if !disposable {
                     kept.push(&join_raw_path(&refs, false));
                 }
@@ -1008,8 +1108,9 @@ fn inspect_ignored_dir(
                 let disposable = str_parts
                     .as_deref()
                     .is_some_and(|parts| rules.matches_entry(parts, false))
-                    || main_dir
-                        .is_some_and(|mp| same_regular_file_as_main(wt_dir, &stat, mp, &child));
+                    || frame.main_dir.as_ref().is_some_and(|mp| {
+                        same_regular_file_as_main(&frame.wt_dir, &stat, mp, &child)
+                    });
                 if !disposable {
                     kept.push(&join_raw_path(&refs, false));
                 }
@@ -1019,21 +1120,27 @@ fn inspect_ignored_dir(
                     .as_deref()
                     .is_some_and(|parts| rules.matches_entry(parts, true));
                 if !matched {
-                    let flags =
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                    if let Ok(sub_wt) = rustix::fs::openat(wt_dir, &child, flags, Mode::empty()) {
+                    if depth >= IGNORED_DIR_DEPTH_MAX {
+                        kept.push(&join_raw_path(&refs, true));
+                    } else if let Ok(sub_wt) =
+                        rustix::fs::openat(&frame.wt_dir, &child, dir_flags, Mode::empty())
+                    {
                         if !dir_has_cachedir_tag_fd(&sub_wt) {
-                            let sub_main = main_dir.and_then(|mp| {
-                                rustix::fs::openat(mp, &child, flags, Mode::empty()).ok()
+                            let sub_main = frame.main_dir.as_ref().and_then(|mp| {
+                                rustix::fs::openat(mp, &child, dir_flags, Mode::empty()).ok()
                             });
-                            inspect_ignored_dir(
-                                &sub_wt,
-                                sub_main.as_ref(),
-                                components,
-                                rules,
-                                remaining,
-                                kept,
-                            );
+                            if let Some(sub_children) = read_dir_child_names(&sub_wt, remaining) {
+                                if !sub_children.is_empty() {
+                                    child_frame = Some(IgnoredDirFrame {
+                                        wt_dir: sub_wt,
+                                        main_dir: sub_main,
+                                        children: sub_children.into_iter(),
+                                        pushed_component: true,
+                                    });
+                                }
+                            } else {
+                                kept.push(&join_raw_path(&refs, true));
+                            }
                         }
                     } else {
                         kept.push(&join_raw_path(&refs, true));
@@ -1042,8 +1149,15 @@ fn inspect_ignored_dir(
             }
             _ => kept.push(&join_raw_path(&refs, false)),
         }
-        components.pop();
+        if let Some(next_frame) = child_frame {
+            stack.push(next_frame);
+        } else {
+            let removed = components.pop();
+            assert!(removed.is_some());
+        }
     }
+    assert!(stack.is_empty());
+    assert_eq!(components.len(), initial_depth);
 }
 
 fn classify_ignored_entry(
@@ -1151,8 +1265,8 @@ fn classify_ignored_entry(
                 components.iter().map(|part| part.to_vec()).collect();
             let mut remaining = IGNORED_DIR_ENTRIES_MAX;
             inspect_ignored_dir(
-                &wt_dir,
-                main_dir.as_ref(),
+                wt_dir,
+                main_dir,
                 &mut owned_components,
                 rules,
                 &mut remaining,
@@ -4040,6 +4154,73 @@ mod tests {
         assert!(!wt.exists());
         assert_eq!(fs::read(root.join(".env")).unwrap(), b"API_KEY=shared\n");
         assert_eq!(fs::read(&shared_target).unwrap(), b"repos: []\n");
+    }
+
+    #[test]
+    fn relative_parent_symlinks_to_different_targets_keep_the_worktree() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let root_parent = scratch.join("repos");
+        let root = root_parent.join("app");
+        fs::create_dir_all(&root).unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join(".gitignore"), "/.env\n/local-link\n/deep/\n").unwrap();
+        fs::write(root.join("tracked.env"), "TRACKED=1\n").unwrap();
+        ran(&root, &["add", ".gitignore", "tracked.env"]);
+        ran(&root, &["commit", "-qm", "init"]);
+
+        fs::write(root_parent.join("shared.env"), "MAIN_SECRET=1\n").unwrap();
+        symlink("../shared.env", root.join(".env")).unwrap();
+        symlink("./tracked.env", root.join("local-link")).unwrap();
+
+        let nested_parent = scratch.join("nested/worktrees");
+        fs::create_dir_all(&nested_parent).unwrap();
+        fs::write(nested_parent.join("shared.env"), "DIFFERENT_SECRET=2\n").unwrap();
+        let wt = nested_parent.join("feature");
+        let wt_dir = dir(wt.to_str().unwrap());
+        ran(
+            &root,
+            &["worktree", "add", "-qb", "feature", wt_dir.as_str()],
+        );
+        let checkout = LandingCheckout {
+            location: lune_domain::flows::CheckoutLocation {
+                folder: wt_dir.clone(),
+                common_dir: common_in(&root),
+                branch: branch("feature"),
+            },
+            head: git::head_oid(&wt_dir).unwrap(),
+        };
+
+        symlink("../shared.env", wt.join(".env")).unwrap();
+        symlink("./tracked.env", wt.join("local-link")).unwrap();
+
+        let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
+        let rules = RebuildableRules::default();
+        assert_eq!(
+            remove_landed(&checkout, &occupied, &rules),
+            Err(PruneError::Precondition(
+                "it has ignored files: .env".to_owned()
+            ))
+        );
+
+        let mut deep = wt.join("deep");
+        for level in 0..=IGNORED_DIR_DEPTH_MAX {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.txt"), "deep").unwrap();
+        fs::remove_file(wt.join(".env")).unwrap();
+        let deep_result = remove_landed(&checkout, &occupied, &rules);
+        assert!(
+            matches!(deep_result, Err(PruneError::Precondition(ref why)) if why.starts_with("it has ignored files: deep/")),
+            "{deep_result:?}"
+        );
+        fs::remove_dir_all(wt.join("deep")).unwrap();
+
+        assert_eq!(remove_landed(&checkout, &occupied, &rules), Ok(()));
+        assert!(!wt.exists());
     }
 
     #[test]
