@@ -276,57 +276,6 @@ struct MachineReachabilityPicker: View {
     }
 }
 
-struct ChatHostMenu: View {
-    let current: ChatThread
-    let machines: [MachineReach]
-    let pick: (String, Harness) -> Void
-
-    var body: some View {
-        let away = machines.first { $0.name == current.machine }?.away?.status
-        Menu {
-            HarnessPicker(
-                selection: Binding(
-                    get: { current.harness },
-                    set: { pick(current.machine, $0) }
-                ))
-            MachineReachabilityPicker(
-                machines: machines,
-                selection: Binding(
-                    get: { current.machine },
-                    set: { pick($0, current.harness) }
-                )
-            )
-        } label: {
-            VStack(spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(current.harness.title).font(.headline)
-                    Image(systemName: "chevron.down").font(.caption2).accessibilityHidden(true)
-                }
-                HStack(spacing: 4) {
-                    if let away {
-                        AwayIndicatorIcon(status: away)
-                    }
-                    Text(current.machine)
-                        .font(.caption)
-                        .foregroundStyle(away?.indicatorColor ?? Palette.mute)
-                }
-            }
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .foregroundStyle(Palette.text)
-            .touchTarget()
-        }
-        .accessibilityLabel("Choose agent and machine")
-        .accessibilityValue(
-            MachineReachability.selectorAccessibilityValue(
-                prefix: current.harness.title,
-                host: current.machine,
-                away: away
-            )
-        )
-    }
-}
-
 struct OfflineHostBanner: View {
     let away: AwayMachine
     let switchAction: HostSwitchAction?
