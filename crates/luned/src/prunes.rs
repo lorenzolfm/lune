@@ -18,13 +18,13 @@ use lune_domain::flows::{GitOid, LandingCheckout};
 use lune_domain::projects::{Dir, PATH_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_protocol::github::{PullNumber, State};
 use lune_protocol::status::RefusalScope;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, SeekFrom};
 use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
 use crate::git::{self, Git, NamedHead, OsDir};
-use crate::github::client::{BRANCHES_PER_BATCH_MAX, is_rate_limit_message, repo_name_key};
+use crate::github::client::{BRANCHES_PER_BATCH_MAX, repo_name_key};
 use crate::github::{
     self, Asker, Based, BranchPulls, BranchPullsOutcome, GitHubError, Pulled, RepositoryName,
     ViewedRepository,
@@ -167,7 +167,10 @@ impl ProtectedBranches {
 }
 
 #[derive(Debug)]
-pub(crate) struct Planned(PlannedInner);
+pub(crate) struct Planned {
+    inner: PlannedInner,
+    rate_limited: bool,
+}
 
 #[derive(Debug)]
 enum PlannedInner {
@@ -180,15 +183,44 @@ enum PlannedInner {
 }
 
 impl Planned {
+    fn nothing(plan: Plan, rate_limited: bool) -> Self {
+        Self {
+            inner: PlannedInner::Nothing(plan),
+            rate_limited,
+        }
+    }
+
+    fn deletes(
+        plan: Plan,
+        common: OsDir,
+        protected: ProtectedBranches,
+        rate_limited: bool,
+    ) -> Self {
+        assert_ne!(plan.goes, []);
+        Self {
+            inner: PlannedInner::Deletes {
+                plan,
+                common,
+                protected,
+            },
+            rate_limited,
+        }
+    }
+
     #[must_use]
     pub fn plan(&self) -> &Plan {
-        match &self.0 {
+        match &self.inner {
             PlannedInner::Nothing(plan) | PlannedInner::Deletes { plan, .. } => plan,
         }
     }
 
+    #[must_use]
+    pub const fn rate_limited(&self) -> bool {
+        self.rate_limited
+    }
+
     fn into_plan(self) -> Plan {
-        match self.0 {
+        match self.inner {
             PlannedInner::Nothing(plan) | PlannedInner::Deletes { plan, .. } => plan,
         }
     }
@@ -1828,7 +1860,7 @@ fn untold(why: &str) -> String {
     format!("luned {UNTOLD}, so it deletes nothing: {why}")
 }
 
-type SaidOfBranches = HashMap<String, Result<BranchPulls, String>>;
+type SaidOfBranches = HashMap<String, Result<BranchPulls, GitHubError>>;
 
 fn said_of_branches(repository: &RepositoryName, branches: &[&str]) -> SaidOfBranches {
     let batches: Vec<&[&str]> = branches.chunks(BRANCHES_PER_BATCH_MAX).collect();
@@ -1845,7 +1877,12 @@ fn said_of_branches(repository: &RepositoryName, branches: &[&str]) -> SaidOfBra
             }
             Ok(Ok(BranchPullsOutcome::Unsupported)) => {}
             Ok(Err(GitHubError::RateLimited(hit))) => {
-                let limited = |branch: &&str| ((*branch).to_owned(), Err(hit.to_string()));
+                let limited = |branch: &&str| {
+                    (
+                        (*branch).to_owned(),
+                        Err(GitHubError::RateLimited(hit.clone())),
+                    )
+                };
                 said.extend(batch.iter().map(limited));
             }
             Ok(Err(GitHubError::Failed(why))) | Err(why) => log::say(&format!(
@@ -1873,14 +1910,14 @@ impl Batched {
         asker: &Asker,
         askable: &[OnBranch<'_>],
         common: &OsDir,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, GitHubError> {
         let Some(first) = askable.first() else {
             return Ok(None);
         };
         let viewed = match asker.viewed_repository(first.folder, common) {
             Ok(Some(viewed)) => viewed,
             Ok(None) | Err(GitHubError::Failed(_)) => return Ok(None),
-            Err(GitHubError::RateLimited(hit)) => return Err(hit.to_string()),
+            Err(GitHubError::RateLimited(hit)) => return Err(GitHubError::RateLimited(hit)),
         };
         let named = at_once(
             askable,
@@ -1910,11 +1947,11 @@ impl Batched {
         })
     }
 
-    fn on_parent(&self, on: &OnBranch<'_>) -> Result<InBatch<Option<&Pulled>>, String> {
+    fn on_parent(&self, on: &OnBranch<'_>) -> Result<InBatch<Option<&Pulled>>, GitHubError> {
         let Some(fork) = &self.viewed.fork else {
             return Ok(InBatch::Said(None));
         };
-        let head = git::named_head(on.folder, on.branch.as_str())?;
+        let head = git::named_head(on.folder, on.branch.as_str()).map_err(GitHubError::Failed)?;
         let Some(head) = head.filter(|head| fork.parent_may_have(head)) else {
             return Ok(InBatch::Said(None));
         };
@@ -1926,7 +1963,7 @@ impl Batched {
         })
     }
 
-    fn pull_of(&self, on: &OnBranch<'_>) -> Result<InBatch<Option<&Pulled>>, String> {
+    fn pull_of(&self, on: &OnBranch<'_>) -> Result<InBatch<Option<&Pulled>>, GitHubError> {
         let Some(own) = self.own.get(on.branch.as_str()) else {
             return Ok(InBatch::Unsaid);
         };
@@ -1944,7 +1981,7 @@ impl Batched {
         &self,
         repository: &RepositoryName,
         branch: &str,
-    ) -> Result<InBatch<Based>, String> {
+    ) -> Result<InBatch<Based>, GitHubError> {
         if repo_name_key(repository) != repo_name_key(&self.viewed.own) {
             return Ok(InBatch::Unsaid);
         }
@@ -1960,13 +1997,19 @@ fn pull_of(
     asker: &mut Asker,
     common: &OsDir,
     on: &OnBranch<'_>,
-) -> Result<Option<Pulled>, String> {
+) -> Result<Option<Pulled>, GitHubError> {
     if let Some(batched) = batched
         && let InBatch::Said(pulled) = batched.pull_of(on)?
     {
         return Ok(pulled.cloned());
     }
-    asker.pull_of(on.folder, common, on.branch.as_said())
+    asker.pull_of_checked(
+        on.folder,
+        common,
+        on.branch.as_said(),
+        "github::pull_of",
+        None,
+    )
 }
 
 pub(crate) fn plan(
@@ -1992,15 +2035,18 @@ pub(crate) fn plan(
         kept: Vec::new(),
         unasked: Vec::new(),
     };
+    let mut rate_limited = false;
     let asker = Asker::default();
     let batched = match Batched::ask(&asker, &askable, &common) {
         Ok(batched) => batched,
-        Err(why) => {
+        Err(error) => {
+            rate_limited |= error.rate_limited().is_some();
+            let why = error.to_string();
             plan.unasked.extend(askable.iter().map(|on| Unasked {
                 folder: on.listed.path.as_str().to_owned(),
                 why: why.clone(),
             }));
-            return Ok(Planned(PlannedInner::Nothing(plan)));
+            return Ok(Planned::nothing(plan, rate_limited));
         }
     };
     let batched = batched.as_ref();
@@ -2009,16 +2055,20 @@ pub(crate) fn plan(
         || asker.clone(),
         |asker, on: &OnBranch<'_>| pull_of(batched, asker, &common, on),
     );
-    let answers = answers
-        .into_iter()
-        .map(|answer| answer.and_then(|pulled| pulled));
     let mut merged: Vec<(OnBranch<'_>, Pulled)> = Vec::new();
     for (on, answer) in askable.into_iter().zip(answers) {
         match answer {
-            Ok(Some(pulled)) if pulled.pull_request.is_merged() => {
+            Ok(Ok(Some(pulled))) if pulled.pull_request.is_merged() => {
                 merged.push((on, pulled));
             }
-            Ok(_) => {}
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                rate_limited |= error.rate_limited().is_some();
+                plan.unasked.push(Unasked {
+                    folder: on.listed.path.as_str().to_owned(),
+                    why: error.to_string(),
+                });
+            }
             Err(why) => plan.unasked.push(Unasked {
                 folder: on.listed.path.as_str().to_owned(),
                 why,
@@ -2027,6 +2077,7 @@ pub(crate) fn plan(
     }
     let Sorted::Going { going, protected } = sorted_out(
         &mut plan,
+        &mut rate_limited,
         merged,
         &listed,
         &occupied,
@@ -2036,16 +2087,13 @@ pub(crate) fn plan(
         batched,
     )?
     else {
-        return Ok(Planned(PlannedInner::Nothing(plan)));
+        return Ok(Planned::nothing(plan, rate_limited));
     };
     let others = at_once(
         &going,
         || asker.clone(),
         |asker, (on, pulled, _): &Going<'_>| others_of(batched, asker, &common, on, pulled),
     );
-    let others = others
-        .into_iter()
-        .map(|others| others.and_then(|others| others));
     let mut remotes = Remotes {
         common: &common,
         heads: HashMap::new(),
@@ -2056,13 +2104,21 @@ pub(crate) fn plan(
     for ((on, pulled, target), others) in going.into_iter().zip(others) {
         let (folder, number) = (on.folder.clone(), pulled.pull_request.number());
         let merged_into = match others {
-            Ok(Others::Leave) => None,
-            Ok(Others::MergedInto(merged)) => Some(merged),
-            Ok(Others::Need(why)) => {
+            Ok(Ok(Others::Leave)) => None,
+            Ok(Ok(Others::MergedInto(merged))) => Some(merged),
+            Ok(Ok(Others::Need(why))) => {
                 plan.kept.push(Kept {
                     folder: folder.into(),
                     number,
                     why,
+                });
+                continue;
+            }
+            Ok(Err(error)) => {
+                rate_limited |= error.rate_limited().is_some();
+                plan.unasked.push(Unasked {
+                    folder: folder.into(),
+                    why: error.to_string(),
                 });
                 continue;
             }
@@ -2091,7 +2147,7 @@ pub(crate) fn plan(
         });
     }
     if goes.is_empty() {
-        return Ok(Planned(PlannedInner::Nothing(plan)));
+        return Ok(Planned::nothing(plan, rate_limited));
     }
     let bytes = at_once(&goes, || (), |(), goes: &Goes| bytes_of(&goes.folder));
     for (goes, bytes) in goes.iter_mut().zip(bytes) {
@@ -2107,11 +2163,7 @@ pub(crate) fn plan(
     for goes in &plan.goes {
         assert_planned_goes_valid(&common, goes, &protected);
     }
-    Ok(Planned(PlannedInner::Deletes {
-        plan,
-        common,
-        protected,
-    }))
+    Ok(Planned::deletes(plan, common, protected, rate_limited))
 }
 
 type Going<'a> = (OnBranch<'a>, Pulled, Option<RemoteBranch>);
@@ -2136,7 +2188,7 @@ fn others_of(
     common: &OsDir,
     on: &OnBranch<'_>,
     pulled: &Pulled,
-) -> Result<Others, String> {
+) -> Result<Others, GitHubError> {
     let dir = on.folder;
     let on_parent = batched.map_or(Ok(InBatch::Unsaid), |batched| batched.on_parent(on))?;
     let open = match on_parent {
@@ -2218,6 +2270,7 @@ fn classify_stays(
 
 fn sorted_out<'a>(
     plan: &mut Plan,
+    rate_limited: &mut bool,
     merged: Vec<(OnBranch<'a>, Pulled)>,
     all: &[Listed],
     occupied: &Occupied,
@@ -2274,7 +2327,35 @@ fn sorted_out<'a>(
     };
     let raw_default = match batched {
         Some(batched) => batched.viewed.default_branch.clone(),
-        None => github::default_branch(first_folder)?,
+        None => match github::default_branch(first_folder) {
+            Ok(name) => name,
+            Err(GitHubError::RateLimited(hit)) => {
+                *rate_limited = true;
+                let why = hit.to_string();
+                for ((on, pulled), stay) in items {
+                    let folder = on.folder.as_str().to_owned();
+                    match stay {
+                        Some(Blocked::Kept(reason)) => plan.kept.push(Kept {
+                            folder,
+                            number: pulled.pull_request.number(),
+                            why: reason,
+                        }),
+                        Some(Blocked::Unasked(reason)) => {
+                            plan.unasked.push(Unasked {
+                                folder,
+                                why: reason,
+                            });
+                        }
+                        None => plan.unasked.push(Unasked {
+                            folder,
+                            why: why.clone(),
+                        }),
+                    }
+                }
+                return Ok(Sorted::Nothing);
+            }
+            Err(GitHubError::Failed(why)) => return Err(why),
+        },
     };
     let default = ShortBranch::parse(&raw_default)
         .map_err(|why| format!("repository default branch is invalid: {why}"))?;
@@ -2355,22 +2436,26 @@ enum Agreement {
 }
 
 impl AgreedPlan {
-    fn agree(planned: Planned, agreed: &BTreeSet<Deleting>) -> Agreement {
-        if planned.plan().deletes() != *agreed {
-            return Agreement::Changed(planned.into_plan());
-        }
-        match planned.0 {
-            PlannedInner::Nothing(_) => Agreement::Agreed(AgreedPlan::Nothing),
+    fn from_planned(planned: Planned) -> Self {
+        match planned.inner {
+            PlannedInner::Nothing(_) => Self::Nothing,
             PlannedInner::Deletes {
                 plan,
                 common,
                 protected,
-            } => Agreement::Agreed(AgreedPlan::Delete {
+            } => Self::Delete {
                 goes: plan.goes,
                 common,
                 protected,
-            }),
+            },
         }
+    }
+
+    fn agree(planned: Planned, agreed: &BTreeSet<Deleting>) -> Agreement {
+        if planned.plan().deletes() != *agreed {
+            return Agreement::Changed(planned.into_plan());
+        }
+        Agreement::Agreed(Self::from_planned(planned))
     }
 }
 
@@ -2689,12 +2774,16 @@ fn landed_default(checkout: &LandingCheckout) -> Result<bool, PruneError> {
     Ok(remote_default(&location.common_dir, &target.remote)?.as_ref() == Some(&location.branch))
 }
 
-fn git_operation(folder: &Path) -> Result<Option<&'static str>, PruneError> {
+fn worktree_git_dir(folder: &Path) -> Result<OsDir, PruneError> {
+    assert!(folder.is_absolute());
     let mut git = Git::at(folder, "rev-parse");
     git.arg("--absolute-git-dir");
     let path = git::one_line(git_says(git.run(GIT_SAYS), "rev-parse --absolute-git-dir")?)
         .ok_or_else(|| PruneError::Parse("git gave no worktree git directory".to_owned()))?;
-    let admin = OsDir::parse(&path).map_err(PruneError::Parse)?;
+    OsDir::parse(&path).map_err(PruneError::Parse)
+}
+
+fn git_operation_in(admin: &OsDir) -> Result<Option<&'static str>, PruneError> {
     for (marker, operation) in [
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase or am"),
@@ -2713,6 +2802,11 @@ fn git_operation(folder: &Path) -> Result<Option<&'static str>, PruneError> {
         }
     }
     Ok(None)
+}
+
+fn git_operation(folder: &Path) -> Result<Option<&'static str>, PruneError> {
+    let admin = worktree_git_dir(folder)?;
+    git_operation_in(&admin)
 }
 
 pub(crate) fn remove_landed(
@@ -2917,8 +3011,14 @@ fn unset(common: &OsDir, branch: &ShortBranch) -> Result<(), PruneError> {
 }
 
 const CACHE_REMOVE_DEPTH_MAX: usize = 128;
+const CACHE_REMOVE_BATCH_MAX: usize = 4096;
+const CACHE_REMOVE_ENTRIES_MAX: usize = 1_000_000;
+const IDLE_CHECK_ENTRIES_MAX: usize = 4096;
 
 const _: () = assert!(CACHE_REMOVE_DEPTH_MAX > 0);
+const _: () = assert!(CACHE_REMOVE_BATCH_MAX > 0);
+const _: () = assert!(CACHE_REMOVE_ENTRIES_MAX >= CACHE_REMOVE_BATCH_MAX);
+const _: () = assert!(IDLE_CHECK_ENTRIES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MergedSweepReport {
@@ -2941,12 +3041,9 @@ pub(crate) fn sweep_merged(
     config: &PruneConfig,
 ) -> Result<MergedSweepReport, String> {
     let planned = plan(dir, &occupied, config)?;
+    let rate_limited = planned.rate_limited();
     let initial = planned.plan();
-    let mut rate_limited = initial
-        .unasked
-        .iter()
-        .any(|item| is_rate_limit_message(&item.why));
-    let mut skipped = initial.kept.len();
+    let mut skipped = initial.kept.len().saturating_add(initial.unasked.len());
     if initial.goes.is_empty() {
         return Ok(MergedSweepReport {
             pruned: 0,
@@ -2955,49 +3052,39 @@ pub(crate) fn sweep_merged(
             rate_limited,
         });
     }
+    let planned_count = initial.goes.len();
     let bytes_by_folder: HashMap<String, u64> = initial
         .goes
         .iter()
         .filter_map(|goes| Some((goes.folder.as_str().to_owned(), goes.bytes?)))
         .collect();
-    let agreed = initial.deletes();
-    let pruned_result = deleted_as_agreed(dir, &agreed, occupied, config)?;
-    let mut pruned = 0;
+    let outcomes = deleted(AgreedPlan::from_planned(planned), occupied, config);
+    assert_eq!(outcomes.len(), planned_count);
+    let mut pruned = 0usize;
     let mut reclaimed_bytes = 0u64;
-    match pruned_result {
-        Pruned::Changed(changed) => {
-            rate_limited |= changed
-                .unasked
-                .iter()
-                .any(|item| is_rate_limit_message(&item.why));
-            skipped = skipped.saturating_add(changed.kept.len() + changed.goes.len());
-        }
-        Pruned::Went(outcomes) => {
-            let mut dropped = Vec::new();
-            for outcome in outcomes {
-                match outcome.came {
-                    Came::Gone | Came::WentBut(_) => {
-                        pruned += 1;
-                        reclaimed_bytes = reclaimed_bytes.saturating_add(
-                            bytes_by_folder.get(&outcome.folder).copied().unwrap_or(0),
-                        );
-                        if let Ok(folder) = Dir::parse(&outcome.folder) {
-                            dropped.push(folder);
-                        }
-                    }
-                    Came::Stays(_) => {
-                        skipped += 1;
-                    }
+    let mut dropped = Vec::new();
+    for outcome in outcomes {
+        match outcome.came {
+            Came::Gone | Came::WentBut(_) => {
+                pruned = pruned.saturating_add(1);
+                reclaimed_bytes = reclaimed_bytes
+                    .saturating_add(bytes_by_folder.get(&outcome.folder).copied().unwrap_or(0));
+                if let Ok(folder) = Dir::parse(&outcome.folder) {
+                    dropped.push(folder);
                 }
             }
-            if !dropped.is_empty()
-                && let Err(error) = crate::trust::TrustStore::system().untrust_worktrees(&dropped)
-            {
-                log::say(&format!(
-                    "cleanup: removing trust for pruned worktrees: {error}"
-                ));
+            Came::Stays(_) => {
+                skipped = skipped.saturating_add(1);
             }
         }
+    }
+    assert!(pruned <= planned_count);
+    if !dropped.is_empty()
+        && let Err(error) = crate::trust::TrustStore::system().untrust_worktrees(&dropped)
+    {
+        log::say(&format!(
+            "cleanup: removing trust for pruned worktrees: {error}"
+        ));
     }
     Ok(MergedSweepReport {
         pruned,
@@ -3014,36 +3101,46 @@ pub(crate) fn strip_idle_caches(
     occupied: impl Fn() -> Result<Occupied, String>,
     config: &PruneConfig,
 ) -> Result<CacheStripReport, String> {
+    assert!(!idle_for.is_zero());
     let initial_occupied = occupied().map_err(|why| untold(&why))?;
     let common = git::common_dir(dir)?;
     let rules = config.rules_for_common(&common);
     let listed = worktrees(&common).map_err(|why| why.to_string())?;
+    let main_worktree = find_main_worktree(&listed, &common);
     let mut report = CacheStripReport::default();
     for tree in &listed {
-        if tree.prunable || tree.main {
+        if tree.prunable
+            || tree.main
+            || matches!(tree.kind, WorktreeKind::Bare)
+            || main_worktree.as_deref() == Some(tree.path.as_path())
+        {
             continue;
         }
         let Some(folder) = tree.path.keepable() else {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         };
         if tree.locked || holds_another(tree, &listed) {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         }
         let Ok(real) = verify_worktree_path_safe(&common, folder) else {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         };
         if initial_occupied
             .why_in_real(folder.as_path(), Some(&real))
             .is_some()
         {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         }
-        if !matches!(git_operation(folder.as_path()), Ok(None)) {
-            report.skipped_worktrees += 1;
+        let Ok(admin) = worktree_git_dir(folder.as_path()) else {
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
+            continue;
+        };
+        if !matches!(git_operation_in(&admin), Ok(None)) {
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         }
         let mut git = Git::at(folder, "status");
@@ -3054,15 +3151,25 @@ pub(crate) fn strip_idle_caches(
             "--ignored=matching",
         ]);
         let Ok(said) = git_says(git.run(GIT_SAYS), "status") else {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         };
         let Ok(entries) = parse_status_z(&said) else {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         };
-        if !worktree_is_idle(folder, &entries, idle_for, now) {
-            report.skipped_worktrees += 1;
+        let ignored_paths: Vec<&[u8]> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                StatusEntry::Ignored(path) => Some(*path),
+                StatusEntry::Changed(_) => None,
+            })
+            .collect();
+        if ignored_paths.is_empty() {
+            continue;
+        }
+        if !worktree_is_idle(folder, &admin, &entries, idle_for, now) {
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         }
         let Ok(root) = rustix::fs::open(
@@ -3070,43 +3177,56 @@ pub(crate) fn strip_idle_caches(
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ) else {
-            report.skipped_worktrees += 1;
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         };
-        let disposable: Vec<&[u8]> = entries
-            .iter()
-            .filter_map(|entry| match entry {
-                StatusEntry::Ignored(path) if is_disposable_cache(&root, path, &rules) => {
-                    Some(*path)
-                }
-                StatusEntry::Ignored(_) | StatusEntry::Changed(_) => None,
-            })
-            .collect();
-        if disposable.is_empty() {
+        let Ok(root_stat) = rustix::fs::fstat(&root) else {
+            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
-        }
-        for raw_path in disposable {
+        };
+        for raw_path in ignored_paths {
+            let entry = match open_disposable_ignored(&root, &root_stat, raw_path, &rules) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    log::say(&format!(
+                        "cleanup: could not inspect cache {} in {folder}: {error}",
+                        display_path(raw_path)
+                    ));
+                    continue;
+                }
+            };
             let Ok(fresh_real) = verify_worktree_path_safe(&common, folder) else {
-                report.skipped_worktrees += 1;
+                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
                 break;
             };
+            let Ok(fresh_stat) =
+                rustix::fs::statat(rustix::fs::CWD, &fresh_real, AtFlags::SYMLINK_NOFOLLOW)
+            else {
+                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
+                break;
+            };
+            if fresh_stat.st_dev != root_stat.st_dev || fresh_stat.st_ino != root_stat.st_ino {
+                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
+                break;
+            }
             let Ok(fresh_occupied) = occupied() else {
-                report.skipped_worktrees += 1;
+                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
                 break;
             };
             if fresh_occupied
                 .why_in_real(folder.as_path(), Some(&fresh_real))
                 .is_some()
             {
-                report.skipped_worktrees += 1;
+                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
                 break;
             }
-            match remove_disposable_ignored(&root, raw_path, &rules) {
-                Ok(Some(reclaimed)) => {
-                    report.stripped_entries += 1;
+            match remove_disposable_entry(&root, &root_stat, entry) {
+                Ok(reclaimed) => {
+                    report.stripped_entries = report.stripped_entries.saturating_add(1);
                     report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(reclaimed);
                 }
-                Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
                     log::say(&format!(
@@ -3121,10 +3241,12 @@ pub(crate) fn strip_idle_caches(
 }
 
 fn is_older_than(mtime: SystemTime, idle_for: Duration, now: SystemTime) -> bool {
+    assert!(!idle_for.is_zero());
     now.duration_since(mtime).is_ok_and(|age| age >= idle_for)
 }
 
 fn path_is_idle(path: &Path, idle_for: Duration, now: SystemTime) -> bool {
+    assert!(!idle_for.is_zero());
     fs::symlink_metadata(path)
         .and_then(|meta| meta.modified())
         .is_ok_and(|mtime| is_older_than(mtime, idle_for, now))
@@ -3132,25 +3254,16 @@ fn path_is_idle(path: &Path, idle_for: Duration, now: SystemTime) -> bool {
 
 fn worktree_is_idle(
     folder: &Dir,
+    admin: &OsDir,
     entries: &[StatusEntry<'_>],
     idle_for: Duration,
     now: SystemTime,
 ) -> bool {
+    assert!(!idle_for.is_zero());
     if !path_is_idle(folder.as_path(), idle_for, now) {
         return false;
     }
-    let mut git = Git::at(folder, "rev-parse");
-    git.arg("--absolute-git-dir");
-    let Ok(said) = git_says(git.run(GIT_SAYS), "rev-parse --absolute-git-dir") else {
-        return false;
-    };
-    let Some(admin_line) = git::one_line(said) else {
-        return false;
-    };
-    let Ok(admin) = OsDir::parse(&admin_line) else {
-        return false;
-    };
-    for marker in ["HEAD", "index"] {
+    for marker in ["HEAD", "index", "logs/HEAD"] {
         let path = admin.as_path().join(marker);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -3167,7 +3280,13 @@ fn worktree_is_idle(
     }
     for entry in entries {
         if let StatusEntry::Changed(raw_path) = entry {
-            let path = folder.as_path().join(OsStr::from_bytes(raw_path));
+            let Some(components) = parse_ignored_components(raw_path) else {
+                return false;
+            };
+            let mut path = folder.as_path().to_path_buf();
+            for part in components {
+                path.push(OsStr::from_bytes(part));
+            }
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     if !meta
@@ -3177,7 +3296,14 @@ fn worktree_is_idle(
                         return false;
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = path.parent()
+                        && parent.starts_with(folder.as_path())
+                        && !path_is_idle(parent, idle_for, now)
+                    {
+                        return false;
+                    }
+                }
                 Err(_) => return false,
             }
         }
@@ -3185,7 +3311,10 @@ fn worktree_is_idle(
     let Ok(children) = fs::read_dir(folder.as_path()) else {
         return false;
     };
-    for child in children {
+    for (seen, child) in children.enumerate() {
+        if seen >= IDLE_CHECK_ENTRIES_MAX {
+            return false;
+        }
         let Ok(child) = child else {
             return false;
         };
@@ -3196,100 +3325,96 @@ fn worktree_is_idle(
     true
 }
 
-fn is_disposable_cache(root: &OwnedFd, raw_path: &[u8], rules: &RebuildableRules) -> bool {
+fn parse_ignored_components(raw_path: &[u8]) -> Option<Vec<&[u8]>> {
     assert_ne!(raw_path, b"");
     assert!(!raw_path.contains(&0));
     let trimmed = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let components: Vec<&[u8]> = trimmed.split(|&byte| byte == b'/').collect();
-    if components.len() >= IGNORED_PATH_COMPONENTS_MAX
+    if components.is_empty()
+        || components.len() >= IGNORED_PATH_COMPONENTS_MAX
+        || components[0] == b".git"
         || components
             .iter()
             .any(|part| part.is_empty() || *part == b"." || *part == b"..")
     {
-        return false;
+        return None;
     }
-    let str_parts = str_components(&components);
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut held: Option<OwnedFd> = None;
-    for &part in &components[..components.len() - 1] {
-        let parent = held.as_ref().unwrap_or(root);
-        let Ok(dir) = rustix::fs::openat(parent, OsStr::from_bytes(part), dir_flags, Mode::empty())
-        else {
-            return false;
-        };
-        held = Some(dir);
-    }
-    let parent = held.as_ref().unwrap_or(root);
-    let leaf = OsStr::from_bytes(components[components.len() - 1]);
-    let Ok(stat) = rustix::fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) else {
-        return false;
-    };
-    match FileType::from_raw_mode(stat.st_mode) {
-        FileType::Symlink => is_nix_result_link(leaf),
-        FileType::Directory => {
-            if str_parts
-                .as_deref()
-                .is_some_and(|parts| rules.matches_entry(parts, true))
-            {
-                return true;
-            }
-            rustix::fs::openat(parent, leaf, dir_flags, Mode::empty())
-                .is_ok_and(|dir_fd| dir_has_cachedir_tag_fd(&dir_fd))
-        }
-        _ => false,
-    }
+    assert_ne!(components, [] as [&[u8]; 0]);
+    assert!(components.len() < IGNORED_PATH_COMPONENTS_MAX);
+    Some(components)
 }
 
-fn remove_disposable_ignored(
+enum DisposableEntry {
+    NixResultLink {
+        parent: Option<OwnedFd>,
+        leaf: OsString,
+        size_bytes: u64,
+    },
+    CacheDir {
+        parent: Option<OwnedFd>,
+        leaf: OsString,
+        dir_fd: OwnedFd,
+    },
+}
+
+fn open_disposable_ignored(
     root: &OwnedFd,
+    root_stat: &rustix::fs::Stat,
     raw_path: &[u8],
     rules: &RebuildableRules,
-) -> io::Result<Option<u64>> {
+) -> io::Result<Option<DisposableEntry>> {
     assert_ne!(raw_path, b"");
     assert!(!raw_path.contains(&0));
-    let trimmed = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
-    if trimmed.is_empty() {
+    let Some(components) = parse_ignored_components(raw_path) else {
         return Ok(None);
-    }
-    let components: Vec<&[u8]> = trimmed.split(|&byte| byte == b'/').collect();
-    if components.len() >= IGNORED_PATH_COMPONENTS_MAX
-        || components
-            .iter()
-            .any(|part| part.is_empty() || *part == b"." || *part == b"..")
-    {
-        return Ok(None);
-    }
+    };
     let str_parts = str_components(&components);
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut held: Option<OwnedFd> = None;
     for &part in &components[..components.len() - 1] {
         let parent = held.as_ref().unwrap_or(root);
         let dir = rustix::fs::openat(parent, OsStr::from_bytes(part), dir_flags, Mode::empty())?;
+        let dir_stat = rustix::fs::fstat(&dir)?;
+        if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+            || dir_stat.st_dev != root_stat.st_dev
+        {
+            return Ok(None);
+        }
         held = Some(dir);
     }
     let parent = held.as_ref().unwrap_or(root);
     let leaf = OsStr::from_bytes(components[components.len() - 1]);
     let stat = rustix::fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
     match FileType::from_raw_mode(stat.st_mode) {
-        FileType::Symlink if is_nix_result_link(leaf) => {
-            rustix::fs::unlinkat(parent, leaf, AtFlags::empty())?;
-            Ok(Some(u64::try_from(stat.st_size).unwrap_or(0)))
-        }
+        FileType::Symlink if is_nix_result_link(leaf) => Ok(Some(DisposableEntry::NixResultLink {
+            parent: held,
+            leaf: leaf.to_os_string(),
+            size_bytes: u64::try_from(stat.st_size).unwrap_or(0),
+        })),
         FileType::Directory => {
+            if stat.st_dev != root_stat.st_dev {
+                return Ok(None);
+            }
+            let dir_fd = rustix::fs::openat(parent, leaf, dir_flags, Mode::empty())?;
+            let opened_stat = rustix::fs::fstat(&dir_fd)?;
+            if FileType::from_raw_mode(opened_stat.st_mode) != FileType::Directory
+                || opened_stat.st_dev != root_stat.st_dev
+            {
+                return Ok(None);
+            }
             let matched = str_parts
                 .as_deref()
                 .is_some_and(|parts| rules.matches_entry(parts, true));
-            let tagged = if matched {
-                false
-            } else {
-                let dir_fd = rustix::fs::openat(parent, leaf, dir_flags, Mode::empty())?;
-                dir_has_cachedir_tag_fd(&dir_fd)
-            };
-            if matched || tagged {
-                remove_dir_nofollow(parent, leaf, 0).map(Some)
+            let disposable = matched || dir_has_cachedir_tag_fd(&dir_fd);
+            if disposable {
+                Ok(Some(DisposableEntry::CacheDir {
+                    parent: held,
+                    leaf: leaf.to_os_string(),
+                    dir_fd,
+                }))
             } else {
                 Ok(None)
             }
@@ -3298,50 +3423,183 @@ fn remove_disposable_ignored(
     }
 }
 
-fn remove_dir_nofollow(parent: &OwnedFd, leaf: &OsStr, depth: usize) -> io::Result<u64> {
-    let dir_fd = rustix::fs::openat(
-        parent,
-        leaf,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let _ = rustix::fs::fchmod(&dir_fd, Mode::RWXU);
-    let mut children = Vec::new();
-    {
-        let mut dir = rustix::fs::Dir::read_from(&dir_fd)?;
-        for entry in &mut dir {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            children.push(OsStr::from_bytes(name).to_os_string());
+fn remove_disposable_entry(
+    root: &OwnedFd,
+    root_stat: &rustix::fs::Stat,
+    entry: DisposableEntry,
+) -> io::Result<u64> {
+    match entry {
+        DisposableEntry::NixResultLink {
+            parent,
+            leaf,
+            size_bytes,
+        } => {
+            let dir_parent = parent.as_ref().unwrap_or(root);
+            rustix::fs::unlinkat(dir_parent, &leaf, AtFlags::empty())?;
+            Ok(size_bytes)
+        }
+        DisposableEntry::CacheDir {
+            parent,
+            leaf,
+            dir_fd,
+        } => {
+            let dir_parent = parent.as_ref().unwrap_or(root);
+            remove_dir_tree_nofollow(dir_parent, &leaf, dir_fd, root_stat)
         }
     }
-    let mut bytes = 0u64;
-    for child in children {
-        let stat = match rustix::fs::statat(&dir_fd, &child, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(error) if io::Error::from(error).kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+}
+
+fn ensure_owner_rwx(dir_fd: &OwnedFd) -> io::Result<()> {
+    let stat = rustix::fs::fstat(dir_fd)?;
+    assert_eq!(FileType::from_raw_mode(stat.st_mode), FileType::Directory);
+    let current = Mode::from_raw_mode(stat.st_mode);
+    if !current.contains(Mode::RWXU) {
+        rustix::fs::fchmod(dir_fd, current | Mode::RWXU)?;
+    }
+    Ok(())
+}
+
+fn read_dir_batch(dir_fd: &OwnedFd) -> io::Result<(Vec<OsString>, bool)> {
+    rustix::fs::seek(dir_fd, SeekFrom::Start(0))?;
+    let mut dir = rustix::fs::Dir::read_from(dir_fd)?;
+    let mut batch = Vec::new();
+    let mut has_more = false;
+    let reads_max = CACHE_REMOVE_BATCH_MAX + 3;
+    for _ in 0..reads_max {
+        let Some(entry) = dir.next() else {
+            break;
         };
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            if depth >= CACHE_REMOVE_DEPTH_MAX {
-                return Err(io::Error::other("cache directory nesting exceeded limit"));
-            }
-            bytes = bytes.saturating_add(remove_dir_nofollow(&dir_fd, &child, depth + 1)?);
-        } else {
-            bytes = bytes.saturating_add(u64::try_from(stat.st_size).unwrap_or(0));
-            match rustix::fs::unlinkat(&dir_fd, &child, AtFlags::empty()) {
-                Ok(()) => {}
-                Err(error) if io::Error::from(error).kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
         }
+        if batch.len() >= CACHE_REMOVE_BATCH_MAX {
+            has_more = true;
+            break;
+        }
+        batch.push(OsStr::from_bytes(name).to_os_string());
     }
-    drop(dir_fd);
-    rustix::fs::unlinkat(parent, leaf, AtFlags::REMOVEDIR)?;
-    Ok(bytes)
+    assert!(batch.len() <= CACHE_REMOVE_BATCH_MAX);
+    Ok((batch, has_more))
+}
+
+struct RemoveDirFrame {
+    dir_fd: OwnedFd,
+    leaf: OsString,
+    pending: Vec<OsString>,
+    has_more: bool,
+}
+
+fn remove_dir_tree_nofollow(
+    parent: &OwnedFd,
+    leaf: &OsStr,
+    dir_fd: OwnedFd,
+    root_stat: &rustix::fs::Stat,
+) -> io::Result<u64> {
+    assert!(!leaf.is_empty());
+    assert!(!leaf.as_bytes().contains(&b'/'));
+    ensure_owner_rwx(&dir_fd)?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut stack = Vec::with_capacity(CACHE_REMOVE_DEPTH_MAX.min(16));
+    stack.push(RemoveDirFrame {
+        dir_fd,
+        leaf: leaf.to_os_string(),
+        pending: Vec::new(),
+        has_more: true,
+    });
+    let mut total_bytes = 0u64;
+    let mut removed_entries = 0usize;
+    let steps_max = CACHE_REMOVE_ENTRIES_MAX
+        .saturating_mul(3)
+        .saturating_add(CACHE_REMOVE_DEPTH_MAX)
+        .saturating_add(16);
+    for _ in 0..steps_max {
+        if stack.is_empty() {
+            return Ok(total_bytes);
+        }
+        let stack_depth = stack.len();
+        assert!(stack_depth <= CACHE_REMOVE_DEPTH_MAX + 1);
+        let top = stack.last_mut().expect("stack is non-empty");
+        if top.pending.is_empty() && top.has_more {
+            let (batch, has_more) = read_dir_batch(&top.dir_fd)?;
+            top.pending = batch;
+            top.has_more = has_more && !top.pending.is_empty();
+            continue;
+        }
+        if let Some(child) = top.pending.pop() {
+            let stat = match rustix::fs::statat(&top.dir_fd, &child, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(error) if io::Error::from(error).kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                if stat.st_dev != root_stat.st_dev {
+                    return Err(io::Error::other(
+                        "cache directory crosses filesystem boundary",
+                    ));
+                }
+                if stack_depth > CACHE_REMOVE_DEPTH_MAX {
+                    return Err(io::Error::other("cache directory nesting exceeded limit"));
+                }
+                let child_fd =
+                    match rustix::fs::openat(&top.dir_fd, &child, dir_flags, Mode::empty()) {
+                        Ok(fd) => fd,
+                        Err(error) if io::Error::from(error).kind() == io::ErrorKind::NotFound => {
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                let child_stat = rustix::fs::fstat(&child_fd)?;
+                if FileType::from_raw_mode(child_stat.st_mode) != FileType::Directory {
+                    continue;
+                }
+                if child_stat.st_dev != root_stat.st_dev {
+                    return Err(io::Error::other(
+                        "cache directory crosses filesystem boundary",
+                    ));
+                }
+                ensure_owner_rwx(&child_fd)?;
+                stack.push(RemoveDirFrame {
+                    dir_fd: child_fd,
+                    leaf: child,
+                    pending: Vec::new(),
+                    has_more: true,
+                });
+            } else {
+                if removed_entries >= CACHE_REMOVE_ENTRIES_MAX {
+                    return Err(io::Error::other(
+                        "cache directory entry count exceeded limit",
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(u64::try_from(stat.st_size).unwrap_or(0));
+                match rustix::fs::unlinkat(&top.dir_fd, &child, AtFlags::empty()) {
+                    Ok(()) => {}
+                    Err(error) if io::Error::from(error).kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                removed_entries += 1;
+            }
+            continue;
+        }
+        if removed_entries >= CACHE_REMOVE_ENTRIES_MAX {
+            return Err(io::Error::other(
+                "cache directory entry count exceeded limit",
+            ));
+        }
+        let finished = stack.pop().expect("stack is non-empty");
+        drop(finished.dir_fd);
+        let dir_parent = stack.last().map_or(parent, |frame| &frame.dir_fd);
+        match rustix::fs::unlinkat(dir_parent, &finished.leaf, AtFlags::REMOVEDIR) {
+            Ok(()) => {}
+            Err(error) if io::Error::from(error).kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        removed_entries += 1;
+    }
+    Err(io::Error::other(
+        "cache directory removal step limit exceeded",
+    ))
 }
 
 impl From<&RemoteBranch> for api::prunes_response::RemoteBranch {
@@ -4916,11 +5174,7 @@ mod tests {
         };
         let plan = plan_of(vec![goes]);
         let agreed = plan.deletes();
-        let planned = Planned(PlannedInner::Deletes {
-            plan,
-            common: common.clone(),
-            protected: protected_main(),
-        });
+        let planned = Planned::deletes(plan, common.clone(), protected_main(), false);
         let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
             panic!("exact agreed plan did not agree");
         };
@@ -5095,11 +5349,12 @@ mod tests {
             head: main_head,
             ..goes(at, Pushed::Nowhere, None)
         };
-        let planned = Planned(PlannedInner::Deletes {
-            plan: plan_of(vec![fix_goes.clone()]),
-            common: common.clone(),
+        let planned = Planned::deletes(
+            plan_of(vec![fix_goes.clone()]),
+            common.clone(),
             protected,
-        });
+            false,
+        );
         assert!(
             matches!(
                 AgreedPlan::agree(planned, &BTreeSet::new()),
@@ -5205,11 +5460,7 @@ mod tests {
         };
         let plan = plan_of(vec![child_goes]);
         let agreed = plan.deletes();
-        let planned = Planned(PlannedInner::Deletes {
-            plan,
-            common: common.clone(),
-            protected: protected_main(),
-        });
+        let planned = Planned::deletes(plan, common.clone(), protected_main(), false);
         let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
             panic!("exact agreed plan did not agree");
         };
@@ -5276,11 +5527,7 @@ mod tests {
             item("third", &third),
         ]);
         let agreed = plan.deletes();
-        let planned = Planned(PlannedInner::Deletes {
-            plan,
-            common,
-            protected: protected_main(),
-        });
+        let planned = Planned::deletes(plan, common, protected_main(), false);
         let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
             panic!("exact agreed plan did not agree");
         };
@@ -6012,8 +6259,10 @@ mod tests {
             unasked: Vec::new(),
         };
         let rules = RebuildableRules::default();
+        let mut rate_limited = false;
         let sorted = sorted_out(
             &mut plan,
+            &mut rate_limited,
             merged,
             &listed,
             &occupied,
@@ -6023,6 +6272,7 @@ mod tests {
             Some(&batched),
         )
         .unwrap();
+        assert!(!rate_limited);
 
         assert!(plan.unasked.is_empty(), "{:?}", plan.unasked);
         let kept_summary: Vec<(&str, u32, &str)> = plan
@@ -6116,8 +6366,10 @@ mod tests {
             unasked: Vec::new(),
         };
         let rules = RebuildableRules::default();
+        let mut rate_limited = false;
         let sorted = sorted_out(
             &mut plan,
+            &mut rate_limited,
             vec![(on, pulled(Some("me"), head.trim_end()))],
             &listed,
             &occupied,
@@ -6127,6 +6379,7 @@ mod tests {
             None,
         )
         .unwrap();
+        assert!(!rate_limited);
         assert!(matches!(sorted, Sorted::Nothing));
         assert_eq!(plan.unasked, []);
         assert_eq!(plan.kept.len(), 1);
@@ -6402,5 +6655,100 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cache_stays, None);
+    }
+
+    #[test]
+    fn strip_idle_caches_removes_readonly_nested_dirs_and_ignores_clean_worktrees() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("repo");
+        let wt_readonly = scratch.join("wt-readonly");
+        let wt_clean = scratch.join("wt-clean");
+
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        fs::write(repository.join(".gitignore"), "node_modules/\n").unwrap();
+        ran(&repository, &["add", ".gitignore"]);
+        ran(&repository, &["commit", "-q", "-m", "init"]);
+        for (branch, path) in [("feat/ro", &wt_readonly), ("feat/clean", &wt_clean)] {
+            ran(
+                &repository,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    path.to_str().unwrap(),
+                ],
+            );
+        }
+
+        let nested = wt_readonly.join("node_modules/pkg/sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("mod.js"), "export const x = 1;\n").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(
+            wt_readonly.join("node_modules/pkg"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        let repo_dir = Dir::parse(repository.to_str().unwrap()).unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let idle_for = Duration::from_hours(7 * 24);
+
+        let report_recent = strip_idle_caches(
+            &repo_dir,
+            idle_for,
+            SystemTime::now(),
+            || {
+                Ok(Occupied {
+                    views: Vec::new(),
+                    agents: Vec::new(),
+                    lunes: Vec::new(),
+                })
+            },
+            &PruneConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(report_recent.stripped_entries, 0);
+        assert_eq!(report_recent.skipped_worktrees, 1);
+
+        let report_idle = strip_idle_caches(
+            &repo_dir,
+            idle_for,
+            future_now,
+            || {
+                Ok(Occupied {
+                    views: Vec::new(),
+                    agents: Vec::new(),
+                    lunes: Vec::new(),
+                })
+            },
+            &PruneConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(report_idle.stripped_entries, 1);
+        assert_eq!(report_idle.skipped_worktrees, 0);
+        assert!(!wt_readonly.join("node_modules").exists());
+    }
+
+    #[test]
+    fn parse_ignored_components_rejects_git_metadata_and_traversal() {
+        assert_eq!(parse_ignored_components(b".git"), None);
+        assert_eq!(parse_ignored_components(b".git/objects"), None);
+        assert_eq!(parse_ignored_components(b"../escape"), None);
+        assert_eq!(parse_ignored_components(b"a/../b"), None);
+        assert_eq!(parse_ignored_components(b"./node_modules"), None);
+        assert_eq!(parse_ignored_components(b"/"), None);
+        assert_eq!(
+            parse_ignored_components(b"web/node_modules/"),
+            Some(vec![&b"web"[..], &b"node_modules"[..]])
+        );
     }
 }

@@ -17,7 +17,6 @@ const CLEANUP_WORKERS_MAX: usize = 4;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveCleanups {
     pub(crate) common_dirs: BTreeSet<crate::git::OsDir>,
-    pub(crate) folders: Vec<Dir>,
 }
 
 enum CleanupJob {
@@ -62,6 +61,15 @@ impl CleanupJob {
         }
     }
 
+    fn common_dir(&self) -> Option<&crate::git::OsDir> {
+        match self {
+            Self::Confirm { checkout, .. }
+            | Self::Remove { checkout, .. }
+            | Self::DeleteBranch(checkout) => Some(&checkout.location.common_dir),
+            Self::CloseRow(_) => None,
+        }
+    }
+
     fn writing_common_dir(&self) -> Option<&crate::git::OsDir> {
         match self {
             Self::Remove { checkout, .. } | Self::DeleteBranch(checkout) => {
@@ -74,6 +82,7 @@ impl CleanupJob {
 
 struct ActiveWorker {
     folder: Dir,
+    common_dir: Option<crate::git::OsDir>,
     writing_common_dir: Option<crate::git::OsDir>,
     started_generation: u64,
     handle: JoinHandle<Outcome>,
@@ -101,16 +110,29 @@ impl Cleanups {
             || self.workers.values().any(|worker| worker.folder == *folder)
     }
 
-    pub(super) fn active(&self) -> ActiveCleanups {
-        let mut active = ActiveCleanups::default();
+    pub(super) fn active(&self, registry: &FlowRegistry) -> ActiveCleanups {
+        assert!(self.workers.len() <= CLEANUP_WORKERS_MAX);
+        let mut common_dirs = BTreeSet::new();
         for worker in self.workers.values() {
-            if let Some(common_dir) = &worker.writing_common_dir {
-                active.common_dirs.insert(common_dir.clone());
-            } else {
-                active.folders.push(worker.folder.clone());
+            if let Some(common_dir) = &worker.common_dir {
+                common_dirs.insert(common_dir.clone());
             }
         }
-        active
+        for (_, run) in registry.iter() {
+            if let Some(cleanup) = run.merged_cleanup()
+                && cleanup.is_active()
+            {
+                match cleanup {
+                    MergedCleanup::Confirm { checkout, .. }
+                    | MergedCleanup::Remove(checkout)
+                    | MergedCleanup::DeleteBranch(checkout) => {
+                        common_dirs.insert(checkout.location.common_dir.clone());
+                    }
+                    MergedCleanup::Kept(_) | MergedCleanup::CloseRow(_) => {}
+                }
+            }
+        }
+        ActiveCleanups { common_dirs }
     }
 
     pub(super) fn forget_retry(&mut self, id: WorktreeId) {
@@ -211,6 +233,7 @@ impl Cleanups {
         assert!(self.workers.len() < CLEANUP_WORKERS_MAX);
         assert!(!self.holds(id, job.folder()));
         let folder = job.folder().clone();
+        let common_dir = job.common_dir().cloned();
         let writing_common_dir = job.writing_common_dir().cloned();
         let layouts = layouts.clone();
         let core = core.clone();
@@ -229,6 +252,7 @@ impl Cleanups {
                     id,
                     ActiveWorker {
                         folder,
+                        common_dir,
                         writing_common_dir,
                         started_generation,
                         handle,

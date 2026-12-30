@@ -3521,7 +3521,7 @@ impl Actor {
                 let _ = answer.send(response);
             }
             Command::ActiveCleanups { answer } => {
-                let _ = answer.send(self.cleaning.active());
+                let _ = answer.send(self.cleaning.active(&self.registry));
             }
             Command::TerminalExited { view, exit } => {
                 if self.ship_log_exited(view, exit) {
