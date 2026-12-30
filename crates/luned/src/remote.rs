@@ -69,6 +69,7 @@ const SHARED_FOR: u32 = 60;
 
 const ALIVE_EVERY: u32 = 5;
 const ALIVE_MISSES: u32 = 2;
+const CONNECT_SECS: u32 = 10;
 
 const SOCKET_PATH_MAX: usize = 103;
 
@@ -520,7 +521,20 @@ impl Drop for Bridged {
 }
 
 #[must_use]
+pub fn ssh_liveness() -> Vec<String> {
+    [
+        format!("ServerAliveInterval={ALIVE_EVERY}"),
+        format!("ServerAliveCountMax={ALIVE_MISSES}"),
+        format!("ConnectTimeout={CONNECT_SECS}"),
+    ]
+    .into_iter()
+    .flat_map(|option| ["-o".to_owned(), option])
+    .collect()
+}
+
+#[must_use]
 pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ssh_liveness().into_iter().map(OsString::from).collect();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in destination.as_str().bytes() {
         hash ^= u64::from(byte);
@@ -530,7 +544,7 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     let folder = folder.as_os_str().as_bytes();
     let too_long = folder.len() + name.len() + SOCKET_MAKING > SOCKET_PATH_MAX;
     if too_long || folder.iter().copied().any(misread) {
-        return Vec::new();
+        return args;
     }
     assert!(folder.len() <= SOCKET_PATH_MAX);
     let mut path = Vec::new();
@@ -548,13 +562,13 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
         OsString::from("ControlMaster=auto"),
         control,
         OsString::from(format!("ControlPersist={SHARED_FOR}")),
-        OsString::from(format!("ServerAliveInterval={ALIVE_EVERY}")),
-        OsString::from(format!("ServerAliveCountMax={ALIVE_MISSES}")),
     ];
-    options
-        .into_iter()
-        .flat_map(|option| [OsString::from("-o"), option])
-        .collect()
+    args.extend(
+        options
+            .into_iter()
+            .flat_map(|option| [OsString::from("-o"), option]),
+    );
+    args
 }
 
 fn misread(byte: u8) -> bool {
@@ -1923,12 +1937,14 @@ mod tests {
 
     #[test]
     fn each_ssh_to_a_machine_shares_a_socket_where_there_is_room_for_one() {
-        let path = |folder: &str, destination: &str| -> Option<String> {
-            let options = sharing(Path::new(folder), &destination.parse().unwrap());
-            let options: Vec<String> = options
+        let options_of = |folder: &str, destination: &str| -> Vec<String> {
+            sharing(Path::new(folder), &destination.parse().unwrap())
                 .into_iter()
                 .map(|it| it.into_string().unwrap())
-                .collect();
+                .collect()
+        };
+        let path = |folder: &str, destination: &str| -> Option<String> {
+            let options = options_of(folder, destination);
             options
                 .iter()
                 .find_map(|it| it.strip_prefix("ControlPath=").map(str::to_owned))
@@ -1938,11 +1954,23 @@ mod tests {
         assert!(nixos.starts_with(&format!("{tmpdir}/ssh-")), "{nixos}");
         assert_eq!(path(tmpdir, "nixos"), Some(nixos.clone()));
         assert_ne!(path(tmpdir, "me@vps"), Some(nixos));
-        assert_eq!(path(&format!("/{}", "x".repeat(70)), "nixos"), None);
+        assert!(options_of(tmpdir, "nixos").starts_with(&ssh_liveness()));
+
+        let too_long = format!("/{}", "x".repeat(70));
+        let special = "/run/user/1000/two words/lune";
+        for unshared in [too_long.as_str(), special] {
+            let options = options_of(unshared, "nixos");
+            assert_eq!(options, ssh_liveness(), "{unshared:?}");
+            assert!(
+                !options.iter().any(|it| it.starts_with("Control")),
+                "{unshared:?}: {options:?}"
+            );
+        }
     }
 
     #[test]
     fn ssh_takes_what_it_is_told_to_share_on() {
+        let too_long = format!("/{}", "x".repeat(70));
         let folders = [
             ("/run/user/1000/lune", true),
             ("/run/user/1000/50%/lune", true),
@@ -1951,6 +1979,7 @@ mod tests {
             ("/run/user/1000/it's/lune", false),
             ("/run/user/1000/\"quoted\"/lune", false),
             (r"/run/user/1000/back\\slashes/lune", false),
+            (too_long.as_str(), false),
         ];
         let destination: Destination = "nixos".parse().unwrap();
         for (folder, shares) in folders {
@@ -1975,6 +2004,16 @@ mod tests {
                 assert!(in_folder, "{folder:?}: {socket:?}");
             } else {
                 assert_eq!(socket, None, "{folder:?}");
+            }
+            for expected in [
+                format!("serveraliveinterval {ALIVE_EVERY}"),
+                format!("serveralivecountmax {ALIVE_MISSES}"),
+                format!("connecttimeout {CONNECT_SECS}"),
+            ] {
+                assert!(
+                    options.lines().any(|line| line == expected),
+                    "{folder:?}: missing {expected:?}"
+                );
             }
         }
     }
