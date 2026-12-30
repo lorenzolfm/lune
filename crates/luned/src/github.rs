@@ -1482,16 +1482,6 @@ impl Asker {
         viewed_repository(dir, repository, &self.forks)
     }
 
-    pub fn pull_of(
-        &mut self,
-        dir: &Dir,
-        repository: &OsDir,
-        branch: &said::Said,
-    ) -> Result<Option<Pulled>, String> {
-        self.pull_of_checked(dir, repository, branch, "github::pull_of", None)
-            .map_err(|error| error.to_string())
-    }
-
     pub(crate) fn pull_of_checked(
         &mut self,
         dir: &Dir,
@@ -1548,12 +1538,12 @@ impl Asker {
         }
     }
 
-    pub fn open_on_parent(
+    pub(crate) fn open_on_parent(
         &mut self,
         dir: &Dir,
         repository: &OsDir,
         branch: &said::Said,
-    ) -> Result<Option<PullNumber>, String> {
+    ) -> Result<Option<PullNumber>, GitHubError> {
         let found = match in_parent(
             dir,
             repository,
@@ -1561,9 +1551,7 @@ impl Asker {
             &self.forks,
             "github::open_on_parent",
             None,
-        )
-        .map_err(|error| error.to_string())?
-        {
+        )? {
             ParentLookup::Found(found) => Some(*found),
             ParentLookup::None => None,
             ParentLookup::UnreadableSelector => {
@@ -1596,23 +1584,21 @@ pub(crate) fn branch_pulls(
     client().branch_pulls(repository, branches, "github::branch_pulls", LIMIT)
 }
 
-pub fn default_branch(dir: &Dir) -> Result<String, String> {
+pub(crate) fn default_branch(dir: &Dir) -> Result<String, GitHubError> {
     let asked = format!("gh repo view in {dir}");
     let mut gh = Command::new("gh");
     git::local(
         gh.args(["repo", "view", "--json", REPOSITORY])
             .current_dir(dir),
     );
-    let said = client()
-        .run_gh(
-            Resource::GraphQl,
-            "github::default_branch",
-            &mut gh,
-            &asked,
-            LIMIT,
-        )
-        .map_err(|error| error.to_string())?;
-    parse_default_branch(dir, &said)
+    let said = client().run_gh(
+        Resource::GraphQl,
+        "github::default_branch",
+        &mut gh,
+        &asked,
+        LIMIT,
+    )?;
+    parse_default_branch(dir, &said).map_err(GitHubError::Failed)
 }
 
 fn parse_default_branch(dir: &Dir, said: &[u8]) -> Result<String, String> {
@@ -1638,7 +1624,11 @@ pub enum Based {
     Neither,
 }
 
-pub fn based_on(dir: &Dir, repository: &RepositoryName, branch: &str) -> Result<Based, String> {
+pub(crate) fn based_on(
+    dir: &Dir,
+    repository: &RepositoryName,
+    branch: &str,
+) -> Result<Based, GitHubError> {
     let asked = format!("gh pr list of {repository} based on {branch}");
     let mut gh = Command::new("gh");
     gh.args([
@@ -1648,17 +1638,15 @@ pub fn based_on(dir: &Dir, repository: &RepositoryName, branch: &str) -> Result<
         .current_dir(dir)
         .env("GH_REPO", repository.to_string());
     git::local(&mut gh);
-    let said = client()
-        .run_gh(
-            Resource::GraphQl,
-            "github::based_on",
-            &mut gh,
-            &asked,
-            LIMIT,
-        )
-        .map_err(|error| error.to_string())?;
+    let said = client().run_gh(
+        Resource::GraphQl,
+        "github::based_on",
+        &mut gh,
+        &asked,
+        LIMIT,
+    )?;
     let listed: Vec<Numbered> = serde_json::from_slice(&said)
-        .map_err(|why| format!("{asked} said what does not read: {why}"))?;
+        .map_err(|why| GitHubError::Failed(format!("{asked} said what does not read: {why}")))?;
     let open = listed
         .iter()
         .find(|pull| matches!(pull.state, Stands::Open));
