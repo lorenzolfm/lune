@@ -1562,6 +1562,135 @@ fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
     assert!(!text.contains('…'), "{text}");
 }
 
+fn find_row_with(buf: &Buffer, needle: &str) -> (u16, String) {
+    let width = buf.area.width;
+    let height = buf.area.height;
+    for y in 0..height {
+        let row: String = (0..width)
+            .map(|x| buf[(x, y)].symbol().to_owned())
+            .collect();
+        if row.contains(needle) {
+            return (y, row);
+        }
+    }
+    panic!("missing row containing {needle:?}");
+}
+
+fn assert_token_fg(buf: &Buffer, y: u16, row: &str, token: &str, expected: Color) {
+    let byte_start = row
+        .find(token)
+        .unwrap_or_else(|| panic!("missing token {token:?} in row:\n{row}"));
+    let col_start = row[..byte_start].chars().count() as u16;
+    for (offset, ch) in token.chars().enumerate() {
+        let x = col_start + offset as u16;
+        assert_eq!(
+            buf[(x, y)].fg,
+            expected,
+            "unexpected fg for {token:?} char {ch:?} at ({x},{y}) in row:\n{row}"
+        );
+    }
+}
+
+#[test]
+fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
+    let cases = [
+        (
+            "normal",
+            Use {
+                cpu: permille(430),
+                memory: permille(610),
+                disk: Some(permille(300)),
+            },
+            ("43%", "61%", "30%"),
+            moonlight::MUTE,
+            moonlight::MUTE,
+            moonlight::MUTE,
+        ),
+        (
+            "warning",
+            Use {
+                cpu: permille(800),
+                memory: permille(850),
+                disk: Some(permille(940)),
+            },
+            ("80%", "85%", "94%"),
+            moonlight::YELLOW,
+            moonlight::YELLOW,
+            moonlight::YELLOW,
+        ),
+        (
+            "critical",
+            Use {
+                cpu: permille(950),
+                memory: permille(970),
+                disk: Some(permille(990)),
+            },
+            ("95%", "97%", "99%"),
+            moonlight::RED,
+            moonlight::RED,
+            moonlight::RED,
+        ),
+    ];
+
+    let layouts = [
+        ("full", 120u16, 40u16, true, true),
+        ("meters", 90u16, 26u16, true, false),
+        ("numbers", 68u16, 26u16, false, false),
+        ("compact", 48u16, 26u16, false, false),
+    ];
+
+    for (tier, used, (cpu_pct, mem_pct, disk_pct), cpu_col, mem_col, disk_col) in cases {
+        let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+        board.machines[0].1.used = Some(used);
+        board.machines[0].1.samples = vec![used, used];
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::new(board));
+
+        for (layout_name, width, height, has_bars, has_spark) in layouts {
+            let buf = screen_buffer(&mut pane, width, height, true);
+            moonlight::assert_buffer_contrast(&buf, &format!("{tier}-{layout_name}"));
+            let (y, row) = find_row_with(&buf, "● box");
+
+            assert_eq!(row.contains('▕'), has_bars, "{tier} {layout_name}:\n{row}");
+            assert_eq!(
+                row.contains("3m"),
+                has_spark,
+                "{tier} {layout_name}:\n{row}"
+            );
+
+            let expected_cpu_label = if has_bars { moonlight::MUTE } else { cpu_col };
+            let expected_mem_label = if has_bars { moonlight::MUTE } else { mem_col };
+
+            assert_token_fg(&buf, y, &row, "cpu", expected_cpu_label);
+            assert_token_fg(&buf, y, &row, "mem", expected_mem_label);
+            assert_token_fg(&buf, y, &row, "disk", disk_col);
+            assert_token_fg(&buf, y, &row, cpu_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, &row, mem_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, &row, disk_pct, moonlight::TEXT);
+        }
+    }
+
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.machines[0].1.used = Some(Use {
+        cpu: permille(960),
+        memory: permille(820),
+        disk: None,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+
+    for (width, height) in [(68u16, 26u16), (48u16, 26u16)] {
+        let buf = screen_buffer(&mut pane, width, height, true);
+        moonlight::assert_buffer_contrast(&buf, "no-disk");
+        let (y, row) = find_row_with(&buf, "● box");
+        assert!(!row.contains("disk"), "{row}");
+        assert_token_fg(&buf, y, &row, "cpu", moonlight::RED);
+        assert_token_fg(&buf, y, &row, "mem", moonlight::YELLOW);
+        assert_token_fg(&buf, y, &row, "96%", moonlight::TEXT);
+        assert_token_fg(&buf, y, &row, "82%", moonlight::TEXT);
+    }
+}
+
 #[test]
 fn dashboard_renders_github_budget_in_usage_section() {
     let mut board = board_single(Vec::new(), Vec::new(), Vec::new());

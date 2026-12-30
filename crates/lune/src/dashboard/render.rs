@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
+use lune_protocol::telemetry::UsedPermille;
 use luned::api::{AutomationRunStatus, AutomationSessionMode};
 use luned::keys::SingleKeyShortcuts;
 use luned::log;
@@ -23,8 +24,8 @@ use super::model::{
     Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
-    Seg, format_age, meter, mute, pace_of, quota_meter, rule, spark_3m, spend_bar, step_tracker,
-    text,
+    Seg, format_age, meter, meter_colour, mute, pace_of, quota_meter, rule, spark_3m, spend_bar,
+    step_tracker, text,
 };
 use super::{AutomationOverlay, OverlayState, Section};
 
@@ -2750,6 +2751,10 @@ fn format_machine_row(item: &MachineItem<'_>, name_w: usize, layout: MachineLayo
     RenderedRow::jumpable(segs, item.jump.clone())
 }
 
+fn gauge_label_style(used: UsedPermille) -> Style {
+    Style::new().fg(meter_colour(used))
+}
+
 fn append_machine_gauges(
     segs: &mut Vec<Seg>,
     item: &MachineItem<'_>,
@@ -2781,29 +2786,29 @@ fn append_machine_gauges(
             segs.push(Seg::new(format!(" {}", pad_left(&mem_pct, 4)), text()));
             if let Some(disk) = used.disk {
                 let disk_pct = statusbar::format_percent(disk, false);
-                segs.push(Seg::new("   disk ", mute()));
+                segs.push(Seg::new("   disk ", gauge_label_style(disk)));
                 segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
             }
         }
         MachineLayout::Numbers => {
-            segs.push(Seg::new("   cpu ", mute()));
+            segs.push(Seg::new("   cpu ", gauge_label_style(used.cpu)));
             segs.push(Seg::new(pad_left(&cpu_pct, 4), text()));
-            segs.push(Seg::new("   mem ", mute()));
+            segs.push(Seg::new("   mem ", gauge_label_style(used.memory)));
             segs.push(Seg::new(pad_left(&mem_pct, 4), text()));
             if let Some(disk) = used.disk {
                 let disk_pct = statusbar::format_percent(disk, false);
-                segs.push(Seg::new("   disk ", mute()));
+                segs.push(Seg::new("   disk ", gauge_label_style(disk)));
                 segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
             }
         }
         MachineLayout::Compact => {
-            segs.push(Seg::new(" cpu ", mute()));
+            segs.push(Seg::new(" cpu ", gauge_label_style(used.cpu)));
             segs.push(Seg::new(cpu_pct, text()));
-            segs.push(Seg::new(" mem ", mute()));
+            segs.push(Seg::new(" mem ", gauge_label_style(used.memory)));
             segs.push(Seg::new(mem_pct, text()));
             if let Some(disk) = used.disk {
                 let disk_pct = statusbar::format_percent(disk, false);
-                segs.push(Seg::new(" disk ", mute()));
+                segs.push(Seg::new(" disk ", gauge_label_style(disk)));
                 segs.push(Seg::new(disk_pct, text()));
             }
         }
