@@ -3188,6 +3188,243 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
     git(&main, &["rev-parse", "--verify", "refs/heads/secret"]);
 }
 
+#[test]
+fn a_merged_ship_removes_rebuildable_and_matching_env_ignores_ship_log_and_retries_kept() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+
+    let bare = clone.join(".bare");
+    fs::create_dir_all(bare.join("info")).unwrap();
+    fs::write(
+        bare.join("info/exclude"),
+        ".env\nweb/build/\nmutants.out/\ntest.db\n",
+    )
+    .unwrap();
+    fs::write(main.join(".env"), "TOKEN=shared\n").unwrap();
+
+    fake_claude(owned.host.bin());
+    land_only(&owned.host);
+    let config_path = owned.host.home.path().join(".config/lune/config.toml");
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let pull = |number: u32, branch: &str, head: &str, state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/owner/repo/pull/{number}"),
+            "baseRefName": "main",
+            "headRefName": branch,
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"
+            }]
+        })
+    };
+
+    let make_branch = |name: &str| {
+        said(&lune(&owned.host, &main, &["start", name]));
+        let dir = clone.join(name);
+        fs::write(dir.join(format!("{name}.txt")), "work\n").unwrap();
+        git(&dir, &["add", &format!("{name}.txt")]);
+        git(&dir, &["commit", "-q", "-m", name]);
+        git(&dir, &["push", "-q", "-u", "origin", name]);
+        let head = head_oid(&dir);
+        (dir, head)
+    };
+
+    let (clean_wt, clean_head) = make_branch("clean-ship");
+    fs::create_dir_all(clean_wt.join(".ruff_cache/0.17.8")).unwrap();
+    fs::write(clean_wt.join(".ruff_cache/.gitignore"), "*\n").unwrap();
+    fs::write(
+        clean_wt.join(".ruff_cache/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(clean_wt.join(".ruff_cache/0.17.8/entry"), "x").unwrap();
+    fs::create_dir_all(clean_wt.join("web/build")).unwrap();
+    fs::write(clean_wt.join("web/build/app.js"), "built").unwrap();
+    fs::create_dir_all(clean_wt.join("mutants.out")).unwrap();
+    fs::write(clean_wt.join("mutants.out/outcomes.json"), "{}").unwrap();
+    fs::write(clean_wt.join(".env"), "TOKEN=shared\n").unwrap();
+
+    let (custom_wt, custom_head) = make_branch("custom-ignored");
+    fs::create_dir_all(custom_wt.join("web/build")).unwrap();
+    fs::write(custom_wt.join("web/build/app.js"), "built").unwrap();
+    fs::write(custom_wt.join("test.db"), "sqlite").unwrap();
+
+    let (diff_wt, diff_head) = make_branch("diff-env");
+    fs::write(diff_wt.join(".env"), "TOKEN=unique\n").unwrap();
+
+    let (dirty_wt, dirty_head) = make_branch("dirty-wt");
+    let (extra_wt, extra_head) = make_branch("extra-commit");
+
+    for (number, name, head) in [
+        (1, "clean-ship", &clean_head),
+        (2, "custom-ignored", &custom_head),
+        (3, "diff-env", &diff_head),
+        (4, "dirty-wt", &dirty_head),
+        (5, "extra-commit", &extra_head),
+    ] {
+        let open = pull(number, name, head, "OPEN");
+        owned.host.gh.open(name, &open);
+        owned
+            .host
+            .gh
+            .open_in("github.com/owner/repo", &number.to_string(), &open);
+    }
+
+    said(&lune(
+        &owned.host,
+        &clean_wt,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    let clean_dir = clean_wt.display().to_string();
+    eventually("clean-ship opens its ship log view and lands", || {
+        let projects = owned.host.host().projects?.held?;
+        let luned::api::projects::Held::Kept(kept) = projects else {
+            return None;
+        };
+        let has_log = kept.projects.iter().any(|project| {
+            project.worktrees().into_iter().flatten().any(|row| {
+                row.folder == clean_dir
+                    && row.terminals.iter().any(|term| term.ship_log == Some(true))
+            })
+        });
+        has_log.then_some(())
+    });
+
+    for wt in [&custom_wt, &diff_wt, &dirty_wt, &extra_wt] {
+        said(&lune(
+            &owned.host,
+            wt,
+            &[
+                "flow",
+                "start",
+                "--flow",
+                "land",
+                "--harness",
+                "claude",
+                "--interactive",
+            ],
+        ));
+    }
+    for (wt, name, number, head) in [
+        (&custom_wt, "custom-ignored", 2, &custom_head),
+        (&diff_wt, "diff-env", 3, &diff_head),
+        (&dirty_wt, "dirty-wt", 4, &dirty_head),
+        (&extra_wt, "extra-commit", 5, &extra_head),
+    ] {
+        eventually("flow waits to be merged", || {
+            let status = said(&lune(&owned.host, wt, &["flow", "status"]));
+            status.contains("ready to merge").then_some(())
+        });
+        if name == "dirty-wt" {
+            fs::write(wt.join("uncommitted.txt"), "wip\n").unwrap();
+        }
+        if name == "extra-commit" {
+            fs::write(wt.join("later.txt"), "later\n").unwrap();
+            git(wt, &["add", "later.txt"]);
+            git(wt, &["commit", "-q", "-m", "extra"]);
+        }
+        let merged = pull(number, name, head, "MERGED");
+        owned.host.gh.open(name, &merged);
+        owned
+            .host
+            .gh
+            .open_in("github.com/owner/repo", &number.to_string(), &merged);
+    }
+
+    let clean_merged = pull(1, "clean-ship", &clean_head, "MERGED");
+    owned.host.gh.open("clean-ship", &clean_merged);
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &clean_merged);
+
+    let row_present = |host: &Host, folder: &str| {
+        let Some(projects) = host.host().projects.and_then(|p| p.held) else {
+            return true;
+        };
+        let luned::api::projects::Held::Kept(kept) = projects else {
+            return true;
+        };
+        kept.projects.iter().any(|project| {
+            project
+                .worktrees()
+                .into_iter()
+                .flatten()
+                .any(|row| row.folder == folder)
+        })
+    };
+
+    eventually(
+        "clean-ship with open ship log, rebuildable files, and matching .env goes",
+        || (!clean_wt.exists() && !row_present(&owned.host, &clean_dir)).then_some(()),
+    );
+
+    let custom_dir = custom_wt.display().to_string();
+    let diff_dir = diff_wt.display().to_string();
+    let dirty_dir = dirty_wt.display().to_string();
+    let extra_dir = extra_wt.display().to_string();
+
+    let custom_kept =
+        format!("flow {custom_dir}: merged worktree kept: it has ignored files: test.db");
+    let diff_kept = format!("flow {diff_dir}: merged worktree kept: it has ignored files: .env");
+    let dirty_kept = format!(
+        "flow {dirty_dir}: merged worktree kept: it has modified or untracked files: uncommitted.txt"
+    );
+    let extra_kept =
+        format!("flow {extra_dir}: merged worktree kept: its HEAD is not its pull request's head");
+    eventually(
+        "each non-clean worktree is kept with its exact reason",
+        || {
+            let log = logged(&owned.host);
+            (log.contains(&custom_kept)
+                && log.contains(&diff_kept)
+                && log.contains(&dirty_kept)
+                && log.contains(&extra_kept))
+            .then_some(())
+        },
+    );
+    assert!(custom_wt.exists());
+    assert!(diff_wt.exists());
+    assert!(dirty_wt.exists());
+    assert!(extra_wt.exists());
+
+    fs::write(
+        &config_path,
+        "[flows.land]\nstages = [\"land\"]\n\n[prune.projects.n]\nrebuildable = [\"test.db\"]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    eventually(
+        "kept worktree with test.db goes automatically after adding a project pattern",
+        || (!custom_wt.exists() && !row_present(&owned.host, &custom_dir)).then_some(()),
+    );
+    assert!(diff_wt.exists());
+    assert!(dirty_wt.exists());
+    assert!(extra_wt.exists());
+
+    owned.stop_daemon();
+    fs::write(diff_wt.join(".env"), "TOKEN=shared\n").unwrap();
+    owned.start_daemon();
+
+    eventually(
+        "kept worktree whose .env now matches main goes when luned starts",
+        || (!diff_wt.exists() && !row_present(&owned.host, &diff_dir)).then_some(()),
+    );
+    assert!(dirty_wt.exists());
+    assert!(extra_wt.exists());
+}
+
 struct ShipsInEveryStage {
     owned: Owned,
     _scratch: tempfile::TempDir,

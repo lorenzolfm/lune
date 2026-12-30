@@ -61,6 +61,7 @@ pub mod printed;
 mod process;
 pub mod program;
 pub mod projects;
+pub mod prune_config;
 pub mod prunes;
 pub mod push_devices;
 pub mod quick_commands;

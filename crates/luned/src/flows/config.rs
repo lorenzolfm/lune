@@ -13,6 +13,7 @@ use toml::Value;
 
 pub use crate::config_file::ConfigStamp;
 use crate::config_file::{OwnerPolicy, read_config_file_with_stamp};
+use crate::prune_config::{self, LoadedPrune};
 
 const FLOWS_DEFINED_MAX: usize = 64;
 
@@ -102,6 +103,7 @@ pub struct LoadedFlows {
     pub slots: LoadedSlots,
     pub shared_turns: LoadedSharedTurns,
     pub review: ReviewConfig,
+    pub prune: LoadedPrune,
     pub warnings: Vec<String>,
 }
 
@@ -114,6 +116,7 @@ impl Default for LoadedFlows {
             slots: LoadedSlots::Resolved(FlowSlots::UNLIMITED),
             shared_turns: LoadedSharedTurns::Resolved(BTreeSet::new()),
             review: ReviewConfig::default(),
+            prune: LoadedPrune::Resolved(prune_config::PruneConfig::default()),
             warnings: Vec::new(),
         }
     }
@@ -203,6 +206,7 @@ pub fn load_from_with_stamp(path: &Path) -> StampedConfig {
             loaded: LoadedFlows {
                 slots: LoadedSlots::Fallback,
                 shared_turns: LoadedSharedTurns::Fallback,
+                prune: LoadedPrune::Fallback,
                 warnings: vec![format!(
                     "{}: {}",
                     path.display(),
@@ -223,6 +227,7 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
         Err(error) => {
             loaded.slots = LoadedSlots::Fallback;
             loaded.shared_turns = LoadedSharedTurns::Fallback;
+            loaded.prune = LoadedPrune::Fallback;
             loaded
                 .warnings
                 .push(format!("config.toml did not parse: {error}"));
@@ -252,6 +257,11 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             Ok(config) => loaded.review = config,
             Err(why) => push_warning(&mut loaded.warnings, format!("[review] {why}")),
         }
+    }
+    let parsed_prune = prune_config::parse_from_table(&table);
+    loaded.prune = parsed_prune.prune;
+    for warning in parsed_prune.warnings {
+        push_warning(&mut loaded.warnings, warning);
     }
     let Some(flows) = table.get("flows") else {
         return loaded;

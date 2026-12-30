@@ -187,11 +187,8 @@ fn it_lists_what_is_merged_at_its_head_and_deletes_only_that_once_told_yes() {
     host.gh.open("mine", &merged(1, &mine, "me"));
     fs::create_dir_all(repository.at("mine").join("target/debug")).unwrap();
     fs::write(repository.at("mine").join("target/debug/built"), "binary").unwrap();
-    fs::write(
-        repository.at("mine").join(".gitignore"),
-        "target\n.gitignore\n",
-    )
-    .unwrap();
+    fs::create_dir_all(repository.clone.join(".bare/info")).unwrap();
+    fs::write(repository.clone.join(".bare/info/exclude"), "target/\n").unwrap();
 
     let theirs = repository.pushed("theirs");
     host.gh.open("theirs", &merged(2, &theirs, "them"));
@@ -260,7 +257,7 @@ fn it_lists_what_is_merged_at_its_head_and_deletes_only_that_once_told_yes() {
     let (said, plan) = planned(&asked);
     let lines: Vec<&str> = said.lines().collect();
     let wanted = [
-        "keep changed !5: it has modified or untracked files",
+        "keep changed !5: it has modified or untracked files: new",
         "keep from !8: a lune runs from it",
         "keep locked !9: it is locked",
         "keep main !10: it is the default branch",
@@ -1361,4 +1358,100 @@ fn a_pull_request_based_on_a_branch_since_the_plan_keeps_its_worktree() {
     let said = String::from_utf8_lossy(&told.stdout);
     assert!(said.contains("keep one !1: !2 is based on it"), "{said}");
     assert!(repository.at("one").exists() && repository.on_origin("one"));
+}
+
+#[test]
+fn lune_prune_uses_the_same_ignored_file_rules_and_project_config() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let host = Host::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let repository = Repository::new(&scratch);
+    host.gh.api("me\n");
+
+    let bare = repository.clone.join(".bare");
+    fs::create_dir_all(bare.join("info")).unwrap();
+    fs::write(
+        bare.join("info/exclude"),
+        ".env\nweb/build/\nmutants.out/\ntest.db\n",
+    )
+    .unwrap();
+    fs::write(repository.at("main").join(".env"), "TOKEN=shared\n").unwrap();
+
+    let rebuildable = repository.pushed("rebuildable");
+    host.gh.open("rebuildable", &merged(1, &rebuildable, "me"));
+    let rwt = repository.at("rebuildable");
+    fs::create_dir_all(rwt.join(".ruff_cache/0.17.8")).unwrap();
+    fs::write(rwt.join(".ruff_cache/.gitignore"), "*\n").unwrap();
+    fs::write(
+        rwt.join(".ruff_cache/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(rwt.join(".ruff_cache/0.17.8/entry"), "x").unwrap();
+    fs::create_dir_all(rwt.join("web/build")).unwrap();
+    fs::write(rwt.join("web/build/app.js"), "built").unwrap();
+    fs::create_dir_all(rwt.join("mutants.out")).unwrap();
+    fs::write(rwt.join("mutants.out/outcomes.json"), "{}").unwrap();
+    fs::write(rwt.join(".env"), "TOKEN=shared\n").unwrap();
+
+    let diff_env = repository.pushed("diff-env");
+    host.gh.open("diff-env", &merged(2, &diff_env, "me"));
+    fs::create_dir_all(repository.at("diff-env").join("web/build")).unwrap();
+    fs::write(repository.at("diff-env").join("web/build/app.js"), "built").unwrap();
+    fs::write(repository.at("diff-env").join(".env"), "TOKEN=secret\n").unwrap();
+
+    let custom = repository.pushed("custom");
+    host.gh.open("custom", &merged(3, &custom, "me"));
+    fs::write(repository.at("custom").join("test.db"), "sqlite").unwrap();
+
+    let _serving = serving(&host, &repository.at("main"));
+
+    let (said, plan) = planned(&prune(&host, &scratch, &repository.at("main"), &[]));
+    assert!(said.contains("delete rebuildable"), "{said}");
+    assert!(
+        said.contains("keep diff-env !2: it has ignored files: .env"),
+        "{said}"
+    );
+    assert!(
+        said.contains("keep custom !3: it has ignored files: test.db"),
+        "{said}"
+    );
+
+    let told = prune(&host, &scratch, &repository.at("main"), &["--yes", &plan]);
+    assert!(
+        told.status.success(),
+        "{}",
+        String::from_utf8_lossy(&told.stderr)
+    );
+    assert!(!repository.at("rebuildable").exists());
+    assert!(repository.at("diff-env").exists());
+    assert!(repository.at("custom").exists());
+
+    let config_dir = host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.toml");
+    fs::write(
+        &config_path,
+        "[prune.projects.n]\nrebuildable = [\"test.db\"]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (said, plan) = planned(&prune(&host, &scratch, &repository.at("main"), &[]));
+    assert!(said.contains("delete custom"), "{said}");
+    assert!(
+        said.contains("keep diff-env !2: it has ignored files: .env"),
+        "{said}"
+    );
+
+    let told = prune(&host, &scratch, &repository.at("main"), &["--yes", &plan]);
+    assert!(
+        told.status.success(),
+        "{}",
+        String::from_utf8_lossy(&told.stderr)
+    );
+    assert!(!repository.at("custom").exists());
+    assert!(repository.at("diff-env").exists());
 }
