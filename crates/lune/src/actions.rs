@@ -1959,11 +1959,7 @@ impl Action {
                 &["waiting", "jump", "attention", "blocked"],
                 Placement::Sidebar(Command::NeedsYou),
             ),
-            Action::Reorder => spec(
-                "Reorder",
-                &["move", "select"],
-                Placement::Sidebar(Command::Reorder),
-            ),
+            Action::Reorder => sub(Domain::Layout, 'V', "Reorder", &["move", "select"]),
             Action::Dismiss => sub(
                 Domain::Log,
                 DISMISS,

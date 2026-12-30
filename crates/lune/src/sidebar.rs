@@ -101,9 +101,9 @@ use crate::menu::{
     self, ActivePane, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
     HiddenReviewsToggle, Hint, InboxPaneContext, InteractiveDid, InteractiveMenu, InteractiveWants,
     Label, MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid,
-    ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal,
-    SidebarChord, SweptDid, Toggles, Top, ViewRow, WaitingMenu, WaitingWants, Watched,
-    WatchedPrContext, WorktreeRow,
+    ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ReorderKind,
+    ReorderTarget, ShelvedTerminal, SidebarChord, SweptDid, Toggles, Top, ViewRow, WaitingMenu,
+    WaitingWants, Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
 use crate::mutes::Within;
@@ -165,6 +165,29 @@ const SELECTED_KEYS: [(Label, &str); 4] = [
     (Label::code(KeyCode::Esc), "Done"),
 ];
 
+const SELECTED_KEYS_DISABLED: [(Label, &str); 4] = [
+    (
+        Label::pair(
+            KeyCode::Up,
+            KeyModifiers::NONE,
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ),
+        "Grow",
+    ),
+    (
+        Label::pair(
+            KeyCode::Up,
+            KeyModifiers::SHIFT,
+            KeyCode::Down,
+            KeyModifiers::SHIFT,
+        ),
+        "Move",
+    ),
+    (Label::code(KeyCode::Tab), "Project, then done"),
+    (Label::code(KeyCode::Esc), "Done"),
+];
+
 const SELECTED_TERMINAL_KEYS: [(Label, &str); 4] = [
     (Label::two('j', 'k'), "Grow"),
     (Label::two('J', 'K'), "Move"),
@@ -172,10 +195,54 @@ const SELECTED_TERMINAL_KEYS: [(Label, &str); 4] = [
     (Label::code(KeyCode::Esc), "Done"),
 ];
 
+const SELECTED_TERMINAL_KEYS_DISABLED: [(Label, &str); 4] = [
+    (
+        Label::pair(
+            KeyCode::Up,
+            KeyModifiers::NONE,
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ),
+        "Grow",
+    ),
+    (
+        Label::pair(
+            KeyCode::Up,
+            KeyModifiers::SHIFT,
+            KeyCode::Down,
+            KeyModifiers::SHIFT,
+        ),
+        "Move",
+    ),
+    (Label::code(KeyCode::Tab), "Worktree, then project"),
+    (Label::code(KeyCode::Esc), "Done"),
+];
+
 const MOVE_FLOW: &str = "Move flow";
 const HELD_FLOW_KEYS: [(Label, &str); 3] = [
     (Label::two('J', 'K'), "Later, sooner"),
     (Label::two('j', 'k'), "Another flow"),
+    (Label::code(KeyCode::Esc), "Done"),
+];
+const HELD_FLOW_KEYS_DISABLED: [(Label, &str); 3] = [
+    (
+        Label::pair(
+            KeyCode::Up,
+            KeyModifiers::SHIFT,
+            KeyCode::Down,
+            KeyModifiers::SHIFT,
+        ),
+        "Later, sooner",
+    ),
+    (
+        Label::pair(
+            KeyCode::Up,
+            KeyModifiers::NONE,
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ),
+        "Another flow",
+    ),
     (Label::code(KeyCode::Esc), "Done"),
 ];
 const ONLY_UP_NEXT_MOVES: &str = "only the flows in Up next move";
@@ -10587,6 +10654,13 @@ impl SidebarState {
             }
             mode @ (Mode::Reorder(_) | Mode::MoveFlow(_)) => {
                 let holds_flow = matches!(mode, Mode::MoveFlow(_));
+                if let Some(by) = menu::vertical_shift(key) {
+                    return if holds_flow {
+                        self.shift_held_flow(by)
+                    } else {
+                        self.shift(by, now.system)
+                    };
+                }
                 let Some(bare) = BareKey::shortcut(key, shortcuts) else {
                     return Asked::Nothing;
                 };
@@ -10606,6 +10680,9 @@ impl SidebarState {
                 }
             }
             Mode::Idle => {
+                if let Some(by) = menu::vertical_shift(key) {
+                    return self.quick_reorder(by, now.system);
+                }
                 let Some(bare) = BareKey::shortcut(key, shortcuts) else {
                     return Asked::Nothing;
                 };
@@ -11049,6 +11126,7 @@ impl SidebarState {
         match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
+            KeyCode::Tab => self.widen(),
             KeyCode::Esc => {
                 let _ = self.unselect();
             }
@@ -11064,6 +11142,40 @@ impl SidebarState {
             _ => return SelectedKey::Forward,
         }
         SelectedKey::Handled(Asked::Nothing)
+    }
+
+    fn can_reorder_work(&self) -> bool {
+        let Some(spot) = self.lit_spot() else {
+            return false;
+        };
+        if self
+            .row_of(spot)
+            .is_some_and(|at| self.rows[at].is_pinned_orchestrator())
+        {
+            return false;
+        }
+        Movable::of(spot.clone()).is_some()
+    }
+
+    fn can_reorder_flow(&self) -> bool {
+        self.flows
+            .lit()
+            .and_then(FlowItem::flow)
+            .is_some_and(|flow| flow.up_next.is_some())
+    }
+
+    fn quick_reorder(&mut self, by: isize, wall: SystemTime) -> Asked {
+        match self.showing {
+            Showing::Work if self.can_reorder_work() => {
+                self.select();
+                self.shift(by, wall)
+            }
+            Showing::Flows if self.can_reorder_flow() => {
+                self.hold_flow();
+                self.shift_held_flow(by)
+            }
+            _ => Asked::Nothing,
+        }
     }
 
     fn select(&mut self) {
@@ -11762,6 +11874,11 @@ impl SidebarState {
             context = context.with_pane(ActivePane::Inbox(pane));
         } else if self.has_waiting_overnight_orders() {
             context = context.with_pane(ActivePane::WaitingOrders);
+        }
+        if self.showing == Showing::Work && self.can_reorder_work() {
+            context = context.with_reorder(ReorderTarget::Work);
+        } else if self.showing == Showing::Flows && self.can_reorder_flow() {
+            context = context.with_reorder(ReorderTarget::Flow);
         }
         assert_eq!(
             context.origin(),
@@ -12819,6 +12936,14 @@ impl SidebarState {
                 Asked::Nothing
             }
             InteractiveDid::ClearOvernightOrders => self.clear_left_orders(),
+            InteractiveDid::Reorder(ReorderKind::Work) => {
+                self.select();
+                Asked::Nothing
+            }
+            InteractiveDid::Reorder(ReorderKind::Flow) => {
+                self.hold_flow();
+                Asked::Nothing
+            }
             InteractiveDid::Closed(done) => self.menu_closed(slot.taken(), done),
         }
     }
@@ -15476,13 +15601,30 @@ impl SidebarState {
                 let (title, keys) = lead.keys();
                 Bottom::Keys(title, keys)
             }
-            Mode::Reorder(Movable::View(..)) => {
-                Bottom::Keys(Action::Reorder.name(), &SELECTED_TERMINAL_KEYS)
-            }
-            Mode::Reorder(Movable::Project(..) | Movable::Worktree(..)) => {
-                Bottom::Keys(Action::Reorder.name(), &SELECTED_KEYS)
-            }
-            Mode::MoveFlow(_) => Bottom::Keys(MOVE_FLOW, &HELD_FLOW_KEYS),
+            Mode::Reorder(Movable::View(..)) => Bottom::Keys(
+                Action::Reorder.name(),
+                if self.single_key_shortcuts == SingleKeyShortcuts::Disabled {
+                    &SELECTED_TERMINAL_KEYS_DISABLED
+                } else {
+                    &SELECTED_TERMINAL_KEYS
+                },
+            ),
+            Mode::Reorder(Movable::Project(..) | Movable::Worktree(..)) => Bottom::Keys(
+                Action::Reorder.name(),
+                if self.single_key_shortcuts == SingleKeyShortcuts::Disabled {
+                    &SELECTED_KEYS_DISABLED
+                } else {
+                    &SELECTED_KEYS
+                },
+            ),
+            Mode::MoveFlow(_) => Bottom::Keys(
+                MOVE_FLOW,
+                if self.single_key_shortcuts == SingleKeyShortcuts::Disabled {
+                    &HELD_FLOW_KEYS_DISABLED
+                } else {
+                    &HELD_FLOW_KEYS
+                },
+            ),
             Mode::Idle | Mode::Pending(Pending::Chord(_, ChordWait::Until(_))) => Bottom::Hint,
             Mode::Menu(Placed::Afloat, _) => Bottom::Nothing,
         }
@@ -37959,6 +38101,346 @@ mod tests {
         sidebar.focus_machine(remote_machine.clone(), test_wall());
         assert_ne!(sidebar.holding(), Holding::Search);
         assert_eq!(sidebar.on_header(), Some(remote_machine));
+    }
+
+    #[test]
+    fn disabled_shortcuts_reorder_work_via_space_menu_modifier_arrows_tab_and_quick_shift() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![
+                session(
+                    "alpha",
+                    10,
+                    vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+                ),
+                session("beta", 20, vec![view(3, 0, "/w/b", "nvim")]),
+            ],
+            Vec::new(),
+        ));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        let now = moment(160_000);
+
+        sidebar.light(Spot::Machine(Machine::Local));
+        assert!(!sidebar.row_context().fits(Action::Reorder));
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 1)));
+        assert!(sidebar.row_context().fits(Action::Reorder));
+
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Menu);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('V'), now),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+
+        let view_legend = screen(&mut sidebar, true, 50, 24).join("\n");
+        assert!(view_legend.contains("Up / Down"), "{view_legend}");
+        assert!(
+            view_legend.contains("Shift Up / Shift Down"),
+            "{view_legend}"
+        );
+        assert!(view_legend.contains("Tab"), "{view_legend}");
+        assert!(view_legend.contains("Esc"), "{view_legend}");
+        assert!(!view_legend.contains("off"), "{view_legend}");
+
+        let shift_down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
+        let shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
+        let alt_down = KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
+        let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+
+        assert!(matches!(sidebar.key(&shift_down, now), Asked::Move { .. }));
+        assert!(matches!(sidebar.key(&alt_up, now), Asked::Move { .. }));
+
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert!(matches!(
+            sidebar.state().modes.mode(),
+            Mode::Reorder(Movable::Worktree(..))
+        ));
+        let worktree_legend = screen(&mut sidebar, true, 50, 24).join("\n");
+        assert!(worktree_legend.contains("Up / Down"), "{worktree_legend}");
+        assert!(
+            worktree_legend.contains("Shift Up / Shift Down"),
+            "{worktree_legend}"
+        );
+        assert!(worktree_legend.contains("Tab"), "{worktree_legend}");
+        assert!(worktree_legend.contains("Esc"), "{worktree_legend}");
+        assert!(!worktree_legend.contains("off"), "{worktree_legend}");
+
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert!(matches!(
+            sidebar.state().modes.mode(),
+            Mode::Reorder(Movable::Project(..))
+        ));
+
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 2)));
+        assert_eq!(
+            sidebar.key(&shift_down, now),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(10, 2),
+                worktree: tab_of(20, 0),
+            }
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        sidebar.light(Spot::Local(view_of("beta", 20, 3)));
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('V'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.key(&alt_up, now),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(20, 3),
+                worktree: tab_of(10, 0),
+            }
+        );
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 1)));
+        assert!(matches!(sidebar.key(&shift_down, now), Asked::Move { .. }));
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        sidebar.light(Spot::Local(view_of("alpha", 10, 1)));
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('V'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.key(&alt_down, now),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(10, 1),
+                worktree: tab_of(20, 0),
+            }
+        );
+
+        sidebar.light(Spot::Local(view_of("beta", 20, 3)));
+        assert_eq!(
+            sidebar.key(&shift_up, now),
+            Asked::MoveView {
+                on: Machine::Local,
+                view: view_id_in(20, 3),
+                worktree: tab_of(10, 0),
+            }
+        );
+    }
+
+    #[test]
+    fn disabled_shortcuts_reorder_up_next_flows_via_space_menu_and_modifier_arrows() {
+        let mut built = waiting_in_order([0, 1, 2], 1);
+        waits_in(&mut built, 0, 2, None);
+        let mut sidebar = flows_open(built);
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        let now = moment(160_000);
+
+        assert!(sidebar.row_context().fits(Action::Reorder));
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
+        let menu_id = sidebar.open().unwrap().number();
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('l'), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.chose(menu_id, Choice::MenuEntry('V'), now),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+
+        let flow_legend = screen(&mut sidebar, true, 50, 24).join("\n");
+        assert!(
+            flow_legend.contains("Shift Up / Shift Down"),
+            "{flow_legend}"
+        );
+        assert!(flow_legend.contains("Up / Down"), "{flow_legend}");
+        assert!(flow_legend.contains("Esc"), "{flow_legend}");
+        assert!(!flow_legend.contains("off"), "{flow_legend}");
+
+        let shift_down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
+        let shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
+        let alt_down = KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
+        let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+
+        assert_eq!(
+            sidebar.key(&shift_down, now),
+            Asked::MoveFlow {
+                on: Machine::Local,
+                asked: FlowMove {
+                    worktree: tab_of(1, 0),
+                    to: MoveTo::After(tab_of(1, 1)),
+                },
+            }
+        );
+        assert_eq!(
+            sidebar.key(&alt_down, now),
+            Asked::MoveFlow {
+                on: Machine::Local,
+                asked: FlowMove {
+                    worktree: tab_of(1, 0),
+                    to: MoveTo::After(tab_of(1, 1)),
+                },
+            }
+        );
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.key(&shift_up, now),
+            Asked::MoveFlow {
+                on: Machine::Local,
+                asked: FlowMove {
+                    worktree: tab_of(1, 1),
+                    to: MoveTo::Before(tab_of(1, 0)),
+                },
+            }
+        );
+        assert_eq!(
+            sidebar.key(&alt_up, now),
+            Asked::MoveFlow {
+                on: Machine::Local,
+                asked: FlowMove {
+                    worktree: tab_of(1, 1),
+                    to: MoveTo::Before(tab_of(1, 0)),
+                },
+            }
+        );
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        assert_eq!(
+            sidebar.key(&shift_up, now),
+            Asked::MoveFlow {
+                on: Machine::Local,
+                asked: FlowMove {
+                    worktree: tab_of(1, 1),
+                    to: MoveTo::Before(tab_of(1, 0)),
+                },
+            }
+        );
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+
+        assert_eq!(
+            sidebar.key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now),
+            Asked::Nothing
+        );
+        assert!(!sidebar.row_context().fits(Action::Reorder));
+        assert_eq!(sidebar.key(&shift_up, now), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn reorder_modifier_arrows_and_tab_work_alongside_enabled_and_alt_shortcuts() {
+        for mode in [SingleKeyShortcuts::Enabled, SingleKeyShortcuts::Alt] {
+            let mut sidebar = fresh();
+            sidebar.hear(host(
+                vec![
+                    session(
+                        "alpha",
+                        10,
+                        vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+                    ),
+                    session("beta", 20, vec![view(3, 0, "/w/b", "nvim")]),
+                ],
+                Vec::new(),
+            ));
+            sidebar.focus(Keys::Sidebar, test_wall());
+            sidebar.set_single_key_shortcuts(mode);
+            let now = moment(160_000);
+            let enter_key = match mode {
+                SingleKeyShortcuts::Enabled => char('v'),
+                SingleKeyShortcuts::Alt => KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Disabled => unreachable!(),
+            };
+            let shift_char_down = match mode {
+                SingleKeyShortcuts::Enabled => char('J'),
+                SingleKeyShortcuts::Alt => KeyEvent::new(KeyCode::Char('J'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Disabled => unreachable!(),
+            };
+
+            sidebar.light(Spot::Local(view_of("alpha", 10, 1)));
+            assert_eq!(sidebar.key(&enter_key, now), Asked::Nothing);
+            assert_eq!(sidebar.holding(), Holding::Reorder);
+
+            let legend = screen(&mut sidebar, true, 50, 24).join("\n");
+            match mode {
+                SingleKeyShortcuts::Enabled => {
+                    assert!(legend.contains("j k"), "{legend}");
+                    assert!(legend.contains("J K"), "{legend}");
+                }
+                SingleKeyShortcuts::Alt => {
+                    assert!(legend.contains("Alt j / Alt k"), "{legend}");
+                    assert!(legend.contains("Alt J / Alt K"), "{legend}");
+                    assert!(legend.contains("Alt v"), "{legend}");
+                }
+                SingleKeyShortcuts::Disabled => unreachable!(),
+            }
+
+            assert!(matches!(
+                sidebar.key(&shift_char_down, now),
+                Asked::Move { .. }
+            ));
+            assert!(matches!(
+                sidebar.key(&KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), now),
+                Asked::Move { .. }
+            ));
+            assert_eq!(
+                sidebar.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), now),
+                Asked::Nothing
+            );
+            assert!(matches!(
+                sidebar.state().modes.mode(),
+                Mode::Reorder(Movable::Worktree(..))
+            ));
+            assert_eq!(
+                sidebar.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now),
+                Asked::Nothing
+            );
+            assert_eq!(sidebar.holding(), Holding::Nothing);
+        }
     }
 
     #[test]
