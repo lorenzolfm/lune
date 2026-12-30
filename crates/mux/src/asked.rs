@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::path::Path;
 
 use libghostty_vt::key::{self as keys, Mods};
@@ -474,11 +474,40 @@ pub fn tag_heard(field: &str, tag: Vec<u8>) -> Result<Tag, Status> {
     Tag::parse(tag).map_err(|why| refused(field, why))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const CLIENT_SESSION_ID_BYTES_MAX: usize = 128;
+
+const _: () = assert!(CLIENT_SESSION_ID_BYTES_MAX > 0);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientSessionId(String);
+
+impl ClientSessionId {
+    pub fn parse(field: &str, value: Option<String>) -> Result<Option<ClientSessionId>, Status> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if value.len() > CLIENT_SESSION_ID_BYTES_MAX {
+            return Err(refused(
+                field,
+                format_args!("is over {CLIENT_SESSION_ID_BYTES_MAX} bytes"),
+            ));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(refused(field, "has a control character"));
+        }
+        Ok(Some(ClientSessionId(value)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Greeting {
     pub colours: Colours,
     pub runs_in: Option<TerminalKey>,
     pub scroll_frames: bool,
+    pub client_session_id: Option<ClientSessionId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -510,7 +539,7 @@ impl ShownKeys {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewerHeard {
     Showing(ShownKeys),
-    Typed(TerminalKey, Input),
+    Typed(TerminalKey, Input, Option<NonZeroU64>),
 }
 
 pub fn greeting(api::FromViewer { event }: api::FromViewer) -> Result<Greeting, Status> {
@@ -520,10 +549,13 @@ pub fn greeting(api::FromViewer { event }: api::FromViewer) -> Result<Greeting, 
     let runs_in = hello
         .runs_in
         .map(|key| TerminalKey::parse("hello.runs_in", Some(key)));
+    let client_session_id =
+        ClientSessionId::parse("hello.client_session_id", hello.client_session_id)?;
     Ok(Greeting {
         colours: Colours::parse("hello.colours", hello.colours)?,
         runs_in: runs_in.transpose()?,
         scroll_frames: hello.scroll_frames,
+        client_session_id,
     })
 }
 
@@ -552,7 +584,11 @@ pub fn viewer_heard(message: api::FromViewer) -> Result<ViewerHeard, Status> {
                 .expect("showing.terminals length checked against SHOWN_MAX");
             ViewerHeard::Showing(shown)
         }
-        Event::Typed(api::Typed { terminal, event }) => {
+        Event::Typed(api::Typed {
+            terminal,
+            event,
+            seq,
+        }) => {
             use api::typed::Event as Typed;
             let input = match present("typed.event", event)? {
                 Typed::Key(key) => key_heard(key)?,
@@ -561,7 +597,11 @@ pub fn viewer_heard(message: api::FromViewer) -> Result<ViewerHeard, Status> {
                 Typed::Focus(api::Focus { focused }) => Input::Focus(focused),
                 Typed::Scroll(api::Scroll { back }) => Input::Scroll(back),
             };
-            ViewerHeard::Typed(TerminalKey::parse("typed.terminal", terminal)?, input)
+            ViewerHeard::Typed(
+                TerminalKey::parse("typed.terminal", terminal)?,
+                input,
+                seq.and_then(NonZeroU64::new),
+            )
         }
     })
 }
@@ -1133,6 +1173,7 @@ mod tests {
             colours: None,
             runs_in,
             scroll_frames: false,
+            client_session_id: None,
         };
         let hello_said = api::FromViewer {
             event: Some(api::from_viewer::Event::Hello(hello)),

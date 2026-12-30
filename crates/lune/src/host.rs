@@ -10991,17 +10991,26 @@ impl App {
             picker.ticked(now);
         }
         let mut dirty = self.ask_picker();
+        let mut pending_notice = None;
         let outcome = self
             .pane
             .with_right_mut(|right| match right {
-                Right::Worktree(right) => match right.ticked() {
-                    Ok(()) => TickOutcome::None,
-                    Err(why) => TickOutcome::Lost(lost_layout(&why)),
-                },
+                Right::Worktree(right) => {
+                    let outcome = match right.ticked() {
+                        Ok(()) => TickOutcome::None,
+                        Err(why) => TickOutcome::Lost(lost_layout(&why)),
+                    };
+                    pending_notice = right.take_notice();
+                    outcome
+                }
                 Right::Home(_) => TickOutcome::AskWork,
                 Right::Making(_) => TickOutcome::None,
             })
             .unwrap_or(TickOutcome::None);
+        if let Some(notice) = pending_notice {
+            self.sidebar.notify(Level::Warn, notice);
+            dirty = true;
+        }
         match outcome {
             TickOutcome::Lost(why) => {
                 self.sidebar.notify(Level::Error, why);
@@ -13155,16 +13164,27 @@ impl App {
         if self.pane.right().is_none() {
             return self.welcome.paste(text);
         }
-        self.pane
+        let mut pending_notice = None;
+        let pasted = self
+            .pane
             .with_right_mut(|right| match right {
-                Right::Worktree(right) => right.paste(text),
+                Right::Worktree(right) => {
+                    let pasted = right.paste(text);
+                    pending_notice = right.take_notice();
+                    pasted
+                }
                 Right::Home(shown) => {
                     self.homes.shown_mut(shown).paste(text);
                     true
                 }
                 Right::Making(_) => false,
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if let Some(notice) = pending_notice {
+            self.sidebar.notify(Level::Warn, notice);
+            return true;
+        }
+        pasted
     }
 
     #[must_use]

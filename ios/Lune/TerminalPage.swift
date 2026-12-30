@@ -46,6 +46,7 @@ struct TerminalContent: View {
     @State private var viewport: TerminalSize?
     @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
+    @State private var pendingInput: UInt32 = 0
     @State private var surface = UUID()
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
@@ -162,6 +163,8 @@ struct TerminalContent: View {
             case .opening, .shown, .paused, .closed, .ended(_, nil):
                 if let failed {
                     ErrorBanner(failed) { self.failed = nil }
+                } else if pendingInput > 0, isShown {
+                    PendingInputNotice(count: pendingInput)
                 }
             }
             if let notice = sizeMode.notice {
@@ -262,9 +265,11 @@ extension TerminalContent {
             return
         }
         failed = nil
+        pendingInput = 0
         seeing = seeing.resumed
         defer {
             view.close()
+            pendingInput = 0
             if case .shown(let store, let shownBy) = seeing, shownBy === view {
                 seeing = .paused(store)
             }
@@ -281,10 +286,14 @@ extension TerminalContent {
                 applyShown(grid, through: view)
             case .changed(let delta):
                 seeing.apply(delta, from: view)
+            case .pending(let count):
+                pendingInput = count
             case .closed:
+                pendingInput = 0
                 seeing = .closed
                 return
             case .lost(let why), .refused(let why):
+                pendingInput = 0
                 seeing = .ended(why, last: seeing.store)
                 return
             }

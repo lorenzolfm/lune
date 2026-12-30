@@ -190,6 +190,7 @@ fn a_viewer_never_shows_the_terminal_it_runs_in() {
             colours: None,
             runs_in: Some(home),
             scroll_frames: false,
+            client_session_id: None,
         };
         let mut viewer = Viewer::hello(&mut mux, greeting).await.unwrap();
         viewer.show(&[home]).await;
@@ -663,6 +664,7 @@ async fn scroll(viewer: &Viewer, key: api::TerminalKey, back: i32) {
         .send(api::from_viewer::Event::Typed(api::Typed {
             terminal: Some(key),
             event,
+            seq: None,
         }))
         .await;
 }

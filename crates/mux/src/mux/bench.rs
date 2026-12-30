@@ -54,6 +54,7 @@ fn setup_env(terminal_count: usize, viewer_count: usize) -> BenchEnv {
                     colours: Colours::default(),
                     runs_in: None,
                     scroll_frames: true,
+                    client_session_id: None,
                 },
                 out,
                 gone,

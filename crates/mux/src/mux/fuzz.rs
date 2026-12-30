@@ -880,6 +880,7 @@ impl Harness {
             colours,
             runs_in,
             scroll_frames,
+            client_session_id: None,
         };
         let (out, going) = viewer_channel();
         let (gone, let_go) = oneshot::channel();

@@ -215,12 +215,14 @@ fn run_in_shell(owned: &Owned, key: TerminalKey, line: &str) {
                 event: Some(mux_api::from_viewer::Event::Typed(mux_api::Typed {
                     terminal: Some(target),
                     event: Some(mux_api::typed::Event::Paste(mux_api::Paste { text: line })),
+                    seq: None,
                 })),
             },
             mux_api::FromViewer {
                 event: Some(mux_api::from_viewer::Event::Typed(mux_api::Typed {
                     terminal: Some(target),
                     event: Some(mux_api::typed::Event::Key(enter)),
+                    seq: None,
                 })),
             },
         ];
@@ -272,6 +274,7 @@ fn send_ctrl_c(owned: &Owned, key: TerminalKey) {
                 event: Some(mux_api::from_viewer::Event::Typed(mux_api::Typed {
                     terminal: Some(target),
                     event: Some(mux_api::typed::Event::Key(ctrl_c)),
+                    seq: None,
                 })),
             },
         ];
@@ -1615,6 +1618,7 @@ fn type_without_enter(owned: &Owned, key: TerminalKey, text: &str) {
                 event: Some(mux_api::from_viewer::Event::Typed(mux_api::Typed {
                     terminal: Some(target),
                     event: Some(mux_api::typed::Event::Paste(mux_api::Paste { text })),
+                    seq: None,
                 })),
             },
         ];

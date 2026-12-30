@@ -149,7 +149,205 @@ const UNSENT_MAX: usize = 256;
 
 const UNSENT_FOR: Duration = Duration::from_secs(10);
 
+const UNACKED_EVENTS_MAX: usize = viewer::SAID_MAX;
+
+const UNACKED_PASTE_BYTES_MAX: usize = 2 * 1024 * 1024;
+
+const UNACKED_STALL_AFTER: Duration = Duration::from_secs(2);
+
 const _: () = assert!(UNSENT_MAX <= viewer::SAID_MAX / 4);
+const _: () = assert!(UNACKED_EVENTS_MAX > 0);
+const _: () = assert!(UNACKED_PASTE_BYTES_MAX > 0);
+
+static NEXT_CLIENT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+fn new_client_session_id() -> String {
+    let id = NEXT_CLIENT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("tui-{pid}-{id}-{nanos:x}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckSupport {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+struct SequencedInput {
+    seq: NonZeroU64,
+    event: typed::Event,
+    sent_at: Instant,
+}
+
+#[derive(Default)]
+struct TerminalUnacked {
+    next_seq: u64,
+    pending: VecDeque<SequencedInput>,
+}
+
+#[derive(Default)]
+struct UnackedInputs {
+    by_terminal: BTreeMap<TerminalKey, TerminalUnacked>,
+    total_events: usize,
+    total_paste_bytes: usize,
+    stall_notified: bool,
+}
+
+impl UnackedInputs {
+    fn is_replayable(event: &typed::Event) -> bool {
+        matches!(event, typed::Event::Key(_) | typed::Event::Paste(_))
+    }
+
+    fn paste_bytes(event: &typed::Event) -> usize {
+        match event {
+            typed::Event::Paste(paste) => paste.text.len(),
+            _ => 0,
+        }
+    }
+
+    fn push(
+        &mut self,
+        terminal: TerminalKey,
+        event: typed::Event,
+        now: Instant,
+    ) -> Result<NonZeroU64, String> {
+        assert!(
+            Self::is_replayable(&event),
+            "only key and paste events enter the replay buffer"
+        );
+        if self.total_events >= UNACKED_EVENTS_MAX {
+            return Err(format!(
+                "Input buffer full ({UNACKED_EVENTS_MAX} unacknowledged events waiting); wait for reconnect"
+            ));
+        }
+        let bytes = Self::paste_bytes(&event);
+        if self.total_paste_bytes.saturating_add(bytes) > UNACKED_PASTE_BYTES_MAX {
+            return Err(
+                "Input paste buffer full while waiting for acknowledgment; wait for reconnect"
+                    .to_owned(),
+            );
+        }
+        let entry = self.by_terminal.entry(terminal).or_default();
+        let next = entry.next_seq.saturating_add(1).max(1);
+        let seq = NonZeroU64::new(next).expect("sequence number is non-zero");
+        entry.next_seq = next;
+        entry.pending.push_back(SequencedInput {
+            seq,
+            event,
+            sent_at: now,
+        });
+        self.total_events += 1;
+        self.total_paste_bytes = self.total_paste_bytes.saturating_add(bytes);
+        assert!(self.total_events <= UNACKED_EVENTS_MAX);
+        assert!(self.total_paste_bytes <= UNACKED_PASTE_BYTES_MAX);
+        Ok(seq)
+    }
+
+    fn ack(&mut self, terminal: TerminalKey, ack_seq: u64) -> usize {
+        let Some(entry) = self.by_terminal.get_mut(&terminal) else {
+            return 0;
+        };
+        let mut removed = 0;
+        while entry
+            .pending
+            .front()
+            .is_some_and(|front| front.seq.get() <= ack_seq)
+        {
+            let dropped = entry.pending.pop_front().expect("front exists");
+            self.total_events = self.total_events.saturating_sub(1);
+            self.total_paste_bytes = self
+                .total_paste_bytes
+                .saturating_sub(Self::paste_bytes(&dropped.event));
+            removed += 1;
+        }
+        if self.total_events == 0 {
+            self.stall_notified = false;
+        }
+        removed
+    }
+
+    fn clear_all(&mut self) -> usize {
+        let dropped = self.total_events;
+        for entry in self.by_terminal.values_mut() {
+            entry.pending.clear();
+        }
+        self.total_events = 0;
+        self.total_paste_bytes = 0;
+        self.stall_notified = false;
+        dropped
+    }
+
+    fn retain_terminals(&mut self, wanted: &BTreeSet<TerminalKey>) -> usize {
+        let mut dropped = 0;
+        let mut remaining_events = 0;
+        let mut remaining_bytes = 0;
+        self.by_terminal.retain(|key, entry| {
+            if wanted.contains(key) {
+                remaining_events += entry.pending.len();
+                remaining_bytes += entry
+                    .pending
+                    .iter()
+                    .map(|item| Self::paste_bytes(&item.event))
+                    .sum::<usize>();
+                true
+            } else {
+                dropped += entry.pending.len();
+                false
+            }
+        });
+        self.total_events = remaining_events;
+        self.total_paste_bytes = remaining_bytes;
+        if self.total_events == 0 {
+            self.stall_notified = false;
+        }
+        dropped
+    }
+
+    fn replay_for(
+        &self,
+        wanted: &BTreeSet<TerminalKey>,
+    ) -> Vec<(TerminalKey, NonZeroU64, typed::Event)> {
+        let mut out = Vec::with_capacity(self.total_events);
+        for (&terminal, entry) in &self.by_terminal {
+            if !wanted.contains(&terminal) {
+                continue;
+            }
+            for item in &entry.pending {
+                out.push((terminal, item.seq, item.event.clone()));
+            }
+        }
+        out
+    }
+
+    fn take_stall_notice(&mut self, now: Instant) -> Option<String> {
+        if self.total_events == 0 || self.stall_notified {
+            return None;
+        }
+        let stalled = self.by_terminal.values().any(|entry| {
+            entry.pending.front().is_some_and(|item| {
+                now.saturating_duration_since(item.sent_at) >= UNACKED_STALL_AFTER
+            })
+        });
+        if !stalled {
+            return None;
+        }
+        self.stall_notified = true;
+        let count = self.total_events;
+        let word = if count == 1 { "input" } else { "inputs" };
+        Some(format!(
+            "{count} {word} waiting for terminal acknowledgment"
+        ))
+    }
+
+    #[cfg(test)]
+    fn total_events(&self) -> usize {
+        self.total_events
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placing {
@@ -3314,6 +3512,7 @@ struct Watcher {
     viewer: Viewer,
     showing: BTreeSet<TerminalKey>,
     mux_socket: Option<PathBuf>,
+    ack_support: AckSupport,
 }
 
 fn where_on(machine: &Machine, runs_in_here: Option<TerminalKey>) -> Where {
@@ -3387,6 +3586,9 @@ pub struct Viewed {
     opened: BTreeMap<WorktreeId, WorktreeOpen>,
     steps: u64,
     events: Events,
+    client_session_id: String,
+    unacked: UnackedInputs,
+    pending_notice: Option<String>,
 }
 
 impl Viewed {
@@ -3421,6 +3623,9 @@ impl Viewed {
             opened: BTreeMap::new(),
             steps: 0,
             events: events.clone(),
+            client_session_id: new_client_session_id(),
+            unacked: UnackedInputs::default(),
+            pending_notice: None,
         };
         let shown = viewed.shown();
         (viewed, shown)
@@ -4175,8 +4380,24 @@ impl Viewed {
         Err(why)
     }
 
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.pending_notice.take()
+    }
+
+    fn note_dropped_unacked(&mut self, dropped: usize, why: &str) {
+        if dropped == 0 {
+            return;
+        }
+        let word = if dropped == 1 { "input" } else { "inputs" };
+        let notice = format!("Dropped {dropped} unacknowledged {word}: {why}");
+        log::say(&notice);
+        self.pending_notice = Some(notice);
+    }
+
     fn watch(&mut self) {
         let wanted = self.layout.wanted();
+        let dropped = self.unacked.retain_terminals(&wanted);
+        self.note_dropped_unacked(dropped, "terminal closed or no longer shown");
         match &mut self.watcher {
             Some(watcher) if watcher.showing == wanted => {}
             Some(watcher) => {
@@ -4212,13 +4433,22 @@ impl Viewed {
                     Reach::Mux { socket, .. } => Some(socket.clone()),
                     Reach::On { .. } => None,
                 };
-                let viewer = viewer::start(reach, greeting, told);
+                let viewer = viewer::start_with_session(
+                    reach,
+                    greeting,
+                    Some(self.client_session_id.clone()),
+                    told,
+                );
                 viewer.show(wanted.clone());
+                for (terminal, seq, event) in self.unacked.replay_for(&wanted) {
+                    viewer.typed_sequenced(terminal, event, seq);
+                }
                 self.watcher = Some(Watcher {
                     number: watcher,
                     viewer,
                     showing: wanted,
                     mux_socket,
+                    ack_support: AckSupport::Unknown,
                 });
             }
         }
@@ -4244,12 +4474,23 @@ impl Viewed {
     }
 
     pub fn seen(&mut self, watcher: u64, seen: Seen) -> Heeded {
-        let Some(watching) = self.watcher.as_ref().filter(|it| it.number == watcher) else {
+        let Some(watching) = self.watcher.as_mut().filter(|it| it.number == watcher) else {
             return Heeded::Quiet;
         };
         let framed = match seen {
-            Seen::Frame(framed) => framed,
+            Seen::Frame(framed) => {
+                if watching.ack_support == AckSupport::Unknown {
+                    watching.ack_support = AckSupport::Unsupported;
+                    self.unacked.clear_all();
+                }
+                framed
+            }
             Seen::Copied(held) => return held.take(|copied| self.seen_copied(watcher, copied)),
+            Seen::InputAck { terminal, ack_seq } => {
+                watching.ack_support = AckSupport::Supported;
+                self.unacked.ack(terminal, ack_seq);
+                return Heeded::Quiet;
+            }
             Seen::Refused(why) => {
                 log::say(&format!("lune-mux refused viewer request: {why}"));
                 return Heeded::Note(
@@ -4264,7 +4505,11 @@ impl Viewed {
                 );
             }
         };
-        if !watching.showing.contains(&framed.frame().terminal()) {
+        if !self
+            .watcher
+            .as_ref()
+            .is_some_and(|it| it.showing.contains(&framed.frame().terminal()))
+        {
             return Heeded::Quiet;
         }
         framed.take(|frame| match self.layout.framed(frame) {
@@ -4311,7 +4556,12 @@ impl Viewed {
         };
         if self.watcher.is_none() {
             self.watch();
-            self.send_unsent();
+            if let Some(notice) = self.send_unsent() {
+                self.pending_notice = Some(notice);
+            }
+        }
+        if let Some(notice) = self.unacked.take_stall_notice(Instant::now()) {
+            self.pending_notice = Some(notice);
         }
         shown
     }
@@ -4794,33 +5044,61 @@ impl Viewed {
         }
     }
 
-    fn type_focused(&mut self, event: typed::Event) {
-        self.layout.keep_unsent(event, Instant::now());
-        self.send_unsent();
+    fn type_focused(&mut self, event: typed::Event) -> Option<String> {
+        let now = Instant::now();
+        if self.watcher.is_none()
+            && UnackedInputs::is_replayable(&event)
+            && let Typing::Into(key) = self.layout.typing()
+        {
+            if let Err(notice) = self.unacked.push(key, event, now) {
+                log::say(&notice);
+                return Some(notice);
+            }
+            return None;
+        }
+        self.layout.keep_unsent(event, now);
+        self.send_unsent()
     }
 
-    fn send_unsent(&mut self) {
-        let Some(((), key, events)) = self
+    fn send_unsent(&mut self) -> Option<String> {
+        let now = Instant::now();
+        let ((), key, events) = self
             .layout
-            .take_unsent(self.watcher.is_some().then_some(()), Instant::now())
-        else {
-            return;
-        };
+            .take_unsent(self.watcher.is_some().then_some(()), now)?;
         let takes_size = events.iter().any(takes_size_event);
         if takes_size {
             self.ask_take_size();
         }
-        let watcher = self
+        let ack_support = self
             .watcher
             .as_ref()
-            .expect("watcher present when take_unsent succeeded");
-        assert!(
-            watcher.showing.contains(&key),
-            "a watcher shows each terminal laid out"
-        );
+            .expect("watcher present when take_unsent succeeded")
+            .ack_support;
+        let mut rejected = None;
         for event in events {
-            watcher.viewer.typed(key, event);
+            let watcher = self
+                .watcher
+                .as_ref()
+                .expect("watcher present when take_unsent succeeded");
+            assert!(
+                watcher.showing.contains(&key),
+                "a watcher shows each terminal laid out"
+            );
+            if UnackedInputs::is_replayable(&event) && ack_support != AckSupport::Unsupported {
+                match self.unacked.push(key, event.clone(), now) {
+                    Ok(seq) => watcher.viewer.typed_sequenced(key, event, seq),
+                    Err(notice) => {
+                        log::say(&notice);
+                        if rejected.is_none() {
+                            rejected = Some(notice);
+                        }
+                    }
+                }
+            } else {
+                watcher.viewer.typed(key, event);
+            }
         }
+        rejected
     }
 
     #[must_use]
@@ -5051,8 +5329,10 @@ impl Viewed {
             };
             return (heeded, action);
         }
-        if let Some(key) = key_said(key) {
-            self.type_focused(typed::Event::Key(key));
+        if let Some(key) = key_said(key)
+            && let Some(notice) = self.type_focused(typed::Event::Key(key))
+        {
+            return (Heeded::Note(notice), ReviewAction::None);
         }
         (plain, ReviewAction::None)
     }
@@ -5087,9 +5367,12 @@ impl Viewed {
                 .is_some_and(|pane| pane.paste(text));
             return pasted | unselected;
         }
-        self.type_focused(typed::Event::Paste(api::Paste {
+        if let Some(notice) = self.type_focused(typed::Event::Paste(api::Paste {
             text: text.to_owned(),
-        }));
+        })) {
+            self.pending_notice = Some(notice);
+            return true;
+        }
         unselected
     }
 
@@ -5130,6 +5413,7 @@ impl Viewed {
             viewer,
             showing,
             mux_socket: Some(socket),
+            ack_support: AckSupport::Unknown,
         });
         watcher
     }
@@ -11510,5 +11794,76 @@ diff --git a/src/lib.rs b/src/lib.rs
         let _ = viewed.key(&d, 10, false, SingleKeyShortcuts::Enabled);
         assert!(!viewed.showing_board());
         assert_eq!(viewed.layout.focused_kind(), FocusedKind::AwaitingTerminal);
+    }
+
+    #[test]
+    fn unacked_inputs_sequence_prune_replay_and_enforce_bounds() {
+        use luned::mux::own::api as mux_api;
+
+        let now = Instant::now();
+        let term_a = key(1);
+        let term_b = key(2);
+        let key_a = typed::Event::Key(mux_api::Key {
+            press: mux_api::Press::Down.into(),
+            modifiers: Some(mux_api::Modifiers::default()),
+            key: Some(mux_api::key::Key::Character('a'.into())),
+            text: "a".to_owned(),
+        });
+        let paste_hi = typed::Event::Paste(mux_api::Paste {
+            text: "hello".to_owned(),
+        });
+        let focus = typed::Event::Focus(mux_api::Focus { focused: true });
+        let scroll = typed::Event::Scroll(mux_api::Scroll { back: 3 });
+        let mouse = typed::Event::Mouse(mux_api::Mouse::default());
+
+        assert!(UnackedInputs::is_replayable(&key_a));
+        assert!(UnackedInputs::is_replayable(&paste_hi));
+        assert!(!UnackedInputs::is_replayable(&focus));
+        assert!(!UnackedInputs::is_replayable(&scroll));
+        assert!(!UnackedInputs::is_replayable(&mouse));
+
+        let mut buf = UnackedInputs::default();
+        let s1 = buf.push(term_a, key_a.clone(), now).unwrap();
+        let s2 = buf.push(term_a, paste_hi.clone(), now).unwrap();
+        let s3 = buf.push(term_b, key_a.clone(), now).unwrap();
+        assert_eq!(s1.get(), 1);
+        assert_eq!(s2.get(), 2);
+        assert_eq!(s3.get(), 1);
+        assert_eq!(buf.total_events(), 3);
+
+        assert_eq!(buf.take_stall_notice(now), None);
+        let stall = buf.take_stall_notice(now + UNACKED_STALL_AFTER);
+        assert!(stall.is_some());
+        assert_eq!(buf.take_stall_notice(now + UNACKED_STALL_AFTER), None);
+
+        assert_eq!(buf.ack(term_a, 1), 1);
+        assert_eq!(buf.total_events(), 2);
+
+        let wanted: BTreeSet<TerminalKey> = [term_a].into_iter().collect();
+        let replay = buf.replay_for(&wanted);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].0, term_a);
+        assert_eq!(replay[0].1.get(), 2);
+
+        let dropped = buf.retain_terminals(&wanted);
+        assert_eq!(dropped, 1);
+        assert_eq!(buf.total_events(), 1);
+
+        assert_eq!(buf.ack(term_a, 2), 1);
+        assert_eq!(buf.total_events(), 0);
+
+        let huge_paste = typed::Event::Paste(mux_api::Paste {
+            text: "x".repeat(UNACKED_PASTE_BYTES_MAX + 1),
+        });
+        assert!(buf.push(term_a, huge_paste, now).is_err());
+        assert_eq!(buf.total_events(), 0);
+
+        for _ in 0..UNACKED_EVENTS_MAX {
+            buf.push(term_a, key_a.clone(), now).unwrap();
+        }
+        assert!(buf.push(term_a, key_a, now).is_err());
+        assert_eq!(buf.total_events(), UNACKED_EVENTS_MAX);
+        assert_eq!(buf.clear_all(), UNACKED_EVENTS_MAX);
+        assert_eq!(buf.total_events(), 0);
     }
 }

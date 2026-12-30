@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 pub use lune_domain::projects::layout::SIDE_MAX;
 use lune_domain::projects::{Side, Size};
@@ -16,7 +19,7 @@ use lune_protocol::packed_frame::{
 };
 use lune_protocol::row_shift::RowShift;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
@@ -33,6 +36,12 @@ pub const SIZE_SAID_HELD: usize = 64;
 
 pub const PASTED_BYTES_MAX: usize = 512 * 1024;
 
+pub const UNACKED_PASTE_BYTES_MAX: usize = 1024 * 1024;
+
+const INPUT_STALL_AFTER: Duration = Duration::from_secs(2);
+
+const INPUT_SESSIONS_MAX: usize = 64;
+
 const FIRST_WORDS: usize = 2;
 
 const HOLD_EVENTS_MAX: usize = 2;
@@ -42,6 +51,8 @@ const HOLD_TRANSITIONS_MAX: usize = HOLD_EVENTS_MAX + 1;
 const NEXT_ATTEMPTS_MAX: usize = 2;
 
 const _: () = assert!(FIRST_WORDS <= SAID_HELD);
+const _: () = assert!(UNACKED_PASTE_BYTES_MAX >= PASTED_BYTES_MAX);
+const _: () = assert!(INPUT_SESSIONS_MAX > 0);
 const _: () = assert!(SIZE_SAID_HELD > 1);
 const _: () = assert!(PASTED_BYTES_MAX < lune_protocol::CLIPBOARD_BYTES_MAX);
 const _: () = assert!(SIDE_MAX < u16::MAX);
@@ -185,6 +196,7 @@ pub struct GridDelta {
 pub enum Framed {
     Shown { grid: Grid },
     Changed { delta: GridDelta },
+    Pending { count: u32 },
     Closed,
     Lost { why: String },
     Refused { why: String },
@@ -309,7 +321,254 @@ const _: () = {
     }
 };
 
-fn greeting() -> mux::Greeting {
+static NEXT_PHONE_SESSION: AtomicU64 = AtomicU64::new(1);
+
+fn new_phone_session_id() -> String {
+    let id = NEXT_PHONE_SESSION.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("phone-{pid}-{id}-{nanos:x}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckSupport {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+struct SequencedWord {
+    seq: NonZeroU64,
+    event: mux::typed::Event,
+    sent_at: Instant,
+}
+
+pub(crate) struct InputReplay {
+    client_session_id: String,
+    next_seq: u64,
+    pending: VecDeque<SequencedWord>,
+    paste_bytes: usize,
+    ack_support: AckSupport,
+    reported_pending: u32,
+}
+
+impl InputReplay {
+    pub(crate) fn new() -> InputReplay {
+        InputReplay {
+            client_session_id: new_phone_session_id(),
+            next_seq: 0,
+            pending: VecDeque::new(),
+            paste_bytes: 0,
+            ack_support: AckSupport::Unknown,
+            reported_pending: 0,
+        }
+    }
+
+    fn is_replayable(event: &mux::typed::Event) -> bool {
+        matches!(
+            event,
+            mux::typed::Event::Key(_) | mux::typed::Event::Paste(_)
+        )
+    }
+
+    fn paste_bytes(event: &mux::typed::Event) -> usize {
+        match event {
+            mux::typed::Event::Paste(paste) => paste.text.len(),
+            _ => 0,
+        }
+    }
+
+    fn on_connect(&mut self) -> String {
+        self.ack_support = AckSupport::Unknown;
+        self.reported_pending = 0;
+        self.client_session_id.clone()
+    }
+
+    fn push(
+        &mut self,
+        event: mux::typed::Event,
+        now: Instant,
+    ) -> Result<Option<NonZeroU64>, Unanswered> {
+        if !Self::is_replayable(&event) || self.ack_support == AckSupport::Unsupported {
+            return Ok(None);
+        }
+        if self.pending.len() >= SAID_HELD {
+            return Err(Unanswered::refused(format!(
+                "{SAID_HELD} unacknowledged inputs wait already; wait for reconnect"
+            )));
+        }
+        let bytes = Self::paste_bytes(&event);
+        if self.paste_bytes.saturating_add(bytes) > UNACKED_PASTE_BYTES_MAX {
+            return Err(Unanswered::refused(
+                "unacknowledged paste buffer is full; wait for reconnect",
+            ));
+        }
+        let next = self.next_seq.saturating_add(1).max(1);
+        let seq = NonZeroU64::new(next).expect("sequence number is non-zero");
+        self.next_seq = next;
+        self.pending.push_back(SequencedWord {
+            seq,
+            event,
+            sent_at: now,
+        });
+        self.paste_bytes = self.paste_bytes.saturating_add(bytes);
+        assert!(self.pending.len() <= SAID_HELD);
+        assert!(self.paste_bytes <= UNACKED_PASTE_BYTES_MAX);
+        Ok(Some(seq))
+    }
+
+    fn ack(&mut self, ack_seq: u64) -> Option<u32> {
+        self.ack_support = AckSupport::Supported;
+        while self
+            .pending
+            .front()
+            .is_some_and(|front| front.seq.get() <= ack_seq)
+        {
+            let dropped = self.pending.pop_front().expect("front exists");
+            self.paste_bytes = self
+                .paste_bytes
+                .saturating_sub(Self::paste_bytes(&dropped.event));
+        }
+        if self.reported_pending > 0 {
+            let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+            if count != self.reported_pending {
+                self.reported_pending = count;
+                return Some(count);
+            }
+        }
+        None
+    }
+
+    fn note_frame(&mut self) -> Option<u32> {
+        if self.ack_support != AckSupport::Unknown {
+            return None;
+        }
+        self.ack_support = AckSupport::Unsupported;
+        self.pending.clear();
+        self.paste_bytes = 0;
+        if self.reported_pending > 0 {
+            self.reported_pending = 0;
+            return Some(0);
+        }
+        None
+    }
+
+    fn next_stall_deadline(&self) -> Option<Instant> {
+        if self.ack_support == AckSupport::Unsupported {
+            return None;
+        }
+        let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+        if count == 0 || count == self.reported_pending {
+            return None;
+        }
+        self.pending
+            .front()
+            .map(|front| front.sent_at + INPUT_STALL_AFTER)
+    }
+
+    fn check_stall(&mut self, now: Instant) -> Option<u32> {
+        if self.ack_support == AckSupport::Unsupported {
+            return None;
+        }
+        let stalled = self
+            .pending
+            .front()
+            .is_some_and(|front| now.saturating_duration_since(front.sent_at) >= INPUT_STALL_AFTER);
+        if !stalled {
+            return None;
+        }
+        let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+        if count != self.reported_pending {
+            self.reported_pending = count;
+            return Some(count);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.paste_bytes = 0;
+        self.reported_pending = 0;
+    }
+
+    fn pending_count(&self) -> u32 {
+        u32::try_from(self.pending.len()).unwrap_or(u32::MAX)
+    }
+
+    fn replay_words(&self, terminal: mux::TerminalKey) -> Vec<api::FramesRequest> {
+        self.pending
+            .iter()
+            .map(|item| {
+                let typed = mux::Typed {
+                    terminal: Some(terminal),
+                    event: Some(item.event.clone()),
+                    seq: Some(item.seq.get()),
+                };
+                word(mux::from_viewer::Event::Typed(typed))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SessionKey {
+    destination: Option<String>,
+    id: u32,
+    made_seconds: i64,
+    made_nanos: i32,
+}
+
+impl SessionKey {
+    fn of(on: Option<&api::On>, terminal: mux::TerminalKey) -> SessionKey {
+        let (made_seconds, made_nanos) =
+            terminal.made_at.map_or((0, 0), |ts| (ts.seconds, ts.nanos));
+        SessionKey {
+            destination: on.map(|on| on.destination.clone()),
+            id: terminal.id,
+            made_seconds,
+            made_nanos,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InputSessions {
+    entries: BTreeMap<SessionKey, (u64, Arc<Mutex<InputReplay>>)>,
+    next_order: u64,
+}
+
+impl InputSessions {
+    pub(crate) fn for_terminal(
+        &mut self,
+        on: Option<&api::On>,
+        terminal: mux::TerminalKey,
+    ) -> Arc<Mutex<InputReplay>> {
+        let key = SessionKey::of(on, terminal);
+        self.next_order = self.next_order.saturating_add(1);
+        let order = self.next_order;
+        if let Some((seen_order, replay)) = self.entries.get_mut(&key) {
+            *seen_order = order;
+            return Arc::clone(replay);
+        }
+        if self.entries.len() >= INPUT_SESSIONS_MAX
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (entry_order, _))| *entry_order)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        let replay = Arc::new(Mutex::new(InputReplay::new()));
+        self.entries.insert(key, (order, Arc::clone(&replay)));
+        assert!(self.entries.len() <= INPUT_SESSIONS_MAX);
+        replay
+    }
+}
+
+fn greeting(client_session_id: String) -> mux::Greeting {
     let mux_rgb = |Rgb { red, green, blue }: Rgb| mux::Rgb {
         red: red.into(),
         green: green.into(),
@@ -323,6 +582,7 @@ fn greeting() -> mux::Greeting {
         colours: Some(colours),
         runs_in: None,
         scroll_frames: true,
+        client_session_id: Some(client_session_id),
     }
 }
 
@@ -800,6 +1060,7 @@ fn combine_shift(prior: Option<RowShift>, shift: RowShift, rows: NonZeroU16) -> 
 struct Shown {
     grid: Grid,
     pending: Pending,
+    pending_input: Option<u32>,
 }
 
 enum Seen {
@@ -869,6 +1130,7 @@ impl Painter {
         *seen = Seen::Shown(Shown {
             grid,
             pending: Pending::Whole,
+            pending_input: None,
         });
     }
 
@@ -1190,6 +1452,19 @@ fn shown_packed(
     unread
 }
 
+fn pending_input(tell: &watch::Sender<Seen>, count: u32) {
+    tell.send_if_modified(|seen| match seen {
+        Seen::Shown(shown) => {
+            if shown.pending_input == Some(count) {
+                return false;
+            }
+            shown.pending_input = Some(count);
+            true
+        }
+        Seen::Opening | Seen::Ended(_) => false,
+    });
+}
+
 fn ended(tell: &watch::Sender<Seen>, end: End) {
     tell.send_if_modified(|seen| {
         if let Seen::Ended(_) = seen {
@@ -1248,6 +1523,10 @@ impl Stream for LiveWords {
 enum WireEvent {
     Legacy(mux::Frame),
     Packed(mux::PackedFrame),
+    InputAck {
+        terminal: Option<mux::TerminalKey>,
+        ack_seq: u64,
+    },
     Closed(Option<mux::TerminalKey>),
     Refused(String),
     Copied,
@@ -1257,6 +1536,9 @@ impl WireEvent {
     fn from_legacy(word: mux::ToViewer) -> Option<WireEvent> {
         Some(match word.event? {
             mux::to_viewer::Event::Frame(frame) => WireEvent::Legacy(frame),
+            mux::to_viewer::Event::InputAck(mux::InputAck { terminal, ack_seq }) => {
+                WireEvent::InputAck { terminal, ack_seq }
+            }
             mux::to_viewer::Event::Closed(mux::Closed { terminal }) => WireEvent::Closed(terminal),
             mux::to_viewer::Event::Refused(mux::Refused { reason }) => WireEvent::Refused(reason),
             mux::to_viewer::Event::Copied(_) => WireEvent::Copied,
@@ -1266,6 +1548,9 @@ impl WireEvent {
     fn from_packed(word: mux::PackedToViewer) -> Option<WireEvent> {
         Some(match word.event? {
             mux::packed_to_viewer::Event::Frame(frame) => WireEvent::Packed(frame),
+            mux::packed_to_viewer::Event::InputAck(mux::InputAck { terminal, ack_seq }) => {
+                WireEvent::InputAck { terminal, ack_seq }
+            }
             mux::packed_to_viewer::Event::Closed(mux::Closed { terminal }) => {
                 WireEvent::Closed(terminal)
             }
@@ -1282,9 +1567,46 @@ async fn read_stream<M>(
     decode: fn(M) -> Option<WireEvent>,
     painter: &Painter,
     tell: &watch::Sender<Seen>,
+    replay: &Arc<Mutex<InputReplay>>,
+    replay_wake: &Arc<Notify>,
 ) -> End {
     loop {
-        let event = match frames.message().await {
+        let deadline = replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_stall_deadline();
+        let next_message = match deadline {
+            Some(at) => {
+                let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(at));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    message = frames.message() => Some(message),
+                    () = &mut sleep => {
+                        let stalled = replay
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .check_stall(Instant::now());
+                        if let Some(count) = stalled {
+                            pending_input(tell, count);
+                        }
+                        None
+                    }
+                    () = replay_wake.notified() => None,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    message = frames.message() => Some(message),
+                    () = replay_wake.notified() => None,
+                }
+            }
+        };
+        let Some(message) = next_message else {
+            continue;
+        };
+        let event = match message {
             Ok(Some(word)) => match decode(word) {
                 Some(event) => event,
                 None => return End::unread("a word of the frames says nothing"),
@@ -1298,17 +1620,49 @@ async fn read_stream<M>(
         };
         match event {
             WireEvent::Legacy(frame) => {
+                let cleared = replay
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note_frame();
                 if let Err(why) = shown(tell, painter, frame) {
                     return End::unread(why);
                 }
+                if let Some(count) = cleared {
+                    pending_input(tell, count);
+                }
             }
             WireEvent::Packed(frame) => {
+                let cleared = replay
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note_frame();
                 if let Err(why) = shown_packed(tell, painter, frame) {
                     return End::unread(why);
+                }
+                if let Some(count) = cleared {
+                    pending_input(tell, count);
+                }
+            }
+            WireEvent::InputAck { terminal, ack_seq } => {
+                if terminal.as_ref() != Some(&painter.terminal) {
+                    return End::unread(format!(
+                        "{terminal:?} acknowledged input, which the phone does not show"
+                    ));
+                }
+                let updated = replay
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .ack(ack_seq);
+                if let Some(count) = updated {
+                    pending_input(tell, count);
                 }
             }
             WireEvent::Closed(terminal) => {
                 if terminal.as_ref() == Some(&painter.terminal) {
+                    replay
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear();
                     return End::Closed;
                 }
                 return End::unread(format!(
@@ -1326,9 +1680,11 @@ async fn read_stream<M>(
 async fn read(
     rpc: Rpc,
     painter: Painter,
-    first: [api::FramesRequest; FIRST_WORDS],
+    first: Vec<api::FramesRequest>,
     words: mpsc::Receiver<api::FramesRequest>,
     tell: &watch::Sender<Seen>,
+    replay: Arc<Mutex<InputReplay>>,
+    replay_wake: Arc<Notify>,
 ) -> End {
     let (attach_packed, attached_packed) = oneshot::channel();
     let packed_request =
@@ -1344,7 +1700,15 @@ async fn read(
                 Ok(()) => {}
                 Err(unsent) => drop(unsent),
             }
-            read_stream(frames, WireEvent::from_packed, &painter, tell).await
+            read_stream(
+                frames,
+                WireEvent::from_packed,
+                &painter,
+                tell,
+                &replay,
+                &replay_wake,
+            )
+            .await
         }
         Ok(None) => {
             drop(attach_packed);
@@ -1358,7 +1722,15 @@ async fn read(
                 Ok(frames) => frames,
                 Err(unanswered) => return End::unanswered(unanswered),
             };
-            read_stream(frames, WireEvent::from_legacy, &painter, tell).await
+            read_stream(
+                frames,
+                WireEvent::from_legacy,
+                &painter,
+                tell,
+                &replay,
+                &replay_wake,
+            )
+            .await
         }
         Err(unanswered) => End::unanswered(unanswered),
     }
@@ -1370,6 +1742,8 @@ pub struct TerminalView {
     says: mpsc::Sender<api::FramesRequest>,
     tell: Arc<watch::Sender<Seen>>,
     seen: tokio::sync::Mutex<watch::Receiver<Seen>>,
+    replay: Arc<Mutex<InputReplay>>,
+    replay_wake: Arc<Notify>,
     reading: JoinHandle<()>,
 }
 
@@ -1381,18 +1755,41 @@ fn word(event: mux::from_viewer::Event) -> api::FramesRequest {
 }
 
 impl TerminalView {
+    #[cfg(test)]
     pub(crate) fn open(
         rpc: Rpc,
         handle: &Handle,
         on: Option<api::On>,
         key: &TerminalKey,
     ) -> Arc<TerminalView> {
+        TerminalView::open_with_replay(
+            rpc,
+            handle,
+            on,
+            key,
+            Arc::new(Mutex::new(InputReplay::new())),
+        )
+    }
+
+    pub(crate) fn open_with_replay(
+        rpc: Rpc,
+        handle: &Handle,
+        on: Option<api::On>,
+        key: &TerminalKey,
+        replay: Arc<Mutex<InputReplay>>,
+    ) -> Arc<TerminalView> {
         let api::TerminalKey { id, made_at } = key.to_api();
         let terminal = mux::TerminalKey { id, made_at };
         let (says, heard) = mpsc::channel(SAID_HELD);
+        let (session_id, replayed) = {
+            let mut guard = replay.lock().unwrap_or_else(PoisonError::into_inner);
+            let session_id = guard.on_connect();
+            let replayed = guard.replay_words(terminal);
+            (session_id, replayed)
+        };
         let hello = frames_request::Hello {
             on,
-            greeting: Some(greeting()),
+            greeting: Some(greeting(session_id)),
         };
         let hello = api::FramesRequest {
             event: Some(frames_request::Event::Hello(hello)),
@@ -1400,14 +1797,28 @@ impl TerminalView {
         let showing = mux::Showing {
             terminals: vec![terminal],
         };
-        let first: [api::FramesRequest; FIRST_WORDS] =
-            [hello, word(mux::from_viewer::Event::Showing(showing))];
+        let mut first = Vec::with_capacity(FIRST_WORDS + replayed.len());
+        first.push(hello);
+        first.push(word(mux::from_viewer::Event::Showing(showing)));
+        first.extend(replayed);
         let painter = Painter::new(terminal);
         let (tell, seen) = watch::channel(Seen::Opening);
         let tell = Arc::new(tell);
         let telling = Arc::clone(&tell);
+        let replay_wake = Arc::new(Notify::new());
+        let reading_replay = Arc::clone(&replay);
+        let reading_wake = Arc::clone(&replay_wake);
         let reading = handle.spawn(async move {
-            let end = read(rpc, painter, first, heard, &telling).await;
+            let end = read(
+                rpc,
+                painter,
+                first,
+                heard,
+                &telling,
+                reading_replay,
+                reading_wake,
+            )
+            .await;
             ended(&telling, end);
         });
         let seen = tokio::sync::Mutex::new(seen);
@@ -1416,6 +1827,8 @@ impl TerminalView {
             says,
             tell,
             seen,
+            replay,
+            replay_wake,
             reading,
         })
     }
@@ -1424,9 +1837,18 @@ impl TerminalView {
         if let Seen::Ended(_) = *self.tell.borrow() {
             return Err(Unanswered::refused("the terminal is shown no more"));
         }
+        let seq = self
+            .replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event.clone(), Instant::now())?;
+        if seq.is_some() {
+            self.replay_wake.notify_one();
+        }
         let typed = mux::Typed {
             terminal: Some(self.terminal),
             event: Some(event),
+            seq: seq.map(NonZeroU64::get),
         };
         match self
             .says
@@ -1448,7 +1870,10 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
         Seen::Opening => None,
         Seen::Ended(end) => Some(end.framed()),
         Seen::Shown(shown) => match std::mem::replace(&mut shown.pending, Pending::None) {
-            Pending::None => None,
+            Pending::None => shown
+                .pending_input
+                .take()
+                .map(|count| Framed::Pending { count }),
             Pending::Whole => Some(Framed::Shown {
                 grid: shown.grid.clone(),
             }),
@@ -1532,6 +1957,14 @@ impl TerminalView {
 
     pub fn scroll(&self, back: i32) -> Result<(), Unanswered> {
         self.say(mux::typed::Event::Scroll(mux::Scroll { back }))
+    }
+
+    #[must_use]
+    pub fn pending_input_count(&self) -> u32 {
+        self.replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_count()
     }
 
     pub fn close(&self) {
@@ -2287,7 +2720,7 @@ mod tests {
 
     #[test]
     fn a_greeting_tells_luned_moonlight_s_colours() {
-        let colours = greeting().colours.unwrap();
+        let colours = greeting("session-1".to_owned()).colours.unwrap();
         let moonlight::Rgb { red, green, blue } = moonlight::INK;
         let ink = mux::Rgb {
             red: red.into(),
@@ -2295,7 +2728,7 @@ mod tests {
             blue: blue.into(),
         };
         assert_eq!(colours.background, Some(ink));
-        assert_eq!(greeting().runs_in, None);
+        assert_eq!(greeting("session-1".to_owned()).runs_in, None);
     }
 
     #[test]
@@ -2333,6 +2766,8 @@ mod tests {
             tell: Arc::clone(&tell_seen),
             seen,
             reading,
+            replay: Arc::new(Mutex::new(InputReplay::new())),
+            replay_wake: Arc::new(Notify::new()),
         };
         shown(
             &tell_seen,
@@ -2472,6 +2907,8 @@ mod tests {
             tell: Arc::clone(&tell_seen),
             seen: tokio::sync::Mutex::new(seen),
             reading: runtime.spawn(async {}),
+            replay: Arc::new(Mutex::new(InputReplay::new())),
+            replay_wake: Arc::new(Notify::new()),
         };
         (painter, tell_seen, heard, view)
     }
@@ -4550,5 +4987,73 @@ mod tests {
             packed_p50 < legacy_p50,
             "packed phone decode p50 ({packed_p50:?}) must be lower than legacy ({legacy_p50:?})"
         );
+    }
+
+    #[test]
+    fn input_replay_sequences_replays_prunes_falls_back_and_enforces_bounds() {
+        let now = Instant::now();
+        let mut replay = InputReplay::new();
+        let session_a = replay.on_connect();
+        assert_ne!(session_a, "");
+
+        let key = mux::typed::Event::Key(mux::Key {
+            press: mux::Press::Down.into(),
+            modifiers: Some(mux::Modifiers::default()),
+            key: Some(mux::key::Key::Character('k'.into())),
+            text: "k".to_owned(),
+        });
+        let paste = mux::typed::Event::Paste(mux::Paste {
+            text: "payload".to_owned(),
+        });
+        let scroll = mux::typed::Event::Scroll(mux::Scroll { back: 2 });
+
+        assert_eq!(replay.push(scroll, now).unwrap(), None);
+        assert_eq!(replay.pending_count(), 0);
+
+        let s1 = replay.push(key.clone(), now).unwrap().unwrap();
+        let s2 = replay.push(paste, now).unwrap().unwrap();
+        assert_eq!(s1.get(), 1);
+        assert_eq!(s2.get(), 2);
+        assert_eq!(replay.pending_count(), 2);
+
+        assert_eq!(replay.check_stall(now), None);
+        assert_eq!(replay.check_stall(now + INPUT_STALL_AFTER), Some(2));
+        assert_eq!(replay.check_stall(now + INPUT_STALL_AFTER), None);
+
+        let session_b = replay.on_connect();
+        assert_eq!(session_a, session_b);
+        let words = replay.replay_words(key_of());
+        assert_eq!(words.len(), 2);
+
+        assert_eq!(replay.ack(1), None);
+        assert_eq!(replay.pending_count(), 1);
+        assert_eq!(replay.ack(2), None);
+        assert_eq!(replay.pending_count(), 0);
+
+        let huge = mux::typed::Event::Paste(mux::Paste {
+            text: "p".repeat(UNACKED_PASTE_BYTES_MAX + 1),
+        });
+        assert!(matches!(
+            replay.push(huge, now),
+            Err(Unanswered::Refused { .. })
+        ));
+
+        for _ in 0..SAID_HELD {
+            replay.push(key.clone(), now).unwrap();
+        }
+        assert!(matches!(
+            replay.push(key.clone(), now),
+            Err(Unanswered::Refused { .. })
+        ));
+        replay.clear();
+        assert_eq!(replay.pending_count(), 0);
+
+        let _ = replay.on_connect();
+        replay.push(key.clone(), now).unwrap();
+        assert_eq!(replay.pending_count(), 1);
+        assert_eq!(replay.note_frame(), None);
+        assert_eq!(replay.pending_count(), 0);
+        assert_eq!(replay.push(key, now).unwrap(), None);
+        assert_eq!(replay.pending_count(), 0);
     }
 }

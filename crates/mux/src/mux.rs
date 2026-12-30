@@ -557,7 +557,8 @@ mod model {
     use super::{CLIENTS_MAX, Ending, FinalMeta, Listed, TERMINALS_MAX};
     use crate::api;
     use crate::asked::{
-        AbsoluteCwd, Colours, Ends, Greeting, SHOWN_MAX, ShownKeys, Size, Tag, TerminalKey,
+        AbsoluteCwd, ClientSessionId, Colours, Ends, Greeting, SHOWN_MAX, ShownKeys, Size, Tag,
+        TerminalKey,
     };
     use crate::id::{Arrival, ClientId, TerminalId};
     use crate::looker::Foreground;
@@ -925,6 +926,7 @@ mod model {
         out: ViewerOut,
         colours: Colours,
         scroll_frames: bool,
+        client_session_id: Option<ClientSessionId>,
         shows: ViewerShows,
         _gone: oneshot::Sender<()>,
     }
@@ -1782,11 +1784,13 @@ mod model {
                 colours,
                 runs_in,
                 scroll_frames,
+                client_session_id,
             } = greeting;
             let viewing = Viewing {
                 out,
                 colours,
                 scroll_frames,
+                client_session_id,
                 shows: ViewerShows::new(runs_in),
                 _gone: gone,
             };
@@ -1914,6 +1918,7 @@ mod model {
                                     colours: viewing.colours,
                                     came,
                                     scroll_frames: viewing.scroll_frames,
+                                    client_session_id: viewing.client_session_id.clone(),
                                 }
                             })
                             .collect()
@@ -2576,6 +2581,7 @@ pub(crate) mod tests {
                     colours: Colours::default(),
                     runs_in: None,
                     scroll_frames: false,
+                    client_session_id: None,
                 },
                 out,
                 gone,
@@ -2711,6 +2717,7 @@ pub(crate) mod tests {
                     colours: Colours::default(),
                     runs_in: None,
                     scroll_frames: false,
+                    client_session_id: None,
                 },
                 out,
                 gone,
@@ -2887,6 +2894,7 @@ pub(crate) mod tests {
             colours: Colours::default(),
             runs_in: None,
             scroll_frames: false,
+            client_session_id: None,
         };
         let client = mux.view(greeting, out, gone).unwrap();
         let shown = ShownKeys::try_from_set(BTreeSet::from([first])).unwrap();

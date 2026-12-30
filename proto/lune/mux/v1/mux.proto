@@ -507,6 +507,7 @@ message Greeting {
   Colours colours = 1;
   TerminalKey runs_in = 2;
   bool scroll_frames = 3;
+  optional string client_session_id = 4;
 }
 
 message Showing {
@@ -522,6 +523,7 @@ message Typed {
     Focus focus = 5;
     Scroll scroll = 6;
   }
+  optional uint64 seq = 7;
 }
 
 message ToViewer {
@@ -530,7 +532,13 @@ message ToViewer {
     Refused refused = 2;
     Closed closed = 3;
     Copied copied = 4;
+    InputAck input_ack = 5;
   }
+}
+
+message InputAck {
+  TerminalKey terminal = 1;
+  uint64 ack_seq = 2;
 }
 
 message Refused {
@@ -663,6 +671,7 @@ message PackedToViewer {
     Refused refused = 2;
     Closed closed = 3;
     Copied copied = 4;
+    InputAck input_ack = 5;
   }
 }
 

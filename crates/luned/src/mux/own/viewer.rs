@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -35,6 +36,8 @@ pub const COPIES_MAX: usize = 4;
 
 pub const SAID_MAX: usize = 1024;
 
+const OUTBOX_SLACK: usize = 16;
+
 const _: () = assert!(LAYOUT_VIEWS_MAX <= SHOWN_MAX);
 const _: () = assert!(COPIES_MAX > 0);
 const _: () = assert!(COPIES_MAX <= FRAMES_MAX);
@@ -46,11 +49,16 @@ pub struct Greeting {
 }
 
 impl Greeting {
-    fn greeted(self, runs_in: Option<TerminalKey>) -> api::Greeting {
+    fn greeted(
+        self,
+        runs_in: Option<TerminalKey>,
+        client_session_id: Option<&str>,
+    ) -> api::Greeting {
         api::Greeting {
             colours: Some(colours(self.foreground, self.background)),
             runs_in: runs_in.map(TerminalKey::said),
             scroll_frames: true,
+            client_session_id: client_session_id.map(str::to_owned),
         }
     }
 }
@@ -94,13 +102,14 @@ impl HeldCopy {
 pub enum Seen {
     Frame(Framed),
     Copied(HeldCopy),
+    InputAck { terminal: TerminalKey, ack_seq: u64 },
     Refused(String),
     Lost(String),
 }
 
 enum Saying {
     Showing(BTreeSet<TerminalKey>),
-    Typed(TerminalKey, typed::Event),
+    Typed(TerminalKey, typed::Event, Option<NonZeroU64>),
 }
 
 impl Saying {
@@ -110,10 +119,11 @@ impl Saying {
                 let terminals = keys.into_iter().map(TerminalKey::said).collect();
                 from_viewer::Event::Showing(api::Showing { terminals })
             }
-            Saying::Typed(key, event) => {
+            Saying::Typed(key, event, seq) => {
                 let typed = api::Typed {
                     terminal: Some(key.said()),
                     event: Some(event),
+                    seq: seq.map(NonZeroU64::get),
                 };
                 from_viewer::Event::Typed(typed)
             }
@@ -138,7 +148,11 @@ impl Viewer {
     }
 
     pub fn typed(&self, key: TerminalKey, event: typed::Event) {
-        self.outbox.say(Saying::Typed(key, event));
+        self.outbox.say(Saying::Typed(key, event, None));
+    }
+
+    pub fn typed_sequenced(&self, key: TerminalKey, event: typed::Event, seq: NonZeroU64) {
+        self.outbox.say(Saying::Typed(key, event, Some(seq)));
     }
 }
 
@@ -164,9 +178,18 @@ pub enum Reach {
 pub fn start<Told: FnMut(Seen) + Send + 'static>(
     reach: Reach,
     greeting: Greeting,
+    told: Told,
+) -> Viewer {
+    start_with_session(reach, greeting, None, told)
+}
+
+pub fn start_with_session<Told: FnMut(Seen) + Send + 'static>(
+    reach: Reach,
+    greeting: Greeting,
+    client_session_id: Option<String>,
     mut told: Told,
 ) -> Viewer {
-    let (outbox, inbox) = streams::boxes(SAID_MAX);
+    let (outbox, inbox) = streams::boxes(SAID_MAX + OUTBOX_SLACK);
     let frames = Arc::new(Semaphore::new(FRAMES_MAX));
     let copies = Arc::new(Semaphore::new(COPIES_MAX));
     let frame_budget = Arc::clone(&frames);
@@ -176,6 +199,7 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
         if let Ok(last) = stream(
             &reach,
             greeting,
+            client_session_id.as_deref(),
             inbox,
             &frame_budget,
             &copy_budget,
@@ -310,6 +334,7 @@ impl Stream for Hearing {
 async fn hearing(
     reach: &Reach,
     greeting: Greeting,
+    client_session_id: Option<&str>,
 ) -> Result<(Hearing, mpsc::Sender<api::FromViewer>), String> {
     match reach {
         Reach::Mux { socket, runs_in } => {
@@ -321,9 +346,11 @@ async fn hearing(
                 Err(error) => return Err(unreached_at(socket, &error)),
             };
             let first = || api::FromViewer {
-                event: Some(from_viewer::Event::Hello(greeting.greeted(*runs_in))),
+                event: Some(from_viewer::Event::Hello(
+                    greeting.greeted(*runs_in, client_session_id),
+                )),
             };
-            let (sending, sent) = mpsc::channel(SAID_MAX);
+            let (sending, sent) = mpsc::channel(SAID_MAX + OUTBOX_SLACK);
             match streams
                 .show_packed(tokio_stream::once(first()).chain(ReceiverStream::new(sent)))
                 .await
@@ -331,7 +358,7 @@ async fn hearing(
                 Ok(heard) => Ok((Hearing::MuxPacked(heard), sending)),
                 Err((streams, status)) if status.code() == tonic::Code::Unimplemented => {
                     drop(sending);
-                    let (sending, sent) = mpsc::channel(SAID_MAX);
+                    let (sending, sent) = mpsc::channel(SAID_MAX + OUTBOX_SLACK);
                     let heard = streams
                         .show(tokio_stream::once(first()).chain(ReceiverStream::new(sent)))
                         .await
@@ -355,7 +382,7 @@ async fn hearing(
                 });
                 let hello = frames_request::Hello {
                     on,
-                    greeting: Some(greeting.greeted(None)),
+                    greeting: Some(greeting.greeted(None, client_session_id)),
                 };
                 FramesRequest {
                     event: Some(frames_request::Event::Hello(hello)),
@@ -368,7 +395,7 @@ async fn hearing(
                 crate::Unasked::Unsent(unsent) => unsent.to_string(),
                 crate::Unasked::Asked(status) => said_by_luned(&status),
             };
-            let (sending, sent) = mpsc::channel(SAID_MAX);
+            let (sending, sent) = mpsc::channel(SAID_MAX + OUTBOX_SLACK);
             let words =
                 tokio_stream::once(make_first()).chain(ReceiverStream::new(sent).map(wrap_said));
             match daemon.packed_frames(crate::ANSWER, words).await {
@@ -377,7 +404,7 @@ async fn hearing(
                     if status.code() == tonic::Code::Unimplemented =>
                 {
                     drop(sending);
-                    let (sending, sent) = mpsc::channel(SAID_MAX);
+                    let (sending, sent) = mpsc::channel(SAID_MAX + OUTBOX_SLACK);
                     let words = tokio_stream::once(make_first())
                         .chain(ReceiverStream::new(sent).map(wrap_said));
                     let heard = daemon
@@ -395,6 +422,10 @@ async fn hearing(
 pub(super) enum ViewerEvent {
     Frame(Frame),
     Copied(Copied),
+    InputAck {
+        terminal: TerminalKey,
+        ack_seq: u64,
+    },
     Refused(String),
     Closed(
         #[cfg_attr(
@@ -416,6 +447,12 @@ pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String
         Some(to_viewer::Event::Copied(copied)) => Copied::heard(copied)
             .map(ViewerEvent::Copied)
             .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(to_viewer::Event::InputAck(ack)) => TerminalKey::read(ack.terminal)
+            .map(|terminal| ViewerEvent::InputAck {
+                terminal,
+                ack_seq: ack.ack_seq,
+            })
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
         Some(to_viewer::Event::Refused(api::Refused { reason })) => {
             Ok(ViewerEvent::Refused(reason))
         }
@@ -433,6 +470,12 @@ pub(super) fn packed_to_viewer_heard(said: api::PackedToViewer) -> Result<Viewer
             .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
         Some(packed_to_viewer::Event::Copied(copied)) => Copied::heard(copied)
             .map(ViewerEvent::Copied)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(packed_to_viewer::Event::InputAck(ack)) => TerminalKey::read(ack.terminal)
+            .map(|terminal| ViewerEvent::InputAck {
+                terminal,
+                ack_seq: ack.ack_seq,
+            })
             .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
         Some(packed_to_viewer::Event::Refused(api::Refused { reason })) => {
             Ok(ViewerEvent::Refused(reason))
@@ -517,12 +560,13 @@ impl From<api::PackedToViewer> for WireMessage {
 async fn stream(
     reach: &Reach,
     greeting: Greeting,
+    client_session_id: Option<&str>,
     inbox: Inbox<Saying>,
     frame_budget: &Arc<Semaphore>,
     copy_budget: &Arc<Semaphore>,
     told: &mut impl FnMut(Seen),
 ) -> Result<String, Dropped> {
-    let (hearing, sending) = match hearing(reach, greeting).await {
+    let (hearing, sending) = match hearing(reach, greeting, client_session_id).await {
         Ok(pair) => pair,
         Err(why) => return Ok(why),
     };
@@ -618,6 +662,9 @@ async fn pump<M: Into<WireMessage>>(
                         }
                         Err(TryAcquireError::Closed) => return Err(Dropped),
                     },
+                    Ok(ViewerEvent::InputAck { terminal, ack_seq }) => {
+                        told(Seen::InputAck { terminal, ack_seq });
+                    }
                     Ok(ViewerEvent::Refused(reason)) => told(Seen::Refused(reason)),
                     Ok(ViewerEvent::Closed(_)) => {}
                     Err(why) => return Ok(why),
@@ -897,6 +944,7 @@ mod tests {
                 super::typed::Event::Paste(super::api::Paste {
                     text: "x".to_owned(),
                 }),
+                None,
             ));
             let mut showing = std::collections::BTreeSet::new();
             showing.insert(key);
@@ -1435,7 +1483,7 @@ mod tests {
                 foreground: None,
                 background: None,
             };
-            let (heard, _sending_tx) = super::hearing(&reach, greeting).await.unwrap();
+            let (heard, _sending_tx) = super::hearing(&reach, greeting, None).await.unwrap();
             let super::Hearing::Mux(mut stream) = heard else {
                 panic!("expected fallback to legacy Mux.Show stream");
             };

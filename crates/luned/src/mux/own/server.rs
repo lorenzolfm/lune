@@ -1548,6 +1548,7 @@ impl Terminals {
             colours: Some(colours(None, None)),
             runs_in: None,
             scroll_frames: false,
+            client_session_id: None,
         };
         let terminals = pastes.iter().map(|(key, _)| key.said()).collect();
         let mut words = vec![
@@ -1565,6 +1566,7 @@ impl Terminals {
             let typed = api::Typed {
                 terminal: Some(key.said()),
                 event: Some(paste),
+                seq: None,
             };
             words.push(said(Event::Typed(typed)));
         }

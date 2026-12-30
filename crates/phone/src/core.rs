@@ -260,6 +260,7 @@ pub struct Core {
     handle: Handle,
     backoff: Backoff,
     watching: Mutex<Option<JoinHandle<()>>>,
+    input_sessions: Mutex<crate::terminal::InputSessions>,
 }
 
 impl Drop for Core {
@@ -577,6 +578,7 @@ impl Core {
             handle,
             backoff,
             watching: Mutex::new(None),
+            input_sessions: Mutex::new(crate::terminal::InputSessions::default()),
         })
     }
 
@@ -829,7 +831,14 @@ impl Core {
     #[must_use]
     pub fn terminal(&self, on: Option<String>, terminal: &TerminalKey) -> Arc<TerminalView> {
         let on = self::on(on);
-        TerminalView::open(self.rpc.clone(), &self.handle, on, terminal)
+        let api::TerminalKey { id, made_at } = terminal.to_api();
+        let mux_key = lune_protocol::mux::v1::TerminalKey { id, made_at };
+        let replay = self
+            .input_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .for_terminal(on.as_ref(), mux_key);
+        TerminalView::open_with_replay(self.rpc.clone(), &self.handle, on, terminal, replay)
     }
 
     #[must_use]
