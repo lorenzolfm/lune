@@ -336,6 +336,7 @@ pub enum Event {
     },
     WelcomeLoaded {
         on: Machine,
+        token: crate::welcome::LoadToken,
         repositories: Result<Vec<luned::repositories::Repository>, String>,
         scratch: Result<Vec<luned::repositories::scratch::ScratchFolder>, String>,
     },
@@ -4943,9 +4944,14 @@ impl Runner {
             return;
         }
         let machines = app.welcome.machines_needing_load(&app.configured_remotes);
+        assert!(machines.len() <= crate::hardware::MACHINES_MAX);
+        if machines.is_empty() {
+            return;
+        }
+        app.pacing.mark_dirty();
         for on in machines {
-            app.welcome.mark_loading(&on);
-            self.perform_load_welcome(app, on);
+            let token = app.welcome.mark_loading(&on);
+            self.perform_load_welcome(app, on, token);
         }
     }
 
@@ -7432,18 +7438,29 @@ impl Runner {
         }));
     }
 
-    fn perform_load_welcome(&mut self, app: &mut App, on: Machine) {
+    fn perform_load_welcome(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        token: crate::welcome::LoadToken,
+    ) {
         let luned = match self.luned() {
             Ok(luned) => luned.to_owned(),
             Err(why) => {
-                app.welcome.mark_failed(&on, why);
+                assert!(
+                    app.welcome.mark_failed(&on, token, &why),
+                    "freshly marked pending welcome load transitions to failed"
+                );
                 return;
             }
         };
         let slot = match jobs::try_slot() {
             Ok(slot) => slot,
             Err(busy) => {
-                app.welcome.mark_failed(&on, busy.to_string());
+                assert!(
+                    app.welcome.mark_failed(&on, token, &busy.to_string()),
+                    "freshly marked pending welcome load transitions to failed"
+                );
                 return;
             }
         };
@@ -7458,6 +7475,7 @@ impl Runner {
             };
             events.deliver(Event::WelcomeLoaded {
                 on,
+                token,
                 repositories,
                 scratch,
             });
@@ -9277,6 +9295,9 @@ impl App {
                 self.configured_remotes = configured;
                 if removed {
                     self.welcome.retain_remotes(&self.configured_remotes);
+                    if self.pane.right().is_none() {
+                        changed = true;
+                    }
                 }
                 let now_unreached: HashSet<Destination> = host
                     .remotes
@@ -9298,6 +9319,9 @@ impl App {
                     for dest in &reconnected_remotes {
                         self.welcome
                             .invalidate_machine(&Machine::Remote(dest.clone()));
+                    }
+                    if self.pane.right().is_none() {
+                        changed = true;
                     }
                 }
                 let still_waiting_remotes: HashSet<Destination> = host
@@ -9543,6 +9567,7 @@ impl App {
             }
             Event::WelcomeLoaded {
                 on,
+                token,
                 repositories,
                 scratch,
             } => {
@@ -9550,10 +9575,7 @@ impl App {
                     Machine::Local => true,
                     Machine::Remote(dest) => self.configured_remotes.contains(dest),
                 };
-                if keep {
-                    self.welcome.apply_loaded(&on, repositories, scratch);
-                }
-                true
+                keep && self.welcome.apply_loaded(&on, token, repositories, scratch)
             }
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
@@ -43256,8 +43278,8 @@ diff --git a/src/lib.rs b/src/lib.rs
             vec![Machine::Local, remote_machine.clone()]
         );
 
-        app.welcome.mark_loading(&Machine::Local);
-        app.welcome.mark_loading(&remote_machine);
+        let local_token = app.welcome.mark_loading(&Machine::Local);
+        let remote_token = app.welcome.mark_loading(&remote_machine);
         assert_eq!(
             app.welcome.machines_needing_load(&app.configured_remotes),
             Vec::<Machine>::new()
@@ -43268,6 +43290,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         app.handle_at(
             Event::WelcomeLoaded {
                 on: Machine::Local,
+                token: local_token,
                 repositories: Ok(vec![repo]),
                 scratch: Ok(Vec::new()),
             },
@@ -43276,6 +43299,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         app.handle_at(
             Event::WelcomeLoaded {
                 on: remote_machine.clone(),
+                token: remote_token,
                 repositories: Err("remote unreachable".to_owned()),
                 scratch: Err("remote unreachable".to_owned()),
             },
@@ -43288,7 +43312,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(
             app.welcome.load_state(&remote_machine),
             Some(&crate::welcome::MachineLoad::Failed(
-                "remote unreachable".to_owned()
+                crate::welcome::LoadError::new("remote unreachable")
             ))
         );
         assert_eq!(
@@ -43315,10 +43339,24 @@ diff --git a/src/lib.rs b/src/lib.rs
             vec![remote_machine.clone()]
         );
 
-        app.welcome.mark_loading(&remote_machine);
+        let retry_token = app.welcome.mark_loading(&remote_machine);
         app.handle_at(
             Event::WelcomeLoaded {
                 on: remote_machine.clone(),
+                token: remote_token,
+                repositories: Err("stale timeout".to_owned()),
+                scratch: Err("stale timeout".to_owned()),
+            },
+            now,
+        );
+        assert_eq!(
+            app.welcome.load_state(&remote_machine),
+            Some(&crate::welcome::MachineLoad::Pending(retry_token))
+        );
+        app.handle_at(
+            Event::WelcomeLoaded {
+                on: remote_machine.clone(),
+                token: retry_token,
                 repositories: Ok(Vec::new()),
                 scratch: Ok(Vec::new()),
             },
