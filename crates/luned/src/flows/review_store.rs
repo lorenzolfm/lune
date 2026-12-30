@@ -420,13 +420,6 @@ pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
     Ok(found)
 }
 
-pub fn latest_review_for_pull(
-    state_dir: &Path,
-    pr: &GitHubPullPage,
-) -> Result<Option<SavedReview>, String> {
-    Ok(latest_loaded_review_for_pull(state_dir, pr)?.map(|(saved, _, _)| saved))
-}
-
 pub type LoadedSavedReview = (SavedReview, Box<ReviewReport>, Option<String>);
 
 struct PullReviewCandidate {
@@ -583,13 +576,9 @@ fn read_real_subdirs(
     Ok(subdirs)
 }
 
-pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), String> {
-    commit_triage_staging_for_pull(dir, None, expected_head, ReviewMode::OthersPr)
-}
-
 pub fn commit_triage_staging_for_pull(
     dir: &Path,
-    page: Option<&GitHubPullPage>,
+    page: &GitHubPullPage,
     expected_head: &GitOid,
     mode: ReviewMode,
 ) -> Result<(), String> {
@@ -616,11 +605,7 @@ pub fn commit_triage_staging_for_pull(
     let staged_raw = store::read_bounded(&staged_json_path, REVIEW_JSON_BYTES_MAX)?
         .ok_or_else(|| format!("{REVIEW_INCOMING_JSON_FILE} was not written"))?;
     let mut incoming = ReviewReport::parse_with_mode(&staged_raw, mode)?;
-    if let Some(pr) = page {
-        incoming.validate_for_pull(pr, expected_head)?;
-    } else {
-        incoming.validate_for_head(expected_head)?;
-    }
+    incoming.validate_for_pull(page, expected_head)?;
     if incoming.pending_post().is_some() {
         return Err("triage review.json must not set pending_post".to_owned());
     }
@@ -635,17 +620,12 @@ pub fn commit_triage_staging_for_pull(
                     live_json_path.display()
                 )
             })?;
-            if let Some(pr) = page {
-                parsed.validate_for_pull(pr, expected_head)?;
-            } else {
-                parsed.validate_for_head(expected_head)?;
-            }
+            parsed.validate_for_pull(page, expected_head)?;
             if parsed.pending_post().is_some() {
-                return Err(match page {
-                    Some(pr) => crate::review_post::pending_post_message(pr, expected_head),
-                    None => "existing review.json has a pending review post awaiting verification"
-                        .to_owned(),
-                });
+                return Err(crate::review_post::pending_post_message(
+                    page,
+                    expected_head,
+                ));
             }
             Some(parsed)
         } else {
@@ -657,7 +637,7 @@ pub fn commit_triage_staging_for_pull(
 
     let override_markdown = if let Some(previous) = &previous {
         let preserved = preserve_edited_findings(previous, &mut incoming)?;
-        incoming.validate_for_head(expected_head)?;
+        incoming.validate_for_pull(page, expected_head)?;
         incoming.set_revision(previous.revision());
         incoming.bump_revision()?;
         if preserved {
@@ -670,6 +650,8 @@ pub fn commit_triage_staging_for_pull(
         incoming.bump_revision()?;
         Some(staged_findings.as_str())
     };
+    assert!(incoming.pending_post().is_none());
+    assert!(incoming.revision() > 0);
     let pr_summary = extract_findings_summary(&staged_findings);
     write_review_pair_locked(dir, &incoming, pr_summary.as_deref(), override_markdown)?;
     remove_if_present(&staged_json_path)?;
@@ -808,6 +790,18 @@ mod tests {
         format!(
             r#"{{"head_sha":"{head}","summary":"Adds widget","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":{body:?}{edited_field}}}]}}"#
         )
+    }
+
+    fn latest_review_for_pull(
+        state_dir: &Path,
+        pr: &GitHubPullPage,
+    ) -> Result<Option<SavedReview>, String> {
+        Ok(latest_loaded_review_for_pull(state_dir, pr)?.map(|(saved, _, _)| saved))
+    }
+
+    fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), String> {
+        let page = GitHubPullPage::parse("https://github.com/o/r/pull/1").unwrap();
+        commit_triage_staging_for_pull(dir, &page, expected_head, ReviewMode::OthersPr)
     }
 
     #[test]
@@ -1135,8 +1129,9 @@ mod tests {
             ),
         )
         .unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/1").unwrap();
         assert!(
-            commit_triage_staging_for_pull(dir.path(), None, &head, ReviewMode::OwnPr).is_err(),
+            commit_triage_staging_for_pull(dir.path(), &pr, &head, ReviewMode::OwnPr).is_err(),
             "triage cannot fabricate a different issue_url"
         );
     }

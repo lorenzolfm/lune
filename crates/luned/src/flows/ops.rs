@@ -2076,7 +2076,7 @@ pub fn check_review_triage(
     check_review_worktree_unmodified(dir, review.head_sha())?;
     review_store::commit_triage_staging_for_pull(
         review_dir,
-        Some(review.pr()),
+        review.pr(),
         review.head_sha(),
         review.mode(),
     )

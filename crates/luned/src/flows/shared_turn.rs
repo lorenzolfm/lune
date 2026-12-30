@@ -664,11 +664,6 @@ impl SharedTurns {
     }
 
     #[must_use]
-    pub fn timing(&self) -> Timing {
-        self.timing
-    }
-
-    #[must_use]
     pub fn next_due(&self, now: Instant) -> Option<Duration> {
         self.entries
             .values()
@@ -683,8 +678,9 @@ impl SharedTurns {
             .min()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn has_in_flight(&self) -> bool {
+    fn has_in_flight(&self) -> bool {
         self.entries.values().any(|entry| entry.in_flight)
     }
 
