@@ -13734,6 +13734,10 @@ impl App {
         }
         match &mut self.over {
             Some(Over::Ask(ask)) => {
+                if let Some(by) = wheel {
+                    ask.scroll(by);
+                    return;
+                }
                 match ask.mouse(mouse) {
                     ask::Mouse::Copied(excerpt) => self.copy_excerpt(excerpt),
                     ask::Mouse::ReadAloud => {
@@ -44528,5 +44532,71 @@ diff --git a/src/lib.rs b/src/lib.rs
             now,
         );
         assert!(holder.aloud.as_ref().unwrap().paused());
+    }
+
+    #[test]
+    fn wheel_events_scroll_floating_ask_overlay() {
+        let (mut app, _inbox, _state) = test_app(100, 16);
+        let now = Moment::now();
+        let mut ask = Ask::new(
+            ask::AskId::of(1),
+            &app.context(),
+            std::path::Path::new("/w"),
+        );
+        let turn = ask.in_a_turn(agents::Harness::ClaudeCode, None);
+        let long_reply = (1..=20)
+            .map(|n| format!("overlay line {n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            ask.heard(turn, ask::Heard::Step(luned::asks::Step::Said(long_reply))),
+            None
+        );
+        assert_eq!(ask.heard(turn, ask::Heard::Ended(Ok(()))), None);
+        app.give(app.pane.side(), Some(Over::Ask(ask)), now.system);
+
+        let render = |app: &mut App| painted_text(&painted_buffer(app, 100, 16, now));
+
+        let bottom = render(&mut app);
+        assert!(bottom.iter().any(|row| row.contains("overlay line 20")));
+        assert!(bottom.iter().any(|row| row.contains(" above")));
+        assert!(!bottom.iter().any(|row| row.contains(" below")));
+
+        for _ in 0..3 {
+            app.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                },
+                now,
+            );
+        }
+        let scrolled_up = render(&mut app);
+        assert!(
+            scrolled_up
+                .iter()
+                .any(|row| row.contains("↓ 3 lines below")),
+            "Over::Ask routes ScrollUp wheel events to Ask::scroll: {scrolled_up:#?}"
+        );
+
+        for _ in 0..3 {
+            app.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                },
+                now,
+            );
+        }
+        let back_down = render(&mut app);
+        assert!(
+            !back_down.iter().any(|row| row.contains(" below")),
+            "Over::Ask routes ScrollDown wheel events back to bottom: {back_down:#?}"
+        );
+        assert!(back_down.iter().any(|row| row.contains("overlay line 20")));
     }
 }

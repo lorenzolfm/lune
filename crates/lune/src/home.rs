@@ -2642,4 +2642,161 @@ mod tests {
                 .contains("Read aloud")
         );
     }
+
+    #[test]
+    fn docked_ask_scrolls_with_page_keys_shift_arrows_and_wheel_while_bare_arrows_move_home_list() {
+        use crossterm::event::MouseEventKind;
+
+        let mut home = home();
+        let now = Instant::now();
+        home.listed(Ok(listed()), now);
+        let asked = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask");
+        let turn = asked.in_a_turn(Harness::ClaudeCode, None);
+        let long_reply = (1..=16)
+            .map(|n| format!("home reply {n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            asked.heard(turn, ask::Heard::Step(luned::asks::Step::Said(long_reply))),
+            None
+        );
+        assert_eq!(asked.heard(turn, ask::Heard::Ended(Ok(()))), None);
+
+        let area = Rect::new(0, 0, 80, 18);
+        let render = |home: &mut Home| {
+            let mut buffer = Buffer::empty(area);
+            home.draw(
+                &mut buffer,
+                area,
+                Focus::Insert,
+                SystemTime::UNIX_EPOCH,
+                false,
+            );
+            (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let before = render(&mut home);
+        assert!(
+            before
+                .iter()
+                .any(|row| row.contains("<Pg↑↓>") && row.contains("Scroll")),
+            "docked Ask footer shows scroll hint: {before:#?}"
+        );
+        assert!(before.iter().any(|row| row.contains("home reply 16")));
+        assert!(before.iter().any(|row| row.contains(" above")));
+
+        let initial_cursor = home.list.cursor_line();
+        let mut asks = Some(ask::AskId::of(1));
+        let mut turns = None;
+        let bare_down = PressedKey::press(KeyCode::Down, KeyModifiers::NONE);
+        assert!(matches!(
+            home.key(&bare_down, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Changed
+        ));
+        let moved_cursor = home.list.cursor_line();
+        assert_ne!(
+            moved_cursor, initial_cursor,
+            "bare Down moves Home list selection"
+        );
+        let after_bare_down = render(&mut home);
+        assert!(
+            after_bare_down
+                .iter()
+                .any(|row| row.contains("home reply 16")),
+            "bare Down moves Home list without scrolling Ask"
+        );
+
+        let page_up = PressedKey::press(KeyCode::PageUp, KeyModifiers::NONE);
+        assert!(matches!(
+            home.key(&page_up, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Changed
+        ));
+        assert_eq!(
+            home.list.cursor_line(),
+            moved_cursor,
+            "PageUp scrolls Ask without moving Home list"
+        );
+        let after_page_up = render(&mut home);
+        assert!(
+            after_page_up.iter().any(|row| row.contains(" below")),
+            "PageUp scrolls docked Ask upward: {after_page_up:#?}"
+        );
+
+        let shift_up = PressedKey::press(KeyCode::Up, KeyModifiers::SHIFT);
+        assert!(matches!(
+            home.key(&shift_up, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Changed
+        ));
+        assert_eq!(home.list.cursor_line(), moved_cursor);
+
+        let page_down = PressedKey::press(KeyCode::PageDown, KeyModifiers::NONE);
+        let shift_down = PressedKey::press(KeyCode::Down, KeyModifiers::SHIFT);
+        assert!(matches!(
+            home.key(&shift_down, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Changed
+        ));
+        assert!(matches!(
+            home.key(&page_down, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Changed
+        ));
+        let back_at_bottom = render(&mut home);
+        assert!(
+            !back_at_bottom.iter().any(|row| row.contains(" below")),
+            "PageDown returns docked Ask to bottom: {back_at_bottom:#?}"
+        );
+
+        assert_eq!(
+            home.mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: area.x + 2,
+                row: area.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            ask::Mouse::Ignored,
+            "wheel over Home list above docked Ask is ignored by Ask"
+        );
+        assert_eq!(
+            home.mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: area.x + 2,
+                row: area.bottom() - 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            ask::Mouse::Active,
+            "wheel over docked Ask scrolls Ask"
+        );
+        let after_wheel = render(&mut home);
+        assert!(
+            after_wheel.iter().any(|row| row.contains(" below")),
+            "wheel scroll updates docked Ask overflow cue: {after_wheel:#?}"
+        );
+
+        let mut normal_buf = Buffer::empty(area);
+        home.draw(
+            &mut normal_buf,
+            area,
+            Focus::Normal(SingleKeyShortcuts::Enabled),
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        let normal_rows: Vec<String> = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| normal_buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            !normal_rows.iter().any(|row| row.contains("<Pg↑↓>")),
+            "normal mode does not advertise PageUp/PageDown scroll hint when scroll keys are inactive: {normal_rows:#?}"
+        );
+    }
 }
