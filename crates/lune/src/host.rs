@@ -4217,6 +4217,7 @@ pub struct App {
     motion: Motion,
     dictation_mode: luned::accessibility::DictationMode,
     speech_timing: luned::accessibility::SpeechTiming,
+    dictation: luned::dictation::DictationConfig,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -4337,6 +4338,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             colours: answers.colours,
             theme: luned::theme::load(),
             accessibility: luned::accessibility::load(),
+            dictation: luned::dictation::load(),
             keys: luned::keys::load(),
             notifications,
             releases: answers.kitty,
@@ -4596,6 +4598,7 @@ struct Arriving {
     colours: Colours,
     theme: luned::theme::Setting,
     accessibility: luned::accessibility::Setting,
+    dictation: luned::dictation::Setting,
     keys: luned::keys::Setting,
     notifications: luned::notifications::LoadedNotificationsConfig,
     releases: bool,
@@ -7749,6 +7752,7 @@ impl App {
             motion: Motion::Full,
             dictation_mode: luned::accessibility::DictationMode::Auto,
             speech_timing: luned::accessibility::SpeechTiming::DEFAULT,
+            dictation: luned::dictation::DictationConfig::default(),
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -7815,6 +7819,7 @@ impl App {
             colours,
             theme,
             accessibility,
+            dictation,
             keys,
             notifications,
             releases,
@@ -7874,6 +7879,7 @@ impl App {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
         app.apply_accessibility(&accessibility);
+        app.apply_dictation(&dictation);
         app.sidebar.set_single_key_shortcuts(keys.mode());
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
@@ -13701,6 +13707,21 @@ impl App {
         }
     }
 
+    fn apply_dictation(&mut self, setting: &luned::dictation::Setting) {
+        assert!(
+            self.speech.is_none(),
+            "dictation config is applied before speech starts"
+        );
+        assert!(
+            self.fetching.is_none(),
+            "dictation config is applied before any speech model fetch starts"
+        );
+        self.dictation = setting.config();
+        if let Some(why) = setting.warning() {
+            self.sidebar.notify(Level::Warn, why.to_owned());
+        }
+    }
+
     fn yank(&mut self, text: Option<String>) {
         match text.and_then(Excerpt::of) {
             Some(excerpt) => self.copy_excerpt(excerpt),
@@ -17526,17 +17547,19 @@ impl App {
             "no waiting floating menu remains open once dictation starts"
         );
         let number = self.next_dictation();
+        let model = self.dictation.model();
         let dictation = match voiced::VOICE {
             Err(voiced::NoVoice) => Dictation::wrong(number, voiced::NoVoice::TEXT),
-            Ok(voiced) if speech::fetched() => {
+            Ok(voiced) if speech::fetched(model) => {
                 let skills = self.nameable(number, &under);
                 if let Skills::Failed(why) = &skills {
                     self.sidebar.notify(Level::Error, why.clone());
                 }
                 let echo = &self.echo;
+                let config = self.dictation;
                 let speech = self
                     .speech
-                    .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+                    .get_or_insert_with(|| Speech::start(voiced, config, echo.clone()));
                 let listening = speech.listen(
                     number,
                     voiced::Ends::Asked,
@@ -17548,9 +17571,9 @@ impl App {
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
                     fetch.wanted_for = FetchFor::Dictation;
-                    Dictation::fetching(number, fetch.got)
+                    Dictation::fetching(number, fetch.got, model)
                 } else {
-                    Dictation::confirm(voiced, number)
+                    Dictation::confirm(voiced, number, model)
                 }
             }
         };
@@ -17570,7 +17593,8 @@ impl App {
             self.fetching.is_none(),
             "a box asks to download only while no fetch goes on"
         );
-        let next = match speech::fetch(voiced, number, &self.events) {
+        let model = self.dictation.model();
+        let next = match speech::fetch(model, voiced, number, &self.events) {
             Ok(asking) => {
                 self.fetching = Some(Fetch {
                     number,
@@ -17578,7 +17602,7 @@ impl App {
                     got: 0,
                     wanted_for,
                 });
-                Dictation::fetching(number, 0)
+                Dictation::fetching(number, 0, model)
             }
             Err(busy) => {
                 if wanted_for == FetchFor::HandsFree {
@@ -18329,12 +18353,13 @@ impl App {
         let Reader::This(voiced) = self.desktop.reader() else {
             return None;
         };
-        if !speech::fetched() {
+        let model = self.dictation.model();
+        if !speech::fetched(model) {
             if self.fetching.is_none() {
                 if self.over.is_none() {
                     let number = self.next_dictation();
                     let over = Some(Over::Dictation(
-                        Dictation::confirm(voiced, number),
+                        Dictation::confirm(voiced, number, model),
                         Where::HandsFree,
                     ));
                     self.give(self.pane.side(), over, now);
@@ -18351,9 +18376,10 @@ impl App {
         }
         let number = self.next_dictation();
         let echo = &self.echo;
+        let config = self.dictation;
         let speech = self
             .speech
-            .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+            .get_or_insert_with(|| Speech::start(voiced, config, echo.clone()));
         let ends = if mic == Mic::Over {
             voiced::Ends::Over
         } else {
@@ -20722,6 +20748,7 @@ mod tests {
             accessibility: luned::accessibility::Setting::Read(
                 luned::accessibility::AccessibilityConfig::default(),
             ),
+            dictation: luned::dictation::Setting::Read(luned::dictation::DictationConfig::default()),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
@@ -24936,7 +24963,11 @@ mod tests {
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::Session(None),
             )),
             now.system,
@@ -33060,7 +33091,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::Session(None),
             )),
             now.system,
@@ -33072,7 +33107,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::Session(None),
             )),
             now.system,
@@ -33104,7 +33143,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::HandsFree,
             )),
             now.system,
@@ -33159,7 +33202,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
             app.give(
                 SplitSide::Session(ViewMode::Insert),
-                Some(Over::Dictation(Dictation::fetching(PARKED, 0), under)),
+                Some(Over::Dictation(
+                    Dictation::fetching(PARKED, 0, luned::dictation::DictationModel::Parakeet),
+                    under,
+                )),
                 now.system,
             );
             app.handle_at(fetch_ended(Ok(())), now);
@@ -33178,7 +33224,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(PARKED, 0),
+                Dictation::fetching(PARKED, 0, luned::dictation::DictationModel::Parakeet),
                 Where::Session(None),
             )),
             now.system,
@@ -33203,7 +33249,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::confirm(voiced::VOICE.expect("the voice is built"), NonZeroU64::MIN),
+                Dictation::confirm(
+                    voiced::VOICE.expect("the voice is built"),
+                    NonZeroU64::MIN,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::HandsFree,
             )),
             now.system,
@@ -33217,7 +33267,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     #[cfg(feature = "voice")]
     #[test]
     fn dictate_opens_confirm_without_starting_fetch_when_model_is_absent() {
-        if speech::fetched() {
+        if speech::fetched(luned::dictation::DictationModel::Parakeet) {
             return;
         }
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -33248,7 +33298,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     #[cfg(feature = "voice")]
     #[test]
     fn open_ear_prompts_for_confirmation_or_notifies_when_overlay_blocks() {
-        if speech::fetched() {
+        if speech::fetched(luned::dictation::DictationModel::Parakeet) {
             return;
         }
         let (mut app, _inbox, state) = test_app(120, 30);
@@ -33306,7 +33356,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
             return;
         };
         let (events, heard) = events();
-        let _asking = speech::fetch(voiced, PARKED, &events).unwrap();
+        let _asking = speech::fetch(
+            luned::dictation::DictationModel::Parakeet,
+            voiced,
+            PARKED,
+            &events,
+        )
+        .unwrap();
         let Event::Fetched { number, fetched } = heard.wait("speech fetch pre-check") else {
             panic!("expected Fetched event");
         };
@@ -40492,6 +40548,36 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn dictation_setting_applies_model_and_warns_on_invalid_config() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        assert_eq!(app.dictation, luned::dictation::DictationConfig::Parakeet);
+
+        let valid = luned::dictation::parse_config_toml(
+            "[dictation]\nmodel = \"tinyasr\"\nlanguage = \"pt\"\n",
+        );
+        app.apply_dictation(&valid);
+        assert_eq!(
+            app.dictation,
+            luned::dictation::DictationConfig::TinyAsr {
+                language: luned::dictation::DictationLanguage::Pt,
+            }
+        );
+        assert!(app.sidebar.notices().newest().is_none());
+
+        let invalid = luned::dictation::parse_config_toml(
+            "[dictation]\nmodel = \"parakeet\"\nlanguage = \"pt\"\n",
+        );
+        app.apply_dictation(&invalid);
+        assert_eq!(app.dictation, luned::dictation::DictationConfig::Parakeet);
+        let notice = app
+            .sidebar
+            .notices()
+            .newest()
+            .expect("invalid config warns");
+        assert!(notice.contains("parakeet"), "{notice}");
+    }
+
+    #[test]
     fn runtime_toggles_control_reduced_motion_and_toast_pausing() {
         let (mut terminal, written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
@@ -42396,6 +42482,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             accessibility: luned::accessibility::Setting::Read(
                 luned::accessibility::AccessibilityConfig::default(),
             ),
+            dictation: luned::dictation::Setting::Read(luned::dictation::DictationConfig::default()),
             keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
             notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
@@ -42456,6 +42543,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             accessibility: luned::accessibility::Setting::Read(
                 luned::accessibility::AccessibilityConfig::default(),
             ),
+            dictation: luned::dictation::Setting::Read(luned::dictation::DictationConfig::default()),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,

@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use luned::dictation::DictationModel;
 use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -113,20 +114,29 @@ pub struct Dictation {
 
 #[derive(Debug)]
 enum Stage {
-    Confirm(Voiced),
-    Fetching(u64),
+    Confirm {
+        voiced: Voiced,
+        model: DictationModel,
+    },
+    Fetching {
+        got: u64,
+        model: DictationModel,
+    },
     Fetched,
     Hearing(Hearing),
-    Naming { said: String, ending: Ending },
+    Naming {
+        said: String,
+        ending: Ending,
+    },
     Wrong(String),
 }
 
 impl Stage {
     const fn dismiss(&self) -> Option<menu::OverlayDismiss> {
         match self {
-            Self::Fetching(_) => Some(menu::OverlayDismiss::ExceptEsc),
+            Self::Fetching { .. } => Some(menu::OverlayDismiss::ExceptEsc),
             Self::Fetched | Self::Wrong(_) => Some(menu::OverlayDismiss::OtherKeys),
-            Self::Confirm(_) | Self::Hearing(_) | Self::Naming { .. } => None,
+            Self::Confirm { .. } | Self::Hearing(_) | Self::Naming { .. } => None,
         }
     }
 }
@@ -208,17 +218,17 @@ impl Dictation {
         }
     }
 
-    pub fn confirm(voiced: Voiced, number: NonZeroU64) -> Self {
+    pub fn confirm(voiced: Voiced, number: NonZeroU64, model: DictationModel) -> Self {
         Dictation {
             number,
-            stage: Stage::Confirm(voiced),
+            stage: Stage::Confirm { voiced, model },
         }
     }
 
-    pub fn fetching(number: NonZeroU64, got: u64) -> Self {
+    pub fn fetching(number: NonZeroU64, got: u64, model: DictationModel) -> Self {
         Dictation {
             number,
-            stage: Stage::Fetching(got),
+            stage: Stage::Fetching { got, model },
         }
     }
 
@@ -252,7 +262,7 @@ impl Dictation {
                     Keyed::Nothing
                 };
             }
-            Stage::Confirm(voiced) => {
+            Stage::Confirm { voiced, .. } => {
                 return if !pressed {
                     Keyed::Nothing
                 } else if chord == (KeyCode::Enter, KeyModifiers::NONE) {
@@ -263,7 +273,7 @@ impl Dictation {
                     Keyed::Nothing
                 };
             }
-            Stage::Fetching(_) => {
+            Stage::Fetching { .. } => {
                 let dismiss = dismiss.expect("fetching stage defines overlay dismiss policy");
                 return if !pressed {
                     Keyed::Nothing
@@ -370,15 +380,17 @@ impl Dictation {
                 None
             }
             Stage::Naming { said, ending } => Some(Dictated::of(said.clone(), &skills, ending)),
-            Stage::Confirm(_) | Stage::Fetching(_) | Stage::Fetched | Stage::Wrong(_) => None,
+            Stage::Confirm { .. } | Stage::Fetching { .. } | Stage::Fetched | Stage::Wrong(_) => {
+                None
+            }
         }
     }
 
     pub fn fetched(&mut self, fetched: &Fetched) {
         match (&mut self.stage, fetched) {
-            (Stage::Fetching(got), Fetched::Got(now)) => *got = *now,
-            (Stage::Fetching(_), Fetched::Ended(Ok(()))) => self.stage = Stage::Fetched,
-            (Stage::Fetching(_), Fetched::Ended(Err(why))) => {
+            (Stage::Fetching { got, .. }, Fetched::Got(now)) => *got = *now,
+            (Stage::Fetching { .. }, Fetched::Ended(Ok(()))) => self.stage = Stage::Fetched,
+            (Stage::Fetching { .. }, Fetched::Ended(Err(why))) => {
                 self.stage = Stage::Wrong(format!("The speech model did not come: {why}"));
             }
             _ => {}
@@ -413,10 +425,11 @@ impl Dictation {
         };
         let dismiss = self.stage.dismiss();
         let ((mut lines, keys, right), spinner) = match &self.stage {
-            Stage::Confirm(_) => (confirm(inner), None),
-            Stage::Fetching(got) => (
+            Stage::Confirm { model, .. } => (confirm(inner, *model), None),
+            Stage::Fetching { got, model } => (
                 fetching(
                     *got,
+                    *model,
                     inner,
                     shortcuts,
                     dismiss.expect("fetching stage defines overlay dismiss policy"),
@@ -584,10 +597,10 @@ fn written(said: &str, skills: &Skills) -> Written {
 
 type Shown = (Vec<Line<'static>>, Vec<(Hint, &'static str)>, String);
 
-fn confirm(inner: usize) -> Shown {
+fn confirm(inner: usize, model: DictationModel) -> Shown {
     let said = format!(
         "Dictation needs lune's speech model ({} MB), downloaded once from Hugging Face.",
-        speech::BYTES / 1_000_000
+        speech::bytes(model) / 1_000_000
     );
     let lines = menu::wrap(&said, inner, Style::new());
     (
@@ -599,20 +612,22 @@ fn confirm(inner: usize) -> Shown {
 
 fn fetching(
     got: u64,
+    model: DictationModel,
     inner: usize,
     shortcuts: SingleKeyShortcuts,
     dismiss: menu::OverlayDismiss,
 ) -> Shown {
+    let total = speech::bytes(model);
     let said = format!(
         "lune fetches its speech model, once: {} of {} MB, from Hugging Face. It goes on \
          with this box closed. Dictate once it is in.",
         got / 1_000_000,
-        speech::BYTES / 1_000_000
+        total / 1_000_000
     );
     let mut lines = menu::wrap(&said, inner, Style::new());
     lines.push(Line::default());
-    lines.push(progress(got, speech::BYTES, inner));
-    let percent = got.saturating_mul(100) / speech::BYTES.max(1);
+    lines.push(progress(got, total, inner));
+    let percent = got.min(total).saturating_mul(100) / total.max(1);
     (
         lines,
         vec![(Hint::Esc, "Cancel"), (dismiss.hint(shortcuts), "Close")],
@@ -966,7 +981,7 @@ mod tests {
     #[test]
     fn the_key_on_a_box_that_says_something_dictates() {
         let at = Instant::now();
-        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
+        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0, DictationModel::Parakeet);
         dictation.fetched(&Fetched::Ended(Ok(())));
         assert_eq!(
             dictation.key(
@@ -1203,8 +1218,8 @@ mod tests {
 
     #[test]
     fn the_box_says_how_the_fetch_goes() {
-        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
-        dictation.fetched(&Fetched::Got(speech::BYTES / 4));
+        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0, DictationModel::Parakeet);
+        dictation.fetched(&Fetched::Got(speech::bytes(DictationModel::Parakeet) / 4));
         assert_eq!(
             shown(&dictation, 60, 12, Instant::now()),
             [
@@ -1222,6 +1237,12 @@ mod tests {
                 Z,
             ]
         );
+
+        let mut tinyasr = Dictation::fetching(NonZeroU64::MIN, 0, DictationModel::TinyAsr);
+        tinyasr.fetched(&Fetched::Got(speech::bytes(DictationModel::TinyAsr) / 2));
+        let drawn = shown(&tinyasr, 60, 12, Instant::now()).join("\n");
+        assert!(drawn.contains("17 of 34 MB"), "{drawn}");
+        assert!(drawn.contains("50%"), "{drawn}");
     }
 
     #[cfg(feature = "voice")]
@@ -1229,7 +1250,7 @@ mod tests {
     fn confirm_shows_size_and_source_and_handles_enter_and_esc() {
         let at = Instant::now();
         let voiced = crate::voiced::VOICE.expect("the voice is built");
-        let mut dictation = Dictation::confirm(voiced, NonZeroU64::MIN);
+        let mut dictation = Dictation::confirm(voiced, NonZeroU64::MIN, DictationModel::Parakeet);
         assert!(!dictation.turning());
         assert!(!dictation.hearing_now());
         let drawn = shown(&dictation, 60, 10, at).join("\n");
@@ -1237,6 +1258,11 @@ mod tests {
         assert!(drawn.contains("Hugging Face"), "{drawn}");
         assert!(drawn.contains("<ENTER> - Download"), "{drawn}");
         assert!(drawn.contains("<ESC> - Cancel"), "{drawn}");
+
+        let tinyasr = Dictation::confirm(voiced, NonZeroU64::MIN, DictationModel::TinyAsr);
+        let tinyasr_drawn = shown(&tinyasr, 60, 10, at).join("\n");
+        assert!(tinyasr_drawn.contains("34 MB"), "{tinyasr_drawn}");
+        assert!(tinyasr_drawn.contains("Hugging Face"), "{tinyasr_drawn}");
 
         assert_eq!(
             dictation.key(
@@ -1283,7 +1309,7 @@ mod tests {
     #[test]
     fn esc_and_ctrl_c_cancel_fetch_while_other_keys_close_without_cancelling() {
         let at = Instant::now();
-        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
+        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0, DictationModel::Parakeet);
         assert_eq!(
             dictation.key(
                 &pressed(KeyCode::Esc, KeyModifiers::NONE),
@@ -1357,7 +1383,7 @@ mod tests {
         let ctrl_c = pressed(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
         for mode in [SingleKeyShortcuts::Alt, SingleKeyShortcuts::Disabled] {
-            let mut fetching = Dictation::fetching(NonZeroU64::MIN, 0);
+            let mut fetching = Dictation::fetching(NonZeroU64::MIN, 0, DictationModel::Parakeet);
             assert_eq!(fetching.key(&bare_x, at, mode), Keyed::Nothing);
             assert_eq!(fetching.key(&bare_q, at, mode), Keyed::Nothing);
             assert_eq!(
@@ -1383,7 +1409,7 @@ mod tests {
                 "{fetching_drawn}"
             );
 
-            let mut fetched = Dictation::fetching(NonZeroU64::MIN, 0);
+            let mut fetched = Dictation::fetching(NonZeroU64::MIN, 0, DictationModel::Parakeet);
             fetched.fetched(&Fetched::Ended(Ok(())));
             assert_eq!(fetched.key(&bare_x, at, mode), Keyed::Nothing);
             assert_eq!(fetched.key(&bare_q, at, mode), Keyed::Nothing);

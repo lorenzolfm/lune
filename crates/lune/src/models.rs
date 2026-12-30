@@ -51,7 +51,11 @@ impl Pin {
         self.kept_in(env::var_os("XDG_DATA_HOME"), env::var_os("HOME"))
     }
 
-    fn kept_in(&self, data: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, String> {
+    pub(crate) fn kept_in(
+        &self,
+        data: Option<OsString>,
+        home: Option<OsString>,
+    ) -> Result<PathBuf, String> {
         let set =
             |value: Option<OsString>| value.map(PathBuf::from).filter(|path| path.is_absolute());
         let data = set(data)
@@ -64,7 +68,7 @@ impl Pin {
             .join(self.file))
     }
 
-    fn whole(&self, path: &Path) -> bool {
+    pub(crate) fn whole(&self, path: &Path) -> bool {
         fs::metadata(path).is_ok_and(|kept| kept.is_file() && kept.len() == self.bytes)
     }
 }

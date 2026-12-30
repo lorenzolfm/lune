@@ -155,6 +155,13 @@ let
     ]
   ) overridden;
   missing = builtins.filter (name: !builtins.elem name locked) overridden;
+  missingTinyasr =
+    if (dev.tinyasr or null) == 3 then
+      [ ]
+    else
+      [
+        "Cargo.toml: [profile.dev.package.tinyasr] must set opt-level = 3 so TinyASR runs fast in dev builds too"
+      ];
   cratesEntries = builtins.readDir (root + "/crates");
   crateDirs = builtins.filter (name: cratesEntries.${name} == "directory") (
     builtins.attrNames cratesEntries
@@ -431,4 +438,5 @@ in
   name:
   "Cargo.toml: ${name} gets a profile override, but no package in Cargo.lock has that name, so the override changes nothing"
 ) missing
+++ missingTinyasr
 ++ nextestFailures

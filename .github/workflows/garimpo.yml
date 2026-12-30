@@ -37,6 +37,7 @@ on:
       - crates/diff/**
       - crates/phone/**
       - crates/voice/**
+      - vendor/tinyasr/**
       - crates/mux/**
       - crates/domain/**
       - crates/protocol/**

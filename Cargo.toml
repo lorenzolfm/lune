@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["vendor/tinyasr"]
 resolver = "2"
 
 [workspace.package]
@@ -25,6 +26,8 @@ debug = false
 
 [profile.dev.package.ptts]
 opt-level = 3
+[profile.dev.package.tinyasr]
+opt-level = 3
 [profile.dev.package.xn]
 opt-level = 3
 [profile.dev.package.xn-gemm]
@@ -37,6 +40,8 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.ptts]
+opt-level = 3
+[profile.release.package.tinyasr]
 opt-level = 3
 [profile.release.package.xn]
 opt-level = 3
