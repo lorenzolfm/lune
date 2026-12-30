@@ -29,18 +29,33 @@ struct TouchTargetAccessibilityTests {
                 role: .destructive,
                 expandedAlignment: .leading
             ) {}
+            .frame(width: 240)
         )
         #expect(nodes.count == 1)
         let button = try #require(nodes.first { $0.accessibilityLabel == "Escape" })
+        expectMinimumButtonHitTarget(button)
+        #expect(button.accessibilityFrame.width >= 200)
+    }
+
+    @Test func prominentTouchTargetButtonMeetsMinimumHitTarget() async throws {
+        let nodes = try await mountedAccessibilityNodes(
+            TouchTargetButton("Open Settings") {}
+                .prominentAction()
+        )
+        #expect(nodes.count == 1)
+        let button = try #require(nodes.first { $0.accessibilityLabel == "Open Settings" })
         expectMinimumButtonHitTarget(button)
     }
 
     @Test func customLabelTouchTargetButtonMeetsMinimumHitTarget() async throws {
         let nodes = try await mountedAccessibilityNodes(
-            TouchTargetButton(action: {}) {
-                Text("Retry")
-                    .font(.caption2)
-            }
+            TouchTargetButton(
+                action: {},
+                label: {
+                    Text("Retry")
+                        .font(.caption2)
+                }
+            )
             .buttonStyle(.borderless)
         )
         #expect(nodes.count == 1)
@@ -69,6 +84,16 @@ struct TouchTargetAccessibilityTests {
         )
         let refresh = try #require(nodes.first { $0.accessibilityLabel == "Refresh" })
         expectMinimumButtonHitTarget(refresh)
+    }
+
+    @Test func workUnavailableNoticeRefreshingButtonMeetsMinimumHitTarget() async throws {
+        let nodes = try await mountedAccessibilityNodes(
+            WorkUnavailableNotice(
+                machine: "studio", state: .removed, isRefreshing: true, refresh: {}
+            )
+        )
+        let refreshing = try #require(nodes.first { $0.accessibilityLabel == "Refreshing…" })
+        expectMinimumButtonHitTarget(refreshing)
     }
 
     private func expectMinimumButtonHitTarget(_ node: NSObject) {
@@ -108,6 +133,11 @@ struct TouchTargetAccessibilityTests {
 
         let nodes = accessibilityNodes(in: window)
         try #require(!nodes.isEmpty)
+        try #require(
+            nodes.allSatisfy({
+                $0.accessibilityFrame.width > 0 && $0.accessibilityFrame.height > 0
+            })
+        )
         return nodes
     }
 

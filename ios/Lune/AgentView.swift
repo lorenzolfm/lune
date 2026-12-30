@@ -190,10 +190,7 @@ struct AgentView: View {
             }
             Section("Actions") {
                 TouchTargetButton(
-                    "Escape",
-                    systemImage: "escape",
-                    role: .destructive,
-                    expandedAlignment: .leading
+                    "Escape", systemImage: "escape", role: .destructive, expandedAlignment: .leading
                 ) {
                     let state = currentState()
                     guard let agent = state.agent, state.availability.canInteract else { return }

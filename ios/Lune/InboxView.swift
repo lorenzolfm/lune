@@ -280,8 +280,7 @@ private struct InboxList: View {
                         }
                     } actions: {
                         if only != nil {
-                            Button("Show every machine", action: clearFilter)
-                                .touchTarget()
+                            TouchTargetButton("Show every machine", action: clearFilter)
                         }
                     }
                 }
