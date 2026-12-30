@@ -8822,88 +8822,249 @@ fn title(keys: &Keys) -> String {
         .map_or_else(|| TITLE.to_owned(), |(_, name, _, _)| name.to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarHint {
+    Work,
+    Section,
+    Inbox,
+    InboxActivity,
+}
+
+impl SidebarHint {
+    #[must_use]
+    pub const fn of(showing: Showing, inbox_mode: crate::inbox::InboxMode) -> Self {
+        match showing {
+            Showing::Work => SidebarHint::Work,
+            Showing::Flows | Showing::Reviews | Showing::Orchestrators => SidebarHint::Section,
+            Showing::Inbox => match inbox_mode {
+                crate::inbox::InboxMode::Inbox => SidebarHint::Inbox,
+                crate::inbox::InboxMode::Activity(_) => SidebarHint::InboxActivity,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HintItem {
+    key: KeyCode,
+    key_text: &'static str,
+    full: &'static str,
+    short: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum HintLabels {
+    Full,
+    Short,
+    Focus,
+    FocusShort,
+    None,
+}
+
+impl HintLabels {
+    const fn label(self, item: HintItem, at: usize, count: usize) -> Option<&'static str> {
+        match self {
+            HintLabels::Full => Some(item.full),
+            HintLabels::Short => Some(item.short),
+            HintLabels::Focus => {
+                if at > 0 && at + 1 < count {
+                    Some(item.full)
+                } else {
+                    None
+                }
+            }
+            HintLabels::FocusShort => {
+                if at > 0 && at + 1 < count {
+                    Some(item.short)
+                } else {
+                    None
+                }
+            }
+            HintLabels::None => None,
+        }
+    }
+}
+
 pub fn sidebar_hint(
     width: usize,
-    showing: Showing,
+    target: SidebarHint,
     mode: SingleKeyShortcuts,
 ) -> (Line<'static>, Spots<KeyEvent>) {
-    let (search, help) = match mode {
-        SingleKeyShortcuts::Enabled => (("/", " search", " find"), ("?", " keys", " keys")),
-        SingleKeyShortcuts::Alt => (("Alt /", " search", " find"), ("Alt ?", " keys", " keys")),
-        SingleKeyShortcuts::Disabled => (("Find", "", ""), ("Keys", "", "")),
-    };
-    let navigate = match showing {
-        Showing::Work => (
-            KeyCode::Char(Command::Search.key()),
-            search.0,
-            search.1,
-            search.2,
+    let (search, help, activity, inbox, filter) = match mode {
+        SingleKeyShortcuts::Enabled => (
+            ("/", " search", " find"),
+            ("?", " keys", " keys"),
+            ("t", " activity", " act"),
+            ("t", " inbox", " inbox"),
+            ("c", " filter", " filter"),
         ),
-        Showing::Flows | Showing::Reviews | Showing::Orchestrators | Showing::Inbox => {
-            (KeyCode::Tab, "Tab", " next", " next")
-        }
+        SingleKeyShortcuts::Alt => (
+            ("Alt /", " search", " find"),
+            ("Alt ?", " keys", " keys"),
+            ("Alt t", " activity", " act"),
+            ("Alt t", " inbox", " inbox"),
+            ("Alt c", " filter", " filter"),
+        ),
+        SingleKeyShortcuts::Disabled => (
+            ("Find", "", ""),
+            ("Keys", "", ""),
+            ("Activity", "", ""),
+            ("Inbox", "", ""),
+            ("Filter", "", ""),
+        ),
     };
-    let items = [
-        (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
-        navigate,
-        (KeyCode::Char(ALL_KEYS), help.0, help.1, help.2),
-    ];
     const {
         assert!(SIDEBAR_MENU == ' ');
         assert!(Command::Search.key() == '/');
         assert!(ALL_KEYS == '?');
+        assert!(crate::inbox::TOGGLE_ACTIVITY == 't');
+        assert!(crate::inbox::CYCLE_FILTER == 'c');
+        let mut i = 0;
+        while i < ALT_REMAPS.len() {
+            let plain = ALT_REMAPS[i].0;
+            assert!(plain != Command::Search.key());
+            assert!(plain != ALL_KEYS);
+            assert!(plain != crate::inbox::TOGGLE_ACTIVITY);
+            assert!(plain != crate::inbox::CYCLE_FILTER);
+            i += 1;
+        }
     }
+    let space = HintItem {
+        key: KeyCode::Char(SIDEBAR_MENU),
+        key_text: "Space",
+        full: " commands",
+        short: " cmd",
+    };
+    let help_item = HintItem {
+        key: KeyCode::Char(ALL_KEYS),
+        key_text: help.0,
+        full: help.1,
+        short: help.2,
+    };
+    let (items_buf, count) = match target {
+        SidebarHint::Work => (
+            [
+                space,
+                HintItem {
+                    key: KeyCode::Char(Command::Search.key()),
+                    key_text: search.0,
+                    full: search.1,
+                    short: search.2,
+                },
+                help_item,
+                help_item,
+            ],
+            3,
+        ),
+        SidebarHint::Section => (
+            [
+                space,
+                HintItem {
+                    key: KeyCode::Tab,
+                    key_text: "Tab",
+                    full: " next",
+                    short: " next",
+                },
+                help_item,
+                help_item,
+            ],
+            3,
+        ),
+        SidebarHint::Inbox => (
+            [
+                space,
+                HintItem {
+                    key: KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY),
+                    key_text: activity.0,
+                    full: activity.1,
+                    short: activity.2,
+                },
+                help_item,
+                help_item,
+            ],
+            3,
+        ),
+        SidebarHint::InboxActivity => (
+            [
+                space,
+                HintItem {
+                    key: KeyCode::Char(crate::inbox::CYCLE_FILTER),
+                    key_text: filter.0,
+                    full: filter.1,
+                    short: filter.2,
+                },
+                HintItem {
+                    key: KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY),
+                    key_text: inbox.0,
+                    full: inbox.1,
+                    short: inbox.2,
+                },
+                help_item,
+            ],
+            4,
+        ),
+    };
+    assert!(count >= 3);
+    assert!(count <= items_buf.len());
+    let items = &items_buf[..count];
     let room = width.saturating_sub(1);
     let dim = Style::new().fg(moonlight::MUTE);
     let accent = Style::new().fg(ACCENT);
-    let candidates: [(&str, [Option<&str>; 3]); 3] = [
-        (
-            " · ",
-            [Some(items[0].2), Some(items[1].2), Some(items[2].2)],
-        ),
-        (
-            " · ",
-            [Some(items[0].3), Some(items[1].3), Some(items[2].3)],
-        ),
-        (" · ", [None, None, None]),
-    ];
-    let measure = |(separator, labels): &(&str, [Option<&str>; 3])| -> usize {
+    let candidates: &[(&str, HintLabels)] = match target {
+        SidebarHint::Work | SidebarHint::Section => &[
+            (" · ", HintLabels::Full),
+            (" · ", HintLabels::Short),
+            (" · ", HintLabels::None),
+        ],
+        SidebarHint::Inbox | SidebarHint::InboxActivity => &[
+            (" · ", HintLabels::Full),
+            (" · ", HintLabels::Short),
+            (" · ", HintLabels::Focus),
+            (" · ", HintLabels::FocusShort),
+            (" · ", HintLabels::None),
+        ],
+    };
+    let measure = |(separator, labels): (&str, HintLabels)| -> usize {
         let mut total = 0;
-        for (at, ((_, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
+        for (at, item) in items.iter().enumerate() {
             if at > 0 {
                 total += separator.width();
             }
-            total += key_text.width();
-            if let Some(label) = label {
+            total += item.key_text.width();
+            if let Some(label) = labels.label(*item, at, items.len()) {
                 total += label.width();
             }
         }
         total
     };
     let (separator, labels) = candidates
-        .into_iter()
-        .find(|candidate| measure(candidate) <= room)
-        .unwrap_or((" ", [None, None, None]));
-    let mut spans = vec![Span::raw(" ")];
+        .iter()
+        .copied()
+        .find(|&candidate| measure(candidate) <= room)
+        .unwrap_or((" ", HintLabels::None));
+    let mut spans = Vec::with_capacity(1 + items.len() * 3);
+    spans.push(Span::raw(" "));
     let mut spots = Spots::default();
     let mut column = 1usize;
-    for (at, ((key, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
+    for (at, item) in items.iter().enumerate() {
         if at > 0 {
             spans.push(Span::styled(separator, dim));
             column += separator.width();
         }
         let start = column;
-        spans.push(Span::styled(*key_text, accent));
-        column += key_text.width();
-        if let Some(label) = label {
+        spans.push(Span::styled(item.key_text, accent));
+        column += item.key_text.width();
+        if let Some(label) = labels.label(*item, at, items.len())
+            && !label.is_empty()
+        {
             column += label.width();
             spans.push(Span::styled(label, dim));
         }
         if column <= width {
-            spots.add(0, start..column, KeyEvent::from(*key));
+            spots.add(0, start..column, KeyEvent::from(item.key));
         }
     }
-    if measure(&(separator, labels)) <= room {
+    if measure((separator, labels)) <= room {
         assert!(
             column <= width,
             "chosen sidebar hint fits within requested width"
@@ -10478,8 +10639,13 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
-        let sidebar_hint =
-            |width, showing| sidebar_hint(width, showing, SingleKeyShortcuts::Enabled);
+        let sidebar_hint = |width, showing| {
+            sidebar_hint(
+                width,
+                SidebarHint::of(showing, crate::inbox::InboxMode::Inbox),
+                SingleKeyShortcuts::Enabled,
+            )
+        };
         let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
         let hint = hint.to_string();
         let tab = hint.find("Tab next").unwrap();
@@ -10525,6 +10691,111 @@ mod tests {
         assert_eq!(Top::of('r'), None);
         assert_eq!(Top::of('d'), Some(Top::Chord(SidebarChord::Close)));
         assert_eq!(Top::of('b'), None);
+    }
+
+    #[test]
+    fn sidebar_hint_adapts_to_inbox_mode_shortcuts_and_narrow_widths() {
+        let spot_for = |hint: &str, spots: &Spots<KeyEvent>, needle: &str| {
+            let offset = hint
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in {hint:?}"));
+            let column = u16::try_from(hint[..offset].width()).unwrap();
+            spots.at(ratatui::layout::Position::new(column, 0)).copied()
+        };
+
+        for (mode, activity_label, filter_label, inbox_label) in [
+            (
+                SingleKeyShortcuts::Enabled,
+                "t activity",
+                "c filter",
+                "t inbox",
+            ),
+            (
+                SingleKeyShortcuts::Alt,
+                "Alt t activity",
+                "Alt c filter",
+                "Alt t inbox",
+            ),
+            (SingleKeyShortcuts::Disabled, "Activity", "Filter", "Inbox"),
+        ] {
+            let (inbox_line, inbox_spots) = sidebar_hint(60, SidebarHint::Inbox, mode);
+            let inbox_text = inbox_line.to_string();
+            assert_eq!(
+                spot_for(&inbox_text, &inbox_spots, activity_label),
+                Some(KeyEvent::from(KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)))
+            );
+
+            let (activity_line, activity_spots) =
+                sidebar_hint(60, SidebarHint::InboxActivity, mode);
+            let activity_text = activity_line.to_string();
+            assert_eq!(
+                spot_for(&activity_text, &activity_spots, filter_label),
+                Some(KeyEvent::from(KeyCode::Char(crate::inbox::CYCLE_FILTER)))
+            );
+            assert_eq!(
+                spot_for(&activity_text, &activity_spots, inbox_label),
+                Some(KeyEvent::from(KeyCode::Char(crate::inbox::TOGGLE_ACTIVITY)))
+            );
+        }
+
+        assert_eq!(
+            sidebar_hint(20, SidebarHint::Inbox, SingleKeyShortcuts::Enabled)
+                .0
+                .to_string(),
+            " Space · t act · ?"
+        );
+        assert_eq!(
+            sidebar_hint(26, SidebarHint::Inbox, SingleKeyShortcuts::Alt)
+                .0
+                .to_string(),
+            " Space · Alt t act · Alt ?"
+        );
+        assert_eq!(
+            sidebar_hint(32, SidebarHint::InboxActivity, SingleKeyShortcuts::Enabled)
+                .0
+                .to_string(),
+            " Space · c filter · t inbox · ?"
+        );
+        assert_eq!(
+            sidebar_hint(18, SidebarHint::InboxActivity, SingleKeyShortcuts::Enabled)
+                .0
+                .to_string(),
+            " Space · c · t · ?"
+        );
+        assert_eq!(
+            sidebar_hint(12, SidebarHint::InboxActivity, SingleKeyShortcuts::Enabled)
+                .0
+                .to_string(),
+            " Space c t ?"
+        );
+
+        for mode in [
+            SingleKeyShortcuts::Enabled,
+            SingleKeyShortcuts::Alt,
+            SingleKeyShortcuts::Disabled,
+        ] {
+            for target in [SidebarHint::Inbox, SidebarHint::InboxActivity] {
+                for width in [4, 8, 12, 16, 20, 24, 30, 35, 40, 60] {
+                    let (line, spots) = sidebar_hint(width, target, mode);
+                    let text = line.to_string();
+                    if width >= 25 {
+                        assert!(
+                            text.width() <= width,
+                            "mode={mode:?} target={target:?} width={width} overflowed: {text:?}"
+                        );
+                    }
+                    assert!(
+                        spots
+                            .at(ratatui::layout::Position::new(
+                                u16::try_from(width).unwrap(),
+                                0
+                            ))
+                            .is_none(),
+                        "spot out of bounds for width={width}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

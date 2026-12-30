@@ -11,6 +11,8 @@ use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::github::{IssuePage, PullPage};
 use lune_protocol::v1 as api;
 use luned::journal::Kind;
+use luned::keys::SingleKeyShortcuts;
+use luned::links::PageLink;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -28,6 +30,10 @@ pub const REFRESH: char = 'r';
 pub const TOGGLE_ACTIVITY: char = 't';
 pub const CYCLE_FILTER: char = 'c';
 pub const ENDED_MAX: usize = 256;
+pub const NO_INBOX: &str = "inbox clear";
+pub const NO_ACTIVITY: &str = "no recent activity";
+pub const NO_FILTERED_INBOX: &str = "no inbox items in filtered project";
+pub const NO_FILTERED_ACTIVITY: &str = "no activity in filtered project";
 
 const AGE_BUDGET: usize = 4;
 const MIN_ACTIVITY_PREVIEW_CELLS: usize = 8;
@@ -267,6 +273,7 @@ pub struct EndedEvent {
     pub worktree: Option<String>,
     pub agent: Option<String>,
     pub preview: String,
+    pub link: Option<PageLink>,
 }
 
 #[must_use]
@@ -284,6 +291,7 @@ pub fn ended_of_api(response: &api::JournalResponse, wall: SystemTime) -> Vec<En
             }
             let kind = EventKind::parse(&event.kind);
             let preview = event_preview(&kind, event);
+            let link = event_link(event);
             Some(EndedEvent {
                 at,
                 kind,
@@ -291,6 +299,7 @@ pub fn ended_of_api(response: &api::JournalResponse, wall: SystemTime) -> Vec<En
                 worktree: clean_opt(event.worktree.as_deref()),
                 agent: clean_opt(event.agent.as_deref()),
                 preview,
+                link,
             })
         })
         .collect();
@@ -349,6 +358,17 @@ fn compact_pr(raw: &str) -> String {
 
 fn compact_issue(raw: &str) -> String {
     IssuePage::parse(raw).map_or_else(|_| raw.to_owned(), |page| page.label())
+}
+
+fn event_link(event: &api::JournalEvent) -> Option<PageLink> {
+    clean_opt(event.pr.as_deref())
+        .and_then(|raw| PullPage::parse(&raw).ok())
+        .and_then(|page| PageLink::of_pull(&page))
+        .or_else(|| {
+            clean_opt(event.issue.as_deref())
+                .and_then(|raw| IssuePage::parse(&raw).ok())
+                .and_then(|page| PageLink::of_issue(&page))
+        })
 }
 
 fn event_preview(kind: &EventKind, event: &api::JournalEvent) -> String {
@@ -489,6 +509,7 @@ enum InboxKind {
         ordinal: usize,
         worktree: Option<String>,
         agent: Option<String>,
+        link: Option<PageLink>,
     },
     Activity {
         at: SystemTime,
@@ -496,7 +517,14 @@ enum InboxKind {
         kind: EventKind,
         worktree: Option<String>,
         agent: Option<String>,
+        link: Option<PageLink>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTarget<'a> {
+    Place(&'a Place),
+    Link(&'a PageLink),
 }
 
 #[derive(Clone, Debug)]
@@ -535,6 +563,27 @@ impl InboxEntry {
     #[must_use]
     pub fn place(&self) -> Option<&Place> {
         self.place.as_ref()
+    }
+
+    #[must_use]
+    pub fn link(&self) -> Option<&PageLink> {
+        match &self.kind {
+            InboxKind::FinishedEnded { link, .. } | InboxKind::Activity { link, .. } => {
+                link.as_ref()
+            }
+            InboxKind::Need { .. } | InboxKind::Waiting { .. } | InboxKind::FinishedView { .. } => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn open_target(&self) -> Option<OpenTarget<'_>> {
+        if let Some(place) = self.place.as_ref() {
+            Some(OpenTarget::Place(place))
+        } else {
+            self.link().map(OpenTarget::Link)
+        }
     }
 
     #[must_use]
@@ -1140,6 +1189,7 @@ pub fn assemble(
                 ordinal,
                 worktree,
                 agent: input.event.agent.clone(),
+                link: input.event.link.clone(),
             },
         });
     }
@@ -1221,6 +1271,7 @@ pub fn assemble_activity(
                 kind: input.event.kind.clone(),
                 worktree,
                 agent: input.event.agent.clone(),
+                link: input.event.link.clone(),
             },
         });
     }
@@ -1230,12 +1281,80 @@ pub fn assemble_activity(
 }
 
 #[must_use]
+fn shortcut_key(
+    plain: char,
+    action: crate::actions::Action,
+    shortcuts: SingleKeyShortcuts,
+) -> String {
+    let label = match shortcuts {
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
+            crate::menu::single_key_label(crate::menu::Label::char(plain), shortcuts)
+        }
+        SingleKeyShortcuts::Disabled => crate::menu::space_keys(action),
+    };
+    assert_ne!(label, "", "shortcut key hint is never empty");
+    label
+}
+
+#[must_use]
+pub fn empty_message(
+    mode: InboxMode,
+    filtered: bool,
+    shortcuts: SingleKeyShortcuts,
+) -> Cow<'static, str> {
+    match mode {
+        InboxMode::Inbox => Cow::Borrowed(if filtered {
+            NO_FILTERED_INBOX
+        } else {
+            NO_INBOX
+        }),
+        InboxMode::Activity(ActivityFilter::All) => Cow::Borrowed(if filtered {
+            NO_FILTERED_ACTIVITY
+        } else {
+            NO_ACTIVITY
+        }),
+        InboxMode::Activity(filter) => {
+            let cycle = shortcut_key(
+                CYCLE_FILTER,
+                crate::actions::Action::InboxCycleActivityFilter,
+                shortcuts,
+            );
+            if filtered {
+                Cow::Owned(format!(
+                    "no {} activity in filtered project · press {cycle} to switch filter",
+                    filter.name()
+                ))
+            } else {
+                Cow::Owned(format!(
+                    "no {} activity · press {cycle} to switch filter",
+                    filter.name()
+                ))
+            }
+        }
+    }
+}
+
+#[must_use]
 pub fn activity_headers(
     filter: ActivityFilter,
+    shortcuts: SingleKeyShortcuts,
     offline: &[String],
     journal_errors: &[(String, String)],
 ) -> Vec<String> {
-    let mut lines = vec![format!("Activity · {}", filter.name())];
+    let cycle = shortcut_key(
+        CYCLE_FILTER,
+        crate::actions::Action::InboxCycleActivityFilter,
+        shortcuts,
+    );
+    let toggle = shortcut_key(
+        TOGGLE_ACTIVITY,
+        crate::actions::Action::InboxToggleActivity,
+        shortcuts,
+    );
+    let mut lines = vec![format!(
+        "Activity · {} · {cycle} filter · {toggle} inbox",
+        filter.name()
+    )];
     lines.extend(offline_headers(offline, journal_errors));
     lines
 }
@@ -1389,6 +1508,7 @@ mod tests {
             worktree: Some("feat-inbox".to_owned()),
             agent: Some("codex".to_owned()),
             preview: "All checks green".to_owned(),
+            link: None,
         };
 
         let entries = assemble(
@@ -1990,6 +2110,7 @@ mod tests {
                 worktree: None,
                 agent: None,
                 preview: "expired".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 200),
@@ -1998,6 +2119,7 @@ mod tests {
                 worktree: Some("wt-flow".to_owned()),
                 agent: None,
                 preview: "flow ship".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 400),
@@ -2006,6 +2128,7 @@ mod tests {
                 worktree: Some("wt-pr".to_owned()),
                 agent: None,
                 preview: "#42 — clippy failed".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 600),
@@ -2014,6 +2137,7 @@ mod tests {
                 worktree: Some("wt-rev".to_owned()),
                 agent: None,
                 preview: "#42 — LGTM".to_owned(),
+                link: None,
             },
             EndedEvent {
                 at: ts(day + 800),
@@ -2022,6 +2146,7 @@ mod tests {
                 worktree: None,
                 agent: None,
                 preview: "future unknown kind".to_owned(),
+                link: None,
             },
         ];
 
@@ -2212,5 +2337,190 @@ mod tests {
         let def_wide = plain(def_entry, 60);
         assert!(def_wide.contains("errored"), "{def_wide}");
         assert!(!def_wide.contains("Error: errored"), "{def_wide}");
+    }
+
+    #[test]
+    fn ended_of_api_retains_page_links_for_pull_github_issue_and_linear_issue() {
+        let wall = ts(10_000);
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let gh_issue_url = "https://github.com/lorenzolfm/lune/issues/77";
+        let linear_url = "https://linear.app/lune/issue/ENG-123";
+        let response = api::JournalResponse {
+            events: vec![
+                api::JournalEvent {
+                    at: Some(proto_ts(9_900)),
+                    kind: "pr_merged".to_owned(),
+                    project: Some("lune".to_owned()),
+                    pr: Some(pr_url.to_owned()),
+                    title: Some("Ship hints".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(9_800)),
+                    kind: "issue_filed".to_owned(),
+                    project: Some("lune".to_owned()),
+                    issue: Some(gh_issue_url.to_owned()),
+                    title: Some("Track empty state".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(9_700)),
+                    kind: "issue_filed".to_owned(),
+                    project: Some("lune".to_owned()),
+                    pr: Some("not-a-url".to_owned()),
+                    issue: Some(linear_url.to_owned()),
+                    ..api::JournalEvent::default()
+                },
+                api::JournalEvent {
+                    at: Some(proto_ts(9_600)),
+                    kind: "flow_started".to_owned(),
+                    project: Some("lune".to_owned()),
+                    pr: Some("invalid".to_owned()),
+                    issue: Some("also-invalid".to_owned()),
+                    flow: Some("ship".to_owned()),
+                    ..api::JournalEvent::default()
+                },
+            ],
+            ..api::JournalResponse::default()
+        };
+
+        let events = ended_of_api(&response, wall);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[0].link.as_ref().map(PageLink::url).as_deref(),
+            Some(pr_url)
+        );
+        assert_eq!(
+            events[1].link.as_ref().map(PageLink::url).as_deref(),
+            Some(gh_issue_url)
+        );
+        assert_eq!(
+            events[2].link.as_ref().map(PageLink::url).as_deref(),
+            Some(linear_url)
+        );
+        assert_eq!(events[3].link, None);
+
+        let entries = assemble_activity(
+            events
+                .iter()
+                .map(|event| EndedInput {
+                    on: Machine::Local,
+                    machine: None,
+                    project: None,
+                    worktree: None,
+                    event,
+                    place: None,
+                })
+                .collect(),
+            ActivityFilter::All,
+            wall,
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0].open_target(),
+            events[0].link.as_ref().map(OpenTarget::Link)
+        );
+        assert_eq!(
+            entries[1].open_target(),
+            events[1].link.as_ref().map(OpenTarget::Link)
+        );
+        assert_eq!(
+            entries[2].open_target(),
+            events[2].link.as_ref().map(OpenTarget::Link)
+        );
+        assert_eq!(entries[3].open_target(), None);
+        assert_eq!(
+            entries[0].link().map(PageLink::url).as_deref(),
+            Some(pr_url)
+        );
+        assert_eq!(
+            entries[1].link().map(PageLink::url).as_deref(),
+            Some(gh_issue_url)
+        );
+        assert_eq!(
+            entries[2].link().map(PageLink::url).as_deref(),
+            Some(linear_url)
+        );
+        assert_eq!(entries[3].link(), None);
+    }
+
+    #[test]
+    fn activity_headers_include_shortcut_aware_filter_and_inbox_hints() {
+        let enabled = activity_headers(
+            ActivityFilter::PullRequests,
+            SingleKeyShortcuts::Enabled,
+            &["box".to_owned()],
+            &[],
+        );
+        assert_eq!(
+            enabled,
+            vec![
+                "Activity · PRs · c filter · t inbox".to_owned(),
+                "offline: box".to_owned(),
+            ]
+        );
+
+        let alt = activity_headers(
+            ActivityFilter::Reviews,
+            SingleKeyShortcuts::Alt,
+            &[],
+            &[("local".to_owned(), "boom".to_owned())],
+        );
+        assert_eq!(
+            alt,
+            vec![
+                "Activity · Reviews · Alt c filter · Alt t inbox".to_owned(),
+                "local: boom".to_owned(),
+            ]
+        );
+
+        let disabled =
+            activity_headers(ActivityFilter::All, SingleKeyShortcuts::Disabled, &[], &[]);
+        let cycle = crate::menu::space_keys(crate::actions::Action::InboxCycleActivityFilter);
+        let toggle = crate::menu::space_keys(crate::actions::Action::InboxToggleActivity);
+        assert_eq!(
+            disabled,
+            vec![format!("Activity · All · {cycle} filter · {toggle} inbox")]
+        );
+        assert_eq!(
+            empty_message(InboxMode::Inbox, false, SingleKeyShortcuts::Enabled),
+            NO_INBOX
+        );
+        assert_eq!(
+            empty_message(InboxMode::Inbox, true, SingleKeyShortcuts::Enabled),
+            NO_FILTERED_INBOX
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::All),
+                false,
+                SingleKeyShortcuts::Enabled
+            ),
+            NO_ACTIVITY
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::All),
+                true,
+                SingleKeyShortcuts::Enabled
+            ),
+            NO_FILTERED_ACTIVITY
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::Flows),
+                false,
+                SingleKeyShortcuts::Disabled
+            ),
+            format!("no Flows activity · press {cycle} to switch filter")
+        );
+        assert_eq!(
+            empty_message(
+                InboxMode::Activity(ActivityFilter::Reviews),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            "no Reviews activity in filtered project · press Alt c to switch filter"
+        );
     }
 }
