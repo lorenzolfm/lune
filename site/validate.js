@@ -961,6 +961,8 @@ const RESIZE_VIEWPORTS = [
 const ROOT_FONT_SIZE_PX_DEFAULT = 16;
 const TEXT_RESIZE_SCALE_MIN = 2;
 const TEXT_RESIZE_RATIO_EPSILON = 1e-9;
+const MIN_FOCUS_CLEARANCE_PX = 7;
+const HEADER_CLEARANCE_HEIGHTS = [84, 112, 188];
 const DOM_DEPTH_MAX = 64;
 const CSS_VAR_EXPANSION_MAX = 16;
 const FONT_SIZE_VALUE = /^(\d+\.?\d*|\.\d+)(rem|em|%)$/i;
@@ -1252,7 +1254,72 @@ function validateCss(root, document, elements) {
   validateReflow(blocks, document);
   validateTextSpacing(blocks, document, elements);
   validateTextResize(blocks, document, elements);
+  validateFocusClearance(blocks, document, elements);
   return blocks;
+}
+
+function parseScrollPaddingTop(rawValue) {
+  assert(typeof rawValue === "string" && rawValue.trim().length > 0, "missing scroll-padding-top on html");
+  const match = /^\s*calc\(\s*var\(\s*--header-h\s*,\s*(\d+(?:\.\d+)?)px\s*\)\s*\+\s*(\d+(?:\.\d+)?)px\s*\)\s*$/i.exec(rawValue);
+  assert(match, "html scroll-padding-top must bind to --header-h with a numeric fallback and px offset: " + rawValue);
+  const fallbackPx = Number(match[1]);
+  const extraPx = Number(match[2]);
+  assert(Number.isFinite(fallbackPx) && fallbackPx > 0, "invalid scroll-padding-top --header-h fallback: " + rawValue);
+  assert(Number.isFinite(extraPx) && extraPx > 0, "invalid scroll-padding-top extra clearance: " + rawValue);
+  return {
+    fallbackPx,
+    extraPx,
+    resolve: (headerHeightPx) => (headerHeightPx ?? fallbackPx) + extraPx
+  };
+}
+
+function focusRingExtent(focusRead, control) {
+  const outline = focusRead(control, ["outline"]) ?? "";
+  const widthMatch = /^(\d+(?:\.\d+)?)px\b/.exec(outline.trim());
+  const outlineWidth = widthMatch ? Number(widthMatch[1]) : 0;
+  const offsetMatch = /^(\d+(?:\.\d+)?)px$/.exec((focusRead(control, ["outline-offset"]) ?? "").trim());
+  const outlineOffset = offsetMatch ? Number(offsetMatch[1]) : 0;
+  return outlineWidth + outlineOffset;
+}
+
+function validateFocusClearance(blocks, document, elements) {
+  const root = document.documentElement;
+  const header = document.querySelector("header");
+  const controls = elements.filter((element) => ["A", "BUTTON"].includes(element.tagName));
+  assert(root, "missing html element for focus clearance check");
+  assert(header, "missing header element for focus clearance check");
+  assert(controls.length > 0, "expected focusable controls for focus clearance check");
+  const viewports = [...VIEWPORTS, ...RESIZE_VIEWPORTS.filter((candidate) =>
+    !VIEWPORTS.some((existing) => existing.width === candidate.width && existing.height === candidate.height))];
+  try {
+    for (const viewport of viewports) {
+      const read = createCascade(blocks, viewport, "");
+      const focusRead = createCascade(blocks, viewport, "focus");
+      for (const live of [false, true]) {
+        root.classList.toggle("live", live);
+        const mode = viewport.width + "x" + viewport.height + (live ? " live" : " static");
+        const scrollPadding = parseScrollPaddingTop(read(root, ["scroll-padding-top"]));
+        const ringExtent = Math.max(
+          MIN_FOCUS_CLEARANCE_PX,
+          ...controls.map((control) => focusRingExtent(focusRead, control))
+        );
+        assert(scrollPadding.extraPx >= ringExtent,
+          "scroll-padding-top extra clearance " + scrollPadding.extraPx + "px is below " + ringExtent + "px at " + mode);
+        assert(scrollPadding.resolve(null) >= scrollPadding.fallbackPx + ringExtent,
+          "fallback scroll-padding-top does not clear focus ring at " + mode);
+        for (const headerHeight of HEADER_CLEARANCE_HEIGHTS) {
+          const resolved = scrollPadding.resolve(headerHeight);
+          assert(resolved >= headerHeight + ringExtent,
+            "scroll-padding-top " + resolved + "px does not clear " + headerHeight + "px header + " + ringExtent + "px focus ring at " + mode);
+        }
+        if (live) {
+          assert.equal(read(header, ["position"]), "fixed", "live header must be fixed at " + mode);
+        }
+      }
+    }
+  } finally {
+    root.classList.remove("live");
+  }
 }
 
 function siteFile(root, pathname) {
@@ -1460,10 +1527,11 @@ function startApp({ html, appSource }, { viewport = VIEWPORTS[0], reducedMotion 
   };
 }
 
-async function validateModeSwitch(source) {
+async function validateModeSwitch(source, cssBlocks) {
   const portrait = { width: 768, height: 1024 };
   const landscape = { width: 844, height: 390 };
   const narrow = { width: 320, height: 568 };
+  const portraitRead = createCascade(cssBlocks, portrait, "");
   const staticApp = startApp(source, { viewport: landscape });
   const staticSnapshot = snapshot(staticApp.elements);
   const staticPhase = staticApp.document.querySelector("#phase").getAttribute("d");
@@ -1519,12 +1587,16 @@ async function validateModeSwitch(source) {
     ]) {
       assert(readsDuring(action) > 0, "after " + change + ", " + what + " must measure the layout again");
     }
-    app.resizeHeader(132);
-    assert.equal(root.style.written.get("--header-h"), "132px",
-      "after " + change + ", header resize must update --header-h");
-    app.resizeHeader(200);
-    assert.equal(root.style.written.get("--header-h"), "200px",
-      "after " + change + ", header resize must restore --header-h");
+    const scrollPadding = parseScrollPaddingTop(portraitRead(root, ["scroll-padding-top"]));
+    for (const headerHeight of [...HEADER_CLEARANCE_HEIGHTS, 132, 200]) {
+      app.resizeHeader(headerHeight);
+      const written = root.style.written.get("--header-h");
+      assert.equal(written, headerHeight + "px",
+        "after " + change + ", header resize must update --header-h to " + headerHeight + "px");
+      const resolved = scrollPadding.resolve(Number.parseFloat(written));
+      assert(resolved >= headerHeight + MIN_FOCUS_CLEARANCE_PX,
+        "after " + change + ", scroll-padding-top " + resolved + "px must clear " + headerHeight + "px header");
+    }
   };
 
   const readsBeforeFonts = app.layoutReads();
@@ -1764,7 +1836,7 @@ async function validateSite(directory) {
   validateStillPage(source, { reducedMotion: true });
   for (const viewport of STILL_VIEWPORTS) validateStillPage(source, { viewport });
   for (const viewport of VIEWPORTS) validateScroll(source, viewport, cssBlocks);
-  await validateModeSwitch(source);
+  await validateModeSwitch(source, cssBlocks);
   await validateCopy(source);
 }
 
